@@ -1,5 +1,8 @@
 # TODO: Generic CSV import dialog
 
+**Superseded** by `docs/plans/import_assistant_design.md` (the import
+assistant design document). Kept for reference.
+
 A generic dialog for importing CSV files — maybe even spreadsheet files — should
 be designed. The current Pronote web import is nice but far too narrow.
 
