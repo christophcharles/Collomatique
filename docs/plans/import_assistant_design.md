@@ -25,11 +25,25 @@ existing model for the *generated script* is
 - Calc sheets are read in Rust with the `calamine` crate; CSV with the `csv`
   crate. The document import code presents a **generic table view** independent
   of the underlying format, so everything downstream is format-agnostic.
-- This code lives in its own crate (not in the gtk4 crate).
+- This code lives in its own crate (not in the gtk4 crate): `generic/sheets`.
 - The same code is exposed in the Collomatique Python module, so generated
   scripts read files through the exact same path as the assistant's preview.
   One parser, two consumers — this limits divergence errors between what the
   assistant showed and what the script reads.
+- A cell is a **typed** value (text, number, boolean, date, time, duration,
+  error, empty), faithful to what the document holds. Format uniformity is
+  the job of the **accessors**, which *convert*: asking a cell for a date
+  returns the native date on a calc sheet and parses the text on a CSV, in
+  ISO or French form. That way one generated script eats CSV, ods and xlsx
+  alike.
+- Rows and columns have both a **stable identity** — the position in the
+  original document, header row included in the numbering — and a current
+  position. The assistant works with identities, so re-parsing with other
+  parameters does not silently rebind anything; the generated script, which
+  is self-sufficient, works with positions.
+- **CSV encoding is an import parameter** (French exports are often
+  Windows-1252). The chosen encoding always wins; the assistant merely
+  pre-fills it with a guess.
 
 ### Python entry point
 
@@ -90,10 +104,11 @@ can be reused by later rules, so rules execute in a specific order.
   the *things* of the correct type: tuple elements from views, results from
   previous rules, etc.
 - Rules reference their inputs by stable identity, never by positional index
-  into a list that gets rebuilt when the user goes back and re-parses (this was
-  a real bug in the CollesAssist dialog, where rules silently rebound to
-  different values). For **views**, stable identity across edits still has
-  edge cases to discuss.
+  into a list that gets rebuilt when the user goes back and re-parses. This is
+  an improvement over the CollesAssist dialog, which had neither a generated
+  script nor a back-and-forth workflow: going back to an earlier panel and
+  changing it is precisely what stable identity buys. For **views**, stable
+  identity across edits still has edge cases to discuss.
 
 **Idempotency of pass 1.** In the first pass it is useful to match existing
 values and to add missing ones — for instance auto-creating subjects. It is
@@ -152,8 +167,6 @@ rows, a line range, or a hand-picked selection.
 - Stable identity for views when earlier panels are edited (edge cases).
 - Drift reporting — should the script report file values that have no mapping
   at all (a new option value appears next year)? To be discussed, not settled.
-- CSV encoding as an import parameter (French exports are often Windows-1252).
-  To be confirmed.
 - Detailed design of panels 2 and 3.
 - Placement of the cancel control.
 - Final names of the Python entry points (open csv vs open sheet).
