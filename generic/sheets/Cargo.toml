@@ -6,5 +6,7 @@ authors.workspace = true
 
 [dependencies]
 chrono.workspace = true
+csv.workspace = true
+encoding_rs.workspace = true
 non-empty-string.workspace = true
 thiserror.workspace = true

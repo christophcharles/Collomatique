@@ -11,8 +11,10 @@
 //! - rows and columns have both a stable identity — their position in the
 //!   *original* document — and a current position in the sheet at hand.
 
+mod csv;
 mod sheet;
 
+pub use csv::{CsvError, CsvOptions, read_csv, read_csv_file};
 pub use sheet::{
     Cell, CellConvError, CellType, ColId, HeaderLookupError, RowId, Sheet, SheetBuildError,
     SubtableError,
