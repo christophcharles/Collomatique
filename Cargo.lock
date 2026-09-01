@@ -612,6 +612,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "collomatique-sheets"
+version = "0.1.0-alpha.4.99"
+dependencies = [
+ "chrono",
+ "non-empty-string",
+ "thiserror 1.0.69",
+]
+
+[[package]]
 name = "collomatique-state"
 version = "0.1.0-alpha.4.99"
 dependencies = [

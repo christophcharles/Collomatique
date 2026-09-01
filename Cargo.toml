@@ -5,8 +5,9 @@ resolver = "2"
 members = [
     "generic/collo-cbc", "generic/ilp", "generic/ilp-modeler",
     "generic/ilp-modeler-derive", "generic/mps", "generic/rpc",
-    "generic/rpc-engine", "generic/state", "generic/state-derive",
-    "generic/strategies", "generic/subprocesses", "generic/time",
+    "generic/rpc-engine", "generic/sheets", "generic/state",
+    "generic/state-derive", "generic/strategies", "generic/subprocesses",
+    "generic/time",
 
     "colloscopes/constraints-colloscopes", "colloscopes/greedy-groups",
     "colloscopes/gtk4", "colloscopes/ops", "colloscopes/python",

@@ -1,0 +1,10 @@
+[package]
+name = "collomatique-sheets"
+version.workspace = true
+edition.workspace = true
+authors.workspace = true
+
+[dependencies]
+chrono.workspace = true
+non-empty-string.workspace = true
+thiserror.workspace = true

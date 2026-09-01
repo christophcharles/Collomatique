@@ -1,0 +1,19 @@
+//! Reading tabular documents — CSV files and calc sheets — as one generic table.
+//!
+//! Everything downstream of this crate works on a [`Sheet`], whatever the file
+//! it came from. Two ideas make that possible:
+//!
+//! - a [`Cell`] is *typed* and faithful to the document (a calc sheet knows a
+//!   date is a date, a CSV only ever has text), but the accessors *convert*:
+//!   [`Cell::to_date`] returns the native date of a calc sheet and parses the
+//!   text of a CSV, in ISO or French form. So the same reading code eats every
+//!   format;
+//! - rows and columns have both a stable identity — their position in the
+//!   *original* document — and a current position in the sheet at hand.
+
+mod sheet;
+
+pub use sheet::{
+    Cell, CellConvError, CellType, ColId, HeaderLookupError, RowId, Sheet, SheetBuildError,
+    SubtableError,
+};
