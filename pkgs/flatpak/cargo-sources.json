@@ -405,6 +405,19 @@
     {
         "type": "archive",
         "archive-type": "tar-gzip",
+        "url": "https://static.crates.io/crates/chardetng/chardetng-0.1.17.crate",
+        "sha256": "14b8f0b65b7b08ae3c8187e8d77174de20cb6777864c6b832d8ad365999cf1ea",
+        "dest": "cargo/vendor/chardetng-0.1.17"
+    },
+    {
+        "type": "inline",
+        "contents": "{\"package\": \"14b8f0b65b7b08ae3c8187e8d77174de20cb6777864c6b832d8ad365999cf1ea\", \"files\": {}}",
+        "dest": "cargo/vendor/chardetng-0.1.17",
+        "dest-filename": ".cargo-checksum.json"
+    },
+    {
+        "type": "archive",
+        "archive-type": "tar-gzip",
         "url": "https://static.crates.io/crates/chrono/chrono-0.4.43.crate",
         "sha256": "fac4744fb15ae8337dc853fee7fb3f4e48c0fbaa23d0afe49c447b4fab126118",
         "dest": "cargo/vendor/chrono-0.4.43"

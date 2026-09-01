@@ -13,10 +13,12 @@
 
 mod calc;
 mod csv;
+mod encoding;
 mod sheet;
 
 pub use calc::{CalcError, CalcOptions, CalcWorkbook};
 pub use csv::{CsvError, CsvOptions, read_csv, read_csv_file};
+pub use encoding::guess_encoding;
 pub use sheet::{
     Cell, CellConvError, CellType, ColId, HeaderLookupError, RowId, Sheet, SheetBuildError,
     SubtableError,
