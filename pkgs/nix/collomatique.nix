@@ -32,7 +32,7 @@ rustPlatform.buildRustPackage rec {
             !(baseName == "target" && type == "directory");
     };
 
-    cargoHash = "sha256-9AnjxVjWSZ6f4Y2t6Y9jfvuZqdKkPR/H7A1sV0LRZ4Y=";
+    cargoHash = "sha256-Yc/qZ51q62Iuw7SCGSdD4liZB5T8Ny4Qhz+O8e8l2Ag=";
 
     # The test suite is run from the dev shell, not from the package build.
     doCheck = false;
