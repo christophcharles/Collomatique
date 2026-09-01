@@ -195,6 +195,29 @@ fn durations_read_from_text() {
     assert!(Cell::text("une heure").to_duration().is_err());
 }
 
+#[test]
+fn a_time_and_a_short_duration_read_as_each_other() {
+    // The same 12:00 cell is a time in one file format and a duration in
+    // another, and neither document says which was meant.
+    assert_eq!(
+        Cell::Duration(Duration::hours(12)).to_time(),
+        Ok(Some(time(12, 0, 0)))
+    );
+    assert_eq!(
+        Cell::Time(time(12, 0, 0)).to_duration(),
+        Ok(Some(Duration::hours(12)))
+    );
+    assert_eq!(
+        Cell::Duration(Duration::zero()).to_time(),
+        Ok(Some(time(0, 0, 0)))
+    );
+
+    // A duration that does not fit in a day is no time of day.
+    assert!(Cell::Duration(Duration::hours(25)).to_time().is_err());
+    assert!(Cell::Duration(Duration::hours(24)).to_time().is_err());
+    assert!(Cell::Duration(-Duration::minutes(1)).to_time().is_err());
+}
+
 fn sheet() -> Sheet {
     // Two columns of the original document, and a header row that is row 0 —
     // so the data rows start at 1.

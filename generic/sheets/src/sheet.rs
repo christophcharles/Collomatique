@@ -204,10 +204,18 @@ impl Cell {
     }
 
     /// `Ok(None)` on an empty cell, `Err` when the content cannot be read as a time.
+    ///
+    /// A duration of less than a day reads as the time that far after midnight.
+    /// The same 8:30 cell reaches us as a time from one file format and as a
+    /// duration from another, and a caller asking for a time deserves one.
     pub fn to_time(&self) -> Result<Option<NaiveTime>, CellConvError> {
         match self {
             Cell::Time(t) => Ok(Some(*t)),
             Cell::DateTime(dt) => Ok(Some(dt.time())),
+            Cell::Duration(d) => match time_after_midnight(*d) {
+                Some(t) => Ok(Some(t)),
+                None => self.unconvertible(CellType::Time),
+            },
             _ => match self.content() {
                 None => Ok(None),
                 Some(text) => match parse_time(text) {
@@ -236,9 +244,13 @@ impl Cell {
     }
 
     /// `Ok(None)` on an empty cell, `Err` when the content cannot be read as a duration.
+    ///
+    /// A time reads as the duration since midnight — the mirror of [`Cell::to_time`]
+    /// on a duration.
     pub fn to_duration(&self) -> Result<Option<Duration>, CellConvError> {
         match self {
             Cell::Duration(d) => Ok(Some(*d)),
+            Cell::Time(t) => Ok(Some(t.signed_duration_since(NaiveTime::MIN))),
             _ => match self.content() {
                 None => Ok(None),
                 Some(text) => match parse_duration(text) {
@@ -290,6 +302,12 @@ fn parse_datetime(text: &str) -> Option<NaiveDateTime> {
             }
         }
     }
+}
+
+/// The time `duration` after midnight, or `None` if that is not the same day.
+fn time_after_midnight(duration: Duration) -> Option<NaiveTime> {
+    (duration >= Duration::zero() && duration < Duration::days(1))
+        .then(|| NaiveTime::MIN + duration)
 }
 
 fn parse_duration(text: &str) -> Option<Duration> {
