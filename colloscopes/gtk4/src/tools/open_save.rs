@@ -208,7 +208,6 @@ pub async fn open_python_dialog(parent: Option<ParentWindowHandle>) -> Option<Pa
     .await
 }
 
-#[allow(dead_code)]
 pub async fn open_import_dialog(parent: Option<ParentWindowHandle>) -> Option<PathBuf> {
     generic_open_dialog(
         parent,

@@ -62,8 +62,6 @@ mod export;
 mod export_panel;
 mod general_planning;
 mod group_lists;
-// Nothing opens it until the header-bar button lands.
-#[allow(dead_code)]
 mod import_assistant;
 mod incompat_exceptions;
 mod incompats;
@@ -139,6 +137,7 @@ pub enum EditorInput {
     ExportMpsSuccessful(PathBuf),
     ExportMpsFailed(PathBuf, String),
     UpdateIlpProblem(Option<std::sync::Arc<colloscope::IlpProblem>>),
+    ImportAssistantClicked,
     /// A dialog somewhere below this panel just closed. The panel hosts no
     /// window of its own, so it passes the request up to the application.
     PresentParent,
@@ -149,6 +148,7 @@ pub enum EditorOutput {
     UpdateActions,
     SaveError(PathBuf, String),
     PythonLoadingError(PathBuf, String),
+    ImportLoadingError(PathBuf, String),
     ExportError(PathBuf, String),
     StartOpenSaveDialog,
     EndOpenSaveDialog,
@@ -167,6 +167,13 @@ pub enum EditorCommandOutput {
     ScriptNotChosen,
     ScriptLoaded(PathBuf, String),
     ScriptLoadingFailed(PathBuf, String),
+    ImportFileChosen(PathBuf),
+    ImportFileNotChosen,
+    ImportFileLoaded {
+        path: PathBuf,
+        payload: import_assistant::DocumentPayload,
+    },
+    ImportLoadingFailed(PathBuf, String),
     ExportXlsxSuccessful(PathBuf),
     ExportXlsxFailed(PathBuf, String),
 }
@@ -323,6 +330,7 @@ pub struct EditorPanel {
     check_script_dialog: Controller<check_script::Dialog>,
     run_python_script_dialog: Controller<run_python_script::Dialog>,
     python_repl_window: Controller<python_repl::Window>,
+    import_assistant_window: Controller<import_assistant::window::Window>,
     warning_op_dialog: Controller<warning_op::Dialog>,
     warning_repl_replace_dialog: Controller<warning_repl_replace::Dialog>,
     warning_save_ids_dialog: Controller<warning_save_ids::Dialog>,
@@ -811,6 +819,14 @@ impl Component for EditorPanel {
                                 connect_clicked => EditorInput::RedoClicked,
                             },
                         },
+                        // Yellow, like every other button that opens something
+                        // still under development.
+                        pack_start = &gtk::Button {
+                            set_label: "Assistant d'importation",
+                            add_css_class: "frame",
+                            add_css_class: "warning",
+                            connect_clicked => EditorInput::ImportAssistantClicked,
+                        },
                         pack_end = &gtk::Separator {
                             set_orientation: gtk::Orientation::Vertical,
                             add_css_class: "spacer",
@@ -1130,6 +1146,13 @@ impl Component for EditorPanel {
                 python_repl::WindowOutput::PresentParent => EditorInput::PresentParent,
             });
 
+        let import_assistant_window = import_assistant::window::Window::builder()
+            .transient_for(&root)
+            .launch(())
+            .forward(sender.input_sender(), |msg| match msg {
+                import_assistant::window::WindowOutput::PresentParent => EditorInput::PresentParent,
+            });
+
         let error_dialog = error_dialog::Dialog::builder()
             .transient_for(&root)
             .launch(())
@@ -1208,6 +1231,7 @@ impl Component for EditorPanel {
             check_script_dialog,
             run_python_script_dialog,
             python_repl_window,
+            import_assistant_window,
             warning_op_dialog,
             warning_repl_replace_dialog,
             warning_save_ids_dialog,
@@ -1499,6 +1523,16 @@ impl Component for EditorPanel {
                     }
                 });
             }
+            EditorInput::ImportAssistantClicked => {
+                sender.output(EditorOutput::StartOpenSaveDialog).unwrap();
+                let parent = tools::open_save::ParentWindowHandle::from_widget(root);
+                sender.oneshot_command(async move {
+                    match tools::open_save::open_import_dialog(parent).await {
+                        Some(path) => EditorCommandOutput::ImportFileChosen(path),
+                        None => EditorCommandOutput::ImportFileNotChosen,
+                    }
+                });
+            }
             EditorInput::RunScript(path, script) => {
                 self.run_python_script_dialog
                     .sender()
@@ -1689,6 +1723,54 @@ impl Component for EditorPanel {
                 self.check_script_dialog
                     .sender()
                     .send(check_script::DialogInput::Show(path, text))
+                    .unwrap();
+            }
+            EditorCommandOutput::ImportFileChosen(path) => {
+                sender.output(EditorOutput::EndOpenSaveDialog).unwrap();
+                let kind = import_assistant::detect_kind(&path);
+                // Both readers work on a file, so they block: a spreadsheet is
+                // unzipped and parsed whole on opening.
+                sender.spawn_oneshot_command(move || {
+                    let payload = match kind {
+                        import_assistant::DocumentKind::Csv => std::fs::read(&path)
+                            .map(|bytes| {
+                                let guessed_encoding = collomatique_sheets::guess_encoding(&bytes);
+                                import_assistant::DocumentPayload::Csv {
+                                    bytes,
+                                    guessed_encoding,
+                                }
+                            })
+                            .map_err(|e| e.to_string()),
+                        import_assistant::DocumentKind::Calc => {
+                            collomatique_sheets::CalcWorkbook::open(&path)
+                                .map(|workbook| {
+                                    import_assistant::DocumentPayload::Calc(
+                                        crate::widgets::sheet_params::CalcPayload { workbook },
+                                    )
+                                })
+                                // The reason the document would not open is in
+                                // the source error, not in the outer one.
+                                .map_err(|e| format!("{:#}", anyhow::Error::from(e)))
+                        }
+                    };
+                    match payload {
+                        Ok(payload) => EditorCommandOutput::ImportFileLoaded { path, payload },
+                        Err(error) => EditorCommandOutput::ImportLoadingFailed(path, error),
+                    }
+                });
+            }
+            EditorCommandOutput::ImportFileNotChosen => {
+                sender.output(EditorOutput::EndOpenSaveDialog).unwrap();
+            }
+            EditorCommandOutput::ImportFileLoaded { path, payload } => {
+                self.import_assistant_window
+                    .sender()
+                    .send(import_assistant::window::WindowInput::Show { path, payload })
+                    .unwrap();
+            }
+            EditorCommandOutput::ImportLoadingFailed(path, error) => {
+                sender
+                    .output(EditorOutput::ImportLoadingError(path, error))
                     .unwrap();
             }
             EditorCommandOutput::ScriptLoadingFailed(path, error) => {
