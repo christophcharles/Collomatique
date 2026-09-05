@@ -11,7 +11,6 @@ use std::{
     any::Any,
     cell::{Ref, RefMut},
     cmp::Ordering,
-    collections::HashMap,
     fmt::{Debug, Display},
     marker::PhantomData,
 };
@@ -153,8 +152,10 @@ pub struct DynamicColumnView<T, S> {
     pub view: gtk::ColumnView,
     /// The internal selection model.
     pub selection_model: S,
-    columns: HashMap<String, gtk::ColumnViewColumn>,
-    columns_list: Vec<gtk::ColumnViewColumn>,
+    // A list, not a map by title: a document read as a table can perfectly well
+    // have two columns headed the same, and losing one of them here would leave
+    // it behind in the view on the next `clear_columns`.
+    columns: Vec<gtk::ColumnViewColumn>,
     store: gio::ListStore,
     active_model: gio::ListModel,
     base_model: gio::ListModel,
@@ -210,8 +211,7 @@ where
         Self {
             store,
             view,
-            columns: HashMap::new(),
-            columns_list: Vec::new(),
+            columns: Vec::new(),
             active_model: base_model.clone(),
             base_model,
             _ty: PhantomData,
@@ -299,20 +299,19 @@ where
         }
 
         self.view.append_column(&c);
-        self.columns_list.push(c.clone());
-        self.columns.insert(column.column_name(), c);
+        self.columns.push(c);
     }
 
     /// Remove all columns.
     pub fn clear_columns(&mut self) {
-        for column in self.columns_list.drain(..) {
-            self.view.remove_column(&column);
+        for column in &self.columns {
+            self.view.remove_column(column);
         }
         self.columns.clear();
     }
 
     /// Get columns currently associated with this view.
-    pub fn get_columns(&self) -> &HashMap<String, gtk::ColumnViewColumn> {
+    pub fn get_columns(&self) -> &[gtk::ColumnViewColumn] {
         &self.columns
     }
 
