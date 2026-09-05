@@ -344,13 +344,19 @@ impl Component for Widget {
                             }
                         },
                     },
+                    #[name(line_min_spin)]
                     gtk::SpinButton {
+                        // Setting the range clamps the value, and clamping emits
+                        // `value_changed` just like a click would: without blocking, the
+                        // two spin buttons answer each other's messages forever.
                         #[watch]
+                        #[block_signal(line_min_changed)]
                         set_range: (
                             model.line_bounds.map_or(1., |bounds| bounds.0.into()),
                             model.line_max.into(),
                         ),
-                        #[watch]
+                        #[track(model.line_min != line_min_spin.value() as u32)]
+                        #[block_signal(line_min_changed)]
                         set_value: model.line_min.into(),
                         #[watch]
                         set_sensitive: model.is_parsed(),
@@ -359,18 +365,21 @@ impl Component for Widget {
                         set_snap_to_ticks: true,
                         connect_value_changed[sender] => move |button| {
                             sender.input(WidgetInput::UpdateLineMin(button.value() as u32));
-                        },
+                        } @line_min_changed,
                     },
                     gtk::Label {
                         set_label: "à",
                     },
+                    #[name(line_max_spin)]
                     gtk::SpinButton {
                         #[watch]
+                        #[block_signal(line_max_changed)]
                         set_range: (
                             model.line_min.into(),
                             model.line_bounds.map_or(1., |bounds| bounds.1.into()),
                         ),
-                        #[watch]
+                        #[track(model.line_max != line_max_spin.value() as u32)]
+                        #[block_signal(line_max_changed)]
                         set_value: model.line_max.into(),
                         #[watch]
                         set_sensitive: model.is_parsed(),
@@ -379,7 +388,7 @@ impl Component for Widget {
                         set_snap_to_ticks: true,
                         connect_value_changed[sender] => move |button| {
                             sender.input(WidgetInput::UpdateLineMax(button.value() as u32));
-                        },
+                        } @line_max_changed,
                     },
                 },
                 gtk::Box {
