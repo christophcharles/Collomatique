@@ -184,8 +184,11 @@ pub async fn open_dialog(parent: Option<ParentWindowHandle>) -> Option<PathBuf> 
         parent,
         "Ouvrir",
         &[
-            ("Fichiers collomatique (*.collomatique)", "collomatique"),
-            ("Tous les fichiers", "*"),
+            (
+                "Fichiers collomatique (*.collomatique)",
+                &["collomatique"][..],
+            ),
+            ("Tous les fichiers", &["*"]),
         ],
         None,
     )
@@ -196,7 +199,31 @@ pub async fn open_python_dialog(parent: Option<ParentWindowHandle>) -> Option<Pa
     generic_open_dialog(
         parent,
         "Ouvrir un script",
-        &[("Scripts Python (*.py)", "py"), ("Tous les fichiers", "*")],
+        &[
+            ("Scripts Python (*.py)", &["py"][..]),
+            ("Tous les fichiers", &["*"]),
+        ],
+        None,
+    )
+    .await
+}
+
+#[allow(dead_code)]
+pub async fn open_import_dialog(parent: Option<ParentWindowHandle>) -> Option<PathBuf> {
+    generic_open_dialog(
+        parent,
+        "Importer un document",
+        &[
+            (
+                "Documents tableur (*.csv, *.ods, *.xlsx, *.xls)",
+                &["csv", "ods", "xlsx", "xls"][..],
+            ),
+            ("Classeurs OpenDocument (*.ods)", &["ods"]),
+            ("Classeurs Excel (*.xlsx)", &["xlsx"]),
+            ("Classeurs Excel 97-2003 (*.xls)", &["xls"]),
+            ("Fichiers CSV (*.csv)", &["csv"]),
+            ("Tous les fichiers", &["*"]),
+        ],
         None,
     )
     .await
@@ -205,15 +232,15 @@ pub async fn open_python_dialog(parent: Option<ParentWindowHandle>) -> Option<Pa
 pub async fn generic_open_dialog(
     parent: Option<ParentWindowHandle>,
     title: &str,
-    extensions: &[(&str, &str)],
+    extensions: &[(&str, &[&str])],
     default_dir: Option<&Path>,
 ) -> Option<PathBuf> {
     let mut dialog = rfd::AsyncFileDialog::new()
         .set_title(title)
         .set_can_create_directories(false);
 
-    for (desc, ext) in extensions {
-        dialog = dialog.add_filter(*desc, &[ext]);
+    for (desc, exts) in extensions {
+        dialog = dialog.add_filter(*desc, exts);
     }
 
     if let Some(dir) = default_dir {
