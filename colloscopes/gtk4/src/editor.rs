@@ -62,6 +62,9 @@ mod export;
 mod export_panel;
 mod general_planning;
 mod group_lists;
+// Nothing opens it until the header-bar button lands.
+#[allow(dead_code)]
+mod import_assistant;
 mod incompat_exceptions;
 mod incompats;
 mod pairings;
