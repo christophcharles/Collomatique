@@ -139,7 +139,11 @@ impl Component for Workflow {
             .transient_for(&parent)
             .launch(())
             .forward(sender.input_sender(), |msg| match msg {
-                loading_dialog::DialogOutput::ModelReady(model) => WorkflowInput::ModelBuilt(model),
+                // The MPS export writes the model out as it is; it decodes no solution, so the
+                // env the model was built from is of no use here.
+                loading_dialog::DialogOutput::ModelReady(model, _env) => {
+                    WorkflowInput::ModelBuilt(model)
+                }
                 loading_dialog::DialogOutput::Cancelled => WorkflowInput::BuildCancelled,
                 loading_dialog::DialogOutput::PresentParent => WorkflowInput::PresentParent,
             });

@@ -61,7 +61,7 @@ impl SimpleComponent for Dialog {
                 set_margin_all: 25,
 
                 gtk::Label {
-                    set_label: "<big><b>Interrompre l'exécution du script ?</b></big>",
+                    set_label: "<big><b>Êtes-vous sûr de vouloir fermer ?</b></big>",
                     set_use_markup: true,
                     set_halign: gtk::Align::Center,
                 },
@@ -87,7 +87,7 @@ impl SimpleComponent for Dialog {
 
                     gtk::Button {
                         set_size_request: (200, 40),
-                        set_label: "Interrompre",
+                        set_label: "Fermer",
                         add_css_class: "destructive-action",
                         connect_clicked[sender] => move |_| {
                             sender.input(DialogInput::Accept);

@@ -35,7 +35,9 @@ pub enum DialogInput {
 
 #[derive(Debug)]
 pub enum DialogOutput {
-    ModelReady(ConfiguredColloscopeModel),
+    /// The build succeeded: the model, together with the `Parameters` snapshot
+    /// it was built from — the decode env every solution of this model needs.
+    ModelReady(ConfiguredColloscopeModel, Parameters),
     /// The build was abandoned through "Annuler": nothing will be handed back.
     Cancelled,
     /// The dialog just closed: whoever owns the window underneath should bring
@@ -45,7 +47,7 @@ pub enum DialogOutput {
 
 #[derive(Debug)]
 pub enum DialogCommandOutput {
-    Built(u64, Result<ConfiguredColloscopeModel, String>),
+    Built(u64, Result<(ConfiguredColloscopeModel, Parameters), String>),
 }
 
 /// Build the configured model from the current `params` and `colloscope`. `build_model` both
@@ -200,16 +202,20 @@ impl Component for Dialog {
 
                 // Building the model is heavy work. Run it off the UI thread; each log line is
                 // emitted back as `Echo` and streams live into the DebugView while the build
-                // runs. `config`, `params` and `colloscope` are all consumed by the build; only
-                // the built model is handed back. Both the log lines and the result carry `seq`,
-                // so an abandoned build cannot write into a later one.
+                // runs. `config`, `params` and `colloscope` are all consumed by the build. Both
+                // the log lines and the result carry `seq`, so an abandoned build cannot write
+                // into a later one.
                 let seq = self.build_seq;
                 let input = sender.input_sender().clone();
                 sender.spawn_oneshot_command(move || {
                     let mut log = move |line: &str| {
                         input.emit(DialogInput::Echo(seq, format!("{}\n", line)));
                     };
-                    let result = build_configured_model(&config, params, colloscope, &mut log);
+                    // The build consumes `params`; a copy rides along so the caller gets back
+                    // the exact snapshot the model was built from.
+                    let env = params.clone();
+                    let result = build_configured_model(&config, params, colloscope, &mut log)
+                        .map(|model| (model, env));
                     DialogCommandOutput::Built(seq, result)
                 });
             }
@@ -253,12 +259,12 @@ impl Component for Dialog {
             return;
         }
         match result {
-            Ok(model) => {
+            Ok((model, env)) => {
                 if !self.hidden {
                     self.hidden = true;
                     sender.output(DialogOutput::PresentParent).unwrap();
                 }
-                sender.output(DialogOutput::ModelReady(model)).unwrap();
+                sender.output(DialogOutput::ModelReady(model, env)).unwrap();
             }
             Err(e) => {
                 self.error = Some(e);

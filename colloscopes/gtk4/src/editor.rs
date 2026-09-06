@@ -98,6 +98,11 @@ pub enum EditorInput {
     UndoClicked,
     RedoClicked,
     UpdateOp(collomatique_ops::UpdateOp),
+    /// Install the colloscope the solver window produced. Unlike `UpdateOp`, the outcome is
+    /// reported back to the solver window (through the colloscope panel), so a rejected
+    /// install keeps the window open with an explanation instead of landing in the generic
+    /// error dialog.
+    InstallSolverColloscope(collomatique_state_colloscopes::colloscopes::Colloscope),
     CommitUpdateOp(
         collomatique_state::AppState<collomatique_state_colloscopes::Data, collomatique_ops::Desc>,
     ),
@@ -957,11 +962,7 @@ impl Component for EditorPanel {
                         EditorInput::UpdateOp(collomatique_ops::UpdateOp::Colloscope(op))
                     }
                     ColloscopeOutput::NewColloscope(colloscope) => {
-                        EditorInput::UpdateOp(collomatique_ops::UpdateOp::Colloscope(
-                            collomatique_ops::ColloscopeUpdateOp::InstallColloscope(
-                                (&colloscope).into(),
-                            ),
-                        ))
+                        EditorInput::InstallSolverColloscope(colloscope)
                     }
                     ColloscopeOutput::UpdateIlpProblem(problem) => {
                         EditorInput::UpdateIlpProblem(problem)
@@ -1371,6 +1372,28 @@ impl Component for EditorPanel {
                         self.send_msg_for_interface_update(sender);
                     }
                 }
+            }
+            EditorInput::InstallSolverColloscope(colloscope) => {
+                let op = collomatique_ops::UpdateOp::Colloscope(
+                    collomatique_ops::ColloscopeUpdateOp::InstallColloscope((&colloscope).into()),
+                );
+                let outcome = match op.dry_apply(&self.data) {
+                    Ok(result) => {
+                        // Colloscope ops never emit warnings, so there is no warning flow to
+                        // mirror from `UpdateOp` here.
+                        assert!(
+                            result.warnings.is_empty(),
+                            "colloscope ops emit no warnings"
+                        );
+                        sender.input(EditorInput::CommitUpdateOp(result.new_state));
+                        Ok(())
+                    }
+                    Err(e) => Err(e.to_string()),
+                };
+                self.colloscope
+                    .sender()
+                    .send(colloscope::ColloscopeInput::SolverInstallOutcome(outcome))
+                    .unwrap();
             }
             EditorInput::CommitUpdateOp(new_state) => {
                 self.dirty = true;
