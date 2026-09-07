@@ -714,8 +714,10 @@ impl Component for Colloscope {
                 blame_dialog::DialogOutput::PresentParent => ColloscopeInput::PresentParent,
             });
 
+        // No transient parent, unlike every other dialog here: this window is not modal and
+        // must be stackable *behind* the main window, so the user can go back to the document
+        // while the solve runs. It still comes to the front on its own when a solve starts.
         let run_solver_dialog = SolverDialog::builder()
-            .transient_for(&root)
             .launch(run_solver::DialogSettings {
                 title: "Résolution du colloscope".to_string(),
                 close_warning:

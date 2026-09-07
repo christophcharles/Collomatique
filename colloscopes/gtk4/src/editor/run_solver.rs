@@ -17,6 +17,7 @@ use collomatique_subprocesses::{EngineExe, StrategySubprocess};
 
 pub mod conductor_config;
 mod error_dialog;
+mod rename_dialog;
 mod strategy_display;
 pub mod strategy_extension;
 mod warning_icon;
@@ -57,7 +58,11 @@ pub struct Dialog<B: UsableData, E: UsableData, C: UsableData> {
     verdict: Option<SolveVerdict>,
     show_debug: bool,
     global_debug_view: Controller<DebugView>,
+    // The window's name, shown in the header bar and as the window title. The user can change
+    // it (the header title is a button); `default_title` is what it falls back to — on every
+    // `Run`, and when the user empties the name.
     title: String,
+    default_title: String,
     last_line: String,
     worker_strategies: Vec<Option<StrategyKind>>,
     displayed_worker: Option<u32>,
@@ -66,6 +71,7 @@ pub struct Dialog<B: UsableData, E: UsableData, C: UsableData> {
     worker_dropdown: Controller<crate::widgets::droplist::Widget>,
     error_dialog: Controller<error_dialog::Dialog>,
     warning_running: Controller<warning_running::Dialog>,
+    rename_dialog: Controller<rename_dialog::Dialog>,
     subprocess: Option<StrategySubprocess>,
     conductor_status: ConductorStatus<InternalVar<B, E>>,
     // Elapsed-time bookkeeping for the whole solve. `run_start` doubles as the tick-generation
@@ -121,6 +127,10 @@ pub enum DialogInput<B: UsableData, E: UsableData, C: UsableData> {
     /// One of this window's own dialogs just closed: bring this window back to
     /// the front.
     Present,
+    /// The header-bar title was clicked: open the rename window on the current name.
+    RenameRequest,
+    /// The rename window was validated. An empty name restores the default.
+    TitleChanged(String),
 }
 
 #[derive(Debug)]
@@ -188,6 +198,7 @@ where
             set_resizable: true,
             #[watch]
             set_visible: !model.hidden,
+            #[watch]
             set_title: Some(model.title.as_str()),
             connect_close_request[sender] => move |_| {
                 sender.input(DialogInput::CloseRequest);
@@ -198,6 +209,17 @@ where
                 add_top_bar = &adw::HeaderBar {
                     set_show_start_title_buttons: false,
                     set_show_end_title_buttons: false,
+                    #[wrap(Some)]
+                    set_title_widget = &gtk::Button {
+                        add_css_class: "flat",
+                        set_tooltip: "Renommer cette fenêtre",
+                        connect_clicked => DialogInput::RenameRequest,
+                        #[wrap(Some)]
+                        set_child = &adw::WindowTitle {
+                            #[watch]
+                            set_title: &model.title,
+                        },
+                    },
                     pack_start = &gtk::Button {
                         set_label: "Fermer",
                         set_sensitive: true,
@@ -557,6 +579,14 @@ where
                 warning_running::DialogOutput::PresentParent => DialogInput::Present,
             });
 
+        let rename_dialog = rename_dialog::Dialog::builder()
+            .transient_for(&root)
+            .launch(())
+            .forward(sender.input_sender(), |msg| match msg {
+                rename_dialog::DialogOutput::Accepted(title) => DialogInput::TitleChanged(title),
+                rename_dialog::DialogOutput::PresentParent => DialogInput::Present,
+            });
+
         let strategy_frames = FactoryVecDeque::builder()
             .launch(gtk::Stack::default())
             .detach();
@@ -591,7 +621,8 @@ where
             verdict: None,
             show_debug: false,
             global_debug_view,
-            title: settings.title,
+            title: settings.title.clone(),
+            default_title: settings.title,
             last_line: String::new(),
             worker_strategies: Vec::new(),
             displayed_worker: None,
@@ -600,6 +631,7 @@ where
             worker_dropdown,
             error_dialog,
             warning_running,
+            rename_dialog,
             subprocess: None,
             conductor_status: ConductorStatus {
                 best_solution: None,
@@ -628,6 +660,7 @@ where
                 self.is_running = true;
                 self.pending_close = false;
                 self.import_redundant = false;
+                self.title = self.default_title.clone();
                 self.initializing = true;
                 self.end_with_error = false;
                 self.verdict = None;
@@ -907,6 +940,20 @@ where
             }
             DialogInput::Present => {
                 self.move_front = true;
+            }
+            DialogInput::RenameRequest => {
+                self.rename_dialog
+                    .sender()
+                    .send(rename_dialog::DialogInput::Show(self.title.clone()))
+                    .unwrap();
+            }
+            DialogInput::TitleChanged(title) => {
+                let title = title.trim();
+                self.title = if title.is_empty() {
+                    self.default_title.clone()
+                } else {
+                    title.to_string()
+                };
             }
         }
     }
