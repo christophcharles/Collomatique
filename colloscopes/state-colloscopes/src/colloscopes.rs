@@ -210,8 +210,8 @@ impl crate::Data {
     /// are kept (returned as [ColloscopePrecheckError] — `SetGroupList` target,
     /// `SetInterrogation` week + slot), the `SetGroupList` prefilled/placement
     /// guards and the three `SetInterrogation` semantic guards are stripped.
-    /// Sparse writers copied verbatim. May leave the state invalid; the caller
-    /// owns checking and rollback.
+    /// `SetAll` has no precheck at all. Sparse writers copied verbatim. May
+    /// leave the state invalid; the caller owns checking and rollback.
     pub(crate) fn force_apply_colloscope(
         &mut self,
         colloscope_op: &AnnotatedColloscopeOp,
@@ -289,6 +289,16 @@ impl crate::Data {
                 Ok(AnnotatedColloscopeOp::SetInterrogation(
                     *slot_id, *week_id, old_groups,
                 ))
+            }
+            AnnotatedColloscopeOp::SetAll(new_colloscope) => {
+                // No precheck: the op has no address to verify (it targets the
+                // document's one colloscope) and every id it carries is
+                // *content*, left to the dangling-fk net and the convergence
+                // sweeps. The inverse is the whole pre-op colloscope.
+                let old_colloscope =
+                    std::mem::replace(&mut self.inner_data.colloscope, new_colloscope.clone());
+
+                Ok(AnnotatedColloscopeOp::SetAll(old_colloscope))
             }
         }
     }

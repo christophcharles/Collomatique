@@ -222,7 +222,8 @@ fn addable_slot_subjects(inner: &InnerData, pools: &Pools) -> Vec<SubjectId> {
 /// Generates the next operation from the current state
 ///
 /// `snapshots` are earlier valid [InnerData] states of this same run,
-/// used as replay material for GlobalUpdate ops.
+/// used as replay material for GlobalUpdate ops and for the wholesale
+/// colloscope replacement.
 pub fn gen_op(
     rng: &mut ChaCha8Rng,
     inner: &InnerData,
@@ -299,7 +300,7 @@ pub fn gen_op(
         "pairing" => gen_pairing(rng, &pools, invalid),
         "slot_pairing" => gen_slot_pairing(rng, &pools, invalid),
         "balancing" => gen_balancing(rng, &pools, invalid),
-        "colloscope" => gen_colloscope(rng, inner, &pools, invalid),
+        "colloscope" => gen_colloscope(rng, inner, &pools, snapshots, invalid),
         "export_config" => gen_export_config(rng),
         "global_update" => gen_global_update(rng, inner, &pools, snapshots, invalid),
         _ => unreachable!(),
@@ -1055,7 +1056,49 @@ fn gen_balancing(rng: &mut ChaCha8Rng, pools: &Pools, invalid: bool) -> Op {
     Op::Balancing(op)
 }
 
-fn gen_colloscope(rng: &mut ChaCha8Rng, inner: &InnerData, pools: &Pools, invalid: bool) -> Op {
+fn gen_colloscope(
+    rng: &mut ChaCha8Rng,
+    inner: &InnerData,
+    pools: &Pools,
+    snapshots: &[InnerData],
+    invalid: bool,
+) -> Op {
+    let row = gen_colloscope_row(rng, inner, pools, invalid);
+    if !rng.random_bool(0.25) {
+        return Op::Colloscope(row);
+    }
+
+    // Wholesale replacement: take an earlier state's colloscope when one is
+    // around — that lands a payload the current document may no longer accept —
+    // otherwise the live one, and fold the freshly drawn row into it so the
+    // payload is never a plain copy.
+    let mut colloscope = if !snapshots.is_empty() && rng.random_bool(0.5) {
+        snapshots[rng.random_range(0..snapshots.len())]
+            .colloscope
+            .clone()
+    } else {
+        inner.colloscope.clone()
+    };
+    match row {
+        ColloscopeOp::SetGroupList(group_list_id, groups_for_students) => {
+            colloscope.set_group_list(group_list_id, groups_for_students)
+        }
+        ColloscopeOp::SetInterrogation(slot_id, week_id, assigned_groups) => {
+            colloscope.set_interrogation(slot_id, week_id, assigned_groups)
+        }
+        ColloscopeOp::SetAll(_) => unreachable!("the row generator never draws a whole colloscope"),
+    }
+    Op::Colloscope(ColloscopeOp::SetAll(colloscope))
+}
+
+/// One single-row colloscope op — also the raw material the `SetAll` payloads
+/// are built from.
+fn gen_colloscope_row(
+    rng: &mut ChaCha8Rng,
+    inner: &InnerData,
+    pools: &Pools,
+    invalid: bool,
+) -> ColloscopeOp {
     let use_group_list = if pools.colloscope_group_list_ids.is_empty() {
         false
     } else if pools.colloscope_targets.is_empty() {
@@ -1088,10 +1131,7 @@ fn gen_colloscope(rng: &mut ChaCha8Rng, inner: &InnerData, pools: &Pools, invali
         if invalid {
             groups_for_students.insert(unsafe { StudentId::new(dangling(rng)) }, 0);
         }
-        return Op::Colloscope(ColloscopeOp::SetGroupList(
-            group_list_id,
-            groups_for_students,
-        ));
+        return ColloscopeOp::SetGroupList(group_list_id, groups_for_students);
     }
 
     let (period_id, slot_id, weeks) =
@@ -1137,11 +1177,7 @@ fn gen_colloscope(rng: &mut ChaCha8Rng, inner: &InnerData, pools: &Pools, invali
         .weeks
         .week_id_at(*period_id, week_in_period)
         .expect("position within the period is valid");
-    Op::Colloscope(ColloscopeOp::SetInterrogation(
-        *slot_id,
-        week_id,
-        assigned_groups,
-    ))
+    ColloscopeOp::SetInterrogation(*slot_id, week_id, assigned_groups)
 }
 
 fn gen_export_config(rng: &mut ChaCha8Rng) -> Op {

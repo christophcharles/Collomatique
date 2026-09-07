@@ -291,6 +291,8 @@ pub enum ColloscopeOp {
     SetGroupList(GroupListId, std::collections::BTreeMap<StudentId, u32>),
     /// Set the assigned groups on `(slot, week)` (empty set clears the row)
     SetInterrogation(SlotId, WeekId, std::collections::BTreeSet<u32>),
+    /// Replace the whole colloscope (both tables) with the payload
+    SetAll(colloscopes::Colloscope),
 }
 
 /// Export configuration operation enumeration
@@ -728,6 +730,8 @@ pub enum AnnotatedColloscopeOp {
     SetGroupList(GroupListId, std::collections::BTreeMap<StudentId, u32>),
     /// Set the assigned groups on `(slot, week)` (empty set clears the row)
     SetInterrogation(SlotId, WeekId, std::collections::BTreeSet<u32>),
+    /// Replace the whole colloscope (both tables) with the payload
+    SetAll(colloscopes::Colloscope),
 }
 
 /// Export configuration annotated operation enumeration
@@ -1150,6 +1154,7 @@ impl AnnotatedColloscopeOp {
             ColloscopeOp::SetInterrogation(slot_id, week_id, assigned_groups) => {
                 AnnotatedColloscopeOp::SetInterrogation(slot_id, week_id, assigned_groups)
             }
+            ColloscopeOp::SetAll(colloscope) => AnnotatedColloscopeOp::SetAll(colloscope),
         }
     }
 }
