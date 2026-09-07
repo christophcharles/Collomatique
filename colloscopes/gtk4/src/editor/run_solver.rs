@@ -43,6 +43,10 @@ pub struct Dialog<B: UsableData, E: UsableData, C: UsableData> {
     // that this install landed, and not before — a rejected install keeps the window (and its
     // solution) alive.
     pending_close: bool,
+    // True when the parent judged the current incumbent redundant: the document already holds
+    // exactly what an import would install. Grays the import button; owned by the parent,
+    // reset on `Run`.
+    import_redundant: bool,
     // True while the (slow, off-thread) `StrategySubprocess::spawn` is in flight; the view shows
     // a dedicated "Initialisation..." screen and hides the normal solve content meanwhile.
     initializing: bool,
@@ -97,6 +101,10 @@ pub enum DialogInput<B: UsableData, E: UsableData, C: UsableData> {
     /// The parent's answer to the last `NewConfig`: the install landed, or the reason it did
     /// not. Closes the window when an accept was waiting on it; shows the reason otherwise.
     ImportOutcome(Result<(), String>),
+    /// The parent's judgement on the current incumbent: `true` when the document already holds
+    /// exactly what an import would install, which grays the import button. Re-sent whenever
+    /// the incumbent or the document changes.
+    SetImportRedundant(bool),
     /// Close the window: kill the solve if one is still running, and tell the parent
     /// (`PresentParent` then `Closed`).
     Close,
@@ -118,6 +126,10 @@ pub enum DialogInput<B: UsableData, E: UsableData, C: UsableData> {
 #[derive(Debug)]
 pub enum DialogOutput<B: UsableData, E: UsableData> {
     NewConfig(ConfigData<InternalVar<B, E>>),
+    /// A new (or first) incumbent: what `NewConfig` would carry if the user imported right now.
+    /// Emitted eagerly so the parent can judge whether an import would change anything; never
+    /// emitted after `Closed`.
+    NewIncumbent(ConfigData<InternalVar<B, E>>),
     /// This window just closed: whoever owns the window underneath should bring
     /// it back to the front, because Windows will not do it on its own.
     PresentParent,
@@ -205,10 +217,15 @@ where
                             "Accepter la solution"
                         },
                         #[watch]
-                        set_sensitive: model.conductor_status.best_solution.is_some(),
+                        set_sensitive: model.conductor_status.best_solution.is_some()
+                            && !model.import_redundant,
                         add_css_class: "suggested-action",
                         #[watch]
-                        set_tooltip: if model.is_running {
+                        set_tooltip: if model.import_redundant
+                            && model.conductor_status.best_solution.is_some()
+                        {
+                            "Le document contient déjà cette solution"
+                        } else if model.is_running {
                             "Importer la meilleure solution trouvée dans le document ; la résolution continue"
                         } else {
                             "Importer la solution et fermer la fenêtre"
@@ -568,6 +585,7 @@ where
             move_front: false,
             is_running: false,
             pending_close: false,
+            import_redundant: false,
             initializing: false,
             end_with_error: false,
             verdict: None,
@@ -609,6 +627,7 @@ where
                 self.move_front = true;
                 self.is_running = true;
                 self.pending_close = false;
+                self.import_redundant = false;
                 self.initializing = true;
                 self.end_with_error = false;
                 self.verdict = None;
@@ -766,6 +785,9 @@ where
                     }
                 }
             }
+            DialogInput::SetImportRedundant(redundant) => {
+                self.import_redundant = redundant;
+            }
             DialogInput::Close => {
                 if !self.hidden {
                     self.hidden = true;
@@ -812,8 +834,9 @@ where
                 );
             }
             DialogInput::ConductorStatus(status) => {
-                self.note_best_solution(&status);
+                let improved = self.note_best_solution(&status);
                 self.conductor_status = status;
+                self.emit_incumbent_if(improved, &sender);
             }
             DialogInput::SelectWorker(selected) => {
                 if let Some(selected) = selected {
@@ -855,8 +878,9 @@ where
                     best_solution,
                     best_bound: outcome.best_bound,
                 };
-                self.note_best_solution(&status);
+                let improved = self.note_best_solution(&status);
                 self.conductor_status = status;
+                self.emit_incumbent_if(improved, &sender);
             }
             DialogInput::ToggleDebug(active) => {
                 if self.show_debug == active {
@@ -933,7 +957,7 @@ where
     }
 }
 
-impl<B: UsableData, E: UsableData, C: UsableData> Dialog<B, E, C> {
+impl<B: UsableData + 'static, E: UsableData + 'static, C: UsableData + 'static> Dialog<B, E, C> {
     fn dropdown_labels(&self) -> Vec<String> {
         std::iter::once("Vue générale".to_string())
             .chain(
@@ -998,7 +1022,8 @@ impl<B: UsableData, E: UsableData, C: UsableData> Dialog<B, E, C> {
     /// Stamp `best_solution_at` if the incoming status carries a newly-found or improved best
     /// solution; clear it if there is no best solution; leave it running otherwise (e.g. when only
     /// `best_bound` moved). Objectives are compared as copied `Option<f64>` to sidestep borrows.
-    fn note_best_solution(&mut self, status: &ConductorStatus<InternalVar<B, E>>) {
+    /// Returns whether a new best solution arrived.
+    fn note_best_solution(&mut self, status: &ConductorStatus<InternalVar<B, E>>) -> bool {
         let old_obj = self
             .conductor_status
             .best_solution
@@ -1007,8 +1032,27 @@ impl<B: UsableData, E: UsableData, C: UsableData> Dialog<B, E, C> {
         let new_obj = status.best_solution.as_ref().map(|s| s.objective);
         if new_obj.is_none() {
             self.best_solution_at = None;
+            false
         } else if old_obj != new_obj {
             self.best_solution_at = Some(Instant::now());
+            true
+        } else {
+            false
+        }
+    }
+
+    /// Tell the parent about a newly-arrived (or improved) incumbent, so it can judge whether an
+    /// import would change anything. Nothing is emitted once the window is hidden: `Closed` has
+    /// already been sent — queued `ConductorStatus` inputs can still land here after a close — and
+    /// the parent's per-solve state may be gone.
+    fn emit_incumbent_if(&self, improved: bool, sender: &ComponentSender<Self>) {
+        if !improved || self.hidden {
+            return;
+        }
+        if let Some(solution) = &self.conductor_status.best_solution {
+            sender
+                .output(DialogOutput::NewIncumbent(solution.config.clone()))
+                .unwrap();
         }
     }
 
