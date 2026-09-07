@@ -132,7 +132,7 @@ pub enum ColloscopeOutput {
         SolveId,
         collomatique_state_colloscopes::colloscopes::Colloscope,
     ),
-    UpdateIlpProblem(Option<collomatique_constraints_colloscopes::IlpInnerProblem>),
+    UpdateIlpProblem(Option<std::sync::Arc<IlpProblem>>),
     /// A dialog of this panel just closed: the window underneath should be
     /// brought back to the front, because Windows will not do it on its own.
     PresentParent,
@@ -144,6 +144,12 @@ pub enum ColloscopeOutput {
 pub struct IlpProblem {
     env: collomatique_state_colloscopes::colloscope_params::Parameters,
     problem: collomatique_constraints_colloscopes::ColloscopeModel,
+}
+
+impl IlpProblem {
+    pub fn inner(&self) -> &collomatique_constraints_colloscopes::IlpInnerProblem {
+        self.problem.problem()
+    }
 }
 
 /// The verification result for a given colloscope under a given ILP problem:
@@ -200,7 +206,10 @@ pub enum ComputationArtifact {
         message: String,
     },
     Built {
-        ilp_problem: IlpProblem,
+        /// Shared, never mutated once built: cloning the handle is what lets the
+        /// verification worker and the children notifications borrow the model
+        /// without deep-copying it on the main thread.
+        ilp_problem: std::sync::Arc<IlpProblem>,
         ilp_repr: Option<IlpRepr>,
     },
 }
@@ -334,7 +343,7 @@ impl Colloscope {
     /// whenever the artifact could be stale (including while a leftover
     /// computation blocks the slot), so `!debouncing && computation != IlpProblem`
     /// implies the built problem is consistent with the latest `Update`.
-    fn get_ilp_problem(&self) -> Option<&IlpProblem> {
+    fn get_ilp_problem(&self) -> Option<&std::sync::Arc<IlpProblem>> {
         if self.inflight_cmd.debouncing
             || self.inflight_cmd.computation == InflightComputation::IlpProblem
         {
@@ -1148,7 +1157,7 @@ impl Component for Colloscope {
                 if env == self.params {
                     self.computation_artifact = Some(match result {
                         Ok(problem) => ComputationArtifact::Built {
-                            ilp_problem: IlpProblem { env, problem },
+                            ilp_problem: std::sync::Arc::new(IlpProblem { env, problem }),
                             ilp_repr: None,
                         },
                         Err(message) => ComputationArtifact::BuildFailed { env, message },
@@ -1575,13 +1584,10 @@ impl Colloscope {
             .send(blame_dialog::DialogInput::Update(blame_state))
             .unwrap();
 
-        // Just re-send the current inner problem on every notify rather than
-        // caching whether it changed. Cloning is not free, but availability only
-        // flips a handful of times per computation cycle (and `None` during
-        // debounce is cheap), so it is not worth a cache whose correctness would
-        // hinge on the fragile invariant that the problem only ever changes while
-        // unavailable.
-        let inner = self.get_ilp_problem().map(|p| p.problem.problem().clone());
+        // Just re-send the current problem on every notify rather than caching
+        // whether it changed: the payload is a shared handle, so re-sending is
+        // free and no cache invariant is needed.
+        let inner = self.get_ilp_problem().cloned();
         sender
             .output(ColloscopeOutput::UpdateIlpProblem(inner))
             .unwrap();

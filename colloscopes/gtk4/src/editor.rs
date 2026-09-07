@@ -134,7 +134,7 @@ pub enum EditorInput {
     ExportMpsWriting(PathBuf),
     ExportMpsSuccessful(PathBuf),
     ExportMpsFailed(PathBuf, String),
-    UpdateIlpProblem(Option<collomatique_constraints_colloscopes::IlpInnerProblem>),
+    UpdateIlpProblem(Option<std::sync::Arc<colloscope::IlpProblem>>),
     /// A dialog somewhere below this panel just closed. The panel hosts no
     /// window of its own, so it passes the request up to the application.
     PresentParent,
@@ -1555,7 +1555,7 @@ impl Component for EditorPanel {
             EditorInput::UpdateIlpProblem(problem) => {
                 let info = problem
                     .as_ref()
-                    .map(advanced_tools::IlpProblemInfo::from_problem);
+                    .map(|p| advanced_tools::IlpProblemInfo::from_problem(p.inner()));
                 self.advanced_tools
                     .emit(advanced_tools::AdvancedToolsInput::UpdateIlpProblemInfo(
                         info,
