@@ -14,15 +14,6 @@ pub enum DialogInput {
     Hide,
 }
 
-impl Dialog {
-    fn generate_secondary_text(&self) -> String {
-        format!(
-            "Erreur pendant l'exécution du script Python\n\n{}",
-            self.err_info
-        )
-    }
-}
-
 #[derive(Debug)]
 pub enum DialogOutput {
     /// The dialog just closed: whoever owns the window underneath should bring
@@ -75,7 +66,7 @@ impl SimpleComponent for Dialog {
 
                 gtk::Label {
                     #[watch]
-                    set_label: &model.generate_secondary_text(),
+                    set_label: &model.err_info,
                     set_wrap: true,
                     set_halign: gtk::Align::Center,
                 },

@@ -1,4 +1,4 @@
-use gtk::prelude::{BoxExt, ButtonExt, OrientableExt, WidgetExt};
+use gtk::prelude::{BoxExt, ButtonExt, GtkWindowExt, OrientableExt, WidgetExt};
 use relm4::prelude::FactoryVecDeque;
 use relm4::{
     Component, ComponentController, ComponentParts, ComponentSender, Controller, RelmWidgetExt,
@@ -82,8 +82,22 @@ pub enum ColloscopeInput {
     ConductorConfigCancelled,
     /// The model build was abandoned from the loading dialog.
     ModelBuildCancelled,
-    ModelBuilt(collomatique_constraints_colloscopes::ConfiguredColloscopeModel),
-    SolveResult(collomatique_ilp::ConfigData<ConfiguredInternalVar>),
+    ModelBuilt(
+        collomatique_constraints_colloscopes::ConfiguredColloscopeModel,
+        collomatique_state_colloscopes::colloscope_params::Parameters,
+    ),
+    SolveResult(SolveId, collomatique_ilp::ConfigData<ConfiguredInternalVar>),
+    /// A new incumbent in one solver window, sent eagerly (not an import): decoded
+    /// and cached so that window's import-button redundancy can be judged against
+    /// the document.
+    SolverIncumbent(SolveId, collomatique_ilp::ConfigData<ConfiguredInternalVar>),
+    /// The editor's answer to the install a solver window asked for: forwarded to
+    /// that window so it can close (accept landed) or complain. The window may
+    /// have closed while the answer was in flight.
+    SolverInstallOutcome(SolveId, Result<(), String>),
+    /// A solver window closed: its solve is over and no further `SolveResult`
+    /// can come from it.
+    SolverClosed(SolveId),
     EraseColloscopeClicked,
     EraseGroupListsClicked,
 
@@ -114,7 +128,10 @@ pub enum ColloscopeCommandOutput {
 #[derive(Debug)]
 pub enum ColloscopeOutput {
     UpdateOp(ColloscopeUpdateOp),
-    NewColloscope(collomatique_state_colloscopes::colloscopes::Colloscope),
+    NewColloscope(
+        SolveId,
+        collomatique_state_colloscopes::colloscopes::Colloscope,
+    ),
     UpdateIlpProblem(Option<collomatique_constraints_colloscopes::IlpInnerProblem>),
     /// A dialog of this panel just closed: the window underneath should be
     /// brought back to the front, because Windows will not do it on its own.
@@ -216,6 +233,31 @@ pub struct InflightCommand {
     computation: InflightComputation,
 }
 
+/// Names one launched solve — and its window — for the round trip through the
+/// editor: `NewColloscope` carries it out, `SolverInstallOutcome` echoes it back.
+/// Minted from a monotonic counter, never reused; the number also tells the
+/// windows' default titles apart (the first launch keeps the plain name).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub struct SolveId(u64);
+
+/// One open solver window and the per-solve state that rides with it. Lives from
+/// `ModelBuilt` to `SolverClosed`; dropping it kills the solve subprocess (the
+/// dialog's runtime owns the handle), but the root window must be destroyed
+/// explicitly first — GTK keeps undestroyed toplevels alive forever.
+struct SolveInstance {
+    dialog: Controller<SolverDialog>,
+    /// The `Parameters` snapshot this solve's model was built from. Every config
+    /// coming back from this window decodes against it — the document (and the
+    /// computation artifact with it) may have changed while the window was open.
+    env: collomatique_state_colloscopes::colloscope_params::Parameters,
+    /// The colloscope this solve's incumbent decodes to, refreshed on every
+    /// `SolverIncumbent`: what an import from this window would install right now.
+    /// `None` while there is no incumbent or when it does not decode. Compared
+    /// against the document on every `Update` to gray the window's import button
+    /// when importing would change nothing.
+    incumbent: Option<collomatique_state_colloscopes::colloscopes::Colloscope>,
+}
+
 pub struct Colloscope {
     params: collomatique_state_colloscopes::colloscope_params::Parameters,
     colloscope: collomatique_state_colloscopes::colloscopes::Colloscope,
@@ -225,7 +267,6 @@ pub struct Colloscope {
     colloscope_display: Controller<colloscope_display::Display>,
     interrogation_dialog: Controller<interrogation_dialog::Dialog>,
     blame_dialog: Controller<blame_dialog::Dialog>,
-    run_solver_dialog: Controller<SolverDialog>,
     config_dialog: Controller<ConfigDialog>,
     loading_dialog: Controller<loading_dialog::Dialog>,
     /// The last-validated solve configuration, kept so the config dialog reopens pre-primed
@@ -254,6 +295,13 @@ pub struct Colloscope {
     inflight_cmd: InflightCommand,
     // Control block for the in-flight reconstruction subprocess, if any.
     repr_ctl: Option<std::sync::Arc<ReprControl>>,
+    /// The open solver windows, one per launched solve. An entry lives from
+    /// `ModelBuilt` to `SolverClosed`.
+    solves: std::collections::BTreeMap<SolveId, SolveInstance>,
+    /// Feeds `SolveId`s and the numbered default window titles. Starts at 1,
+    /// increments on every launch, never resets — two open windows must never
+    /// share a number, even across documents.
+    next_solve_id: u64,
 }
 
 impl Colloscope {
@@ -296,6 +344,41 @@ impl Colloscope {
             Some(ComputationArtifact::Built { ilp_problem, .. }) => Some(ilp_problem),
             _ => None,
         }
+    }
+
+    /// Decode a config handed over by a solver window against the env pinned for
+    /// that solve. `None` when the config does not form a colloscope (the
+    /// engine's bug, reported — or not — as the caller sees fit).
+    fn decode_solver_config(
+        env: &collomatique_state_colloscopes::colloscope_params::Parameters,
+        config_data: collomatique_ilp::ConfigData<ConfiguredInternalVar>,
+    ) -> Option<collomatique_state_colloscopes::colloscopes::Colloscope> {
+        // Drop the non-base variables straight from the config the solver returned,
+        // rather than rebuilding and re-checking a full Solution (~100ms on the UI
+        // thread) only to throw it away and keep the base values. The solved config
+        // is over the *configured* model's variables, so strip to base variables
+        // directly (the base export model's extra space no longer matches).
+        let base_config = config_data.filter_transmute(|var| match var {
+            collomatique_constraints_colloscopes::InternalVar::Base(b) => Some(b.clone()),
+            _ => None,
+        });
+        collomatique_constraints_colloscopes::convert::build_colloscope(env, &base_config)
+    }
+
+    /// Tell one solver window whether importing would change anything: redundant
+    /// exactly when its decoded incumbent equals the document's colloscope.
+    /// `InstallColloscope` replaces the colloscope wholesale and both sides are in
+    /// canonical sparse form, so plain equality is the precise criterion.
+    fn push_import_redundancy(
+        instance: &SolveInstance,
+        colloscope: &collomatique_state_colloscopes::colloscopes::Colloscope,
+    ) {
+        let redundant = instance.incumbent.as_ref() == Some(colloscope);
+        instance
+            .dialog
+            .sender()
+            .send(run_solver::DialogInput::SetImportRedundant(redundant))
+            .unwrap();
     }
 
     fn is_debouncing(&self) -> bool {
@@ -647,18 +730,6 @@ impl Component for Colloscope {
                 blame_dialog::DialogOutput::PresentParent => ColloscopeInput::PresentParent,
             });
 
-        let run_solver_dialog = SolverDialog::builder()
-            .transient_for(&root)
-            .launch(run_solver::DialogSettings {
-                title: "Résolution du colloscope".to_string(),
-                cancel_warning: "Toutes les modifications sur le colloscope seront perdues."
-                    .to_string(),
-            })
-            .forward(sender.input_sender(), |msg| match msg {
-                run_solver::DialogOutput::NewConfig(config) => ColloscopeInput::SolveResult(config),
-                run_solver::DialogOutput::PresentParent => ColloscopeInput::PresentParent,
-            });
-
         let config_dialog = ConfigDialog::builder()
             .transient_for(&root)
             .launch(())
@@ -674,8 +745,8 @@ impl Component for Colloscope {
             .transient_for(&root)
             .launch(())
             .forward(sender.input_sender(), |msg| match msg {
-                loading_dialog::DialogOutput::ModelReady(model) => {
-                    ColloscopeInput::ModelBuilt(model)
+                loading_dialog::DialogOutput::ModelReady(model, env) => {
+                    ColloscopeInput::ModelBuilt(model, env)
                 }
                 loading_dialog::DialogOutput::Cancelled => ColloscopeInput::ModelBuildCancelled,
                 loading_dialog::DialogOutput::PresentParent => ColloscopeInput::PresentParent,
@@ -691,7 +762,6 @@ impl Component for Colloscope {
             interrogation_dialog,
             edited_interrogation: None,
             blame_dialog,
-            run_solver_dialog,
             config_dialog,
             loading_dialog,
             solve_config: collomatique_constraints_colloscopes::SolveConfig::default(),
@@ -703,6 +773,8 @@ impl Component for Colloscope {
                 computation: InflightComputation::None,
             },
             repr_ctl: None,
+            solves: std::collections::BTreeMap::new(),
+            next_solve_id: 1,
         };
 
         let list_box = model.group_list_entries.widget();
@@ -728,6 +800,15 @@ impl Component for Colloscope {
                 self.params = params;
                 self.colloscope = colloscope;
                 self.last_update = Some(std::time::Instant::now());
+
+                // The redundancy of an import depends on the document: re-judge it on every
+                // change, for each window holding a cached incumbent. (With no incumbent the
+                // flag is already `false` — `Run` reset it, or the last push said so.)
+                for instance in self.solves.values() {
+                    if instance.incumbent.is_some() {
+                        Self::push_import_redundancy(instance, &self.colloscope);
+                    }
+                }
 
                 // (Re)arm the debounce so the UI shows "En attente des données...".
                 // The debounce timer, when it fires, drives the choke point; we do
@@ -865,8 +946,10 @@ impl Component for Colloscope {
             }
             ColloscopeInput::SolveColloscopeClicked => {
                 // The model is (re)built at solve time from the current parameters, so this no
-                // longer depends on the debounce artifact being ready. The solve dialogs are
-                // modal and freeze `params`, so the built model matches what is on screen.
+                // longer depends on the debounce artifact being ready. The configuration chain
+                // (this dialog and the model build) is modal, so the built model matches what
+                // is on screen when the solve starts; the solve windows themselves are not,
+                // which is why the decode env rides with the built model into the instance.
                 self.config_dialog
                     .sender()
                     .send(config_dialog::DialogInput::Show(
@@ -891,11 +974,42 @@ impl Component for Colloscope {
                     ))
                     .unwrap();
             }
-            ColloscopeInput::ModelBuilt(model) => {
-                // The model has been built: launch the solver with the stored strategy and the
-                // incremental epoch payload.
+            ColloscopeInput::ModelBuilt(model, env) => {
+                // The model has been built: spawn this solve's window, pin the decode env for
+                // every import from it, then launch the solver with the stored strategy and
+                // the incremental epoch payload.
                 let payload = build_incremental_payload(&model);
-                self.run_solver_dialog
+                let id = SolveId(self.next_solve_id);
+                self.next_solve_id += 1;
+                // The launch counter numbers the windows apart; the very first one keeps
+                // the plain name.
+                let title = if id.0 == 1 {
+                    "Résolution du colloscope".to_string()
+                } else {
+                    format!("Résolution du colloscope {}", id.0)
+                };
+                // No transient parent, unlike every other dialog here: this window is not
+                // modal and must be stackable *behind* the main window, so the user can go
+                // back to the document while the solve runs. It still comes to the front on
+                // its own when the solve starts.
+                let dialog = SolverDialog::builder()
+                    .launch(run_solver::DialogSettings {
+                        title,
+                        close_warning:
+                            "La résolution en cours sera interrompue. Toute donnée non importée sera perdue."
+                                .to_string(),
+                    })
+                    .forward(sender.input_sender(), move |msg| match msg {
+                        run_solver::DialogOutput::NewConfig(config) => {
+                            ColloscopeInput::SolveResult(id, config)
+                        }
+                        run_solver::DialogOutput::NewIncumbent(config) => {
+                            ColloscopeInput::SolverIncumbent(id, config)
+                        }
+                        run_solver::DialogOutput::Closed => ColloscopeInput::SolverClosed(id),
+                        run_solver::DialogOutput::PresentParent => ColloscopeInput::PresentParent,
+                    });
+                dialog
                     .sender()
                     .send(run_solver::DialogInput::Run(
                         self.strategy.clone(),
@@ -906,6 +1020,14 @@ impl Component for Colloscope {
                         None,
                     ))
                     .unwrap();
+                self.solves.insert(
+                    id,
+                    SolveInstance {
+                        dialog,
+                        env,
+                        incumbent: None,
+                    },
+                );
             }
             ColloscopeInput::ConductorConfigCancelled | ColloscopeInput::ModelBuildCancelled => {
                 // The solve was abandoned before it started; nothing to undo.
@@ -917,32 +1039,82 @@ impl Component for Colloscope {
                 self.strategy =
                     collomatique_strategies::ConductorStrategy::with_parallelism_defaults();
             }
-            ColloscopeInput::SolveResult(config_data) => {
-                // Translate the raw ILP config back into a colloscope, using the
-                // current problem (still the dispatched one thanks to modal dialogs).
-                if let Some(ilp_problem) = self.get_ilp_problem() {
-                    // Drop the non-base variables straight from the config the solver returned,
-                    // rather than rebuilding and re-checking a full Solution (~100ms on the UI
-                    // thread) only to throw it away and keep the base values. The solved config
-                    // is over the *configured* model's variables, so strip to base variables
-                    // directly (the base export model's extra space no longer matches).
-                    let base_config = config_data.filter_transmute(|var| match var {
-                        collomatique_constraints_colloscopes::InternalVar::Base(b) => {
-                            Some(b.clone())
-                        }
-                        _ => None,
-                    });
-                    if let Some(colloscope) =
-                        collomatique_constraints_colloscopes::convert::build_colloscope(
-                            &ilp_problem.env,
-                            &base_config,
-                        )
-                    {
+            ColloscopeInput::SolveResult(id, config_data) => {
+                // Decode against the env pinned when this solve was launched: the document —
+                // and the computation artifact with it — may have changed while the non-modal
+                // solver window was open. Whether the decoded colloscope still fits the
+                // *current* document is the state layer's question, answered by the editor
+                // when the install op is applied.
+                let instance = self.solves.get(&id).expect(
+                    "a solver window emits NewConfig and NewIncumbent before Closed, never after",
+                );
+                match Self::decode_solver_config(&instance.env, config_data) {
+                    Some(colloscope) => {
                         sender
-                            .output(ColloscopeOutput::NewColloscope(colloscope))
+                            .output(ColloscopeOutput::NewColloscope(id, colloscope))
+                            .unwrap();
+                    }
+                    // `build_colloscope` only answers `None` for a malformed configuration,
+                    // which is the engine's bug and not the user's: said out loud rather than
+                    // silently dropped.
+                    None => {
+                        instance
+                            .dialog
+                            .sender()
+                            .send(run_solver::DialogInput::ImportOutcome(Err(
+                                "Le résolveur a renvoyé une solution qui ne forme pas un colloscope."
+                                    .to_string(),
+                            )))
                             .unwrap();
                     }
                 }
+            }
+            ColloscopeInput::SolverIncumbent(id, config_data) => {
+                // Decoded eagerly so every document update can be compared against what an
+                // import would install. A config that fails to decode is cached as `None` —
+                // never redundant — and the failure itself is only reported if the user
+                // actually imports.
+                let instance = self.solves.get_mut(&id).expect(
+                    "a solver window emits NewConfig and NewIncumbent before Closed, never after",
+                );
+                instance.incumbent = Self::decode_solver_config(&instance.env, config_data);
+                Self::push_import_redundancy(instance, &self.colloscope);
+            }
+            ColloscopeInput::SolverInstallOutcome(id, outcome) => {
+                // The window may have closed while the editor's answer was in flight (an
+                // import, then « Fermer » before the answer lands): the outcome then has
+                // nowhere to go, and nothing needs it — the op either landed as a normal
+                // undo slot or was rejected without touching the document.
+                let Some(instance) = self.solves.get(&id) else {
+                    return;
+                };
+                // The generic dialog knows nothing about colloscopes; the likely story behind
+                // a rejected install is told here.
+                let outcome = outcome.map_err(|e| {
+                    format!(
+                        "L'importation de la solution a échoué. Les paramètres du colloscope \
+                         ont probablement été modifiés depuis le lancement de la résolution.\n\n\
+                         Détail : {e}"
+                    )
+                });
+                instance
+                    .dialog
+                    .sender()
+                    .send(run_solver::DialogInput::ImportOutcome(outcome))
+                    .unwrap();
+            }
+            ColloscopeInput::SolverClosed(id) => {
+                // The window emits any final `NewConfig` before `Closed`, so the entry is
+                // never removed under a still-queued `SolveResult`. Dropping the controller
+                // shuts its runtime down and kills the solve subprocess with it, but GTK
+                // keeps an undestroyed toplevel alive forever: destroy the window explicitly.
+                // Its transient children (error dialog, close warning, rename window) are
+                // destroyed with it.
+                let instance = self
+                    .solves
+                    .remove(&id)
+                    .expect("a solver window emits Closed exactly once");
+                instance.dialog.widget().destroy();
             }
             ColloscopeInput::ShowBlamedConstraints => {
                 self.blame_dialog
