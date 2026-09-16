@@ -13,7 +13,7 @@ use collomatique_state_colloscopes::{
     AssignmentOp, BalancingOp, ColloscopeOp, Data, ExportConfigOp, GroupListOp, IncompatOp, NewId,
     NonEmptyRangeInclusive, Op, PairingOp, PeriodOp, PersonWithContact, SettingsOp, SlotOp,
     SlotPairingOp, StudentOp, Subject, SubjectInterrogationParameters, SubjectOp,
-    SubjectParameters, SubjectPeriodicity, TeacherOp, WeekOp, WeekPatternOp,
+    SubjectParameters, SubjectPeriodicity, TeacherOp, TextOrientation, WeekOp, WeekPatternOp,
     balancing::BalancingOptions,
     export_config,
     group_lists::{GroupList, GroupListFilling, GroupListParameters, PrefilledGroup},
@@ -518,6 +518,24 @@ pub fn build_rich_data() -> Data {
         SlotId
     );
 
+    // Two slots forcing a text orientation, one each way
+    apply(
+        &mut state,
+        Op::ExportConfig(ExportConfigOp::SetSlotOrientation(
+            slot_maths1,
+            Some(TextOrientation::Vertical),
+        )),
+        "slot maths 1 orientation",
+    );
+    apply(
+        &mut state,
+        Op::ExportConfig(ExportConfigOp::SetSlotOrientation(
+            slot_physics,
+            Some(TextOrientation::Horizontal),
+        )),
+        "slot physics orientation",
+    );
+
     // An incompatibility with several slots and a week pattern
     apply(
         &mut state,
@@ -970,6 +988,7 @@ fn check_all_sections_populated(data: &Data) {
 
     assert!(!params.settings.students.is_empty());
     assert!(!params.balancing.subjects.is_empty());
+    assert!(!params.export_orientations.slots.is_empty());
     assert!(!params.pairings.pairing_rule_map.is_empty());
     assert!(!params.slot_pairings.slot_pairing_rule_map.is_empty());
 

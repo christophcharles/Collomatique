@@ -1082,7 +1082,8 @@ impl Document {
     ///
     /// `config` is an `ExportConfigData`, the tree `doc.export_config.to_data()`
     /// hands out, so the usual way to build one is to take that tree and change
-    /// what should differ.
+    /// what should differ. Its `colloscope_config.slot_orientations` is used
+    /// for this call too, in place of the document's forced orientations.
     ///
     /// This is not `save()`: it writes a spreadsheet for people to read, and
     /// nothing reads one back. A document is saved with `save()`.
@@ -1108,12 +1109,19 @@ impl Document {
 
         // Copied out of the borrow, both of them: the write below runs with the
         // GIL released, and it must not hold the document while another thread
-        // could be handed it.
+        // could be handed it. The forced text orientations of a given config
+        // go into the copy's parameters, where the writer reads them.
         let (inner, raw_config) = {
             let doc = slf.borrow(py);
-            let inner = doc.data().get_inner_data();
-            let raw_config = given.unwrap_or_else(|| inner.export_config.clone());
-            (inner.clone(), raw_config)
+            let mut inner = doc.data().get_inner_data().clone();
+            let raw_config = match given {
+                Some((raw_config, orientations)) => {
+                    inner.params.export_orientations.slots = orientations.into_iter().collect();
+                    raw_config
+                }
+                None => inner.export_config.clone(),
+            };
+            (inner, raw_config)
         };
 
         let xlsx_config = collomatique_xlsx::Config::from(&raw_config);

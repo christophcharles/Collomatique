@@ -14,8 +14,8 @@
 //! This module opens with the periodicity family, which is what the subjects
 //! need, [TimeSlot], which the incompatibilities hand out, the settings
 //! vocabulary — [Enforcement] and [Limit] — which the settings and balancing
-//! read surfaces hand out, and [Color] and [Orientation], which the export
-//! configuration hands out. The fillings of the group lists — [Filling] and
+//! read surfaces hand out, and [Color], [Orientation] and [TextOrientation],
+//! which the export configuration hands out. The fillings of the group lists — [Filling] and
 //! its two subclasses — are the first leaf values that hold python objects,
 //! and they land with the collections that hand them out, which is the rest
 //! of this module's rule.
@@ -28,6 +28,7 @@ use pyo3::types::{PyFrozenSet, PyTuple};
 
 use crate::handles::shown;
 
+use collomatique_state_colloscopes::TextOrientation as RawTextOrientation;
 use collomatique_state_colloscopes::export_config::{Color as RawColor, PageOrientation};
 use collomatique_state_colloscopes::settings::SoftParam;
 use collomatique_state_colloscopes::{NonEmptyRangeInclusive, SubjectPeriodicity};
@@ -912,6 +913,58 @@ impl Orientation {
     }
 }
 
+/// How the text of a slot's cells is laid out in the colloscope sheet
+///
+/// The same shape as [Orientation]: two class attributes,
+/// `clm.TextOrientation.VERTICAL`, one object per member. `repr` echoes the
+/// member's identifier and `str` is the french word, « Horizontal » or
+/// « Vertical ».
+#[pyclass(module = "collomatique", frozen, eq, hash, from_py_object)]
+#[derive(Clone, Copy, PartialEq, Eq, Hash)]
+pub enum TextOrientation {
+    #[pyo3(name = "HORIZONTAL")]
+    Horizontal,
+    #[pyo3(name = "VERTICAL")]
+    Vertical,
+}
+
+#[pymethods]
+impl TextOrientation {
+    fn __repr__(&self) -> &'static str {
+        match self {
+            TextOrientation::Horizontal => "TextOrientation.HORIZONTAL",
+            TextOrientation::Vertical => "TextOrientation.VERTICAL",
+        }
+    }
+
+    /// The french word for the orientation
+    fn __str__(&self) -> &'static str {
+        match self {
+            TextOrientation::Horizontal => "Horizontal",
+            TextOrientation::Vertical => "Vertical",
+        }
+    }
+}
+
+impl TextOrientation {
+    /// The python orientation for one model orientation, as a match so that a
+    /// new variant over there is a compile error here
+    pub(crate) fn from_model(orientation: RawTextOrientation) -> TextOrientation {
+        match orientation {
+            RawTextOrientation::Horizontal => TextOrientation::Horizontal,
+            RawTextOrientation::Vertical => TextOrientation::Vertical,
+        }
+    }
+
+    /// The model orientation for one python orientation
+    pub(crate) fn to_model(self) -> RawTextOrientation {
+        match self {
+            TextOrientation::Horizontal => RawTextOrientation::Horizontal,
+            TextOrientation::Vertical => RawTextOrientation::Vertical,
+        }
+    }
+}
+
 /// A color, as its red, green and blue channels
 ///
 /// A plain value a script builds and compares — the background of a sheet, the
@@ -1296,6 +1349,7 @@ pub fn register(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_class::<Limit>()?;
     m.add_class::<Color>()?;
     m.add_class::<Orientation>()?;
+    m.add_class::<TextOrientation>()?;
     m.add_class::<Filling>()?;
     m.add_class::<AutomaticGroups>()?;
     m.add_class::<PrefilledGroups>()?;

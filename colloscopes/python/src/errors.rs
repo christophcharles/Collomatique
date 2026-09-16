@@ -208,12 +208,12 @@ family_errors! {
     Settings => SettingsError, "the settings";
     Balancing => BalancingError, "the balancing options";
     Colloscope => ColloscopeError, "the colloscope";
-    // Declared although `ExportConfigUpdateError` has no variants at all today:
-    // the family is one of the sixteen the write surface mirrors, and an empty
-    // enum now is not a promise about later.
+    // One variant today, `InvalidSlotId`, and python never reaches it: a stale
+    // slot key in `slot_orientations` raises `StaleHandleError` first.
     ExportConfig => ExportConfigError, "the export configuration";
-    // Same: `AnonymizeUpdateError` is empty too -- a rename is invisible to
-    // every invariant, so nothing can refuse one.
+    // Declared although `AnonymizeUpdateError` has no variants at all: the
+    // family is one of the sixteen the write surface mirrors, and a rename is
+    // invisible to every invariant, so nothing can refuse one.
     Anonymize => AnonymizeError, "the anonymization";
 }
 

@@ -23,14 +23,18 @@ fn document(entries: &[String]) -> String {
 }
 
 fn entry_at_version(version: u32, content: &str) -> String {
+    entry_at(version, true, content)
+}
+
+fn entry_at(version: u32, needed_entry: bool, content: &str) -> String {
     format!(
-        r#"{{ "minimum_spec_version": {}, "needed_entry": true, "content": {} }}"#,
-        version, content
+        r#"{{ "minimum_spec_version": {}, "needed_entry": {}, "content": {} }}"#,
+        version, needed_entry, content
     )
 }
 
 /// An entry for a block introduced by spec 2, which is all of them but
-/// `SubjectWeekPatterns`
+/// `SubjectWeekPatterns` and `SlotExportOrientations`
 fn entry(content: &str) -> String {
     entry_at_version(2, content)
 }
@@ -485,6 +489,21 @@ fn known_block_with_non_canonical_envelope_values_is_rejected() {
     assert_eq!(
         expect_decode_error(&too_old),
         DecodeError::MismatchedSpecRequirementInEntry("SubjectWeekPatterns")
+    );
+
+    // `needed_entry` is per block too: the one block that declares `false`
+    // is invalid declaring `true`, and so is a spec-2 stamp on it.
+    const ORIENTATIONS_BLOCK: &str =
+        r#"{ "SlotExportOrientations": [ { "slot_id": 7, "orientation": "Vertical" } ] }"#;
+    let needed = document(&[entry_at(3, true, ORIENTATIONS_BLOCK)]);
+    assert_eq!(
+        expect_decode_error(&needed),
+        DecodeError::MismatchedSpecRequirementInEntry("SlotExportOrientations")
+    );
+    let spec_2 = document(&[entry_at(2, false, ORIENTATIONS_BLOCK)]);
+    assert_eq!(
+        expect_decode_error(&spec_2),
+        DecodeError::MismatchedSpecRequirementInEntry("SlotExportOrientations")
     );
 }
 
@@ -1668,6 +1687,126 @@ fn colloscope_row_on_a_subject_pattern_on_week_decodes() {
 
     let (_inner, caveats) = deserialize_data(&content).expect("Active cell should decode");
     assert!(caveats.is_empty());
+}
+
+/// A scheduling setup with one slot forcing, or not, a text orientation
+///
+/// One period of one week, one subject (id 2) with interrogations, one
+/// teacher, and one slot (id 7). `rows` is the `SlotExportOrientations`
+/// block under test, spelled out so the dangling case can point it at a
+/// slot that does not exist.
+fn slot_orientation_document(rows: &str, extra: &[String]) -> String {
+    let mut entries = vec![
+        entry(
+            r#"{ "GeneralPlanning": {
+                "first_week": null,
+                "periods": [
+                    { "id": 1, "weeks": [
+                        { "id": 20, "interrogations": true, "annotation": null }
+                    ] }
+                ]
+            } }"#,
+        ),
+        entry(&format!(
+            r#"{{ "Subjects": [ {} ] }}"#,
+            subject_with_interrogations(2, "Mathématiques")
+        )),
+        entry(
+            r#"{ "Teachers": [
+                { "id": 3, "surname": "Rogue", "firstname": "Severus", "tel": null, "email": null, "subjects": [2] }
+            ] }"#,
+        ),
+        entry(
+            r#"{ "Slots": [
+                { "subject_id": 2, "slots": [
+                    { "id": 7, "teacher_id": 3, "start": { "day": "monday", "time": "14:00" }, "extra_info": "", "week_pattern_id": null, "cost": 0 }
+                ] }
+            ] }"#,
+        ),
+        entry_at(
+            3,
+            false,
+            &format!(r#"{{ "SlotExportOrientations": {rows} }}"#),
+        ),
+    ];
+    entries.extend_from_slice(extra);
+    document(&entries)
+}
+
+#[test]
+fn slot_export_orientation_slot_must_exist() {
+    let content =
+        slot_orientation_document(r#"[ { "slot_id": 99, "orientation": "Vertical" } ]"#, &[]);
+
+    assert_eq!(
+        expect_decode_error(&content),
+        dangling("SlotExportOrientations", RowKey::Id(99), IdKind::Slot, 99)
+    );
+}
+
+#[test]
+fn slot_export_orientation_decodes_and_reserializes_identically() {
+    let content =
+        slot_orientation_document(r#"[ { "slot_id": 7, "orientation": "Vertical" } ]"#, &[]);
+
+    let (inner, caveats) = deserialize_data(&content).expect("The document should decode");
+    assert!(caveats.is_empty());
+    let forced: Vec<_> = inner
+        .params
+        .export_orientations
+        .slots
+        .iter()
+        .map(|(slot_id, orientation)| (slot_id.inner(), *orientation))
+        .collect();
+    assert_eq!(
+        forced,
+        vec![(7, collomatique_state_colloscopes::TextOrientation::Vertical)]
+    );
+
+    // The writer stamps the block's own envelope values: it is the only
+    // entry declaring 3, and it is not needed.
+    let reserialized =
+        serialize_data(gate(inner).get_inner_data()).expect("The document should be writable");
+    let value: serde_json::Value = serde_json::from_str(&reserialized).unwrap();
+    let entries = value["entries"].as_array().expect("entries is an array");
+    let spec_3: Vec<_> = entries
+        .iter()
+        .filter(|entry| entry["minimum_spec_version"] == serde_json::json!(3))
+        .map(|entry| {
+            (
+                entry["content"].get("SlotExportOrientations").is_some(),
+                entry["needed_entry"].clone(),
+            )
+        })
+        .collect();
+    assert_eq!(spec_3, vec![(true, serde_json::json!(false))]);
+
+    let (decoded_again, _caveats) =
+        deserialize_data(&reserialized).expect("Reserialized document should decode");
+    assert_eq!(
+        serialize_data(gate(decoded_again).get_inner_data()).expect("still writable"),
+        reserialized
+    );
+}
+
+#[test]
+fn slot_export_orientation_block_is_omitted_when_the_table_is_empty() {
+    let content = slot_orientation_document("[]", &[]);
+
+    let (inner, caveats) = deserialize_data(&content).expect("The document should decode");
+    assert!(caveats.is_empty());
+    assert!(inner.params.export_orientations.slots.is_empty());
+
+    let reserialized =
+        serialize_data(gate(inner).get_inner_data()).expect("The document should be writable");
+    let value: serde_json::Value = serde_json::from_str(&reserialized).unwrap();
+    assert!(
+        value["entries"]
+            .as_array()
+            .expect("entries is an array")
+            .iter()
+            .all(|entry| entry["content"].get("SlotExportOrientations").is_none())
+    );
 }
 
 #[test]

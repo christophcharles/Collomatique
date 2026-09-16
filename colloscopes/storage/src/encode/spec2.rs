@@ -20,7 +20,7 @@ use mem::ids::Id;
 
 use std::collections::BTreeSet;
 
-/// Builds the seventeen format blocks of the document — the exact values
+/// Builds the eighteen format blocks of the document — the exact values
 /// [encode] writes, which is what makes a check on them faithful
 fn build_blocks(inner: &InnerData) -> format::Blocks {
     let params = &inner.params;
@@ -42,6 +42,7 @@ fn build_blocks(inner: &InnerData) -> format::Blocks {
         colloscope: Some(build_colloscope(inner)),
         export_config: Some(build_export_config(&inner.export_config)),
         subject_week_patterns: Some(build_subject_week_patterns(params)),
+        slot_export_orientations: Some(build_slot_export_orientations(params)),
     }
 }
 
@@ -97,6 +98,11 @@ pub fn encode(inner: &InnerData) -> Result<Spec2Document, EncodeError> {
         blocks.subject_week_patterns,
         Block::SubjectWeekPatterns,
     );
+    push(
+        &mut entries,
+        blocks.slot_export_orientations,
+        Block::SlotExportOrientations,
+    );
 
     Ok(Spec2Document {
         header: super::generate_header(),
@@ -141,7 +147,7 @@ fn push<B: Default + PartialEq>(
     let content = wrap(block);
     entries.push(Spec2Entry {
         minimum_spec_version: content.name().canonical_spec_version(),
-        needed_entry: true,
+        needed_entry: content.name().canonical_needed_entry(),
         content,
     });
 }
@@ -529,6 +535,25 @@ fn build_subject_week_patterns(
     keyed(rows)
 }
 
+fn build_slot_export_orientations(
+    params: &mem::colloscope_params::Parameters,
+) -> format::slot_export_orientations::SlotExportOrientations {
+    // Sparse: a slot on the default has no row. The table iterates in id
+    // order, which is the canonical order of an unordered collection.
+    let rows: Vec<_> = params
+        .export_orientations
+        .slots
+        .iter()
+        .map(
+            |(slot_id, orientation)| format::slot_export_orientations::SlotExportOrientation {
+                slot_id: slot_id.inner(),
+                orientation: text_orientation(orientation),
+            },
+        )
+        .collect();
+    keyed(rows)
+}
+
 fn build_pairings(params: &mem::colloscope_params::Parameters) -> format::pairings::Pairings {
     keyed(
         params
@@ -698,6 +723,19 @@ fn orientation(
         }
         mem::export_config::PageOrientation::Landscape => {
             format::export_config::Orientation::Landscape
+        }
+    }
+}
+
+fn text_orientation(
+    orientation: &mem::export_orientations::TextOrientation,
+) -> format::slot_export_orientations::TextOrientation {
+    match orientation {
+        mem::export_orientations::TextOrientation::Horizontal => {
+            format::slot_export_orientations::TextOrientation::Horizontal
+        }
+        mem::export_orientations::TextOrientation::Vertical => {
+            format::slot_export_orientations::TextOrientation::Vertical
         }
     }
 }

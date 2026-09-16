@@ -301,7 +301,7 @@ pub fn gen_op(
         "slot_pairing" => gen_slot_pairing(rng, &pools, invalid),
         "balancing" => gen_balancing(rng, &pools, invalid),
         "colloscope" => gen_colloscope(rng, inner, &pools, snapshots, invalid),
-        "export_config" => gen_export_config(rng),
+        "export_config" => gen_export_config(rng, &pools, invalid),
         "global_update" => gen_global_update(rng, inner, &pools, snapshots, invalid),
         _ => unreachable!(),
     };
@@ -1180,8 +1180,28 @@ fn gen_colloscope_row(
     ColloscopeOp::SetInterrogation(*slot_id, week_id, assigned_groups)
 }
 
-fn gen_export_config(rng: &mut ChaCha8Rng) -> Op {
-    Op::ExportConfig(ExportConfigOp::Update(synth::export_config(rng)))
+fn gen_export_config(rng: &mut ChaCha8Rng, pools: &Pools, invalid: bool) -> Op {
+    if invalid {
+        // A forced orientation on a dangling slot, bounced at the precheck.
+        return Op::ExportConfig(ExportConfigOp::SetSlotOrientation(
+            unsafe { SlotId::new(dangling(rng)) },
+            Some(synth::text_orientation(rng)),
+        ));
+    }
+    let op = if pools.slot_ids.is_empty() || rng.random_bool(0.4) {
+        ExportConfigOp::Update(synth::export_config(rng))
+    } else {
+        let slot_id = pick(rng, &pools.slot_ids);
+        // Both directions of the sparse form are drawn: forcing an
+        // orientation and clearing one.
+        let new_orientation = if rng.random_bool(0.75) {
+            Some(synth::text_orientation(rng))
+        } else {
+            None
+        };
+        ExportConfigOp::SetSlotOrientation(slot_id, new_orientation)
+    };
+    Op::ExportConfig(op)
 }
 
 fn gen_global_update(

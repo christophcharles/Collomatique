@@ -33,11 +33,12 @@ retired**: it belonged to a pre-release format, and no valid file contains a blo
 declaring `minimum_spec_version: 1`. Spec numbering for this format effectively
 starts at 2.
 
-Spec 3 adds one block, `SubjectWeekPatterns` (§4.17), and changes nothing else.
-Spec-2 files stay valid spec-3 files: the block is simply absent, which means its
-default state — no subject is restricted by a week pattern. A file only carries the
-block when the feature is used (§3, *Canonical form*), so a document produced by a
-spec-3 writer that never uses it is a plain spec-2 document.
+Spec 3 adds two blocks, `SubjectWeekPatterns` (§4.17) and
+`SlotExportOrientations` (§4.18), and changes nothing else. Spec-2 files stay valid
+spec-3 files: the blocks are simply absent, which means their default state — no
+subject is restricted by a week pattern, no slot forces a text orientation. A file
+only carries a block when its feature is used (§3, *Canonical form*), so a document
+produced by a spec-3 writer that never uses them is a plain spec-2 document.
 
 ## 2. Envelope
 
@@ -79,18 +80,19 @@ Each element of `entries` is `{minimum_spec_version, needed_entry, content}`, wh
 `content` is an object with **exactly one key** — the block name — whose value is
 the block's payload.
 
-Spec 3 defines seventeen block names (§4):
+Spec 3 defines eighteen block names (§4):
 
 `GeneralPlanning`, `Subjects`, `Teachers`, `Students`, `Assignments`,
 `WeekPatterns`, `Slots`, `Incompatibilities`, `GroupLists`,
 `GroupListAssociations`, `Pairings`, `SlotPairings`, `Settings`, `Balancing`,
-`Colloscope`, `ExportConfig`, `SubjectWeekPatterns`.
+`Colloscope`, `ExportConfig`, `SubjectWeekPatterns`, `SlotExportOrientations`.
 
 Each block name has canonical envelope values, frozen with the name itself: a
-block declaring anything else is invalid. `needed_entry` is `true` for all of
-them. `minimum_spec_version` is the spec revision that introduced the block, so
-it is **2** for every block above except `SubjectWeekPatterns`, which declares
-**3**.
+block declaring anything else is invalid. `needed_entry` is `true` for every block
+except `SlotExportOrientations`, which declares `false` (§5).
+`minimum_spec_version` is the spec revision that introduced the block, so it is
+**2** for every block above except the two spec-3 blocks, `SubjectWeekPatterns`
+and `SlotExportOrientations`, which declare **3**.
 
 Rules for the block list:
 
@@ -894,6 +896,33 @@ Constraints: both ids exist; at most one row per subject (the keyed-collection
 rule). A row may name a pattern that excludes weeks already unavailable to the
 subject for another reason; that is redundant but valid.
 
+### 4.18 `SlotExportOrientations`
+
+*Introduced by spec 3; its entries declare `minimum_spec_version: 3` and
+`needed_entry: false`.*
+
+Which slots force a text orientation for their interrogation cells in the
+colloscope sheet export. Payload: keyed collection of rows, keyed by `slot_id`.
+
+**Default:** `[]` — no slot forces an orientation.
+
+```json
+[
+  { "slot_id": 8, "orientation": "Vertical" }
+]
+```
+
+`orientation` is `"Horizontal"` or `"Vertical"`.
+
+An absent row means the writer picks the orientation from the slot's subject:
+vertical when the subject allows several groups per interrogation (§4.2
+`groups_per_interrogation`), horizontal otherwise. A present row wins verbatim,
+even when it equals that default. The key set is free: a row is an override,
+whatever its value, so there is no neutral-content rule here.
+
+Constraints: `slot_id` exists; at most one row per slot (the keyed-collection
+rule).
+
 ## 5. Forward compatibility
 
 The format evolves by these rules, which a robust reader or writer can rely on:
@@ -928,17 +957,22 @@ demands the spec level of its *content*, not of the application that wrote it. A
 newer application that never uses a newer feature keeps producing files that older
 readers open cleanly.
 
-The one spec-3 block, `SubjectWeekPatterns` (§4.17), declares
-`needed_entry: true`. A spec-2 reader must therefore **refuse** a file carrying it
-rather than skip it: the block changes which weeks a subject can be interrogated
-on, so dropping it would silently misread the document.
+The spec-3 block `SubjectWeekPatterns` (§4.17) declares `needed_entry: true`. A
+spec-2 reader must therefore **refuse** a file carrying it rather than skip it: the
+block changes which weeks a subject can be interrogated on, so dropping it would
+silently misread the document.
+
+The spec-3 block `SlotExportOrientations` (§4.18) declares `needed_entry: false`. It
+is pure presentation data, so a spec-2 reader skips it and informs the user;
+rewriting the file drops it, and every slot falls back to its default orientation.
 
 ## 6. Complete example
 
 A small, internally consistent document in canonical form: one period of two weeks,
 one subject, one teacher, two students, one week pattern, one slot, one automatic
 group list, and a partially filled colloscope. `Incompatibilities`, `Pairings`,
-`SlotPairings`, `Balancing`, `ExportConfig` and `SubjectWeekPatterns` are in their
+`SlotPairings`, `Balancing`, `ExportConfig`, `SubjectWeekPatterns` and
+`SlotExportOrientations` are in their
 default state and therefore omitted — the document uses no spec-3 feature, so a
 spec-2 reader opens it cleanly.
 

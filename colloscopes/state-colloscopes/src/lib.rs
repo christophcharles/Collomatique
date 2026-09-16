@@ -28,6 +28,7 @@ pub use ids::{
     SubjectId, TeacherId, WeekId, WeekPatternId,
 };
 pub mod ops;
+pub use export_orientations::TextOrientation;
 pub use ops::{
     AnnotatedOp, AssignmentOp, BalancingOp, ColloscopeOp, ExportConfigOp, GroupListOp, IncompatOp,
     Op, PairingOp, PeriodOp, SettingsOp, SlotOp, SlotPairingOp, StudentOp, SubjectOp, TeacherOp,
@@ -43,6 +44,7 @@ pub mod colloscope_params;
 pub mod colloscopes;
 pub mod compact;
 pub mod export_config;
+pub mod export_orientations;
 pub mod group_lists;
 pub mod incompats;
 pub mod invariants;

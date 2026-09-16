@@ -11,12 +11,12 @@
 
 use collomatique_state::{AppState, traits::Manager};
 use collomatique_state_colloscopes::{
-    AssignmentOp, BalancingOp, ColloscopeOp, Data, GroupListOp, GroupListRefSite, IncompatOp,
-    NewId, NonEmptyRangeInclusive, Op, PairingOp, PeriodOp, PeriodRefSite, RefVisitor, Reference,
-    SettingsOp, SlotOp, SlotPairingOp, SlotRefSite, StudentOp, StudentRefSite, Subject,
+    AssignmentOp, BalancingOp, ColloscopeOp, Data, ExportConfigOp, GroupListOp, GroupListRefSite,
+    IncompatOp, NewId, NonEmptyRangeInclusive, Op, PairingOp, PeriodOp, PeriodRefSite, RefVisitor,
+    Reference, SettingsOp, SlotOp, SlotPairingOp, SlotRefSite, StudentOp, StudentRefSite, Subject,
     SubjectInterrogationParameters, SubjectOp, SubjectParameters, SubjectPeriodicity,
-    SubjectRefSite, TeacherOp, TeacherRefSite, WeekOp, WeekPatternOp, WeekPatternRefSite,
-    WeekRefSite,
+    SubjectRefSite, TeacherOp, TeacherRefSite, TextOrientation, WeekOp, WeekPatternOp,
+    WeekPatternRefSite, WeekRefSite,
     balancing::BalancingOptions,
     group_lists::{GroupList, GroupListFilling, GroupListParameters, PrefilledGroup},
     ids::{GroupListId, PeriodId, SlotId, StudentId, SubjectId, TeacherId, WeekId, WeekPatternId},
@@ -354,6 +354,15 @@ fn walk_covers_every_site_in_order() {
         "add per-subject balancing"
     );
 
+    // Forced export text orientation for slot2.
+    apply_none!(
+        Op::ExportConfig(ExportConfigOp::SetSlotOrientation(
+            slot2,
+            Some(TextOrientation::Vertical)
+        )),
+        "force slot2 export orientation"
+    );
+
     // --- Mirror and colloscope content ---
 
     // Assign st2 to Math on p0 → the (p0, Math) assignment row appears. Under
@@ -511,6 +520,7 @@ fn walk_covers_every_site_in_order() {
             // families: slot1 is the antecedent, slot2 the consequent (distinct sites)
             (slot1, SlotRefSite::SlotPairingRuleAntecedent(slot_pairing)),
             (slot2, SlotRefSite::SlotPairingRuleConsequent(slot_pairing)),
+            (slot2, SlotRefSite::ExportOrientationKey),
             // colloscope: only slot1 carries an interrogation row; slot2 is empty.
             (slot1, collo_int_slot_site),
         ],
@@ -618,7 +628,10 @@ fn walk_covers_every_site_in_order() {
     );
     assert_eq!(
         inner.references_to_slot(slot2),
-        vec![SlotRefSite::SlotPairingRuleConsequent(slot_pairing)],
+        vec![
+            SlotRefSite::SlotPairingRuleConsequent(slot_pairing),
+            SlotRefSite::ExportOrientationKey,
+        ],
     );
 
     assert_eq!(

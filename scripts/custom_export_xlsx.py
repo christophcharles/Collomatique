@@ -138,6 +138,15 @@ def fmt_data_cell(formats, top, bottom, left, right, background):
                        **_fill(background))
 
 
+def fmt_week_cell(formats, top, bottom, left, right, background, vertical):
+    """An interrogation cell: a body cell, written sideways when asked."""
+    if not vertical:
+        return fmt_data_cell(formats, top, bottom, left, right, background)
+    return formats.get(align="center", valign="vcenter", rotation=90,
+                       top=top, bottom=bottom, left=left, right=right,
+                       **_fill(background))
+
+
 def fmt_annotation(formats, background):
     """A week's annotation, written sideways under the grid, unruled."""
     return formats.get(rotation=90, align="center", valign="top",
@@ -179,6 +188,7 @@ class ColloscopeSettings:
     no_interrogation_color: str
     annotation_color: str | None
     extra_colors: dict
+    slot_orientations: dict         # SlotId -> TextOrientation, forced only
 
 
 @dataclasses.dataclass
@@ -229,6 +239,10 @@ def colloscope_settings(config):
             color_hex(config.annotation_color)),
         extra_colors={text: color_hex(color)
                       for text, color in config.extra_colors.items()},
+        # The keys may be handles or ids; the builder looks them up by id.
+        slot_orientations={
+            (slot.id if isinstance(slot, clm.Slot) else slot): orientation
+            for slot, orientation in config.slot_orientations.items()},
     )
 
 
@@ -644,6 +658,8 @@ def build_colloscope_sheet(worksheet, formats, doc, global_settings, settings):
             row_background = stripe if stripe_index % 2 == 0 else background
             data_fmt = fmt_data_cell(formats, top, bottom, 2, 2,
                                      row_background)
+            vertical = (text_orientation(settings, slot)
+                        == clm.TextOrientation.VERTICAL)
 
             worksheet.write(row, cols.teacher, teacher.surname, data_fmt)
             if cols.email is not None:
@@ -664,9 +680,10 @@ def build_colloscope_sheet(worksheet, formats, doc, global_settings, settings):
                          if group_list is not None else None)
                 for index, week in enumerate(entry.weeks):
                     left, right = side_borders(index, len(entry.weeks))
-                    fmt = fmt_data_cell(formats, top, bottom, left, right,
+                    fmt = fmt_week_cell(formats, top, bottom, left, right,
                                         week_background(settings, week,
-                                                        row_background))
+                                                        row_background),
+                                        vertical)
                     worksheet.write(row, entry.col_start + index,
                                     interrogation_text(doc, slot, week, names),
                                     fmt)
@@ -698,6 +715,22 @@ def build_colloscope_sheet(worksheet, formats, doc, global_settings, settings):
         worksheet.set_column(cols.extra_info, cols.extra_info, 10)
     if week_col_count:
         worksheet.set_column(cols.count, cols.count + week_col_count - 1, 5)
+
+
+def text_orientation(settings, slot):
+    """The slot's forced orientation, else its subject's default.
+
+    The default is vertical when the subject allows several groups per colle,
+    since the cell then lists several groups.
+    """
+    forced = settings.slot_orientations.get(slot.id)
+    if forced is not None:
+        return forced
+    interrogation = slot.subject.interrogation
+    if (interrogation is not None
+            and interrogation.groups_per_interrogation[1] > 1):
+        return clm.TextOrientation.VERTICAL
+    return clm.TextOrientation.HORIZONTAL
 
 
 def interrogation_text(doc, slot, week, group_names):

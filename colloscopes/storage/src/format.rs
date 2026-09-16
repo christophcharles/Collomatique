@@ -29,6 +29,7 @@ pub mod group_lists;
 pub mod incompatibilities;
 pub mod pairings;
 pub mod settings;
+pub mod slot_export_orientations;
 pub mod slot_pairings;
 pub mod slots;
 pub mod students;
@@ -66,6 +67,7 @@ pub enum Block {
     Colloscope(colloscope::Colloscope),
     ExportConfig(export_config::ExportConfig),
     SubjectWeekPatterns(subject_week_patterns::SubjectWeekPatterns),
+    SlotExportOrientations(slot_export_orientations::SlotExportOrientations),
 }
 
 /// The name of a spec-2 block, without its payload
@@ -91,11 +93,12 @@ pub enum BlockName {
     Colloscope,
     ExportConfig,
     SubjectWeekPatterns,
+    SlotExportOrientations,
 }
 
 impl BlockName {
     /// All block names in canonical order
-    pub const ALL: [BlockName; 17] = [
+    pub const ALL: [BlockName; 18] = [
         BlockName::GeneralPlanning,
         BlockName::Subjects,
         BlockName::Teachers,
@@ -113,6 +116,7 @@ impl BlockName {
         BlockName::Colloscope,
         BlockName::ExportConfig,
         BlockName::SubjectWeekPatterns,
+        BlockName::SlotExportOrientations,
     ];
 
     /// The spec level at which this block was introduced — the canonical
@@ -122,8 +126,21 @@ impl BlockName {
     /// declaring anything else, and the writer stamps exactly this.
     pub(crate) fn canonical_spec_version(self) -> u32 {
         match self {
-            BlockName::SubjectWeekPatterns => 3,
+            BlockName::SubjectWeekPatterns | BlockName::SlotExportOrientations => 3,
             _ => 2,
+        }
+    }
+
+    /// Whether a reader that does not know this block must refuse the file
+    /// — the canonical `needed_entry` of its entries (spec §2)
+    ///
+    /// Frozen with the block name itself, like the spec level. `false` only
+    /// for pure presentation data an older reader can drop without misreading
+    /// the document.
+    pub(crate) fn canonical_needed_entry(self) -> bool {
+        match self {
+            BlockName::SlotExportOrientations => false,
+            _ => true,
         }
     }
 
@@ -147,6 +164,7 @@ impl BlockName {
             BlockName::Colloscope => "Colloscope",
             BlockName::ExportConfig => "ExportConfig",
             BlockName::SubjectWeekPatterns => "SubjectWeekPatterns",
+            BlockName::SlotExportOrientations => "SlotExportOrientations",
         }
     }
 
@@ -180,6 +198,7 @@ impl Block {
             Block::Colloscope(_) => BlockName::Colloscope,
             Block::ExportConfig(_) => BlockName::ExportConfig,
             Block::SubjectWeekPatterns(_) => BlockName::SubjectWeekPatterns,
+            Block::SlotExportOrientations(_) => BlockName::SlotExportOrientations,
         }
     }
 }
@@ -212,6 +231,7 @@ pub struct Blocks {
     pub colloscope: Option<colloscope::Colloscope>,
     pub export_config: Option<export_config::ExportConfig>,
     pub subject_week_patterns: Option<subject_week_patterns::SubjectWeekPatterns>,
+    pub slot_export_orientations: Option<slot_export_orientations::SlotExportOrientations>,
 }
 
 #[cfg(test)]

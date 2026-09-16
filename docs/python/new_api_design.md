@@ -149,7 +149,8 @@ pyo3 getters clone nested structs, which would reintroduce the temporary trap
 *inside* values (`teacher_value.person.email = ...` mutating a clone). As plain
 Python objects, values get real nested mutation, `==`, `repr`, defaults and type
 hints for free. The flat immutable leaf values (`Weekday`, `TimeSlot`, `Limit`,
-the periodicity family, the two group-list fillings) stay frozen Rust pyclasses —
+`TextOrientation`, the periodicity family, the two group-list fillings) stay
+frozen Rust pyclasses —
 the clone trap only bites what nests — and a `*Data` field holds them, so the two
 kinds meet without defining anything twice. The Rust boundary extracts a
 dataclass by attribute access and validates on the way in — through a `Value`
@@ -251,7 +252,7 @@ The document exposes the data model's tables as named collections, mirroring
 | `doc.settings` | `params.settings` | global + per-student overrides |
 | `doc.balancing` | `params.balancing` | global + per-subject overrides |
 | `doc.colloscope` | `colloscope` | sparse cells, see below |
-| `doc.export_config` | `export_config` | config values |
+| `doc.export_config` | `export_config` + `params.export_orientations` | config values; `orientation_for(slot)` resolves a slot's text orientation |
 
 Conventions:
 
@@ -716,6 +717,11 @@ The downsides, stated plainly:
 - `doc.export_xlsx(path, config=None)` — `None` uses the document's export config.
   The `ExportConfig → xlsx::Config` conversion lives in the `xlsx` crate (§11.2);
   no shared crate is needed, since `xlsx` already depends on `state-colloscopes`.
+  The forced text orientations of the colloscope sheet live in
+  `params.export_orientations`, but the values carry them beside the config:
+  `ExportColloscopeConfigData.slot_orientations`, a dict of slot →
+  `TextOrientation`, the payload of `set_colloscope_config` like the rest of the
+  section. A `config` given to `export_xlsx` uses its dict for that call only.
 - MPS — the GUI's advanced-tools export, written through the model object of §10:
   `model = doc.build_colloscope_model(config)`, then `model.export_mps(path)`.
   It writes the full problem, objective included; `checker=True` writes the

@@ -755,6 +755,22 @@
           }
         ]
       }
+    },
+    {
+      "minimum_spec_version": 3,
+      "needed_entry": false,
+      "content": {
+        "SlotExportOrientations": [
+          {
+            "slot_id": 23,
+            "orientation": "Vertical"
+          },
+          {
+            "slot_id": 25,
+            "orientation": "Horizontal"
+          }
+        ]
+      }
     }
   ]
 }

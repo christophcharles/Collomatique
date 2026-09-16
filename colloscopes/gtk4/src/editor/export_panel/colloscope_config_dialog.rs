@@ -11,6 +11,176 @@ use relm4::{adw, gtk};
 use std::collections::{BTreeMap, BTreeSet};
 
 use collomatique_state_colloscopes::export_config;
+use collomatique_state_colloscopes::export_orientations::TextOrientation;
+
+// === Slot Orientation Factories ===
+
+#[derive(Debug, Clone, PartialEq)]
+struct SlotOrientationEntryData {
+    slot_id: collomatique_state_colloscopes::SlotId,
+    title: String,
+    default: TextOrientation,
+    value: Option<TextOrientation>,
+}
+
+#[derive(Debug)]
+struct SlotOrientationEntry {
+    data: SlotOrientationEntryData,
+}
+
+#[derive(Debug)]
+enum SlotOrientationInput {
+    UpdateSelected(u32),
+}
+
+#[derive(Debug)]
+enum SlotOrientationOutput {
+    Update(
+        collomatique_state_colloscopes::SlotId,
+        Option<TextOrientation>,
+    ),
+}
+
+impl SlotOrientationEntry {
+    fn generate_model(default: TextOrientation) -> gtk::StringList {
+        let default_label = match default {
+            TextOrientation::Horizontal => "Par défaut (horizontal)",
+            TextOrientation::Vertical => "Par défaut (vertical)",
+        };
+        gtk::StringList::new(&[default_label, "Horizontal", "Vertical"])
+    }
+
+    fn value_to_selected(value: Option<TextOrientation>) -> u32 {
+        match value {
+            None => 0,
+            Some(TextOrientation::Horizontal) => 1,
+            Some(TextOrientation::Vertical) => 2,
+        }
+    }
+
+    fn selected_to_value(selected: u32) -> Option<TextOrientation> {
+        match selected {
+            0 => None,
+            1 => Some(TextOrientation::Horizontal),
+            2 => Some(TextOrientation::Vertical),
+            _ => panic!("Invalid selection for slot text orientation"),
+        }
+    }
+}
+
+#[relm4::factory]
+impl FactoryComponent for SlotOrientationEntry {
+    type Init = SlotOrientationEntryData;
+    type Input = SlotOrientationInput;
+    type Output = SlotOrientationOutput;
+    type CommandOutput = ();
+    type ParentWidget = adw::PreferencesGroup;
+
+    view! {
+        #[root]
+        adw::ComboRow {
+            set_use_markup: false,
+            set_title: &self.data.title,
+            set_model: Some(&Self::generate_model(self.data.default)),
+            set_selected: Self::value_to_selected(self.data.value),
+            connect_selected_notify[sender] => move |widget| {
+                sender.input(SlotOrientationInput::UpdateSelected(widget.selected()));
+            },
+        }
+    }
+
+    fn init_model(data: Self::Init, _index: &DynamicIndex, _sender: FactorySender<Self>) -> Self {
+        Self { data }
+    }
+
+    fn init_widgets(
+        &mut self,
+        _index: &DynamicIndex,
+        root: Self::Root,
+        _returned_widget: &<Self::ParentWidget as FactoryView>::ReturnedWidget,
+        sender: FactorySender<Self>,
+    ) -> Self::Widgets {
+        let widgets = view_output!();
+        widgets
+    }
+
+    fn update(&mut self, msg: Self::Input, sender: FactorySender<Self>) {
+        match msg {
+            SlotOrientationInput::UpdateSelected(selected) => {
+                let value = Self::selected_to_value(selected);
+                if self.data.value == value {
+                    return;
+                }
+                self.data.value = value;
+                sender
+                    .output(SlotOrientationOutput::Update(self.data.slot_id, value))
+                    .unwrap();
+            }
+        }
+    }
+}
+
+#[derive(Debug)]
+struct SubjectOrientationGroupData {
+    subject_name: String,
+    slots: Vec<SlotOrientationEntryData>,
+}
+
+struct SubjectOrientationGroup {
+    subject_name: String,
+    slot_entries: FactoryVecDeque<SlotOrientationEntry>,
+}
+
+#[relm4::factory]
+impl FactoryComponent for SubjectOrientationGroup {
+    type Init = SubjectOrientationGroupData;
+    type Input = SlotOrientationOutput;
+    type Output = SlotOrientationOutput;
+    type CommandOutput = ();
+    type ParentWidget = gtk::Box;
+
+    view! {
+        #[root]
+        gtk::Box {
+            set_hexpand: true,
+            set_orientation: gtk::Orientation::Vertical,
+            #[local_ref]
+            slot_group -> adw::PreferencesGroup {
+                set_title: &format!("Orientation des colles : {}", self.subject_name),
+                set_margin_all: 5,
+                set_hexpand: true,
+            },
+        },
+    }
+
+    fn init_model(data: Self::Init, _index: &DynamicIndex, sender: FactorySender<Self>) -> Self {
+        let mut slot_entries = FactoryVecDeque::builder()
+            .launch(adw::PreferencesGroup::default())
+            .forward(sender.input_sender(), |msg| msg);
+        crate::tools::factories::refill_vec_deque(&mut slot_entries, data.slots);
+
+        Self {
+            subject_name: data.subject_name,
+            slot_entries,
+        }
+    }
+
+    fn init_widgets(
+        &mut self,
+        _index: &DynamicIndex,
+        root: Self::Root,
+        _returned_widget: &<Self::ParentWidget as FactoryView>::ReturnedWidget,
+        _sender: FactorySender<Self>,
+    ) -> Self::Widgets {
+        let slot_group = self.slot_entries.widget();
+        let widgets = view_output!();
+        widgets
+    }
+
+    fn update(&mut self, msg: Self::Input, sender: FactorySender<Self>) {
+        sender.output(msg).unwrap();
+    }
+}
 
 // === Extra Color Factory ===
 
@@ -203,11 +373,21 @@ pub struct Dialog {
     config: export_config::ColloscopeConfig,
     extra_colors_state: BTreeMap<String, (bool, export_config::Color)>,
     extra_color_entries: FactoryVecDeque<ExtraColorEntry>,
+    // Working copy, one entry per slot of the document.
+    orientation_state: BTreeMap<collomatique_state_colloscopes::SlotId, Option<TextOrientation>>,
+    subject_groups: FactoryVecDeque<SubjectOrientationGroup>,
 }
 
 #[derive(Debug)]
 pub enum DialogInput {
-    Show(export_config::ColloscopeConfig, BTreeSet<String>),
+    Show(
+        export_config::ColloscopeConfig,
+        BTreeSet<String>,
+        collomatique_state_colloscopes::subjects::Subjects,
+        collomatique_state_colloscopes::teachers::Teachers,
+        collomatique_state_colloscopes::slots::Slots,
+        collomatique_state_colloscopes::export_orientations::ExportOrientations,
+    ),
     Cancel,
     Accept,
 
@@ -226,11 +406,18 @@ pub enum DialogInput {
     UpdateAnnotationColor(export_config::Color),
     UpdateExtraColorEnabled(usize, bool),
     UpdateExtraColorColor(usize, export_config::Color),
+    UpdateSlotOrientation(
+        collomatique_state_colloscopes::SlotId,
+        Option<TextOrientation>,
+    ),
 }
 
 #[derive(Debug)]
 pub enum DialogOutput {
-    Accepted(export_config::ColloscopeConfig),
+    Accepted(
+        export_config::ColloscopeConfig,
+        BTreeMap<collomatique_state_colloscopes::SlotId, TextOrientation>,
+    ),
     /// The dialog just closed: whoever owns the window underneath should bring
     /// it back to the front, because Windows will not do it on its own.
     PresentParent,
@@ -501,6 +688,12 @@ impl SimpleComponent for Dialog {
                             #[watch]
                             set_visible: !model.extra_colors_state.is_empty(),
                         },
+
+                        #[local_ref]
+                        subject_groups_widget -> gtk::Box {
+                            set_orientation: gtk::Orientation::Vertical,
+                            set_spacing: 10,
+                        },
                     },
                 },
             }
@@ -523,6 +716,14 @@ impl SimpleComponent for Dialog {
                 }
             });
 
+        let subject_groups = FactoryVecDeque::builder()
+            .launch(gtk::Box::default())
+            .forward(sender.input_sender(), |msg| match msg {
+                SlotOrientationOutput::Update(slot_id, value) => {
+                    DialogInput::UpdateSlotOrientation(slot_id, value)
+                }
+            });
+
         let model = Dialog {
             hidden: true,
             move_front: false,
@@ -530,9 +731,12 @@ impl SimpleComponent for Dialog {
             config: export_config::ColloscopeConfig::default(),
             extra_colors_state: BTreeMap::new(),
             extra_color_entries,
+            orientation_state: BTreeMap::new(),
+            subject_groups,
         };
 
         let extra_color_entries_widget = model.extra_color_entries.widget();
+        let subject_groups_widget = model.subject_groups.widget();
         let widgets = view_output!();
 
         ComponentParts { model, widgets }
@@ -542,7 +746,14 @@ impl SimpleComponent for Dialog {
         self.should_redraw = false;
         self.move_front = false;
         match msg {
-            DialogInput::Show(config, annotations) => {
+            DialogInput::Show(
+                config,
+                annotations,
+                subjects,
+                teachers,
+                slots,
+                export_orientations,
+            ) => {
                 self.config = config;
                 self.hidden = false;
                 self.move_front = true;
@@ -597,6 +808,38 @@ impl SimpleComponent for Dialog {
                     entries.into_iter(),
                     ExtraColorInput::UpdateData,
                 );
+
+                self.orientation_state = slots
+                    .all_slots()
+                    .map(|(slot_id, _slot)| (*slot_id, export_orientations.forced(*slot_id)))
+                    .collect();
+
+                // A subject capped at one group still lists its slots: the
+                // user may force vertical.
+                let groups: Vec<SubjectOrientationGroupData> = subjects
+                    .ordered_subject_list
+                    .iter()
+                    .filter_map(|(subject_id, subject)| {
+                        let default = TextOrientation::default_for_subject(subject);
+                        let subject_slots = slots
+                            .slots_for_subject(subject_id)?
+                            .map(|(slot_id, _slot)| SlotOrientationEntryData {
+                                slot_id: *slot_id,
+                                title: collomatique_ui_text::rendering::render_slot_in_subject(
+                                    &teachers, &slots, *slot_id,
+                                )
+                                .expect("the slot comes from the document being displayed"),
+                                default,
+                                value: export_orientations.forced(*slot_id),
+                            })
+                            .collect();
+                        Some(SubjectOrientationGroupData {
+                            subject_name: subject.parameters.name.clone(),
+                            slots: subject_slots,
+                        })
+                    })
+                    .collect();
+                crate::tools::factories::refill_vec_deque(&mut self.subject_groups, groups);
             }
             DialogInput::Cancel => {
                 if !self.hidden {
@@ -615,10 +858,18 @@ impl SimpleComponent for Dialog {
                         .filter(|(_, (enabled, _))| *enabled)
                         .map(|(annotation, (_, color))| (annotation.clone(), color.clone()))
                         .collect();
+                    let forced: BTreeMap<_, _> = self
+                        .orientation_state
+                        .iter()
+                        .filter_map(|(slot_id, value)| value.map(|o| (*slot_id, o)))
+                        .collect();
                     sender
-                        .output(DialogOutput::Accepted(self.config.clone()))
+                        .output(DialogOutput::Accepted(self.config.clone(), forced))
                         .unwrap();
                 }
+            }
+            DialogInput::UpdateSlotOrientation(slot_id, value) => {
+                self.orientation_state.insert(slot_id, value);
             }
             DialogInput::UpdateSheetName(new_name) => {
                 if self.config.sheet_name == new_name {

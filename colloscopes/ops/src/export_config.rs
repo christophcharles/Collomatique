@@ -1,5 +1,9 @@
 use super::*;
 
+use std::collections::BTreeMap;
+
+use collomatique_state_colloscopes::{SlotId, TextOrientation};
+
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub enum ExportConfigUpdateOp {
     UpdateGlobalConfig(collomatique_state_colloscopes::export_config::GlobalConfig),
@@ -8,7 +12,13 @@ pub enum ExportConfigUpdateOp {
     UpdatePrefilledGroupsEnabled(bool),
     UpdateAutomaticGroupsEnabled(bool),
     UpdatePerGroupListEnabled(bool),
-    UpdateColloscopeConfig(collomatique_state_colloscopes::export_config::ColloscopeConfig),
+    /// The colloscope sheet: its configuration, and the full set of slots
+    /// forcing a text orientation (a slot absent from the map follows its
+    /// subject's default). One history entry for both.
+    UpdateColloscopeConfig(
+        collomatique_state_colloscopes::export_config::ColloscopeConfig,
+        BTreeMap<SlotId, TextOrientation>,
+    ),
     UpdateAllGroupsConfig(collomatique_state_colloscopes::export_config::PerStudentGroupsConfig),
     UpdatePrefilledGroupsConfig(
         collomatique_state_colloscopes::export_config::PerStudentGroupsConfig,
@@ -20,7 +30,10 @@ pub enum ExportConfigUpdateOp {
 }
 
 #[derive(Clone, Debug, Error, Serialize, Deserialize, PartialEq, Eq)]
-pub enum ExportConfigUpdateError {}
+pub enum ExportConfigUpdateError {
+    #[error("Slot id ({0:?}) is invalid")]
+    InvalidSlotId(SlotId),
+}
 
 impl ExportConfigUpdateOp {
     pub(crate) fn apply_to_session<
@@ -30,6 +43,24 @@ impl ExportConfigUpdateOp {
         session: &mut CascadeSession<T>,
     ) -> Result<(), ExportConfigUpdateError> {
         use collomatique_state_colloscopes::ExportConfigOp;
+
+        // Ops-level address check, like the balancing one: it decides whether
+        // there is an op to issue at all. It runs before anything is issued,
+        // so a refused op leaves the session untouched.
+        if let Self::UpdateColloscopeConfig(_, forced) = self {
+            for slot_id in forced.keys() {
+                if session
+                    .get_data()
+                    .get_inner_data()
+                    .params
+                    .slots
+                    .find_slot(*slot_id)
+                    .is_none()
+                {
+                    return Err(ExportConfigUpdateError::InvalidSlotId(*slot_id));
+                }
+            }
+        }
 
         // The eleven variants are the user-facing granularity (each carries its
         // own history description); the elementary op is one whole-struct
@@ -47,7 +78,7 @@ impl ExportConfigUpdateOp {
             Self::UpdatePrefilledGroupsEnabled(v) => new_config.prefilled_groups_enabled = *v,
             Self::UpdateAutomaticGroupsEnabled(v) => new_config.automatic_groups_enabled = *v,
             Self::UpdatePerGroupListEnabled(v) => new_config.per_group_list_enabled = *v,
-            Self::UpdateColloscopeConfig(v) => new_config.colloscope_config = v.clone(),
+            Self::UpdateColloscopeConfig(v, _) => new_config.colloscope_config = v.clone(),
             Self::UpdateAllGroupsConfig(v) => new_config.all_groups_config = v.clone(),
             Self::UpdatePrefilledGroupsConfig(v) => new_config.prefilled_groups_config = v.clone(),
             Self::UpdateAutomaticGroupsConfig(v) => new_config.automatic_groups_config = v.clone(),
@@ -65,6 +96,43 @@ impl ExportConfigUpdateOp {
             )
             .expect("ExportConfigOp::Update should never fail");
         assert!(result.is_none());
+
+        if let Self::UpdateColloscopeConfig(_, forced) = self {
+            // The map is the desired table; issue one elementary op per row
+            // that differs from what the session holds. Read on the session:
+            // in a composite, the table to diff is the one the previous ops
+            // left behind.
+            let current = &session
+                .get_data()
+                .get_inner_data()
+                .params
+                .export_orientations
+                .slots;
+            let mut changes: Vec<(SlotId, Option<TextOrientation>)> = current
+                .keys()
+                .filter(|slot_id| !forced.contains_key(slot_id))
+                .map(|slot_id| (slot_id, None))
+                .collect();
+            changes.extend(
+                forced
+                    .iter()
+                    .filter(|(slot_id, orientation)| current.get(slot_id) != Some(orientation))
+                    .map(|(slot_id, orientation)| (*slot_id, Some(*orientation))),
+            );
+
+            for (slot_id, orientation) in changes {
+                let result = session
+                    .apply(
+                        collomatique_state_colloscopes::Op::ExportConfig(
+                            ExportConfigOp::SetSlotOrientation(slot_id, orientation),
+                        ),
+                        self.get_desc(),
+                    )
+                    .expect("SetSlotOrientation on a live slot should never fail");
+                assert!(result.is_none());
+            }
+        }
+
         Ok(())
     }
 
@@ -90,7 +158,7 @@ impl ExportConfigUpdateOp {
                 ExportConfigUpdateOp::UpdatePerGroupListEnabled(_) => {
                     "Mettre à jour l'activation de l'export de la liste par groupe".into()
                 }
-                ExportConfigUpdateOp::UpdateColloscopeConfig(_) => {
+                ExportConfigUpdateOp::UpdateColloscopeConfig(_, _) => {
                     "Mettre à jour la configuration d'export du colloscope".into()
                 }
                 ExportConfigUpdateOp::UpdateAllGroupsConfig(_) => {
@@ -116,14 +184,24 @@ mod tests {
     //! read-patch-write over one struct: a document with nothing in it says
     //! everything these tests have to say, and the frozen hogwarts base
     //! (`tests/fixtures/`) would only add noise.
+    //!
+    //! The forced orientations are the exception: they name slots. Their tests
+    //! build a small document with one subject, one teacher and two slots.
 
     use super::*;
+    use crate::test_utils::fixes;
     use collomatique_state::AppState;
     use collomatique_state::traits::Manager;
     use collomatique_state_colloscopes::export_config::{
-        Color, ExportConfig, GlobalConfig, PageOrientation, PerGroupListConfig,
+        ColloscopeConfig, Color, ExportConfig, GlobalConfig, PageOrientation, PerGroupListConfig,
         PerStudentGroupsConfig,
     };
+    use collomatique_state_colloscopes::{
+        Fix, NewId, NonEmptyRangeInclusive, PersonWithContact, SubjectInterrogationParameters,
+        SubjectPeriodicity, subjects::SubjectParameters, teachers::Teacher,
+    };
+    use std::collections::BTreeSet;
+    use std::num::NonZeroU32;
 
     fn empty_document() -> CascadeSession<AppState<Data, Desc>> {
         CascadeSession::new(AppState::new(Data::default()))
@@ -221,7 +299,10 @@ mod tests {
                 },
             ),
             (
-                ExportConfigUpdateOp::UpdateColloscopeConfig(colloscope_config.clone()),
+                ExportConfigUpdateOp::UpdateColloscopeConfig(
+                    colloscope_config.clone(),
+                    BTreeMap::new(),
+                ),
                 ExportConfig {
                     colloscope_config: colloscope_config.clone(),
                     ..base.clone()
@@ -292,6 +373,232 @@ mod tests {
                 all_groups_enabled: !base.all_groups_enabled,
                 ..base
             },
+        );
+    }
+
+    /// Applies a user-facing op to `state` through the ops path, as its own
+    /// history entry, and returns the id it created, if any.
+    fn apply_op(state: &mut AppState<Data, Desc>, op: UpdateOp) -> Option<NewId> {
+        op.apply(state)
+            .unwrap_or_else(|e| panic!("{op:?} should land, got {e:?}"))
+    }
+
+    /// One subject (one or two groups per interrogation), one teacher of that
+    /// subject and two slots, `a` and `b`.
+    fn two_slots() -> (AppState<Data, Desc>, SlotId, SlotId) {
+        let mut state = AppState::new(Data::default());
+
+        let Some(NewId::SubjectId(subject_id)) = apply_op(
+            &mut state,
+            UpdateOp::Subjects(SubjectsUpdateOp::AddNewSubject(
+                SubjectParameters {
+                    name: "Potions".into(),
+                    interrogation_parameters: Some(SubjectInterrogationParameters {
+                        students_per_group: NonEmptyRangeInclusive::new(
+                            NonZeroU32::new(2).unwrap()..=NonZeroU32::new(3).unwrap(),
+                        )
+                        .expect("statically non-empty"),
+                        groups_per_interrogation: NonEmptyRangeInclusive::new(
+                            NonZeroU32::new(1).unwrap()..=NonZeroU32::new(2).unwrap(),
+                        )
+                        .expect("statically non-empty"),
+                        duration: collomatique_time::NonZeroMinutes::new(60).unwrap(),
+                        take_duration_into_account: true,
+                        periodicity: SubjectPeriodicity::ExactlyPeriodic {
+                            periodicity_in_weeks: NonZeroU32::new(2).unwrap(),
+                        },
+                    }),
+                },
+                None,
+            )),
+        ) else {
+            panic!("adding a subject should return a subject id");
+        };
+
+        let Some(NewId::TeacherId(teacher_id)) = apply_op(
+            &mut state,
+            UpdateOp::Teachers(TeachersUpdateOp::AddNewTeacher(Teacher {
+                desc: PersonWithContact {
+                    surname: "Rogue".into(),
+                    firstname: "Séverus".into(),
+                    tel: None,
+                    email: None,
+                },
+                subjects: BTreeSet::from([subject_id]),
+            })),
+        ) else {
+            panic!("adding a teacher should return a teacher id");
+        };
+
+        let mut add_slot = |hour: u32| {
+            let slot = collomatique_state_colloscopes::slots::Slot {
+                subject_id,
+                teacher_id,
+                start_time: collomatique_time::SlotStart {
+                    weekday: collomatique_time::Weekday(chrono::Weekday::Mon),
+                    start_time: collomatique_time::WholeMinuteTime::new(
+                        chrono::NaiveTime::from_hms_opt(hour, 0, 0)
+                            .expect("a whole hour is a time"),
+                    )
+                    .expect("a whole hour is a whole minute"),
+                },
+                extra_info: String::new(),
+                week_pattern: None,
+                cost: 0,
+            };
+            let Some(NewId::SlotId(slot_id)) = apply_op(
+                &mut state,
+                UpdateOp::Slots(SlotsUpdateOp::AddNewSlot(subject_id, slot)),
+            ) else {
+                panic!("adding a slot should return a slot id");
+            };
+            slot_id
+        };
+        let a = add_slot(14);
+        let b = add_slot(16);
+
+        (state, a, b)
+    }
+
+    fn forced_of<T: Manager<Data = Data, Desc = Desc>>(
+        state: &T,
+    ) -> BTreeMap<SlotId, TextOrientation> {
+        state
+            .get_data()
+            .get_inner_data()
+            .params
+            .export_orientations
+            .slots
+            .iter()
+            .map(|(id, orientation)| (id, *orientation))
+            .collect()
+    }
+
+    fn update_colloscope(forced: BTreeMap<SlotId, TextOrientation>) -> UpdateOp {
+        UpdateOp::ExportConfig(ExportConfigUpdateOp::UpdateColloscopeConfig(
+            ColloscopeConfig::default(),
+            forced,
+        ))
+    }
+
+    /// The map is the whole table afterwards: rows it leaves out are dropped,
+    /// rows it names are written. And all of it is one history entry, so one
+    /// undo takes back the whole map.
+    #[test]
+    fn update_colloscope_config_installs_the_forced_map_in_one_history_entry() {
+        let (mut state, a, b) = two_slots();
+
+        let first = BTreeMap::from([
+            (a, TextOrientation::Horizontal),
+            (b, TextOrientation::Vertical),
+        ]);
+        let op = ExportConfigUpdateOp::UpdateColloscopeConfig(
+            ColloscopeConfig::default(),
+            first.clone(),
+        );
+        let mut session = CascadeSession::new(state);
+        op.apply_to_session(&mut session)
+            .expect("both slots are live");
+        let (new_state, warnings) = session.commit(op.get_desc());
+        state = new_state;
+        assert!(warnings.is_empty(), "nothing to repair: {warnings:?}");
+        assert_eq!(forced_of(&state), first);
+
+        let second = BTreeMap::from([(b, TextOrientation::Vertical)]);
+        apply_op(&mut state, update_colloscope(second.clone()));
+        assert_eq!(forced_of(&state), second);
+
+        state.undo().expect("the second update is in the history");
+        assert_eq!(forced_of(&state), first);
+        state.undo().expect("the first update is in the history");
+        assert_eq!(
+            forced_of(&state),
+            BTreeMap::new(),
+            "one undo should take back both rows of the first map"
+        );
+    }
+
+    /// When the map already matches the table, only the struct update is
+    /// issued: the history entry holds one op.
+    #[test]
+    fn update_colloscope_config_with_an_unchanged_map_issues_no_slot_op() {
+        let (mut state, a, b) = two_slots();
+        let forced = BTreeMap::from([
+            (a, TextOrientation::Horizontal),
+            (b, TextOrientation::Vertical),
+        ]);
+
+        apply_op(&mut state, update_colloscope(forced.clone()));
+        apply_op(&mut state, update_colloscope(forced.clone()));
+
+        let undone = state.undo().expect("the second update is in the history");
+        assert_eq!(
+            undone.inner().len(),
+            1,
+            "an unchanged map should add no slot op to the struct update"
+        );
+        assert_eq!(forced_of(&state), forced);
+    }
+
+    /// A slot id that is not live is refused before anything is issued: the
+    /// config and the table stay as they were.
+    #[test]
+    fn update_colloscope_config_refuses_a_dead_slot() {
+        let (mut state, a, b) = two_slots();
+        apply_op(&mut state, UpdateOp::Slots(SlotsUpdateOp::DeleteSlot(b)));
+        let before = state.get_data().clone();
+
+        let op = ExportConfigUpdateOp::UpdateColloscopeConfig(
+            ColloscopeConfig {
+                sheet_name: "Colles".into(),
+                ..Default::default()
+            },
+            BTreeMap::from([
+                (a, TextOrientation::Horizontal),
+                (b, TextOrientation::Vertical),
+            ]),
+        );
+        let mut session = CascadeSession::new(state);
+        assert_eq!(
+            op.apply_to_session(&mut session),
+            Err(ExportConfigUpdateError::InvalidSlotId(b)),
+        );
+        let state = session.cancel();
+
+        assert_eq!(state.get_data(), &before);
+    }
+
+    /// Deleting a slot drops its forced orientation, and the warning says so.
+    #[test]
+    fn deleting_a_slot_clears_its_forced_orientation() {
+        let (mut state, a, b) = two_slots();
+        apply_op(
+            &mut state,
+            update_colloscope(BTreeMap::from([
+                (a, TextOrientation::Horizontal),
+                (b, TextOrientation::Vertical),
+            ])),
+        );
+        let before = state.clone();
+
+        let op = SlotsUpdateOp::DeleteSlot(a);
+        let mut session = CascadeSession::new(state);
+        op.apply_to_session(&mut session).expect("the slot is live");
+        let (state, warnings) = session.commit(op.get_desc());
+
+        assert_eq!(
+            fixes(&warnings),
+            vec![Fix::ClearSlotExportOrientation { slot: a }]
+        );
+        assert_eq!(
+            warnings[0]
+                .text(before.get_data())
+                .expect("the slot is live in the pre-state"),
+            "L'orientation d'export du créneau Séverus Rogue - Lundi 14h00 (Potions) prendra la valeur par défaut",
+        );
+        assert_eq!(
+            forced_of(&state),
+            BTreeMap::from([(b, TextOrientation::Vertical)])
         );
     }
 }

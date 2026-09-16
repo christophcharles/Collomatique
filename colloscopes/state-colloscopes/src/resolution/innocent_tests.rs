@@ -49,6 +49,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use collomatique_state::{ApplyError, Fixable, InMemoryData, apply_cascade};
 
 use crate::balancing::BalancingOptions;
+use crate::export_orientations::TextOrientation;
 use crate::group_lists::{GroupList, GroupListFilling, GroupListParameters, PrefilledGroup};
 use crate::ids::{
     GroupListId, IncompatId, NewId, PairingRuleId, PeriodId, SlotId, SlotPairingRuleId, StudentId,
@@ -57,9 +58,9 @@ use crate::ids::{
 use crate::incompats::Incompatibility;
 use crate::invariants::{Convergence, FixableInvariant};
 use crate::ops::{
-    AnnotatedOp, AssignmentOp, BalancingOp, ColloscopeOp, GroupListOp, IncompatOp, Op, PairingOp,
-    PeriodOp, SettingsOp, SlotOp, SlotPairingOp, StudentOp, SubjectOp, TeacherOp, WeekOp,
-    WeekPatternOp,
+    AnnotatedOp, AssignmentOp, BalancingOp, ColloscopeOp, ExportConfigOp, GroupListOp, IncompatOp,
+    Op, PairingOp, PeriodOp, SettingsOp, SlotOp, SlotPairingOp, StudentOp, SubjectOp, TeacherOp,
+    WeekOp, WeekPatternOp,
 };
 use crate::pairings::{PairingRule, RulePart};
 use crate::refs::{
@@ -301,7 +302,8 @@ pub(super) struct ValidDocument {
     pub(super) other_teacher: TeacherId,
     /// Excludes `other_week`; worn by `slot` and by `incompat`.
     pub(super) week_pattern: WeekPatternId,
-    /// Wears `week_pattern`, and carries the colloscope cell on `week`.
+    /// Wears `week_pattern`, carries the colloscope cell on `week`, and forces
+    /// its export text orientation.
     pub(super) slot: SlotId,
     /// Same subject as `slot` (the slot pairing rule demands it), no pattern.
     pub(super) other_slot: SlotId,
@@ -804,6 +806,14 @@ pub(super) fn build_valid_document() -> (Data, ValidDocument) {
             }),
         )),
         "setting the per-subject balancing override",
+    );
+    apply(
+        &mut data,
+        Op::ExportConfig(ExportConfigOp::SetSlotOrientation(
+            slot,
+            Some(TextOrientation::Vertical),
+        )),
+        "forcing the export orientation of the slot",
     );
 
     // The dead ids, created last so that nothing above can reference them, and
@@ -1586,6 +1596,38 @@ fn balancing_subject_key_arm_spares_an_override_on_a_live_subject() {
             site: SubjectRefSite::BalancingSubjectKey,
         }),
         "the only live override is on a live subject, so the arm has no entry to drop",
+    );
+}
+
+/// `SlotRefSite::ExportOrientationKey` — a pure key site, the slot twin of
+/// `BalancingSubjectKey`.
+///
+/// The corruption adds a forced orientation for the dead slot beside the
+/// fixture's live one. An arm that asked "are there any forced orientations at
+/// all" would find one and emit `SetSlotOrientation(dead_slot, None)`, a
+/// perfect no-op — and the engine answers a no-op fix with a panic.
+///
+/// **Exactly one break**: no `Convergence` predicate mentions
+/// `export_orientations`.
+#[test]
+fn export_orientation_key_arm_spares_an_override_on_a_live_slot() {
+    let (valid, doc) = build_valid_document();
+
+    let mut corrupt = valid.get_inner_data().clone();
+    corrupt
+        .params
+        .export_orientations
+        .slots
+        .insert(doc.dead_slot, TextOrientation::Horizontal);
+
+    assert_arm_finds_nothing(
+        &valid,
+        &corrupt,
+        FixableInvariant::DanglingFk(Reference::Slot {
+            target: doc.dead_slot,
+            site: SlotRefSite::ExportOrientationKey,
+        }),
+        "the only live forced orientation is on a live slot, so the arm has no row to drop",
     );
 }
 

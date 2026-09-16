@@ -427,6 +427,14 @@ single_site! {
 }
 
 single_site! {
+    /// A forced export text orientation entry
+    ///
+    /// The key of a forced orientation row of the colloscope sheet export: the
+    /// slot the orientation applies to.
+    ExportOrientationOverride, one slot: Slot;
+}
+
+single_site! {
     /// A week a week pattern's exception set names
     ///
     /// The `pattern.excluded_weeks` reads of the document are the same edges
@@ -796,6 +804,14 @@ pub(crate) fn slot_sites(
                 }
                 .init(),
             ),
+            SlotRefSite::ExportOrientationKey => build(
+                py,
+                ExportOrientationOverride {
+                    doc: doc.clone_ref(py),
+                    slot: target,
+                }
+                .init(),
+            ),
         })
         .collect()
 }
@@ -937,6 +953,7 @@ pub fn register(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_class::<SlotPairingRuleConsequent>()?;
     m.add_class::<SettingsOverride>()?;
     m.add_class::<BalancingOverride>()?;
+    m.add_class::<ExportOrientationOverride>()?;
     m.add_class::<WeekPatternExcludedWeek>()?;
     m.add_class::<GroupListPrefilledStudent>()?;
     m.add_class::<GroupListExcludedStudent>()?;

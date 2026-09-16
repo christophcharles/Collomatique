@@ -55,7 +55,8 @@
 //!    acting; otherwise it destroys a perfectly valid reference. The criterion:
 //!    an arm needs an explicit identity test **exactly when the target id does
 //!    not appear in the op its fix translates to**. `SetRow`, `SetSubject`,
-//!    `SetStudent`, `SetInterrogation`, `SetGroupList` and `AssignToSubject`
+//!    `SetStudent`, `SetSlotOrientation`, `SetInterrogation`, `SetGroupList`
+//!    and `AssignToSubject`
 //!    carry the target inside the op *when the target is the coordinate the op
 //!    names* — and only then: a wrong target is then not expressible and a
 //!    plain lookup is the whole test. `Remove(row)` and `Update(row, rebuilt)`
@@ -116,10 +117,10 @@ use crate::ids::{
 use crate::incompats::Incompatibility;
 use crate::invariants::{Convergence, FixableInvariant};
 use crate::ops::{
-    AnnotatedAssignmentOp, AnnotatedBalancingOp, AnnotatedColloscopeOp, AnnotatedGroupListOp,
-    AnnotatedIncompatOp, AnnotatedOp, AnnotatedPairingOp, AnnotatedSettingsOp, AnnotatedSlotOp,
-    AnnotatedSlotPairingOp, AnnotatedStudentOp, AnnotatedSubjectOp, AnnotatedTeacherOp,
-    AnnotatedWeekOp, AnnotatedWeekPatternOp,
+    AnnotatedAssignmentOp, AnnotatedBalancingOp, AnnotatedColloscopeOp, AnnotatedExportConfigOp,
+    AnnotatedGroupListOp, AnnotatedIncompatOp, AnnotatedOp, AnnotatedPairingOp,
+    AnnotatedSettingsOp, AnnotatedSlotOp, AnnotatedSlotPairingOp, AnnotatedStudentOp,
+    AnnotatedSubjectOp, AnnotatedTeacherOp, AnnotatedWeekOp, AnnotatedWeekPatternOp,
 };
 use crate::pairings::PairingRule;
 use crate::refs::{
@@ -229,6 +230,9 @@ pub enum Fix {
     /// A subject loses its own balancing options and falls back to the global
     /// ones.
     ClearSubjectBalancing { subject: SubjectId },
+    /// A slot loses its forced export text orientation and falls back to its
+    /// subject's default.
+    ClearSlotExportOrientation { slot: SlotId },
     /// A student leaves the prefilled groups of a group list.
     RemoveStudentFromGroupListPrefill {
         group_list: GroupListId,
@@ -329,6 +333,9 @@ impl FixOp for Fix {
             Fix::DeletePairingRule { rule } => AnnotatedPairingOp::Remove(*rule).into(),
             Fix::ClearSubjectBalancing { subject } => {
                 AnnotatedBalancingOp::SetSubject(*subject, None).into()
+            }
+            Fix::ClearSlotExportOrientation { slot } => {
+                AnnotatedExportConfigOp::SetSlotOrientation(*slot, None).into()
             }
             Fix::RemoveStudentFromGroupListPrefill {
                 group_list,
@@ -807,6 +814,13 @@ impl Data {
                     return None;
                 }
                 Some(Fix::ClearInterrogationCell { slot, week })
+            }
+            SlotRefSite::ExportOrientationKey => {
+                if !params.export_orientations.slots.contains(&slot) {
+                    return None;
+                }
+                // The slot falls back to its subject's default orientation.
+                Some(Fix::ClearSlotExportOrientation { slot })
             }
         }
     }

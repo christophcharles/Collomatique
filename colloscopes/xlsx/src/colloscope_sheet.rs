@@ -2,8 +2,8 @@ use std::collections::{BTreeMap, HashMap, HashSet};
 
 use rust_xlsxwriter::{Url, Worksheet};
 
-use collomatique_state_colloscopes::InnerData;
 use collomatique_state_colloscopes::ids::{GroupListId, PeriodId};
+use collomatique_state_colloscopes::{InnerData, TextOrientation};
 
 use crate::Error;
 use crate::format_slot_time;
@@ -310,6 +310,8 @@ pub fn build(
 
             let (top_b, bot_b) = vertical_borders(slot_idx, slot_count);
             let row_bg = if stripe_index % 2 == 0 { stripe } else { bg };
+            let vertical =
+                params.export_orientations.resolved(*slot_id, subject) == TextOrientation::Vertical;
 
             let slot_time = format_slot_time(day, start_time);
 
@@ -348,6 +350,7 @@ pub fn build(
                         left_b,
                         right_b,
                         week_bg(pl.period_id, w, row_bg),
+                        vertical,
                     );
 
                     // Sparse colloscope surface: translate the positional week

@@ -42,11 +42,11 @@
 
 use collomatique_state::{AppState, CascadeReceipt, InMemoryData, apply_cascade, traits::Manager};
 use collomatique_state_colloscopes::{
-    AssignmentOp, BalancingOp, ColloscopeOp, Convergence, Data, Error, Fix, FixableInvariant,
-    GroupListOp, IncompatOp, NewId, NonEmptyRangeInclusive, Op, PairingOp, PeriodOp, Reference,
-    SettingsOp, SlotOp, SlotPairingOp, StudentOp, StudentRefSite, Subject,
+    AssignmentOp, BalancingOp, ColloscopeOp, Convergence, Data, Error, ExportConfigOp, Fix,
+    FixableInvariant, GroupListOp, IncompatOp, NewId, NonEmptyRangeInclusive, Op, PairingOp,
+    PeriodOp, Reference, SettingsOp, SlotOp, SlotPairingOp, StudentOp, StudentRefSite, Subject,
     SubjectInterrogationParameters, SubjectOp, SubjectParameters, SubjectPeriodicity,
-    SubjectRefSite, TeacherOp, TeacherRefSite, WeekOp, WeekPatternOp,
+    SubjectRefSite, TeacherOp, TeacherRefSite, TextOrientation, WeekOp, WeekPatternOp,
     balancing::BalancingOptions,
     group_lists::{GroupList, GroupListFilling, GroupListParameters, PrefilledGroup},
     ids::{
@@ -2472,6 +2472,93 @@ fn fixture_7_turning_interrogations_off_takes_the_pairing_rules_with_it() {
     assert!(
         inner.params.pairings.pairing_rule_map.get(&rule).is_none(),
         "the rule naming the subject is gone"
+    );
+}
+
+/// Fixture `8` — removing a slot that forces an export text orientation takes
+/// the forced row with it, and the slot beside it keeps its own.
+///
+/// The document holds nothing else that names the slot, so exactly one fix
+/// lands.
+#[test]
+fn fixture_8_removing_a_slot_clears_its_forced_export_orientation() {
+    let mut app = AppState::<Data, String>::new(Data::new());
+
+    let subject: SubjectId = apply_new!(
+        app,
+        Op::Subject(SubjectOp::AddAfter(
+            None,
+            interrogation_subject("Maths", BTreeSet::new())
+        )),
+        NewId::SubjectId,
+        "adding the subject"
+    );
+    let teacher: TeacherId = apply_new!(
+        app,
+        Op::Teacher(TeacherOp::Add(Teacher {
+            desc: Default::default(),
+            subjects: BTreeSet::from([subject]),
+        })),
+        NewId::TeacherId,
+        "adding the teacher"
+    );
+    let slot: SlotId = apply_new!(
+        app,
+        Op::Slot(SlotOp::AddAfter(None, make_slot(subject, teacher, None, 8))),
+        NewId::SlotId,
+        "adding the slot to remove"
+    );
+    let other_slot: SlotId = apply_new!(
+        app,
+        Op::Slot(SlotOp::AddAfter(
+            Some(slot),
+            make_slot(subject, teacher, None, 10)
+        )),
+        NewId::SlotId,
+        "adding the bystander slot"
+    );
+    apply_ok(
+        &mut app,
+        Op::ExportConfig(ExportConfigOp::SetSlotOrientation(
+            slot,
+            Some(TextOrientation::Vertical),
+        )),
+        "forcing the orientation of the slot to remove",
+    );
+    apply_ok(
+        &mut app,
+        Op::ExportConfig(ExportConfigOp::SetSlotOrientation(
+            other_slot,
+            Some(TextOrientation::Horizontal),
+        )),
+        "forcing the orientation of the bystander slot",
+    );
+
+    let mut data = app.get_data().clone();
+    let (target, _new_info) = data.annotate(Op::Slot(SlotOp::Remove(slot)));
+
+    let receipt = apply_cascade(&mut data, target).expect("the cascade clears the forced row");
+
+    assert_same_fixes(
+        &landed_fixes(&receipt),
+        &[Fix::ClearSlotExportOrientation { slot }],
+    );
+
+    assert_clean(&data);
+    let inner = data.get_inner_data();
+    assert!(
+        inner.params.slots.find_slot(slot).is_none(),
+        "the target landed: the slot is gone"
+    );
+    assert_eq!(
+        inner.params.export_orientations.forced(slot),
+        None,
+        "the forced row of the removed slot is gone"
+    );
+    assert_eq!(
+        inner.params.export_orientations.forced(other_slot),
+        Some(TextOrientation::Horizontal),
+        "the bystander keeps its forced orientation"
     );
 }
 

@@ -144,6 +144,11 @@ pub fn visit_ids(blocks: &Blocks, f: &mut impl FnMut(u64)) {
             f(row.week_pattern_id);
         }
     }
+    if let Some(block) = &blocks.slot_export_orientations {
+        for row in block.iter() {
+            f(row.slot_id);
+        }
+    }
 }
 
 /// Visits the elements of an id set

@@ -106,6 +106,12 @@ assert len(tree.student_limits) >= 1
 assert len(tree.subject_balancing) >= 1
 assert len(tree.colloscope.interrogations) >= 3
 assert len(tree.colloscope.group_lists) >= 1
+assert len(tree.export_config.colloscope_config.slot_orientations) >= 1
+assert all(
+    isinstance(key, collomatique.SlotId)
+    and isinstance(value, collomatique.TextOrientation)
+    for key, value in tree.export_config.colloscope_config.slot_orientations.items()
+)
 
 # And both shapes of the optional fields that name another entity: a subject
 # following a week pattern and one following none, the same check the slots
