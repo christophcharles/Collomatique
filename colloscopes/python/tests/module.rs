@@ -13585,6 +13585,9 @@ fn what_points_at_an_entity() {
                         "ColloscopeInterrogation",
                         vec![position(&slot_ids, &id), position(&week_ids, week)],
                     ),
+                    SlotRefSite::ExportOrientationKey => {
+                        ("ExportOrientationOverride", vec![position(&slot_ids, &id)])
+                    }
                 })
                 .map(|(class, coords)| (class.to_owned(), coords))
                 .collect()

@@ -35,6 +35,7 @@ COORDS = {
     collomatique.SlotPairingRuleConsequent: ("rule",),
     collomatique.SettingsOverride: ("student",),
     collomatique.BalancingOverride: ("subject",),
+    collomatique.ExportOrientationOverride: ("slot",),
     collomatique.WeekPatternExcludedWeek: ("week_pattern",),
     collomatique.GroupListPrefilledStudent: ("group_list",),
     collomatique.GroupListExcludedStudent: ("group_list",),

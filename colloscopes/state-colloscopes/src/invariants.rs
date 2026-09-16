@@ -3036,6 +3036,23 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn dangling_slot_in_export_orientations_is_reported() {
+        let mut data = InnerData::default();
+        let slot = unsafe { SlotId::new(1) };
+        data.params
+            .export_orientations
+            .slots
+            .insert(slot, crate::export_orientations::TextOrientation::Vertical);
+        assert_single_dangling_fk(
+            &data,
+            Reference::Slot {
+                target: slot,
+                site: SlotRefSite::ExportOrientationKey,
+            },
+        );
+    }
+
+    #[test]
     fn dangling_subject_in_association_is_reported() {
         let mut data = InnerData::default();
         let period = unsafe { PeriodId::new(1) };

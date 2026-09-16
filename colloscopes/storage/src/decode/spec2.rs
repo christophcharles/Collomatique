@@ -367,6 +367,7 @@ fn reconstruct(blocks: Blocks) -> Result<InnerData, DecodeError> {
         pairings,
         slot_pairings,
         balancing,
+        export_orientations: Default::default(),
     };
 
     let colloscope = reconstruct_colloscope(blocks.colloscope.unwrap_or_default(), &params)?;

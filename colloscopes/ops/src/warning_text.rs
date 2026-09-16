@@ -156,6 +156,12 @@ pub(crate) fn render(params: &Parameters, fix: &Fix) -> Result<String, MissingId
                 render_subject(&params.subjects, *subject)?
             )
         }
+        Fix::ClearSlotExportOrientation { slot } => {
+            format!(
+                "L'orientation d'export du créneau {} prendra la valeur par défaut",
+                render_slot(&params.subjects, &params.teachers, &params.slots, *slot)?
+            )
+        }
         Fix::RemoveStudentFromGroupListPrefill {
             group_list,
             student,

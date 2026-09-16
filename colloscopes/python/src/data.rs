@@ -2819,6 +2819,7 @@ impl Value for DocumentData {
                     global: global_balancing,
                     subjects: subject_balancing,
                 },
+                export_orientations: Default::default(),
             },
             colloscope,
             export_config,

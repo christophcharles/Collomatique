@@ -3,6 +3,7 @@ use std::collections::BTreeMap;
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
+use crate::ids::SlotId;
 use crate::ops::AnnotatedExportConfigOp;
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -187,18 +188,21 @@ impl Default for ExportConfig {
 }
 
 /// Precondition errors of the forced export-config op — the carve-out subset.
-/// Export config is pure value data with no guards of any kind, so this enum is
-/// empty; kept for uniformity across the [crate::PrecheckError] family.
+/// The whole-struct `Update` has no guards at all; the per-slot
+/// `SetSlotOrientation` adds the coordinate carve-out its key needs.
 #[derive(Clone, Debug, PartialEq, Eq, Error)]
-pub enum ExportConfigPrecheckError {}
+pub enum ExportConfigPrecheckError {
+    /// A slot id is invalid
+    #[error("invalid slot id ({0:?})")]
+    InvalidSlotId(SlotId),
+}
 
 impl crate::Data {
     /// Used internally by [crate::Data::force_apply]
     ///
-    /// Force-applies an export-config op. Export config is pure value data
-    /// with no guards of any kind, so this copy is byte-identical to the original
-    /// and its [ExportConfigPrecheckError] is empty; kept for uniformity across
-    /// the force_apply family.
+    /// Force-applies an export-config op. The whole-struct `Update` is pure
+    /// value data with no guards; the per-slot `SetSlotOrientation` checks
+    /// that its slot exists.
     pub(crate) fn force_apply_export_config(
         &mut self,
         export_config_op: &AnnotatedExportConfigOp,
@@ -207,6 +211,21 @@ impl crate::Data {
             AnnotatedExportConfigOp::Update(v) => {
                 let old = std::mem::replace(&mut self.inner_data.export_config, v.clone());
                 AnnotatedExportConfigOp::Update(old)
+            }
+            AnnotatedExportConfigOp::SetSlotOrientation(slot_id, new_orientation) => {
+                if self.inner_data.params.slots.find_slot(*slot_id).is_none() {
+                    return Err(ExportConfigPrecheckError::InvalidSlotId(*slot_id));
+                }
+
+                // Sparse canonical form: a slot has a row iff an orientation
+                // was forced for it. `None` removes the row.
+                let slots = &mut self.inner_data.params.export_orientations.slots;
+                let old = match new_orientation {
+                    Some(orientation) => slots.insert(*slot_id, *orientation),
+                    None => slots.remove(slot_id),
+                };
+
+                AnnotatedExportConfigOp::SetSlotOrientation(*slot_id, old)
             }
         };
         Ok(backward)
@@ -317,5 +336,116 @@ mod tests {
         data.force_apply_export_config(&backward)
             .expect("export config has no preconditions");
         assert_eq!(data.get_inner_data().export_config, original);
+    }
+
+    /// A document holding one slot, the only thing `SetSlotOrientation`
+    /// checks. No invariant gate runs on `force_apply_export_config`, so the
+    /// slot's subject and teacher need not exist.
+    fn data_with_one_slot() -> (Data, SlotId) {
+        use crate::ids::{Id, SubjectId, TeacherId};
+        use crate::slots::Slot;
+        use collomatique_time::{SlotStart, WholeMinuteTime};
+
+        let slot_id = unsafe { SlotId::new(3) };
+        let slot = Slot {
+            subject_id: unsafe { SubjectId::new(1) },
+            teacher_id: unsafe { TeacherId::new(2) },
+            start_time: SlotStart {
+                weekday: chrono::Weekday::Mon.into(),
+                start_time: WholeMinuteTime::new(chrono::NaiveTime::from_hms_opt(8, 0, 0).unwrap())
+                    .unwrap(),
+            },
+            extra_info: String::new(),
+            week_pattern: None,
+            cost: 0,
+        };
+        let mut data = Data::default();
+        data.inner_data
+            .params
+            .slots
+            .insert_slot_at(slot_id, slot, 0);
+        (data, slot_id)
+    }
+
+    #[test]
+    fn set_slot_orientation_inserts_removes_and_is_reversible() {
+        use crate::export_orientations::TextOrientation;
+
+        let (mut data, slot_id) = data_with_one_slot();
+
+        let backward_set = data
+            .force_apply_export_config(&AnnotatedExportConfigOp::SetSlotOrientation(
+                slot_id,
+                Some(TextOrientation::Vertical),
+            ))
+            .expect("the slot exists");
+        assert_eq!(
+            backward_set,
+            AnnotatedExportConfigOp::SetSlotOrientation(slot_id, None)
+        );
+        assert_eq!(
+            data.get_inner_data()
+                .params
+                .export_orientations
+                .forced(slot_id),
+            Some(TextOrientation::Vertical)
+        );
+
+        let backward_clear = data
+            .force_apply_export_config(&AnnotatedExportConfigOp::SetSlotOrientation(slot_id, None))
+            .expect("the slot exists");
+        assert_eq!(
+            backward_clear,
+            AnnotatedExportConfigOp::SetSlotOrientation(slot_id, Some(TextOrientation::Vertical))
+        );
+        assert!(
+            data.get_inner_data()
+                .params
+                .export_orientations
+                .slots
+                .is_empty()
+        );
+
+        data.force_apply_export_config(&backward_clear)
+            .expect("the slot exists");
+        assert_eq!(
+            data.get_inner_data()
+                .params
+                .export_orientations
+                .forced(slot_id),
+            Some(TextOrientation::Vertical)
+        );
+        data.force_apply_export_config(&backward_set)
+            .expect("the slot exists");
+        assert!(
+            data.get_inner_data()
+                .params
+                .export_orientations
+                .slots
+                .is_empty()
+        );
+    }
+
+    #[test]
+    fn set_slot_orientation_refuses_a_dead_slot() {
+        use crate::export_orientations::TextOrientation;
+        use crate::ids::Id;
+
+        let (mut data, _) = data_with_one_slot();
+        let dead = unsafe { SlotId::new(99) };
+        assert_eq!(
+            data.force_apply_export_config(&AnnotatedExportConfigOp::SetSlotOrientation(
+                dead,
+                Some(TextOrientation::Horizontal),
+            )),
+            Err(ExportConfigPrecheckError::InvalidSlotId(dead))
+        );
+        assert!(
+            data.get_inner_data()
+                .params
+                .export_orientations
+                .slots
+                .is_empty()
+        );
     }
 }

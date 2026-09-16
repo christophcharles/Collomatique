@@ -39,10 +39,11 @@ use crate::Data;
 use crate::incompats::Incompatibility;
 use crate::invariants::{Convergence, FixableInvariant};
 use crate::ops::{
-    AnnotatedAssignmentOp, AnnotatedBalancingOp, AnnotatedColloscopeOp, AnnotatedGroupListOp,
-    AnnotatedIncompatOp, AnnotatedOp, AnnotatedPairingOp, AnnotatedSettingsOp, AnnotatedSlotOp,
-    AnnotatedSlotPairingOp, AnnotatedStudentOp, AnnotatedSubjectOp, AnnotatedTeacherOp,
-    AnnotatedWeekOp, AnnotatedWeekPatternOp, ColloscopeOp, Op,
+    AnnotatedAssignmentOp, AnnotatedBalancingOp, AnnotatedColloscopeOp, AnnotatedExportConfigOp,
+    AnnotatedGroupListOp, AnnotatedIncompatOp, AnnotatedOp, AnnotatedPairingOp,
+    AnnotatedSettingsOp, AnnotatedSlotOp, AnnotatedSlotPairingOp, AnnotatedStudentOp,
+    AnnotatedSubjectOp, AnnotatedTeacherOp, AnnotatedWeekOp, AnnotatedWeekPatternOp, ColloscopeOp,
+    Op,
 };
 use crate::refs::{
     GroupListRefSite, PeriodRefSite, Reference, SlotRefSite, StudentRefSite, SubjectRefSite,
@@ -472,6 +473,21 @@ fn a_doomed_balancing_override_answers_clear_subject_balancing() {
             subject: doc.subject,
         },
         AnnotatedBalancingOp::SetSubject(doc.subject, None).into(),
+    );
+}
+
+#[test]
+fn a_doomed_forced_export_orientation_answers_clear_slot_export_orientation() {
+    let (data, doc) = build_valid_document();
+
+    assert_fix(
+        &data,
+        dangling(Reference::Slot {
+            target: doc.slot,
+            site: SlotRefSite::ExportOrientationKey,
+        }),
+        Fix::ClearSlotExportOrientation { slot: doc.slot },
+        AnnotatedExportConfigOp::SetSlotOrientation(doc.slot, None).into(),
     );
 }
 
