@@ -28,7 +28,7 @@ Decisions taken with the user:
   (the balancing rule: "a row is an override, whatever its values"). The
   table is id-keyed, so it takes part in the id walk, the invariant checker
   and the cascade: deleting a slot that forces an orientation shows the
-  warning « L'orientation d'export de … prendra la valeur par défaut », the
+  warning « L'orientation d'export du créneau … prendra la valeur par défaut », the
   way balancing overrides do. That visible cascade is wanted: it matches the
   user's mental model.
 - **Elementary op family.** The export-config family, **not** the slot
@@ -104,8 +104,8 @@ op and the two user surfaces come last.
 
 | Phase | Crates | Commit subject |
 |---|---|---|
-| 1 | state-colloscopes, ops (warning text) | feat(state-colloscopes): per-slot export text orientations, with cascade |
-| 2 | storage, testgen-colloscopes, docs/file_format | feat(storage): spec 3 — the SlotExportOrientations block |
+| 1 (done, `bf533a4a`) | state-colloscopes, ops (warning text), python (reference site) | feat(state-colloscopes): per-slot export text orientations, with cascade |
+| 2 | storage, testgen-colloscopes, property-tests, python (tests), docs/file_format | feat(storage): spec 3 — the SlotExportOrientations block |
 | 3 | xlsx | feat(xlsx): interrogation cells follow the slot's text orientation |
 | 4 | ops, property-tests, python (compile) | feat(ops): UpdateColloscopeConfig carries the forced slot orientations |
 | 5 | python, docs/python | feat(python): slot export orientations in ExportColloscopeConfigData |
@@ -431,7 +431,7 @@ table is empty afterwards.
 ```rust
         Fix::ClearSlotExportOrientation { slot } => {
             format!(
-                "L'orientation d'export de {} prendra la valeur par défaut",
+                "L'orientation d'export du créneau {} prendra la valeur par défaut",
                 render_slot(&params.subjects, &params.teachers, &params.slots, *slot)?
             )
         }
@@ -447,6 +447,43 @@ expected fix lists stay as they are.
 
 `cargo test --workspace` once, output captured to the scratchpad. Nothing is
 visible in the application yet.
+
+### 1.10 As landed (commit `bf533a4a`)
+
+Phase 1 is done. It differs from the sections above in these points, and the
+later phases must take them into account.
+
+- **Warning text.** The sentence is « L'orientation d'export **du créneau** {}
+  prendra la valeur par défaut », not « de {} ». `render_slot` starts with the
+  teacher's name, so « de M. Dupont - Lundi 8h00 (Maths) » reads badly; the
+  other slot warnings also say « Le créneau {} ».
+- **Walk order comment.** In the `refs.rs` module docs, step 11 became
+  "`balancing.subjects` keys, then `export_orientations.slots` keys", so steps
+  12 to 14 keep their numbers.
+- **Resolution tests.** Every `Fix` has one pin in
+  `src/resolution/attribution_tests.rs` and one in
+  `src/resolution/innocent_tests.rs`. Both got theirs:
+  `a_doomed_forced_export_orientation_answers_clear_slot_export_orientation`
+  and `export_orientation_key_arm_spares_an_override_on_a_live_slot`. The
+  shared `build_valid_document` now forces `Vertical` on `doc.slot`. Rule 4 of
+  the `resolution.rs` module docs lists `SetSlotOrientation` among the ops
+  that carry their target.
+- **Cascade fixture.** `tests/cascade.rs` got
+  `fixture_8_removing_a_slot_clears_its_forced_export_orientation`: two slots
+  force an orientation, one is removed, exactly one fix lands, and the other
+  slot keeps its row.
+- **Python reference site.** `python/src/refs.rs` matches exhaustively on
+  `SlotRefSite`, so the Python crate needed a site class to compile:
+  `ExportOrientationOverride, one slot: Slot` (the name is Claude's choice, on
+  the `BalancingOverride` template), registered next to `BalancingOverride`.
+  `tests/module.rs` maps `SlotRefSite::ExportOrientationKey` to it, and
+  `tests/scripts/refs.py` has its `COORDS` entry `("slot",)`. The fixture of
+  that test does **not** hold an edge of the class yet: see 2.9.
+- **Placeholders.** Two `Parameters` literals outside the state crate got
+  `export_orientations: Default::default()`, only to compile:
+  `storage/src/decode/spec2.rs` (replaced in 2.3) and
+  `DocumentData::from_py` in `python/src/data.rs` (replaced in 5.2). Nothing
+  can create a row before phase 2, so neither placeholder loses data today.
 
 ---
 
@@ -571,7 +608,7 @@ fn reconstruct_slot_export_orientations(
     block: format::slot_export_orientations::SlotExportOrientations,
     slots: &mem::slots::Slots,
 ) -> Result<mem::export_orientations::ExportOrientations, DecodeError> {
-    let mut table = Table::new();
+    let mut table = BTreeMap::new();
     for row in block.into_inner() {
         if slots.find_slot(id::<SlotId>(row.slot_id)).is_none() {
             return Err(DecodeError::DanglingReference {
@@ -583,8 +620,32 @@ fn reconstruct_slot_export_orientations(
         }
         table.insert(id(row.slot_id), text_orientation(row.orientation));
     }
-    Ok(mem::export_orientations::ExportOrientations { slots: table })
+    Ok(mem::export_orientations::ExportOrientations {
+        slots: table.into(),
+    })
 }
+```
+
+`Table` is `pub(crate)` in the state crate, so storage builds a `BTreeMap` and
+converts it with `.into()`, as `reconstruct_balancing` does.
+
+Phase 1 left a placeholder in the `Parameters` literal of this file, only so
+that storage compiles. It goes. Old:
+
+```rust
+        slot_pairings,
+        balancing,
+        export_orientations: Default::default(),
+    };
+```
+
+New:
+
+```rust
+        slot_pairings,
+        balancing,
+        export_orientations,
+    };
 ```
 
 plus a two-arm `fn text_orientation(format) -> mem::export_orientations::TextOrientation`
@@ -701,7 +762,76 @@ else in the diff is a bug to explain before committing.
   and rewriting the file drops it.
 - §6: the omitted-defaults sentence lists the new block.
 
-### 2.9 Verification
+### 2.9 Tests that start to see the table (found while landing phase 1)
+
+Once storage persists the table and the generator produces rows (2.6), two
+tests that were blind to the table in phase 1 see it, and both must be updated
+in this commit.
+
+**`colloscopes/property-tests/tests/property_update_ops.rs`.** `FIX_VARIANTS`
+is pinned both ways: a fix the walk renders must be on the list, and a fix on
+the list must be rendered at least once. From this commit the walk deletes
+slots that force an orientation, so it renders
+`ClearSlotExportOrientation`. Old:
+
+```rust
+const FIX_VARIANTS: [&str; 25] = [
+    ...
+    "ClearSubjectBalancing",
+    "RemoveStudentFromGroupListPrefill",
+```
+
+New:
+
+```rust
+const FIX_VARIANTS: [&str; 26] = [
+    ...
+    "ClearSubjectBalancing",
+    "ClearSlotExportOrientation",
+    "RemoveStudentFromGroupListPrefill",
+```
+
+If the run then says the variant is never rendered, the generator forces too
+few orientations for the walk to reach one; raise the rate in 2.6 rather than
+leaving the name off the list.
+
+**`colloscopes/python/tests/module.rs`, `refs_document`.** This fixture must
+hold at least one edge of every Python site class, and it reaches the script
+through a saved file. Before this commit a forced orientation was lost on
+save, so phase 1 could not put one in. Now it can. After the balancing
+override (the `inner_data.params.balancing = Balancing { .. }` block), add one
+forced row on a slot of the fixture:
+
+```rust
+    inner_data.params.export_orientations = ExportOrientations {
+        slots: [(slot(73), TextOrientation::Vertical)]
+            .into_iter()
+            .collect(),
+    };
+```
+
+with `ExportOrientations` and `TextOrientation` imported next to `Balancing`.
+`slot(73)` is the fixture's slot that no slot pairing rule names. The doc comment's list
+("settings and balancing overrides, …") gains "a forced export orientation".
+The final check counts one more class. Old:
+
+```rust
+    // edge to read; the twenty-five names collected below are that check.
+    ...
+        seen.len(),
+        25,
+```
+
+New:
+
+```rust
+    // edge to read; the twenty-six names collected below are that check.
+    ...
+        seen.len(),
+        26,
+```
+
+### 2.10 Verification
 
 `cargo test --workspace` once. Then with the application: open and re-save an
 existing `.collomatique` file and confirm the file is byte-identical (the
@@ -947,7 +1077,23 @@ In `data.rs`, the value's model type becomes a pair
 from the document's table. `ExportConfigData` carries it through
 `colloscope_config`, so `DocumentData` needs no new field and
 `doc.snapshot()` is complete; `DocumentData::from_py` installs the table into
-`params.export_orientations.slots`.
+`params.export_orientations.slots`. That replaces the phase-1 placeholder
+(see 1.10). Old:
+
+```rust
+                balancing: balancing::Balancing {
+                    global: global_balancing,
+                    subjects: subject_balancing,
+                },
+                export_orientations: Default::default(),
+            },
+```
+
+New: the field is built from the map read out of `export_config`'s
+`colloscope_config`, with the same `.into_iter().collect()` as
+`subject_balancing`. Until this is done, a whole-document write from Python
+erases every forced row, which becomes reachable from phase 2 on (files carry
+rows). So this placeholder must not survive phase 5.
 
 `collections/export_config.rs`: `set_colloscope_config` passes the value's
 map to `UpdateColloscopeConfig`; `to_data` fills it from the table. One new
@@ -1175,7 +1321,7 @@ suites). Then, in the application, the user walks through:
    still one entry, and one undo reverts both.
 3. Undo: the export panel is the one shown, the values revert.
 4. Delete a forced slot in the Créneaux tab: the warning dialog lists
-   « L'orientation d'export de … prendra la valeur par défaut » with the
+   « L'orientation d'export du créneau … prendra la valeur par défaut » with the
    slot's other consequences; confirm, then undo restores the row.
 5. Export: forced cells and defaults render as expected, rows auto-fit.
 6. « Restaurer les valeurs par défaut »: every override cleared, marker off.
