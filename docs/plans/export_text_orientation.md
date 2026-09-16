@@ -108,7 +108,7 @@ op and the two user surfaces come last.
 | 2 (done, `a06c37ee`) | storage, testgen-colloscopes, property-tests, python (tests), docs/file_format | feat(storage): spec 3 — the SlotExportOrientations block |
 | 3 (done, `e5b1f0eb`) | xlsx | feat(xlsx): interrogation cells follow the slot's text orientation |
 | 4 (done, `15324e84`) | ops, property-tests, python (compile), gtk4 (compile) | feat(ops): UpdateColloscopeConfig carries the forced slot orientations |
-| 5 | python, docs/python | feat(python): slot export orientations in ExportColloscopeConfigData |
+| 5 (done, `d9ccbb61`) | python, docs/python | feat(python): slot export orientations in ExportColloscopeConfigData |
 | 6 | gtk4 | feat(gtk4): per-slot text orientation in the colloscope sheet dialog |
 
 Before every commit: `git status`, and if `Cargo.lock` moved, stop and tell
@@ -1203,6 +1203,48 @@ the §9.4 export paragraph mentions the map on the colloscope value.
 (`--python-file`), force `VERTICAL` on one slot of a one-group subject and
 `HORIZONTAL` on one slot of a two-group subject, export, and open the file:
 the end-to-end check of phase 3.
+
+### 5.5 As landed (commit `d9ccbb61`)
+
+Phase 5 is done, with these differences:
+
+- **Stale slot key.** A slot key goes through `argument::<Slot>` like every
+  other entity key, so a dead one raises `StaleHandleError` while the value is
+  read, before any op is built. The op's `InvalidSlotId` is unreachable from
+  Python; the comment in `python/src/errors.rs` says so now.
+- **Reading the dict.** `entity_dict` needs a `Value` for its entries, and a
+  bare `TextOrientation` has none. So `entity_dict` now calls a new
+  `entity_dict_with`, which takes a reader function; `slot_orientations` in
+  `data.rs` uses it. There is no `text_orientation` field helper.
+- **Error message.** « an ExportColloscopeConfigData's slot_orientations holds
+  TextOrientation values, and 'vertical' is not one », the wording of the
+  time-slot lists, since the value sits in a dict, not in a field.
+- **Model types.** `SlotOrientations = BTreeMap<state SlotId,
+  TextOrientation>` in `data.rs`. Both `ExportColloscopeConfigData` and
+  `ExportConfigData` have a `(config, SlotOrientations)` pair as model; the
+  helper `forced_orientations` copies the table out. The existing
+  `the_export_configuration_comes_back_detached` test compares with
+  `(…, BTreeMap::new())` (its fixture has no slots).
+- **`doc.export_xlsx(path, config)`.** Not in the plan: its `ExportConfigData`
+  now carries the dict, and the export uses it for that call only, in the
+  cloned `InnerData`. No test covers this.
+- **No getter on the view.** `doc.export_config.colloscope_config` has no
+  `slot_orientations` getter; only its `to_data()` shows the dict.
+- **Tests.** The new test
+  `the_forced_text_orientations_are_written_through_the_colloscope_value`
+  (script `export_orientations.py`) runs on a copy of hogwarts, which has
+  subjects with one group and with four. A deleted slot stands in for the
+  stale handle. The snapshot fixture `snapshot_document` forces
+  `slot(72)` horizontal, and `document_data.py` checks the dict holds
+  `SlotId` keys and `TextOrientation` values; the whole-tree assertion covers
+  the round trip. Mutation check: putting the `Default::default()`
+  placeholder back turns `the_snapshot_holds_the_whole_document` red.
+- **Docs.** `TextOrientation` joins the leaf-value list in §2,
+  the `doc.export_config` row names `params.export_orientations` and
+  `orientation_for`, and §9.4 has a paragraph on the dict.
+
+The workspace suite is green (1838 passed, 0 failed). The manual export
+check of 5.4 has not been run.
 
 ---
 
