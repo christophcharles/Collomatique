@@ -109,7 +109,7 @@ op and the two user surfaces come last.
 | 3 (done, `e5b1f0eb`) | xlsx | feat(xlsx): interrogation cells follow the slot's text orientation |
 | 4 (done, `15324e84`) | ops, property-tests, python (compile), gtk4 (compile) | feat(ops): UpdateColloscopeConfig carries the forced slot orientations |
 | 5 (done, `d9ccbb61`) | python, docs/python | feat(python): slot export orientations in ExportColloscopeConfigData |
-| 6 | gtk4 | feat(gtk4): per-slot text orientation in the colloscope sheet dialog |
+| 6 (done, `8ec5f395`) | gtk4 | feat(gtk4): per-slot text orientation in the colloscope sheet dialog |
 
 Before every commit: `git status`, and if `Cargo.lock` moved, stop and tell
 the user (the nix `cargoHash` is theirs to refresh).
@@ -1448,3 +1448,28 @@ suites). Then, in the application, the user walks through:
 6. « Restaurer les valeurs par défaut »: every override cleared, marker off.
 7. Save, reopen: the values are back; save a document with no override and
    confirm the file has no `SlotExportOrientations` entry.
+
+### 6.5 As landed (commit `8ec5f395`)
+
+Phase 6 is done as planned, with these differences:
+
+- `SlotOrientationEntry` has no `should_redraw` guard. The dialog refills
+  `subject_groups` on every `Show`, so a row is always built fresh and
+  never receives an update in place; the guard would never run. Instead,
+  `update` ignores a selection equal to the row's current value. If GTK
+  fires the notify while the row is being built, the last message still
+  carries the right value.
+- The dialog model stores neither the subjects, teachers and slots nor the
+  `ExportOrientations`: they are only read inside `Show`, and fields that
+  are never read would warn. The model gains only `orientation_state` and
+  `subject_groups`.
+- `SubjectOrientationGroup` has a vertical `gtk::Box` as root, holding the
+  `adw::PreferencesGroup` through `#[local_ref]`, the way `PeriodEntry`
+  does in `associations_display.rs`. The group has no input enum of its own:
+  its `Input` and `Output` are both `SlotOrientationOutput`, and `update`
+  passes the message on.
+- The rows set `set_use_markup: false`, like `ExtraColorEntry`, so a
+  teacher name holding `&` or `<` shows as written.
+
+The workspace suite is green (1838 passed, 0 failed). The walk-through of
+§6.4 in the application has not been run.
