@@ -55,6 +55,7 @@ if TYPE_CHECKING:
         SubjectId,
         Teacher,
         TeacherId,
+        TextOrientation,
         TimeSlot,
         Week,
         WeekId,
@@ -829,6 +830,12 @@ class ExportColloscopeConfigData:
     `d.extra_colors["Vacances"] = clm.Color(255, 240, 200)` is a real
     mutation of a detached builder, where the read surface's `mappingproxy`
     refuses it.
+
+    `slot_orientations` holds the slots whose cells are forced horizontal or
+    vertical in the sheet. A slot absent from the dict follows its subject's
+    default: vertical when the subject allows several groups per colle,
+    horizontal otherwise. Keys take handles and ids interchangeably, and
+    `to_data()` fills them with ids, like every entity-keyed dict here.
     """
 
     sheet_name: str = "Colloscope"
@@ -845,6 +852,7 @@ class ExportColloscopeConfigData:
     annotation_color_enabled: bool = True
     annotation_color: Color = field(default_factory=_annotation_color)
     extra_colors: dict[str, Color] = field(default_factory=dict)
+    slot_orientations: dict[Slot | SlotId, TextOrientation] = field(default_factory=dict)
 
 
 @dataclass

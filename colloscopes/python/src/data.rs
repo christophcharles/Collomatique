@@ -31,10 +31,11 @@ use collomatique_state_colloscopes::export_config::{
 };
 use collomatique_state_colloscopes::{
     InnerData, NonEmptyRangeInclusive, PersonWithContact, SubjectInterrogationParameters,
-    SubjectPeriodicity, assignments, balancing, colloscope_params, colloscopes, group_lists,
-    incompats, pairings, periods, settings, slot_pairings, slots, students, subjects, teachers,
-    week_patterns, weeks,
+    SubjectPeriodicity, assignments, balancing, colloscope_params, colloscopes,
+    export_orientations, group_lists, incompats, pairings, periods, settings, slot_pairings, slots,
+    students, subjects, teachers, week_patterns, weeks,
 };
+use collomatique_state_colloscopes::{SlotId as RawSlotId, TextOrientation as RawTextOrientation};
 use collomatique_strategies::{
     ConductorStrategy as RawConductorStrategy, DefaultConfig as RawDefaultConfig,
     FuzzyConfig as RawFuzzyConfig, IncrementalConfig as RawIncrementalConfig,
@@ -868,6 +869,24 @@ where
     H::IdClass: PyClass<Frozen = True> + Sync,
     V: Value,
 {
+    entity_dict_with::<H, _>(doc, site, name, obj, |entry| V::from_py(doc, entry))
+}
+
+/// [entity_dict], with each entry read by `read` rather than by a [Value]
+///
+/// For a section whose entries are leaf values, like the forced text
+/// orientations of the colloscope sheet.
+fn entity_dict_with<H, M>(
+    doc: &Py<Document>,
+    site: Site<'_>,
+    name: &str,
+    obj: &Bound<'_, PyAny>,
+    read: impl Fn(&Bound<'_, PyAny>) -> PyResult<M>,
+) -> PyResult<Vec<(RawId<H>, M)>>
+where
+    H: Handle + PyClass<Frozen = True> + Sync,
+    H::IdClass: PyClass<Frozen = True> + Sync,
+{
     let value = field(site, name, obj)?;
     let items = value.call_method0("items").map_err(|_| {
         PyTypeError::new_err(format!(
@@ -895,7 +914,7 @@ where
                 <H::IdClass as IdClass>::text(id),
             )));
         }
-        entries.push((id, V::from_py(doc, &entry)?));
+        entries.push((id, read(&entry)?));
     }
 
     Ok(entries)
@@ -1917,14 +1936,75 @@ impl Value for ExportGlobalConfigData {
     }
 }
 
+/// The forced text orientations of the colloscope sheet, by slot
+///
+/// Not a field of the model's configuration: the document holds them in
+/// `params.export_orientations`, and the values carry them beside the
+/// configuration, the way the op does.
+pub type SlotOrientations = BTreeMap<RawSlotId, RawTextOrientation>;
+
+/// A field holding the forced text orientations, keyed by slot
+///
+/// The keys follow [entity_dict]; every value must be a
+/// [values::TextOrientation].
+fn slot_orientations(
+    doc: &Py<Document>,
+    site: Site<'_>,
+    obj: &Bound<'_, PyAny>,
+) -> PyResult<SlotOrientations> {
+    let name = "slot_orientations";
+    let entries = entity_dict_with::<Slot, _>(doc, site, name, obj, |entry| {
+        let orientation: values::TextOrientation = entry.extract().map_err(|_| {
+            PyTypeError::new_err(format!(
+                "{} holds TextOrientation values, and {} is not one",
+                site.field(name),
+                shown(entry, "that value"),
+            ))
+        })?;
+        Ok(orientation.to_model())
+    })?;
+
+    Ok(entries.into_iter().collect())
+}
+
+/// The forced text orientations a document holds, copied out of its table
+pub(crate) fn forced_orientations(
+    orientations: &export_orientations::ExportOrientations,
+) -> SlotOrientations {
+    orientations
+        .slots
+        .iter()
+        .map(|(slot_id, orientation)| (slot_id, *orientation))
+        .collect()
+}
+
+/// The python dict of forced text orientations, keyed by slot id
+fn slot_orientations_to_py<'py>(
+    py: Python<'py>,
+    orientations: &SlotOrientations,
+) -> PyResult<Bound<'py, PyDict>> {
+    let dict = PyDict::new(py);
+    for (slot_id, orientation) in orientations {
+        dict.set_item(
+            SlotId::wrap(*slot_id),
+            values::TextOrientation::from_model(*orientation),
+        )?;
+    }
+    Ok(dict)
+}
+
 /// The settings of the colloscope sheet, read at the site the script wrote
 /// them
 ///
 /// Split out of [ExportColloscopeConfigData::from_py] for the same reason
 /// [global_config] is: an `ExportConfigData` holds one of these and reads it
 /// at a site of its own.
-fn colloscope_config(site: Site<'_>, obj: &Bound<'_, PyAny>) -> PyResult<RawColloscopeConfig> {
-    Ok(RawColloscopeConfig {
+fn colloscope_config(
+    doc: &Py<Document>,
+    site: Site<'_>,
+    obj: &Bound<'_, PyAny>,
+) -> PyResult<(RawColloscopeConfig, SlotOrientations)> {
+    let config = RawColloscopeConfig {
         sheet_name: plain_text(site, "sheet_name", obj)?,
         extra_info_column_enabled: flag(site, "extra_info_column_enabled", obj)?,
         extra_info_column_name: plain_text(site, "extra_info_column_name", obj)?,
@@ -1939,29 +2019,39 @@ fn colloscope_config(site: Site<'_>, obj: &Bound<'_, PyAny>) -> PyResult<RawColl
         annotation_color_enabled: flag(site, "annotation_color_enabled", obj)?,
         annotation_color: color(site, "annotation_color", obj)?,
         extra_colors: color_map(site, "extra_colors", obj)?,
-    })
+    };
+    let orientations = slot_orientations(doc, site, obj)?;
+
+    Ok((config, orientations))
 }
 
 /// The settings of the colloscope sheet
 ///
-/// The one export class with a container field: the extra cell colors, read
-/// out as a plain dict — a value is written as well as read, and the read
-/// surface's `mappingproxy` has no place in a builder.
+/// The one export class with container fields: the extra cell colors and the
+/// forced text orientations, read out as plain dicts — a value is written as
+/// well as read, and the read surface's `mappingproxy` has no place in a
+/// builder.
+///
+/// The model is a pair, the op payload's own shape: the orientations live in
+/// the document's parameters, not in its export configuration.
 pub struct ExportColloscopeConfigData;
 
 impl Value for ExportColloscopeConfigData {
-    type Model = RawColloscopeConfig;
+    type Model = (RawColloscopeConfig, SlotOrientations);
 
     const CLASS: &'static str = "ExportColloscopeConfigData";
 
-    /// Names no entity, so the document goes unused here — the one asymmetry
-    /// accepted here, since two shapes for one boundary would be worse than
-    /// one shape carrying an argument it sometimes ignores.
-    fn from_py(_doc: &Py<Document>, obj: &Bound<'_, PyAny>) -> PyResult<RawColloscopeConfig> {
-        colloscope_config(Site::whole(Self::CLASS), obj)
+    fn from_py(
+        doc: &Py<Document>,
+        obj: &Bound<'_, PyAny>,
+    ) -> PyResult<(RawColloscopeConfig, SlotOrientations)> {
+        colloscope_config(doc, Site::whole(Self::CLASS), obj)
     }
 
-    fn to_py<'py>(py: Python<'py>, config: &RawColloscopeConfig) -> PyResult<Bound<'py, PyAny>> {
+    fn to_py<'py>(
+        py: Python<'py>,
+        (config, orientations): &(RawColloscopeConfig, SlotOrientations),
+    ) -> PyResult<Bound<'py, PyAny>> {
         let kwargs = PyDict::new(py);
         kwargs.set_item("sheet_name", &config.sheet_name)?;
         kwargs.set_item(
@@ -1994,6 +2084,10 @@ impl Value for ExportColloscopeConfigData {
             extra_colors.set_item(name, values::Color::from_model(color))?;
         }
         kwargs.set_item("extra_colors", extra_colors)?;
+        kwargs.set_item(
+            "slot_orientations",
+            slot_orientations_to_py(py, orientations)?,
+        )?;
 
         class(py, Self::CLASS)?.call((), Some(&kwargs))
     }
@@ -2113,17 +2207,20 @@ impl Value for ExportGroupListConfigData {
 /// consumes a whole one: it rides into `replace_all` inside [DocumentData].
 /// `doc.export_xlsx` takes one too, and stores nothing — there it says how to
 /// write one workbook, for that call only.
+///
+/// The model is a pair, like [ExportColloscopeConfigData]'s: the forced text
+/// orientations of `colloscope_config` ride beside the configuration.
 pub struct ExportConfigData;
 
 impl Value for ExportConfigData {
-    type Model = RawExportConfig;
+    type Model = (RawExportConfig, SlotOrientations);
 
     const CLASS: &'static str = "ExportConfigData";
 
-    /// Names no entity, so the document goes unused here — the one asymmetry
-    /// accepted here, since two shapes for one boundary would be worse than
-    /// one shape carrying an argument it sometimes ignores.
-    fn from_py(_doc: &Py<Document>, obj: &Bound<'_, PyAny>) -> PyResult<RawExportConfig> {
+    fn from_py(
+        doc: &Py<Document>,
+        obj: &Bound<'_, PyAny>,
+    ) -> PyResult<(RawExportConfig, SlotOrientations)> {
         let site = Site::whole(Self::CLASS);
 
         // The fields are read in the order they are declared in the dataclass,
@@ -2138,14 +2235,20 @@ impl Value for ExportConfigData {
         let prefilled = field(site, "prefilled_groups_config", obj)?;
         let per_group_list = field(site, "per_group_list_config", obj)?;
 
-        Ok(RawExportConfig {
+        let orientations;
+        let config = RawExportConfig {
             global: global_config(site.inside("global_config"), &global)?,
             colloscope_enabled: flag(site, "colloscope_enabled", obj)?,
             all_groups_enabled: flag(site, "all_groups_enabled", obj)?,
             automatic_groups_enabled: flag(site, "automatic_groups_enabled", obj)?,
             prefilled_groups_enabled: flag(site, "prefilled_groups_enabled", obj)?,
             per_group_list_enabled: flag(site, "per_group_list_enabled", obj)?,
-            colloscope_config: colloscope_config(site.inside("colloscope_config"), &colloscope)?,
+            colloscope_config: {
+                let (config, forced) =
+                    colloscope_config(doc, site.inside("colloscope_config"), &colloscope)?;
+                orientations = forced;
+                config
+            },
             all_groups_config: student_groups_config(
                 site.inside("all_groups_config"),
                 &all_groups,
@@ -2162,10 +2265,15 @@ impl Value for ExportConfigData {
                 site.inside("per_group_list_config"),
                 &per_group_list,
             )?,
-        })
+        };
+
+        Ok((config, orientations))
     }
 
-    fn to_py<'py>(py: Python<'py>, config: &RawExportConfig) -> PyResult<Bound<'py, PyAny>> {
+    fn to_py<'py>(
+        py: Python<'py>,
+        (config, orientations): &(RawExportConfig, SlotOrientations),
+    ) -> PyResult<Bound<'py, PyAny>> {
         let kwargs = PyDict::new(py);
         kwargs.set_item(
             "global_config",
@@ -2178,7 +2286,10 @@ impl Value for ExportConfigData {
         kwargs.set_item("per_group_list_enabled", config.per_group_list_enabled)?;
         kwargs.set_item(
             "colloscope_config",
-            ExportColloscopeConfigData::to_py(py, &config.colloscope_config)?,
+            ExportColloscopeConfigData::to_py(
+                py,
+                &(config.colloscope_config.clone(), orientations.clone()),
+            )?,
         )?;
         kwargs.set_item(
             "all_groups_config",
@@ -2783,7 +2894,8 @@ impl Value for DocumentData {
             colloscope.set_group_list(*group_list, placements.clone());
         }
 
-        let export_config = ExportConfigData::from_py(doc, &field(site, "export_config", obj)?)?;
+        let (export_config, slot_orientations) =
+            ExportConfigData::from_py(doc, &field(site, "export_config", obj)?)?;
 
         Ok(InnerData {
             params: colloscope_params::Parameters {
@@ -2819,7 +2931,9 @@ impl Value for DocumentData {
                     global: global_balancing,
                     subjects: subject_balancing,
                 },
-                export_orientations: Default::default(),
+                export_orientations: export_orientations::ExportOrientations {
+                    slots: slot_orientations.into_iter().collect(),
+                },
             },
             colloscope,
             export_config,
@@ -2978,7 +3092,13 @@ impl Value for DocumentData {
         )?;
         kwargs.set_item(
             "export_config",
-            ExportConfigData::to_py(py, &inner.export_config)?,
+            ExportConfigData::to_py(
+                py,
+                &(
+                    inner.export_config.clone(),
+                    forced_orientations(&params.export_orientations),
+                ),
+            )?,
         )?;
 
         class(py, Self::CLASS)?.call((), Some(&kwargs))

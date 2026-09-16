@@ -18,8 +18,10 @@
 //! sections themselves are wholes; none of them creates anything. The
 //! configuration is pure presentation data, so there is nothing here for the
 //! cascade to repair. The one exception is the colloscope sheet: it names
-//! slots through its forced text orientations, and the op refuses a slot that
-//! is not live (`ExportConfigUpdateError::InvalidSlotId`).
+//! slots through its forced text orientations, read as [TextOrientation]
+//! values. A slot key follows the argument convention, so a dead one raises
+//! `StaleHandleError` before any op is built, and `orientation_for` resolves
+//! one slot the way the export does.
 //! Everything else a value carries is the value boundary's business, as ever.
 
 use std::collections::BTreeMap;
@@ -36,13 +38,15 @@ use collomatique_state_colloscopes::export_config::{
 };
 
 use crate::Document;
+use crate::collections::Slot;
 use crate::data::Value as _;
 use crate::data::{
     ExportColloscopeConfigData, ExportConfigData, ExportGlobalConfigData,
-    ExportGroupListConfigData, ExportStudentGroupsConfigData,
+    ExportGroupListConfigData, ExportStudentGroupsConfigData, forced_orientations,
 };
+use crate::handles::argument;
 use crate::results::OpResult;
-use crate::values::{Color, Orientation};
+use crate::values::{Color, Orientation, TextOrientation};
 
 /// The export configuration of one document
 ///
@@ -149,9 +153,46 @@ impl ExportConfig {
         // Copied out of the borrow before anything python-facing happens:
         // building the value calls into python, and doing that under the
         // document's borrow is how a nested borrow becomes a `PanicException`.
-        let config = self.with_data(py, |data| data.export_config.clone());
+        let config = self.with_data(py, |data| {
+            (
+                data.export_config.clone(),
+                forced_orientations(&data.params.export_orientations),
+            )
+        });
 
         ExportConfigData::to_py(py, &config)
+    }
+
+    /// The text orientation of one slot's cells in the colloscope sheet
+    ///
+    /// The resolved value: the orientation forced for the slot when there is
+    /// one, the default of its subject otherwise — vertical when the subject
+    /// allows several groups per colle, horizontal when it does not.
+    ///
+    /// Takes a [Slot] handle or a [SlotId]; one this document does not hold
+    /// raises `StaleHandleError`.
+    ///
+    /// [Slot]: crate::collections::Slot
+    /// [SlotId]: crate::ids::SlotId
+    fn orientation_for(
+        &self,
+        py: Python<'_>,
+        slot: &Bound<'_, PyAny>,
+    ) -> PyResult<TextOrientation> {
+        let slot = argument::<Slot>(&self.doc, slot)?;
+        Ok(self.with_data(py, |data| {
+            let (subject_id, _) = data
+                .params
+                .slots
+                .find_slot_with_subject(slot)
+                .expect("a live slot should be found");
+            let subject = data
+                .params
+                .subjects
+                .find_subject(subject_id)
+                .expect("a live slot's subject should be found");
+            TextOrientation::from_model(data.params.export_orientations.resolved(slot, subject))
+        }))
     }
 
     /// Rewrites the settings shared by every sheet of the export
@@ -245,28 +286,22 @@ impl ExportConfig {
     /// Rewrites the settings of the colloscope sheet
     ///
     /// Takes an `ExportColloscopeConfigData` and installs it whole, the
-    /// `extra_colors` map included: what the value holds is the whole of the
-    /// section afterwards, so a value whose map is empty leaves the sheet with
-    /// no extra colors at all.
+    /// `extra_colors` and `slot_orientations` maps included: what the value
+    /// holds is the whole of the section afterwards, so a value whose
+    /// `extra_colors` is empty leaves the sheet with no extra colors at all,
+    /// and a slot missing from `slot_orientations` goes back to its default.
     ///
     /// ```python
     /// config = doc.export_config.colloscope_config.to_data()
     /// config.extra_colors["Vacances"] = collomatique.Color(255, 240, 200)
+    /// config.slot_orientations[slot] = collomatique.TextOrientation.VERTICAL
     /// doc.export_config.set_colloscope_config(config)
     /// ```
     ///
     /// The sheet is written or not according to `set_colloscope_enabled`,
     /// which this never touches: the flag is beside the section, not in it.
     fn set_colloscope_config(&self, py: Python<'_>, data: &Bound<'_, PyAny>) -> PyResult<OpResult> {
-        let config = ExportColloscopeConfigData::from_py(&self.doc, data)?;
-        let forced = self.with_data(py, |data| {
-            data.params
-                .export_orientations
-                .slots
-                .iter()
-                .map(|(id, orientation)| (id, *orientation))
-                .collect()
-        });
+        let (config, forced) = ExportColloscopeConfigData::from_py(&self.doc, data)?;
 
         self.write(
             py,
@@ -590,7 +625,14 @@ impl ExportColloscopeConfig {
         // Copied out of the borrow before anything python-facing happens:
         // building the value calls into python, and doing that under the
         // document's borrow is how a nested borrow becomes a `PanicException`.
-        let config = self.read(py, |config| config.clone());
+        let config = {
+            let doc = self.doc.borrow(py);
+            let data = doc.data().get_inner_data();
+            (
+                data.export_config.colloscope_config.clone(),
+                forced_orientations(&data.params.export_orientations),
+            )
+        };
 
         ExportColloscopeConfigData::to_py(py, &config)
     }

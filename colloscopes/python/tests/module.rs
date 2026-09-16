@@ -12667,9 +12667,10 @@ fn the_export_configuration_comes_back_detached() {
 
     // The whole tree, and each of its sections on its own. The all-groups
     // sheet's auto-detected orientation is `None` on both sides of the trip.
+    // The document has no slots, so no forced text orientation either.
     assert_eq!(
         extracted::<ExportConfigData>(&globals, "tree"),
-        config.clone()
+        (config.clone(), BTreeMap::new())
     );
     assert_eq!(
         extracted::<ExportGlobalConfigData>(&globals, "global_value"),
@@ -12677,7 +12678,7 @@ fn the_export_configuration_comes_back_detached() {
     );
     assert_eq!(
         extracted::<ExportColloscopeConfigData>(&globals, "colloscope_value"),
-        config.colloscope_config
+        (config.colloscope_config.clone(), BTreeMap::new())
     );
     assert_eq!(
         extracted::<ExportStudentGroupsConfigData>(&globals, "all_groups_value"),
@@ -12707,7 +12708,7 @@ fn the_export_configuration_comes_back_detached() {
     };
     assert_eq!(
         extracted::<ExportConfigData>(&globals, "mutated"),
-        repainted
+        (repainted, BTreeMap::new())
     );
 
     // The defaults: every section the model's own — the six section-level
@@ -12719,7 +12720,7 @@ fn the_export_configuration_comes_back_detached() {
     );
     assert_eq!(
         extracted::<ExportColloscopeConfigData>(&globals, "defaults_colloscope"),
-        ColloscopeConfig::default()
+        (ColloscopeConfig::default(), BTreeMap::new())
     );
     assert_eq!(
         extracted::<ExportStudentGroupsConfigData>(&globals, "defaults_student_all"),
@@ -12739,7 +12740,7 @@ fn the_export_configuration_comes_back_detached() {
     );
     assert_eq!(
         extracted::<ExportConfigData>(&globals, "defaults_tree"),
-        ExportConfig::default()
+        (ExportConfig::default(), BTreeMap::new())
     );
 
     // The refusals, each with the sentence it raises: the class the script
@@ -12784,6 +12785,61 @@ fn the_export_configuration_comes_back_detached() {
             "TypeError".to_owned(),
             "an ExportStudentGroupsConfigData's orientation is an Orientation or None, \
              and 'auto' is neither"
+                .to_owned(),
+        )
+    );
+
+    std::fs::remove_dir_all(&dir).expect("the temporary directory should be removable");
+}
+
+/// The forced text orientations are written through the colloscope sheet's
+/// value
+///
+/// The script forces two slots, one of each subject kind, against their
+/// defaults, drops one of them with a second call, and undoes both calls one
+/// slot each; `orientation_for` resolves the slots along the way. Rust reads
+/// back the file saved between the second call and the undos, and the message
+/// of a value holding something that is not a `TextOrientation`.
+#[test]
+fn the_forced_text_orientations_are_written_through_the_colloscope_value() {
+    use collomatique_state_colloscopes::TextOrientation;
+
+    let dir = workspace("export-orientations");
+    let source = example_copy(&dir, "source.collomatique");
+    let target = dir.join("written.collomatique");
+
+    let globals = run(include_str!("scripts/export_orientations.py"), |globals| {
+        globals.set_item("source", &source)?;
+        globals.set_item("target", &target)?;
+        Ok(())
+    });
+
+    // The second call left one row, forcing a one-group slot vertical.
+    let written = reload(&target);
+    let params = &written.get_inner_data().params;
+    let rows: Vec<_> = params.export_orientations.slots.iter().collect();
+    assert_eq!(rows.len(), 1);
+    let (slot_id, orientation) = rows[0];
+    assert_eq!(*orientation, TextOrientation::Vertical);
+    let (subject_id, _) = params
+        .slots
+        .find_slot_with_subject(slot_id)
+        .expect("the forced slot is live");
+    let subject = params
+        .subjects
+        .find_subject(subject_id)
+        .expect("the slot's subject is live");
+    assert_eq!(
+        TextOrientation::default_for_subject(subject),
+        TextOrientation::Horizontal
+    );
+
+    assert_eq!(
+        refused::<ExportColloscopeConfigData>(&globals, "not_an_orientation"),
+        (
+            "TypeError".to_owned(),
+            "an ExportColloscopeConfigData's slot_orientations holds TextOrientation values, \
+             and 'vertical' is not one"
                 .to_owned(),
         )
     );
@@ -13754,8 +13810,9 @@ fn a_removed_entity_makes_its_referenced_by_raise() {
 ///
 /// The completeness check needs a document that has something in every
 /// section: both shapes of every optional field, stored rows in both junction
-/// tables, a filled colloscope, and non-default settings, balancing and export
-/// configuration. The ids are picked by hand the way `refs_document` does,
+/// tables, a filled colloscope, and non-default settings, balancing, export
+/// configuration and forced text orientations. The ids are picked by hand the
+/// way `refs_document` does,
 /// every reference stays live, and every stored row keeps off the pairs its
 /// subject or its students exclude — so the document passes
 /// `Data::from_inner_data` on the way in.
@@ -13765,6 +13822,9 @@ fn snapshot_document(path: &Path) {
     use collomatique_state_colloscopes::export_config::{
         ColloscopeConfig, Color, ExportConfig, GlobalConfig, PageOrientation, PerGroupListConfig,
         PerStudentGroupsConfig,
+    };
+    use collomatique_state_colloscopes::export_orientations::{
+        ExportOrientations, TextOrientation,
     };
     use collomatique_state_colloscopes::group_lists::{
         GroupList, GroupListFilling, GroupListParameters, GroupLists, PrefilledGroup,
@@ -14232,6 +14292,11 @@ fn snapshot_document(path: &Path) {
         )]
         .into_iter()
         .collect(),
+    };
+    inner_data.params.export_orientations = ExportOrientations {
+        slots: [(slot(72), TextOrientation::Horizontal)]
+            .into_iter()
+            .collect(),
     };
 
     // The colloscope itself, written through the canonical sparse writers:
