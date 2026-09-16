@@ -15,13 +15,12 @@
 //! Written through the eleven setters of [ExportConfig] — `set_global`, the
 //! five `set_*_enabled` toggles and the five `set_*_config` section writes.
 //! Each of them replaces one field of the configuration whole, since the
-//! sections themselves are wholes; none of them creates anything, and none of
-//! them can be refused by the document: the configuration is pure presentation
-//! data that names no entity, so there is nothing here for the cascade to
-//! repair and nothing for the model to object to. `ExportConfigUpdateError`
-//! has no variants at all, which is that same sentence written in rust — what
-//! a value carries is the value boundary's business, as ever, and that is the
-//! only refusal this family has.
+//! sections themselves are wholes; none of them creates anything. The
+//! configuration is pure presentation data, so there is nothing here for the
+//! cascade to repair. The one exception is the colloscope sheet: it names
+//! slots through its forced text orientations, and the op refuses a slot that
+//! is not live (`ExportConfigUpdateError::InvalidSlotId`).
+//! Everything else a value carries is the value boundary's business, as ever.
 
 use std::collections::BTreeMap;
 
@@ -260,10 +259,18 @@ impl ExportConfig {
     /// which this never touches: the flag is beside the section, not in it.
     fn set_colloscope_config(&self, py: Python<'_>, data: &Bound<'_, PyAny>) -> PyResult<OpResult> {
         let config = ExportColloscopeConfigData::from_py(&self.doc, data)?;
+        let forced = self.with_data(py, |data| {
+            data.params
+                .export_orientations
+                .slots
+                .iter()
+                .map(|(id, orientation)| (id, *orientation))
+                .collect()
+        });
 
         self.write(
             py,
-            UpdateOp::ExportConfig(ExportConfigUpdateOp::UpdateColloscopeConfig(config)),
+            UpdateOp::ExportConfig(ExportConfigUpdateOp::UpdateColloscopeConfig(config, forced)),
         )
     }
 

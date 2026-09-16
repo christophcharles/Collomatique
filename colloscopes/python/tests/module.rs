@@ -2541,6 +2541,7 @@ fn the_export_configuration_is_rewritten_section_by_section() {
         label(ExportConfigUpdateOp::UpdatePerGroupListEnabled(true)),
         label(ExportConfigUpdateOp::UpdateColloscopeConfig(
             ColloscopeConfig::default(),
+            BTreeMap::new(),
         )),
         label(ExportConfigUpdateOp::UpdateAllGroupsConfig(
             PerStudentGroupsConfig::default_all_groups(),

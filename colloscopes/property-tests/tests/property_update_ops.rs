@@ -70,7 +70,7 @@ use collomatique_ops::{
 };
 use collomatique_state::{AppState, traits::Manager};
 use collomatique_state_colloscopes::{
-    Data, Fix, InnerData,
+    Data, Fix, InnerData, TextOrientation,
     group_lists::{GroupList, GroupListFilling},
     ids::{
         GroupListId, Id, IncompatId, PairingRuleId, PeriodId, SlotId, SlotPairingRuleId, StudentId,
@@ -401,7 +401,7 @@ fn gen_update_op(
         "settings" => UpdateOp::Settings(gen_settings(rng, &pools, invalid)),
         "balancing" => UpdateOp::Balancing(gen_balancing(rng, &pools, invalid)),
         "colloscope" => UpdateOp::Colloscope(gen_colloscope(rng, inner, &pools, invalid)),
-        "export_config" => UpdateOp::ExportConfig(gen_export_config(rng)),
+        "export_config" => UpdateOp::ExportConfig(gen_export_config(rng, &pools)),
         "anonymize" => UpdateOp::Anonymize(gen_anonymize(rng)),
         _ => unreachable!(),
     };
@@ -1256,7 +1256,7 @@ fn gen_install_colloscope(
     contents
 }
 
-fn gen_export_config(rng: &mut ChaCha8Rng) -> ExportConfigUpdateOp {
+fn gen_export_config(rng: &mut ChaCha8Rng, pools: &Pools) -> ExportConfigUpdateOp {
     match rng.random_range(0..11) {
         0 => ExportConfigUpdateOp::UpdateGlobalConfig(synth::global_config(rng)),
         1 => ExportConfigUpdateOp::UpdateColloscopeEnabled(rng.random_bool(0.5)),
@@ -1264,7 +1264,20 @@ fn gen_export_config(rng: &mut ChaCha8Rng) -> ExportConfigUpdateOp {
         3 => ExportConfigUpdateOp::UpdatePrefilledGroupsEnabled(rng.random_bool(0.5)),
         4 => ExportConfigUpdateOp::UpdateAutomaticGroupsEnabled(rng.random_bool(0.5)),
         5 => ExportConfigUpdateOp::UpdatePerGroupListEnabled(rng.random_bool(0.5)),
-        6 => ExportConfigUpdateOp::UpdateColloscopeConfig(synth::colloscope_config(rng)),
+        6 => {
+            let mut forced = BTreeMap::new();
+            if !pools.slot_ids.is_empty() {
+                for _ in 0..rng.random_range(0..=3u32) {
+                    let orientation = if rng.random_bool(0.5) {
+                        TextOrientation::Horizontal
+                    } else {
+                        TextOrientation::Vertical
+                    };
+                    forced.insert(pick(rng, &pools.slot_ids), orientation);
+                }
+            }
+            ExportConfigUpdateOp::UpdateColloscopeConfig(synth::colloscope_config(rng), forced)
+        }
         7 => ExportConfigUpdateOp::UpdateAllGroupsConfig(synth::per_student_groups_config(rng)),
         8 => {
             ExportConfigUpdateOp::UpdatePrefilledGroupsConfig(synth::per_student_groups_config(rng))
@@ -1278,7 +1291,7 @@ fn gen_export_config(rng: &mut ChaCha8Rng) -> ExportConfigUpdateOp {
 
 /// The family's one op, and its whole payload is a seed — there is no address
 /// to point at nothing and no payload the state layer can refuse, so `invalid`
-/// has nothing to act on here, the same as [`gen_export_config`].
+/// has nothing to act on here.
 fn gen_anonymize(rng: &mut ChaCha8Rng) -> AnonymizeUpdateOp {
     AnonymizeUpdateOp::AnonymizeNames {
         seed: rng.random::<u64>(),

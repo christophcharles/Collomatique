@@ -20,6 +20,7 @@ pub struct ExportPanel {
     export_config: export_config::ExportConfig,
     file_name: Option<PathBuf>,
     annotations: BTreeSet<String>,
+    export_orientations: collomatique_state_colloscopes::export_orientations::ExportOrientations,
     colloscope_config_dialog: Controller<colloscope_config_dialog::Dialog>,
     global_config_dialog: Controller<global_config_dialog::Dialog>,
     all_groups_config_dialog: Controller<per_student_groups_config_dialog::Dialog>,
@@ -34,6 +35,7 @@ pub enum ExportPanelInput {
         export_config::ExportConfig,
         Option<PathBuf>,
         BTreeSet<String>,
+        collomatique_state_colloscopes::export_orientations::ExportOrientations,
     ),
     ExportClicked,
 
@@ -601,6 +603,7 @@ impl Component for ExportPanel {
             export_config: export_config::ExportConfig::default(),
             file_name: None,
             annotations: BTreeSet::new(),
+            export_orientations: Default::default(),
             colloscope_config_dialog,
             global_config_dialog,
             all_groups_config_dialog,
@@ -631,10 +634,11 @@ impl Component for ExportPanel {
 
     fn update(&mut self, message: Self::Input, sender: ComponentSender<Self>, root: &Self::Root) {
         match message {
-            ExportPanelInput::Update(config, file_name, annotations) => {
+            ExportPanelInput::Update(config, file_name, annotations, export_orientations) => {
                 self.export_config = config;
                 self.file_name = file_name;
                 self.annotations = annotations;
+                self.export_orientations = export_orientations;
             }
             ExportPanelInput::ExportClicked => {
                 let default = match &self.file_name {
@@ -719,8 +723,14 @@ impl Component for ExportPanel {
                     .unwrap();
             }
             ExportPanelInput::RestoreDefaultColloscopeConfigClicked => {
+                let forced = self
+                    .export_orientations
+                    .slots
+                    .iter()
+                    .map(|(id, o)| (id, *o))
+                    .collect();
                 sender.output(ExportPanelOutput::UpdateExportConfig(
-                    collomatique_ops::ExportConfigUpdateOp::UpdateColloscopeConfig(collomatique_state_colloscopes::export_config::ColloscopeConfig::default())
+                    collomatique_ops::ExportConfigUpdateOp::UpdateColloscopeConfig(collomatique_state_colloscopes::export_config::ColloscopeConfig::default(), forced)
                 )).unwrap();
             }
             ExportPanelInput::RestoreDefaultAllGroupsConfigClicked => {
@@ -774,9 +784,17 @@ impl Component for ExportPanel {
                 if self.export_config.colloscope_config == config {
                     return;
                 }
+                let forced = self
+                    .export_orientations
+                    .slots
+                    .iter()
+                    .map(|(id, o)| (id, *o))
+                    .collect();
                 sender
                     .output(ExportPanelOutput::UpdateExportConfig(
-                        collomatique_ops::ExportConfigUpdateOp::UpdateColloscopeConfig(config),
+                        collomatique_ops::ExportConfigUpdateOp::UpdateColloscopeConfig(
+                            config, forced,
+                        ),
                     ))
                     .unwrap();
             }
