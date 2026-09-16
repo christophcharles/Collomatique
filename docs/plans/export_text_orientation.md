@@ -106,7 +106,7 @@ op and the two user surfaces come last.
 |---|---|---|
 | 1 (done, `bf533a4a`) | state-colloscopes, ops (warning text), python (reference site) | feat(state-colloscopes): per-slot export text orientations, with cascade |
 | 2 (done, `a06c37ee`) | storage, testgen-colloscopes, property-tests, python (tests), docs/file_format | feat(storage): spec 3 — the SlotExportOrientations block |
-| 3 | xlsx | feat(xlsx): interrogation cells follow the slot's text orientation |
+| 3 (done, `e5b1f0eb`) | xlsx | feat(xlsx): interrogation cells follow the slot's text orientation |
 | 4 | ops, property-tests, python (compile) | feat(ops): UpdateColloscopeConfig carries the forced slot orientations |
 | 5 | python, docs/python | feat(python): slot export orientations in ExportColloscopeConfigData |
 | 6 | gtk4 | feat(gtk4): per-slot text orientation in the colloscope sheet dialog |
@@ -927,6 +927,15 @@ both, and the spreadsheet application auto-fits the vertical rows on open
 (what the existing week-dates row already relies on). If a row does not
 auto-fit, that is reported to the user, not silently patched with explicit
 heights.
+
+### 3.4 As landed (commit `e5b1f0eb`)
+
+Phase 3 is done as planned, with one small difference: `TextOrientation` is
+imported from the crate root (`collomatique_state_colloscopes::{InnerData,
+TextOrientation}`, where phase 1 re-exports it) instead of spelled with its
+full path at the comparison. The workspace suite is green (1833 passed). No
+exported sheet has been opened yet; the checks of 3.3 remain owed to phases 5
+and 6.
 
 ---
 
