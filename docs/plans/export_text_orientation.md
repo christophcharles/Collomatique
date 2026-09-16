@@ -105,7 +105,7 @@ op and the two user surfaces come last.
 | Phase | Crates | Commit subject |
 |---|---|---|
 | 1 (done, `bf533a4a`) | state-colloscopes, ops (warning text), python (reference site) | feat(state-colloscopes): per-slot export text orientations, with cascade |
-| 2 | storage, testgen-colloscopes, property-tests, python (tests), docs/file_format | feat(storage): spec 3 — the SlotExportOrientations block |
+| 2 (done, `a06c37ee`) | storage, testgen-colloscopes, property-tests, python (tests), docs/file_format | feat(storage): spec 3 — the SlotExportOrientations block |
 | 3 | xlsx | feat(xlsx): interrogation cells follow the slot's text orientation |
 | 4 | ops, property-tests, python (compile) | feat(ops): UpdateColloscopeConfig carries the forced slot orientations |
 | 5 | python, docs/python | feat(python): slot export orientations in ExportColloscopeConfigData |
@@ -836,6 +836,46 @@ New:
 `cargo test --workspace` once. Then with the application: open and re-save an
 existing `.collomatique` file and confirm the file is byte-identical (the
 table is empty, so no new block).
+
+### 2.11 As landed (commit `a06c37ee`)
+
+Phase 2 is done. It differs from the sections above in these points.
+
+- **Generator (2.6).** The testgen generator does not place slots and then
+  decorate them: it is a random walk that draws one op per step from the live
+  id pools. So there is no "after the slots are placed" hook, and nothing
+  forces "one slot in four". Instead `gen_export_config(rng, &pools, invalid)`,
+  on the `gen_balancing` template, now draws:
+  - when the state has no slot, or with probability 0.4, the whole-struct
+    `ExportConfigOp::Update`, as before;
+  - otherwise `SetSlotOrientation` on a live slot, forcing an orientation
+    (0.75) or clearing one (0.25);
+  - on an invalid draw, `SetSlotOrientation` on a dangling slot, which the
+    precheck bounces. Before this commit the family ignored `invalid`.
+
+  The family keeps its weight of 3. That rate was enough: the both-ways
+  `FIX_VARIANTS` pin (2.9) is green, so the walk renders
+  `ClearSlotExportOrientation`. `synth::text_orientation(rng)` is as planned.
+- **Spec level.** `canonical_spec_version` answers 3 through one arm,
+  `BlockName::SubjectWeekPatterns | BlockName::SlotExportOrientations => 3`.
+- **Decoder placement.** `reconstruct_slot_export_orientations` is called
+  right after `reconstruct_slots`, and the function sits just before
+  `reconstruct_incompats`. The encoder's `text_orientation` takes
+  `&TextOrientation`, like its neighbour `orientation`.
+- **Storage tests (2.7).** The envelope test's two new cases share one
+  `ORIENTATIONS_BLOCK` constant. The fixture `slot_orientation_document` has
+  one period of one week (id 20), subject 2, teacher 3 and slot 7, and no week
+  pattern. The golden fixture diff was exactly the one planned entry, with
+  rows for slots 23 (`Vertical`) and 25 (`Horizontal`).
+- **Mutation checks.** Flattening `canonical_needed_entry` to `true` turns
+  five storage tests red (the golden fixture, the envelope test, and the three
+  new decode tests); dropping the dangling-slot check turns one red. Note for
+  later phases: run such checks with `cargo test --no-fail-fast`, otherwise
+  cargo stops at the first red test binary and hides the others.
+- **Python placeholder.** Storage now persists rows and the `refs_document`
+  fixture carries one, so the `Default::default()` in
+  `DocumentData::from_py` (5.2) can now erase real rows. Phase 5 must replace
+  it.
 
 ---
 
