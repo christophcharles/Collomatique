@@ -107,7 +107,7 @@ op and the two user surfaces come last.
 | 1 (done, `bf533a4a`) | state-colloscopes, ops (warning text), python (reference site) | feat(state-colloscopes): per-slot export text orientations, with cascade |
 | 2 (done, `a06c37ee`) | storage, testgen-colloscopes, property-tests, python (tests), docs/file_format | feat(storage): spec 3 — the SlotExportOrientations block |
 | 3 (done, `e5b1f0eb`) | xlsx | feat(xlsx): interrogation cells follow the slot's text orientation |
-| 4 | ops, property-tests, python (compile) | feat(ops): UpdateColloscopeConfig carries the forced slot orientations |
+| 4 (done, `15324e84`) | ops, property-tests, python (compile), gtk4 (compile) | feat(ops): UpdateColloscopeConfig carries the forced slot orientations |
 | 5 | python, docs/python | feat(python): slot export orientations in ExportColloscopeConfigData |
 | 6 | gtk4 | feat(gtk4): per-slot text orientation in the colloscope sheet dialog |
 
@@ -1089,6 +1089,36 @@ from `set_colloscope_config` with a stale slot handle in `slot_orientations`.
 ### 4.5 Verification
 
 `cargo test --workspace` once.
+
+### 4.6 As landed (commit `15324e84`)
+
+Phase 4 is done as planned, with these differences:
+
+- In `apply_to_session`, the table is borrowed from the session, not
+  cloned: the list of changes is collected before the first op is issued,
+  so the borrow ends in time.
+- The ops tests build their document with `UpdateOp::apply` (subject,
+  teacher, two slots), not with a helper in `test_utils.rs`.
+- The history test undoes **twice**, not once. After two updates, one undo
+  brings back the first map; the second undo removes both of its rows at
+  once, which is what shows the map is one history entry.
+- The unchanged-map test reads the op count of the undone entry
+  (`undo().inner().len() == 1`).
+- Two mutation checks were run and reverted: rewriting unchanged rows turns
+  the unchanged-map test red; skipping row removals turns the history test
+  red.
+- The gtk4 model stores the `ExportOrientations` in a new
+  `export_orientations` field (initialised with `Default::default()`), and
+  `editor.rs` sends the clone.
+- Doc comments that said the export config family cannot be refused were
+  reworded: the Anonymize comment in `python/src/errors.rs` (it began with
+  "Same:"), the module doc of `python/src/collections/export_config.rs`,
+  and the doc of `gen_anonymize` in the property tests (it pointed at
+  `gen_export_config` as a family with no address).
+- The property-test generator has no `invalid` branch for the new address:
+  it never draws a dead slot id.
+
+The workspace suite is green (1837 passed, 0 failed).
 
 ---
 
