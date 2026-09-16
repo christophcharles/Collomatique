@@ -15,6 +15,7 @@ use collomatique_state_colloscopes::{
     SubjectParameters, SubjectPeriodicity,
     balancing::BalancingOptions,
     export_config,
+    export_orientations::TextOrientation,
     group_lists::{GroupListFilling, GroupListParameters, PrefilledGroup},
     ids::{PeriodId, SlotId, StudentId, SubjectId, TeacherId, WeekId, WeekPatternId},
     incompats::Incompatibility,
@@ -454,6 +455,14 @@ fn orientation(rng: &mut ChaCha8Rng) -> export_config::PageOrientation {
         export_config::PageOrientation::Portrait
     } else {
         export_config::PageOrientation::Landscape
+    }
+}
+
+pub fn text_orientation(rng: &mut ChaCha8Rng) -> TextOrientation {
+    if rng.random_bool(0.5) {
+        TextOrientation::Horizontal
+    } else {
+        TextOrientation::Vertical
     }
 }
 

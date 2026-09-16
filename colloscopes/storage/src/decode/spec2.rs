@@ -36,12 +36,6 @@ use mem::{
     SubjectId, TeacherId, WeekId, WeekPatternId,
 };
 
-/// Every block name declares canonical envelope values (spec §2), frozen
-/// with the block name itself. `needed_entry` is `true` for all of them;
-/// the spec level is per block — see
-/// [BlockName::canonical_spec_version].
-const CANONICAL_NEEDED_ENTRY: bool = true;
-
 pub fn decode(
     entries: &[RawEntry],
     version: &Version,
@@ -89,6 +83,9 @@ impl format::Blocks {
             Block::Colloscope(b) => store_block(&mut self.colloscope, b, name),
             Block::ExportConfig(b) => store_block(&mut self.export_config, b, name),
             Block::SubjectWeekPatterns(b) => store_block(&mut self.subject_week_patterns, b, name),
+            Block::SlotExportOrientations(b) => {
+                store_block(&mut self.slot_export_orientations, b, name)
+            }
         }
     }
 }
@@ -130,8 +127,10 @@ fn collect_blocks(
             continue;
         };
 
+        // Both canonical envelope values are frozen per block name (spec §2):
+        // see the two `BlockName::canonical_*` methods.
         if entry.minimum_spec_version != block_name.canonical_spec_version()
-            || entry.needed_entry != CANONICAL_NEEDED_ENTRY
+            || entry.needed_entry != block_name.canonical_needed_entry()
         {
             return Err(DecodeError::MismatchedSpecRequirementInEntry(
                 block_name.as_str(),
@@ -334,6 +333,10 @@ fn reconstruct(blocks: Blocks) -> Result<InnerData, DecodeError> {
         &teachers,
         &week_patterns,
     )?;
+    let export_orientations = reconstruct_slot_export_orientations(
+        blocks.slot_export_orientations.unwrap_or_default(),
+        &slots,
+    )?;
     let incompats = reconstruct_incompats(
         blocks.incompatibilities.unwrap_or_default(),
         &subjects,
@@ -367,7 +370,7 @@ fn reconstruct(blocks: Blocks) -> Result<InnerData, DecodeError> {
         pairings,
         slot_pairings,
         balancing,
-        export_orientations: Default::default(),
+        export_orientations,
     };
 
     let colloscope = reconstruct_colloscope(blocks.colloscope.unwrap_or_default(), &params)?;
@@ -829,6 +832,40 @@ fn reconstruct_slots(
         block: BlockName::Slots.as_str(),
         id: e.0.inner(),
     })
+}
+
+fn reconstruct_slot_export_orientations(
+    block: format::slot_export_orientations::SlotExportOrientations,
+    slots: &mem::slots::Slots,
+) -> Result<mem::export_orientations::ExportOrientations, DecodeError> {
+    let mut table = BTreeMap::new();
+    for row in block.into_inner() {
+        if slots.find_slot(id::<SlotId>(row.slot_id)).is_none() {
+            return Err(DecodeError::DanglingReference {
+                block: BlockName::SlotExportOrientations.as_str(),
+                row: RowKey::Id(row.slot_id),
+                referenced: IdKind::Slot,
+                id: row.slot_id,
+            });
+        }
+        table.insert(id::<SlotId>(row.slot_id), text_orientation(row.orientation));
+    }
+    Ok(mem::export_orientations::ExportOrientations {
+        slots: table.into(),
+    })
+}
+
+fn text_orientation(
+    orientation: format::slot_export_orientations::TextOrientation,
+) -> mem::export_orientations::TextOrientation {
+    match orientation {
+        format::slot_export_orientations::TextOrientation::Horizontal => {
+            mem::export_orientations::TextOrientation::Horizontal
+        }
+        format::slot_export_orientations::TextOrientation::Vertical => {
+            mem::export_orientations::TextOrientation::Vertical
+        }
+    }
 }
 
 fn reconstruct_incompats(

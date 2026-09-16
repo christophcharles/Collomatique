@@ -12835,7 +12835,8 @@ fn real_file_choosers_open_one_after_another() {
 /// assignments row and an association, teachers with subjects, a subject
 /// following a week pattern, slots with a subject, a teacher and a week
 /// pattern, an incompatibility, pairing rules on both levels, settings and
-/// balancing overrides, both group-list fillings, and a filled colloscope. The example covers some of these and not the
+/// balancing overrides, a forced export orientation, both group-list
+/// fillings, and a filled colloscope. The example covers some of these and not the
 /// others — subject pairing rules, overrides and a colloscope are its known
 /// holes — so the fixture is built as an `InnerData` through the sealed types'
 /// own constructors and passed through `Data::from_inner_data`, so a fixture
@@ -12844,6 +12845,9 @@ fn real_file_choosers_open_one_after_another() {
 fn refs_document(path: &Path) {
     use collomatique_state_colloscopes::assignments::Assignments;
     use collomatique_state_colloscopes::balancing::{Balancing, BalancingOptions};
+    use collomatique_state_colloscopes::export_orientations::{
+        ExportOrientations, TextOrientation,
+    };
     use collomatique_state_colloscopes::group_lists::{
         GroupList, GroupListFilling, GroupListParameters, GroupLists, PrefilledGroup,
     };
@@ -13281,6 +13285,11 @@ fn refs_document(path: &Path) {
         .into_iter()
         .collect(),
     };
+    inner_data.params.export_orientations = ExportOrientations {
+        slots: [(slot(73), TextOrientation::Vertical)]
+            .into_iter()
+            .collect(),
+    };
 
     // The colloscope itself, written through the canonical sparse writers:
     // three cells on three slots and three weeks — one of them carrying two
@@ -13375,7 +13384,7 @@ fn what_points_at_an_entity() {
         .collect();
 
     // The fixture is only worth reading if every site class has at least one
-    // edge to read; the twenty-five names collected below are that check.
+    // edge to read; the twenty-six names collected below are that check.
     let mut seen: BTreeSet<String> = BTreeSet::new();
     let mut compare = |name: &str, expected: Vec<Vec<(String, Vec<usize>)>>| {
         assert_eq!(
@@ -13629,7 +13638,7 @@ fn what_points_at_an_entity() {
 
     assert_eq!(
         seen.len(),
-        25,
+        26,
         "the fixture holds at least one edge of every site class"
     );
     assert!(global::<bool>(&globals, "never_referenced"));

@@ -131,7 +131,7 @@ const FAMILIES: [&str; 16] = [
 /// variant the walk renders that is on neither this list nor
 /// [`OPS_UNREACHABLE_FIX_VARIANTS`] fails it too (the vocabulary grew and this
 /// guard has to be told). Names as [`Fix`]'s own `Debug` prints them.
-const FIX_VARIANTS: [&str; 25] = [
+const FIX_VARIANTS: [&str; 26] = [
     "RemoveSubjectPeriodExclusion",
     "RemoveStudentPeriodExclusion",
     "RemovePairingRulePeriodExclusion",
@@ -146,6 +146,7 @@ const FIX_VARIANTS: [&str; 25] = [
     "DeleteIncompat",
     "DeletePairingRule",
     "ClearSubjectBalancing",
+    "ClearSlotExportOrientation",
     "RemoveStudentFromGroupListPrefill",
     "RemoveStudentGroupListExclusion",
     "ClearStudentSettings",
