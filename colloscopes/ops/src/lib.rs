@@ -77,6 +77,7 @@ pub enum OpCategory {
     WeekPatterns,
     Slots,
     Incompatibilities,
+    IncompatExceptions,
     Pairings,
     SlotPairings,
     GroupLists,

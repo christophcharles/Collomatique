@@ -154,6 +154,7 @@ pub struct DynamicColumnView<T, S> {
     /// The internal selection model.
     pub selection_model: S,
     columns: HashMap<String, gtk::ColumnViewColumn>,
+    columns_list: Vec<gtk::ColumnViewColumn>,
     store: gio::ListStore,
     active_model: gio::ListModel,
     base_model: gio::ListModel,
@@ -210,6 +211,7 @@ where
             store,
             view,
             columns: HashMap::new(),
+            columns_list: Vec::new(),
             active_model: base_model.clone(),
             base_model,
             _ty: PhantomData,
@@ -297,13 +299,14 @@ where
         }
 
         self.view.append_column(&c);
+        self.columns_list.push(c.clone());
         self.columns.insert(column.column_name(), c);
     }
 
     /// Remove all columns.
     pub fn clear_columns(&mut self) {
-        for column in self.columns.values() {
-            self.view.remove_column(column);
+        for column in self.columns_list.drain(..) {
+            self.view.remove_column(&column);
         }
         self.columns.clear();
     }

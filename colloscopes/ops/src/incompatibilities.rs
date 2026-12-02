@@ -284,23 +284,24 @@ impl IncompatibilitiesUpdateOp {
     }
 
     pub fn get_desc(&self) -> (OpCategory, String) {
-        (
-            OpCategory::Incompatibilities,
-            match self {
-                IncompatibilitiesUpdateOp::AddNewIncompat(_) => {
-                    "Ajouter une incompatibilité horaire".into()
-                }
-                IncompatibilitiesUpdateOp::DeleteIncompat(_) => {
-                    "Supprimer une incompatibilité horaire".into()
-                }
-                IncompatibilitiesUpdateOp::UpdateIncompat(_, _) => {
-                    "Modifier une incompatibilité horaire".into()
-                }
-                IncompatibilitiesUpdateOp::SetStudentLevel(_, _, _, _) => {
-                    "Modifier une exception d'incompatibilité".into()
-                }
-            },
-        )
+        match self {
+            IncompatibilitiesUpdateOp::AddNewIncompat(_) => (
+                OpCategory::Incompatibilities,
+                "Ajouter une incompatibilité horaire".into(),
+            ),
+            IncompatibilitiesUpdateOp::DeleteIncompat(_) => (
+                OpCategory::Incompatibilities,
+                "Supprimer une incompatibilité horaire".into(),
+            ),
+            IncompatibilitiesUpdateOp::UpdateIncompat(_, _) => (
+                OpCategory::Incompatibilities,
+                "Modifier une incompatibilité horaire".into(),
+            ),
+            IncompatibilitiesUpdateOp::SetStudentLevel(_, _, _, _) => (
+                OpCategory::IncompatExceptions,
+                "Modifier une exception d'incompatibilité".into(),
+            ),
+        }
     }
 }
 
@@ -721,6 +722,10 @@ mod tests {
             incompat,
             Some(IncompatLevel::Hard),
         );
+        assert!(matches!(
+            set_hard.get_desc().0,
+            OpCategory::IncompatExceptions
+        ));
         assert_eq!(
             set_hard.get_desc().1,
             "Modifier une exception d'incompatibilité"
@@ -793,7 +798,11 @@ mod tests {
             Some(IncompatLevel::Soft)
         );
 
-        // Undo restores the explicit Hard override with the right label.
+        // Undo restores the explicit Hard override with the right category and label.
+        assert!(matches!(
+            state_cleared.get_undo_name().map(|d| &d.0),
+            Some(OpCategory::IncompatExceptions)
+        ));
         assert_eq!(
             state_cleared.get_undo_name().map(|d| d.1.as_str()),
             Some("Modifier une exception d'incompatibilité")

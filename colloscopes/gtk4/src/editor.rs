@@ -62,6 +62,7 @@ mod export;
 mod export_panel;
 mod general_planning;
 mod group_lists;
+mod incompat_exceptions;
 mod incompats;
 mod pairings;
 mod python_repl;
@@ -192,10 +193,11 @@ enum PanelNumbers {
     Assignments = 9,
     GroupLists = 10,
     ExtraSettings = 11,
-    Balancing = 12,
-    Colloscope = 13,
-    Export = 14,
-    AdvancedTools = 15,
+    IncompatExceptions = 12,
+    Balancing = 13,
+    Colloscope = 14,
+    Export = 15,
+    AdvancedTools = 16,
 }
 
 impl PanelNumbers {
@@ -218,6 +220,7 @@ impl PanelNumbers {
             PanelNumbers::Assignments,
             PanelNumbers::GroupLists,
             PanelNumbers::ExtraSettings,
+            PanelNumbers::IncompatExceptions,
             PanelNumbers::Balancing,
             PanelNumbers::Colloscope,
             PanelNumbers::Export,
@@ -241,6 +244,7 @@ impl PanelNumbers {
             PanelNumbers::Pairings => "pairings",
             PanelNumbers::Balancing => "balancing",
             PanelNumbers::ExtraSettings => "extra_settings",
+            PanelNumbers::IncompatExceptions => "incompat_exceptions",
             PanelNumbers::Colloscope => "colloscope",
             PanelNumbers::Export => "export",
             PanelNumbers::AdvancedTools => "advanced_tools",
@@ -262,6 +266,7 @@ impl PanelNumbers {
             PanelNumbers::Pairings => "Appariements des matières",
             PanelNumbers::Balancing => "Équilibrage des colles",
             PanelNumbers::ExtraSettings => "Paramètres par élève",
+            PanelNumbers::IncompatExceptions => "Exceptions d'incompatibilités",
             PanelNumbers::Colloscope => "Colloscope",
             PanelNumbers::Export => "Exporter",
             PanelNumbers::AdvancedTools => "Outils avancés",
@@ -304,6 +309,7 @@ pub struct EditorPanel {
     slots: Controller<slots::Slots>,
     slot_pairings: Controller<slot_pairings::SlotPairings>,
     incompats: Controller<incompats::Incompats>,
+    incompat_exceptions: Controller<incompat_exceptions::IncompatExceptions>,
     group_lists: Controller<group_lists::GroupLists>,
     pairings: Controller<pairings::Pairings>,
     settings: Controller<settings::Settings>,
@@ -550,6 +556,37 @@ impl EditorPanel {
                     .clone(),
             ))
             .unwrap();
+        self.incompat_exceptions
+            .sender()
+            .send(incompat_exceptions::IncompatExceptionsInput::Update(
+                self.data.get_data().get_inner_data().params.periods.clone(),
+                self.data.get_data().get_inner_data().params.weeks.clone(),
+                self.data
+                    .get_data()
+                    .get_inner_data()
+                    .params
+                    .subjects
+                    .clone(),
+                self.data
+                    .get_data()
+                    .get_inner_data()
+                    .params
+                    .students
+                    .clone(),
+                self.data
+                    .get_data()
+                    .get_inner_data()
+                    .params
+                    .assignments
+                    .clone(),
+                self.data
+                    .get_data()
+                    .get_inner_data()
+                    .params
+                    .incompats
+                    .clone(),
+            ))
+            .unwrap();
         self.pairings
             .sender()
             .send(pairings::PairingsInput::Update(
@@ -669,6 +706,9 @@ impl EditorPanel {
             collomatique_ops::OpCategory::WeekPatterns => Some(PanelNumbers::WeekPatterns),
             collomatique_ops::OpCategory::Slots => Some(PanelNumbers::Slots),
             collomatique_ops::OpCategory::Incompatibilities => Some(PanelNumbers::Incompats),
+            collomatique_ops::OpCategory::IncompatExceptions => {
+                Some(PanelNumbers::IncompatExceptions)
+            }
             collomatique_ops::OpCategory::Pairings => Some(PanelNumbers::Pairings),
             collomatique_ops::OpCategory::SlotPairings => Some(PanelNumbers::SlotPairings),
             collomatique_ops::OpCategory::GroupLists => Some(PanelNumbers::GroupLists),
@@ -936,6 +976,12 @@ impl Component for EditorPanel {
                     incompats::IncompatsOutput::PresentParent => EditorInput::PresentParent,
                 });
 
+        let incompat_exceptions = incompat_exceptions::IncompatExceptions::builder()
+            .launch(())
+            .forward(sender.input_sender(), |op| {
+                EditorInput::UpdateOp(collomatique_ops::UpdateOp::Incompatibilities(op))
+            });
+
         let group_lists =
             group_lists::GroupLists::builder()
                 .launch(())
@@ -1148,6 +1194,7 @@ impl Component for EditorPanel {
             slots,
             slot_pairings,
             incompats,
+            incompat_exceptions,
             group_lists,
             pairings,
             settings,
@@ -1180,6 +1227,9 @@ impl Component for EditorPanel {
                 PanelNumbers::Pairings => model.pairings.widget().clone().upcast(),
                 PanelNumbers::Balancing => model.balancing.widget().clone().upcast(),
                 PanelNumbers::ExtraSettings => model.settings.widget().clone().upcast(),
+                PanelNumbers::IncompatExceptions => {
+                    model.incompat_exceptions.widget().clone().upcast()
+                }
                 PanelNumbers::Colloscope => model.colloscope.widget().clone().upcast(),
                 PanelNumbers::Export => model.export_panel.widget().clone().upcast(),
                 PanelNumbers::AdvancedTools => model.advanced_tools.widget().clone().upcast(),
