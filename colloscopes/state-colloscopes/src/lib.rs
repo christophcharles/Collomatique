@@ -29,7 +29,7 @@ pub use ids::{
 };
 pub mod ops;
 pub use export_orientations::TextOrientation;
-pub use incompats::IncompatLevel;
+pub use incompats::{IncompatLevel, IncompatViolation};
 pub use ops::{
     AnnotatedOp, AssignmentOp, BalancingOp, ColloscopeOp, ExportConfigOp, GroupListOp, IncompatOp,
     Op, PairingOp, PeriodOp, SettingsOp, SlotOp, SlotPairingOp, StudentOp, SubjectOp, TeacherOp,

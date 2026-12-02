@@ -30,6 +30,17 @@ pub enum IncompatLevel {
 
 collomatique_state::impl_content_ord_atom!(IncompatLevel);
 
+/// One incompatibility violated by a student sitting at a colloscope cell.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct IncompatViolation {
+    /// Student whose incompatibility is violated on the cell
+    pub student: StudentId,
+    /// Incompatibility being violated
+    pub incompat: IncompatId,
+    /// Effective enforcement level resolved for `(period, student, incompat)`
+    pub level: IncompatLevel,
+}
+
 /// Description of the schedule incompatibilities
 #[derive(Clone, Debug, Default, PartialEq, Eq, ContentOrd)]
 pub struct Incompats {
