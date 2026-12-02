@@ -13,15 +13,20 @@
 //!
 //! Each `(period, student, incompat)` triple may carry an explicit enforcement
 //! override (`set_student_level`), stored verbatim even when equal to the
-//! incompatibility's default level. Removing an incompatibility clears every
+//! incompatibility's default level, and a period's overrides can be copied from
+//! the previous period in one write (`duplicate_previous_period_overrides`),
+//! keeping only entries whose student is assigned to the incompatibility's
+//! subject on the target period. Removing an incompatibility clears every
 //! override naming it, and updating its subject clears overrides for students
 //! not assigned to the new subject — both reported on the returned `OpResult`.
 //!
 //! Dead or foreign arguments are caught on this side of the ops by
 //! [crate::handles::argument] and [crate::data::IncompatData], raising
-//! `StaleHandleError`. `set_student_level` keeps one refusal for the model:
-//! a student not assigned to the incompatibility's subject on the requested
-//! period raises `IncompatibilitiesError`.
+//! `StaleHandleError`. The family keeps two refusals for the model, both
+//! raising `IncompatibilitiesError`: `set_student_level` rejects a student not
+//! assigned to the incompatibility's subject on the requested period, and
+//! `duplicate_previous_period_overrides` rejects the first period, which has
+//! no previous period to copy from.
 
 use pyo3::prelude::*;
 use pyo3::types::{PyAny, PyTuple};
@@ -298,6 +303,30 @@ impl Incompats {
                 incompat_id,
                 level.map(IncompatLevel::to_model),
             )),
+        )
+    }
+
+    /// Copies the previous period's per-student overrides into `period`
+    ///
+    /// Replaces every override on `period` with the previous period's overrides
+    /// for students assigned to each incompatibility's subject on `period`, in
+    /// one write and one undo step. Unassigned students and subjects excluded
+    /// on `period` are skipped; existing overrides on `period` that do not
+    /// carry over are cleared.
+    ///
+    /// Raises `IncompatibilitiesError` if `period` is the first period.
+    fn duplicate_previous_period_overrides(
+        &self,
+        py: Python<'_>,
+        period: &Bound<'_, PyAny>,
+    ) -> PyResult<OpResult> {
+        let period_id = argument::<Period>(&self.doc, period)?;
+
+        self.write(
+            py,
+            UpdateOp::Incompatibilities(
+                IncompatibilitiesUpdateOp::DuplicatePreviousPeriodOverrides(period_id),
+            ),
         )
     }
 

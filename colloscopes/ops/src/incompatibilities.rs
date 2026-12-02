@@ -14,6 +14,7 @@ pub enum IncompatibilitiesUpdateOp {
         collomatique_state_colloscopes::IncompatId,
         Option<collomatique_state_colloscopes::IncompatLevel>,
     ),
+    DuplicatePreviousPeriodOverrides(collomatique_state_colloscopes::PeriodId),
 }
 
 #[derive(Clone, Debug, Error, Serialize, Deserialize, PartialEq, Eq)]
@@ -26,6 +27,8 @@ pub enum IncompatibilitiesUpdateError {
     UpdateIncompat(#[from] UpdateIncompatError),
     #[error(transparent)]
     SetStudentLevel(#[from] SetStudentLevelError),
+    #[error(transparent)]
+    DuplicatePreviousPeriodOverrides(#[from] DuplicatePreviousPeriodOverridesError),
 }
 
 #[derive(Clone, Debug, Error, Serialize, Deserialize, PartialEq, Eq)]
@@ -66,6 +69,14 @@ pub enum SetStudentLevelError {
         collomatique_state_colloscopes::StudentId,
         collomatique_state_colloscopes::SubjectId,
     ),
+}
+
+#[derive(Clone, Debug, Error, Serialize, Deserialize, PartialEq, Eq)]
+pub enum DuplicatePreviousPeriodOverridesError {
+    #[error("invalid period id ({0:?})")]
+    InvalidPeriodId(collomatique_state_colloscopes::PeriodId),
+    #[error("given period ({0:?}) is the first period")]
+    FirstPeriodHasNoPreviousPeriod(collomatique_state_colloscopes::PeriodId),
 }
 
 impl IncompatibilitiesUpdateOp {
@@ -280,6 +291,108 @@ impl IncompatibilitiesUpdateOp {
 
                 Ok(None)
             }
+            Self::DuplicatePreviousPeriodOverrides(period_id) => {
+                let (current, desired) = {
+                    let params = &session.get_data().get_inner_data().params;
+                    let Some(position) = params.periods.find_period_position(*period_id) else {
+                        return Err(DuplicatePreviousPeriodOverridesError::InvalidPeriodId(
+                            *period_id,
+                        )
+                        .into());
+                    };
+                    if position == 0 {
+                        return Err(
+                            DuplicatePreviousPeriodOverridesError::FirstPeriodHasNoPreviousPeriod(
+                                *period_id,
+                            )
+                            .into(),
+                        );
+                    }
+                    let previous_period_id = params
+                        .periods
+                        .period_id_at(position - 1)
+                        .expect("position > 0 checked above");
+
+                    let current: std::collections::BTreeMap<_, _> = params
+                        .incompats
+                        .overrides
+                        .iter()
+                        .filter(|((p, _, _), _)| *p == *period_id)
+                        .map(|((_, student_id, incompat_id), level)| {
+                            ((student_id, incompat_id), *level)
+                        })
+                        .collect();
+
+                    let desired: std::collections::BTreeMap<_, _> = params
+                        .incompats
+                        .overrides
+                        .iter()
+                        .filter(|((p, _, _), _)| *p == previous_period_id)
+                        .filter_map(|((_, student_id, incompat_id), level)| {
+                            let incompat = params
+                                .incompats
+                                .incompat_map
+                                .get(&incompat_id)
+                                .expect("valid state overrides only reference live incompats");
+                            params
+                                .assignments
+                                .students(*period_id, incompat.subject_id)
+                                .is_some_and(|students| students.contains(&student_id))
+                                .then_some(((student_id, incompat_id), *level))
+                        })
+                        .collect();
+
+                    (current, desired)
+                };
+
+                for &(student_id, incompat_id) in current.keys() {
+                    if !desired.contains_key(&(student_id, incompat_id)) {
+                        let result = session
+                            .apply(
+                                collomatique_state_colloscopes::Op::Incompat(
+                                    collomatique_state_colloscopes::IncompatOp::SetOverride(
+                                        *period_id,
+                                        student_id,
+                                        incompat_id,
+                                        None,
+                                    ),
+                                ),
+                                self.get_desc(),
+                            )
+                            .unwrap_or_else(|e| {
+                                panic!(
+                                    "Unexpected error clearing override during DuplicatePreviousPeriodOverrides: {e:?}"
+                                )
+                            });
+                        assert!(result.is_none());
+                    }
+                }
+
+                for (&(student_id, incompat_id), &level) in &desired {
+                    if current.get(&(student_id, incompat_id)) != Some(&level) {
+                        let result = session
+                            .apply(
+                                collomatique_state_colloscopes::Op::Incompat(
+                                    collomatique_state_colloscopes::IncompatOp::SetOverride(
+                                        *period_id,
+                                        student_id,
+                                        incompat_id,
+                                        Some(level),
+                                    ),
+                                ),
+                                self.get_desc(),
+                            )
+                            .unwrap_or_else(|e| {
+                                panic!(
+                                    "Unexpected error setting override during DuplicatePreviousPeriodOverrides: {e:?}"
+                                )
+                            });
+                        assert!(result.is_none());
+                    }
+                }
+
+                Ok(None)
+            }
         }
     }
 
@@ -300,6 +413,10 @@ impl IncompatibilitiesUpdateOp {
             IncompatibilitiesUpdateOp::SetStudentLevel(_, _, _, _) => (
                 OpCategory::IncompatExceptions,
                 "Modifier une exception d'incompatibilité".into(),
+            ),
+            IncompatibilitiesUpdateOp::DuplicatePreviousPeriodOverrides(_) => (
+                OpCategory::IncompatExceptions,
+                "Copier les exceptions d'incompatibilités de la période précédente".into(),
             ),
         }
     }
@@ -1079,5 +1196,312 @@ mod tests {
                 .overrides
                 .is_empty()
         );
+    }
+
+    fn period_at(data: &Data, index: usize) -> PeriodId {
+        data.get_inner_data()
+            .params
+            .periods
+            .period_ids()
+            .nth(index)
+            .unwrap_or_else(|| panic!("hogwarts should have at least {} periods", index + 1))
+    }
+
+    /// Returns `(incompat, two_students)` where both students are assigned to
+    /// `incompat.subject_id` on both `p0` and `p1`.
+    fn incompat_with_two_students_across_periods(
+        data: &Data,
+        p0: PeriodId,
+        p1: PeriodId,
+    ) -> (IncompatId, StudentId, StudentId) {
+        let params = &data.get_inner_data().params;
+        for (incompat_id, incompat) in params.incompats.incompat_map.iter() {
+            let (Some(s0), Some(s1)) = (
+                params.assignments.students(p0, incompat.subject_id),
+                params.assignments.students(p1, incompat.subject_id),
+            ) else {
+                continue;
+            };
+            let mut common = s0.intersection(s1).copied();
+            if let (Some(a), Some(b)) = (common.next(), common.next()) {
+                return (incompat_id, a, b);
+            }
+        }
+        panic!("hogwarts should have an incompat with two students assigned on both periods");
+    }
+
+    fn set_override_checked(
+        state: AppState<Data, Desc>,
+        period: PeriodId,
+        student: StudentId,
+        incompat: IncompatId,
+        level: Option<IncompatLevel>,
+    ) -> AppState<Data, Desc> {
+        let mut session = CascadeSession::new(state);
+        let op = IncompatibilitiesUpdateOp::SetStudentLevel(period, student, incompat, level);
+        op.apply_to_session(&mut session)
+            .expect("setting override in test setup should succeed");
+        let (next, warnings) = session.commit(op.get_desc());
+        assert!(
+            warnings.is_empty(),
+            "setup should not cascade: {warnings:?}"
+        );
+        next
+    }
+
+    #[test]
+    fn duplicate_previous_period_overrides_copies_eligible_verbatim_with_label_and_empty_warnings()
+    {
+        let base = hogwarts();
+        let p0 = period_at(base.get_data(), 0);
+        let p1 = period_at(base.get_data(), 1);
+        let (incompat, alice, bob) =
+            incompat_with_two_students_across_periods(base.get_data(), p0, p1);
+        assert_eq!(
+            incompat_of(base.get_data(), incompat).level,
+            IncompatLevel::Hard
+        );
+
+        // Include an explicit Hard override equal to the incompat's default.
+        let state = set_override_checked(base, p0, alice, incompat, Some(IncompatLevel::Hard));
+        let state = set_override_checked(state, p0, bob, incompat, Some(IncompatLevel::Soft));
+
+        let op = IncompatibilitiesUpdateOp::DuplicatePreviousPeriodOverrides(p1);
+        assert!(matches!(op.get_desc().0, OpCategory::IncompatExceptions));
+        assert_eq!(
+            op.get_desc().1,
+            "Copier les exceptions d'incompatibilités de la période précédente"
+        );
+
+        let mut session = CascadeSession::new(state);
+        let res = op
+            .apply_to_session(&mut session)
+            .expect("duplicating from previous period should succeed");
+        assert_eq!(res, None);
+        let (after, warnings) = session.commit(op.get_desc());
+        assert!(warnings.is_empty(), "nothing to repair: {warnings:?}");
+
+        assert!(matches!(
+            after.get_undo_name().map(|d| &d.0),
+            Some(OpCategory::IncompatExceptions)
+        ));
+        assert_eq!(
+            after.get_undo_name().map(|d| d.1.as_str()),
+            Some("Copier les exceptions d'incompatibilités de la période précédente")
+        );
+
+        let overrides = &after.get_data().get_inner_data().params.incompats.overrides;
+        assert_eq!(
+            overrides.get(&(p1, alice, incompat)),
+            Some(&IncompatLevel::Hard)
+        );
+        assert_eq!(
+            overrides.get(&(p1, bob, incompat)),
+            Some(&IncompatLevel::Soft)
+        );
+        // Previous period's overrides remain intact.
+        assert_eq!(
+            overrides.get(&(p0, alice, incompat)),
+            Some(&IncompatLevel::Hard)
+        );
+        assert_eq!(
+            overrides.get(&(p0, bob, incompat)),
+            Some(&IncompatLevel::Soft)
+        );
+    }
+
+    #[test]
+    fn duplicate_previous_period_overrides_skips_students_unassigned_on_target_period() {
+        let base = hogwarts();
+        let p0 = period_at(base.get_data(), 0);
+        let p1 = period_at(base.get_data(), 1);
+        let (incompat, alice, bob) =
+            incompat_with_two_students_across_periods(base.get_data(), p0, p1);
+        let subject_id = incompat_of(base.get_data(), incompat).subject_id;
+
+        let state = set_override_checked(base, p0, alice, incompat, Some(IncompatLevel::Soft));
+        let state =
+            set_override_checked(state, p0, bob, incompat, Some(IncompatLevel::NotEnforced));
+
+        // Unassign Bob from the subject on target period p1.
+        let mut prep = CascadeSession::new(state);
+        AssignmentsUpdateOp::Assign(p1, bob, subject_id, false)
+            .apply_to_session(&mut prep)
+            .expect("unassigning bob on p1 should succeed");
+        let (state, _) = prep.commit((OpCategory::Assignments, "Prep".into()));
+
+        let op = IncompatibilitiesUpdateOp::DuplicatePreviousPeriodOverrides(p1);
+        let mut session = CascadeSession::new(state);
+        op.apply_to_session(&mut session)
+            .expect("duplicating should skip unassigned students cleanly");
+        let (after, warnings) = session.commit(op.get_desc());
+        assert!(warnings.is_empty(), "nothing to repair: {warnings:?}");
+
+        let overrides = &after.get_data().get_inner_data().params.incompats.overrides;
+        assert_eq!(
+            overrides.get(&(p1, alice, incompat)),
+            Some(&IncompatLevel::Soft)
+        );
+        assert_eq!(overrides.get(&(p1, bob, incompat)), None);
+        assert!(Data::from_inner_data(after.get_data().get_inner_data().clone()).is_ok());
+    }
+
+    #[test]
+    fn duplicate_previous_period_overrides_skips_subjects_excluded_on_target_period() {
+        let base = hogwarts();
+        let p0 = period_at(base.get_data(), 0);
+        let p1 = period_at(base.get_data(), 1);
+        let (incompat, alice, bob) =
+            incompat_with_two_students_across_periods(base.get_data(), p0, p1);
+        let subject_id = incompat_of(base.get_data(), incompat).subject_id;
+
+        let state = set_override_checked(base, p0, alice, incompat, Some(IncompatLevel::Soft));
+        let state = set_override_checked(state, p0, bob, incompat, Some(IncompatLevel::Hard));
+
+        // Exclude the subject on target period p1 (which also clears its p1 assignment row).
+        let mut prep = CascadeSession::new(state);
+        SubjectsUpdateOp::UpdatePeriodStatus(subject_id, p1, false)
+            .apply_to_session(&mut prep)
+            .expect("excluding subject on p1 should succeed");
+        let (state, _) = prep.commit((OpCategory::Subjects, "Prep".into()));
+
+        let op = IncompatibilitiesUpdateOp::DuplicatePreviousPeriodOverrides(p1);
+        let mut session = CascadeSession::new(state);
+        op.apply_to_session(&mut session)
+            .expect("duplicating should skip excluded subject cleanly");
+        let (after, warnings) = session.commit(op.get_desc());
+        assert!(warnings.is_empty(), "nothing to repair: {warnings:?}");
+
+        let overrides = &after.get_data().get_inner_data().params.incompats.overrides;
+        assert_eq!(overrides.get(&(p1, alice, incompat)), None);
+        assert_eq!(overrides.get(&(p1, bob, incompat)), None);
+        assert_eq!(
+            overrides.get(&(p0, alice, incompat)),
+            Some(&IncompatLevel::Soft)
+        );
+        assert_eq!(
+            overrides.get(&(p0, bob, incompat)),
+            Some(&IncompatLevel::Hard)
+        );
+        assert!(Data::from_inner_data(after.get_data().get_inner_data().clone()).is_ok());
+    }
+
+    #[test]
+    fn duplicate_previous_period_overrides_replaces_target_and_undoes_in_one_step() {
+        let base = hogwarts();
+        let p0 = period_at(base.get_data(), 0);
+        let p1 = period_at(base.get_data(), 1);
+        let (incompat, alice, bob) =
+            incompat_with_two_students_across_periods(base.get_data(), p0, p1);
+
+        // Previous period has only Alice -> Soft.
+        let state = set_override_checked(base, p0, alice, incompat, Some(IncompatLevel::Soft));
+        // Target period already has Alice -> NotEnforced (differs) and Bob -> Hard (unmatched).
+        let state =
+            set_override_checked(state, p1, alice, incompat, Some(IncompatLevel::NotEnforced));
+        let before = set_override_checked(state, p1, bob, incompat, Some(IncompatLevel::Hard));
+
+        let op = IncompatibilitiesUpdateOp::DuplicatePreviousPeriodOverrides(p1);
+        let mut session = CascadeSession::new(before.clone());
+        op.apply_to_session(&mut session)
+            .expect("duplicating over pre-existing target overrides should succeed");
+        let (mut after, warnings) = session.commit(op.get_desc());
+        assert!(warnings.is_empty(), "nothing to repair: {warnings:?}");
+
+        let overrides = &after.get_data().get_inner_data().params.incompats.overrides;
+        assert_eq!(
+            overrides.get(&(p1, alice, incompat)),
+            Some(&IncompatLevel::Soft)
+        );
+        assert_eq!(overrides.get(&(p1, bob, incompat)), None);
+
+        // One single undo restores the entire pre-copy state on p1.
+        after.undo().expect("single undo should succeed");
+        assert_eq!(after.get_data(), before.get_data());
+    }
+
+    #[test]
+    fn duplicate_previous_period_overrides_clears_from_empty_previous_and_allows_noop_repeat() {
+        let base = hogwarts();
+        let p0 = period_at(base.get_data(), 0);
+        let p1 = period_at(base.get_data(), 1);
+        let (incompat, alice, _) =
+            incompat_with_two_students_across_periods(base.get_data(), p0, p1);
+
+        // p0 has no overrides; p1 has one override.
+        let state = set_override_checked(base, p1, alice, incompat, Some(IncompatLevel::Soft));
+
+        let op = IncompatibilitiesUpdateOp::DuplicatePreviousPeriodOverrides(p1);
+        let mut session = CascadeSession::new(state);
+        op.apply_to_session(&mut session)
+            .expect("copying from empty previous period should clear target");
+        let (after_clear, warnings) = session.commit(op.get_desc());
+        assert!(warnings.is_empty(), "nothing to repair: {warnings:?}");
+        assert!(
+            after_clear
+                .get_data()
+                .get_inner_data()
+                .params
+                .incompats
+                .overrides
+                .is_empty()
+        );
+
+        // Repeated copy with identical state (no-op diff) succeeds cleanly.
+        let mut session = CascadeSession::new(after_clear.clone());
+        op.apply_to_session(&mut session)
+            .expect("repeating copy with no diff should succeed");
+        let (after_repeat, warnings) = session.commit(op.get_desc());
+        assert!(warnings.is_empty(), "nothing to repair: {warnings:?}");
+        assert_eq!(after_repeat.get_data(), after_clear.get_data());
+
+        // Also test repeated copy when overrides are non-empty and already match.
+        let state_non_empty = set_override_checked(
+            after_repeat,
+            p0,
+            alice,
+            incompat,
+            Some(IncompatLevel::NotEnforced),
+        );
+        let mut session = CascadeSession::new(state_non_empty);
+        op.apply_to_session(&mut session)
+            .expect("first copy succeeds");
+        let (copied_once, warnings) = session.commit(op.get_desc());
+        assert!(warnings.is_empty());
+
+        let mut session = CascadeSession::new(copied_once.clone());
+        op.apply_to_session(&mut session)
+            .expect("second identical copy succeeds");
+        let (copied_twice, warnings) = session.commit(op.get_desc());
+        assert!(warnings.is_empty());
+        assert_eq!(copied_twice.get_data(), copied_once.get_data());
+    }
+
+    #[test]
+    fn duplicate_previous_period_overrides_rejects_invalid_and_first_period() {
+        let base = hogwarts();
+        let first = period_at(base.get_data(), 0);
+        let dangling = dangling_period();
+
+        let mut session = CascadeSession::new(base.clone());
+
+        assert_eq!(
+            IncompatibilitiesUpdateOp::DuplicatePreviousPeriodOverrides(dangling)
+                .apply_to_session(&mut session)
+                .unwrap_err(),
+            IncompatibilitiesUpdateError::DuplicatePreviousPeriodOverrides(
+                DuplicatePreviousPeriodOverridesError::InvalidPeriodId(dangling)
+            ),
+        );
+        assert_eq!(
+            IncompatibilitiesUpdateOp::DuplicatePreviousPeriodOverrides(first)
+                .apply_to_session(&mut session)
+                .unwrap_err(),
+            IncompatibilitiesUpdateError::DuplicatePreviousPeriodOverrides(
+                DuplicatePreviousPeriodOverridesError::FirstPeriodHasNoPreviousPeriod(first)
+            ),
+        );
+
+        assert_eq!(session.get_data(), base.get_data());
     }
 }

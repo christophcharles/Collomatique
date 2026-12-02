@@ -46,7 +46,6 @@ pub enum PeriodEmptyReason {
 pub struct PeriodEntryData {
     pub period_id: collomatique_state_colloscopes::PeriodId,
     /// Zero-based position of this period in the document.
-    #[allow(dead_code)]
     pub period_index: usize,
     /// The period as [collomatique_ui_text::rendering::render_period] names it.
     pub title: String,
@@ -114,6 +113,7 @@ pub enum PeriodEntryInput {
         collomatique_state_colloscopes::IncompatId,
         Option<collomatique_state_colloscopes::IncompatLevel>,
     ),
+    CopyPreviousPeriod,
     ToggleShown,
 }
 
@@ -125,6 +125,7 @@ pub enum PeriodEntryOutput {
         collomatique_state_colloscopes::IncompatId,
         Option<collomatique_state_colloscopes::IncompatLevel>,
     ),
+    CopyPreviousPeriod(collomatique_state_colloscopes::PeriodId),
 }
 
 impl PeriodEntry {
@@ -183,6 +184,14 @@ impl FactoryComponent for PeriodEntry {
                     #[watch]
                     set_label: &self.generate_title_text(),
                     set_use_markup: true,
+                },
+                gtk::Button {
+                    set_icon_name: "edit-copy-symbolic",
+                    add_css_class: "flat",
+                    #[watch]
+                    set_visible: self.data.period_index != 0,
+                    set_tooltip_text: Some("Copier les exceptions de la période précédente"),
+                    connect_clicked => PeriodEntryInput::CopyPreviousPeriod,
                 },
             },
             gtk::Label {
@@ -264,6 +273,11 @@ impl FactoryComponent for PeriodEntry {
                         incompat_id,
                         new_level,
                     ))
+                    .unwrap();
+            }
+            PeriodEntryInput::CopyPreviousPeriod => {
+                sender
+                    .output(PeriodEntryOutput::CopyPreviousPeriod(self.data.period_id))
                     .unwrap();
             }
             PeriodEntryInput::ToggleShown => {

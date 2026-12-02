@@ -15820,12 +15820,17 @@ fn incompatibility_overrides_are_read_set_cleared_and_cascaded() {
         collomatique_ops::IncompatibilitiesUpdateOp::SetStudentLevel(p1, alice, inc, None)
             .get_desc()
             .1;
+    let duplicate_overrides_label =
+        collomatique_ops::IncompatibilitiesUpdateOp::DuplicatePreviousPeriodOverrides(p2)
+            .get_desc()
+            .1;
 
     run(include_str!("scripts/incompats_overrides.py"), |globals| {
         globals.set_item("source", &source)?;
         globals.set_item("other_source", &other_source)?;
         globals.set_item("target", &target)?;
         globals.set_item("set_level_label", &set_level_label)?;
+        globals.set_item("duplicate_overrides_label", &duplicate_overrides_label)?;
         Ok(())
     });
 

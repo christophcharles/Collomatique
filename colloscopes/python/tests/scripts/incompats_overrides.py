@@ -5,8 +5,9 @@ import collomatique
 # `source` is a synthetic document with two periods, two subjects, three
 # students, and one incompatibility on subject 1. `other_source` is another
 # document for foreign-handle checks. `target` is where the script saves the
-# document for rust to reload and check. `set_level_label` is the op's French
-# undo label handed in from rust.
+# document for rust to reload and check. `set_level_label` and
+# `duplicate_overrides_label` are the ops' French undo labels handed in from
+# rust.
 doc = collomatique.load(source)
 other = collomatique.load(other_source)
 
@@ -241,5 +242,91 @@ assert doc.incompats.overrides() == (
     (p1, alice, inc, collomatique.IncompatLevel.HARD),
     (p1, bob, inc, collomatique.IncompatLevel.NOT_ENFORCED),
 )
+# Stale period handle raises `StaleHandleError` on `duplicate_previous_period_overrides`.
+try:
+    doc.incompats.duplicate_previous_period_overrides(p2)
+except collomatique.StaleHandleError:
+    pass
+else:
+    raise AssertionError("a removed period handle must raise StaleHandleError")
 doc.undo()
 assert len(doc.incompats.overrides()) == 3
+
+# -------------------------------------- duplicate_previous_period_overrides()
+
+# At this point:
+#   p1 overrides: (alice, HARD), (bob, NOT_ENFORCED)
+#   p2 overrides: (alice, SOFT)
+# Copying p1 into p2 via handle replaces p2's existing override for Alice
+# (SOFT -> HARD) and copies Bob (NOT_ENFORCED), with empty warnings and the
+# expected undo label.
+r_dup = doc.incompats.duplicate_previous_period_overrides(p2)
+assert isinstance(r_dup, collomatique.OpResult)
+assert not isinstance(r_dup, collomatique.AddResult)
+assert r_dup.warnings == []
+assert doc.undo_name == duplicate_overrides_label
+assert doc.incompats.overrides(p2) == (
+    (p2, alice, inc, collomatique.IncompatLevel.HARD),
+    (p2, bob, inc, collomatique.IncompatLevel.NOT_ENFORCED),
+)
+
+# A single undo reverts both the overwritten and newly-added p2 overrides.
+doc.undo()
+assert doc.incompats.overrides(p2) == (
+    (p2, alice, inc, collomatique.IncompatLevel.SOFT),
+)
+
+# Also accepts a bare `PeriodId`.
+r_dup_id = doc.incompats.duplicate_previous_period_overrides(p2.id)
+assert isinstance(r_dup_id, collomatique.OpResult)
+assert r_dup_id.warnings == []
+assert doc.incompats.overrides(p2) == (
+    (p2, alice, inc, collomatique.IncompatLevel.HARD),
+    (p2, bob, inc, collomatique.IncompatLevel.NOT_ENFORCED),
+)
+doc.undo()
+assert doc.incompats.overrides(p2) == (
+    (p2, alice, inc, collomatique.IncompatLevel.SOFT),
+)
+
+# Filtering unassigned students on the target period: unassign Bob from s1 on
+# p2, then duplicate from p1 -> only Alice's override is copied to p2.
+doc.assignments.set(p2, s1, bob, False)
+r_dup_filtered = doc.incompats.duplicate_previous_period_overrides(p2)
+assert r_dup_filtered.warnings == []
+assert doc.incompats.overrides(p2) == (
+    (p2, alice, inc, collomatique.IncompatLevel.HARD),
+)
+doc.undo()
+assert doc.incompats.overrides(p2) == (
+    (p2, alice, inc, collomatique.IncompatLevel.SOFT),
+)
+doc.undo()
+
+# First period refusal -> `IncompatibilitiesError`.
+try:
+    doc.incompats.duplicate_previous_period_overrides(p1)
+except collomatique.IncompatibilitiesError as e:
+    assert isinstance(e, collomatique.UpdateError)
+    assert e.op == "DuplicatePreviousPeriodOverrides"
+    assert e.case == "FirstPeriodHasNoPreviousPeriod"
+    assert e.details == (p1.id,)
+else:
+    raise AssertionError("first period has no previous period to copy overrides from")
+
+# Foreign period handle raises `StaleHandleError`.
+try:
+    doc.incompats.duplicate_previous_period_overrides(other_period)
+except collomatique.StaleHandleError:
+    pass
+else:
+    raise AssertionError("a foreign period handle must raise StaleHandleError")
+
+# Wrong argument types raise `TypeError`.
+for bad_period in (3, "p2", alice):
+    try:
+        doc.incompats.duplicate_previous_period_overrides(bad_period)
+    except TypeError:
+        pass
+    else:
+        raise AssertionError("an argument of the wrong type must raise TypeError")

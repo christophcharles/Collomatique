@@ -747,7 +747,7 @@ fn gen_incompatibilities(
     invalid: bool,
 ) -> IncompatibilitiesUpdateOp {
     if invalid {
-        return match rng.random_range(0..3) {
+        return match rng.random_range(0..4) {
             0 => {
                 IncompatibilitiesUpdateOp::DeleteIncompat(unsafe { IncompatId::new(dangling(rng)) })
             }
@@ -759,12 +759,20 @@ fn gen_incompatibilities(
                     &pools.week_pattern_ids,
                 ))
             }
-            _ => IncompatibilitiesUpdateOp::SetStudentLevel(
+            2 => IncompatibilitiesUpdateOp::SetStudentLevel(
                 some_period(rng, pools),
                 unsafe { StudentId::new(dangling(rng)) },
                 unsafe { IncompatId::new(dangling(rng)) },
                 Some(synth::incompat_level(rng)),
             ),
+            _ => {
+                let period_id = if !pools.period_ids.is_empty() && rng.random_bool(0.5) {
+                    pools.period_ids[0]
+                } else {
+                    unsafe { PeriodId::new(dangling(rng)) }
+                };
+                IncompatibilitiesUpdateOp::DuplicatePreviousPeriodOverrides(period_id)
+            }
         };
     }
 
@@ -802,15 +810,16 @@ fn gen_incompatibilities(
     };
     let remove_w = if n > 0 { 2 } else { 0 };
     let override_w = if !valid_triples.is_empty() { 4 } else { 0 };
+    let dup_w = if pools.period_ids.len() >= 2 { 2 } else { 0 };
 
-    if add_w + update_w + remove_w + override_w == 0 {
-        // No subject to hang an incompatibility on and none to remove.
+    if add_w + update_w + remove_w + override_w + dup_w == 0 {
+        // No subject to hang an incompatibility on, none to remove, and no period to duplicate.
         return IncompatibilitiesUpdateOp::DeleteIncompat(unsafe {
             IncompatId::new(dangling(rng))
         });
     }
 
-    match weighted(rng, &[add_w, update_w, remove_w, override_w]) {
+    match weighted(rng, &[add_w, update_w, remove_w, override_w, dup_w]) {
         0 => {
             let subject_id = pick(rng, &pools.subject_ids);
             IncompatibilitiesUpdateOp::AddNewIncompat(synth::incompatibility(
@@ -828,7 +837,7 @@ fn gen_incompatibilities(
             )
         }
         2 => IncompatibilitiesUpdateOp::DeleteIncompat(pick(rng, &pools.incompat_ids)),
-        _ => {
+        3 => {
             let (period_id, student_id, incompat_id) = pick(rng, &valid_triples);
             let level = if rng.random_bool(0.75) {
                 Some(synth::incompat_level(rng))
@@ -837,6 +846,10 @@ fn gen_incompatibilities(
             };
             IncompatibilitiesUpdateOp::SetStudentLevel(period_id, student_id, incompat_id, level)
         }
+        _ => IncompatibilitiesUpdateOp::DuplicatePreviousPeriodOverrides(pick(
+            rng,
+            &pools.period_ids[1..],
+        )),
     }
 }
 

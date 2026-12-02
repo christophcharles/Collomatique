@@ -25,6 +25,7 @@ pub enum IncompatExceptionsInput {
         collomatique_state_colloscopes::IncompatId,
         Option<collomatique_state_colloscopes::IncompatLevel>,
     ),
+    CopyPreviousPeriod(collomatique_state_colloscopes::PeriodId),
 }
 
 pub struct IncompatExceptions {
@@ -102,6 +103,9 @@ impl Component for IncompatExceptions {
                     incompat_id,
                     new_level,
                 ),
+                exceptions_display::PeriodEntryOutput::CopyPreviousPeriod(period_id) => {
+                    IncompatExceptionsInput::CopyPreviousPeriod(period_id)
+                }
             });
 
         let model = IncompatExceptions {
@@ -152,6 +156,13 @@ impl Component for IncompatExceptions {
                         student_id,
                         incompat_id,
                         new_level,
+                    ))
+                    .unwrap();
+            }
+            IncompatExceptionsInput::CopyPreviousPeriod(period_id) => {
+                sender
+                    .output(IncompatibilitiesUpdateOp::DuplicatePreviousPeriodOverrides(
+                        period_id,
                     ))
                     .unwrap();
             }
