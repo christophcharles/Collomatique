@@ -26,6 +26,8 @@ pub mod export_config;
 pub mod general_planning;
 pub mod group_list_associations;
 pub mod group_lists;
+pub mod incompat_levels;
+pub mod incompat_overrides;
 pub mod incompatibilities;
 pub mod pairings;
 pub mod settings;
@@ -68,6 +70,8 @@ pub enum Block {
     ExportConfig(export_config::ExportConfig),
     SubjectWeekPatterns(subject_week_patterns::SubjectWeekPatterns),
     SlotExportOrientations(slot_export_orientations::SlotExportOrientations),
+    IncompatLevels(incompat_levels::IncompatLevels),
+    IncompatOverrides(incompat_overrides::IncompatOverrides),
 }
 
 /// The name of a spec-2 block, without its payload
@@ -94,11 +98,13 @@ pub enum BlockName {
     ExportConfig,
     SubjectWeekPatterns,
     SlotExportOrientations,
+    IncompatLevels,
+    IncompatOverrides,
 }
 
 impl BlockName {
     /// All block names in canonical order
-    pub const ALL: [BlockName; 18] = [
+    pub const ALL: [BlockName; 20] = [
         BlockName::GeneralPlanning,
         BlockName::Subjects,
         BlockName::Teachers,
@@ -117,6 +123,8 @@ impl BlockName {
         BlockName::ExportConfig,
         BlockName::SubjectWeekPatterns,
         BlockName::SlotExportOrientations,
+        BlockName::IncompatLevels,
+        BlockName::IncompatOverrides,
     ];
 
     /// The spec level at which this block was introduced — the canonical
@@ -126,7 +134,10 @@ impl BlockName {
     /// declaring anything else, and the writer stamps exactly this.
     pub(crate) fn canonical_spec_version(self) -> u32 {
         match self {
-            BlockName::SubjectWeekPatterns | BlockName::SlotExportOrientations => 3,
+            BlockName::SubjectWeekPatterns
+            | BlockName::SlotExportOrientations
+            | BlockName::IncompatLevels
+            | BlockName::IncompatOverrides => 3,
             _ => 2,
         }
     }
@@ -165,6 +176,8 @@ impl BlockName {
             BlockName::ExportConfig => "ExportConfig",
             BlockName::SubjectWeekPatterns => "SubjectWeekPatterns",
             BlockName::SlotExportOrientations => "SlotExportOrientations",
+            BlockName::IncompatLevels => "IncompatLevels",
+            BlockName::IncompatOverrides => "IncompatOverrides",
         }
     }
 
@@ -199,6 +212,8 @@ impl Block {
             Block::ExportConfig(_) => BlockName::ExportConfig,
             Block::SubjectWeekPatterns(_) => BlockName::SubjectWeekPatterns,
             Block::SlotExportOrientations(_) => BlockName::SlotExportOrientations,
+            Block::IncompatLevels(_) => BlockName::IncompatLevels,
+            Block::IncompatOverrides(_) => BlockName::IncompatOverrides,
         }
     }
 }
@@ -232,6 +247,8 @@ pub struct Blocks {
     pub export_config: Option<export_config::ExportConfig>,
     pub subject_week_patterns: Option<subject_week_patterns::SubjectWeekPatterns>,
     pub slot_export_orientations: Option<slot_export_orientations::SlotExportOrientations>,
+    pub incompat_levels: Option<incompat_levels::IncompatLevels>,
+    pub incompat_overrides: Option<incompat_overrides::IncompatOverrides>,
 }
 
 #[cfg(test)]

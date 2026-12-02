@@ -188,6 +188,14 @@ pub enum DecodeError {
     },
     #[error("The balancing options name subject id {subject_id}, which has no interrogations")]
     BalancingForSubjectWithoutInterrogations { subject_id: u64 },
+    #[error(
+        "The incompatibility override (period {period_id}, student {student_id}, incompat {incompat_id}) names a student not assigned to the incompatibility's subject on that period"
+    )]
+    IncompatOverrideStudentNotAssigned {
+        period_id: u64,
+        student_id: u64,
+        incompat_id: u64,
+    },
 }
 
 /// File-vocabulary coordinates of a row inside a block
@@ -199,6 +207,12 @@ pub enum RowKey {
     Id(u64),
     /// An association row keyed by (period, subject)
     PeriodSubject { period_id: u64, subject_id: u64 },
+    /// An incompatibility override row keyed by (period, student, incompat)
+    PeriodStudentIncompat {
+        period_id: u64,
+        student_id: u64,
+        incompat_id: u64,
+    },
 }
 
 impl std::fmt::Display for RowKey {
@@ -209,6 +223,14 @@ impl std::fmt::Display for RowKey {
                 period_id,
                 subject_id,
             } => write!(f, "row (period {period_id}, subject {subject_id})"),
+            RowKey::PeriodStudentIncompat {
+                period_id,
+                student_id,
+                incompat_id,
+            } => write!(
+                f,
+                "row (period {period_id}, student {student_id}, incompat {incompat_id})"
+            ),
         }
     }
 }
@@ -223,6 +245,7 @@ pub enum IdKind {
     Student,
     WeekPattern,
     Slot,
+    Incompat,
     GroupList,
 }
 
@@ -236,6 +259,7 @@ impl std::fmt::Display for IdKind {
             IdKind::Student => "student",
             IdKind::WeekPattern => "week pattern",
             IdKind::Slot => "slot",
+            IdKind::Incompat => "incompatibility",
             IdKind::GroupList => "group list",
         })
     }
