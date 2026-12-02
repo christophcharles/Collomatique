@@ -1,7 +1,4 @@
-use crate::extras::{
-    MyBundle, V, all_interrog_slots, extra_var, overlapping_interrog_slots, week_to_period_id,
-    weeks_for_week_pattern,
-};
+use crate::extras::{MyBundle, V, extra_var, weeks_for_week_pattern};
 use crate::types::{ExtraVarName, StructuralConstraint};
 use crate::vars::VarEnv;
 use collomatique_ilp::int_linexpr::IntLinExpr;
@@ -9,7 +6,7 @@ use collomatique_ilp::int_linexpr::IntLinExpr;
 pub(super) fn build(env: &VarEnv) -> MyBundle {
     let mut bundle = MyBundle::new();
 
-    let all_interrog_slots = all_interrog_slots(env);
+    let all_interrog_slots = env.all_interrog_slots();
 
     for (incompat_id, incompat) in env.incompats.incompat_map.iter() {
         let Some(subject) = env.subjects.find_subject(incompat.subject_id) else {
@@ -21,11 +18,7 @@ pub(super) fn build(env: &VarEnv) -> MyBundle {
         let num_incompat_slots = incompat.slots.len();
         let minimum_free_slots = incompat.minimum_free_slots.get() as usize;
 
-        for &week in &incompat_weeks {
-            let Some((period_id, _)) = week_to_period_id(env, week) else {
-                continue;
-            };
-
+        for &(week, period_id, week_id) in &incompat_weeks {
             let enrolled_in_subject = env.assignments.students(period_id, incompat.subject_id);
             let Some(enrolled_students) = enrolled_in_subject else {
                 continue;
@@ -34,13 +27,11 @@ pub(super) fn build(env: &VarEnv) -> MyBundle {
             for &student in enrolled_students {
                 if num_incompat_slots == minimum_free_slots {
                     for incompat_swd in &incompat.slots {
-                        let overlapping = overlapping_interrog_slots(
-                            env,
+                        let overlapping = env.overlapping_interrog_slots(
                             &all_interrog_slots,
                             incompat_swd,
                             student,
-                            week,
-                            period_id,
+                            week_id,
                         );
                         for slot in overlapping {
                             let expr = IntLinExpr::<V>::var(extra_var(
