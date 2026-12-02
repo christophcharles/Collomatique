@@ -4,7 +4,9 @@ use libadwaita::glib::SignalHandlerId;
 use relm4::gtk;
 use relm4::{Component, ComponentParts, ComponentSender};
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
+
+const VIOLATION_CSS_CLASS: &str = "error";
 
 #[derive(Debug)]
 pub enum DisplayInput {
@@ -207,6 +209,7 @@ impl Display {
     }
 
     fn update_view_wrapper(&mut self, sender: ComponentSender<Self>) {
+        let all_violations = self.colloscope.all_incompat_violations(&self.params);
         let mut new_items = vec![];
 
         for (subject_id, subject) in self.params.subjects.ordered_subject_list.iter() {
@@ -254,26 +257,32 @@ impl Display {
                                 .interrogation(*slot_id, week_id)
                                 .cloned()
                                 .unwrap_or_default();
-                            Some(
-                                assigned
-                                    .iter()
-                                    .map(|num| match group_list_id {
-                                        Some(list_id) => collomatique_ui_text::rendering::render_group(
-                                            &self.params.group_lists,
-                                            *list_id,
-                                            *num,
-                                        )
-                                        .expect(
-                                            "a cell's groups are bounded by the list associated \
-                                             at its coordinate",
-                                        ),
-                                        // No association means no bound, so no
-                                        // name to read: the raw number is all
-                                        // there is to show.
-                                        None => (*num + 1).to_string(),
-                                    })
-                                    .collect(),
-                            )
+                            let groups = assigned
+                                .iter()
+                                .map(|num| match group_list_id {
+                                    Some(list_id) => collomatique_ui_text::rendering::render_group(
+                                        &self.params.group_lists,
+                                        *list_id,
+                                        *num,
+                                    )
+                                    .expect(
+                                        "a cell's groups are bounded by the list associated \
+                                         at its coordinate",
+                                    ),
+                                    // No association means no bound, so no
+                                    // name to read: the raw number is all
+                                    // there is to show.
+                                    None => (*num + 1).to_string(),
+                                })
+                                .collect();
+                            let incompat_violations = all_violations
+                                .get(&(*slot_id, week_id))
+                                .filter(|v| !v.is_empty())
+                                .map(|v| format_incompat_violations(&self.params, v));
+                            Some(CellData {
+                                groups,
+                                incompat_violations,
+                            })
                         })
                         .collect();
 
@@ -327,12 +336,115 @@ impl Display {
     }
 }
 
+fn format_incompat_violations(
+    params: &collomatique_state_colloscopes::colloscope_params::Parameters,
+    violations: &[collomatique_state_colloscopes::IncompatViolation],
+) -> String {
+    if violations.is_empty() {
+        return String::new();
+    }
+
+    let mut grouped: BTreeMap<
+        (
+            collomatique_state_colloscopes::IncompatId,
+            collomatique_state_colloscopes::IncompatLevel,
+        ),
+        BTreeSet<collomatique_state_colloscopes::StudentId>,
+    > = BTreeMap::new();
+    for v in violations {
+        grouped
+            .entry((v.incompat, v.level))
+            .or_default()
+            .insert(v.student);
+    }
+
+    let mut groups: Vec<_> = grouped
+        .into_iter()
+        .map(|((incompat_id, level), student_ids)| {
+            let incompat_name =
+                collomatique_ui_text::rendering::render_incompat(&params.incompats, incompat_id)
+                    .expect("incompatibility id in violation should exist in parameters");
+            (incompat_name, incompat_id, level, student_ids)
+        })
+        .collect();
+    groups.sort_by(|a, b| (&a.0, a.1, a.2).cmp(&(&b.0, b.1, b.2)));
+
+    let bullets: Vec<String> = groups
+        .into_iter()
+        .map(|(incompat_name, _incompat_id, level, student_ids)| {
+            let mut sorted_students: Vec<_> = student_ids.into_iter().collect();
+            sorted_students.sort_by(|&a, &b| {
+                let sa = params
+                    .students
+                    .student_map
+                    .get(&a)
+                    .expect("student id in violation should exist in parameters");
+                let sb = params
+                    .students
+                    .student_map
+                    .get(&b)
+                    .expect("student id in violation should exist in parameters");
+                (&sa.desc.surname, &sa.desc.firstname, a).cmp(&(
+                    &sb.desc.surname,
+                    &sb.desc.firstname,
+                    b,
+                ))
+            });
+
+            let rendered_students: Vec<String> = sorted_students
+                .into_iter()
+                .map(|student_id| {
+                    collomatique_ui_text::rendering::render_student(&params.students, student_id)
+                        .expect("student id in violation should exist in parameters")
+                })
+                .collect();
+
+            format!(
+                "• « {} » ({}) : {}",
+                incompat_name,
+                collomatique_ui_text::rendering::render_incompat_level(level),
+                collomatique_ui_text::rendering::join_french(&rendered_students),
+            )
+        })
+        .collect();
+
+    let header = if bullets.len() == 1 {
+        "Incompatibilité violée :"
+    } else {
+        "Incompatibilités violées :"
+    };
+
+    let mut lines = Vec::with_capacity(bullets.len() + 1);
+    lines.push(header.to_string());
+    lines.extend(bullets);
+    lines.join("\n")
+}
+
+fn build_cell_tooltip(has_group_list: bool, incompat_violations: Option<&str>) -> String {
+    let base = if has_group_list {
+        "Modifier la colle"
+    } else {
+        "Aucune liste de groupes définie pour cette colle"
+    };
+    match incompat_violations {
+        Some(violations) => format!("{violations}\n\n{base}"),
+        None => base.to_string(),
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct CellData {
+    groups: Vec<String>,
+    incompat_violations: Option<String>,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct SlotPeriodData {
     has_group_list: bool,
     /// One entry per week of the period: `None` for an impossible cell,
-    /// otherwise the cell's groups already rendered, in group order.
-    slots: Vec<Option<Vec<String>>>,
+    /// otherwise the cell's rendered groups and any formatted incompatibility
+    /// violations.
+    slots: Vec<Option<CellData>>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -444,26 +556,31 @@ impl RelmColumn for WeekColumn {
     }
 
     fn bind(&self, item: &mut Self::Item, _widgets: &mut Self::Widgets, root: &mut Self::Root) {
+        root.remove_css_class(VIOLATION_CSS_CLASS);
+
         let period_slots = item
             .data
             .period_map
             .get(&self.period_id)
             .expect("Period ID should be valid");
-        let groups_opt = period_slots
+        let cell_opt = period_slots
             .slots
             .get(self.week_in_period)
             .expect("Index for week should be valid");
 
-        match groups_opt {
-            Some(groups) => {
-                root.set_label(&groups.join(","));
+        match cell_opt {
+            Some(cell) => {
+                if cell.incompat_violations.is_some() {
+                    root.add_css_class(VIOLATION_CSS_CLASS);
+                }
+                root.set_label(&cell.groups.join(","));
                 root.set_visible(true);
                 root.set_sensitive(period_slots.has_group_list);
-                if period_slots.has_group_list {
-                    root.set_tooltip_text(Some("Modifier la colle"));
-                } else {
-                    root.set_tooltip_text(Some("Aucune liste de groupes définie pour cette colle"));
-                }
+                let tooltip = build_cell_tooltip(
+                    period_slots.has_group_list,
+                    cell.incompat_violations.as_deref(),
+                );
+                root.set_tooltip_text(Some(&tooltip));
 
                 let sender = item.sender.clone();
                 let slot_id = item.data.slot_id;
@@ -480,6 +597,7 @@ impl RelmColumn for WeekColumn {
             None => {
                 root.set_label("");
                 root.set_visible(false);
+                root.set_tooltip_text(None);
             }
         }
     }
@@ -491,5 +609,231 @@ impl RelmColumn for WeekColumn {
         {
             root.disconnect(id);
         }
+        root.remove_css_class(VIOLATION_CSS_CLASS);
+        root.set_tooltip_text(None);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use collomatique_state::AppState;
+    use collomatique_state::traits::Manager;
+    use collomatique_state_colloscopes::colloscope_params::Parameters;
+    use collomatique_state_colloscopes::incompats::Incompatibility;
+    use collomatique_state_colloscopes::students::Student;
+    use collomatique_state_colloscopes::subjects::{Subject, SubjectParameters};
+    use collomatique_state_colloscopes::{
+        Data, IncompatId, IncompatLevel, IncompatOp, IncompatViolation, NewId, Op,
+        PersonWithContact, StudentId, StudentOp, SubjectId, SubjectOp,
+    };
+    use std::num::NonZeroU32;
+
+    fn make_desc() -> String {
+        "test".to_string()
+    }
+
+    struct Fixture {
+        state: AppState<Data, String>,
+        subject_id: SubjectId,
+    }
+
+    impl Fixture {
+        fn new() -> Self {
+            let mut state = AppState::<Data, String>::new(Data::default());
+            let subject = Subject {
+                parameters: SubjectParameters {
+                    name: "Physique".into(),
+                    ..Default::default()
+                },
+                ..Default::default()
+            };
+            let subject_id =
+                match state.apply(Op::Subject(SubjectOp::AddAfter(None, subject)), make_desc()) {
+                    Ok(Some(NewId::SubjectId(id))) => id,
+                    other => panic!("expected SubjectId, got {other:?}"),
+                };
+            Self { state, subject_id }
+        }
+
+        fn add_student(&mut self, firstname: &str, surname: &str) -> StudentId {
+            let student = Student {
+                desc: PersonWithContact {
+                    firstname: firstname.into(),
+                    surname: surname.into(),
+                    ..Default::default()
+                },
+                excluded_periods: BTreeSet::new(),
+            };
+            match self
+                .state
+                .apply(Op::Student(StudentOp::Add(student)), make_desc())
+            {
+                Ok(Some(NewId::StudentId(id))) => id,
+                other => panic!("expected StudentId, got {other:?}"),
+            }
+        }
+
+        fn add_incompat(&mut self, name: &str, level: IncompatLevel) -> IncompatId {
+            let incompat = Incompatibility {
+                subject_id: self.subject_id,
+                name: name.into(),
+                slots: vec![],
+                minimum_free_slots: NonZeroU32::new(1).unwrap(),
+                week_pattern_id: None,
+                level,
+            };
+            match self
+                .state
+                .apply(Op::Incompat(IncompatOp::Add(incompat)), make_desc())
+            {
+                Ok(Some(NewId::IncompatId(id))) => id,
+                other => panic!("expected IncompatId, got {other:?}"),
+            }
+        }
+
+        fn params(&self) -> &Parameters {
+            &self.state.get_data().get_inner_data().params
+        }
+    }
+
+    #[test]
+    fn format_single_incompat_violation() {
+        let mut fx = Fixture::new();
+        let alice = fx.add_student("Alice", "Martin");
+        let lv2 = fx.add_incompat("LV2 Espagnol", IncompatLevel::Soft);
+
+        let violations = [IncompatViolation {
+            student: alice,
+            incompat: lv2,
+            level: IncompatLevel::Soft,
+        }];
+
+        assert_eq!(
+            format_incompat_violations(fx.params(), &violations),
+            "Incompatibilité violée :\n• « LV2 Espagnol » (souple) : Alice Martin"
+        );
+    }
+
+    #[test]
+    fn format_groups_multiple_students_sharing_incompat_and_level() {
+        let mut fx = Fixture::new();
+        // Added intentionally out of surname/firstname order to verify sorting.
+        let bob = fx.add_student("Bob", "Martin");
+        let claire = fx.add_student("Claire", "Dupont");
+        let alice = fx.add_student("Alice", "Dupont");
+        let sport = fx.add_incompat("Sport", IncompatLevel::Hard);
+
+        let violations = [
+            IncompatViolation {
+                student: bob,
+                incompat: sport,
+                level: IncompatLevel::Hard,
+            },
+            IncompatViolation {
+                student: claire,
+                incompat: sport,
+                level: IncompatLevel::Hard,
+            },
+            IncompatViolation {
+                student: alice,
+                incompat: sport,
+                level: IncompatLevel::Hard,
+            },
+        ];
+
+        assert_eq!(
+            format_incompat_violations(fx.params(), &violations),
+            "Incompatibilité violée :\n• « Sport » (stricte) : Alice Dupont, Claire Dupont et Bob Martin"
+        );
+    }
+
+    #[test]
+    fn format_separates_mixed_levels_for_same_incompat_strictest_first() {
+        let mut fx = Fixture::new();
+        let alice = fx.add_student("Alice", "Alpha");
+        let bob = fx.add_student("Bob", "Beta");
+        let charlie = fx.add_student("Charlie", "Gamma");
+        let lv2 = fx.add_incompat("LV2 Allemand", IncompatLevel::Hard);
+
+        // Deliberately pass levels in reverse strictness order.
+        let violations = [
+            IncompatViolation {
+                student: charlie,
+                incompat: lv2,
+                level: IncompatLevel::NotEnforced,
+            },
+            IncompatViolation {
+                student: bob,
+                incompat: lv2,
+                level: IncompatLevel::Soft,
+            },
+            IncompatViolation {
+                student: alice,
+                incompat: lv2,
+                level: IncompatLevel::Hard,
+            },
+        ];
+
+        assert_eq!(
+            format_incompat_violations(fx.params(), &violations),
+            concat!(
+                "Incompatibilités violées :\n",
+                "• « LV2 Allemand » (stricte) : Alice Alpha\n",
+                "• « LV2 Allemand » (souple) : Bob Beta\n",
+                "• « LV2 Allemand » (non appliquée) : Charlie Gamma",
+            )
+        );
+    }
+
+    #[test]
+    fn format_orders_multiple_incompats_by_name() {
+        let mut fx = Fixture::new();
+        let alice = fx.add_student("Alice", "Dupont");
+        let bob = fx.add_student("Bob", "Martin");
+        // Added in reverse alphabetical order so id order != name order.
+        let zumba = fx.add_incompat("Zumba", IncompatLevel::Hard);
+        let anglais = fx.add_incompat("Anglais", IncompatLevel::Soft);
+
+        let violations = [
+            IncompatViolation {
+                student: bob,
+                incompat: zumba,
+                level: IncompatLevel::Hard,
+            },
+            IncompatViolation {
+                student: alice,
+                incompat: anglais,
+                level: IncompatLevel::Soft,
+            },
+        ];
+
+        assert_eq!(
+            format_incompat_violations(fx.params(), &violations),
+            concat!(
+                "Incompatibilités violées :\n",
+                "• « Anglais » (souple) : Alice Dupont\n",
+                "• « Zumba » (stricte) : Bob Martin",
+            )
+        );
+    }
+
+    #[test]
+    fn build_cell_tooltip_merges_without_clobbering_base_tooltip() {
+        assert_eq!(build_cell_tooltip(true, None), "Modifier la colle");
+        assert_eq!(
+            build_cell_tooltip(false, None),
+            "Aucune liste de groupes définie pour cette colle"
+        );
+
+        let violation_text = "Incompatibilité violée :\n• « Sport » (souple) : Alice Dupont";
+        assert_eq!(
+            build_cell_tooltip(true, Some(violation_text)),
+            format!("{violation_text}\n\nModifier la colle")
+        );
+        assert_eq!(
+            build_cell_tooltip(false, Some(violation_text)),
+            format!("{violation_text}\n\nAucune liste de groupes définie pour cette colle")
+        );
     }
 }

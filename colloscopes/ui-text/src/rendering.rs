@@ -54,8 +54,8 @@ use collomatique_state_colloscopes::teachers::Teachers;
 use collomatique_state_colloscopes::week_patterns::WeekPatterns;
 use collomatique_state_colloscopes::weeks::Weeks;
 use collomatique_state_colloscopes::{
-    GroupListId, IncompatId, PairingRuleId, PeriodId, SlotId, SlotPairingRuleId, StudentId,
-    SubjectId, TeacherId, WeekId, WeekPatternId,
+    GroupListId, IncompatId, IncompatLevel, PairingRuleId, PeriodId, SlotId, SlotPairingRuleId,
+    StudentId, SubjectId, TeacherId, WeekId, WeekPatternId,
 };
 use std::collections::BTreeSet;
 
@@ -249,6 +249,16 @@ pub fn render_group_list(group_lists: &GroupLists, id: GroupListId) -> Result<St
 pub fn render_incompat(incompats: &Incompats, id: IncompatId) -> Result<String, MissingId> {
     let incompat = incompats.incompat_map.get(&id).ok_or(id)?;
     Ok(incompat.name.clone())
+}
+
+/// An incompatibility enforcement level, in lowercase French for inline use:
+/// « stricte », « souple », or « non appliquée ».
+pub fn render_incompat_level(level: IncompatLevel) -> &'static str {
+    match level {
+        IncompatLevel::Hard => "stricte",
+        IncompatLevel::Soft => "souple",
+        IncompatLevel::NotEnforced => "non appliquée",
+    }
 }
 
 /// A slot: « Séverus Rogue - Lundi 14h00 (Physique) ».
@@ -646,6 +656,16 @@ mod tests {
         assert_eq!(
             coverage_label(&params.periods, &params.subjects, &covered),
             "Sortilèges et Métamorphose (périodes 1 et 2)",
+        );
+    }
+
+    #[test]
+    fn render_incompat_level_names_all_three_levels() {
+        assert_eq!(render_incompat_level(IncompatLevel::Hard), "stricte");
+        assert_eq!(render_incompat_level(IncompatLevel::Soft), "souple");
+        assert_eq!(
+            render_incompat_level(IncompatLevel::NotEnforced),
+            "non appliquée"
         );
     }
 
