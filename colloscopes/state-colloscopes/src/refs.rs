@@ -612,34 +612,58 @@ macro_rules! references_to_impl {
 impl InnerData {
     references_to_impl!(
         /// Every reference site targeting the given period, in walk order.
-        references_to_period, PeriodId, PeriodRefSite, period_ref
+        references_to_period,
+        PeriodId,
+        PeriodRefSite,
+        period_ref
     );
     references_to_impl!(
         /// Every reference site targeting the given week, in walk order.
-        references_to_week, WeekId, WeekRefSite, week_ref
+        references_to_week,
+        WeekId,
+        WeekRefSite,
+        week_ref
     );
     references_to_impl!(
         /// Every reference site targeting the given subject, in walk order.
-        references_to_subject, SubjectId, SubjectRefSite, subject_ref
+        references_to_subject,
+        SubjectId,
+        SubjectRefSite,
+        subject_ref
     );
     references_to_impl!(
         /// Every reference site targeting the given teacher, in walk order.
-        references_to_teacher, TeacherId, TeacherRefSite, teacher_ref
+        references_to_teacher,
+        TeacherId,
+        TeacherRefSite,
+        teacher_ref
     );
     references_to_impl!(
         /// Every reference site targeting the given student, in walk order.
-        references_to_student, StudentId, StudentRefSite, student_ref
+        references_to_student,
+        StudentId,
+        StudentRefSite,
+        student_ref
     );
     references_to_impl!(
         /// Every reference site targeting the given week pattern, in walk order.
-        references_to_week_pattern, WeekPatternId, WeekPatternRefSite, week_pattern_ref
+        references_to_week_pattern,
+        WeekPatternId,
+        WeekPatternRefSite,
+        week_pattern_ref
     );
     references_to_impl!(
         /// Every reference site targeting the given slot, in walk order.
-        references_to_slot, SlotId, SlotRefSite, slot_ref
+        references_to_slot,
+        SlotId,
+        SlotRefSite,
+        slot_ref
     );
     references_to_impl!(
         /// Every reference site targeting the given group list, in walk order.
-        references_to_group_list, GroupListId, GroupListRefSite, group_list_ref
+        references_to_group_list,
+        GroupListId,
+        GroupListRefSite,
+        group_list_ref
     );
 }
