@@ -161,6 +161,7 @@ pub fn visit_ids(blocks: &Blocks, f: &mut impl FnMut(u64)) {
             f(row.incompat_id);
         }
     }
+    // ExportIncompatViolationColor holds no ids at all.
 }
 
 /// Visits the elements of an id set

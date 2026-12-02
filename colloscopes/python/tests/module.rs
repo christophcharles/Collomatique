@@ -2617,6 +2617,12 @@ fn the_export_configuration_is_rewritten_section_by_section() {
                 green: 26,
                 blue: 27,
             },
+            incompat_violation_color_enabled: true,
+            incompat_violation_color: Color {
+                red: 34,
+                green: 35,
+                blue: 36,
+            },
             // The map the value carried is the whole of the sheet's afterwards:
             // the label the fixture ships is gone, and these two are all there
             // is.
@@ -12440,6 +12446,12 @@ fn export_config_document(path: &Path) {
                     green: 11,
                     blue: 12,
                 },
+                incompat_violation_color_enabled: false,
+                incompat_violation_color: Color {
+                    red: 16,
+                    green: 17,
+                    blue: 18,
+                },
                 extra_colors: BTreeMap::from([(
                     "Vacances".to_owned(),
                     Color {
@@ -12557,6 +12569,7 @@ fn the_export_config_reads_back_field_by_field() {
             (String, bool, bool),
             (u8, u8, u8),
             (bool, u8, u8, u8),
+            (bool, u8, u8, u8),
         )>(&globals, "colloscope_reading"),
         (
             (
@@ -12581,6 +12594,12 @@ fn the_export_config_reads_back_field_by_field() {
                 colloscope.annotation_color.red,
                 colloscope.annotation_color.green,
                 colloscope.annotation_color.blue,
+            ),
+            (
+                colloscope.incompat_violation_color_enabled,
+                colloscope.incompat_violation_color.red,
+                colloscope.incompat_violation_color.green,
+                colloscope.incompat_violation_color.blue,
             ),
         )
     );
@@ -12779,6 +12798,24 @@ fn the_export_configuration_comes_back_detached() {
             "TypeError".to_owned(),
             "an ExportColloscopeConfigData's extra_colors is a mapping of names to colors, \
              and ['Vacances'] is not one"
+                .to_owned(),
+        )
+    );
+    assert_eq!(
+        refused::<ExportColloscopeConfigData>(&globals, "bad_violation_enabled"),
+        (
+            "TypeError".to_owned(),
+            "an ExportColloscopeConfigData's incompat_violation_color_enabled is True or False, \
+             and 'oui' is neither"
+                .to_owned(),
+        )
+    );
+    assert_eq!(
+        refused::<ExportColloscopeConfigData>(&globals, "bad_violation_color"),
+        (
+            "TypeError".to_owned(),
+            "an ExportColloscopeConfigData's incompat_violation_color is a Color, \
+             and 'orange' is not one"
                 .to_owned(),
         )
     );
@@ -14376,6 +14413,12 @@ fn snapshot_document(path: &Path) {
                 red: 255,
                 green: 255,
                 blue: 0,
+            },
+            incompat_violation_color_enabled: false,
+            incompat_violation_color: Color {
+                red: 220,
+                green: 80,
+                blue: 60,
             },
             extra_colors: [(
                 "Vacances".to_owned(),

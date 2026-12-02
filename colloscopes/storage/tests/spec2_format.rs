@@ -34,8 +34,8 @@ fn entry_at(version: u32, needed_entry: bool, content: &str) -> String {
 }
 
 /// An entry for a block introduced by spec 2, which is all of them but
-/// `SubjectWeekPatterns`, `SlotExportOrientations`, `IncompatLevels` and
-/// `IncompatOverrides`
+/// `SubjectWeekPatterns`, `SlotExportOrientations`, `IncompatLevels`,
+/// `IncompatOverrides` and `ExportIncompatViolationColor`
 fn entry(content: &str) -> String {
     entry_at_version(2, content)
 }
@@ -531,6 +531,18 @@ fn known_block_with_non_canonical_envelope_values_is_rejected() {
     assert_eq!(
         expect_decode_error(&overrides_not_needed),
         DecodeError::MismatchedSpecRequirementInEntry("IncompatOverrides")
+    );
+
+    const VIOLATION_COLOR_BLOCK: &str = r#"{ "ExportIncompatViolationColor": { "enabled": false, "color": { "red": 220, "green": 80, "blue": 60 } } }"#;
+    let violation_color_spec_2 = document(&[entry_at(2, false, VIOLATION_COLOR_BLOCK)]);
+    assert_eq!(
+        expect_decode_error(&violation_color_spec_2),
+        DecodeError::MismatchedSpecRequirementInEntry("ExportIncompatViolationColor")
+    );
+    let violation_color_needed = document(&[entry_at(3, true, VIOLATION_COLOR_BLOCK)]);
+    assert_eq!(
+        expect_decode_error(&violation_color_needed),
+        DecodeError::MismatchedSpecRequirementInEntry("ExportIncompatViolationColor")
     );
 }
 
@@ -3344,4 +3356,138 @@ fn a_week_without_an_id_is_rejected() {
         detail.contains("id"),
         "The diagnostics should name the missing field, got {detail:?}"
     );
+}
+
+#[test]
+fn export_incompat_violation_color_round_trips_with_canonical_envelope() {
+    let content = document(&[entry_at(
+        3,
+        false,
+        r#"{ "ExportIncompatViolationColor": { "enabled": false, "color": { "red": 220, "green": 80, "blue": 60 } } }"#,
+    )]);
+
+    let (inner, caveats) = deserialize_data(&content).expect("The document should decode");
+    assert!(caveats.is_empty());
+    let data = gate(inner);
+    let cc = &data.get_inner_data().export_config.colloscope_config;
+    assert!(!cc.incompat_violation_color_enabled);
+    assert_eq!(
+        cc.incompat_violation_color,
+        collomatique_state_colloscopes::export_config::Color {
+            red: 220,
+            green: 80,
+            blue: 60,
+        }
+    );
+
+    let reserialized =
+        serialize_data(data.get_inner_data()).expect("The document should be writable");
+    let value: serde_json::Value = serde_json::from_str(&reserialized).unwrap();
+    let entries = value["entries"].as_array().expect("entries is an array");
+    let color_entry = entries
+        .iter()
+        .find(|e| e["content"].get("ExportIncompatViolationColor").is_some())
+        .expect("ExportIncompatViolationColor block should be present");
+    assert_eq!(color_entry["minimum_spec_version"], serde_json::json!(3));
+    assert_eq!(color_entry["needed_entry"], serde_json::json!(false));
+    assert_eq!(
+        color_entry["content"]["ExportIncompatViolationColor"],
+        serde_json::json!({
+            "enabled": false,
+            "color": { "red": 220, "green": 80, "blue": 60 }
+        })
+    );
+
+    let (decoded_again, caveats_again) =
+        deserialize_data(&reserialized).expect("Reserialized document should decode");
+    assert!(caveats_again.is_empty());
+    assert_eq!(gate(decoded_again), data);
+    assert_eq!(
+        serialize_data(data.get_inner_data()).expect("still writable"),
+        reserialized
+    );
+}
+
+#[test]
+fn export_incompat_violation_color_is_omitted_when_default() {
+    // Absent block decodes to the default and stays omitted on reserialize.
+    let absent = document(&[]);
+    let (inner_absent, caveats_absent) =
+        deserialize_data(&absent).expect("Empty document should decode");
+    assert!(caveats_absent.is_empty());
+    let data_absent = gate(inner_absent);
+    let default_cc = collomatique_state_colloscopes::export_config::ColloscopeConfig::default();
+    assert_eq!(
+        data_absent
+            .get_inner_data()
+            .export_config
+            .colloscope_config
+            .incompat_violation_color_enabled,
+        default_cc.incompat_violation_color_enabled
+    );
+    assert_eq!(
+        data_absent
+            .get_inner_data()
+            .export_config
+            .colloscope_config
+            .incompat_violation_color,
+        default_cc.incompat_violation_color
+    );
+    let reserialized_absent =
+        serialize_data(data_absent.get_inner_data()).expect("Should be writable");
+    let value_absent: serde_json::Value = serde_json::from_str(&reserialized_absent).unwrap();
+    assert!(
+        value_absent["entries"]
+            .as_array()
+            .expect("entries is an array")
+            .iter()
+            .all(|e| e["content"].get("ExportIncompatViolationColor").is_none())
+    );
+
+    // Explicit default block decodes to the same state and is omitted in canonical form.
+    let explicit_default = document(&[entry_at(
+        3,
+        false,
+        r#"{ "ExportIncompatViolationColor": { "enabled": true, "color": { "red": 255, "green": 140, "blue": 105 } } }"#,
+    )]);
+    let (inner_explicit, caveats_explicit) =
+        deserialize_data(&explicit_default).expect("Explicit default block should decode");
+    assert!(caveats_explicit.is_empty());
+    let data_explicit = gate(inner_explicit);
+    assert_eq!(data_explicit, data_absent);
+    let reserialized_explicit =
+        serialize_data(data_explicit.get_inner_data()).expect("Should be writable");
+    let value_explicit: serde_json::Value = serde_json::from_str(&reserialized_explicit).unwrap();
+    assert!(
+        value_explicit["entries"]
+            .as_array()
+            .expect("entries is an array")
+            .iter()
+            .all(|e| e["content"].get("ExportIncompatViolationColor").is_none())
+    );
+}
+
+#[test]
+fn export_incompat_violation_color_rejects_missing_and_unknown_fields() {
+    let missing_field = document(&[entry_at(
+        3,
+        false,
+        r#"{ "ExportIncompatViolationColor": { "enabled": false } }"#,
+    )]);
+    let error = expect_decode_error(&missing_field);
+    let DecodeError::IllformedBlock { block, .. } = error else {
+        panic!("The error should be IllformedBlock, got {error:?}");
+    };
+    assert_eq!(block, "ExportIncompatViolationColor");
+
+    let unknown_field = document(&[entry_at(
+        3,
+        false,
+        r#"{ "ExportIncompatViolationColor": { "enabled": false, "color": { "red": 220, "green": 80, "blue": 60 }, "extra": 1 } }"#,
+    )]);
+    let error = expect_decode_error(&unknown_field);
+    let DecodeError::IllformedBlock { block, .. } = error else {
+        panic!("The error should be IllformedBlock, got {error:?}");
+    };
+    assert_eq!(block, "ExportIncompatViolationColor");
 }

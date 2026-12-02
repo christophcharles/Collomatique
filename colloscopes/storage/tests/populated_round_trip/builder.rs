@@ -858,6 +858,12 @@ pub fn build_rich_data() -> Data {
                     green: 255,
                     blue: 0,
                 },
+                incompat_violation_color_enabled: false,
+                incompat_violation_color: export_config::Color {
+                    red: 220,
+                    green: 80,
+                    blue: 60,
+                },
                 extra_colors: BTreeMap::from([(
                     "Vacances".to_string(),
                     export_config::Color {
@@ -1111,4 +1117,19 @@ fn check_all_sections_populated(data: &Data) {
     assert!(!inner.colloscope.are_group_lists_empty());
 
     assert!(inner.export_config != export_config::ExportConfig::default());
+    let default_colloscope_config = export_config::ColloscopeConfig::default();
+    assert_ne!(
+        inner
+            .export_config
+            .colloscope_config
+            .incompat_violation_color_enabled,
+        default_colloscope_config.incompat_violation_color_enabled
+    );
+    assert_ne!(
+        inner
+            .export_config
+            .colloscope_config
+            .incompat_violation_color,
+        default_colloscope_config.incompat_violation_color
+    );
 }

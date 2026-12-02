@@ -128,6 +128,8 @@ assert collomatique.ExportConfigData.__module__ == "collomatique"
 # classmethods included, and the whole tree.
 defaults_global = collomatique.ExportGlobalConfigData()
 defaults_colloscope = collomatique.ExportColloscopeConfigData()
+assert defaults_colloscope.incompat_violation_color_enabled is True
+assert defaults_colloscope.incompat_violation_color == collomatique.Color(255, 140, 105)
 defaults_student_all = collomatique.ExportStudentGroupsConfigData.all_groups()
 defaults_student_automatic = collomatique.ExportStudentGroupsConfigData.automatic_groups()
 defaults_student_prefilled = collomatique.ExportStudentGroupsConfigData.prefilled_groups()
@@ -146,4 +148,10 @@ bad_global = collomatique.ExportGlobalConfigData(background_color="blanc")
 bad_orientation = collomatique.ExportColloscopeConfigData(orientation="auto")
 bad_colors = collomatique.ExportColloscopeConfigData(extra_colors={"Vacances": "jaune"})
 bad_map = collomatique.ExportColloscopeConfigData(extra_colors=["Vacances"])
+bad_violation_enabled = collomatique.ExportColloscopeConfigData(
+    incompat_violation_color_enabled="oui"
+)
+bad_violation_color = collomatique.ExportColloscopeConfigData(
+    incompat_violation_color="orange"
+)
 bad_student_orientation = collomatique.ExportStudentGroupsConfigData("Tous", orientation="auto")

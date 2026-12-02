@@ -604,6 +604,20 @@ impl ExportColloscopeConfig {
         self.read(py, |config| Color::from_model(&config.annotation_color))
     }
 
+    /// Whether cells violating an incompatibility are highlighted
+    #[getter]
+    fn incompat_violation_color_enabled(&self, py: Python<'_>) -> bool {
+        self.read(py, |config| config.incompat_violation_color_enabled)
+    }
+
+    /// The highlight color of cells violating an incompatibility
+    #[getter]
+    fn incompat_violation_color(&self, py: Python<'_>) -> Color {
+        self.read(py, |config| {
+            Color::from_model(&config.incompat_violation_color)
+        })
+    }
+
     /// The extra cell colors, by the label that names them
     ///
     /// A read-only mapping — a `types.MappingProxyType` over a fresh dict,

@@ -20,7 +20,7 @@ use mem::ids::Id;
 
 use std::collections::BTreeSet;
 
-/// Builds the twenty format blocks of the document — the exact values
+/// Builds the twenty-one format blocks of the document — the exact values
 /// [encode] writes, which is what makes a check on them faithful
 fn build_blocks(inner: &InnerData) -> format::Blocks {
     let params = &inner.params;
@@ -45,6 +45,9 @@ fn build_blocks(inner: &InnerData) -> format::Blocks {
         slot_export_orientations: Some(build_slot_export_orientations(params)),
         incompat_levels: Some(build_incompat_levels(params)),
         incompat_overrides: Some(build_incompat_overrides(params)),
+        export_incompat_violation_color: Some(build_export_incompat_violation_color(
+            &inner.export_config,
+        )),
     }
 }
 
@@ -110,6 +113,11 @@ pub fn encode(inner: &InnerData) -> Result<Spec2Document, EncodeError> {
         &mut entries,
         blocks.incompat_overrides,
         Block::IncompatOverrides,
+    );
+    push(
+        &mut entries,
+        blocks.export_incompat_violation_color,
+        Block::ExportIncompatViolationColor,
     );
 
     Ok(Spec2Document {
@@ -861,5 +869,14 @@ fn build_export_config(
             show_tel: config.per_group_list_config.show_tel,
             center_vertically: config.per_group_list_config.center_vertically,
         },
+    }
+}
+
+fn build_export_incompat_violation_color(
+    config: &mem::export_config::ExportConfig,
+) -> format::export_incompat_violation_color::ExportIncompatViolationColor {
+    format::export_incompat_violation_color::ExportIncompatViolationColor {
+        enabled: config.colloscope_config.incompat_violation_color_enabled,
+        color: color(&config.colloscope_config.incompat_violation_color),
     }
 }

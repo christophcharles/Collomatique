@@ -23,6 +23,7 @@ pub mod assignments;
 pub mod balancing;
 pub mod colloscope;
 pub mod export_config;
+pub mod export_incompat_violation_color;
 pub mod general_planning;
 pub mod group_list_associations;
 pub mod group_lists;
@@ -72,6 +73,7 @@ pub enum Block {
     SlotExportOrientations(slot_export_orientations::SlotExportOrientations),
     IncompatLevels(incompat_levels::IncompatLevels),
     IncompatOverrides(incompat_overrides::IncompatOverrides),
+    ExportIncompatViolationColor(export_incompat_violation_color::ExportIncompatViolationColor),
 }
 
 /// The name of a spec-2 block, without its payload
@@ -100,11 +102,12 @@ pub enum BlockName {
     SlotExportOrientations,
     IncompatLevels,
     IncompatOverrides,
+    ExportIncompatViolationColor,
 }
 
 impl BlockName {
     /// All block names in canonical order
-    pub const ALL: [BlockName; 20] = [
+    pub const ALL: [BlockName; 21] = [
         BlockName::GeneralPlanning,
         BlockName::Subjects,
         BlockName::Teachers,
@@ -125,6 +128,7 @@ impl BlockName {
         BlockName::SlotExportOrientations,
         BlockName::IncompatLevels,
         BlockName::IncompatOverrides,
+        BlockName::ExportIncompatViolationColor,
     ];
 
     /// The spec level at which this block was introduced — the canonical
@@ -137,7 +141,8 @@ impl BlockName {
             BlockName::SubjectWeekPatterns
             | BlockName::SlotExportOrientations
             | BlockName::IncompatLevels
-            | BlockName::IncompatOverrides => 3,
+            | BlockName::IncompatOverrides
+            | BlockName::ExportIncompatViolationColor => 3,
             _ => 2,
         }
     }
@@ -150,7 +155,7 @@ impl BlockName {
     /// the document.
     pub(crate) fn canonical_needed_entry(self) -> bool {
         match self {
-            BlockName::SlotExportOrientations => false,
+            BlockName::SlotExportOrientations | BlockName::ExportIncompatViolationColor => false,
             _ => true,
         }
     }
@@ -178,6 +183,7 @@ impl BlockName {
             BlockName::SlotExportOrientations => "SlotExportOrientations",
             BlockName::IncompatLevels => "IncompatLevels",
             BlockName::IncompatOverrides => "IncompatOverrides",
+            BlockName::ExportIncompatViolationColor => "ExportIncompatViolationColor",
         }
     }
 
@@ -214,6 +220,7 @@ impl Block {
             Block::SlotExportOrientations(_) => BlockName::SlotExportOrientations,
             Block::IncompatLevels(_) => BlockName::IncompatLevels,
             Block::IncompatOverrides(_) => BlockName::IncompatOverrides,
+            Block::ExportIncompatViolationColor(_) => BlockName::ExportIncompatViolationColor,
         }
     }
 }
@@ -249,6 +256,8 @@ pub struct Blocks {
     pub slot_export_orientations: Option<slot_export_orientations::SlotExportOrientations>,
     pub incompat_levels: Option<incompat_levels::IncompatLevels>,
     pub incompat_overrides: Option<incompat_overrides::IncompatOverrides>,
+    pub export_incompat_violation_color:
+        Option<export_incompat_violation_color::ExportIncompatViolationColor>,
 }
 
 #[cfg(test)]

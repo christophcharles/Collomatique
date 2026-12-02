@@ -847,6 +847,20 @@
           }
         ]
       }
+    },
+    {
+      "minimum_spec_version": 3,
+      "needed_entry": false,
+      "content": {
+        "ExportIncompatViolationColor": {
+          "enabled": false,
+          "color": {
+            "red": 220,
+            "green": 80,
+            "blue": 60
+          }
+        }
+      }
     }
   ]
 }

@@ -799,6 +799,20 @@ def _annotation_color() -> Color:
     return collomatique.Color(255, 255, 0)
 
 
+def _incompat_violation_color() -> Color:
+    """The incompatibility-violation highlight color a new
+    `ExportColloscopeConfigData` comes with.
+
+    The same shape as `_white`, for the same reason: `Color` is one of the
+    rust classes, and this file is compiled while `collomatique` is still
+    initializing.
+    """
+
+    import collomatique
+
+    return collomatique.Color(255, 140, 105)
+
+
 @dataclass
 class ExportColloscopeConfigData:
     """The settings of the colloscope sheet, detached.
@@ -823,7 +837,9 @@ class ExportColloscopeConfigData:
     `display_week_dates` and `display_annotations` say whether the week dates
     and the weeks' annotations are written. `no_interrogation_color` is the
     paint of a cell that holds no interrogation, `annotation_color_enabled`
-    and `annotation_color` the tint of the annotation cells.
+    and `annotation_color` the tint of the annotation cells, and
+    `incompat_violation_color_enabled` and `incompat_violation_color` the
+    highlight of cells that violate an incompatibility.
 
     `extra_colors` is the map of extra cell colors, keyed by the label that
     names them — a plain dict, because a value is written as well as read:
@@ -851,6 +867,8 @@ class ExportColloscopeConfigData:
     no_interrogation_color: Color = field(default_factory=_no_interrogation_color)
     annotation_color_enabled: bool = True
     annotation_color: Color = field(default_factory=_annotation_color)
+    incompat_violation_color_enabled: bool = True
+    incompat_violation_color: Color = field(default_factory=_incompat_violation_color)
     extra_colors: dict[str, Color] = field(default_factory=dict)
     slot_orientations: dict[Slot | SlotId, TextOrientation] = field(default_factory=dict)
 

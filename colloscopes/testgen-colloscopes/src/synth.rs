@@ -498,6 +498,8 @@ pub fn colloscope_config(rng: &mut ChaCha8Rng) -> export_config::ColloscopeConfi
         no_interrogation_color: color(rng),
         annotation_color_enabled: rng.random_bool(0.5),
         annotation_color: color(rng),
+        incompat_violation_color_enabled: rng.random_bool(0.5),
+        incompat_violation_color: color(rng),
         extra_colors: BTreeMap::new(),
     }
 }

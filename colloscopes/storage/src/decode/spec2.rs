@@ -88,6 +88,9 @@ impl format::Blocks {
             }
             Block::IncompatLevels(b) => store_block(&mut self.incompat_levels, b, name),
             Block::IncompatOverrides(b) => store_block(&mut self.incompat_overrides, b, name),
+            Block::ExportIncompatViolationColor(b) => {
+                store_block(&mut self.export_incompat_violation_color, b, name)
+            }
         }
     }
 }
@@ -384,7 +387,10 @@ fn reconstruct(blocks: Blocks) -> Result<InnerData, DecodeError> {
     };
 
     let colloscope = reconstruct_colloscope(blocks.colloscope.unwrap_or_default(), &params)?;
-    let export_config = reconstruct_export_config(blocks.export_config.unwrap_or_default());
+    let export_config = reconstruct_export_config(
+        blocks.export_config.unwrap_or_default(),
+        blocks.export_incompat_violation_color.unwrap_or_default(),
+    );
 
     Ok(InnerData {
         params,
@@ -1551,6 +1557,7 @@ fn per_student_groups_config(
 
 fn reconstruct_export_config(
     block: format::export_config::ExportConfig,
+    incompat_violation_color: format::export_incompat_violation_color::ExportIncompatViolationColor,
 ) -> mem::export_config::ExportConfig {
     mem::export_config::ExportConfig {
         global: mem::export_config::GlobalConfig {
@@ -1577,6 +1584,8 @@ fn reconstruct_export_config(
             no_interrogation_color: color(block.colloscope_config.no_interrogation_color),
             annotation_color_enabled: block.colloscope_config.annotation_color_enabled,
             annotation_color: color(block.colloscope_config.annotation_color),
+            incompat_violation_color_enabled: incompat_violation_color.enabled,
+            incompat_violation_color: color(incompat_violation_color.color),
             extra_colors: block
                 .colloscope_config
                 .extra_colors

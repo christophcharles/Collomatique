@@ -2019,6 +2019,8 @@ fn colloscope_config(
         no_interrogation_color: color(site, "no_interrogation_color", obj)?,
         annotation_color_enabled: flag(site, "annotation_color_enabled", obj)?,
         annotation_color: color(site, "annotation_color", obj)?,
+        incompat_violation_color_enabled: flag(site, "incompat_violation_color_enabled", obj)?,
+        incompat_violation_color: color(site, "incompat_violation_color", obj)?,
         extra_colors: color_map(site, "extra_colors", obj)?,
     };
     let orientations = slot_orientations(doc, site, obj)?;
@@ -2078,6 +2080,14 @@ impl Value for ExportColloscopeConfigData {
         kwargs.set_item(
             "annotation_color",
             values::Color::from_model(&config.annotation_color),
+        )?;
+        kwargs.set_item(
+            "incompat_violation_color_enabled",
+            config.incompat_violation_color_enabled,
+        )?;
+        kwargs.set_item(
+            "incompat_violation_color",
+            values::Color::from_model(&config.incompat_violation_color),
         )?;
 
         let extra_colors = PyDict::new(py);
