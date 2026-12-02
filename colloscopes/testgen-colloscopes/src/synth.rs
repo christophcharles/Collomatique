@@ -18,7 +18,7 @@ use collomatique_state_colloscopes::{
     export_orientations::TextOrientation,
     group_lists::{GroupListFilling, GroupListParameters, PrefilledGroup},
     ids::{PeriodId, SlotId, StudentId, SubjectId, TeacherId, WeekId, WeekPatternId},
-    incompats::Incompatibility,
+    incompats::{IncompatLevel, Incompatibility},
     pairings::{PairingRule, RulePart},
     settings::Limits,
     slot_pairings::{SlotPairingRule, SlotRulePart},
@@ -266,6 +266,14 @@ pub fn slot(
     }
 }
 
+pub fn incompat_level(rng: &mut ChaCha8Rng) -> IncompatLevel {
+    match rng.random_range(0..3) {
+        0 => IncompatLevel::Hard,
+        1 => IncompatLevel::Soft,
+        _ => IncompatLevel::NotEnforced,
+    }
+}
+
 pub fn incompatibility(
     rng: &mut ChaCha8Rng,
     subject_id: SubjectId,
@@ -291,6 +299,7 @@ pub fn incompatibility(
         } else {
             None
         },
+        level: incompat_level(rng),
     }
 }
 

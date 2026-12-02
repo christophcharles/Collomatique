@@ -45,6 +45,8 @@
 //!        assigned students), in `(period, subject)` key order
 //!     b. `group_lists.subjects_associations` (per entry: period, subject, group
 //!        list), in `(period, subject)` key order
+//!     c. `incompats.overrides` (per entry: period, student, incompat), in
+//!        `(period, student, incompat)` key order
 //! 14. colloscope: interrogation rows keyed `(slot, week)` — each emits a slot
 //!     key site then a week key site, in `(slot, week)` key order — then
 //!     `group_lists` rows (group-list key site, then that list's placed
@@ -106,6 +108,11 @@ pub enum PeriodRefSite {
     AssignmentsKey { subject: SubjectId },
     /// The period component of a `group_lists.subjects_associations` key
     AssociationEntry { subject: SubjectId },
+    /// The period component of an `incompats.overrides` key
+    IncompatOverride {
+        student: StudentId,
+        incompat: IncompatId,
+    },
 }
 
 /// One place a reference to a *week* lives.
@@ -167,6 +174,11 @@ pub enum StudentRefSite {
     },
     /// A student placed in a colloscope group-list row
     ColloscopeGroupListStudent(GroupListId),
+    /// The student component of an `incompats.overrides` key
+    IncompatOverride {
+        period: PeriodId,
+        incompat: IncompatId,
+    },
 }
 
 /// One place a reference to a *week pattern* lives.
@@ -209,6 +221,16 @@ pub enum GroupListRefSite {
     /// there is no complement to carry. Rows are canonical-absent (a row exists
     /// iff it holds a placement).
     ColloscopeGroupListKey,
+}
+
+/// One place a reference to an *incompatibility* lives.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub enum IncompatRefSite {
+    /// The incompatibility component of an `incompats.overrides` key
+    OverrideEntry {
+        period: PeriodId,
+        student: StudentId,
+    },
 }
 
 /// One full reference edge: a target id plus the site where it lives.
@@ -254,12 +276,17 @@ pub enum Reference {
         target: GroupListId,
         site: GroupListRefSite,
     },
+    /// A reference to an incompatibility.
+    Incompat {
+        target: IncompatId,
+        site: IncompatRefSite,
+    },
 }
 
 /// Visitor over every reference in a document.
 ///
-/// One callback per referenced kind (`IncompatId`, `PairingRuleId` and
-/// `SlotPairingRuleId` are never *referenced*, so they get no callback). Each
+/// One callback per referenced kind (`PairingRuleId` and `SlotPairingRuleId`
+/// are never *referenced*, so they get no callback). Each
 /// callback takes its own per-kind site type, so a filtering visitor matches
 /// exhaustively over that kind's real cases only — no impossible arms, no
 /// catchall. Every callback defaults to a no-op so a visitor implements only the
@@ -281,6 +308,8 @@ pub trait RefVisitor {
     fn slot_ref(&mut self, _target: SlotId, _site: SlotRefSite) {}
     /// A reference to `target` (a group list) lives at `site`.
     fn group_list_ref(&mut self, _target: GroupListId, _site: GroupListRefSite) {}
+    /// A reference to `target` (an incompatibility) lives at `site`.
+    fn incompat_ref(&mut self, _target: IncompatId, _site: IncompatRefSite) {}
 }
 
 /// Walks the reference sites that live directly in [Parameters] entity families
@@ -504,6 +533,23 @@ fn walk_associations(params: &Parameters, v: &mut impl RefVisitor) {
     }
 }
 
+/// Walks the incompatibility override mirror (step 13c): each entry references
+/// a period, a student and an incompatibility at once. Each site carries the
+/// other two key components as payload.
+fn walk_incompat_overrides(params: &Parameters, v: &mut impl RefVisitor) {
+    for (period, student, incompat) in params.incompats.overrides.keys() {
+        v.period_ref(
+            period,
+            PeriodRefSite::IncompatOverride { student, incompat },
+        );
+        v.student_ref(
+            student,
+            StudentRefSite::IncompatOverride { period, incompat },
+        );
+        v.incompat_ref(incompat, IncompatRefSite::OverrideEntry { period, student });
+    }
+}
+
 /// Walks the colloscope (step 14): each interrogation row references both a
 /// slot and a week (two-sided, like the assignments mirror) — each site carries
 /// the other key component — then each group-list row references its list (the
@@ -539,6 +585,7 @@ impl InnerData {
         walk_params_refs(&self.params, v);
         walk_assignments(&self.params, v);
         walk_associations(&self.params, v);
+        walk_incompat_overrides(&self.params, v);
         walk_colloscope(&self.colloscope, v);
     }
 
@@ -576,6 +623,9 @@ impl InnerData {
             }
             fn group_list_ref(&mut self, target: GroupListId, site: GroupListRefSite) {
                 (self.0)(Reference::GroupList { target, site });
+            }
+            fn incompat_ref(&mut self, target: IncompatId, site: IncompatRefSite) {
+                (self.0)(Reference::Incompat { target, site });
             }
         }
         self.walk_refs(&mut Funnel(f));
@@ -665,5 +715,12 @@ impl InnerData {
         GroupListId,
         GroupListRefSite,
         group_list_ref
+    );
+    references_to_impl!(
+        /// Every reference site targeting the given incompatibility, in walk order.
+        references_to_incompat,
+        IncompatId,
+        IncompatRefSite,
+        incompat_ref
     );
 }

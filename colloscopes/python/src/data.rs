@@ -1451,6 +1451,7 @@ impl Value for IncompatData {
             slots: time_slots(site, "slots", obj)?,
             minimum_free_slots: non_zero_count(site, "minimum_free_slots", obj)?,
             week_pattern_id: optional_entity::<WeekPattern>(doc, site, "week_pattern", obj)?,
+            level: incompats::IncompatLevel::default(),
         })
     }
 
@@ -2915,6 +2916,7 @@ impl Value for DocumentData {
                 slots,
                 incompats: incompats::Incompats {
                     incompat_map: incompats,
+                    overrides: Default::default(),
                 },
                 group_lists,
                 settings: settings::Settings {

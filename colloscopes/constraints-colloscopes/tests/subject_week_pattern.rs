@@ -284,6 +284,7 @@ fn build_document(scenario: Scenario) -> Built {
                 ],
                 minimum_free_slots: nz(1),
                 week_pattern_id: None,
+                level: collomatique_state_colloscopes::IncompatLevel::Hard,
             })),
             "add the incompat"
         );

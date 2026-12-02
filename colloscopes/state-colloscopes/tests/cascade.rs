@@ -53,7 +53,7 @@ use collomatique_state_colloscopes::{
         GroupListId, IncompatId, PairingRuleId, PeriodId, SlotId, SlotPairingRuleId, StudentId,
         SubjectId, TeacherId, WeekId, WeekPatternId,
     },
-    incompats::Incompatibility,
+    incompats::{IncompatLevel, Incompatibility},
     ops::{AnnotatedOp, AnnotatedSlotOp},
     pairings::{PairingRule, RulePart},
     settings::Limits,
@@ -1943,6 +1943,7 @@ fn build_week_pattern_document(app: &mut AppState<Data, String>) -> WeekPatternD
             slots: vec![],
             minimum_free_slots: NonZeroU32::new(2).unwrap(),
             week_pattern_id: Some(pattern),
+            level: IncompatLevel::Hard,
         })),
         NewId::IncompatId,
         "adding the incompatibility wearing the target pattern"
@@ -1955,6 +1956,7 @@ fn build_week_pattern_document(app: &mut AppState<Data, String>) -> WeekPatternD
             slots: vec![],
             minimum_free_slots: NonZeroU32::new(3).unwrap(),
             week_pattern_id: Some(other_pattern),
+            level: IncompatLevel::Hard,
         })),
         NewId::IncompatId,
         "adding the innocent incompatibility"
@@ -3256,6 +3258,7 @@ fn identity_pin_incompat(subject_id: SubjectId) -> Incompatibility {
         slots: vec![],
         minimum_free_slots: NonZeroU32::new(2).unwrap(),
         week_pattern_id: None,
+        level: IncompatLevel::Hard,
     }
 }
 
@@ -3609,5 +3612,388 @@ fn identity_pin_4_a_pairing_consequent_pointed_at_a_dead_subject_survives() {
             BTreeSet::new()
         )),
         "and the innocent rule is still there, both parts on their live subjects"
+    );
+}
+
+// ============================================================================
+// Incompatibility override cascades
+// ============================================================================
+
+struct IncompatOverrideDoc {
+    period: PeriodId,
+    subject: SubjectId,
+    other_subject: SubjectId,
+    student: StudentId,
+    other_student: StudentId,
+    incompat: IncompatId,
+}
+
+/// Minimal valid document with two subjects, two students assigned to `subject`
+/// on `period` (and only `other_student` assigned to `other_subject`), an
+/// incompatibility on `subject`, and overrides on `(period, student, incompat)`
+/// and `(period, other_student, incompat)`.
+fn build_incompat_override_document(app: &mut AppState<Data, String>) -> IncompatOverrideDoc {
+    let period: PeriodId = apply_new!(
+        app,
+        Op::Period(PeriodOp::AddFront),
+        NewId::PeriodId,
+        "adding a period"
+    );
+    let subject: SubjectId = apply_new!(
+        app,
+        Op::Subject(SubjectOp::AddAfter(
+            None,
+            plain_subject("Maths", BTreeSet::new())
+        )),
+        NewId::SubjectId,
+        "adding subject"
+    );
+    let other_subject: SubjectId = apply_new!(
+        app,
+        Op::Subject(SubjectOp::AddAfter(
+            Some(subject),
+            plain_subject("Physique", BTreeSet::new())
+        )),
+        NewId::SubjectId,
+        "adding other subject"
+    );
+    let student: StudentId = apply_new!(
+        app,
+        Op::Student(StudentOp::Add(plain_student(BTreeSet::new()))),
+        NewId::StudentId,
+        "adding student"
+    );
+    let other_student: StudentId = apply_new!(
+        app,
+        Op::Student(StudentOp::Add(plain_student(BTreeSet::new()))),
+        NewId::StudentId,
+        "adding other student"
+    );
+    let incompat: IncompatId = apply_new!(
+        app,
+        Op::Incompat(IncompatOp::Add(identity_pin_incompat(subject))),
+        NewId::IncompatId,
+        "adding incompat"
+    );
+    apply_ok(
+        app,
+        Op::Assignment(AssignmentOp::SetRow(
+            period,
+            subject,
+            BTreeSet::from([student, other_student]),
+        )),
+        "assigning both students to subject",
+    );
+    apply_ok(
+        app,
+        Op::Assignment(AssignmentOp::SetRow(
+            period,
+            other_subject,
+            BTreeSet::from([other_student]),
+        )),
+        "assigning other_student to other_subject",
+    );
+    apply_ok(
+        app,
+        Op::Incompat(IncompatOp::SetOverride(
+            period,
+            student,
+            incompat,
+            Some(IncompatLevel::Soft),
+        )),
+        "setting override for student",
+    );
+    apply_ok(
+        app,
+        Op::Incompat(IncompatOp::SetOverride(
+            period,
+            other_student,
+            incompat,
+            Some(IncompatLevel::NotEnforced),
+        )),
+        "setting override for other_student",
+    );
+    IncompatOverrideDoc {
+        period,
+        subject,
+        other_subject,
+        student,
+        other_student,
+        incompat,
+    }
+}
+
+#[test]
+fn cascade_removing_incompat_clears_its_overrides() {
+    let mut app = AppState::<Data, String>::new(Data::new());
+    let doc = build_incompat_override_document(&mut app);
+
+    let mut data = app.get_data().clone();
+    let (target, _) = data.annotate(Op::Incompat(IncompatOp::Remove(doc.incompat)));
+    let receipt = apply_cascade(&mut data, target).expect("cascade clears both overrides");
+
+    assert_same_fixes(
+        &landed_fixes(&receipt),
+        &[
+            Fix::ClearIncompatOverride {
+                period: doc.period,
+                student: doc.student,
+                incompat: doc.incompat,
+            },
+            Fix::ClearIncompatOverride {
+                period: doc.period,
+                student: doc.other_student,
+                incompat: doc.incompat,
+            },
+        ],
+    );
+    assert_clean(&data);
+    assert!(data.get_inner_data().params.incompats.overrides.is_empty());
+}
+
+#[test]
+fn cascade_removing_period_clears_its_incompat_overrides() {
+    let mut app = AppState::<Data, String>::new(Data::new());
+    let doc = build_incompat_override_document(&mut app);
+
+    let mut data = app.get_data().clone();
+    let (target, _) = data.annotate(Op::Period(PeriodOp::Remove(doc.period)));
+    let receipt =
+        apply_cascade(&mut data, target).expect("cascade clears assignments and overrides");
+
+    assert_same_fixes(
+        &landed_fixes(&receipt),
+        &[
+            Fix::ClearAssignmentRow {
+                period: doc.period,
+                subject: doc.subject,
+            },
+            Fix::ClearAssignmentRow {
+                period: doc.period,
+                subject: doc.other_subject,
+            },
+            Fix::ClearIncompatOverride {
+                period: doc.period,
+                student: doc.student,
+                incompat: doc.incompat,
+            },
+            Fix::ClearIncompatOverride {
+                period: doc.period,
+                student: doc.other_student,
+                incompat: doc.incompat,
+            },
+        ],
+    );
+    assert_clean(&data);
+    assert!(data.get_inner_data().params.incompats.overrides.is_empty());
+}
+
+#[test]
+fn cascade_removing_student_clears_only_their_incompat_overrides() {
+    let mut app = AppState::<Data, String>::new(Data::new());
+    let doc = build_incompat_override_document(&mut app);
+
+    let mut data = app.get_data().clone();
+    let (target, _) = data.annotate(Op::Student(StudentOp::Remove(doc.student)));
+    let receipt =
+        apply_cascade(&mut data, target).expect("cascade clears student's assignment and override");
+
+    assert_same_fixes(
+        &landed_fixes(&receipt),
+        &[
+            Fix::ClearIncompatOverride {
+                period: doc.period,
+                student: doc.student,
+                incompat: doc.incompat,
+            },
+            Fix::RemoveStudentFromAssignmentRow {
+                period: doc.period,
+                subject: doc.subject,
+                student: doc.student,
+                rebuilt: BTreeSet::from([doc.other_student]),
+            },
+        ],
+    );
+    assert_clean(&data);
+    assert_eq!(
+        data.get_inner_data().params.incompats.overrides.get(&(
+            doc.period,
+            doc.other_student,
+            doc.incompat
+        )),
+        Some(&IncompatLevel::NotEnforced),
+        "other_student's override survives"
+    );
+}
+
+#[test]
+fn cascade_removing_subject_clears_overrides_and_deletes_incompat() {
+    let mut app = AppState::<Data, String>::new(Data::new());
+    let doc = build_incompat_override_document(&mut app);
+
+    let mut data = app.get_data().clone();
+    let (target, _) = data.annotate(Op::Subject(SubjectOp::Remove(doc.subject)));
+    let receipt = apply_cascade(&mut data, target)
+        .expect("cascade deletes incompat, overrides, and assignments");
+
+    assert_same_fixes(
+        &landed_fixes(&receipt),
+        &[
+            Fix::ClearIncompatOverride {
+                period: doc.period,
+                student: doc.student,
+                incompat: doc.incompat,
+            },
+            Fix::ClearIncompatOverride {
+                period: doc.period,
+                student: doc.other_student,
+                incompat: doc.incompat,
+            },
+            Fix::DeleteIncompat {
+                incompat: doc.incompat,
+            },
+            Fix::ClearAssignmentRow {
+                period: doc.period,
+                subject: doc.subject,
+            },
+        ],
+    );
+    assert_clean(&data);
+    assert!(data.get_inner_data().params.incompats.overrides.is_empty());
+}
+
+#[test]
+fn cascade_unassigning_student_clears_their_incompat_override() {
+    let mut app = AppState::<Data, String>::new(Data::new());
+    let doc = build_incompat_override_document(&mut app);
+
+    let mut data = app.get_data().clone();
+    let (target, _) = data.annotate(Op::Assignment(AssignmentOp::SetRow(
+        doc.period,
+        doc.subject,
+        BTreeSet::from([doc.other_student]),
+    )));
+    let receipt =
+        apply_cascade(&mut data, target).expect("cascade clears unassigned student's override");
+
+    assert_same_fixes(
+        &landed_fixes(&receipt),
+        &[Fix::ClearIncompatOverride {
+            period: doc.period,
+            student: doc.student,
+            incompat: doc.incompat,
+        }],
+    );
+    assert_clean(&data);
+    assert_eq!(
+        data.get_inner_data().params.incompats.overrides.get(&(
+            doc.period,
+            doc.other_student,
+            doc.incompat
+        )),
+        Some(&IncompatLevel::NotEnforced),
+    );
+}
+
+#[test]
+fn cascade_excluding_period_on_student_clears_incompat_override() {
+    let mut app = AppState::<Data, String>::new(Data::new());
+    let doc = build_incompat_override_document(&mut app);
+
+    let mut data = app.get_data().clone();
+    let (target, _) = data.annotate(Op::Student(StudentOp::Update(
+        doc.student,
+        plain_student(BTreeSet::from([doc.period])),
+    )));
+    let receipt =
+        apply_cascade(&mut data, target).expect("cascade clears student's assignment and override");
+
+    assert_same_fixes(
+        &landed_fixes(&receipt),
+        &[
+            Fix::ClearIncompatOverride {
+                period: doc.period,
+                student: doc.student,
+                incompat: doc.incompat,
+            },
+            Fix::RemoveStudentFromAssignmentRow {
+                period: doc.period,
+                subject: doc.subject,
+                student: doc.student,
+                rebuilt: BTreeSet::from([doc.other_student]),
+            },
+        ],
+    );
+    assert_clean(&data);
+}
+
+#[test]
+fn cascade_excluding_period_on_subject_clears_incompat_overrides() {
+    let mut app = AppState::<Data, String>::new(Data::new());
+    let doc = build_incompat_override_document(&mut app);
+
+    let mut data = app.get_data().clone();
+    let (target, _) = data.annotate(Op::Subject(SubjectOp::Update(
+        doc.subject,
+        plain_subject("Maths", BTreeSet::from([doc.period])),
+    )));
+    let receipt =
+        apply_cascade(&mut data, target).expect("cascade clears assignments and overrides");
+
+    assert_same_fixes(
+        &landed_fixes(&receipt),
+        &[
+            Fix::ClearIncompatOverride {
+                period: doc.period,
+                student: doc.student,
+                incompat: doc.incompat,
+            },
+            Fix::ClearIncompatOverride {
+                period: doc.period,
+                student: doc.other_student,
+                incompat: doc.incompat,
+            },
+            Fix::ClearAssignmentRow {
+                period: doc.period,
+                subject: doc.subject,
+            },
+        ],
+    );
+    assert_clean(&data);
+}
+
+#[test]
+fn cascade_updating_incompat_subject_clears_only_unassigned_students_overrides() {
+    let mut app = AppState::<Data, String>::new(Data::new());
+    let doc = build_incompat_override_document(&mut app);
+
+    // Move `incompat` from `subject` to `other_subject`: `other_student` is
+    // assigned to `other_subject` on `period` so their override survives,
+    // while `student` is not and loses theirs.
+    let mut data = app.get_data().clone();
+    let (target, _) = data.annotate(Op::Incompat(IncompatOp::Update(
+        doc.incompat,
+        identity_pin_incompat(doc.other_subject),
+    )));
+    let receipt = apply_cascade(&mut data, target)
+        .expect("cascade clears only the override of the student not assigned to the new subject");
+
+    assert_same_fixes(
+        &landed_fixes(&receipt),
+        &[Fix::ClearIncompatOverride {
+            period: doc.period,
+            student: doc.student,
+            incompat: doc.incompat,
+        }],
+    );
+    assert_clean(&data);
+    assert_eq!(
+        data.get_inner_data().params.incompats.overrides.get(&(
+            doc.period,
+            doc.other_student,
+            doc.incompat
+        )),
+        Some(&IncompatLevel::NotEnforced),
+        "other_student is assigned to other_subject so their override survives"
     );
 }

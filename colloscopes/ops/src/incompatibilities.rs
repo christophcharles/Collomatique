@@ -8,6 +8,12 @@ pub enum IncompatibilitiesUpdateOp {
         collomatique_state_colloscopes::IncompatId,
         collomatique_state_colloscopes::incompats::Incompatibility,
     ),
+    SetStudentLevel(
+        collomatique_state_colloscopes::PeriodId,
+        collomatique_state_colloscopes::StudentId,
+        collomatique_state_colloscopes::IncompatId,
+        Option<collomatique_state_colloscopes::IncompatLevel>,
+    ),
 }
 
 #[derive(Clone, Debug, Error, Serialize, Deserialize, PartialEq, Eq)]
@@ -18,6 +24,8 @@ pub enum IncompatibilitiesUpdateError {
     DeleteIncompat(#[from] DeleteIncompatError),
     #[error(transparent)]
     UpdateIncompat(#[from] UpdateIncompatError),
+    #[error(transparent)]
+    SetStudentLevel(#[from] SetStudentLevelError),
 }
 
 #[derive(Clone, Debug, Error, Serialize, Deserialize, PartialEq, Eq)]
@@ -42,6 +50,22 @@ pub enum UpdateIncompatError {
     InvalidSubjectId(collomatique_state_colloscopes::SubjectId),
     #[error("invalid week pattern id ({0:?})")]
     InvalidWeekPatternId(collomatique_state_colloscopes::WeekPatternId),
+}
+
+#[derive(Clone, Debug, Error, Serialize, Deserialize, PartialEq, Eq)]
+pub enum SetStudentLevelError {
+    #[error("invalid period id ({0:?})")]
+    InvalidPeriodId(collomatique_state_colloscopes::PeriodId),
+    #[error("invalid student id ({0:?})")]
+    InvalidStudentId(collomatique_state_colloscopes::StudentId),
+    #[error("invalid incompat id ({0:?})")]
+    InvalidIncompatId(collomatique_state_colloscopes::IncompatId),
+    #[error("student {1:?} is not assigned to subject {2:?} on period {0:?}")]
+    StudentNotAssigned(
+        collomatique_state_colloscopes::PeriodId,
+        collomatique_state_colloscopes::StudentId,
+        collomatique_state_colloscopes::SubjectId,
+    ),
 }
 
 impl IncompatibilitiesUpdateOp {
@@ -134,15 +158,18 @@ impl IncompatibilitiesUpdateOp {
                                     IncompatPrecheckError::InvalidIncompatId(id) => {
                                         UpdateIncompatError::InvalidIncompatId(*id)
                                     }
-                                    IncompatPrecheckError::IncompatIdAlreadyExists(_) => panic!(
+                                    IncompatPrecheckError::IncompatIdAlreadyExists(_)
+                                    | IncompatPrecheckError::InvalidPeriodId(_)
+                                    | IncompatPrecheckError::InvalidStudentId(_) => panic!(
                                         "Unexpected IncompatPrecheckError during UpdateIncompat: {e:?}"
                                     ),
                                 }
                             }
-                            // Same two scans as the Add, and for the same
-                            // reason: the payload is the only thing that can
-                            // dangle here. Old validator order kept: subject id
-                            // before week pattern id.
+                            // Any override for a student not assigned to the new
+                            // subject is cleared by the cascade before this arm
+                            // runs, so the only unrepairable breaks left are the
+                            // payload's own dangling references. Old validator
+                            // order kept: subject id before week pattern id.
                             Error::BrokenInvariants(set) => {
                                 for inv in set {
                                     if let FixableInvariant::DanglingFk(Reference::Subject {
@@ -192,19 +219,62 @@ impl IncompatibilitiesUpdateOp {
                                     IncompatPrecheckError::InvalidIncompatId(id) => {
                                         DeleteIncompatError::InvalidIncompatId(*id)
                                     }
-                                    IncompatPrecheckError::IncompatIdAlreadyExists(_) => panic!(
+                                    IncompatPrecheckError::IncompatIdAlreadyExists(_)
+                                    | IncompatPrecheckError::InvalidPeriodId(_)
+                                    | IncompatPrecheckError::InvalidStudentId(_) => panic!(
                                         "Unexpected IncompatPrecheckError during DeleteIncompat: {e:?}"
                                     ),
                                 }
                             }
-                            // There is no invariant arm here and there never
-                            // was: nothing in the document points at an
-                            // incompat — no `Reference` variant carries an
-                            // `IncompatId` — so a removal breaks nothing and
-                            // the cascade has nothing to repair.
+                            // Per-student overrides referencing this incompat are
+                            // cleared by the cascade before the removal lands, so
+                            // no invariant break can survive to convict it.
                             _ => panic!("Unexpected error during DeleteIncompat: {e:?}"),
                         }
                     })?;
+
+                assert!(result.is_none());
+
+                Ok(None)
+            }
+            Self::SetStudentLevel(period_id, student_id, incompat_id, level) => {
+                let params = &session.get_data().get_inner_data().params;
+                if params.periods.find_period_position(*period_id).is_none() {
+                    return Err(SetStudentLevelError::InvalidPeriodId(*period_id).into());
+                }
+                if !params.students.student_map.contains(student_id) {
+                    return Err(SetStudentLevelError::InvalidStudentId(*student_id).into());
+                }
+                let Some(incompat) = params.incompats.incompat_map.get(incompat_id) else {
+                    return Err(SetStudentLevelError::InvalidIncompatId(*incompat_id).into());
+                };
+                let subject_id = incompat.subject_id;
+                if !params
+                    .assignments
+                    .students(*period_id, subject_id)
+                    .is_some_and(|s| s.contains(student_id))
+                {
+                    return Err(SetStudentLevelError::StudentNotAssigned(
+                        *period_id,
+                        *student_id,
+                        subject_id,
+                    )
+                    .into());
+                }
+
+                let result = session
+                    .apply(
+                        collomatique_state_colloscopes::Op::Incompat(
+                            collomatique_state_colloscopes::IncompatOp::SetOverride(
+                                *period_id,
+                                *student_id,
+                                *incompat_id,
+                                *level,
+                            ),
+                        ),
+                        self.get_desc(),
+                    )
+                    .unwrap_or_else(|e| panic!("Unexpected error during SetStudentLevel: {e:?}"));
 
                 assert!(result.is_none());
 
@@ -226,6 +296,9 @@ impl IncompatibilitiesUpdateOp {
                 IncompatibilitiesUpdateOp::UpdateIncompat(_, _) => {
                     "Modifier une incompatibilité horaire".into()
                 }
+                IncompatibilitiesUpdateOp::SetStudentLevel(_, _, _, _) => {
+                    "Modifier une exception d'incompatibilité".into()
+                }
             },
         )
     }
@@ -233,13 +306,13 @@ impl IncompatibilitiesUpdateOp {
 
 #[cfg(test)]
 mod tests {
-    //! The family sits at the leaf of the reference graph: an incompat points
-    //! at a subject and (maybe) at a week pattern, and *nothing* points back at
-    //! it — no [collomatique_state_colloscopes::Reference] variant carries an
-    //! `IncompatId`. So no op of this family ever makes the cascade repair
-    //! anything, and every fixture below asserts an empty warning log; what is
-    //! worth pinning is the error surface, and the fact that the log stays
-    //! empty even for the removal.
+    //! An incompatibility points at a subject and (optionally) at a week
+    //! pattern, while per-student overrides (`incompats.overrides`) point back
+    //! at a period, a student, and an incompatibility. Without overrides, adding,
+    //! updating or deleting an incompatibility produces an empty warning log;
+    //! when overrides exist, deleting an incompatibility, changing its subject,
+    //! unassigning a student, excluding a period, or deleting a period cascades
+    //! `Fix::ClearIncompatOverride`.
     //!
     //! The fixtures run on the frozen hogwarts base, which already holds what
     //! the family needs: six incompats, two week patterns, and — the point of
@@ -252,8 +325,8 @@ mod tests {
     use collomatique_state::AppState;
     use collomatique_state::traits::Manager;
     use collomatique_state_colloscopes::{
-        IncompatOp, Op,
-        ids::{Id, IncompatId, SubjectId, WeekPatternId},
+        Fix, IncompatLevel, IncompatOp, Op,
+        ids::{Id, IncompatId, PeriodId, StudentId, SubjectId, WeekPatternId},
         incompats::Incompatibility,
     };
 
@@ -591,5 +664,411 @@ mod tests {
         );
 
         assert_eq!(session.get_data(), base.get_data());
+    }
+
+    fn dangling_period() -> PeriodId {
+        unsafe { PeriodId::new(1u64 << 40) }
+    }
+
+    fn dangling_student() -> StudentId {
+        unsafe { StudentId::new(1u64 << 40) }
+    }
+
+    /// Finds `(period, assigned_student, incompat)` in `base` where
+    /// `assigned_student` is assigned to `incompat.subject_id` on `period`.
+    fn assigned_triple(data: &Data) -> (PeriodId, StudentId, IncompatId) {
+        let params = &data.get_inner_data().params;
+        for (incompat_id, incompat) in params.incompats.incompat_map.iter() {
+            for period_id in params.periods.period_ids() {
+                if let Some(students) = params.assignments.students(period_id, incompat.subject_id)
+                    && let Some(&student_id) = students.iter().next()
+                {
+                    return (period_id, student_id, incompat_id);
+                }
+            }
+        }
+        panic!("hogwarts should have at least one student assigned to an incompat's subject");
+    }
+
+    /// Builds a state derived from `hogwarts()` with an explicit override set
+    /// for `(period, student, incompat)` to `level`.
+    fn hogwarts_with_override(
+        level: IncompatLevel,
+    ) -> (AppState<Data, Desc>, PeriodId, StudentId, IncompatId) {
+        let base = hogwarts();
+        let (period, student, incompat) = assigned_triple(base.get_data());
+        let mut session = CascadeSession::new(base);
+        let op = IncompatibilitiesUpdateOp::SetStudentLevel(period, student, incompat, Some(level));
+        op.apply_to_session(&mut session)
+            .expect("setting an override on an assigned student should succeed");
+        let (state, warnings) = session.commit(op.get_desc());
+        assert!(warnings.is_empty(), "nothing to repair: {warnings:?}");
+        (state, period, student, incompat)
+    }
+
+    #[test]
+    fn set_student_level_stores_explicit_override_even_when_equal_to_default_and_clears_on_none() {
+        let base = hogwarts();
+        let (period, student, incompat) = assigned_triple(base.get_data());
+        let default_level = incompat_of(base.get_data(), incompat).level;
+        assert_eq!(default_level, IncompatLevel::Hard);
+
+        // Setting an override equal to the default level stores it verbatim.
+        let mut session = CascadeSession::new(base.clone());
+        let set_hard = IncompatibilitiesUpdateOp::SetStudentLevel(
+            period,
+            student,
+            incompat,
+            Some(IncompatLevel::Hard),
+        );
+        assert_eq!(
+            set_hard.get_desc().1,
+            "Modifier une exception d'incompatibilité"
+        );
+        let res = set_hard
+            .apply_to_session(&mut session)
+            .expect("setting override should succeed");
+        assert_eq!(res, None);
+        let (state_with_hard, warnings) = session.commit(set_hard.get_desc());
+        assert!(warnings.is_empty());
+        assert_eq!(
+            state_with_hard
+                .get_data()
+                .get_inner_data()
+                .params
+                .incompats
+                .overrides
+                .get(&(period, student, incompat)),
+            Some(&IncompatLevel::Hard),
+            "override equal to default must still be stored verbatim"
+        );
+
+        // Changing the incompatibility's default level to Soft leaves the
+        // explicit Hard override intact.
+        let mut updated_incompat = incompat_of(state_with_hard.get_data(), incompat);
+        updated_incompat.level = IncompatLevel::Soft;
+        let mut session = CascadeSession::new(state_with_hard.clone());
+        let update_op = IncompatibilitiesUpdateOp::UpdateIncompat(incompat, updated_incompat);
+        update_op
+            .apply_to_session(&mut session)
+            .expect("updating default level should succeed");
+        let (state_after_default_change, warnings) = session.commit(update_op.get_desc());
+        assert!(warnings.is_empty());
+        assert_eq!(
+            state_after_default_change
+                .get_data()
+                .get_inner_data()
+                .params
+                .incompats
+                .level_for(period, student, incompat),
+            Some(IncompatLevel::Hard),
+            "explicit override must survive default level change"
+        );
+
+        // Clearing with None removes the entry so level_for falls back to Soft.
+        let mut session = CascadeSession::new(state_after_default_change.clone());
+        let clear_op = IncompatibilitiesUpdateOp::SetStudentLevel(period, student, incompat, None);
+        clear_op
+            .apply_to_session(&mut session)
+            .expect("clearing override should succeed");
+        let (mut state_cleared, warnings) = session.commit(clear_op.get_desc());
+        assert!(warnings.is_empty());
+        assert!(
+            state_cleared
+                .get_data()
+                .get_inner_data()
+                .params
+                .incompats
+                .overrides
+                .get(&(period, student, incompat))
+                .is_none()
+        );
+        assert_eq!(
+            state_cleared
+                .get_data()
+                .get_inner_data()
+                .params
+                .incompats
+                .level_for(period, student, incompat),
+            Some(IncompatLevel::Soft)
+        );
+
+        // Undo restores the explicit Hard override with the right label.
+        assert_eq!(
+            state_cleared.get_undo_name().map(|d| d.1.as_str()),
+            Some("Modifier une exception d'incompatibilité")
+        );
+        state_cleared.undo().expect("undo should succeed");
+        assert_eq!(
+            state_cleared.get_data(),
+            state_after_default_change.get_data()
+        );
+    }
+
+    #[test]
+    fn set_student_level_rejects_bad_ids_and_unassigned_student_for_some_and_none() {
+        let base = hogwarts();
+        let (period, assigned_student, incompat) = assigned_triple(base.get_data());
+        let subject_id = incompat_of(base.get_data(), incompat).subject_id;
+
+        // Unassign `assigned_student` from `subject_id` on `period` so we have
+        // a guaranteed unassigned live student.
+        let mut prep_session = CascadeSession::new(base.clone());
+        AssignmentsUpdateOp::Assign(period, assigned_student, subject_id, false)
+            .apply_to_session(&mut prep_session)
+            .expect("unassigning student should succeed");
+        let (state_unassigned, _) = prep_session.commit((OpCategory::Assignments, "Prep".into()));
+
+        for level in [Some(IncompatLevel::Soft), None] {
+            let mut session = CascadeSession::new(state_unassigned.clone());
+
+            assert_eq!(
+                IncompatibilitiesUpdateOp::SetStudentLevel(
+                    dangling_period(),
+                    assigned_student,
+                    incompat,
+                    level
+                )
+                .apply_to_session(&mut session)
+                .unwrap_err(),
+                IncompatibilitiesUpdateError::SetStudentLevel(
+                    SetStudentLevelError::InvalidPeriodId(dangling_period())
+                ),
+            );
+            assert_eq!(
+                IncompatibilitiesUpdateOp::SetStudentLevel(
+                    period,
+                    dangling_student(),
+                    incompat,
+                    level
+                )
+                .apply_to_session(&mut session)
+                .unwrap_err(),
+                IncompatibilitiesUpdateError::SetStudentLevel(
+                    SetStudentLevelError::InvalidStudentId(dangling_student())
+                ),
+            );
+            assert_eq!(
+                IncompatibilitiesUpdateOp::SetStudentLevel(
+                    period,
+                    assigned_student,
+                    dangling_incompat(),
+                    level
+                )
+                .apply_to_session(&mut session)
+                .unwrap_err(),
+                IncompatibilitiesUpdateError::SetStudentLevel(
+                    SetStudentLevelError::InvalidIncompatId(dangling_incompat())
+                ),
+            );
+            assert_eq!(
+                IncompatibilitiesUpdateOp::SetStudentLevel(
+                    period,
+                    assigned_student,
+                    incompat,
+                    level
+                )
+                .apply_to_session(&mut session)
+                .unwrap_err(),
+                IncompatibilitiesUpdateError::SetStudentLevel(
+                    SetStudentLevelError::StudentNotAssigned(period, assigned_student, subject_id,)
+                ),
+            );
+            assert_eq!(session.get_data(), state_unassigned.get_data());
+        }
+    }
+
+    #[test]
+    fn delete_incompat_cascades_clear_incompat_override_warning() {
+        let (base, period, student, incompat) = hogwarts_with_override(IncompatLevel::Soft);
+
+        let mut session = CascadeSession::new(base.clone());
+        let op = IncompatibilitiesUpdateOp::DeleteIncompat(incompat);
+        op.apply_to_session(&mut session)
+            .expect("deleting incompat with override should cascade cleanly");
+        let (state, warnings) = session.commit(op.get_desc());
+
+        let fixes: Vec<Fix> = warnings.iter().map(|w| w.fix().clone()).collect();
+        assert_eq!(
+            fixes,
+            vec![Fix::ClearIncompatOverride {
+                period,
+                student,
+                incompat,
+            }]
+        );
+        assert!(warnings[0].text(base.get_data()).is_ok());
+        assert!(
+            state
+                .get_data()
+                .get_inner_data()
+                .params
+                .incompats
+                .overrides
+                .is_empty()
+        );
+    }
+
+    #[test]
+    fn unassigning_student_cascades_clear_incompat_override_warning() {
+        let (base, period, student, incompat) = hogwarts_with_override(IncompatLevel::NotEnforced);
+        let subject_id = incompat_of(base.get_data(), incompat).subject_id;
+
+        let mut session = CascadeSession::new(base.clone());
+        let op = AssignmentsUpdateOp::Assign(period, student, subject_id, false);
+        op.apply_to_session(&mut session)
+            .expect("unassigning student should cascade cleanly");
+        let (state, warnings) = session.commit(op.get_desc());
+
+        let fixes: Vec<Fix> = warnings.iter().map(|w| w.fix().clone()).collect();
+        assert_eq!(
+            fixes,
+            vec![Fix::ClearIncompatOverride {
+                period,
+                student,
+                incompat,
+            }]
+        );
+        assert!(warnings[0].text(base.get_data()).is_ok());
+        assert!(
+            state
+                .get_data()
+                .get_inner_data()
+                .params
+                .incompats
+                .overrides
+                .is_empty()
+        );
+    }
+
+    #[test]
+    fn excluding_period_on_student_cascades_clear_incompat_override_warning() {
+        let (base, period, student, incompat) = hogwarts_with_override(IncompatLevel::Soft);
+        let mut updated_student = base
+            .get_data()
+            .get_inner_data()
+            .params
+            .students
+            .student_map
+            .get(&student)
+            .expect("student should exist")
+            .clone();
+        updated_student.excluded_periods.insert(period);
+
+        let mut session = CascadeSession::new(base.clone());
+        let op = StudentsUpdateOp::UpdateStudent(student, updated_student);
+        op.apply_to_session(&mut session)
+            .expect("excluding period on student should cascade cleanly");
+        let (state, warnings) = session.commit(op.get_desc());
+
+        let expected_fix = Fix::ClearIncompatOverride {
+            period,
+            student,
+            incompat,
+        };
+        assert!(
+            warnings.iter().any(|w| w.fix() == &expected_fix),
+            "expected ClearIncompatOverride in warnings: {warnings:?}"
+        );
+        for w in &warnings {
+            assert!(w.text(base.get_data()).is_ok());
+        }
+        assert!(
+            state
+                .get_data()
+                .get_inner_data()
+                .params
+                .incompats
+                .overrides
+                .is_empty()
+        );
+    }
+
+    #[test]
+    fn deleting_period_cascades_clear_incompat_override_warning() {
+        let (base, period, student, incompat) = hogwarts_with_override(IncompatLevel::Soft);
+
+        let mut session = CascadeSession::new(base.clone());
+        let op = GeneralPlanningUpdateOp::DeletePeriodAndWeeks(period);
+        op.apply_to_session(&mut session)
+            .expect("deleting period should cascade cleanly");
+        let (state, warnings) = session.commit(op.get_desc());
+
+        let expected_fix = Fix::ClearIncompatOverride {
+            period,
+            student,
+            incompat,
+        };
+        assert!(
+            warnings.iter().any(|w| w.fix() == &expected_fix),
+            "expected ClearIncompatOverride in warnings: {warnings:?}"
+        );
+        for w in &warnings {
+            assert!(w.text(base.get_data()).is_ok());
+        }
+        assert!(
+            state
+                .get_data()
+                .get_inner_data()
+                .params
+                .incompats
+                .overrides
+                .is_empty()
+        );
+    }
+
+    #[test]
+    fn updating_incompat_subject_cascades_clear_incompat_override_warning() {
+        let (base, period, student, incompat) = hogwarts_with_override(IncompatLevel::Soft);
+        let original = incompat_of(base.get_data(), incompat);
+
+        // Pick a subject where `student` is NOT assigned on `period`.
+        let other_subject = base
+            .get_data()
+            .get_inner_data()
+            .params
+            .subjects
+            .ordered_subject_list
+            .keys()
+            .find(|&s| {
+                s != original.subject_id
+                    && !base
+                        .get_data()
+                        .get_inner_data()
+                        .params
+                        .assignments
+                        .students(period, s)
+                        .is_some_and(|set| set.contains(&student))
+            })
+            .expect("hogwarts should have a subject where the student is not assigned");
+
+        let mut moved = original;
+        moved.subject_id = other_subject;
+
+        let mut session = CascadeSession::new(base.clone());
+        let op = IncompatibilitiesUpdateOp::UpdateIncompat(incompat, moved);
+        op.apply_to_session(&mut session)
+            .expect("moving incompat to another subject should cascade cleanly");
+        let (state, warnings) = session.commit(op.get_desc());
+
+        let fixes: Vec<Fix> = warnings.iter().map(|w| w.fix().clone()).collect();
+        assert_eq!(
+            fixes,
+            vec![Fix::ClearIncompatOverride {
+                period,
+                student,
+                incompat,
+            }]
+        );
+        assert!(warnings[0].text(base.get_data()).is_ok());
+        assert!(
+            state
+                .get_data()
+                .get_inner_data()
+                .params
+                .incompats
+                .overrides
+                .is_empty()
+        );
     }
 }

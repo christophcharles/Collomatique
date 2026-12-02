@@ -36,7 +36,7 @@ use super::innocent_tests::{
     plain_student, plain_subject, prefilled_group_list, slot_pairing_rule,
 };
 use crate::Data;
-use crate::incompats::Incompatibility;
+use crate::incompats::{IncompatLevel, Incompatibility};
 use crate::invariants::{Convergence, FixableInvariant};
 use crate::ops::{
     AnnotatedAssignmentOp, AnnotatedBalancingOp, AnnotatedColloscopeOp, AnnotatedExportConfigOp,
@@ -46,8 +46,8 @@ use crate::ops::{
     Op,
 };
 use crate::refs::{
-    GroupListRefSite, PeriodRefSite, Reference, SlotRefSite, StudentRefSite, SubjectRefSite,
-    TeacherRefSite, WeekPatternRefSite, WeekRefSite,
+    GroupListRefSite, IncompatRefSite, PeriodRefSite, Reference, SlotRefSite, StudentRefSite,
+    SubjectRefSite, TeacherRefSite, WeekPatternRefSite, WeekRefSite,
 };
 use crate::teachers::Teacher;
 use crate::week_patterns::WeekPattern;
@@ -649,6 +649,7 @@ fn an_incompatibility_wearing_a_dying_pattern_answers_clear_incompat_week_patter
         slots: vec![],
         minimum_free_slots: std::num::NonZeroU32::new(2).unwrap(),
         week_pattern_id: None,
+        level: IncompatLevel::Hard,
     };
 
     assert_fix(
@@ -767,5 +768,48 @@ fn out_of_bounds_groups_answer_remove_groups_from_interrogation_cell() {
             rebuilt: rebuilt.clone(),
         },
         AnnotatedColloscopeOp::SetInterrogation(doc.slot, doc.week, rebuilt).into(),
+    );
+}
+
+#[test]
+fn every_doomed_incompat_override_answers_clear_incompat_override() {
+    let (data, doc) = build_valid_document();
+
+    assert_shared_fix(
+        &data,
+        [
+            dangling(Reference::Period {
+                target: doc.period,
+                site: PeriodRefSite::IncompatOverride {
+                    student: doc.student,
+                    incompat: doc.incompat,
+                },
+            }),
+            dangling(Reference::Student {
+                target: doc.student,
+                site: StudentRefSite::IncompatOverride {
+                    period: doc.period,
+                    incompat: doc.incompat,
+                },
+            }),
+            dangling(Reference::Incompat {
+                target: doc.incompat,
+                site: IncompatRefSite::OverrideEntry {
+                    period: doc.period,
+                    student: doc.student,
+                },
+            }),
+            convergence(Convergence::IncompatOverrideStudentNotAssigned {
+                period: doc.period,
+                student: doc.student,
+                incompat: doc.incompat,
+            }),
+        ],
+        Fix::ClearIncompatOverride {
+            period: doc.period,
+            student: doc.student,
+            incompat: doc.incompat,
+        },
+        AnnotatedIncompatOp::SetOverride(doc.period, doc.student, doc.incompat, None).into(),
     );
 }

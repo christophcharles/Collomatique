@@ -548,6 +548,7 @@ pub fn build_rich_data() -> Data {
             ],
             minimum_free_slots: nz(1),
             week_pattern_id: Some(pattern_all),
+            level: collomatique_state_colloscopes::IncompatLevel::Hard,
         })),
         "incompat",
     );

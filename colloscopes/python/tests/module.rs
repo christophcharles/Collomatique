@@ -1935,6 +1935,7 @@ fn incompatibilities_are_added_rewritten_and_removed() {
         slots: vec![monday_at(12), monday_at(13)],
         minimum_free_slots: NonZeroU32::new(2).expect("two is not zero"),
         week_pattern_id: Some(pattern),
+        level: collomatique_state_colloscopes::IncompatLevel::Hard,
     };
 
     // The french labels the three operations carry, so that the script's undo
@@ -7171,6 +7172,7 @@ fn the_incompat_values_carry_the_busy_windows_out_and_back() {
         slots: vec![noon],
         minimum_free_slots: NonZeroU32::new(2).expect("two is not zero"),
         week_pattern_id: Some(first_pattern),
+        level: collomatique_state_colloscopes::IncompatLevel::Hard,
     };
     for name in ["incompat_by_handle", "incompat_by_id"] {
         assert_eq!(extracted::<IncompatData>(&globals, name), written_out);
@@ -7186,6 +7188,7 @@ fn the_incompat_values_carry_the_busy_windows_out_and_back() {
             slots: vec![],
             minimum_free_slots: NonZeroU32::new(1).expect("one is not zero"),
             week_pattern_id: None,
+            level: collomatique_state_colloscopes::IncompatLevel::Hard,
         }
     );
 
@@ -13137,6 +13140,7 @@ fn refs_document(path: &Path) {
             slots: vec![window(chrono::Weekday::Mon, 8, 0)],
             minimum_free_slots: NonZeroU32::new(1).expect("at least one"),
             week_pattern_id: Some(week_pattern(41)),
+            level: collomatique_state_colloscopes::IncompatLevel::Hard,
         },
     )];
 
@@ -13255,6 +13259,7 @@ fn refs_document(path: &Path) {
     };
     inner_data.params.incompats = Incompats {
         incompat_map: incompats.into_iter().collect(),
+        overrides: Default::default(),
     };
     let (rule_count, slot_rule_count) = (rules.len(), slot_rules.len());
     inner_data.params.pairings = Pairings {
@@ -13490,6 +13495,9 @@ fn what_points_at_an_entity() {
                         "GroupListAssociation",
                         vec![position(&period_ids, &id), position(&subject_ids, subject)],
                     ),
+                    PeriodRefSite::IncompatOverride { .. } => {
+                        unreachable!("fixture builds no incompatibility overrides")
+                    }
                 })
                 .map(|(class, coords)| (class.to_owned(), coords))
                 .collect()
@@ -13603,6 +13611,9 @@ fn what_points_at_an_entity() {
                         "ColloscopeGroupListRow",
                         vec![position(&group_list_ids, group_list)],
                     ),
+                    StudentRefSite::IncompatOverride { .. } => {
+                        unreachable!("fixture builds no incompatibility overrides")
+                    }
                 })
                 .map(|(class, coords)| (class.to_owned(), coords))
                 .collect()
@@ -14074,6 +14085,7 @@ fn snapshot_document(path: &Path) {
             slots: vec![window(chrono::Weekday::Mon, 8, 0)],
             minimum_free_slots: NonZeroU32::new(1).expect("at least one"),
             week_pattern_id: Some(week_pattern(41)),
+            level: collomatique_state_colloscopes::IncompatLevel::Hard,
         },
     )];
 
@@ -14186,6 +14198,7 @@ fn snapshot_document(path: &Path) {
     };
     inner_data.params.incompats = Incompats {
         incompat_map: incompats.into_iter().collect(),
+        overrides: Default::default(),
     };
     let (rule_count, slot_rule_count) = (rules.len(), slot_rules.len());
     inner_data.params.pairings = Pairings {

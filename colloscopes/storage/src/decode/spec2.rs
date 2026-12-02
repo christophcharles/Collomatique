@@ -928,12 +928,14 @@ fn reconstruct_incompats(
                 slots,
                 minimum_free_slots: row.minimum_free_slots,
                 week_pattern_id: row.week_pattern_id.map(id),
+                level: mem::IncompatLevel::Hard,
             },
         );
     }
 
     Ok(mem::incompats::Incompats {
         incompat_map: incompat_map.into(),
+        overrides: Default::default(),
     })
 }
 

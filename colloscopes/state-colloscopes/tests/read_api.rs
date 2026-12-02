@@ -188,6 +188,7 @@ fn build_document(app: &mut AppState<Data, String>) -> Built {
             slots: vec![],
             minimum_free_slots: NonZeroU32::new(1).unwrap(),
             week_pattern_id: Some(week_pattern),
+            level: collomatique_state_colloscopes::IncompatLevel::Hard,
         })),
         NewId::IncompatId,
         "add incompat"

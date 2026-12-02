@@ -55,7 +55,7 @@ use crate::ids::{
     GroupListId, IncompatId, NewId, PairingRuleId, PeriodId, SlotId, SlotPairingRuleId, StudentId,
     SubjectId, TeacherId, WeekId, WeekPatternId,
 };
-use crate::incompats::Incompatibility;
+use crate::incompats::{IncompatLevel, Incompatibility};
 use crate::invariants::{Convergence, FixableInvariant};
 use crate::ops::{
     AnnotatedOp, AssignmentOp, BalancingOp, ColloscopeOp, ExportConfigOp, GroupListOp, IncompatOp,
@@ -64,8 +64,8 @@ use crate::ops::{
 };
 use crate::pairings::{PairingRule, RulePart};
 use crate::refs::{
-    GroupListRefSite, PeriodRefSite, Reference, SlotRefSite, StudentRefSite, SubjectRefSite,
-    TeacherRefSite, WeekPatternRefSite, WeekRefSite,
+    GroupListRefSite, IncompatRefSite, PeriodRefSite, Reference, SlotRefSite, StudentRefSite,
+    SubjectRefSite, TeacherRefSite, WeekPatternRefSite, WeekRefSite,
 };
 use crate::settings::Limits;
 use crate::slot_pairings::{SlotPairingRule, SlotRulePart};
@@ -345,6 +345,7 @@ pub(super) struct ValidDocument {
     pub(super) dead_week_pattern: WeekPatternId,
     pub(super) dead_slot: SlotId,
     pub(super) dead_group_list: GroupListId,
+    pub(super) dead_incompat: IncompatId,
 }
 
 /// The document shared by every test in this module.
@@ -536,6 +537,7 @@ pub(super) fn build_valid_document() -> (Data, ValidDocument) {
             slots: vec![],
             minimum_free_slots: std::num::NonZeroU32::new(2).unwrap(),
             week_pattern_id: Some(week_pattern),
+            level: IncompatLevel::Hard,
         })),
         NewId::IncompatId,
         "adding the incompatibility"
@@ -815,6 +817,16 @@ pub(super) fn build_valid_document() -> (Data, ValidDocument) {
         )),
         "forcing the export orientation of the slot",
     );
+    apply(
+        &mut data,
+        Op::Incompat(IncompatOp::SetOverride(
+            period,
+            student,
+            incompat,
+            Some(IncompatLevel::Soft),
+        )),
+        "setting the per-student incompatibility override",
+    );
 
     // The dead ids, created last so that nothing above can reference them, and
     // removed straight away. Each removal cascades to nothing and lands alone.
@@ -879,7 +891,25 @@ pub(super) fn build_valid_document() -> (Data, ValidDocument) {
         NewId::GroupListId,
         "adding the soon-dead group list"
     );
+    let dead_incompat = apply_new!(
+        data,
+        Op::Incompat(IncompatOp::Add(Incompatibility {
+            subject_id: subject,
+            name: "Éphémère".into(),
+            slots: vec![],
+            minimum_free_slots: std::num::NonZeroU32::new(1).unwrap(),
+            week_pattern_id: None,
+            level: IncompatLevel::Hard,
+        })),
+        NewId::IncompatId,
+        "adding the soon-dead incompatibility"
+    );
 
+    apply(
+        &mut data,
+        Op::Incompat(IncompatOp::Remove(dead_incompat)),
+        "removing the dead incompatibility",
+    );
     apply(
         &mut data,
         Op::GroupList(GroupListOp::Remove(dead_group_list)),
@@ -955,6 +985,7 @@ pub(super) fn build_valid_document() -> (Data, ValidDocument) {
         dead_week_pattern,
         dead_slot,
         dead_group_list,
+        dead_incompat,
     };
     (data, doc)
 }
@@ -3514,6 +3545,103 @@ fn colloscope_student_group_out_of_bounds_arm_spares_a_row_that_places_somebody_
             2,
         )),
         "the live row does not place the named student at all, so the arm has nobody to unplace",
+    );
+}
+
+#[test]
+fn period_incompat_override_arm_spares_an_absent_override() {
+    let (valid, doc) = build_valid_document();
+
+    let mut corrupt = valid.get_inner_data().clone();
+    corrupt.params.incompats.overrides.insert(
+        (doc.dead_period, doc.student, doc.incompat),
+        IncompatLevel::NotEnforced,
+    );
+
+    assert_arm_finds_nothing(
+        &valid,
+        &corrupt,
+        FixableInvariant::DanglingFk(Reference::Period {
+            target: doc.dead_period,
+            site: PeriodRefSite::IncompatOverride {
+                student: doc.student,
+                incompat: doc.incompat,
+            },
+        }),
+        "the live document has no override at `(dead_period, student, incompat)`",
+    );
+}
+
+#[test]
+fn student_incompat_override_arm_spares_an_absent_override() {
+    let (valid, doc) = build_valid_document();
+
+    let mut corrupt = valid.get_inner_data().clone();
+    corrupt.params.incompats.overrides.insert(
+        (doc.period, doc.dead_student, doc.incompat),
+        IncompatLevel::NotEnforced,
+    );
+
+    assert_arm_finds_nothing(
+        &valid,
+        &corrupt,
+        FixableInvariant::DanglingFk(Reference::Student {
+            target: doc.dead_student,
+            site: StudentRefSite::IncompatOverride {
+                period: doc.period,
+                incompat: doc.incompat,
+            },
+        }),
+        "the live document has no override at `(period, dead_student, incompat)`",
+    );
+}
+
+#[test]
+fn incompat_override_entry_arm_spares_an_absent_override() {
+    let (valid, doc) = build_valid_document();
+
+    let mut corrupt = valid.get_inner_data().clone();
+    corrupt.params.incompats.overrides.insert(
+        (doc.period, doc.student, doc.dead_incompat),
+        IncompatLevel::NotEnforced,
+    );
+
+    assert_arm_finds_nothing(
+        &valid,
+        &corrupt,
+        FixableInvariant::DanglingFk(Reference::Incompat {
+            target: doc.dead_incompat,
+            site: IncompatRefSite::OverrideEntry {
+                period: doc.period,
+                student: doc.student,
+            },
+        }),
+        "the live document has no override at `(period, student, dead_incompat)`",
+    );
+}
+
+#[test]
+fn incompat_override_student_not_assigned_arm_spares_an_absent_override() {
+    let (valid, doc) = build_valid_document();
+
+    // `excluded_student` is not assigned to `subject` on `other_period`,
+    // whereas `(period, student, incompat)` is a live override and
+    // `excluded_student` is assigned to `subject` on `period`.
+    let mut corrupt = valid.get_inner_data().clone();
+    corrupt.params.incompats.overrides.insert(
+        (doc.other_period, doc.excluded_student, doc.incompat),
+        IncompatLevel::Soft,
+    );
+
+    assert_arm_finds_nothing(
+        &valid,
+        &corrupt,
+        FixableInvariant::Convergence(Convergence::IncompatOverrideStudentNotAssigned {
+            period: doc.other_period,
+            student: doc.excluded_student,
+            incompat: doc.incompat,
+        }),
+        "the live document holds no override at `(other_period, excluded_student, incompat)`",
     );
 }
 

@@ -23,6 +23,7 @@ pub struct Dialog {
     subject_selected: u32,
     minimum_free_slots: u32,
     week_pattern_selected: u32,
+    level: collomatique_state_colloscopes::IncompatLevel,
     slots_data: Vec<collomatique_time::SlotWithDuration>,
     slots: FactoryVecDeque<Slot>,
 }
@@ -270,6 +271,7 @@ impl SimpleComponent for Dialog {
             ordered_week_patterns: Vec::new(),
             subject_selected: gtk::INVALID_LIST_POSITION,
             week_pattern_selected: 0,
+            level: collomatique_state_colloscopes::IncompatLevel::Hard,
             incompat_name: String::new(),
             minimum_free_slots: 1,
             slots,
@@ -379,6 +381,7 @@ impl Dialog {
         self.week_pattern_selected = self.week_pattern_id_to_selected(params.week_pattern_id);
         self.incompat_name = params.name.clone();
         self.minimum_free_slots = params.minimum_free_slots.get();
+        self.level = params.level;
         self.slots_data = params.slots.clone();
     }
 
@@ -412,6 +415,7 @@ impl Dialog {
             minimum_free_slots: NonZeroU32::new(self.minimum_free_slots)
                 .expect("Minimum free slots should be in allowed range"),
             week_pattern_id: self.week_pattern_selected_to_id(self.week_pattern_selected),
+            level: self.level,
         }
     }
 }

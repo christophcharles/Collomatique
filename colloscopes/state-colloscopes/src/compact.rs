@@ -118,7 +118,7 @@ mod tests {
         GroupListId, IncompatId, PairingRuleId, PeriodId, SlotId, SlotPairingRuleId, StudentId,
         SubjectId, TeacherId, WeekId, WeekPatternId,
     };
-    use crate::incompats::{Incompatibility, Incompats};
+    use crate::incompats::{IncompatLevel, Incompatibility, Incompats};
     use crate::non_empty_range::NonEmptyRangeInclusive;
     use crate::pairings::{PairingRule, Pairings, RulePart};
     use crate::periods::Periods;
@@ -356,10 +356,14 @@ mod tests {
                     ],
                     minimum_free_slots: NonZeroU32::new(1).unwrap(),
                     week_pattern_id: Some(week_pattern),
+                    level: IncompatLevel::Hard,
                 },
             )]
             .into_iter()
             .collect(),
+            overrides: [((period_a, student_a, incompat), IncompatLevel::Soft)]
+                .into_iter()
+                .collect(),
         };
 
         let group_lists = GroupLists {

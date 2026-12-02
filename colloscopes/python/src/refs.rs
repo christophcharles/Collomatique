@@ -547,6 +547,11 @@ pub(crate) fn period_sites(
                 }
                 .init(),
             ),
+            PeriodRefSite::IncompatOverride { .. } => {
+                Err(pyo3::exceptions::PyNotImplementedError::new_err(
+                    "incompatibility override references are not yet supported in Python",
+                ))
+            }
         })
         .collect()
 }
@@ -730,6 +735,11 @@ pub(crate) fn student_sites(
                 }
                 .init(),
             ),
+            StudentRefSite::IncompatOverride { .. } => {
+                Err(pyo3::exceptions::PyNotImplementedError::new_err(
+                    "incompatibility override references are not yet supported in Python",
+                ))
+            }
         })
         .collect()
 }
