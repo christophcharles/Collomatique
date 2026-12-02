@@ -12,13 +12,13 @@
 //! ever travels out of rust.
 //!
 //! This module opens with the periodicity family, which is what the subjects
-//! need, [TimeSlot], which the incompatibilities hand out, the settings
-//! vocabulary — [Enforcement] and [Limit] — which the settings and balancing
-//! read surfaces hand out, and [Color], [Orientation] and [TextOrientation],
-//! which the export configuration hands out. The fillings of the group lists — [Filling] and
-//! its two subclasses — are the first leaf values that hold python objects,
-//! and they land with the collections that hand them out, which is the rest
-//! of this module's rule.
+//! need, [TimeSlot] and [IncompatLevel], which the incompatibilities hand out,
+//! the settings vocabulary — [Enforcement] and [Limit] — which the settings and
+//! balancing read surfaces hand out, and [Color], [Orientation] and
+//! [TextOrientation], which the export configuration hands out. The fillings of
+//! the group lists — [Filling] and its two subclasses — are the first leaf
+//! values that hold python objects, and they land with the collections that hand
+//! them out, which is the rest of this module's rule.
 
 use std::num::NonZeroU32;
 
@@ -28,10 +28,12 @@ use pyo3::types::{PyFrozenSet, PyTuple};
 
 use crate::handles::shown;
 
-use collomatique_state_colloscopes::TextOrientation as RawTextOrientation;
 use collomatique_state_colloscopes::export_config::{Color as RawColor, PageOrientation};
 use collomatique_state_colloscopes::settings::SoftParam;
-use collomatique_state_colloscopes::{NonEmptyRangeInclusive, SubjectPeriodicity};
+use collomatique_state_colloscopes::{
+    IncompatLevel as RawIncompatLevel, NonEmptyRangeInclusive, SubjectPeriodicity,
+    TextOrientation as RawTextOrientation,
+};
 
 /// A day of the week
 ///
@@ -708,6 +710,72 @@ impl TimeSlot {
     }
 }
 
+/// How strongly a schedule incompatibility is enforced
+///
+/// The three levels are class attributes — `clm.IncompatLevel.HARD` — and a
+/// read hands back the member itself: pyo3 keeps one object per level, so two
+/// reads of the same level are the same object.
+///
+/// `repr` echoes the member's identifier, like [Orientation]'s does; `str` is
+/// the french word the application shows — « Stricte », « Souple » or
+/// « Non appliquée ».
+#[pyclass(module = "collomatique", frozen, eq, hash, from_py_object)]
+#[derive(Clone, Copy, PartialEq, Eq, Hash)]
+pub enum IncompatLevel {
+    #[pyo3(name = "HARD")]
+    Hard,
+    #[pyo3(name = "SOFT")]
+    Soft,
+    #[pyo3(name = "NOT_ENFORCED")]
+    NotEnforced,
+}
+
+#[pymethods]
+impl IncompatLevel {
+    fn __repr__(&self) -> &'static str {
+        self.spelling()
+    }
+
+    /// The french label the application shows for this enforcement level
+    fn __str__(&self) -> &'static str {
+        match self {
+            IncompatLevel::Hard => "Stricte",
+            IncompatLevel::Soft => "Souple",
+            IncompatLevel::NotEnforced => "Non appliquée",
+        }
+    }
+}
+
+impl IncompatLevel {
+    /// The level as `repr` spells it, the way the class attribute is named
+    pub(crate) fn spelling(self) -> &'static str {
+        match self {
+            IncompatLevel::Hard => "IncompatLevel.HARD",
+            IncompatLevel::Soft => "IncompatLevel.SOFT",
+            IncompatLevel::NotEnforced => "IncompatLevel.NOT_ENFORCED",
+        }
+    }
+
+    /// The python level for one model level, written as a match so that a new
+    /// variant over there is a compile error here
+    pub(crate) fn from_model(level: RawIncompatLevel) -> IncompatLevel {
+        match level {
+            RawIncompatLevel::Hard => IncompatLevel::Hard,
+            RawIncompatLevel::Soft => IncompatLevel::Soft,
+            RawIncompatLevel::NotEnforced => IncompatLevel::NotEnforced,
+        }
+    }
+
+    /// The model level for one python level
+    pub(crate) fn to_model(self) -> RawIncompatLevel {
+        match self {
+            IncompatLevel::Hard => RawIncompatLevel::Hard,
+            IncompatLevel::Soft => RawIncompatLevel::Soft,
+            IncompatLevel::NotEnforced => RawIncompatLevel::NotEnforced,
+        }
+    }
+}
+
 /// Whether a goal is an objective or a hard constraint
 ///
 /// One vocabulary for every `SoftParam` in the model:
@@ -1276,7 +1344,7 @@ init_as_filling!(AutomaticGroups, PrefilledGroups);
 
 #[cfg(test)]
 mod tests {
-    use super::Weekday;
+    use super::{IncompatLevel, RawIncompatLevel, Weekday};
 
     /// Every day converts to its own member, and to no other
     ///
@@ -1333,6 +1401,40 @@ mod tests {
             );
         }
     }
+
+    /// Every incompatibility level converts to its own member and back, with
+    /// the expected `repr` and French `str` label.
+    #[test]
+    fn every_incompat_level_round_trips() {
+        let levels = [
+            (
+                RawIncompatLevel::Hard,
+                IncompatLevel::Hard,
+                "IncompatLevel.HARD",
+                "Stricte",
+            ),
+            (
+                RawIncompatLevel::Soft,
+                IncompatLevel::Soft,
+                "IncompatLevel.SOFT",
+                "Souple",
+            ),
+            (
+                RawIncompatLevel::NotEnforced,
+                IncompatLevel::NotEnforced,
+                "IncompatLevel.NOT_ENFORCED",
+                "Non appliquée",
+            ),
+        ];
+
+        for (model, expected, repr, label) in levels {
+            let py_level = IncompatLevel::from_model(model);
+            assert!(py_level == expected);
+            assert_eq!(py_level.to_model(), model);
+            assert_eq!(py_level.__repr__(), repr);
+            assert_eq!(py_level.__str__(), label);
+        }
+    }
 }
 
 /// Adds the leaf value classes to the module
@@ -1345,6 +1447,7 @@ pub fn register(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_class::<CountInYear>()?;
     m.add_class::<CustomBlocks>()?;
     m.add_class::<TimeSlot>()?;
+    m.add_class::<IncompatLevel>()?;
     m.add_class::<Enforcement>()?;
     m.add_class::<Limit>()?;
     m.add_class::<Color>()?;

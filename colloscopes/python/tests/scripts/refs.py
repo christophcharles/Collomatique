@@ -29,6 +29,7 @@ COORDS = {
     collomatique.SubjectWeekPattern: ("subject",),
     collomatique.IncompatSubject: ("incompat",),
     collomatique.IncompatWeekPattern: ("incompat",),
+    collomatique.IncompatOverride: ("period", "student", "incompat"),
     collomatique.PairingRuleAntecedent: ("rule",),
     collomatique.PairingRuleConsequent: ("rule",),
     collomatique.SlotPairingRuleAntecedent: ("rule",),
@@ -87,10 +88,11 @@ student_refs = [record(s) for s in doc.students]
 week_pattern_refs = [record(p) for p in doc.week_patterns]
 slot_refs = [record(s) for s in doc.slots]
 group_list_refs = [record(g) for g in doc.group_lists]
+incompat_refs = [record(i) for i in doc.incompats]
 
-# Three kinds are never the target of a reference: the registry has no site
+# Two kinds are never the target of a reference: the registry has no site
 # vocabulary for them, so while the handle is alive the answer is `()`.
-for handle in list(doc.incompats) + list(doc.pairings) + list(doc.slot_pairings):
+for handle in list(doc.pairings) + list(doc.slot_pairings):
     assert handle.referenced_by() == ()
 never_referenced = True
 
@@ -142,3 +144,38 @@ for s in first_subject.referenced_by():
         case _:
             pass
 assert len(matched) > 0
+
+# Three-coordinate site (`IncompatOverride`): membership, equality, hashing,
+# repr, pattern matching, foreign handles and type refusals.
+first_incompat = next(iter(doc.incompats))
+override_site = next(
+    s for s in first_incompat.referenced_by() if isinstance(s, collomatique.IncompatOverride)
+)
+rebuilt_override = collomatique.IncompatOverride(
+    override_site.period, override_site.student, override_site.incompat
+)
+assert override_site == rebuilt_override
+assert hash(override_site) == hash(rebuilt_override)
+assert override_site in override_site.period.referenced_by()
+assert override_site in override_site.student.referenced_by()
+assert override_site in override_site.incompat.referenced_by()
+assert repr(override_site).startswith("IncompatOverride(period=<Period ")
+assert (
+    collomatique.IncompatOverride(other_period, override_site.student, override_site.incompat)
+    not in first_incompat.referenced_by()
+)
+match override_site:
+    case collomatique.IncompatOverride(p, st, inc):
+        assert p == override_site.period
+        assert st == override_site.student
+        assert inc == override_site.incompat
+    case _:
+        raise AssertionError("IncompatOverride must support positional pattern matching")
+try:
+    collomatique.IncompatOverride(
+        override_site.period.id, override_site.student, override_site.incompat
+    )
+except TypeError:
+    pass
+else:
+    raise AssertionError("IncompatOverride coordinates must be handles")

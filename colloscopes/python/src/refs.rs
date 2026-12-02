@@ -12,8 +12,8 @@
 //! appear in the same place: `AssignmentRow(period, subject)` is the site for a
 //! period, for a subject, and for each student in the row.
 //!
-//! Three kinds are never the target of a reference — the registry has no site
-//! vocabulary for `Incompat`, `PairingRule` and `SlotPairingRule` — so their
+//! Two kinds are never the target of a reference — the registry has no site
+//! vocabulary for `PairingRule` and `SlotPairingRule` — so their
 //! `referenced_by()` always answers `()` while the handle is alive. Stale is
 //! still loud there as everywhere: once the entity is gone, `referenced_by()`
 //! raises `StaleHandleError` like any other read, because the handle itself
@@ -24,11 +24,12 @@ use pyo3::prelude::*;
 use pyo3::types::PyTuple;
 
 use collomatique_state_colloscopes::ids::{
-    GroupListId, PeriodId, SlotId, StudentId, SubjectId, TeacherId, WeekId, WeekPatternId,
+    GroupListId, IncompatId, PeriodId, SlotId, StudentId, SubjectId, TeacherId, WeekId,
+    WeekPatternId,
 };
 use collomatique_state_colloscopes::refs::{
-    GroupListRefSite, PeriodRefSite, SlotRefSite, StudentRefSite, SubjectRefSite, TeacherRefSite,
-    WeekPatternRefSite, WeekRefSite,
+    GroupListRefSite, IncompatRefSite, PeriodRefSite, SlotRefSite, StudentRefSite, SubjectRefSite,
+    TeacherRefSite, WeekPatternRefSite, WeekRefSite,
 };
 
 use crate::Document;
@@ -256,6 +257,161 @@ macro_rules! double_site {
     };
 }
 
+/// Declares one site class with three coordinates
+///
+/// The three-coordinate sibling of `double_site!`: each coordinate keeps its
+/// own `(document, id)` pair, so a site built from handles of different
+/// documents simply never matches anything in either one.
+macro_rules! triple_site {
+    (
+        $(#[$meta:meta])*
+        $name:ident,
+        $first:ident: $first_handle:ty,
+        $second:ident: $second_handle:ty,
+        $third:ident: $third_handle:ty;
+    ) => {
+        $(#[$meta])*
+        #[pyclass(module = "collomatique", extends = RefSite, frozen)]
+        pub struct $name {
+            #[allow(non_snake_case)]
+            $first: (pyo3::Py<Document>, RawId<$first_handle>),
+            #[allow(non_snake_case)]
+            $second: (pyo3::Py<Document>, RawId<$second_handle>),
+            #[allow(non_snake_case)]
+            $third: (pyo3::Py<Document>, RawId<$third_handle>),
+        }
+
+        impl $name {
+            fn init(self) -> PyClassInitializer<Self> {
+                PyClassInitializer::from(RefSite).add_subclass(self)
+            }
+        }
+
+        #[pymethods]
+        impl $name {
+            /// Builds the site from the handles of the referring place
+            #[new]
+            fn new(
+                $first: PyRef<'_, $first_handle>,
+                $second: PyRef<'_, $second_handle>,
+                $third: PyRef<'_, $third_handle>,
+            ) -> PyClassInitializer<Self> {
+                use crate::handles::Handle as _;
+
+                let py = $first.py();
+                $name {
+                    $first: ($first.document().clone_ref(py), $first.raw_id()),
+                    $second: ($second.document().clone_ref(py), $second.raw_id()),
+                    $third: ($third.document().clone_ref(py), $third.raw_id()),
+                }
+                .init()
+            }
+
+            #[classattr]
+            #[allow(non_upper_case_globals)]
+            const __match_args__: (&'static str, &'static str, &'static str) = (
+                stringify!($first),
+                stringify!($second),
+                stringify!($third),
+            );
+
+            /// The first coordinate, as a live handle
+            #[getter]
+            fn $first(&self, py: Python<'_>) -> $first_handle {
+                use crate::handles::Handle as _;
+
+                let (doc, id) = &self.$first;
+                <$first_handle>::mint(doc.clone_ref(py), *id)
+            }
+
+            /// The second coordinate, as a live handle
+            #[getter]
+            fn $second(&self, py: Python<'_>) -> $second_handle {
+                use crate::handles::Handle as _;
+
+                let (doc, id) = &self.$second;
+                <$second_handle>::mint(doc.clone_ref(py), *id)
+            }
+
+            /// The third coordinate, as a live handle
+            #[getter]
+            fn $third(&self, py: Python<'_>) -> $third_handle {
+                use crate::handles::Handle as _;
+
+                let (doc, id) = &self.$third;
+                <$third_handle>::mint(doc.clone_ref(py), *id)
+            }
+
+            /// Whether two sites name the same place
+            fn __eq__(&self, other: &Bound<'_, PyAny>) -> bool {
+                match other.cast::<$name>() {
+                    Ok(other) => {
+                        let other = other.get();
+                        same_pair(&self.$first.0, &other.$first.0, self.$first.1, other.$first.1)
+                            && same_pair(
+                                &self.$second.0,
+                                &other.$second.0,
+                                self.$second.1,
+                                other.$second.1,
+                            )
+                            && same_pair(
+                                &self.$third.0,
+                                &other.$third.0,
+                                self.$third.1,
+                                other.$third.1,
+                            )
+                    }
+                    Err(_) => false,
+                }
+            }
+
+            fn __hash__(&self) -> u64 {
+                hash_sext(
+                    &self.$first.0,
+                    self.$first.1,
+                    &self.$second.0,
+                    self.$second.1,
+                    &self.$third.0,
+                    self.$third.1,
+                )
+            }
+
+            fn __repr__(&self, py: Python<'_>) -> String {
+                use crate::handles::Handle as _;
+
+                let (first_doc, first_id) = &self.$first;
+                let (second_doc, second_id) = &self.$second;
+                let (third_doc, third_id) = &self.$third;
+                let first = <$first_handle>::mint(first_doc.clone_ref(py), *first_id);
+                let second = <$second_handle>::mint(second_doc.clone_ref(py), *second_id);
+                let third = <$third_handle>::mint(third_doc.clone_ref(py), *third_id);
+                let first = Py::new(py, first)
+                    .and_then(|obj| obj.bind(py).repr())
+                    .map(|repr| repr.to_string())
+                    .unwrap_or_else(|_| "<périmé>".to_owned());
+                let second = Py::new(py, second)
+                    .and_then(|obj| obj.bind(py).repr())
+                    .map(|repr| repr.to_string())
+                    .unwrap_or_else(|_| "<périmé>".to_owned());
+                let third = Py::new(py, third)
+                    .and_then(|obj| obj.bind(py).repr())
+                    .map(|repr| repr.to_string())
+                    .unwrap_or_else(|_| "<périmé>".to_owned());
+                format!(
+                    "{}({}={}, {}={}, {}={})",
+                    stringify!($name),
+                    stringify!($first),
+                    first,
+                    stringify!($second),
+                    second,
+                    stringify!($third),
+                    third,
+                )
+            }
+        }
+    };
+}
+
 /// Whether two coordinates name the same place — document identity and id,
 /// like a handle's `==`
 fn same_pair<T: PartialEq>(doc_a: &Py<Document>, doc_b: &Py<Document>, id_a: T, id_b: T) -> bool {
@@ -286,6 +442,27 @@ fn hash_quad<T: std::hash::Hash, U: std::hash::Hash>(
     first_id.hash(&mut hasher);
     (second_doc.as_ptr() as usize).hash(&mut hasher);
     second_id.hash(&mut hasher);
+    hasher.finish()
+}
+
+/// The hash of a three-coordinate site, over all three pairs
+fn hash_sext<T: std::hash::Hash, U: std::hash::Hash, V: std::hash::Hash>(
+    first_doc: &Py<Document>,
+    first_id: T,
+    second_doc: &Py<Document>,
+    second_id: U,
+    third_doc: &Py<Document>,
+    third_id: V,
+) -> u64 {
+    use std::hash::{Hash, Hasher};
+
+    let mut hasher = std::collections::hash_map::DefaultHasher::new();
+    (first_doc.as_ptr() as usize).hash(&mut hasher);
+    first_id.hash(&mut hasher);
+    (second_doc.as_ptr() as usize).hash(&mut hasher);
+    second_id.hash(&mut hasher);
+    (third_doc.as_ptr() as usize).hash(&mut hasher);
+    third_id.hash(&mut hasher);
     hasher.finish()
 }
 
@@ -388,6 +565,15 @@ single_site! {
 single_site! {
     /// The week pattern an incompatibility follows
     IncompatWeekPattern, one incompat: Incompat;
+}
+
+triple_site! {
+    /// A per-`(period, student, incompat)` incompatibility level override entry
+    ///
+    /// The one class that serves three targets: the override's period, its
+    /// student, and its incompatibility all read this same-shaped site from
+    /// their `referenced_by()`.
+    IncompatOverride, period: Period, student: Student, incompat: Incompat;
 }
 
 single_site! {
@@ -547,11 +733,15 @@ pub(crate) fn period_sites(
                 }
                 .init(),
             ),
-            PeriodRefSite::IncompatOverride { .. } => {
-                Err(pyo3::exceptions::PyNotImplementedError::new_err(
-                    "incompatibility override references are not yet supported in Python",
-                ))
-            }
+            PeriodRefSite::IncompatOverride { student, incompat } => build(
+                py,
+                IncompatOverride {
+                    period: (doc(), target),
+                    student: (doc(), *student),
+                    incompat: (doc(), *incompat),
+                }
+                .init(),
+            ),
         })
         .collect()
 }
@@ -735,11 +925,15 @@ pub(crate) fn student_sites(
                 }
                 .init(),
             ),
-            StudentRefSite::IncompatOverride { .. } => {
-                Err(pyo3::exceptions::PyNotImplementedError::new_err(
-                    "incompatibility override references are not yet supported in Python",
-                ))
-            }
+            StudentRefSite::IncompatOverride { period, incompat } => build(
+                py,
+                IncompatOverride {
+                    period: (doc(), *period),
+                    student: (doc(), target),
+                    incompat: (doc(), *incompat),
+                }
+                .init(),
+            ),
         })
         .collect()
 }
@@ -855,6 +1049,29 @@ pub(crate) fn group_list_sites(
         .collect()
 }
 
+pub(crate) fn incompat_sites(
+    py: Python<'_>,
+    doc: &Py<Document>,
+    target: IncompatId,
+    sites: &[IncompatRefSite],
+) -> PyResult<Vec<Py<PyAny>>> {
+    let doc = || doc.clone_ref(py);
+    sites
+        .iter()
+        .map(|site| match site {
+            IncompatRefSite::OverrideEntry { period, student } => build(
+                py,
+                IncompatOverride {
+                    period: (doc(), *period),
+                    student: (doc(), *student),
+                    incompat: (doc(), target),
+                }
+                .init(),
+            ),
+        })
+        .collect()
+}
+
 /// What points at this entity — the `referenced_by` a handle class exposes
 ///
 /// One function per kind the registry can point at: `$lookup` is the
@@ -919,14 +1136,19 @@ references!(
     references_to_group_list,
     group_list_sites
 );
+references!(
+    incompat_references,
+    Incompat,
+    references_to_incompat,
+    incompat_sites
+);
 
 /// The `referenced_by` of a kind nothing can point at
 ///
-/// `Incompat`, `PairingRule` and `SlotPairingRule` are never the target of a
-/// reference — the registry has no site vocabulary for them — so the answer is
-/// the empty tuple, for as long as the handle is alive. The liveness question
-/// is still asked, so a stale handle raises `StaleHandleError` like every
-/// other read.
+/// `PairingRule` and `SlotPairingRule` are never the target of a reference —
+/// the registry has no site vocabulary for them — so the answer is the empty
+/// tuple, for as long as the handle is alive. The liveness question is still
+/// asked, so a stale handle raises `StaleHandleError` like every other read.
 pub(crate) fn never_referenced<H>(py: Python<'_>, handle: &H) -> PyResult<Py<PyTuple>>
 where
     H: Handle,
@@ -957,6 +1179,7 @@ pub fn register(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_class::<SubjectWeekPattern>()?;
     m.add_class::<IncompatSubject>()?;
     m.add_class::<IncompatWeekPattern>()?;
+    m.add_class::<IncompatOverride>()?;
     m.add_class::<PairingRuleAntecedent>()?;
     m.add_class::<PairingRuleConsequent>()?;
     m.add_class::<SlotPairingRuleAntecedent>()?;

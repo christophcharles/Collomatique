@@ -109,13 +109,25 @@ assert doc.can_undo is False
 
 subject = list(doc.subjects)[0]
 incompat = list(doc.incompats)[0]
+survivor_incompat = list(doc.incompats)[-1]
 survivor = list(doc.subjects)[-1]
 survivor_name = survivor.name
 new_name = "Défense contre les forces du Mal"
 
+# Pick a (period, student) assigned to `survivor_incompat.subject` so the
+# override added in the tree satisfies every invariant.
+override_period = next(
+    p for p in doc.periods if doc.assignments[p, survivor_incompat.subject]
+)
+override_student = next(iter(doc.assignments[override_period, survivor_incompat.subject]))
+
 tree = doc.snapshot()
 tree.subjects[subject.id].name = new_name
 del tree.incompats[incompat.id]
+tree.incompats[survivor_incompat.id].level = collomatique.IncompatLevel.SOFT
+tree.incompat_overrides[
+    (override_period.id, override_student.id, survivor_incompat.id)
+] = collomatique.IncompatLevel.NOT_ENFORCED
 
 label = "Rebuilt from scratch"
 applied = doc.replace_all(tree, label)
@@ -127,6 +139,11 @@ assert doc.undo_name == label
 assert doc.subjects[subject].name == new_name
 assert survivor.name == survivor_name
 assert incompat not in doc.incompats
+assert survivor_incompat.level == collomatique.IncompatLevel.SOFT
+assert (
+    doc.incompats.override_for(override_period, override_student, survivor_incompat)
+    == collomatique.IncompatLevel.NOT_ENFORCED
+)
 try:
     incompat.name
 except collomatique.StaleHandleError:

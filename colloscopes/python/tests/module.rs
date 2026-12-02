@@ -1935,7 +1935,7 @@ fn incompatibilities_are_added_rewritten_and_removed() {
         slots: vec![monday_at(12), monday_at(13)],
         minimum_free_slots: NonZeroU32::new(2).expect("two is not zero"),
         week_pattern_id: Some(pattern),
-        level: collomatique_state_colloscopes::IncompatLevel::Hard,
+        level: collomatique_state_colloscopes::IncompatLevel::NotEnforced,
     };
 
     // The french labels the three operations carry, so that the script's undo
@@ -7008,6 +7008,18 @@ fn the_incompats_read_back_slot_by_slot() {
             .map(|(_id, incompat)| incompat.week_pattern_id.is_some())
             .collect::<Vec<_>>()
     );
+    assert_eq!(
+        global::<Vec<String>>(&globals, "incompat_levels"),
+        incompats
+            .iter()
+            .map(|(_id, incompat)| match incompat.level {
+                collomatique_state_colloscopes::IncompatLevel::Hard => "hard",
+                collomatique_state_colloscopes::IncompatLevel::Soft => "soft",
+                collomatique_state_colloscopes::IncompatLevel::NotEnforced => "not_enforced",
+            }
+            .to_owned())
+            .collect::<Vec<_>>()
+    );
 
     std::fs::remove_dir_all(&dir).expect("the temporary directory should be removable");
 }
@@ -7175,7 +7187,7 @@ fn the_incompat_values_carry_the_busy_windows_out_and_back() {
     let written_out = collomatique_state_colloscopes::incompats::Incompatibility {
         subject_id: first_subject,
         name: "Mercredi après-midi".to_owned(),
-        slots: vec![noon],
+        slots: vec![noon.clone()],
         minimum_free_slots: NonZeroU32::new(2).expect("two is not zero"),
         week_pattern_id: Some(first_pattern),
         level: collomatique_state_colloscopes::IncompatLevel::Hard,
@@ -7183,6 +7195,29 @@ fn the_incompat_values_carry_the_busy_windows_out_and_back() {
     for name in ["incompat_by_handle", "incompat_by_id"] {
         assert_eq!(extracted::<IncompatData>(&globals, name), written_out);
     }
+
+    assert_eq!(
+        extracted::<IncompatData>(&globals, "soft_incompat"),
+        collomatique_state_colloscopes::incompats::Incompatibility {
+            subject_id: first_subject,
+            name: "Souple".to_owned(),
+            slots: vec![noon.clone()],
+            minimum_free_slots: NonZeroU32::new(1).expect("one is not zero"),
+            week_pattern_id: None,
+            level: collomatique_state_colloscopes::IncompatLevel::Soft,
+        }
+    );
+    assert_eq!(
+        extracted::<IncompatData>(&globals, "not_enforced_incompat"),
+        collomatique_state_colloscopes::incompats::Incompatibility {
+            subject_id: first_subject,
+            name: "Non appliquée".to_owned(),
+            slots: vec![noon],
+            minimum_free_slots: NonZeroU32::new(1).expect("one is not zero"),
+            week_pattern_id: None,
+            level: collomatique_state_colloscopes::IncompatLevel::NotEnforced,
+        }
+    );
 
     // And one carrying nothing but the two fields an incompatibility cannot do
     // without: no windows, one window free at least, and every week.
@@ -7261,6 +7296,13 @@ fn the_incompat_values_carry_the_busy_windows_out_and_back() {
             "a week pattern argument takes a WeekPattern or a WeekPatternId, \
              and 'Lundi Midi' is neither"
                 .to_owned(),
+        )
+    );
+    assert_eq!(
+        refused::<IncompatData>(&globals, "not_a_level"),
+        (
+            "TypeError".to_owned(),
+            "an IncompatData's level is an IncompatLevel, and 'HARD' is not one".to_owned(),
         )
     );
 
@@ -13177,7 +13219,7 @@ fn refs_document(path: &Path) {
             slots: vec![window(chrono::Weekday::Mon, 8, 0)],
             minimum_free_slots: NonZeroU32::new(1).expect("at least one"),
             week_pattern_id: Some(week_pattern(41)),
-            level: collomatique_state_colloscopes::IncompatLevel::Hard,
+            level: collomatique_state_colloscopes::IncompatLevel::Soft,
         },
     )];
 
@@ -13296,7 +13338,12 @@ fn refs_document(path: &Path) {
     };
     inner_data.params.incompats = Incompats {
         incompat_map: incompats.into_iter().collect(),
-        overrides: Default::default(),
+        overrides: [(
+            (period(1), student(31), incompat(91)),
+            collomatique_state_colloscopes::IncompatLevel::Soft,
+        )]
+        .into_iter()
+        .collect(),
     };
     let (rule_count, slot_rule_count) = (rules.len(), slot_rules.len());
     inner_data.params.pairings = Pairings {
@@ -13430,8 +13477,8 @@ fn refs_document(path: &Path) {
 #[test]
 fn what_points_at_an_entity() {
     use collomatique_state_colloscopes::refs::{
-        GroupListRefSite, PeriodRefSite, SlotRefSite, StudentRefSite, SubjectRefSite,
-        TeacherRefSite, WeekPatternRefSite, WeekRefSite,
+        GroupListRefSite, IncompatRefSite, PeriodRefSite, SlotRefSite, StudentRefSite,
+        SubjectRefSite, TeacherRefSite, WeekPatternRefSite, WeekRefSite,
     };
 
     let dir = workspace("refs");
@@ -13532,9 +13579,14 @@ fn what_points_at_an_entity() {
                         "GroupListAssociation",
                         vec![position(&period_ids, &id), position(&subject_ids, subject)],
                     ),
-                    PeriodRefSite::IncompatOverride { .. } => {
-                        unreachable!("fixture builds no incompatibility overrides")
-                    }
+                    PeriodRefSite::IncompatOverride { student, incompat } => (
+                        "IncompatOverride",
+                        vec![
+                            position(&period_ids, &id),
+                            position(&student_ids, student),
+                            position(&incompat_ids, incompat),
+                        ],
+                    ),
                 })
                 .map(|(class, coords)| (class.to_owned(), coords))
                 .collect()
@@ -13648,9 +13700,14 @@ fn what_points_at_an_entity() {
                         "ColloscopeGroupListRow",
                         vec![position(&group_list_ids, group_list)],
                     ),
-                    StudentRefSite::IncompatOverride { .. } => {
-                        unreachable!("fixture builds no incompatibility overrides")
-                    }
+                    StudentRefSite::IncompatOverride { period, incompat } => (
+                        "IncompatOverride",
+                        vec![
+                            position(&period_ids, period),
+                            position(&student_ids, &id),
+                            position(&incompat_ids, incompat),
+                        ],
+                    ),
                 })
                 .map(|(class, coords)| (class.to_owned(), coords))
                 .collect()
@@ -13732,6 +13789,27 @@ fn what_points_at_an_entity() {
         })
         .collect();
 
+    let expected_incompats: Vec<Vec<(String, Vec<usize>)>> = incompat_ids
+        .iter()
+        .map(|&id| {
+            data.get_inner_data()
+                .references_to_incompat(id)
+                .iter()
+                .map(|site| match site {
+                    IncompatRefSite::OverrideEntry { period, student } => (
+                        "IncompatOverride",
+                        vec![
+                            position(&period_ids, period),
+                            position(&student_ids, student),
+                            position(&incompat_ids, &id),
+                        ],
+                    ),
+                })
+                .map(|(class, coords)| (class.to_owned(), coords))
+                .collect()
+        })
+        .collect();
+
     compare("period_refs", expected_periods);
     compare("week_refs", expected_weeks);
     compare("subject_refs", expected_subjects);
@@ -13740,10 +13818,11 @@ fn what_points_at_an_entity() {
     compare("week_pattern_refs", expected_week_patterns);
     compare("slot_refs", expected_slots);
     compare("group_list_refs", expected_group_lists);
+    compare("incompat_refs", expected_incompats);
 
     assert_eq!(
         seen.len(),
-        26,
+        27,
         "the fixture holds at least one edge of every site class"
     );
     assert!(global::<bool>(&globals, "never_referenced"));
@@ -14122,7 +14201,7 @@ fn snapshot_document(path: &Path) {
             slots: vec![window(chrono::Weekday::Mon, 8, 0)],
             minimum_free_slots: NonZeroU32::new(1).expect("at least one"),
             week_pattern_id: Some(week_pattern(41)),
-            level: collomatique_state_colloscopes::IncompatLevel::Hard,
+            level: collomatique_state_colloscopes::IncompatLevel::Soft,
         },
     )];
 
@@ -14235,7 +14314,12 @@ fn snapshot_document(path: &Path) {
     };
     inner_data.params.incompats = Incompats {
         incompat_map: incompats.into_iter().collect(),
-        overrides: Default::default(),
+        overrides: [(
+            (period(1), student(31), incompat(91)),
+            collomatique_state_colloscopes::IncompatLevel::Soft,
+        )]
+        .into_iter()
+        .collect(),
     };
     let (rule_count, slot_rule_count) = (rules.len(), slot_rules.len());
     inner_data.params.pairings = Pairings {
@@ -14518,6 +14602,31 @@ fn the_snapshot_holds_the_whole_document() {
                 .to_owned(),
         )
     );
+    assert_eq!(
+        refused::<DocumentData>(&globals, "with_a_bad_overrides_mapping"),
+        (
+            "TypeError".to_owned(),
+            "a DocumentData's incompat_overrides is a mapping of (period, student, incompat) \
+             triples to IncompatLevel values, and 3 is not one"
+                .to_owned(),
+        )
+    );
+    let (kind, message) = refused::<DocumentData>(&globals, "with_a_bad_override_key");
+    assert_eq!(kind, "TypeError");
+    assert!(
+        message.starts_with(
+            "a DocumentData's incompat_overrides holds (period, student, incompat) triples, and "
+        ),
+        "unexpected refusal message: {message}"
+    );
+    assert_eq!(
+        refused::<DocumentData>(&globals, "with_a_bad_override_value"),
+        (
+            "TypeError".to_owned(),
+            "a DocumentData's incompat_overrides holds IncompatLevel values, and 'SOFT' is not one"
+                .to_owned(),
+        )
+    );
 
     // A section naming one entity twice — a handle key and an id key, which
     // python cannot merge — is refused rather than keeping the last entry, in
@@ -14577,6 +14686,33 @@ fn the_snapshot_holds_the_whole_document() {
                      <SubjectId {}>) row twice",
                     first_period.inner(),
                     first_subject.inner()
+                ),
+            )
+        );
+        let first_student = inner
+            .params
+            .students
+            .student_map
+            .keys()
+            .next()
+            .expect("the fixture has students");
+        let first_incompat = inner
+            .params
+            .incompats
+            .incompat_map
+            .keys()
+            .next()
+            .expect("the fixture has incompats");
+        assert_eq!(
+            refused::<DocumentData>(&globals, "with_a_doubled_override"),
+            (
+                "ValueError".to_owned(),
+                format!(
+                    "a DocumentData's incompat_overrides names the (<PeriodId {}>, \
+                     <StudentId {}>, <IncompatId {}>) override twice",
+                    first_period.inner(),
+                    first_student.inner(),
+                    first_incompat.inner()
                 ),
             )
         );
@@ -15521,4 +15657,532 @@ fn the_severity_levels_are_ordered_worst_first() {
             "SeverityLevel.PREFERENCE",
         ]
     );
+}
+
+fn overrides_document(path: &Path) {
+    use collomatique_state_colloscopes::assignments::Assignments;
+    use collomatique_state_colloscopes::ids::Id as _;
+    use collomatique_state_colloscopes::incompats::{IncompatLevel, Incompatibility, Incompats};
+    use collomatique_state_colloscopes::periods::Periods;
+    use collomatique_state_colloscopes::students::{Student, Students};
+    use collomatique_state_colloscopes::subjects::Subjects;
+    use collomatique_state_colloscopes::weeks::{WeekDesc, Weeks};
+    use collomatique_state_colloscopes::{
+        Data, IncompatId, InnerData, PeriodId, StudentId, Subject, SubjectId, SubjectParameters,
+        WeekId,
+    };
+
+    let period = |n: u64| unsafe { PeriodId::new(n) };
+    let week = |n: u64| unsafe { WeekId::new(n) };
+    let subject = |n: u64| unsafe { SubjectId::new(n) };
+    let student = |n: u64| unsafe { StudentId::new(n) };
+    let incompat = |n: u64| unsafe { IncompatId::new(n) };
+
+    let slot_start = collomatique_time::SlotStart {
+        weekday: collomatique_time::Weekday(chrono::Weekday::Mon),
+        start_time: collomatique_time::WholeMinuteTime::new(
+            chrono::NaiveTime::from_hms_opt(12, 0, 0).expect("a clock time"),
+        )
+        .expect("a whole minute"),
+    };
+    let window = collomatique_time::SlotWithDuration::new(
+        slot_start,
+        collomatique_time::NonZeroMinutes::new(60).expect("an hour"),
+    )
+    .expect("valid window");
+
+    let mut inner = InnerData::default();
+    inner.params.periods =
+        Periods::from_ordered_ids(None, vec![period(1), period(2)]).expect("distinct periods");
+    inner.params.weeks = Weeks::from_period_rows(vec![
+        (period(1), vec![(week(81), WeekDesc::new(true))]),
+        (period(2), vec![(week(82), WeekDesc::new(true))]),
+    ])
+    .expect("distinct weeks");
+    inner.params.subjects = Subjects {
+        ordered_subject_list: vec![
+            (
+                subject(11),
+                Subject {
+                    parameters: SubjectParameters {
+                        name: "Maths".to_owned(),
+                        interrogation_parameters: None,
+                    },
+                    excluded_periods: BTreeSet::new(),
+                    week_pattern: None,
+                },
+            ),
+            (
+                subject(12),
+                Subject {
+                    parameters: SubjectParameters {
+                        name: "Physique".to_owned(),
+                        interrogation_parameters: None,
+                    },
+                    excluded_periods: BTreeSet::new(),
+                    week_pattern: None,
+                },
+            ),
+        ]
+        .try_into()
+        .expect("distinct subjects"),
+    };
+    inner.params.students = Students {
+        student_map: [
+            (
+                student(31),
+                Student {
+                    desc: person("Alice", "Alpha", None, None),
+                    excluded_periods: BTreeSet::new(),
+                },
+            ),
+            (
+                student(32),
+                Student {
+                    desc: person("Bob", "Beta", None, None),
+                    excluded_periods: BTreeSet::new(),
+                },
+            ),
+            (
+                student(33),
+                Student {
+                    desc: person("Charlie", "Gamma", None, None),
+                    excluded_periods: BTreeSet::new(),
+                },
+            ),
+        ]
+        .into_iter()
+        .collect(),
+    };
+    inner.params.assignments = Assignments {
+        map: [
+            (
+                (period(1), subject(11)),
+                BTreeSet::from([student(31), student(32)]),
+            ),
+            ((period(1), subject(12)), BTreeSet::from([student(31)])),
+            (
+                (period(2), subject(11)),
+                BTreeSet::from([student(31), student(32)]),
+            ),
+        ]
+        .into_iter()
+        .collect(),
+    };
+    inner.params.incompats = Incompats {
+        incompat_map: [(
+            incompat(91),
+            Incompatibility {
+                subject_id: subject(11),
+                name: "Lundi Midi".to_owned(),
+                slots: vec![window],
+                minimum_free_slots: NonZeroU32::new(1).expect("at least one"),
+                week_pattern_id: None,
+                level: IncompatLevel::Hard,
+            },
+        )]
+        .into_iter()
+        .collect(),
+        overrides: Default::default(),
+    };
+
+    let data = Data::from_inner_data(inner).expect("valid overrides fixture");
+    let content = collomatique_storage::serialize_data(data.get_inner_data())
+        .expect("fixture ids fit the file format");
+    std::fs::write(path, content).expect("fixture should be writable");
+}
+
+#[test]
+fn incompatibility_overrides_are_read_set_cleared_and_cascaded() {
+    use collomatique_state_colloscopes::IncompatLevel;
+
+    let dir = workspace("incompats-overrides");
+    let source = dir.join("source.collomatique");
+    let other_source = example_copy(&dir, "other.collomatique");
+    let target = dir.join("written.collomatique");
+    overrides_document(&source);
+
+    let before = reload(&source);
+    let params = &before.get_inner_data().params;
+    let p1 = params.periods.period_ids().next().expect("p1");
+    let p2 = params.periods.period_ids().nth(1).expect("p2");
+    let s_ids: Vec<_> = params.students.student_map.keys().collect();
+    let alice = s_ids[0];
+    let bob = s_ids[1];
+    let inc = params
+        .incompats
+        .incompat_map
+        .keys()
+        .next()
+        .expect("incompat");
+
+    let set_level_label =
+        collomatique_ops::IncompatibilitiesUpdateOp::SetStudentLevel(p1, alice, inc, None)
+            .get_desc()
+            .1;
+
+    run(include_str!("scripts/incompats_overrides.py"), |globals| {
+        globals.set_item("source", &source)?;
+        globals.set_item("other_source", &other_source)?;
+        globals.set_item("target", &target)?;
+        globals.set_item("set_level_label", &set_level_label)?;
+        Ok(())
+    });
+
+    // Reload what the script saved and verify the default level and all three
+    // overrides survived round-tripping through disk.
+    let written = reload(&target);
+    let after = &written.get_inner_data().params.incompats;
+    assert_eq!(
+        after.incompat_map.get(&inc).expect("incompat").level,
+        IncompatLevel::Soft,
+    );
+    let overrides: Vec<_> = after.overrides.iter().map(|(k, v)| (k, *v)).collect();
+    assert_eq!(
+        overrides,
+        vec![
+            ((p1, alice, inc), IncompatLevel::Hard),
+            ((p1, bob, inc), IncompatLevel::NotEnforced),
+            ((p2, alice, inc), IncompatLevel::Soft),
+        ]
+    );
+
+    std::fs::remove_dir_all(&dir).expect("the temporary directory should be removable");
+}
+
+fn violations_document(path: &Path) {
+    use collomatique_state_colloscopes::assignments::Assignments;
+    use collomatique_state_colloscopes::group_lists::{
+        GroupList, GroupListFilling, GroupListParameters, GroupLists, PrefilledGroup,
+    };
+    use collomatique_state_colloscopes::ids::Id as _;
+    use collomatique_state_colloscopes::incompats::{IncompatLevel, Incompatibility, Incompats};
+    use collomatique_state_colloscopes::periods::Periods;
+    use collomatique_state_colloscopes::slots::{Slot, Slots};
+    use collomatique_state_colloscopes::students::{Student, Students};
+    use collomatique_state_colloscopes::subjects::Subjects;
+    use collomatique_state_colloscopes::teachers::{Teacher, Teachers};
+    use collomatique_state_colloscopes::weeks::{WeekDesc, Weeks};
+    use collomatique_state_colloscopes::{
+        Data, GroupListId, IncompatId, InnerData, PeriodId, SlotId, StudentId, Subject, SubjectId,
+        SubjectInterrogationParameters, SubjectParameters, SubjectPeriodicity, TeacherId, WeekId,
+    };
+
+    let period = |n: u64| unsafe { PeriodId::new(n) };
+    let week = |n: u64| unsafe { WeekId::new(n) };
+    let subject = |n: u64| unsafe { SubjectId::new(n) };
+    let teacher = |n: u64| unsafe { TeacherId::new(n) };
+    let student = |n: u64| unsafe { StudentId::new(n) };
+    let slot = |n: u64| unsafe { SlotId::new(n) };
+    let group_list = |n: u64| unsafe { GroupListId::new(n) };
+    let incompat = |n: u64| unsafe { IncompatId::new(n) };
+
+    let named = |text: &str| {
+        text.to_owned()
+            .try_into()
+            .expect("the fixture's labels are not empty")
+    };
+    let slot_start = |day: chrono::Weekday, hour: u32| collomatique_time::SlotStart {
+        weekday: collomatique_time::Weekday(day),
+        start_time: collomatique_time::WholeMinuteTime::new(
+            chrono::NaiveTime::from_hms_opt(hour, 0, 0).expect("a clock time"),
+        )
+        .expect("a whole minute"),
+    };
+    let window = |day: chrono::Weekday, hour: u32| {
+        collomatique_time::SlotWithDuration::new(
+            slot_start(day, hour),
+            collomatique_time::NonZeroMinutes::new(60).expect("an hour"),
+        )
+        .expect("valid window")
+    };
+
+    let mut inner = InnerData::default();
+    inner.params.periods =
+        Periods::from_ordered_ids(None, vec![period(1), period(2)]).expect("distinct periods");
+    inner.params.weeks = Weeks::from_period_rows(vec![
+        (
+            period(1),
+            vec![
+                (
+                    week(81),
+                    WeekDesc {
+                        interrogations: true,
+                        annotation: Some(named("Rentrée")),
+                    },
+                ),
+                (week(82), WeekDesc::new(true)),
+                (week(83), WeekDesc::new(false)),
+            ],
+        ),
+        (period(2), vec![(week(84), WeekDesc::new(true))]),
+    ])
+    .expect("distinct weeks");
+    inner.params.subjects = Subjects {
+        ordered_subject_list: vec![(
+            subject(11),
+            Subject {
+                parameters: SubjectParameters {
+                    name: "Maths".to_owned(),
+                    interrogation_parameters: Some(SubjectInterrogationParameters {
+                        students_per_group: nonzero_range((1, 3)),
+                        groups_per_interrogation: nonzero_range((1, 1)),
+                        duration: collomatique_time::NonZeroMinutes::new(60).expect("an hour"),
+                        take_duration_into_account: true,
+                        periodicity: SubjectPeriodicity::ExactlyPeriodic {
+                            periodicity_in_weeks: NonZeroU32::new(1).expect("one"),
+                        },
+                    }),
+                },
+                excluded_periods: BTreeSet::new(),
+                week_pattern: None,
+            },
+        )]
+        .try_into()
+        .expect("distinct subjects"),
+    };
+    inner.params.teachers = Teachers {
+        teacher_map: [(
+            teacher(21),
+            Teacher {
+                desc: person("Minerva", "McGonagall", None, None),
+                subjects: BTreeSet::from([subject(11)]),
+            },
+        )]
+        .into_iter()
+        .collect(),
+    };
+    inner.params.students = Students {
+        student_map: [
+            (
+                student(31),
+                Student {
+                    desc: person("Alice", "Alpha", None, None),
+                    excluded_periods: BTreeSet::new(),
+                },
+            ),
+            (
+                student(32),
+                Student {
+                    desc: person("Bob", "Beta", None, None),
+                    excluded_periods: BTreeSet::new(),
+                },
+            ),
+        ]
+        .into_iter()
+        .collect(),
+    };
+    inner.params.assignments = Assignments {
+        map: [
+            (
+                (period(1), subject(11)),
+                BTreeSet::from([student(31), student(32)]),
+            ),
+            (
+                (period(2), subject(11)),
+                BTreeSet::from([student(31), student(32)]),
+            ),
+        ]
+        .into_iter()
+        .collect(),
+    };
+    let gl = GroupList::new(
+        GroupListParameters {
+            name: "Groupes".to_owned(),
+            students_per_group: nonzero_range((1, 3)),
+            group_names: vec![None],
+        },
+        GroupListFilling::Prefilled {
+            groups: vec![PrefilledGroup {
+                students: BTreeSet::from([student(31), student(32)]),
+            }],
+        },
+    )
+    .expect("valid group list");
+    inner.params.group_lists = GroupLists {
+        group_list_map: [(group_list(51), gl)].into_iter().collect(),
+        subjects_associations: [
+            ((period(1), subject(11)), group_list(51)),
+            ((period(2), subject(11)), group_list(51)),
+        ]
+        .into_iter()
+        .collect(),
+    };
+    inner.params.slots = Slots::from_subject_rows(vec![(
+        subject(11),
+        vec![
+            (
+                slot(71),
+                Slot {
+                    subject_id: subject(11),
+                    teacher_id: teacher(21),
+                    start_time: slot_start(chrono::Weekday::Mon, 14),
+                    extra_info: String::new(),
+                    week_pattern: None,
+                    cost: 0,
+                },
+            ),
+            (
+                slot(72),
+                Slot {
+                    subject_id: subject(11),
+                    teacher_id: teacher(21),
+                    start_time: slot_start(chrono::Weekday::Tue, 14),
+                    extra_info: String::new(),
+                    week_pattern: None,
+                    cost: 0,
+                },
+            ),
+            (
+                slot(73),
+                Slot {
+                    subject_id: subject(11),
+                    teacher_id: teacher(21),
+                    start_time: slot_start(chrono::Weekday::Wed, 14),
+                    extra_info: String::new(),
+                    week_pattern: None,
+                    cost: 0,
+                },
+            ),
+        ],
+    )])
+    .expect("distinct slots");
+    inner.params.incompats = Incompats {
+        incompat_map: [
+            (
+                incompat(91),
+                Incompatibility {
+                    subject_id: subject(11),
+                    name: "Saturated Mon".to_owned(),
+                    slots: vec![window(chrono::Weekday::Mon, 14)],
+                    minimum_free_slots: NonZeroU32::new(1).expect("one"),
+                    week_pattern_id: None,
+                    level: IncompatLevel::Hard,
+                },
+            ),
+            (
+                incompat(92),
+                Incompatibility {
+                    subject_id: subject(11),
+                    name: "Threshold Mon+Tue".to_owned(),
+                    slots: vec![
+                        window(chrono::Weekday::Mon, 14),
+                        window(chrono::Weekday::Tue, 14),
+                    ],
+                    minimum_free_slots: NonZeroU32::new(1).expect("one"),
+                    week_pattern_id: None,
+                    level: IncompatLevel::Hard,
+                },
+            ),
+        ]
+        .into_iter()
+        .collect(),
+        overrides: [
+            ((period(1), student(31), incompat(91)), IncompatLevel::Soft),
+            (
+                (period(2), student(31), incompat(91)),
+                IncompatLevel::NotEnforced,
+            ),
+        ]
+        .into_iter()
+        .collect(),
+    };
+
+    inner
+        .colloscope
+        .set_interrogation(slot(71), week(81), BTreeSet::from([0]));
+    inner
+        .colloscope
+        .set_interrogation(slot(73), week(81), BTreeSet::from([0]));
+    inner
+        .colloscope
+        .set_interrogation(slot(71), week(82), BTreeSet::from([0]));
+    inner
+        .colloscope
+        .set_interrogation(slot(72), week(82), BTreeSet::from([0]));
+    inner
+        .colloscope
+        .set_interrogation(slot(71), week(84), BTreeSet::from([0]));
+
+    let data = Data::from_inner_data(inner).expect("valid violations fixture");
+    let content = collomatique_storage::serialize_data(data.get_inner_data())
+        .expect("fixture ids fit the file format");
+    std::fs::write(path, content).expect("fixture should be writable");
+}
+
+#[test]
+fn document_reports_incompatibility_violations_per_cell() {
+    use collomatique_state_colloscopes::IncompatLevel;
+
+    let dir = workspace("incompat-violations");
+    let source = dir.join("source.collomatique");
+    let other_source = example_copy(&dir, "other.collomatique");
+    violations_document(&source);
+
+    let globals = run(include_str!("scripts/incompat_violations.py"), |globals| {
+        globals.set_item("source", &source)?;
+        globals.set_item("other_source", &other_source)?;
+        globals.set_item("xlsx_dir", dir.to_str().expect("utf8 path"))?;
+        Ok(())
+    });
+
+    let data = reload(&source);
+    let inner = data.get_inner_data();
+    let params = &inner.params;
+
+    let student_ids: Vec<_> = params.students.student_map.keys().collect();
+    let incompat_ids: Vec<_> = params.incompats.incompat_map.keys().collect();
+    let week_ids: Vec<_> = params.week_ids().collect();
+    let slot_ids: Vec<_> = params
+        .subjects
+        .ordered_subject_list
+        .keys()
+        .flat_map(|subject| {
+            params
+                .slots
+                .slots_for_subject(subject)
+                .into_iter()
+                .flatten()
+                .map(|(slot_id, _)| *slot_id)
+        })
+        .collect();
+
+    let expected_grid: Vec<Vec<Vec<(usize, usize, String)>>> = slot_ids
+        .iter()
+        .map(|&slot_id| {
+            week_ids
+                .iter()
+                .map(|&week_id| {
+                    inner
+                        .incompat_violations(slot_id, week_id)
+                        .into_iter()
+                        .map(|v| {
+                            let s_idx = student_ids
+                                .iter()
+                                .position(|id| *id == v.student)
+                                .expect("live student");
+                            let i_idx = incompat_ids
+                                .iter()
+                                .position(|id| *id == v.incompat)
+                                .expect("live incompat");
+                            let lvl = match v.level {
+                                IncompatLevel::Hard => "hard",
+                                IncompatLevel::Soft => "soft",
+                                IncompatLevel::NotEnforced => "not_enforced",
+                            }
+                            .to_owned();
+                            (s_idx, i_idx, lvl)
+                        })
+                        .collect()
+                })
+                .collect()
+        })
+        .collect();
+
+    assert_eq!(
+        global::<Vec<Vec<Vec<(usize, usize, String)>>>>(&globals, "recorded_grid"),
+        expected_grid,
+    );
+
+    std::fs::remove_dir_all(&dir).expect("the temporary directory should be removable");
 }

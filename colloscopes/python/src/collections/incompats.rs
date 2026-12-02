@@ -1,42 +1,46 @@
-//! The incompatibilities of a document, and the busy windows they describe
+//! The incompatibilities of a document, the busy windows they describe, and
+//! their per-student enforcement overrides
 //!
 //! Reached as `doc.incompats`. An incompatibility says when the students of a
 //! subject may be unavailable: the busy windows of its list, at least
 //! `minimum_free_slots` of which must stay free, on the weeks its pattern — when
-//! it carries one — leaves on.
+//! it carries one — leaves on, at a default enforcement `level` (`HARD`, `SOFT`
+//! or `NOT_ENFORCED`).
 //!
 //! The subject is deliberately not required to run colles of its own: a student
 //! can be declared in a subject purely so that an incompatibility can block
 //! slots for them, without the subject having interrogations.
 //!
-//! Written through `add`, `update` and `remove`. The family sits at the leaf of
-//! the reference graph — nothing in the document points at an incompatibility —
-//! so a removal takes nothing with it and no write of this family ever makes
-//! the cascade repair anything.
+//! Each `(period, student, incompat)` triple may carry an explicit enforcement
+//! override (`set_student_level`), stored verbatim even when equal to the
+//! incompatibility's default level. Removing an incompatibility clears every
+//! override naming it, and updating its subject clears overrides for students
+//! not assigned to the new subject — both reported on the returned `OpResult`.
 //!
-//! Every refusal the three ops have is caught on this side of them, which is
-//! why nothing here raises `IncompatibilitiesError`: the model can only object
-//! to a dead incompatibility, a dead subject or a dead week pattern, and the
-//! first is the argument convention's business ([crate::handles::argument])
-//! while the other two are the value boundary's ([crate::data::IncompatData]).
-//! A script meets a `StaleHandleError` naming the argument it got wrong,
-//! instead of a refusal from a layer that knows nothing about handles.
+//! Dead or foreign arguments are caught on this side of the ops by
+//! [crate::handles::argument] and [crate::data::IncompatData], raising
+//! `StaleHandleError`. `set_student_level` keeps one refusal for the model:
+//! a student not assigned to the incompatibility's subject on the requested
+//! period raises `IncompatibilitiesError`.
 
 use pyo3::prelude::*;
 use pyo3::types::{PyAny, PyTuple};
 
 use collomatique_ops::{IncompatibilitiesUpdateOp, UpdateOp};
 use collomatique_state_colloscopes::IncompatId as RawIncompatId;
+use collomatique_state_colloscopes::StudentId as RawStudentId;
 use collomatique_state_colloscopes::{InnerData, NewId};
 
 use crate::Document;
+use crate::collections::periods::Period;
+use crate::collections::students::Student;
 use crate::collections::subjects::Subject;
 use crate::collections::week_patterns::WeekPattern;
 use crate::data::{IncompatData, Value as _};
 use crate::handles::{Handle, argument, handle_iterator, named, no_such, quoted};
 use crate::ids::{IdClass, IncompatId};
 use crate::results::{AddResult, OpResult};
-use crate::values::TimeSlot;
+use crate::values::{IncompatLevel, TimeSlot};
 
 /// The incompatibilities of one document, in id order
 ///
@@ -165,8 +169,8 @@ impl Incompats {
 
     /// Removes an incompatibility
     ///
-    /// Nothing in the document points at an incompatibility, so the removal
-    /// takes nothing with it and the warnings are always empty. Handles naming
+    /// Any per-student overrides referencing this incompatibility are cleared
+    /// by the cascade and reported on the returned `OpResult`. Handles naming
     /// it go stale, like every other removal's.
     fn remove(&self, py: Python<'_>, key: &Bound<'_, PyAny>) -> PyResult<OpResult> {
         let id = argument::<Incompat>(&self.doc, key)?;
@@ -174,6 +178,126 @@ impl Incompats {
         self.write(
             py,
             UpdateOp::Incompatibilities(IncompatibilitiesUpdateOp::DeleteIncompat(id)),
+        )
+    }
+
+    /// Effective enforcement level of `incompat` for `student` on `period`
+    ///
+    /// Returns the explicit override for `(period, student, incompat)` when
+    /// one is set, falling back to `incompat.level` otherwise.
+    fn level_for(
+        &self,
+        py: Python<'_>,
+        period: &Bound<'_, PyAny>,
+        student: &Bound<'_, PyAny>,
+        incompat: &Bound<'_, PyAny>,
+    ) -> PyResult<IncompatLevel> {
+        let period_id = argument::<Period>(&self.doc, period)?;
+        let student_id = argument::<Student>(&self.doc, student)?;
+        let incompat_id = argument::<Incompat>(&self.doc, incompat)?;
+
+        let level = self.with_data(py, |data| {
+            data.params
+                .incompats
+                .level_for(period_id, student_id, incompat_id)
+                .expect("incompat_id was just verified alive against this document")
+        });
+        Ok(IncompatLevel::from_model(level))
+    }
+
+    /// Raw per-student override for `(period, student, incompat)`, or `None`
+    ///
+    /// Returns `None` when no explicit override is stored and the student
+    /// inherits the incompatibility's default level. An override equal to the
+    /// default is stored verbatim and returned here.
+    fn override_for(
+        &self,
+        py: Python<'_>,
+        period: &Bound<'_, PyAny>,
+        student: &Bound<'_, PyAny>,
+        incompat: &Bound<'_, PyAny>,
+    ) -> PyResult<Option<IncompatLevel>> {
+        let period_id = argument::<Period>(&self.doc, period)?;
+        let student_id = argument::<Student>(&self.doc, student)?;
+        let incompat_id = argument::<Incompat>(&self.doc, incompat)?;
+
+        let level = self.with_data(py, |data| {
+            data.params
+                .incompats
+                .overrides
+                .get(&(period_id, student_id, incompat_id))
+                .copied()
+        });
+        Ok(level.map(IncompatLevel::from_model))
+    }
+
+    /// Stored overrides, as a tuple of `(Period, Student, Incompat, IncompatLevel)`
+    ///
+    /// When `period` is given, only overrides for that period are returned.
+    /// Entries are ordered by `(period_id, student_id, incompat_id)`.
+    #[pyo3(signature = (period=None))]
+    fn overrides<'py>(
+        &self,
+        py: Python<'py>,
+        period: Option<&Bound<'_, PyAny>>,
+    ) -> PyResult<Bound<'py, PyTuple>> {
+        let filter_period = period
+            .map(|period| argument::<Period>(&self.doc, period))
+            .transpose()?;
+
+        let rows: Vec<_> = self.with_data(py, |data| {
+            data.params
+                .incompats
+                .overrides
+                .iter()
+                .filter(|((p, _, _), _)| filter_period.is_none_or(|fp| *p == fp))
+                .map(|((p, s, i), level)| (p, s, i, *level))
+                .collect()
+        });
+
+        let rows = rows
+            .into_iter()
+            .map(|(p, s, i, level)| {
+                (
+                    Period::mint(self.doc.clone_ref(py), p),
+                    Student::mint(self.doc.clone_ref(py), s),
+                    Incompat::mint(self.doc.clone_ref(py), i),
+                    IncompatLevel::from_model(level),
+                )
+            })
+            .collect::<Vec<_>>();
+        PyTuple::new(py, rows)
+    }
+
+    /// Sets or clears a per-student enforcement level override for `(period, student, incompat)`
+    ///
+    /// Pass an `IncompatLevel` to store an explicit override (stored verbatim
+    /// even when equal to `incompat.level`), or `None` to clear any existing
+    /// override so the student falls back to the incompatibility's default.
+    ///
+    /// Raises `IncompatibilitiesError` if the student is not assigned to the
+    /// incompatibility's subject on `period`.
+    #[pyo3(signature = (period, student, incompat, level))]
+    fn set_student_level(
+        &self,
+        py: Python<'_>,
+        period: &Bound<'_, PyAny>,
+        student: &Bound<'_, PyAny>,
+        incompat: &Bound<'_, PyAny>,
+        level: Option<IncompatLevel>,
+    ) -> PyResult<OpResult> {
+        let period_id = argument::<Period>(&self.doc, period)?;
+        let student_id = argument::<Student>(&self.doc, student)?;
+        let incompat_id = argument::<Incompat>(&self.doc, incompat)?;
+
+        self.write(
+            py,
+            UpdateOp::Incompatibilities(IncompatibilitiesUpdateOp::SetStudentLevel(
+                period_id,
+                student_id,
+                incompat_id,
+                level.map(IncompatLevel::to_model),
+            )),
         )
     }
 
@@ -327,12 +451,25 @@ impl Incompat {
         Ok(pattern_id.map(|pattern_id| WeekPattern::mint(self.doc.clone_ref(py), pattern_id)))
     }
 
-    /// Nothing can point at an incompatibility: the reference registry has no
-    /// site vocabulary for the kind, so the answer is always the empty tuple
-    /// while the handle is alive. A stale handle raises `StaleHandleError` like
-    /// every other read.
+    /// The default enforcement level of this incompatibility
+    #[getter]
+    fn level(&self, py: Python<'_>) -> PyResult<IncompatLevel> {
+        self.read(py, |data| {
+            data.params
+                .incompats
+                .incompat_map
+                .get(&self.id)
+                .map(|incompat| IncompatLevel::from_model(incompat.level))
+        })
+    }
+
+    /// What points at this incompatibility — every site whose coordinates name
+    /// it, as a tuple of `RefSite` values, in the registry's walk order. An
+    /// empty tuple means nothing points here.
+    ///
+    /// A stale handle raises `StaleHandleError` like every other read.
     fn referenced_by(&self, py: Python<'_>) -> PyResult<Py<PyTuple>> {
-        crate::refs::never_referenced::<Self>(py, self)
+        crate::refs::incompat_references(py, self)
     }
 
     /// This incompatibility, detached — an `IncompatData` holding what the
@@ -382,5 +519,102 @@ impl Incompat {
                 .map(|incompat| incompat.name.clone())
         });
         self.repr_text(name.map(|name| quoted(py, &name)))
+    }
+}
+
+/// One incompatibility violated by a student sitting at a colloscope cell
+///
+/// Returned by `doc.incompat_violations(slot, week)`. Frozen value holding the
+/// live [Student] and [Incompat] handles plus the effective [IncompatLevel]
+/// resolved for that cell's period.
+#[pyclass(module = "collomatique", frozen)]
+pub struct IncompatViolation {
+    doc: Py<Document>,
+    student: RawStudentId,
+    incompat: RawIncompatId,
+    level: IncompatLevel,
+}
+
+impl IncompatViolation {
+    pub(crate) fn from_model(
+        doc: Py<Document>,
+        violation: collomatique_state_colloscopes::IncompatViolation,
+    ) -> IncompatViolation {
+        IncompatViolation {
+            doc,
+            student: violation.student,
+            incompat: violation.incompat,
+            level: IncompatLevel::from_model(violation.level),
+        }
+    }
+}
+
+#[pymethods]
+impl IncompatViolation {
+    #[classattr]
+    #[allow(non_upper_case_globals)]
+    const __match_args__: (&'static str, &'static str, &'static str) =
+        ("student", "incompat", "level");
+
+    /// The student whose incompatibility is violated on this cell
+    #[getter]
+    fn student(&self, py: Python<'_>) -> Student {
+        Student::mint(self.doc.clone_ref(py), self.student)
+    }
+
+    /// The incompatibility being violated
+    #[getter]
+    fn incompat(&self, py: Python<'_>) -> Incompat {
+        Incompat::mint(self.doc.clone_ref(py), self.incompat)
+    }
+
+    /// Effective enforcement level resolved for `(period, student, incompat)`
+    #[getter]
+    fn level(&self) -> IncompatLevel {
+        self.level
+    }
+
+    /// Whether two violations name the same `(student, incompat, level)` on the same document
+    fn __eq__(&self, other: &Bound<'_, PyAny>) -> bool {
+        match other.cast::<IncompatViolation>() {
+            Ok(other) => {
+                let other = other.get();
+                std::ptr::eq(self.doc.as_ptr(), other.doc.as_ptr())
+                    && self.student == other.student
+                    && self.incompat == other.incompat
+                    && self.level == other.level
+            }
+            Err(_) => false,
+        }
+    }
+
+    fn __hash__(&self) -> u64 {
+        use std::hash::{Hash, Hasher};
+
+        let mut hasher = std::collections::hash_map::DefaultHasher::new();
+        (self.doc.as_ptr() as usize).hash(&mut hasher);
+        self.student.hash(&mut hasher);
+        self.incompat.hash(&mut hasher);
+        self.level.hash(&mut hasher);
+        hasher.finish()
+    }
+
+    fn __repr__(&self, py: Python<'_>) -> String {
+        let student = Student::mint(self.doc.clone_ref(py), self.student);
+        let student = Py::new(py, student)
+            .and_then(|obj| obj.bind(py).repr())
+            .map(|repr| repr.to_string())
+            .unwrap_or_else(|_| "<périmé>".to_owned());
+        let incompat = Incompat::mint(self.doc.clone_ref(py), self.incompat);
+        let incompat = Py::new(py, incompat)
+            .and_then(|obj| obj.bind(py).repr())
+            .map(|repr| repr.to_string())
+            .unwrap_or_else(|_| "<périmé>".to_owned());
+        format!(
+            "IncompatViolation(student={}, incompat={}, level={})",
+            student,
+            incompat,
+            self.level.spelling(),
+        )
     }
 }

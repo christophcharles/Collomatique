@@ -46,6 +46,7 @@ assert created.subject == subject
 assert created.slots == (noon,)
 assert created.minimum_free_slots == 1
 assert created.week_pattern is None
+assert created.level == collomatique.IncompatLevel.HARD
 
 # The getter hands back the same handle every time — a handle is a view, so two
 # of them for one incompatibility are equal objects rather than one object.
@@ -63,6 +64,7 @@ result = incompats.update(
         slots=[noon, one_oclock],
         minimum_free_slots=2,
         week_pattern=pattern,
+        level=collomatique.IncompatLevel.SOFT,
     ),
 )
 assert isinstance(result, collomatique.OpResult)
@@ -76,6 +78,7 @@ assert created.name == "Lundi Midi et une heure"
 assert created.slots == (noon, one_oclock)
 assert created.minimum_free_slots == 2
 assert created.week_pattern == pattern
+assert created.level == collomatique.IncompatLevel.SOFT
 assert len(incompats) == before + 1
 
 # The incompatibility is named by an id or by a handle, interchangeably — this
@@ -88,9 +91,11 @@ incompats.update(
         slots=[noon, one_oclock],
         minimum_free_slots=2,
         week_pattern=pattern,
+        level=collomatique.IncompatLevel.NOT_ENFORCED,
     ),
 )
 assert created.name == "Lundi Midi (par id)"
+assert created.level == collomatique.IncompatLevel.NOT_ENFORCED
 
 # This is what rust reads back off the disk.
 doc.save(target)
@@ -190,11 +195,14 @@ assert doc.undo_name == update_label
 assert len(incompats) == before + 1
 assert created in incompats
 assert created.name == "Lundi Midi (par id)"
+assert created.level == collomatique.IncompatLevel.NOT_ENFORCED
 
 doc.undo()
 assert created.name == "Lundi Midi et une heure"
+assert created.level == collomatique.IncompatLevel.SOFT
 doc.undo()
 assert created.name == "Lundi Midi (essai)"
+assert created.level == collomatique.IncompatLevel.HARD
 assert doc.undo_name == add_label
 
 doc.undo()
