@@ -31,9 +31,10 @@ use crate::group_lists::{
     GroupList, GroupListFilling, GroupListParameters, GroupLists, PrefilledGroup,
 };
 use crate::ids::{
-    GroupListId, Id, PeriodId, SlotId, StudentId, SubjectId, TeacherId, WeekId, WeekPatternId,
+    GroupListId, Id, IncompatId, PeriodId, SlotId, StudentId, SubjectId, TeacherId, WeekId,
+    WeekPatternId,
 };
-use crate::incompats::Incompatibility;
+use crate::incompats::{IncompatLevel, Incompatibility, Incompats};
 use crate::ops::{
     AnnotatedOp, AnnotatedPeriodOp, AnnotatedStudentOp, AnnotatedSubjectOp, AssignmentOp, Op,
     PeriodOp, StudentOp, SubjectOp,
@@ -74,6 +75,9 @@ fn slot_id(n: u64) -> SlotId {
 }
 fn group_list_id(n: u64) -> GroupListId {
     unsafe { GroupListId::new(n) }
+}
+fn incompat_id(n: u64) -> IncompatId {
+    unsafe { IncompatId::new(n) }
 }
 
 // ---- Small value builders ----
@@ -158,6 +162,7 @@ fn incompatibility(windows: Vec<collomatique_time::SlotWithDuration>) -> Incompa
         slots: windows,
         minimum_free_slots: NonZeroU32::new(1).expect("non-zero"),
         week_pattern_id: None,
+        level: IncompatLevel::Hard,
     }
 }
 
@@ -482,6 +487,45 @@ fn incompat_slot_window_removal_is_strictly_below() {
     // A *modified* window is a different value, present in neither list.
     let modified = incompatibility(vec![time_window(8), time_window(11), time_window(14)]);
     assert_eq!(three.content_cmp(&modified), None);
+}
+
+#[test]
+fn incompat_level_is_an_atom_and_override_removal_is_strictly_below() {
+    // Changing an incompatibility's enforcement level changes an atom:
+    // incomparable, never smaller.
+    let mut hard = incompatibility(vec![time_window(8)]);
+    let mut soft = hard.clone();
+    soft.level = IncompatLevel::Soft;
+    let mut not_enforced = hard.clone();
+    not_enforced.level = IncompatLevel::NotEnforced;
+
+    assert_eq!(hard.content_cmp(&hard.clone()), Some(Ordering::Equal));
+    assert_eq!(hard.content_cmp(&soft), None);
+    assert_eq!(soft.content_cmp(&not_enforced), None);
+    assert_eq!(hard.content_cmp(&not_enforced), None);
+
+    hard.level = IncompatLevel::Hard;
+
+    // The overrides table is a map of atoms: dropping a row is strictly below,
+    // while changing the level at the same key is incomparable.
+    let with_override = |level: IncompatLevel| {
+        let mut overrides = Table::new();
+        overrides.insert((period(1), student(1), incompat_id(1)), level);
+        Incompats {
+            incompat_map: Table::new(),
+            overrides,
+        }
+    };
+    let without = Incompats::default();
+
+    assert_eq!(
+        without.content_cmp(&with_override(IncompatLevel::Soft)),
+        Some(Ordering::Less)
+    );
+    assert_eq!(
+        with_override(IncompatLevel::Soft).content_cmp(&with_override(IncompatLevel::NotEnforced)),
+        None
+    );
 }
 
 // ---- The relational chain ----

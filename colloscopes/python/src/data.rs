@@ -523,6 +523,27 @@ fn non_zero_count(site: Site<'_>, name: &str, obj: &Bound<'_, PyAny>) -> PyResul
     values::at_least_one(&site.field(name), count)
 }
 
+/// A field holding an incompatibility enforcement level
+///
+/// The [values::IncompatLevel] leaf was born whole, so nothing is refused here
+/// but an object that is not an IncompatLevel at all.
+fn incompat_level(
+    site: Site<'_>,
+    name: &str,
+    obj: &Bound<'_, PyAny>,
+) -> PyResult<incompats::IncompatLevel> {
+    let value = field(site, name, obj)?;
+    let level: values::IncompatLevel = value.extract().map_err(|_| {
+        PyTypeError::new_err(format!(
+            "{} is an IncompatLevel, and {} is not one",
+            site.field(name),
+            shown(&value, "that value"),
+        ))
+    })?;
+
+    Ok(level.to_model())
+}
+
 /// A field the model stores as an optional limit on interrogations
 ///
 /// A `Limit` leaf or `None`. The leaf was born whole, so nothing about its
@@ -1451,6 +1472,7 @@ impl Value for IncompatData {
             slots: time_slots(site, "slots", obj)?,
             minimum_free_slots: non_zero_count(site, "minimum_free_slots", obj)?,
             week_pattern_id: optional_entity::<WeekPattern>(doc, site, "week_pattern", obj)?,
+            level: incompat_level(site, "level", obj)?,
         })
     }
 
@@ -1470,6 +1492,7 @@ impl Value for IncompatData {
             "week_pattern",
             incompat.week_pattern_id.map(WeekPatternId::wrap),
         )?;
+        kwargs.set_item("level", values::IncompatLevel::from_model(incompat.level))?;
 
         class(py, Self::CLASS)?.call((), Some(&kwargs))
     }
@@ -2018,6 +2041,8 @@ fn colloscope_config(
         no_interrogation_color: color(site, "no_interrogation_color", obj)?,
         annotation_color_enabled: flag(site, "annotation_color_enabled", obj)?,
         annotation_color: color(site, "annotation_color", obj)?,
+        incompat_violation_color_enabled: flag(site, "incompat_violation_color_enabled", obj)?,
+        incompat_violation_color: color(site, "incompat_violation_color", obj)?,
         extra_colors: color_map(site, "extra_colors", obj)?,
     };
     let orientations = slot_orientations(doc, site, obj)?;
@@ -2077,6 +2102,14 @@ impl Value for ExportColloscopeConfigData {
         kwargs.set_item(
             "annotation_color",
             values::Color::from_model(&config.annotation_color),
+        )?;
+        kwargs.set_item(
+            "incompat_violation_color_enabled",
+            config.incompat_violation_color_enabled,
+        )?;
+        kwargs.set_item(
+            "incompat_violation_color",
+            values::Color::from_model(&config.incompat_violation_color),
         )?;
 
         let extra_colors = PyDict::new(py);
@@ -2815,6 +2848,61 @@ impl Value for DocumentData {
             .into_iter()
             .collect::<Table<_, _>>();
 
+        let incompat_overrides_value = field(site, "incompat_overrides", obj)?;
+        let items = incompat_overrides_value.call_method0("items").map_err(|_| {
+            PyTypeError::new_err(format!(
+                "{} is a mapping of (period, student, incompat) triples to IncompatLevel values, \
+                 and {} is not one",
+                site.field("incompat_overrides"),
+                shown(&incompat_overrides_value, "that value"),
+            ))
+        })?;
+        let mut incompat_overrides = Table::new();
+        for item in items.try_iter()? {
+            let item = item?;
+            let (key, level_obj): (Bound<'_, PyAny>, Bound<'_, PyAny>) =
+                item.extract().map_err(|_| {
+                    PyTypeError::new_err(format!(
+                        "{} holds pairs of a (period, student, incompat) triple and an \
+                         IncompatLevel, and {} is not one",
+                        site.field("incompat_overrides"),
+                        shown(&item, "that pair"),
+                    ))
+                })?;
+            let (period, student, incompat): (
+                Bound<'_, PyAny>,
+                Bound<'_, PyAny>,
+                Bound<'_, PyAny>,
+            ) = key.extract().map_err(|_| {
+                PyTypeError::new_err(format!(
+                    "{} holds (period, student, incompat) triples, and {} is not one",
+                    site.field("incompat_overrides"),
+                    shown(&key, "that key"),
+                ))
+            })?;
+            let row = (
+                argument::<Period>(doc, &period)?,
+                argument::<Student>(doc, &student)?,
+                argument::<Incompat>(doc, &incompat)?,
+            );
+            let level: values::IncompatLevel = level_obj.extract().map_err(|_| {
+                PyTypeError::new_err(format!(
+                    "{} holds IncompatLevel values, and {} is not one",
+                    site.field("incompat_overrides"),
+                    shown(&level_obj, "that value"),
+                ))
+            })?;
+            if incompat_overrides.insert(row, level.to_model()).is_some() {
+                return Err(PyValueError::new_err(format!(
+                    "{} names the ({}, {}, {}) override twice",
+                    site.field("incompat_overrides"),
+                    PeriodId::text(row.0),
+                    StudentId::text(row.1),
+                    IncompatId::text(row.2),
+                )));
+            }
+        }
+
         let group_lists_value =
             entity_dict::<GroupList, GroupListData>(doc, site, "group_lists", obj)?;
         let group_list_map = group_lists_value.into_iter().collect::<Table<_, _>>();
@@ -2915,6 +3003,7 @@ impl Value for DocumentData {
                 slots,
                 incompats: incompats::Incompats {
                     incompat_map: incompats,
+                    overrides: incompat_overrides,
                 },
                 group_lists,
                 settings: settings::Settings {
@@ -3026,6 +3115,19 @@ impl Value for DocumentData {
             )?;
         }
         kwargs.set_item("incompats", incompats)?;
+
+        let incompat_overrides = PyDict::new(py);
+        for ((period, student, incompat), level) in params.incompats.overrides.iter() {
+            incompat_overrides.set_item(
+                (
+                    PeriodId::wrap(period),
+                    StudentId::wrap(student),
+                    IncompatId::wrap(incompat),
+                ),
+                values::IncompatLevel::from_model(*level),
+            )?;
+        }
+        kwargs.set_item("incompat_overrides", incompat_overrides)?;
 
         let group_lists = PyDict::new(py);
         for (group_list_id, group_list) in params.group_lists.group_list_map.iter() {

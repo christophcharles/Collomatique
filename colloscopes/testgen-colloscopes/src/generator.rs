@@ -294,7 +294,7 @@ pub fn gen_op(
         "assignment" => gen_assignment(rng, inner, &pools, invalid),
         "week_pattern" => gen_week_pattern(rng, &pools, invalid),
         "slot" => gen_slot(rng, inner, &pools, invalid),
-        "incompat" => gen_incompat(rng, &pools, invalid),
+        "incompat" => gen_incompat(rng, inner, &pools, invalid),
         "group_list" => gen_group_list(rng, inner, &pools, invalid),
         "settings" => gen_settings(rng, &pools, invalid),
         "pairing" => gen_pairing(rng, &pools, invalid),
@@ -679,17 +679,88 @@ fn gen_slot(rng: &mut ChaCha8Rng, inner: &InnerData, pools: &Pools, invalid: boo
     Op::Slot(op)
 }
 
-fn gen_incompat(rng: &mut ChaCha8Rng, pools: &Pools, invalid: bool) -> Op {
+fn valid_incompat_override_triples(inner: &InnerData) -> Vec<(PeriodId, StudentId, IncompatId)> {
+    let mut triples = Vec::new();
+    for (incompat_id, incompat) in inner.params.incompats.incompat_map.iter() {
+        for (period_id, subject_id, students) in inner.params.assignments.iter() {
+            if subject_id == incompat.subject_id {
+                for &student_id in students {
+                    triples.push((period_id, student_id, incompat_id));
+                }
+            }
+        }
+    }
+    triples
+}
+
+fn gen_incompat(rng: &mut ChaCha8Rng, inner: &InnerData, pools: &Pools, invalid: bool) -> Op {
     if invalid {
-        let subject_id = unsafe { SubjectId::new(dangling(rng)) };
-        let op = IncompatOp::Add(synth::incompatibility(
-            rng,
-            subject_id,
-            &pools.week_pattern_ids,
-        ));
+        let op = match rng.random_range(0..3) {
+            0 => {
+                let subject_id = unsafe { SubjectId::new(dangling(rng)) };
+                IncompatOp::Add(synth::incompatibility(
+                    rng,
+                    subject_id,
+                    &pools.week_pattern_ids,
+                ))
+            }
+            1 => {
+                // Dangling key component in SetOverride
+                let period_id = if pools.period_ids.is_empty() || rng.random_bool(0.4) {
+                    unsafe { PeriodId::new(dangling(rng)) }
+                } else {
+                    pick(rng, &pools.period_ids)
+                };
+                let student_id = if pools.student_ids.is_empty() || rng.random_bool(0.4) {
+                    unsafe { StudentId::new(dangling(rng)) }
+                } else {
+                    pick(rng, &pools.student_ids)
+                };
+                let incompat_id = unsafe { IncompatId::new(dangling(rng)) };
+                IncompatOp::SetOverride(
+                    period_id,
+                    student_id,
+                    incompat_id,
+                    Some(synth::incompat_level(rng)),
+                )
+            }
+            _ => {
+                // Live triple where student is not assigned (if one exists), else dangling remove
+                let unassigned = pools.period_ids.iter().find_map(|&p| {
+                    pools.incompat_ids.iter().find_map(|&inc| {
+                        let subj = inner
+                            .params
+                            .incompats
+                            .incompat_map
+                            .get(&inc)
+                            .expect("live incompat")
+                            .subject_id;
+                        pools.student_ids.iter().find_map(|&st| {
+                            let assigned = inner
+                                .params
+                                .assignments
+                                .students(p, subj)
+                                .is_some_and(|s| s.contains(&st));
+                            (!assigned).then_some((p, st, inc))
+                        })
+                    })
+                });
+                if let Some((period_id, student_id, incompat_id)) = unassigned {
+                    IncompatOp::SetOverride(
+                        period_id,
+                        student_id,
+                        incompat_id,
+                        Some(synth::incompat_level(rng)),
+                    )
+                } else {
+                    IncompatOp::Remove(unsafe { IncompatId::new(dangling(rng)) })
+                }
+            }
+        };
         return Op::Incompat(op);
     }
     let n = pools.incompat_ids.len();
+    let valid_triples = valid_incompat_override_triples(inner);
     let add_w = if pools.subject_ids.is_empty() {
         0
     } else if n < 3 {
@@ -703,7 +774,8 @@ fn gen_incompat(rng: &mut ChaCha8Rng, pools: &Pools, invalid: bool) -> Op {
         0
     };
     let remove_w = if n > 0 { 2 } else { 0 };
-    let op = match weighted(rng, &[add_w, update_w, remove_w]) {
+    let override_w = if !valid_triples.is_empty() { 4 } else { 0 };
+    let op = match weighted(rng, &[add_w, update_w, remove_w, override_w]) {
         0 => {
             let subject_id = pick(rng, &pools.subject_ids);
             IncompatOp::Add(synth::incompatibility(
@@ -720,7 +792,16 @@ fn gen_incompat(rng: &mut ChaCha8Rng, pools: &Pools, invalid: bool) -> Op {
                 synth::incompatibility(rng, subject_id, &pools.week_pattern_ids),
             )
         }
-        _ => IncompatOp::Remove(pick(rng, &pools.incompat_ids)),
+        2 => IncompatOp::Remove(pick(rng, &pools.incompat_ids)),
+        _ => {
+            let (period_id, student_id, incompat_id) = pick(rng, &valid_triples);
+            let level = if rng.random_bool(0.75) {
+                Some(synth::incompat_level(rng))
+            } else {
+                None
+            };
+            IncompatOp::SetOverride(period_id, student_id, incompat_id, level)
+        }
     };
     Op::Incompat(op)
 }

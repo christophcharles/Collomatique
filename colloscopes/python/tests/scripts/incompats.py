@@ -23,13 +23,31 @@ assert all(count >= 1 for count in minimum_free_slots)
 assert all(incompat.subject in doc.subjects for incompat in incompat_list)
 
 # Every incompatibility of the example applies on every week — `None` means no
-# pattern, not a missing one.
+# pattern, not a missing one — and carries the default `HARD` enforcement level.
 week_pattern_present = [incompat.week_pattern is not None for incompat in incompat_list]
 assert not any(week_pattern_present)
 assert all(
     incompat.week_pattern is None or incompat.week_pattern in doc.week_patterns
     for incompat in incompat_list
 )
+
+level_names = {
+    collomatique.IncompatLevel.HARD: "hard",
+    collomatique.IncompatLevel.SOFT: "soft",
+    collomatique.IncompatLevel.NOT_ENFORCED: "not_enforced",
+}
+assert all(
+    isinstance(incompat.level, collomatique.IncompatLevel) for incompat in incompat_list
+)
+incompat_levels = [level_names[incompat.level] for incompat in incompat_list]
+assert all(incompat.level == collomatique.IncompatLevel.HARD for incompat in incompat_list)
+
+assert repr(collomatique.IncompatLevel.HARD) == "IncompatLevel.HARD"
+assert repr(collomatique.IncompatLevel.SOFT) == "IncompatLevel.SOFT"
+assert repr(collomatique.IncompatLevel.NOT_ENFORCED) == "IncompatLevel.NOT_ENFORCED"
+assert str(collomatique.IncompatLevel.HARD) == "Stricte"
+assert str(collomatique.IncompatLevel.SOFT) == "Souple"
+assert str(collomatique.IncompatLevel.NOT_ENFORCED) == "Non appliquée"
 
 # The busy windows are TimeSlot values: the day one of the seven members, the
 # time a whole minute, the duration an int. The windows are data, not handles —

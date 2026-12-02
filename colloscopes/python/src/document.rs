@@ -5,7 +5,7 @@ use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 
 use pyo3::prelude::*;
-use pyo3::types::PyFrozenSet;
+use pyo3::types::{PyFrozenSet, PyTuple};
 
 use collomatique_ops::{AnonymizeUpdateOp, Desc, UpdateOp};
 use collomatique_state::SessionStack;
@@ -14,9 +14,9 @@ use collomatique_state_colloscopes::{Data, NewId, Op};
 use collomatique_storage::Caveat;
 
 use crate::collections::{
-    Assignments, Balancing, Colloscope, ExportConfig, GroupLists, Incompats, Pairings, Periods,
-    Settings, Slot, SlotPairings, Slots, Students, Subjects, Teachers, Week, WeekPattern,
-    WeekPatterns, Weeks,
+    Assignments, Balancing, Colloscope, ExportConfig, GroupLists, IncompatViolation, Incompats,
+    Pairings, Periods, Settings, Slot, SlotPairings, Slots, Students, Subjects, Teachers, Week,
+    WeekPattern, WeekPatterns, Weeks,
 };
 use crate::dialogs::FileRequest;
 use crate::errors::{
@@ -664,6 +664,42 @@ impl Document {
             .get_inner_data()
             .params
             .is_interrogation_possible(slot_id, week_id))
+    }
+
+    /// Incompatibility violations for the students sitting at `(slot, week)`
+    ///
+    /// ```python
+    /// violations = doc.incompat_violations(slot, week)
+    /// ```
+    ///
+    /// Returns a tuple of [IncompatViolation] values, deduplicated per
+    /// `(student, incompat)` and sorted deterministically. Reports violations
+    /// at every effective enforcement level — `HARD`, `SOFT` and `NOT_ENFORCED`
+    /// alike — and answers `()` when the cell is empty or inactive.
+    ///
+    /// Both arguments take a handle or an id. A `slot` or a `week` this
+    /// document does not hold raises `StaleHandleError`, for the same reason
+    /// `is_interrogation_possible` does.
+    fn incompat_violations<'py>(
+        slf: Py<Self>,
+        py: Python<'py>,
+        slot: &Bound<'_, PyAny>,
+        week: &Bound<'_, PyAny>,
+    ) -> PyResult<Bound<'py, PyTuple>> {
+        let slot_id = crate::handles::argument::<Slot>(&slf, slot)?;
+        let week_id = crate::handles::argument::<Week>(&slf, week)?;
+
+        let violations = {
+            let doc = slf.borrow(py);
+            doc.data()
+                .get_inner_data()
+                .incompat_violations(slot_id, week_id)
+        };
+        let violations: Vec<_> = violations
+            .into_iter()
+            .map(|violation| IncompatViolation::from_model(slf.clone_ref(py), violation))
+            .collect();
+        PyTuple::new(py, violations)
     }
 
     /// The whole document, detached — every section in one tree

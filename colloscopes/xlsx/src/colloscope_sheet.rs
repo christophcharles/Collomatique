@@ -255,6 +255,17 @@ pub fn build(
         .map(|(gl_id, gl)| (gl_id, crate::group_names_vec(gl)))
         .collect();
 
+    // Precompute incompatibility violations once if violation highlighting is enabled
+    let violations = if colloscope.incompat_violation_color.is_some() {
+        data.all_incompat_violations()
+    } else {
+        BTreeMap::new()
+    };
+    let violation_bg = colloscope
+        .incompat_violation_color
+        .as_ref()
+        .map(|c| c.to_xlsx());
+
     // -- Data rows --
     let mut row: u32 = 2 + header_row_offset;
     let mut first_subject = true;
@@ -344,21 +355,20 @@ pub fn build(
                 for w in 0..pl.num_weeks {
                     let col = pl.col_start + w as u16;
                     let (left_b, right_b) = period_border(w, pl.num_weeks);
-                    let fmt = formats::week_cell(
-                        top_b,
-                        bot_b,
-                        left_b,
-                        right_b,
+                    let week_id = params.weeks.week_id_at(pl.period_id, w);
+                    let has_violation =
+                        week_id.is_some_and(|wid| violations.contains_key(&(*slot_id, wid)));
+                    let cell_bg = cell_background(
+                        has_violation,
+                        violation_bg,
                         week_bg(pl.period_id, w, row_bg),
-                        vertical,
                     );
+                    let fmt = formats::week_cell(top_b, bot_b, left_b, right_b, cell_bg, vertical);
 
                     // Sparse colloscope surface: translate the positional week
                     // to its id and read the (slot, week) row (absent = empty).
-                    let cell_text = params
-                        .weeks
-                        .week_id_at(pl.period_id, w)
-                        .and_then(|week_id| data.colloscope.interrogation(*slot_id, week_id))
+                    let cell_text = week_id
+                        .and_then(|wid| data.colloscope.interrogation(*slot_id, wid))
                         .map(|assigned_groups| {
                             assigned_groups
                                 .iter()
@@ -450,6 +460,22 @@ fn vertical_borders(slot_idx: usize, slot_count: usize) -> (u8, u8) {
     }
 }
 
+/// Chooses the background color of a colloscope data cell.
+///
+/// Violation highlighting takes precedence over the week's default background
+/// (stripes, annotation color, extra color) when both a violation exists and a
+/// violation highlight color is configured.
+fn cell_background(
+    has_violation: bool,
+    violation_bg: Option<rust_xlsxwriter::Color>,
+    default_week_bg: rust_xlsxwriter::Color,
+) -> rust_xlsxwriter::Color {
+    if has_violation && let Some(vbg) = violation_bg {
+        return vbg;
+    }
+    default_week_bg
+}
+
 /// Returns (left_border, right_border) levels for a week column within a period
 fn period_border(week_in_period: usize, num_weeks: usize) -> (u8, u8) {
     if num_weeks == 1 {
@@ -460,5 +486,27 @@ fn period_border(week_in_period: usize, num_weeks: usize) -> (u8, u8) {
         (1, 2)
     } else {
         (1, 1)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn cell_background_prefers_violation_color_when_enabled() {
+        let violation = rust_xlsxwriter::Color::RGB(0xFF8C69);
+        let week_default = rust_xlsxwriter::Color::RGB(0xFFFF00);
+
+        assert_eq!(
+            cell_background(true, Some(violation), week_default),
+            violation
+        );
+        assert_eq!(
+            cell_background(false, Some(violation), week_default),
+            week_default
+        );
+        assert_eq!(cell_background(true, None, week_default), week_default);
+        assert_eq!(cell_background(false, None, week_default), week_default);
     }
 }

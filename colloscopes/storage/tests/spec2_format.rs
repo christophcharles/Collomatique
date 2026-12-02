@@ -34,7 +34,8 @@ fn entry_at(version: u32, needed_entry: bool, content: &str) -> String {
 }
 
 /// An entry for a block introduced by spec 2, which is all of them but
-/// `SubjectWeekPatterns` and `SlotExportOrientations`
+/// `SubjectWeekPatterns`, `SlotExportOrientations`, `IncompatLevels`,
+/// `IncompatOverrides` and `ExportIncompatViolationColor`
 fn entry(content: &str) -> String {
     entry_at_version(2, content)
 }
@@ -504,6 +505,44 @@ fn known_block_with_non_canonical_envelope_values_is_rejected() {
     assert_eq!(
         expect_decode_error(&spec_2),
         DecodeError::MismatchedSpecRequirementInEntry("SlotExportOrientations")
+    );
+
+    // The two incompatibility level/override blocks are spec 3 and needed.
+    const INCOMPAT_LEVELS_BLOCK: &str =
+        r#"{ "IncompatLevels": [ { "incompat_id": 9, "level": "soft" } ] }"#;
+    let levels_spec_2 = document(&[entry_at(2, true, INCOMPAT_LEVELS_BLOCK)]);
+    assert_eq!(
+        expect_decode_error(&levels_spec_2),
+        DecodeError::MismatchedSpecRequirementInEntry("IncompatLevels")
+    );
+    let levels_not_needed = document(&[entry_at(3, false, INCOMPAT_LEVELS_BLOCK)]);
+    assert_eq!(
+        expect_decode_error(&levels_not_needed),
+        DecodeError::MismatchedSpecRequirementInEntry("IncompatLevels")
+    );
+
+    const INCOMPAT_OVERRIDES_BLOCK: &str = r#"{ "IncompatOverrides": [ { "period_id": 1, "student_id": 4, "incompat_id": 9, "level": "soft" } ] }"#;
+    let overrides_spec_2 = document(&[entry_at(2, true, INCOMPAT_OVERRIDES_BLOCK)]);
+    assert_eq!(
+        expect_decode_error(&overrides_spec_2),
+        DecodeError::MismatchedSpecRequirementInEntry("IncompatOverrides")
+    );
+    let overrides_not_needed = document(&[entry_at(3, false, INCOMPAT_OVERRIDES_BLOCK)]);
+    assert_eq!(
+        expect_decode_error(&overrides_not_needed),
+        DecodeError::MismatchedSpecRequirementInEntry("IncompatOverrides")
+    );
+
+    const VIOLATION_COLOR_BLOCK: &str = r#"{ "ExportIncompatViolationColor": { "enabled": false, "color": { "red": 220, "green": 80, "blue": 60 } } }"#;
+    let violation_color_spec_2 = document(&[entry_at(2, false, VIOLATION_COLOR_BLOCK)]);
+    assert_eq!(
+        expect_decode_error(&violation_color_spec_2),
+        DecodeError::MismatchedSpecRequirementInEntry("ExportIncompatViolationColor")
+    );
+    let violation_color_needed = document(&[entry_at(3, true, VIOLATION_COLOR_BLOCK)]);
+    assert_eq!(
+        expect_decode_error(&violation_color_needed),
+        DecodeError::MismatchedSpecRequirementInEntry("ExportIncompatViolationColor")
     );
 }
 
@@ -1809,6 +1848,481 @@ fn slot_export_orientation_block_is_omitted_when_the_table_is_empty() {
     );
 }
 
+/// A minimal setup for `IncompatLevels` and `IncompatOverrides` tests:
+/// one period (id 1) with one week (id 20), one subject (id 2), two students
+/// (id 4 assigned to subject 2 on period 1, id 5 unassigned), and two
+/// incompatibilities on subject 2 (id 9 and id 10).
+fn incompat_base_entries(week_pattern_excludes_all: bool) -> Vec<String> {
+    let mut entries = vec![
+        entry(
+            r#"{ "GeneralPlanning": {
+                "first_week": null,
+                "periods": [
+                    { "id": 1, "weeks": [
+                        { "id": 20, "interrogations": true, "annotation": null }
+                    ] }
+                ]
+            } }"#,
+        ),
+        entry(&format!(
+            r#"{{ "Subjects": [ {} ] }}"#,
+            subject_with_interrogations(2, "Mathématiques")
+        )),
+        entry(
+            r#"{ "Students": [
+                { "id": 4, "surname": "Potter", "firstname": "Harry", "tel": null, "email": null, "excluded_periods": [] },
+                { "id": 5, "surname": "Granger", "firstname": "Hermione", "tel": null, "email": null, "excluded_periods": [] }
+            ] }"#,
+        ),
+        entry(r#"{ "Assignments": [ { "period_id": 1, "subject_id": 2, "students": [4] } ] }"#),
+    ];
+    let wp_field = if week_pattern_excludes_all {
+        entries.push(entry(
+            r#"{ "WeekPatterns": [ { "id": 6, "name": "Aucune semaine", "excluded_weeks": [20] } ] }"#,
+        ));
+        "6"
+    } else {
+        "null"
+    };
+    entries.push(entry(&format!(
+        r#"{{ "Incompatibilities": [
+            {{
+                "id": 9,
+                "subject_id": 2,
+                "name": "Option latin",
+                "slots": [ {{ "day": "monday", "time": "08:00", "duration_minutes": 60 }} ],
+                "minimum_free_slots": 1,
+                "week_pattern_id": {wp_field}
+            }},
+            {{
+                "id": 10,
+                "subject_id": 2,
+                "name": "Option grec",
+                "slots": [ {{ "day": "tuesday", "time": "10:00", "duration_minutes": 60 }} ],
+                "minimum_free_slots": 1,
+                "week_pattern_id": null
+            }}
+        ] }}"#
+    )));
+    entries
+}
+
+#[test]
+fn incompat_level_incompat_must_exist() {
+    let mut entries = incompat_base_entries(false);
+    entries.push(entry_at_version(
+        3,
+        r#"{ "IncompatLevels": [ { "incompat_id": 99, "level": "soft" } ] }"#,
+    ));
+    assert_eq!(
+        expect_decode_error(&document(&entries)),
+        dangling("IncompatLevels", RowKey::Id(99), IdKind::Incompat, 99)
+    );
+
+    // Even a redundant `"hard"` row for an unknown id must be rejected.
+    let mut entries_hard = incompat_base_entries(false);
+    entries_hard.push(entry_at_version(
+        3,
+        r#"{ "IncompatLevels": [ { "incompat_id": 99, "level": "hard" } ] }"#,
+    ));
+    assert_eq!(
+        expect_decode_error(&document(&entries_hard)),
+        dangling("IncompatLevels", RowKey::Id(99), IdKind::Incompat, 99)
+    );
+}
+
+#[test]
+fn incompat_levels_decode_and_reserialize_identically() {
+    let mut entries = incompat_base_entries(false);
+    entries.push(entry_at_version(
+        3,
+        r#"{ "IncompatLevels": [
+            { "incompat_id": 9, "level": "soft" },
+            { "incompat_id": 10, "level": "not_enforced" }
+        ] }"#,
+    ));
+    let content = document(&entries);
+
+    let (inner, caveats) = deserialize_data(&content).expect("The document should decode");
+    assert!(caveats.is_empty());
+    let data = gate(inner);
+    let levels: Vec<_> = data
+        .get_inner_data()
+        .params
+        .incompats
+        .incompat_map
+        .iter()
+        .map(|(id, incompat)| (id.inner(), incompat.level))
+        .collect();
+    assert_eq!(
+        levels,
+        vec![
+            (9, collomatique_state_colloscopes::IncompatLevel::Soft),
+            (
+                10,
+                collomatique_state_colloscopes::IncompatLevel::NotEnforced
+            ),
+        ]
+    );
+
+    let reserialized =
+        serialize_data(data.get_inner_data()).expect("The document should be writable");
+    let value: serde_json::Value = serde_json::from_str(&reserialized).unwrap();
+    let spec_3: Vec<_> = value["entries"]
+        .as_array()
+        .expect("entries is an array")
+        .iter()
+        .filter(|e| e["minimum_spec_version"] == serde_json::json!(3))
+        .map(|e| {
+            (
+                e["content"].get("IncompatLevels").is_some(),
+                e["needed_entry"].clone(),
+            )
+        })
+        .collect();
+    assert_eq!(spec_3, vec![(true, serde_json::json!(true))]);
+
+    let (decoded_again, _caveats) =
+        deserialize_data(&reserialized).expect("Reserialized document should decode");
+    assert_eq!(gate(decoded_again), data);
+    assert_eq!(
+        serialize_data(data.get_inner_data()).expect("still writable"),
+        reserialized
+    );
+}
+
+#[test]
+fn incompat_levels_hard_row_is_redundant_and_omitted_in_canonical_form() {
+    // An explicit `"hard"` row for an existing incompatibility decodes
+    // identically to its absence and is omitted when reserialized.
+    let bare = document(&incompat_base_entries(false));
+
+    let mut entries = incompat_base_entries(false);
+    entries.push(entry_at_version(
+        3,
+        r#"{ "IncompatLevels": [ { "incompat_id": 9, "level": "hard" } ] }"#,
+    ));
+    let redundant = document(&entries);
+
+    let (bare_inner, bare_caveats) = deserialize_data(&bare).expect("Bare should decode");
+    let (red_inner, red_caveats) = deserialize_data(&redundant).expect("Redundant should decode");
+    assert!(bare_caveats.is_empty());
+    assert!(red_caveats.is_empty());
+    let bare_data = gate(bare_inner);
+    let red_data = gate(red_inner);
+    assert_eq!(bare_data, red_data);
+
+    let reserialized = serialize_data(red_data.get_inner_data()).expect("Should be writable");
+    let value: serde_json::Value = serde_json::from_str(&reserialized).unwrap();
+    assert!(
+        value["entries"]
+            .as_array()
+            .expect("entries is an array")
+            .iter()
+            .all(|e| e["content"].get("IncompatLevels").is_none()),
+        "All-hard IncompatLevels block must be omitted in canonical form"
+    );
+
+    // Mixed `"hard"` and `"soft"` drops only the `"hard"` row.
+    let mut mixed_entries = incompat_base_entries(false);
+    mixed_entries.push(entry_at_version(
+        3,
+        r#"{ "IncompatLevels": [
+            { "incompat_id": 9, "level": "hard" },
+            { "incompat_id": 10, "level": "soft" }
+        ] }"#,
+    ));
+    let (mixed_inner, _) =
+        deserialize_data(&document(&mixed_entries)).expect("Mixed should decode");
+    let mixed_data = gate(mixed_inner);
+    let mixed_serialized =
+        serialize_data(mixed_data.get_inner_data()).expect("Mixed should be writable");
+    let mixed_value: serde_json::Value = serde_json::from_str(&mixed_serialized).unwrap();
+    let levels_entry = mixed_value["entries"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find_map(|e| e["content"].get("IncompatLevels"))
+        .expect("IncompatLevels block should be present for the soft entry");
+    assert_eq!(
+        levels_entry,
+        &serde_json::json!([ { "incompat_id": 10, "level": "soft" } ])
+    );
+}
+
+#[test]
+fn incompat_levels_empty_block_is_omitted_on_reserialize() {
+    let mut entries = incompat_base_entries(false);
+    entries.push(entry_at_version(3, r#"{ "IncompatLevels": [] }"#));
+    let (inner, caveats) =
+        deserialize_data(&document(&entries)).expect("Empty block should decode");
+    assert!(caveats.is_empty());
+    let data = gate(inner);
+
+    let reserialized = serialize_data(data.get_inner_data()).expect("Should be writable");
+    let value: serde_json::Value = serde_json::from_str(&reserialized).unwrap();
+    assert!(
+        value["entries"]
+            .as_array()
+            .expect("entries is an array")
+            .iter()
+            .all(|e| e["content"].get("IncompatLevels").is_none())
+    );
+}
+
+#[test]
+fn incompat_override_period_must_exist() {
+    let mut entries = incompat_base_entries(false);
+    entries.push(entry_at_version(
+        3,
+        r#"{ "IncompatOverrides": [
+            { "period_id": 99, "student_id": 4, "incompat_id": 9, "level": "soft" }
+        ] }"#,
+    ));
+    assert_eq!(
+        expect_decode_error(&document(&entries)),
+        dangling(
+            "IncompatOverrides",
+            RowKey::PeriodStudentIncompat {
+                period_id: 99,
+                student_id: 4,
+                incompat_id: 9,
+            },
+            IdKind::Period,
+            99,
+        )
+    );
+}
+
+#[test]
+fn incompat_override_student_must_exist() {
+    let mut entries = incompat_base_entries(false);
+    entries.push(entry_at_version(
+        3,
+        r#"{ "IncompatOverrides": [
+            { "period_id": 1, "student_id": 99, "incompat_id": 9, "level": "soft" }
+        ] }"#,
+    ));
+    assert_eq!(
+        expect_decode_error(&document(&entries)),
+        dangling(
+            "IncompatOverrides",
+            RowKey::PeriodStudentIncompat {
+                period_id: 1,
+                student_id: 99,
+                incompat_id: 9,
+            },
+            IdKind::Student,
+            99,
+        )
+    );
+}
+
+#[test]
+fn incompat_override_incompat_must_exist() {
+    let mut entries = incompat_base_entries(false);
+    entries.push(entry_at_version(
+        3,
+        r#"{ "IncompatOverrides": [
+            { "period_id": 1, "student_id": 4, "incompat_id": 99, "level": "soft" }
+        ] }"#,
+    ));
+    assert_eq!(
+        expect_decode_error(&document(&entries)),
+        dangling(
+            "IncompatOverrides",
+            RowKey::PeriodStudentIncompat {
+                period_id: 1,
+                student_id: 4,
+                incompat_id: 99,
+            },
+            IdKind::Incompat,
+            99,
+        )
+    );
+}
+
+#[test]
+fn incompat_override_dangling_checks_follow_field_order() {
+    // Unknown period and unknown student -> period is reported first.
+    let mut entries_ps = incompat_base_entries(false);
+    entries_ps.push(entry_at_version(
+        3,
+        r#"{ "IncompatOverrides": [
+            { "period_id": 98, "student_id": 99, "incompat_id": 9, "level": "soft" }
+        ] }"#,
+    ));
+    assert_eq!(
+        expect_decode_error(&document(&entries_ps)),
+        dangling(
+            "IncompatOverrides",
+            RowKey::PeriodStudentIncompat {
+                period_id: 98,
+                student_id: 99,
+                incompat_id: 9,
+            },
+            IdKind::Period,
+            98,
+        )
+    );
+
+    // Valid period, unknown student and unknown incompat -> student is reported first.
+    let mut entries_si = incompat_base_entries(false);
+    entries_si.push(entry_at_version(
+        3,
+        r#"{ "IncompatOverrides": [
+            { "period_id": 1, "student_id": 98, "incompat_id": 99, "level": "soft" }
+        ] }"#,
+    ));
+    assert_eq!(
+        expect_decode_error(&document(&entries_si)),
+        dangling(
+            "IncompatOverrides",
+            RowKey::PeriodStudentIncompat {
+                period_id: 1,
+                student_id: 98,
+                incompat_id: 99,
+            },
+            IdKind::Student,
+            98,
+        )
+    );
+}
+
+#[test]
+fn incompat_override_student_not_assigned_is_rejected() {
+    // Student 5 exists, period 1 exists, incompat 9 (on subject 2) exists,
+    // but student 5 is not assigned to subject 2 on period 1.
+    let mut entries = incompat_base_entries(false);
+    entries.push(entry_at_version(
+        3,
+        r#"{ "IncompatOverrides": [
+            { "period_id": 1, "student_id": 5, "incompat_id": 9, "level": "not_enforced" }
+        ] }"#,
+    ));
+    assert_eq!(
+        expect_decode_error(&document(&entries)),
+        DecodeError::IncompatOverrideStudentNotAssigned {
+            period_id: 1,
+            student_id: 5,
+            incompat_id: 9,
+        }
+    );
+}
+
+#[test]
+fn incompat_overrides_decode_and_reserialize_verbatim_including_hard() {
+    // Incompat 9 has default `Hard` (absent from `IncompatLevels`), and
+    // incompat 10 has default `Soft`. An explicit `"hard"` override on
+    // incompat 9 is preserved verbatim — never dropped as neutral.
+    let mut entries = incompat_base_entries(false);
+    entries.push(entry_at_version(
+        3,
+        r#"{ "IncompatLevels": [ { "incompat_id": 10, "level": "soft" } ] }"#,
+    ));
+    entries.push(entry_at_version(
+        3,
+        r#"{ "IncompatOverrides": [
+            { "period_id": 1, "student_id": 4, "incompat_id": 9, "level": "hard" },
+            { "period_id": 1, "student_id": 4, "incompat_id": 10, "level": "not_enforced" }
+        ] }"#,
+    ));
+    let content = document(&entries);
+
+    let (inner, caveats) = deserialize_data(&content).expect("The document should decode");
+    assert!(caveats.is_empty());
+    let data = gate(inner);
+    let overrides: Vec<_> = data
+        .get_inner_data()
+        .params
+        .incompats
+        .overrides
+        .iter()
+        .map(|((p, s, i), lvl)| (p.inner(), s.inner(), i.inner(), *lvl))
+        .collect();
+    assert_eq!(
+        overrides,
+        vec![
+            (1, 4, 9, collomatique_state_colloscopes::IncompatLevel::Hard),
+            (
+                1,
+                4,
+                10,
+                collomatique_state_colloscopes::IncompatLevel::NotEnforced
+            ),
+        ]
+    );
+
+    let reserialized =
+        serialize_data(data.get_inner_data()).expect("The document should be writable");
+    let value: serde_json::Value = serde_json::from_str(&reserialized).unwrap();
+    let overrides_entry = value["entries"]
+        .as_array()
+        .expect("entries is an array")
+        .iter()
+        .find(|e| e["content"].get("IncompatOverrides").is_some())
+        .expect("IncompatOverrides block should be present");
+    assert_eq!(
+        overrides_entry["minimum_spec_version"],
+        serde_json::json!(3)
+    );
+    assert_eq!(overrides_entry["needed_entry"], serde_json::json!(true));
+    assert_eq!(
+        overrides_entry["content"]["IncompatOverrides"],
+        serde_json::json!([
+            { "period_id": 1, "student_id": 4, "incompat_id": 9, "level": "hard" },
+            { "period_id": 1, "student_id": 4, "incompat_id": 10, "level": "not_enforced" }
+        ])
+    );
+
+    let (decoded_again, _caveats) =
+        deserialize_data(&reserialized).expect("Reserialized document should decode");
+    assert_eq!(gate(decoded_again), data);
+    assert_eq!(
+        serialize_data(data.get_inner_data()).expect("still writable"),
+        reserialized
+    );
+}
+
+#[test]
+fn incompat_overrides_empty_block_is_omitted_on_reserialize() {
+    let mut entries = incompat_base_entries(false);
+    entries.push(entry_at_version(3, r#"{ "IncompatOverrides": [] }"#));
+    let (inner, caveats) =
+        deserialize_data(&document(&entries)).expect("Empty block should decode");
+    assert!(caveats.is_empty());
+    let data = gate(inner);
+
+    let reserialized = serialize_data(data.get_inner_data()).expect("Should be writable");
+    let value: serde_json::Value = serde_json::from_str(&reserialized).unwrap();
+    assert!(
+        value["entries"]
+            .as_array()
+            .expect("entries is an array")
+            .iter()
+            .all(|e| e["content"].get("IncompatOverrides").is_none())
+    );
+}
+
+#[test]
+fn incompat_override_on_inactive_week_pattern_decodes() {
+    // Incompat 9 carries week pattern 6, which excludes every week of period 1.
+    // An override for student 4 (assigned to subject 2 on period 1) is still
+    // valid: `week_pattern_id` is deliberately not checked.
+    let mut entries = incompat_base_entries(true);
+    entries.push(entry_at_version(
+        3,
+        r#"{ "IncompatOverrides": [
+            { "period_id": 1, "student_id": 4, "incompat_id": 9, "level": "soft" }
+        ] }"#,
+    ));
+    let (inner, caveats) =
+        deserialize_data(&document(&entries)).expect("Override on inactive pattern should decode");
+    assert!(caveats.is_empty());
+    let data = gate(inner);
+    assert_eq!(data.get_inner_data().params.incompats.overrides.len(), 1);
+}
+
 #[test]
 fn prefilled_group_student_must_exist() {
     let content = document(&[entry(
@@ -2253,12 +2767,23 @@ fn document_with_all_references_resolving_decodes() {
                 ]
             } }"#,
         ),
+        entry_at_version(
+            3,
+            r#"{ "IncompatLevels": [ { "incompat_id": 9, "level": "soft" } ] }"#,
+        ),
+        entry_at_version(
+            3,
+            r#"{ "IncompatOverrides": [
+                { "period_id": 1, "student_id": 4, "incompat_id": 9, "level": "not_enforced" }
+            ] }"#,
+        ),
     ];
     let content = document(&entries);
 
-    let (_data, caveats) =
+    let (inner, caveats) =
         deserialize_data(&content).expect("Document with resolving references should decode");
     assert!(caveats.is_empty());
+    let _data = gate(inner);
 }
 
 // Semantic constraints (spec §4). Beyond existence, several constraints
@@ -2831,4 +3356,138 @@ fn a_week_without_an_id_is_rejected() {
         detail.contains("id"),
         "The diagnostics should name the missing field, got {detail:?}"
     );
+}
+
+#[test]
+fn export_incompat_violation_color_round_trips_with_canonical_envelope() {
+    let content = document(&[entry_at(
+        3,
+        false,
+        r#"{ "ExportIncompatViolationColor": { "enabled": false, "color": { "red": 220, "green": 80, "blue": 60 } } }"#,
+    )]);
+
+    let (inner, caveats) = deserialize_data(&content).expect("The document should decode");
+    assert!(caveats.is_empty());
+    let data = gate(inner);
+    let cc = &data.get_inner_data().export_config.colloscope_config;
+    assert!(!cc.incompat_violation_color_enabled);
+    assert_eq!(
+        cc.incompat_violation_color,
+        collomatique_state_colloscopes::export_config::Color {
+            red: 220,
+            green: 80,
+            blue: 60,
+        }
+    );
+
+    let reserialized =
+        serialize_data(data.get_inner_data()).expect("The document should be writable");
+    let value: serde_json::Value = serde_json::from_str(&reserialized).unwrap();
+    let entries = value["entries"].as_array().expect("entries is an array");
+    let color_entry = entries
+        .iter()
+        .find(|e| e["content"].get("ExportIncompatViolationColor").is_some())
+        .expect("ExportIncompatViolationColor block should be present");
+    assert_eq!(color_entry["minimum_spec_version"], serde_json::json!(3));
+    assert_eq!(color_entry["needed_entry"], serde_json::json!(false));
+    assert_eq!(
+        color_entry["content"]["ExportIncompatViolationColor"],
+        serde_json::json!({
+            "enabled": false,
+            "color": { "red": 220, "green": 80, "blue": 60 }
+        })
+    );
+
+    let (decoded_again, caveats_again) =
+        deserialize_data(&reserialized).expect("Reserialized document should decode");
+    assert!(caveats_again.is_empty());
+    assert_eq!(gate(decoded_again), data);
+    assert_eq!(
+        serialize_data(data.get_inner_data()).expect("still writable"),
+        reserialized
+    );
+}
+
+#[test]
+fn export_incompat_violation_color_is_omitted_when_default() {
+    // Absent block decodes to the default and stays omitted on reserialize.
+    let absent = document(&[]);
+    let (inner_absent, caveats_absent) =
+        deserialize_data(&absent).expect("Empty document should decode");
+    assert!(caveats_absent.is_empty());
+    let data_absent = gate(inner_absent);
+    let default_cc = collomatique_state_colloscopes::export_config::ColloscopeConfig::default();
+    assert_eq!(
+        data_absent
+            .get_inner_data()
+            .export_config
+            .colloscope_config
+            .incompat_violation_color_enabled,
+        default_cc.incompat_violation_color_enabled
+    );
+    assert_eq!(
+        data_absent
+            .get_inner_data()
+            .export_config
+            .colloscope_config
+            .incompat_violation_color,
+        default_cc.incompat_violation_color
+    );
+    let reserialized_absent =
+        serialize_data(data_absent.get_inner_data()).expect("Should be writable");
+    let value_absent: serde_json::Value = serde_json::from_str(&reserialized_absent).unwrap();
+    assert!(
+        value_absent["entries"]
+            .as_array()
+            .expect("entries is an array")
+            .iter()
+            .all(|e| e["content"].get("ExportIncompatViolationColor").is_none())
+    );
+
+    // Explicit default block decodes to the same state and is omitted in canonical form.
+    let explicit_default = document(&[entry_at(
+        3,
+        false,
+        r#"{ "ExportIncompatViolationColor": { "enabled": true, "color": { "red": 255, "green": 140, "blue": 105 } } }"#,
+    )]);
+    let (inner_explicit, caveats_explicit) =
+        deserialize_data(&explicit_default).expect("Explicit default block should decode");
+    assert!(caveats_explicit.is_empty());
+    let data_explicit = gate(inner_explicit);
+    assert_eq!(data_explicit, data_absent);
+    let reserialized_explicit =
+        serialize_data(data_explicit.get_inner_data()).expect("Should be writable");
+    let value_explicit: serde_json::Value = serde_json::from_str(&reserialized_explicit).unwrap();
+    assert!(
+        value_explicit["entries"]
+            .as_array()
+            .expect("entries is an array")
+            .iter()
+            .all(|e| e["content"].get("ExportIncompatViolationColor").is_none())
+    );
+}
+
+#[test]
+fn export_incompat_violation_color_rejects_missing_and_unknown_fields() {
+    let missing_field = document(&[entry_at(
+        3,
+        false,
+        r#"{ "ExportIncompatViolationColor": { "enabled": false } }"#,
+    )]);
+    let error = expect_decode_error(&missing_field);
+    let DecodeError::IllformedBlock { block, .. } = error else {
+        panic!("The error should be IllformedBlock, got {error:?}");
+    };
+    assert_eq!(block, "ExportIncompatViolationColor");
+
+    let unknown_field = document(&[entry_at(
+        3,
+        false,
+        r#"{ "ExportIncompatViolationColor": { "enabled": false, "color": { "red": 220, "green": 80, "blue": 60 }, "extra": 1 } }"#,
+    )]);
+    let error = expect_decode_error(&unknown_field);
+    let DecodeError::IllformedBlock { block, .. } = error else {
+        panic!("The error should be IllformedBlock, got {error:?}");
+    };
+    assert_eq!(block, "ExportIncompatViolationColor");
 }

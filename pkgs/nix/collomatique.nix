@@ -14,6 +14,7 @@
     python3,
     python3Packages,
     clippy,
+    rustfmt,
 }:
 rustPlatform.buildRustPackage rec {
     pname = "collomatique";
@@ -43,6 +44,7 @@ rustPlatform.buildRustPackage rec {
         wrapGAppsHook4
         cbc # We need it for tests
         clippy
+        rustfmt
         python3
     ];
 

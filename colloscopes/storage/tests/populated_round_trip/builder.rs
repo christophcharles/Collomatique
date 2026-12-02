@@ -10,10 +10,11 @@ use std::num::NonZeroU32;
 
 use collomatique_state::{AppState, traits::Manager};
 use collomatique_state_colloscopes::{
-    AssignmentOp, BalancingOp, ColloscopeOp, Data, ExportConfigOp, GroupListOp, IncompatOp, NewId,
-    NonEmptyRangeInclusive, Op, PairingOp, PeriodOp, PersonWithContact, SettingsOp, SlotOp,
-    SlotPairingOp, StudentOp, Subject, SubjectInterrogationParameters, SubjectOp,
-    SubjectParameters, SubjectPeriodicity, TeacherOp, TextOrientation, WeekOp, WeekPatternOp,
+    AssignmentOp, BalancingOp, ColloscopeOp, Data, ExportConfigOp, GroupListOp, IncompatLevel,
+    IncompatOp, NewId, NonEmptyRangeInclusive, Op, PairingOp, PeriodOp, PersonWithContact,
+    SettingsOp, SlotOp, SlotPairingOp, StudentOp, Subject, SubjectInterrogationParameters,
+    SubjectOp, SubjectParameters, SubjectPeriodicity, TeacherOp, TextOrientation, WeekOp,
+    WeekPatternOp,
     balancing::BalancingOptions,
     export_config,
     group_lists::{GroupList, GroupListFilling, GroupListParameters, PrefilledGroup},
@@ -537,7 +538,7 @@ pub fn build_rich_data() -> Data {
     );
 
     // An incompatibility with several slots and a week pattern
-    apply(
+    let incompat_latin = apply_new_id!(
         &mut state,
         Op::Incompat(IncompatOp::Add(Incompatibility {
             subject_id: subject_maths,
@@ -548,8 +549,10 @@ pub fn build_rich_data() -> Data {
             ],
             minimum_free_slots: nz(1),
             week_pattern_id: Some(pattern_all),
+            level: IncompatLevel::Hard,
         })),
         "incompat",
+        IncompatId
     );
 
     // Group lists: a prefilled one (mixed named/unnamed groups) and an
@@ -855,6 +858,12 @@ pub fn build_rich_data() -> Data {
                     green: 255,
                     blue: 0,
                 },
+                incompat_violation_color_enabled: false,
+                incompat_violation_color: export_config::Color {
+                    red: 220,
+                    green: 80,
+                    blue: 60,
+                },
                 extra_colors: BTreeMap::from([(
                     "Vacances".to_string(),
                     export_config::Color {
@@ -883,6 +892,76 @@ pub fn build_rich_data() -> Data {
         })),
         "export config",
     );
+
+    // Non-hard incompatibilities and per-student overrides (appended at the
+    // end so earlier entity ids 0..=31 stay untouched).
+    let incompat_soft = apply_new_id!(
+        &mut state,
+        Op::Incompat(IncompatOp::Add(Incompatibility {
+            subject_id: subject_maths,
+            name: "Atelier théâtre".to_string(),
+            slots: vec![incompat_slot(chrono::Weekday::Wed, 14, 0, 60)],
+            minimum_free_slots: nz(1),
+            week_pattern_id: None,
+            level: IncompatLevel::Soft,
+        })),
+        "incompat soft",
+        IncompatId
+    );
+    let _incompat_not_enforced = apply_new_id!(
+        &mut state,
+        Op::Incompat(IncompatOp::Add(Incompatibility {
+            subject_id: subject_maths,
+            name: "Club échecs".to_string(),
+            slots: vec![incompat_slot(chrono::Weekday::Fri, 16, 0, 60)],
+            minimum_free_slots: nz(1),
+            week_pattern_id: None,
+            level: IncompatLevel::NotEnforced,
+        })),
+        "incompat not enforced",
+        IncompatId
+    );
+    for (period, student, incompat, level, desc) in [
+        (
+            period1,
+            student1,
+            incompat_latin,
+            IncompatLevel::Soft,
+            "override p1 student1 latin soft",
+        ),
+        (
+            period1,
+            student2,
+            incompat_soft,
+            IncompatLevel::Hard,
+            "override p1 student2 theatre hard",
+        ),
+        (
+            period1,
+            student3,
+            incompat_latin,
+            IncompatLevel::NotEnforced,
+            "override p1 student3 latin not_enforced",
+        ),
+        (
+            period2,
+            student1,
+            incompat_latin,
+            IncompatLevel::Hard,
+            "override p2 student1 latin explicit hard",
+        ),
+    ] {
+        apply(
+            &mut state,
+            Op::Incompat(IncompatOp::SetOverride(
+                period,
+                student,
+                incompat,
+                Some(level),
+            )),
+            desc,
+        );
+    }
 
     let data = state.get_data().clone();
     check_all_sections_populated(&data);
@@ -969,6 +1048,48 @@ fn check_all_sections_populated(data: &Data) {
     );
 
     assert!(!params.incompats.incompat_map.is_empty());
+    assert!(
+        params
+            .incompats
+            .incompat_map
+            .values()
+            .any(|incompat| incompat.level == IncompatLevel::Hard)
+    );
+    assert!(
+        params
+            .incompats
+            .incompat_map
+            .values()
+            .any(|incompat| incompat.level == IncompatLevel::Soft)
+    );
+    assert!(
+        params
+            .incompats
+            .incompat_map
+            .values()
+            .any(|incompat| incompat.level == IncompatLevel::NotEnforced)
+    );
+    assert!(
+        params
+            .incompats
+            .overrides
+            .values()
+            .any(|&level| level == IncompatLevel::Hard)
+    );
+    assert!(
+        params
+            .incompats
+            .overrides
+            .values()
+            .any(|&level| level == IncompatLevel::Soft)
+    );
+    assert!(
+        params
+            .incompats
+            .overrides
+            .values()
+            .any(|&level| level == IncompatLevel::NotEnforced)
+    );
 
     assert!(
         params
@@ -996,4 +1117,19 @@ fn check_all_sections_populated(data: &Data) {
     assert!(!inner.colloscope.are_group_lists_empty());
 
     assert!(inner.export_config != export_config::ExportConfig::default());
+    let default_colloscope_config = export_config::ColloscopeConfig::default();
+    assert_ne!(
+        inner
+            .export_config
+            .colloscope_config
+            .incompat_violation_color_enabled,
+        default_colloscope_config.incompat_violation_color_enabled
+    );
+    assert_ne!(
+        inner
+            .export_config
+            .colloscope_config
+            .incompat_violation_color,
+        default_colloscope_config.incompat_violation_color
+    );
 }

@@ -33,12 +33,17 @@ retired**: it belonged to a pre-release format, and no valid file contains a blo
 declaring `minimum_spec_version: 1`. Spec numbering for this format effectively
 starts at 2.
 
-Spec 3 adds two blocks, `SubjectWeekPatterns` (§4.17) and
-`SlotExportOrientations` (§4.18), and changes nothing else. Spec-2 files stay valid
-spec-3 files: the blocks are simply absent, which means their default state — no
-subject is restricted by a week pattern, no slot forces a text orientation. A file
-only carries a block when its feature is used (§3, *Canonical form*), so a document
-produced by a spec-3 writer that never uses them is a plain spec-2 document.
+Spec 3 adds five blocks — `SubjectWeekPatterns` (§4.17),
+`SlotExportOrientations` (§4.18), `IncompatLevels` (§4.19),
+`IncompatOverrides` (§4.20), and `ExportIncompatViolationColor` (§4.21) — and
+changes nothing else. Spec-2 files stay valid spec-3 files: the blocks are
+simply absent, which means their default state — no subject is restricted by a
+week pattern, no slot forces a text orientation, every incompatibility is
+strictly enforced (`"hard"`), there are no per-student overrides, and
+incompatibility violation highlighting is enabled with its default color. A
+file only carries a block when its feature is used (§3, *Canonical form*), so a
+document produced by a spec-3 writer that never uses them is a plain spec-2
+document.
 
 ## 2. Envelope
 
@@ -80,19 +85,22 @@ Each element of `entries` is `{minimum_spec_version, needed_entry, content}`, wh
 `content` is an object with **exactly one key** — the block name — whose value is
 the block's payload.
 
-Spec 3 defines eighteen block names (§4):
+Spec 3 defines twenty-one block names (§4):
 
 `GeneralPlanning`, `Subjects`, `Teachers`, `Students`, `Assignments`,
 `WeekPatterns`, `Slots`, `Incompatibilities`, `GroupLists`,
 `GroupListAssociations`, `Pairings`, `SlotPairings`, `Settings`, `Balancing`,
-`Colloscope`, `ExportConfig`, `SubjectWeekPatterns`, `SlotExportOrientations`.
+`Colloscope`, `ExportConfig`, `SubjectWeekPatterns`, `SlotExportOrientations`,
+`IncompatLevels`, `IncompatOverrides`, `ExportIncompatViolationColor`.
 
 Each block name has canonical envelope values, frozen with the name itself: a
 block declaring anything else is invalid. `needed_entry` is `true` for every block
-except `SlotExportOrientations`, which declares `false` (§5).
+except `SlotExportOrientations` and `ExportIncompatViolationColor`, which declare
+`false` (§5).
 `minimum_spec_version` is the spec revision that introduced the block, so it is
-**2** for every block above except the two spec-3 blocks, `SubjectWeekPatterns`
-and `SlotExportOrientations`, which declare **3**.
+**2** for every block above except the five spec-3 blocks, `SubjectWeekPatterns`,
+`SlotExportOrientations`, `IncompatLevels`, `IncompatOverrides` and
+`ExportIncompatViolationColor`, which declare **3**.
 
 Rules for the block list:
 
@@ -505,6 +513,10 @@ unavailable. Payload: keyed collection (by `id`).
 
 Constraints: `subject_id` exists; `week_pattern_id` (when non-null) exists; each
 slot must not cross midnight.
+
+An incompatibility's default enforcement level (when other than `"hard"`) lives in
+`IncompatLevels` (§4.19), and per-student overrides live in `IncompatOverrides`
+(§4.20).
 
 ### 4.9 `GroupLists`
 
@@ -923,6 +935,90 @@ whatever its value, so there is no neutral-content rule here.
 Constraints: `slot_id` exists; at most one row per slot (the keyed-collection
 rule).
 
+### 4.19 `IncompatLevels`
+
+*Introduced by spec 3; its entries declare `minimum_spec_version: 3`.*
+
+Default enforcement level of incompatibilities defined in `Incompatibilities`
+(§4.8). Payload: keyed collection of rows, keyed by `incompat_id`, with a
+**derived key set**: the meaningful keys are exactly the incompatibilities defined
+in §4.8.
+
+**Default:** `[]` — every incompatibility is `"hard"`.
+
+```json
+[
+  { "incompat_id": 9, "level": "soft" },
+  { "incompat_id": 10, "level": "not_enforced" }
+]
+```
+
+`level` is `"hard"`, `"soft"`, or `"not_enforced"`:
+
+- `"hard"` — strict incompatibility: must be respected;
+- `"soft"` — best-effort incompatibility: respected when possible;
+- `"not_enforced"` — disabled: ignored by the solver.
+
+An absent row means `"hard"`. A row whose `level` is `"hard"` encodes the same
+state — valid (provided `incompat_id` exists) but redundant, and omitted in
+canonical form.
+
+Constraints: `incompat_id` exists; at most one row per incompatibility (the
+keyed-collection rule).
+
+### 4.20 `IncompatOverrides`
+
+*Introduced by spec 3; its entries declare `minimum_spec_version: 3`.*
+
+Per-`(period, student, incompat)` enforcement level overrides. Payload: keyed
+collection of rows, keyed by `(period_id, student_id, incompat_id)`.
+
+**Default:** `[]` — no overrides.
+
+```json
+[
+  { "period_id": 1, "student_id": 5, "incompat_id": 9, "level": "not_enforced" }
+]
+```
+
+`level` uses the same encoding as in `IncompatLevels` (§4.19): `"hard"`, `"soft"`,
+or `"not_enforced"`.
+
+An absent row means the student follows the incompatibility's default level
+(§4.19, `"hard"` when absent there). A present row wins verbatim — even when its
+`level` is `"hard"` or matches the incompatibility's default level, so changing
+the default never silently alters an explicit per-student override. The key set
+is free: a row is an override, whatever its value, so there is no neutral-content
+rule here.
+
+Constraints: `period_id`, `student_id`, and `incompat_id` all exist; `student_id`
+is assigned (§4.5) to the incompatibility's subject on `period_id`; at most one
+row per `(period_id, student_id, incompat_id)` triple (the keyed-collection
+rule). The incompatibility's `week_pattern_id` is not checked: an override is
+valid even if the week pattern excludes every week of the period.
+
+### 4.21 `ExportIncompatViolationColor`
+
+*Introduced by spec 3; its entries declare `minimum_spec_version: 3` and
+`needed_entry: false`.*
+
+Highlight color for colloscope cells that violate an incompatibility in the
+spreadsheet export. Payload: a record with two fields, `enabled` (bool) and
+`color` (color, §3). No field references ids; everything is local.
+
+**Default:**
+
+```json
+{
+  "enabled": true,
+  "color": { "red": 255, "green": 140, "blue": 105 }
+}
+```
+
+When the block is absent, violation highlighting is enabled with the default
+color above. In canonical form the block is omitted when both fields equal
+their default values.
+
 ## 5. Forward compatibility
 
 The format evolves by these rules, which a robust reader or writer can rely on:
@@ -957,24 +1053,27 @@ demands the spec level of its *content*, not of the application that wrote it. A
 newer application that never uses a newer feature keeps producing files that older
 readers open cleanly.
 
-The spec-3 block `SubjectWeekPatterns` (§4.17) declares `needed_entry: true`. A
-spec-2 reader must therefore **refuse** a file carrying it rather than skip it: the
-block changes which weeks a subject can be interrogated on, so dropping it would
-silently misread the document.
+The spec-3 blocks `SubjectWeekPatterns` (§4.17), `IncompatLevels` (§4.19), and
+`IncompatOverrides` (§4.20) declare `needed_entry: true`. A spec-2 reader must
+therefore **refuse** a file carrying any of them rather than skip it: they change
+the scheduling constraints (active weeks or incompatibility enforcement), so
+dropping them would silently misread the document.
 
-The spec-3 block `SlotExportOrientations` (§4.18) declares `needed_entry: false`. It
-is pure presentation data, so a spec-2 reader skips it and informs the user;
-rewriting the file drops it, and every slot falls back to its default orientation.
+The spec-3 blocks `SlotExportOrientations` (§4.18) and
+`ExportIncompatViolationColor` (§4.21) declare `needed_entry: false`. They are
+pure presentation data, so a spec-2 reader skips them and informs the user;
+rewriting the file drops them, and every slot falls back to its default
+orientation and violation highlighting to its default color.
 
 ## 6. Complete example
 
 A small, internally consistent document in canonical form: one period of two weeks,
 one subject, one teacher, two students, one week pattern, one slot, one automatic
 group list, and a partially filled colloscope. `Incompatibilities`, `Pairings`,
-`SlotPairings`, `Balancing`, `ExportConfig`, `SubjectWeekPatterns` and
-`SlotExportOrientations` are in their
-default state and therefore omitted — the document uses no spec-3 feature, so a
-spec-2 reader opens it cleanly.
+`SlotPairings`, `Balancing`, `ExportConfig`, `SubjectWeekPatterns`,
+`SlotExportOrientations`, `IncompatLevels`, `IncompatOverrides` and
+`ExportIncompatViolationColor` are in their default state and therefore omitted —
+the document uses no spec-3 feature, so a spec-2 reader opens it cleanly.
 
 ```json
 {

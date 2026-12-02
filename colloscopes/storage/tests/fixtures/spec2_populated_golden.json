@@ -412,6 +412,34 @@
             ],
             "minimum_free_slots": 1,
             "week_pattern_id": 22
+          },
+          {
+            "id": 32,
+            "subject_id": 13,
+            "name": "Atelier théâtre",
+            "slots": [
+              {
+                "day": "wednesday",
+                "time": "14:00",
+                "duration_minutes": 60
+              }
+            ],
+            "minimum_free_slots": 1,
+            "week_pattern_id": null
+          },
+          {
+            "id": 33,
+            "subject_id": 13,
+            "name": "Club échecs",
+            "slots": [
+              {
+                "day": "friday",
+                "time": "16:00",
+                "duration_minutes": 60
+              }
+            ],
+            "minimum_free_slots": 1,
+            "week_pattern_id": null
           }
         ]
       }
@@ -770,6 +798,68 @@
             "orientation": "Horizontal"
           }
         ]
+      }
+    },
+    {
+      "minimum_spec_version": 3,
+      "needed_entry": true,
+      "content": {
+        "IncompatLevels": [
+          {
+            "incompat_id": 32,
+            "level": "soft"
+          },
+          {
+            "incompat_id": 33,
+            "level": "not_enforced"
+          }
+        ]
+      }
+    },
+    {
+      "minimum_spec_version": 3,
+      "needed_entry": true,
+      "content": {
+        "IncompatOverrides": [
+          {
+            "period_id": 0,
+            "student_id": 9,
+            "incompat_id": 27,
+            "level": "soft"
+          },
+          {
+            "period_id": 0,
+            "student_id": 10,
+            "incompat_id": 32,
+            "level": "hard"
+          },
+          {
+            "period_id": 0,
+            "student_id": 11,
+            "incompat_id": 27,
+            "level": "not_enforced"
+          },
+          {
+            "period_id": 4,
+            "student_id": 9,
+            "incompat_id": 27,
+            "level": "hard"
+          }
+        ]
+      }
+    },
+    {
+      "minimum_spec_version": 3,
+      "needed_entry": false,
+      "content": {
+        "ExportIncompatViolationColor": {
+          "enabled": false,
+          "color": {
+            "red": 220,
+            "green": 80,
+            "blue": 60
+          }
+        }
       }
     }
   ]

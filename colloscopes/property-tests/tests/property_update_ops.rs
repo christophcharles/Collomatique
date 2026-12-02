@@ -131,7 +131,7 @@ const FAMILIES: [&str; 16] = [
 /// variant the walk renders that is on neither this list nor
 /// [`OPS_UNREACHABLE_FIX_VARIANTS`] fails it too (the vocabulary grew and this
 /// guard has to be told). Names as [`Fix`]'s own `Debug` prints them.
-const FIX_VARIANTS: [&str; 26] = [
+const FIX_VARIANTS: [&str; 27] = [
     "RemoveSubjectPeriodExclusion",
     "RemoveStudentPeriodExclusion",
     "RemovePairingRulePeriodExclusion",
@@ -158,6 +158,7 @@ const FIX_VARIANTS: [&str; 26] = [
     "DeleteSlotPairingRule",
     "ClearColloscopeGroupListRow",
     "RemoveGroupsFromInterrogationCell",
+    "ClearIncompatOverride",
 ];
 
 /// The one repair shape no user-facing op can produce, asserted absent rather
@@ -393,7 +394,7 @@ fn gen_update_op(
         "week_patterns" => UpdateOp::WeekPatterns(gen_week_patterns(rng, &pools, invalid)),
         "slots" => UpdateOp::Slots(gen_slots(rng, inner, &pools, invalid)),
         "incompatibilities" => {
-            UpdateOp::Incompatibilities(gen_incompatibilities(rng, &pools, invalid))
+            UpdateOp::Incompatibilities(gen_incompatibilities(rng, inner, &pools, invalid))
         }
         "pairings" => UpdateOp::Pairings(gen_pairings(rng, &pools, invalid)),
         "slot_pairings" => UpdateOp::SlotPairings(gen_slot_pairings(rng, &pools, invalid)),
@@ -741,23 +742,60 @@ fn gen_slots(
 
 fn gen_incompatibilities(
     rng: &mut ChaCha8Rng,
+    inner: &InnerData,
     pools: &Pools,
     invalid: bool,
 ) -> IncompatibilitiesUpdateOp {
     if invalid {
-        return if rng.random_bool(0.5) {
-            IncompatibilitiesUpdateOp::DeleteIncompat(unsafe { IncompatId::new(dangling(rng)) })
-        } else {
-            let ghost = unsafe { SubjectId::new(dangling(rng)) };
-            IncompatibilitiesUpdateOp::AddNewIncompat(synth::incompatibility(
-                rng,
-                ghost,
-                &pools.week_pattern_ids,
-            ))
+        return match rng.random_range(0..4) {
+            0 => {
+                IncompatibilitiesUpdateOp::DeleteIncompat(unsafe { IncompatId::new(dangling(rng)) })
+            }
+            1 => {
+                let ghost = unsafe { SubjectId::new(dangling(rng)) };
+                IncompatibilitiesUpdateOp::AddNewIncompat(synth::incompatibility(
+                    rng,
+                    ghost,
+                    &pools.week_pattern_ids,
+                ))
+            }
+            2 => IncompatibilitiesUpdateOp::SetStudentLevel(
+                some_period(rng, pools),
+                unsafe { StudentId::new(dangling(rng)) },
+                unsafe { IncompatId::new(dangling(rng)) },
+                Some(synth::incompat_level(rng)),
+            ),
+            _ => {
+                let period_id = if !pools.period_ids.is_empty() && rng.random_bool(0.5) {
+                    pools.period_ids[0]
+                } else {
+                    unsafe { PeriodId::new(dangling(rng)) }
+                };
+                IncompatibilitiesUpdateOp::DuplicatePreviousPeriodOverrides(period_id)
+            }
         };
     }
 
     let n = pools.incompat_ids.len();
+    let valid_triples: Vec<(PeriodId, StudentId, IncompatId)> = inner
+        .params
+        .incompats
+        .incompat_map
+        .iter()
+        .flat_map(|(incompat_id, incompat)| {
+            inner
+                .params
+                .assignments
+                .iter()
+                .filter(move |(_, subject_id, _)| *subject_id == incompat.subject_id)
+                .flat_map(move |(period_id, _, students)| {
+                    students
+                        .iter()
+                        .map(move |&student_id| (period_id, student_id, incompat_id))
+                })
+        })
+        .collect();
+
     let add_w = if pools.subject_ids.is_empty() {
         0
     } else if n < 3 {
@@ -771,15 +809,17 @@ fn gen_incompatibilities(
         0
     };
     let remove_w = if n > 0 { 2 } else { 0 };
+    let override_w = if !valid_triples.is_empty() { 4 } else { 0 };
+    let dup_w = if pools.period_ids.len() >= 2 { 2 } else { 0 };
 
-    if add_w + update_w + remove_w == 0 {
-        // No subject to hang an incompatibility on and none to remove.
+    if add_w + update_w + remove_w + override_w + dup_w == 0 {
+        // No subject to hang an incompatibility on, none to remove, and no period to duplicate.
         return IncompatibilitiesUpdateOp::DeleteIncompat(unsafe {
             IncompatId::new(dangling(rng))
         });
     }
 
-    match weighted(rng, &[add_w, update_w, remove_w]) {
+    match weighted(rng, &[add_w, update_w, remove_w, override_w, dup_w]) {
         0 => {
             let subject_id = pick(rng, &pools.subject_ids);
             IncompatibilitiesUpdateOp::AddNewIncompat(synth::incompatibility(
@@ -796,7 +836,20 @@ fn gen_incompatibilities(
                 synth::incompatibility(rng, subject_id, &pools.week_pattern_ids),
             )
         }
-        _ => IncompatibilitiesUpdateOp::DeleteIncompat(pick(rng, &pools.incompat_ids)),
+        2 => IncompatibilitiesUpdateOp::DeleteIncompat(pick(rng, &pools.incompat_ids)),
+        3 => {
+            let (period_id, student_id, incompat_id) = pick(rng, &valid_triples);
+            let level = if rng.random_bool(0.75) {
+                Some(synth::incompat_level(rng))
+            } else {
+                None
+            };
+            IncompatibilitiesUpdateOp::SetStudentLevel(period_id, student_id, incompat_id, level)
+        }
+        _ => IncompatibilitiesUpdateOp::DuplicatePreviousPeriodOverrides(pick(
+            rng,
+            &pools.period_ids[1..],
+        )),
     }
 }
 

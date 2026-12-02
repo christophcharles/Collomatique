@@ -40,6 +40,11 @@ pub enum ExtraVarName {
         incompat_slot_index: usize,
         week: GlobalWeek,
     },
+    IncompatExcess {
+        student: StudentId,
+        incompat: IncompatId,
+        week: GlobalWeek,
+    },
     StudentHasInterrogationIn {
         student: StudentId,
         subject: SubjectId,

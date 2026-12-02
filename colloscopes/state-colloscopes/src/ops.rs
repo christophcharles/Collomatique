@@ -211,6 +211,14 @@ pub enum IncompatOp {
     Remove(IncompatId),
     /// Update an incompatibility
     Update(IncompatId, incompats::Incompatibility),
+    /// Set or clear a per-student override for an incompatibility on a period.
+    /// `None` removes the override entry.
+    SetOverride(
+        PeriodId,
+        StudentId,
+        IncompatId,
+        Option<incompats::IncompatLevel>,
+    ),
 }
 
 /// Group list operation enumeration
@@ -628,6 +636,14 @@ pub enum AnnotatedIncompatOp {
     Remove(IncompatId),
     /// Update an existing incompat
     Update(IncompatId, incompats::Incompatibility),
+    /// Set or clear a per-student override for an incompatibility on a period.
+    /// `None` removes the override entry.
+    SetOverride(
+        PeriodId,
+        StudentId,
+        IncompatId,
+        Option<incompats::IncompatLevel>,
+    ),
 }
 
 /// Group list operation enumeration
@@ -1049,6 +1065,10 @@ impl AnnotatedIncompatOp {
             IncompatOp::Update(incompat_id, incompat) => {
                 (AnnotatedIncompatOp::Update(incompat_id, incompat), None)
             }
+            IncompatOp::SetOverride(period_id, student_id, incompat_id, level) => (
+                AnnotatedIncompatOp::SetOverride(period_id, student_id, incompat_id, level),
+                None,
+            ),
         }
     }
 }

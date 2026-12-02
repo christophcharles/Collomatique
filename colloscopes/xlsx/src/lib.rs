@@ -23,7 +23,7 @@ pub enum PageOrientation {
     Landscape,
 }
 
-#[derive(Debug)]
+#[derive(Debug, PartialEq, Eq)]
 pub struct Color {
     red: u8,
     green: u8,
@@ -78,6 +78,7 @@ pub struct ColloscopeConfig {
     pub display_annotations: bool,
     pub no_interrogation_color: Color,
     pub annotation_color: Option<Color>,
+    pub incompat_violation_color: Option<Color>,
     pub extra_colors: BTreeMap<String, Color>,
 }
 

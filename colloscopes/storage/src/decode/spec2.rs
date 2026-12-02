@@ -32,8 +32,8 @@ use crate::json::{CURRENT_SPEC_VERSION, RawEntry, Version};
 use collomatique_state_colloscopes as mem;
 use mem::ids::Id;
 use mem::{
-    GroupListId, InnerData, PairingRuleId, PeriodId, SlotId, SlotPairingRuleId, StudentId,
-    SubjectId, TeacherId, WeekId, WeekPatternId,
+    GroupListId, IncompatId, InnerData, PairingRuleId, PeriodId, SlotId, SlotPairingRuleId,
+    StudentId, SubjectId, TeacherId, WeekId, WeekPatternId,
 };
 
 pub fn decode(
@@ -85,6 +85,11 @@ impl format::Blocks {
             Block::SubjectWeekPatterns(b) => store_block(&mut self.subject_week_patterns, b, name),
             Block::SlotExportOrientations(b) => {
                 store_block(&mut self.slot_export_orientations, b, name)
+            }
+            Block::IncompatLevels(b) => store_block(&mut self.incompat_levels, b, name),
+            Block::IncompatOverrides(b) => store_block(&mut self.incompat_overrides, b, name),
+            Block::ExportIncompatViolationColor(b) => {
+                store_block(&mut self.export_incompat_violation_color, b, name)
             }
         }
     }
@@ -337,10 +342,18 @@ fn reconstruct(blocks: Blocks) -> Result<InnerData, DecodeError> {
         blocks.slot_export_orientations.unwrap_or_default(),
         &slots,
     )?;
-    let incompats = reconstruct_incompats(
+    let mut incompats = reconstruct_incompats(
         blocks.incompatibilities.unwrap_or_default(),
         &subjects,
         &week_patterns,
+    )?;
+    reconstruct_incompat_levels(blocks.incompat_levels.unwrap_or_default(), &mut incompats)?;
+    reconstruct_incompat_overrides(
+        blocks.incompat_overrides.unwrap_or_default(),
+        &mut incompats,
+        &periods,
+        &students,
+        &assignments,
     )?;
     let group_lists = reconstruct_group_lists(
         blocks.group_lists.unwrap_or_default(),
@@ -374,7 +387,10 @@ fn reconstruct(blocks: Blocks) -> Result<InnerData, DecodeError> {
     };
 
     let colloscope = reconstruct_colloscope(blocks.colloscope.unwrap_or_default(), &params)?;
-    let export_config = reconstruct_export_config(blocks.export_config.unwrap_or_default());
+    let export_config = reconstruct_export_config(
+        blocks.export_config.unwrap_or_default(),
+        blocks.export_incompat_violation_color.unwrap_or_default(),
+    );
 
     Ok(InnerData {
         params,
@@ -928,13 +944,109 @@ fn reconstruct_incompats(
                 slots,
                 minimum_free_slots: row.minimum_free_slots,
                 week_pattern_id: row.week_pattern_id.map(id),
+                level: mem::IncompatLevel::Hard,
             },
         );
     }
 
     Ok(mem::incompats::Incompats {
         incompat_map: incompat_map.into(),
+        overrides: Default::default(),
     })
+}
+
+fn incompat_level(level: format::incompat_levels::IncompatLevel) -> mem::IncompatLevel {
+    match level {
+        format::incompat_levels::IncompatLevel::Hard => mem::IncompatLevel::Hard,
+        format::incompat_levels::IncompatLevel::Soft => mem::IncompatLevel::Soft,
+        format::incompat_levels::IncompatLevel::NotEnforced => mem::IncompatLevel::NotEnforced,
+    }
+}
+
+fn reconstruct_incompat_levels(
+    block: format::incompat_levels::IncompatLevels,
+    incompats: &mut mem::incompats::Incompats,
+) -> Result<(), DecodeError> {
+    for row in block.into_inner() {
+        let Some(incompat) = incompats
+            .incompat_map
+            .get_mut(&id::<IncompatId>(row.incompat_id))
+        else {
+            return Err(DecodeError::DanglingReference {
+                block: BlockName::IncompatLevels.as_str(),
+                row: RowKey::Id(row.incompat_id),
+                referenced: IdKind::Incompat,
+                id: row.incompat_id,
+            });
+        };
+        incompat.level = incompat_level(row.level);
+    }
+
+    Ok(())
+}
+
+fn reconstruct_incompat_overrides(
+    block: format::incompat_overrides::IncompatOverrides,
+    incompats: &mut mem::incompats::Incompats,
+    periods: &mem::periods::Periods,
+    students: &mem::students::Students,
+    assignments: &mem::assignments::Assignments,
+) -> Result<(), DecodeError> {
+    let mut overrides = BTreeMap::new();
+    for row in block.into_inner() {
+        let row_key = RowKey::PeriodStudentIncompat {
+            period_id: row.period_id,
+            student_id: row.student_id,
+            incompat_id: row.incompat_id,
+        };
+        let period_id = id::<PeriodId>(row.period_id);
+        if periods.find_period_position(period_id).is_none() {
+            return Err(DecodeError::DanglingReference {
+                block: BlockName::IncompatOverrides.as_str(),
+                row: row_key,
+                referenced: IdKind::Period,
+                id: row.period_id,
+            });
+        }
+        let student_id = id::<StudentId>(row.student_id);
+        if students.student_map.get(&student_id).is_none() {
+            return Err(DecodeError::DanglingReference {
+                block: BlockName::IncompatOverrides.as_str(),
+                row: row_key,
+                referenced: IdKind::Student,
+                id: row.student_id,
+            });
+        }
+        let incompat_id = id::<IncompatId>(row.incompat_id);
+        let Some(incompat) = incompats.incompat_map.get(&incompat_id) else {
+            return Err(DecodeError::DanglingReference {
+                block: BlockName::IncompatOverrides.as_str(),
+                row: row_key,
+                referenced: IdKind::Incompat,
+                id: row.incompat_id,
+            });
+        };
+        // §4.20: the student must be assigned to the incompatibility's
+        // subject on the period. Deliberately not coupled to the
+        // incompatibility's week pattern.
+        if !assignments
+            .students(period_id, incompat.subject_id)
+            .is_some_and(|s| s.contains(&student_id))
+        {
+            return Err(DecodeError::IncompatOverrideStudentNotAssigned {
+                period_id: row.period_id,
+                student_id: row.student_id,
+                incompat_id: row.incompat_id,
+            });
+        }
+        overrides.insert(
+            (period_id, student_id, incompat_id),
+            incompat_level(row.level),
+        );
+    }
+
+    incompats.overrides = overrides.into();
+    Ok(())
 }
 
 fn reconstruct_group_lists(
@@ -1445,6 +1557,7 @@ fn per_student_groups_config(
 
 fn reconstruct_export_config(
     block: format::export_config::ExportConfig,
+    incompat_violation_color: format::export_incompat_violation_color::ExportIncompatViolationColor,
 ) -> mem::export_config::ExportConfig {
     mem::export_config::ExportConfig {
         global: mem::export_config::GlobalConfig {
@@ -1471,6 +1584,8 @@ fn reconstruct_export_config(
             no_interrogation_color: color(block.colloscope_config.no_interrogation_color),
             annotation_color_enabled: block.colloscope_config.annotation_color_enabled,
             annotation_color: color(block.colloscope_config.annotation_color),
+            incompat_violation_color_enabled: incompat_violation_color.enabled,
+            incompat_violation_color: color(incompat_violation_color.color),
             extra_colors: block
                 .colloscope_config
                 .extra_colors

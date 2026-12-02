@@ -67,6 +67,10 @@ impl From<&export_config::ExportConfig> for crate::Config {
                         cc.annotation_color_enabled,
                         (&cc.annotation_color).into(),
                     ),
+                    incompat_violation_color: optional(
+                        cc.incompat_violation_color_enabled,
+                        (&cc.incompat_violation_color).into(),
+                    ),
                     extra_colors: cc
                         .extra_colors
                         .iter()
@@ -103,5 +107,58 @@ impl From<&export_config::ExportConfig> for crate::Config {
                 None
             },
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn default_config_enables_incompat_violation_color() {
+        let ec = export_config::ExportConfig::default();
+        let config = crate::Config::from(&ec);
+        let cc = config
+            .colloscope
+            .expect("colloscope sheet is enabled by default");
+        assert_eq!(
+            cc.incompat_violation_color,
+            Some(crate::Color::new(255, 140, 105))
+        );
+    }
+
+    #[test]
+    fn disabled_incompat_violation_color_maps_to_none() {
+        let mut ec = export_config::ExportConfig::default();
+        ec.colloscope_config.incompat_violation_color_enabled = false;
+        ec.colloscope_config.incompat_violation_color = export_config::Color {
+            red: 220,
+            green: 80,
+            blue: 60,
+        };
+        let config = crate::Config::from(&ec);
+        let cc = config
+            .colloscope
+            .expect("colloscope sheet is enabled by default");
+        assert_eq!(cc.incompat_violation_color, None);
+    }
+
+    #[test]
+    fn custom_incompat_violation_color_is_forwarded_when_enabled() {
+        let mut ec = export_config::ExportConfig::default();
+        ec.colloscope_config.incompat_violation_color_enabled = true;
+        ec.colloscope_config.incompat_violation_color = export_config::Color {
+            red: 220,
+            green: 80,
+            blue: 60,
+        };
+        let config = crate::Config::from(&ec);
+        let cc = config
+            .colloscope
+            .expect("colloscope sheet is enabled by default");
+        assert_eq!(
+            cc.incompat_violation_color,
+            Some(crate::Color::new(220, 80, 60))
+        );
     }
 }

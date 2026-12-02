@@ -187,6 +187,7 @@ class ColloscopeSettings:
     display_annotations: bool
     no_interrogation_color: str
     annotation_color: str | None
+    incompat_violation_color: str | None
     extra_colors: dict
     slot_orientations: dict         # SlotId -> TextOrientation, forced only
 
@@ -237,6 +238,9 @@ def colloscope_settings(config):
         annotation_color=optional(
             config.annotation_color_enabled,
             color_hex(config.annotation_color)),
+        incompat_violation_color=optional(
+            config.incompat_violation_color_enabled,
+            color_hex(config.incompat_violation_color)),
         extra_colors={text: color_hex(color)
                       for text, color in config.extra_colors.items()},
         # The keys may be handles or ids; the builder looks them up by id.
@@ -680,10 +684,14 @@ def build_colloscope_sheet(worksheet, formats, doc, global_settings, settings):
                          if group_list is not None else None)
                 for index, week in enumerate(entry.weeks):
                     left, right = side_borders(index, len(entry.weeks))
+                    cell_background = (
+                        settings.incompat_violation_color
+                        if (settings.incompat_violation_color is not None
+                            and bool(doc.incompat_violations(slot, week)))
+                        else week_background(settings, week, row_background)
+                    )
                     fmt = fmt_week_cell(formats, top, bottom, left, right,
-                                        week_background(settings, week,
-                                                        row_background),
-                                        vertical)
+                                        cell_background, vertical)
                     worksheet.write(row, entry.col_start + index,
                                     interrogation_text(doc, slot, week, names),
                                     fmt)

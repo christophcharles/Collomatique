@@ -1,4 +1,5 @@
 use std::collections::BTreeMap;
+use std::num::NonZeroU32;
 
 use gtk::prelude::{BoxExt, ButtonExt, OrientableExt, WidgetExt};
 use relm4::FactorySender;
@@ -66,6 +67,7 @@ impl Entry {
             week_pattern_name,
             slots: incompat.slots.clone(),
             minimum_free_slots: incompat.minimum_free_slots,
+            level: incompat.level,
         }
     }
 }
@@ -195,7 +197,8 @@ pub struct IncompatData {
     pub incompat_name: String,
     pub week_pattern_name: String,
     pub slots: Vec<collomatique_time::SlotWithDuration>,
-    pub minimum_free_slots: std::num::NonZeroU32,
+    pub minimum_free_slots: NonZeroU32,
+    pub level: collomatique_state_colloscopes::IncompatLevel,
 }
 
 #[derive(Debug)]
@@ -217,13 +220,27 @@ pub enum IncompatOutput {
     EditIncompat(collomatique_state_colloscopes::IncompatId),
 }
 
+fn format_extra(
+    minimum_free_slots: NonZeroU32,
+    level: collomatique_state_colloscopes::IncompatLevel,
+) -> String {
+    let base = if minimum_free_slots.get() == 1 {
+        "1 créneau libre".to_string()
+    } else {
+        format!("{minimum_free_slots} créneaux libres")
+    };
+    match level {
+        collomatique_state_colloscopes::IncompatLevel::Hard => base,
+        collomatique_state_colloscopes::IncompatLevel::Soft => format!("{base}, souple"),
+        collomatique_state_colloscopes::IncompatLevel::NotEnforced => {
+            format!("{base}, non appliquée")
+        }
+    }
+}
+
 impl Incompat {
     fn generate_extra(&self) -> String {
-        if self.data.minimum_free_slots.get() == 1 {
-            "1 créneau libre".into()
-        } else {
-            format!("{} créneaux libres", self.data.minimum_free_slots)
-        }
+        format_extra(self.data.minimum_free_slots, self.data.level)
     }
 
     fn generate_slots(&self) -> String {
@@ -362,5 +379,42 @@ impl FactoryComponent for Incompat {
                     .unwrap();
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use collomatique_state_colloscopes::IncompatLevel;
+
+    #[test]
+    fn format_extra_singular_all_levels() {
+        let one = NonZeroU32::new(1).unwrap();
+        assert_eq!(format_extra(one, IncompatLevel::Hard), "1 créneau libre");
+        assert_eq!(
+            format_extra(one, IncompatLevel::Soft),
+            "1 créneau libre, souple"
+        );
+        assert_eq!(
+            format_extra(one, IncompatLevel::NotEnforced),
+            "1 créneau libre, non appliquée"
+        );
+    }
+
+    #[test]
+    fn format_extra_plural_all_levels() {
+        let three = NonZeroU32::new(3).unwrap();
+        assert_eq!(
+            format_extra(three, IncompatLevel::Hard),
+            "3 créneaux libres"
+        );
+        assert_eq!(
+            format_extra(three, IncompatLevel::Soft),
+            "3 créneaux libres, souple"
+        );
+        assert_eq!(
+            format_extra(three, IncompatLevel::NotEnforced),
+            "3 créneaux libres, non appliquée"
+        );
     }
 }

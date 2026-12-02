@@ -20,7 +20,7 @@ use mem::ids::Id;
 
 use std::collections::BTreeSet;
 
-/// Builds the eighteen format blocks of the document — the exact values
+/// Builds the twenty-one format blocks of the document — the exact values
 /// [encode] writes, which is what makes a check on them faithful
 fn build_blocks(inner: &InnerData) -> format::Blocks {
     let params = &inner.params;
@@ -43,6 +43,11 @@ fn build_blocks(inner: &InnerData) -> format::Blocks {
         export_config: Some(build_export_config(&inner.export_config)),
         subject_week_patterns: Some(build_subject_week_patterns(params)),
         slot_export_orientations: Some(build_slot_export_orientations(params)),
+        incompat_levels: Some(build_incompat_levels(params)),
+        incompat_overrides: Some(build_incompat_overrides(params)),
+        export_incompat_violation_color: Some(build_export_incompat_violation_color(
+            &inner.export_config,
+        )),
     }
 }
 
@@ -102,6 +107,17 @@ pub fn encode(inner: &InnerData) -> Result<Spec2Document, EncodeError> {
         &mut entries,
         blocks.slot_export_orientations,
         Block::SlotExportOrientations,
+    );
+    push(&mut entries, blocks.incompat_levels, Block::IncompatLevels);
+    push(
+        &mut entries,
+        blocks.incompat_overrides,
+        Block::IncompatOverrides,
+    );
+    push(
+        &mut entries,
+        blocks.export_incompat_violation_color,
+        Block::ExportIncompatViolationColor,
     );
 
     Ok(Spec2Document {
@@ -554,6 +570,57 @@ fn build_slot_export_orientations(
     keyed(rows)
 }
 
+fn incompat_level(level: mem::IncompatLevel) -> format::incompat_levels::IncompatLevel {
+    match level {
+        mem::IncompatLevel::Hard => format::incompat_levels::IncompatLevel::Hard,
+        mem::IncompatLevel::Soft => format::incompat_levels::IncompatLevel::Soft,
+        mem::IncompatLevel::NotEnforced => format::incompat_levels::IncompatLevel::NotEnforced,
+    }
+}
+
+fn build_incompat_levels(
+    params: &mem::colloscope_params::Parameters,
+) -> format::incompat_levels::IncompatLevels {
+    // Derived key set: `"hard"` is the neutral state (omitted in canonical
+    // form). The table iterates in ascending id order, which is the canonical
+    // order of an unordered collection.
+    let rows: Vec<_> = params
+        .incompats
+        .incompat_map
+        .iter()
+        .filter(|(_incompat_id, incompat)| incompat.level != mem::IncompatLevel::Hard)
+        .map(
+            |(incompat_id, incompat)| format::incompat_levels::IncompatLevelEntry {
+                incompat_id: incompat_id.inner(),
+                level: incompat_level(incompat.level),
+            },
+        )
+        .collect();
+    keyed(rows)
+}
+
+fn build_incompat_overrides(
+    params: &mem::colloscope_params::Parameters,
+) -> format::incompat_overrides::IncompatOverrides {
+    // Free key set: every explicit override is emitted verbatim (including
+    // `"hard"`). The table iterates in ascending `(period_id, student_id,
+    // incompat_id)` order, which is the canonical order.
+    let rows: Vec<_> = params
+        .incompats
+        .overrides
+        .iter()
+        .map(|((period_id, student_id, incompat_id), level)| {
+            format::incompat_overrides::IncompatOverride {
+                period_id: period_id.inner(),
+                student_id: student_id.inner(),
+                incompat_id: incompat_id.inner(),
+                level: incompat_level(*level),
+            }
+        })
+        .collect();
+    keyed(rows)
+}
+
 fn build_pairings(params: &mem::colloscope_params::Parameters) -> format::pairings::Pairings {
     keyed(
         params
@@ -802,5 +869,14 @@ fn build_export_config(
             show_tel: config.per_group_list_config.show_tel,
             center_vertically: config.per_group_list_config.center_vertically,
         },
+    }
+}
+
+fn build_export_incompat_violation_color(
+    config: &mem::export_config::ExportConfig,
+) -> format::export_incompat_violation_color::ExportIncompatViolationColor {
+    format::export_incompat_violation_color::ExportIncompatViolationColor {
+        enabled: config.colloscope_config.incompat_violation_color_enabled,
+        color: color(&config.colloscope_config.incompat_violation_color),
     }
 }

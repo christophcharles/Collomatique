@@ -72,6 +72,12 @@ colloscope_reading = (
         colloscope_config.annotation_color.green,
         colloscope_config.annotation_color.blue,
     ),
+    (
+        colloscope_config.incompat_violation_color_enabled,
+        colloscope_config.incompat_violation_color.red,
+        colloscope_config.incompat_violation_color.green,
+        colloscope_config.incompat_violation_color.blue,
+    ),
 )
 assert colloscope_config.orientation == collomatique.Orientation.PORTRAIT
 assert colloscope_config.orientation is not collomatique.Orientation.LANDSCAPE

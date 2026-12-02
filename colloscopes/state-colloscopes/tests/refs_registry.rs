@@ -12,14 +12,17 @@
 use collomatique_state::{AppState, traits::Manager};
 use collomatique_state_colloscopes::{
     AssignmentOp, BalancingOp, ColloscopeOp, Data, ExportConfigOp, GroupListOp, GroupListRefSite,
-    IncompatOp, NewId, NonEmptyRangeInclusive, Op, PairingOp, PeriodOp, PeriodRefSite, RefVisitor,
-    Reference, SettingsOp, SlotOp, SlotPairingOp, SlotRefSite, StudentOp, StudentRefSite, Subject,
-    SubjectInterrogationParameters, SubjectOp, SubjectParameters, SubjectPeriodicity,
-    SubjectRefSite, TeacherOp, TeacherRefSite, TextOrientation, WeekOp, WeekPatternOp,
-    WeekPatternRefSite, WeekRefSite,
+    IncompatLevel, IncompatOp, IncompatRefSite, NewId, NonEmptyRangeInclusive, Op, PairingOp,
+    PeriodOp, PeriodRefSite, RefVisitor, Reference, SettingsOp, SlotOp, SlotPairingOp, SlotRefSite,
+    StudentOp, StudentRefSite, Subject, SubjectInterrogationParameters, SubjectOp,
+    SubjectParameters, SubjectPeriodicity, SubjectRefSite, TeacherOp, TeacherRefSite,
+    TextOrientation, WeekOp, WeekPatternOp, WeekPatternRefSite, WeekRefSite,
     balancing::BalancingOptions,
     group_lists::{GroupList, GroupListFilling, GroupListParameters, PrefilledGroup},
-    ids::{GroupListId, PeriodId, SlotId, StudentId, SubjectId, TeacherId, WeekId, WeekPatternId},
+    ids::{
+        GroupListId, IncompatId, PeriodId, SlotId, StudentId, SubjectId, TeacherId, WeekId,
+        WeekPatternId,
+    },
     incompats::Incompatibility,
     pairings::{PairingRule, RulePart},
     settings::Limits,
@@ -44,6 +47,7 @@ struct Collect {
     week_pattern: Vec<(WeekPatternId, WeekPatternRefSite)>,
     slot: Vec<(SlotId, SlotRefSite)>,
     group_list: Vec<(GroupListId, GroupListRefSite)>,
+    incompat: Vec<(IncompatId, IncompatRefSite)>,
 }
 
 impl RefVisitor for Collect {
@@ -70,6 +74,9 @@ impl RefVisitor for Collect {
     }
     fn group_list_ref(&mut self, t: GroupListId, s: GroupListRefSite) {
         self.group_list.push((t, s));
+    }
+    fn incompat_ref(&mut self, t: IncompatId, s: IncompatRefSite) {
+        self.incompat.push((t, s));
     }
 }
 
@@ -246,6 +253,7 @@ fn walk_covers_every_site_in_order() {
             slots: vec![],
             minimum_free_slots: NonZeroU32::new(1).unwrap(),
             week_pattern_id: Some(wp),
+            level: IncompatLevel::Hard,
         })),
         NewId::IncompatId,
         "add incompat"
@@ -373,6 +381,17 @@ fn walk_covers_every_site_in_order() {
         "assign st2 to math on p0"
     );
 
+    // Override `incompat` for st2 on p0 → exercises step 13c (`incompats.overrides`).
+    apply_none!(
+        Op::Incompat(IncompatOp::SetOverride(
+            p0,
+            st2,
+            incompat,
+            Some(IncompatLevel::Soft)
+        )),
+        "override incompat for st2 on p0"
+    );
+
     // Associate the automatic group list with Math on p0 (must come before the
     // interrogation so its group number 0 validates against a one-group list).
     apply_none!(
@@ -414,6 +433,18 @@ fn walk_covers_every_site_in_order() {
         period: p0,
         subject: math,
     };
+    let override_period_site = PeriodRefSite::IncompatOverride {
+        student: st2,
+        incompat,
+    };
+    let override_student_site = StudentRefSite::IncompatOverride {
+        period: p0,
+        incompat,
+    };
+    let override_incompat_site = IncompatRefSite::OverrideEntry {
+        period: p0,
+        student: st2,
+    };
     // Row vocabulary: the single non-empty interrogation row is (slot1, w0); it
     // references both a slot and a week, each site carrying the other component.
     // slot2 and week w1 carry no row.
@@ -440,6 +471,8 @@ fn walk_covers_every_site_in_order() {
             (p0, assign_period_site),
             // association mirror
             (p0, assoc_period_site),
+            // incompatibility override mirror
+            (p0, override_period_site),
             // colloscope: rows key on (slot, week), so periods are no longer
             // directly referenced by the colloscope.
         ],
@@ -500,6 +533,8 @@ fn walk_covers_every_site_in_order() {
                     subject: math,
                 },
             ),
+            // incompatibility override mirror (step 13c precedes step 14 colloscope)
+            (st2, override_student_site),
             // colloscope group list
             (st2, StudentRefSite::ColloscopeGroupListStudent(gl_auto)),
         ],
@@ -536,6 +571,8 @@ fn walk_covers_every_site_in_order() {
         ],
     );
 
+    assert_eq!(c.incompat, vec![(incompat, override_incompat_site)]);
+
     // --- Reverse lookups (references_to_*) on the interesting ids ---
     let inner = app.get_data().get_inner_data();
 
@@ -545,6 +582,7 @@ fn walk_covers_every_site_in_order() {
             PeriodRefSite::WeekPeriodFk(w0),
             assign_period_site,
             assoc_period_site,
+            override_period_site,
         ],
     );
     assert_eq!(
@@ -607,6 +645,7 @@ fn walk_covers_every_site_in_order() {
                 period: p0,
                 subject: math,
             },
+            override_student_site,
             StudentRefSite::ColloscopeGroupListStudent(gl_auto),
         ],
     );
@@ -641,6 +680,11 @@ fn walk_covers_every_site_in_order() {
     // The prefilled group list is never *referenced* (its students show up as
     // `GroupListPrefilledStudent` student refs, not group-list refs).
     assert_eq!(inner.references_to_group_list(gl_pre), vec![]);
+
+    assert_eq!(
+        inner.references_to_incompat(incompat),
+        vec![override_incompat_site],
+    );
 
     // --- Edge stream (for_each_reference) consistency with the visitor walk ---
     // The funnel must forward every callback faithfully and preserve cross-kind
@@ -705,6 +749,13 @@ fn walk_covers_every_site_in_order() {
             _ => None,
         })
         .collect();
+    let flat_incompat: Vec<_> = flat
+        .iter()
+        .filter_map(|r| match *r {
+            Reference::Incompat { target, site } => Some((target, site)),
+            _ => None,
+        })
+        .collect();
 
     assert_eq!(flat_period, c.period);
     assert_eq!(flat_week, c.week);
@@ -714,6 +765,7 @@ fn walk_covers_every_site_in_order() {
     assert_eq!(flat_week_pattern, c.week_pattern);
     assert_eq!(flat_slot, c.slot);
     assert_eq!(flat_group_list, c.group_list);
+    assert_eq!(flat_incompat, c.incompat);
 
     assert_eq!(
         flat.len(),
@@ -724,7 +776,8 @@ fn walk_covers_every_site_in_order() {
             + c.student.len()
             + c.week_pattern.len()
             + c.slot.len()
-            + c.group_list.len(),
+            + c.group_list.len()
+            + c.incompat.len(),
         "for_each_reference lost or duplicated an edge across kinds",
     );
 }

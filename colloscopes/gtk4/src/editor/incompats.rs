@@ -207,6 +207,7 @@ impl Component for Incompats {
                     slots: Vec::new(),
                     minimum_free_slots: NonZeroU32::new(1).unwrap(),
                     week_pattern_id: None,
+                    level: collomatique_state_colloscopes::IncompatLevel::Hard,
                 };
                 self.incompat_params_dialog
                     .sender()

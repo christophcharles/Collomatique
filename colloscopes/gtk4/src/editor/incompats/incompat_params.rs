@@ -23,6 +23,7 @@ pub struct Dialog {
     subject_selected: u32,
     minimum_free_slots: u32,
     week_pattern_selected: u32,
+    level: collomatique_state_colloscopes::IncompatLevel,
     slots_data: Vec<collomatique_time::SlotWithDuration>,
     slots: FactoryVecDeque<Slot>,
 }
@@ -39,6 +40,7 @@ pub enum DialogInput {
 
     UpdateIncompatName(String),
     UpdateSelectedSubject(u32),
+    UpdateLevel(collomatique_state_colloscopes::IncompatLevel),
     UpdateSelectedWeekPattern(u32),
     UpdateSelectedMinimumFreeSlots(u32),
     AddSlot,
@@ -75,6 +77,27 @@ impl Dialog {
 
     fn subject_selected_to_id(&self, selected: u32) -> collomatique_state_colloscopes::SubjectId {
         self.ordered_subjects[selected as usize].0
+    }
+
+    fn generate_levels_model() -> gtk::StringList {
+        gtk::StringList::new(&["Stricte", "Souple", "Non appliquée"])
+    }
+
+    fn level_to_selected(level: collomatique_state_colloscopes::IncompatLevel) -> u32 {
+        match level {
+            collomatique_state_colloscopes::IncompatLevel::Hard => 0,
+            collomatique_state_colloscopes::IncompatLevel::Soft => 1,
+            collomatique_state_colloscopes::IncompatLevel::NotEnforced => 2,
+        }
+    }
+
+    fn selected_to_level(selected: u32) -> collomatique_state_colloscopes::IncompatLevel {
+        match selected {
+            0 => collomatique_state_colloscopes::IncompatLevel::Hard,
+            1 => collomatique_state_colloscopes::IncompatLevel::Soft,
+            2 => collomatique_state_colloscopes::IncompatLevel::NotEnforced,
+            _ => panic!("Invalid selection for incompatibility level"),
+        }
     }
 
     fn generate_week_patterns_model(&self) -> gtk::StringList {
@@ -182,6 +205,19 @@ impl SimpleComponent for Dialog {
                                     sender.input(DialogInput::UpdateSelectedSubject(selected));
                                 },
                             },
+                            #[name(level_combo)]
+                            adw::ComboRow {
+                                set_title: "Niveau",
+                                set_model: Some(&Self::generate_levels_model()),
+                                #[track(Self::level_to_selected(model.level) != level_combo.selected())]
+                                set_selected: Self::level_to_selected(model.level),
+                                connect_selected_notify[sender] => move |widget| {
+                                    let selected = widget.selected();
+                                    sender.input(DialogInput::UpdateLevel(
+                                        Self::selected_to_level(selected),
+                                    ));
+                                },
+                            },
                         },
                         adw::PreferencesGroup {
                             set_title: "Périodicité",
@@ -270,6 +306,7 @@ impl SimpleComponent for Dialog {
             ordered_week_patterns: Vec::new(),
             subject_selected: gtk::INVALID_LIST_POSITION,
             week_pattern_selected: 0,
+            level: collomatique_state_colloscopes::IncompatLevel::Hard,
             incompat_name: String::new(),
             minimum_free_slots: 1,
             slots,
@@ -314,6 +351,12 @@ impl SimpleComponent for Dialog {
             }
             DialogInput::UpdateSelectedSubject(subject_selected) => {
                 self.subject_selected = subject_selected;
+            }
+            DialogInput::UpdateLevel(level) => {
+                if self.level == level {
+                    return;
+                }
+                self.level = level;
             }
             DialogInput::UpdateSelectedWeekPattern(week_pattern_selected) => {
                 self.week_pattern_selected = week_pattern_selected;
@@ -379,6 +422,7 @@ impl Dialog {
         self.week_pattern_selected = self.week_pattern_id_to_selected(params.week_pattern_id);
         self.incompat_name = params.name.clone();
         self.minimum_free_slots = params.minimum_free_slots.get();
+        self.level = params.level;
         self.slots_data = params.slots.clone();
     }
 
@@ -412,6 +456,7 @@ impl Dialog {
             minimum_free_slots: NonZeroU32::new(self.minimum_free_slots)
                 .expect("Minimum free slots should be in allowed range"),
             week_pattern_id: self.week_pattern_selected_to_id(self.week_pattern_selected),
+            level: self.level,
         }
     }
 }
@@ -707,5 +752,35 @@ impl Slot {
             chrono::Weekday::Sat => 5,
             chrono::Weekday::Sun => 6,
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use collomatique_state_colloscopes::IncompatLevel;
+
+    #[test]
+    fn level_selection_round_trip() {
+        for (level, expected_idx) in [
+            (IncompatLevel::Hard, 0),
+            (IncompatLevel::Soft, 1),
+            (IncompatLevel::NotEnforced, 2),
+        ] {
+            let idx = Dialog::level_to_selected(level);
+            assert_eq!(idx, expected_idx);
+            assert_eq!(Dialog::selected_to_level(idx), level);
+        }
+    }
+
+    #[test]
+    fn default_level_maps_to_first_entry() {
+        assert_eq!(Dialog::level_to_selected(IncompatLevel::default()), 0);
+    }
+
+    #[test]
+    #[should_panic(expected = "Invalid selection for incompatibility level")]
+    fn invalid_level_selection_panics() {
+        let _ = Dialog::selected_to_level(3);
     }
 }

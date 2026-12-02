@@ -149,6 +149,19 @@ pub fn visit_ids(blocks: &Blocks, f: &mut impl FnMut(u64)) {
             f(row.slot_id);
         }
     }
+    if let Some(block) = &blocks.incompat_levels {
+        for row in block.iter() {
+            f(row.incompat_id);
+        }
+    }
+    if let Some(block) = &blocks.incompat_overrides {
+        for row in block.iter() {
+            f(row.period_id);
+            f(row.student_id);
+            f(row.incompat_id);
+        }
+    }
+    // ExportIncompatViolationColor holds no ids at all.
 }
 
 /// Visits the elements of an id set

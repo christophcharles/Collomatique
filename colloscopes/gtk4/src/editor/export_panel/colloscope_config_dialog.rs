@@ -404,6 +404,8 @@ pub enum DialogInput {
     UpdateNoInterrogationColor(export_config::Color),
     UpdateAnnotationColorEnabled(bool),
     UpdateAnnotationColor(export_config::Color),
+    UpdateIncompatViolationColorEnabled(bool),
+    UpdateIncompatViolationColor(export_config::Color),
     UpdateExtraColorEnabled(usize, bool),
     UpdateExtraColorColor(usize, export_config::Color),
     UpdateSlotOrientation(
@@ -673,6 +675,35 @@ impl SimpleComponent for Dialog {
                                     connect_rgba_notify[sender] => move |widget| {
                                         let rgba = widget.rgba();
                                         sender.input(DialogInput::UpdateAnnotationColor(
+                                            Self::compute_internal_color(&rgba)
+                                        ));
+                                    },
+                                },
+                            },
+
+                            #[name(incompat_violation_color_enabled_switch)]
+                            adw::SwitchRow {
+                                set_title: "Activer la couleur d'incompatibilité",
+                                #[track(model.config.incompat_violation_color_enabled != incompat_violation_color_enabled_switch.is_active())]
+                                set_active: model.config.incompat_violation_color_enabled,
+                                connect_active_notify[sender] => move |widget| {
+                                    sender.input(DialogInput::UpdateIncompatViolationColorEnabled(widget.is_active()));
+                                },
+                            },
+
+                            adw::ActionRow {
+                                set_title: "Couleur d'incompatibilité",
+                                add_suffix = &gtk::ColorDialogButton {
+                                    set_margin_all: 5,
+                                    #[watch]
+                                    set_rgba: &Self::compute_gtk_color(&model.config.incompat_violation_color),
+                                    set_dialog = &gtk::ColorDialog {
+                                        set_title: "Choisir la couleur d'incompatibilité",
+                                        set_with_alpha: false,
+                                    },
+                                    connect_rgba_notify[sender] => move |widget| {
+                                        let rgba = widget.rgba();
+                                        sender.input(DialogInput::UpdateIncompatViolationColor(
                                             Self::compute_internal_color(&rgba)
                                         ));
                                     },
@@ -948,6 +979,18 @@ impl SimpleComponent for Dialog {
                     return;
                 }
                 self.config.annotation_color = color;
+            }
+            DialogInput::UpdateIncompatViolationColorEnabled(enabled) => {
+                if self.config.incompat_violation_color_enabled == enabled {
+                    return;
+                }
+                self.config.incompat_violation_color_enabled = enabled;
+            }
+            DialogInput::UpdateIncompatViolationColor(color) => {
+                if self.config.incompat_violation_color == color {
+                    return;
+                }
+                self.config.incompat_violation_color = color;
             }
             DialogInput::UpdateExtraColorEnabled(index, enabled) => {
                 let annotation_index = index / 2;

@@ -98,6 +98,8 @@ new_colloscope = collomatique.ExportColloscopeConfigData(
     no_interrogation_color=collomatique.Color(22, 23, 24),
     annotation_color_enabled=True,
     annotation_color=collomatique.Color(25, 26, 27),
+    incompat_violation_color_enabled=True,
+    incompat_violation_color=collomatique.Color(34, 35, 36),
     extra_colors={
         "Vacances": collomatique.Color(28, 29, 30),
         "Examens": collomatique.Color(31, 32, 33),
@@ -106,6 +108,8 @@ assert config.set_colloscope_config(new_colloscope).warnings == []
 assert colloscope_view.to_data() == new_colloscope
 assert colloscope_view.sheet_name == "Colles"
 assert colloscope_view.orientation == collomatique.Orientation.LANDSCAPE
+assert colloscope_view.incompat_violation_color_enabled is True
+assert colloscope_view.incompat_violation_color == collomatique.Color(34, 35, 36)
 assert sorted(colloscope_view.extra_colors) == ["Examens", "Vacances"]
 assert colloscope_view.extra_colors["Vacances"] == collomatique.Color(28, 29, 30)
 # The flag beside it is what the toggle above left, not what the value said —
@@ -188,6 +192,12 @@ for call in (
     lambda: config.set_colloscope_config(
         collomatique.ExportColloscopeConfigData(
             extra_colors={"Vacances": "rouge"})),
+    lambda: config.set_colloscope_config(
+        collomatique.ExportColloscopeConfigData(
+            incompat_violation_color_enabled="oui")),
+    lambda: config.set_colloscope_config(
+        collomatique.ExportColloscopeConfigData(
+            incompat_violation_color="orange")),
     lambda: config.set_all_groups_config(
         collomatique.ExportStudentGroupsConfigData(sheet_name=3)),
     lambda: config.set_automatic_groups_config(

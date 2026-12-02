@@ -39,7 +39,9 @@ if TYPE_CHECKING:
         Filling,
         GroupList,
         GroupListId,
+        Incompat,
         IncompatId,
+        IncompatLevel,
         Limit,
         Orientation,
         PairingRuleId,
@@ -367,6 +369,21 @@ class SlotData:
     cost: int = 0
 
 
+def _hard_incompat() -> IncompatLevel:
+    """The enforcement level a new `IncompatData` comes with.
+
+    A function rather than a value, because there is no value to write here:
+    `IncompatLevel` is one of the rust classes, and this file is compiled while
+    `collomatique` is still initializing, so nothing of it can be imported at
+    that moment. A `default_factory` runs when a value is built instead, which
+    is long after the module is whole.
+    """
+
+    import collomatique
+
+    return collomatique.IncompatLevel.HARD
+
+
 @dataclass
 class IncompatData:
     """An incompatibility, detached from the document.
@@ -405,6 +422,10 @@ class IncompatData:
     means every week: the incompatibility has no pattern of its own, so only
     the weeks' own flags switch it off. It takes a `WeekPattern` handle or a
     `WeekPatternId`, and `to_data()` fills it with an id.
+
+    `level` is the default enforcement level (`IncompatLevel.HARD`,
+    `IncompatLevel.SOFT`, or `IncompatLevel.NOT_ENFORCED`), defaulting to
+    `IncompatLevel.HARD`.
     """
 
     name: str
@@ -412,6 +433,7 @@ class IncompatData:
     slots: list[TimeSlot] = field(default_factory=list)
     minimum_free_slots: int = 1
     week_pattern: WeekPattern | WeekPatternId | None = None
+    level: IncompatLevel = field(default_factory=_hard_incompat)
 
 
 def _sixteen_unnamed() -> list[str | None]:
@@ -799,6 +821,20 @@ def _annotation_color() -> Color:
     return collomatique.Color(255, 255, 0)
 
 
+def _incompat_violation_color() -> Color:
+    """The incompatibility-violation highlight color a new
+    `ExportColloscopeConfigData` comes with.
+
+    The same shape as `_white`, for the same reason: `Color` is one of the
+    rust classes, and this file is compiled while `collomatique` is still
+    initializing.
+    """
+
+    import collomatique
+
+    return collomatique.Color(255, 140, 105)
+
+
 @dataclass
 class ExportColloscopeConfigData:
     """The settings of the colloscope sheet, detached.
@@ -823,7 +859,9 @@ class ExportColloscopeConfigData:
     `display_week_dates` and `display_annotations` say whether the week dates
     and the weeks' annotations are written. `no_interrogation_color` is the
     paint of a cell that holds no interrogation, `annotation_color_enabled`
-    and `annotation_color` the tint of the annotation cells.
+    and `annotation_color` the tint of the annotation cells, and
+    `incompat_violation_color_enabled` and `incompat_violation_color` the
+    highlight of cells that violate an incompatibility.
 
     `extra_colors` is the map of extra cell colors, keyed by the label that
     names them — a plain dict, because a value is written as well as read:
@@ -851,6 +889,8 @@ class ExportColloscopeConfigData:
     no_interrogation_color: Color = field(default_factory=_no_interrogation_color)
     annotation_color_enabled: bool = True
     annotation_color: Color = field(default_factory=_annotation_color)
+    incompat_violation_color_enabled: bool = True
+    incompat_violation_color: Color = field(default_factory=_incompat_violation_color)
     extra_colors: dict[str, Color] = field(default_factory=dict)
     slot_orientations: dict[Slot | SlotId, TextOrientation] = field(default_factory=dict)
 
@@ -1079,7 +1119,7 @@ class DocumentData:
         tree = doc.snapshot()   # DocumentData
 
     The tree mirrors the document section by section: `params` in the first
-    eighteen fields, then the colloscope and the export configuration. The
+    nineteen fields, then the colloscope and the export configuration. The
     entity sections are dicts keyed by id, so the order of a section is the
     order of its dict — python has preserved insertion order since 3.7, and
     that is what carries the document's user orders: `subjects` in the order
@@ -1099,7 +1139,8 @@ class DocumentData:
     once in each spelling; that is refused when the tree is used, rather
     than quietly keeping the last entry.
 
-    The two junction tables hold the stored rows only: an absent row is
+    The sparse tables (`assignments`, `incompat_overrides`,
+    `group_list_associations`) hold the stored rows only: an absent row is
     simply not there, exactly as the model stores it.
 
     The coarse door's `doc.replace_all(tree, label)` takes one of these back,
@@ -1120,6 +1161,10 @@ class DocumentData:
     week_patterns: dict[WeekPatternId, WeekPatternData] = field(default_factory=dict)
     slots: dict[SlotId, SlotData] = field(default_factory=dict)
     incompats: dict[IncompatId, IncompatData] = field(default_factory=dict)
+    incompat_overrides: dict[
+        tuple[Period | PeriodId, Student | StudentId, Incompat | IncompatId],
+        IncompatLevel,
+    ] = field(default_factory=dict)
     group_lists: dict[GroupListId, GroupListData] = field(default_factory=dict)
     group_list_associations: dict[tuple[PeriodId, SubjectId], GroupListId] = field(
         default_factory=dict)

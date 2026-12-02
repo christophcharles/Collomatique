@@ -41,6 +41,8 @@ pub struct ColloscopeConfig {
     pub no_interrogation_color: Color,
     pub annotation_color_enabled: bool,
     pub annotation_color: Color,
+    pub incompat_violation_color_enabled: bool,
+    pub incompat_violation_color: Color,
     pub extra_colors: BTreeMap<String, Color>,
 }
 
@@ -123,6 +125,12 @@ impl Default for ColloscopeConfig {
                 red: 255,
                 green: 255,
                 blue: 0,
+            },
+            incompat_violation_color_enabled: true,
+            incompat_violation_color: Color {
+                red: 255,
+                green: 140,
+                blue: 105,
             },
             extra_colors: BTreeMap::new(),
         }
@@ -280,6 +288,12 @@ mod tests {
                     red: 10,
                     green: 11,
                     blue: 12,
+                },
+                incompat_violation_color_enabled: false,
+                incompat_violation_color: Color {
+                    red: 220,
+                    green: 80,
+                    blue: 60,
                 },
                 extra_colors: BTreeMap::from([(
                     "Vacances".to_string(),

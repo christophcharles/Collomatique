@@ -34,7 +34,7 @@ pub use export_config::{
     ExportStudentGroupsConfig,
 };
 pub use group_lists::{GroupList, GroupLists};
-pub use incompats::{Incompat, Incompats};
+pub use incompats::{Incompat, IncompatViolation, Incompats};
 pub use pairings::{PairingRule, PairingRuleSide, Pairings};
 pub use periods::{Period, Periods};
 pub use settings::{Limits, Settings};
@@ -79,6 +79,7 @@ pub fn register(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_class::<GroupList>()?;
     m.add_class::<Incompats>()?;
     m.add_class::<Incompat>()?;
+    m.add_class::<IncompatViolation>()?;
     m.add_class::<Pairings>()?;
     m.add_class::<PairingRule>()?;
     m.add_class::<PairingRuleSide>()?;

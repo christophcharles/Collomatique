@@ -55,8 +55,8 @@
 //!    acting; otherwise it destroys a perfectly valid reference. The criterion:
 //!    an arm needs an explicit identity test **exactly when the target id does
 //!    not appear in the op its fix translates to**. `SetRow`, `SetSubject`,
-//!    `SetStudent`, `SetSlotOrientation`, `SetInterrogation`, `SetGroupList`
-//!    and `AssignToSubject`
+//!    `SetStudent`, `SetSlotOrientation`, `SetOverride`, `SetInterrogation`,
+//!    `SetGroupList` and `AssignToSubject`
 //!    carry the target inside the op *when the target is the coordinate the op
 //!    names* — and only then: a wrong target is then not expressible and a
 //!    plain lookup is the whole test. `Remove(row)` and `Update(row, rebuilt)`
@@ -124,8 +124,8 @@ use crate::ops::{
 };
 use crate::pairings::PairingRule;
 use crate::refs::{
-    GroupListRefSite, PeriodRefSite, Reference, SlotRefSite, StudentRefSite, SubjectRefSite,
-    TeacherRefSite, WeekPatternRefSite, WeekRefSite,
+    GroupListRefSite, IncompatRefSite, PeriodRefSite, Reference, SlotRefSite, StudentRefSite,
+    SubjectRefSite, TeacherRefSite, WeekPatternRefSite, WeekRefSite,
 };
 use crate::slot_pairings::SlotPairingRule;
 use crate::slots::Slot;
@@ -286,6 +286,12 @@ pub enum Fix {
         groups: BTreeSet<u32>,
         rebuilt: BTreeSet<u32>,
     },
+    /// A per-student incompatibility override on a period is cleared.
+    ClearIncompatOverride {
+        period: PeriodId,
+        student: StudentId,
+        incompat: IncompatId,
+    },
 }
 
 /// Pure translation, one arm per variant: no state is read, so the same [Fix]
@@ -380,6 +386,11 @@ impl FixOp for Fix {
                 rebuilt,
                 ..
             } => AnnotatedColloscopeOp::SetInterrogation(*slot, *week, rebuilt.clone()).into(),
+            Fix::ClearIncompatOverride {
+                period,
+                student,
+                incompat,
+            } => AnnotatedIncompatOp::SetOverride(*period, *student, *incompat, None).into(),
         }
     }
 }
@@ -410,7 +421,34 @@ impl Data {
             Reference::WeekPattern { target, site } => self.fix_week_pattern_ref(target, site),
             Reference::Slot { target, site } => self.fix_slot_ref(target, site),
             Reference::GroupList { target, site } => self.fix_group_list_ref(target, site),
+            Reference::Incompat { target, site } => self.fix_incompat_ref(target, site),
         }
+    }
+
+    /// Shared presence check for every invariant that clears an incompatibility
+    /// override: the op names all three key components `(period, student,
+    /// incompat)`, so the entry's presence at that exact key is the whole test
+    /// (module docs, rule 4).
+    fn fix_incompat_override(
+        &self,
+        period: PeriodId,
+        student: StudentId,
+        incompat: IncompatId,
+    ) -> Option<Fix> {
+        if !self
+            .inner_data
+            .params
+            .incompats
+            .overrides
+            .contains(&(period, student, incompat))
+        {
+            return None;
+        }
+        Some(Fix::ClearIncompatOverride {
+            period,
+            student,
+            incompat,
+        })
     }
 
     /// A week belongs to its period and cannot survive without it; every other
@@ -509,6 +547,9 @@ impl Data {
                 // complain about. Removing it would be destruction the
                 // invariant did not ask for.
                 Some(Fix::UnassignGroupList { period, subject })
+            }
+            PeriodRefSite::IncompatOverride { student, incompat } => {
+                self.fix_incompat_override(period, student, incompat)
             }
         }
     }
@@ -726,6 +767,9 @@ impl Data {
                     rebuilt,
                 })
             }
+            StudentRefSite::IncompatOverride { period, incompat } => {
+                self.fix_incompat_override(period, student, incompat)
+            }
         }
     }
 
@@ -735,7 +779,7 @@ impl Data {
     /// legacy cleaning, which deleted the slot and the incompatibility. No
     /// invariant can break either way: `None` deactivates nothing, so clearing
     /// it can only remove instances of `InterrogationOnInactiveWeek`, and no
-    /// convergence predicate mentions an incompatibility at all.
+    /// convergence predicate mentions an incompatibility's week pattern at all.
     fn fix_week_pattern_ref(
         &self,
         week_pattern: WeekPatternId,
@@ -846,6 +890,14 @@ impl Data {
                     return None;
                 }
                 Some(Fix::ClearColloscopeGroupListRow { group_list })
+            }
+        }
+    }
+
+    fn fix_incompat_ref(&self, incompat: IncompatId, site: IncompatRefSite) -> Option<Fix> {
+        match site {
+            IncompatRefSite::OverrideEntry { period, student } => {
+                self.fix_incompat_override(period, student, incompat)
             }
         }
     }
@@ -1077,6 +1129,11 @@ impl Data {
                     rebuilt,
                 })
             }
+            Convergence::IncompatOverrideStudentNotAssigned {
+                period,
+                student,
+                incompat,
+            } => self.fix_incompat_override(*period, *student, *incompat),
         }
     }
 }
