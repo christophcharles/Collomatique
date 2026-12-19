@@ -51,8 +51,16 @@ temps réel des variables) au profit de **3 panneaux** :
      yeux pendant toute la configuration. Pas d'aperçu temps réel des variables
      (inutilement complexe avec les créations ; la vérification se fait via le
      script généré et une transaction annulable en un `Ctrl+Z`).
-   - **En bas (pleine largeur)** : une **liste ordonnée d'étapes** exécutées
-     ligne par ligne, distinguant visuellement deux sortes de lignes :
+   - **En bas (pleine largeur)** : deux sections empilées utilisant le même
+     composant de **liste ordonnée d'étapes** :
+     - **Avant la boucle** (optionnelle) : étapes exécutées une seule fois avant
+       de parcourir le tableau (sans accès aux colonnes du tableau). Utile pour
+       créer une période par défaut, figer les matières déjà existantes avant
+       d'en créer de nouvelles, ou résoudre des constantes.
+     - **Pour chaque ligne** : étapes exécutées dans `for row in sheet:`, avec
+       accès aux colonnes du tableau et aux variables définies dans *Avant la
+       boucle*.
+     Chaque section distingue visuellement deux sortes de lignes :
      - des **Variables** (nommées, typées `Option<T>` ou `List<T>`, avec chaîne
        de repli `[f1, f2, …]`) ;
      - des **Actions** (sans nom, sans type de sortie, sans chaîne de repli :
@@ -60,10 +68,10 @@ temps réel des variables) au profit de **3 panneaux** :
 3. **Script Python généré** : lecture du script, « Enregistrer le script » et
    « Exécuter ».
 
-Dans le script Python généré, l'exécution se fait en **une seule boucle**
-`for row in sheet:` (les éventuelles valeurs qui ne dépendent d'aucune colonne
-pouvant être calculées une fois avant la boucle). L'ordre des étapes de haut en
-bas correspond exactement à l'ordre d'exécution dans le corps de boucle.
+Dans le script Python généré, l'exécution reflète exactement ces deux sections
+sans remontage implicite (les effets de bord d'une ligne pouvant modifier les
+résultats de `tous les <Type>` ou de `create` sur les lignes suivantes) :
+d'abord les étapes *Avant la boucle*, puis **une seule boucle** `for row in sheet:`.
 
 *(Si un cas très rare nécessite réellement deux boucles sur le fichier — par ex.
 une référence avant de la ligne 1 vers la ligne 8 — l'utilisateur peut éditer le
@@ -92,29 +100,43 @@ pistes suivantes sont **écartées** :
 Le script généré est **autonome** et reçoit son fichier (et d'éventuelles
 surcharges de paramètres de lecture) par la **ligne de commande (`sys.argv`)** :
 
-- **Valeurs par défaut dans le script** : le script embarque comme valeurs par
-  défaut les paramètres de lecture choisis lors de sa création (encodage,
-  séparateur, feuille, ligne d'en-tête…).
-- **En CLI / batch** : passer simplement le chemin du fichier suffit tant que le
-  format correspond à celui d'origine ; on peut aussi surcharger les paramètres
-  de lecture par options CLI (et activer les traces de progression via
-  `-v` / `--verbose`).
-- **Sans fichier fourni** (par ex. si le script est lancé tel quel par
-  « Exécuter un script » sans argument) : le script échoue proprement en
-  indiquant qu'aucun fichier n'a été spécifié.
+- **Convention CLI (`argparse`) du script généré** :
+  - **Positionnel** : `fichier` (obligatoire ; sans argument, le script échoue
+    proprement en indiquant qu'aucun fichier n'a été spécifié).
+  - **Options de lecture** (avec comme valeurs par défaut celles choisies lors
+    de la création du script) :
+    - `--encoding`, `--delimiter`, `--sheet`, `--header-row` / `--no-header` ;
+    - `--rows` : filtrage des lignes avec syntaxe compacte 1-based (ex.
+      `--rows 2-50` ou `--rows 2,5,8-12`). **Jamais** figé par défaut dans le
+      script enregistré (qui traite toujours toutes les lignes par défaut, une
+      sélection de lignes étant spécifique à un fichier donné).
+  - **Autres options** :
+    - `--doc` (optionnel, par défaut `None`, transmis à
+      `clm.default_document(args.doc)` pour le mode batch standalone ; ignoré
+      quand lancé depuis Collomatique qui fournit déjà `current_document()`) ;
+    - `-v` / `--verbose` (traces de progression).
+- **En CLI / batch** :
+  - Depuis Collomatique : transmission d'arguments supplémentaires au script via
+    `--`, ex. `collomatique fichier.collomatique --python-file import.py -- eleves.csv -v`.
+  - En standalone : `python3 import.py eleves.csv --doc fichier.collomatique -v`.
 - **Côté GUI (importation)** : la boîte de dialogue `sheet_params` vit côté GUI
   *avant* le lancement de Python. Le flux d'importation pourra proposer deux
   entrées :
-  1. **Créer un nouveau script d'importation** (l'assistant complet).
+  1. **Créer un nouveau script d'importation** (l'assistant complet). À l'étape
+     3, le bouton **« Exécuter »** lance le script généré exactement comme
+     ci-dessous, en lui passant les arguments CLI issus de l'étape 1 (y compris
+     `--rows` si une plage ou sélection a été choisie).
   2. **Importer avec un script existant** : la GUI ouvre d'abord le sélecteur de
      fichier et `sheet_params` (avec ses défauts habituels : `guess_encoding`,
      `;`, en-tête actif et aperçu live), puis lance le script choisi en lui
      passant le fichier et les paramètres effectivement retenus via `sys.argv`.
 - **Plomberie nécessaire** :
   - Exposer `generic/sheets` dans le module Python `collomatique`.
+  - Faire remonter les paramètres de lecture retenus par `sheet_params` en plus
+    de `Sheet`.
   - Permettre à `run_python_script` (`colloscopes/python-runner` et
-    `AppInitMsg::RunPythonScript`) ainsi qu'à `collomatique --python-file` de
-    transmettre des arguments dans `sys.argv`.
+    `AppInitMsg::RunPythonScript`) ainsi qu'à `collomatique --python-file` (via
+    `--`) de transmettre des arguments dans `sys.argv`.
 
 ---
 
@@ -242,25 +264,34 @@ hors norme) :
     chaîne de repli, elle donne `[traduire(x)]` (ignore le reste),
     `[traduire(x), x]` (traduit les exceptions), `[traduire(x), constante("Autre")]`
     (valeur par défaut), marche sur `List<str>`, et génère un simple `dict.get(x)`.
-- **Entités du colloscope (Variables `lookup` / `create` + Actions ciblées)** :
-  - **Élèves (`Student`)** : `lookup`, `create(prénom, nom)` ; actions
+- **Entités du colloscope (Variables `lookup` / `create` / `tous les <Type>` + Actions ciblées)** :
+  Chaque type d'entité dispose d'une primitive **`tous les <Type>`** (`List<T>`,
+  ex. `toutes_les_périodes`, `toutes_les_matières`, `tous_les_élèves`, …),
+  utile notamment dans *Avant la boucle* (ex. figer les matières du tronc commun
+  existantes avant de créer les options, ou inscrire sur toutes les périodes).
+  - **Élèves (`Student`)** : `lookup`, `create(prénom, nom)`, `tous` ; actions
     `Définir email`, `Définir téléphone`, `Exclure / inclure`,
     `Inscrire / désinscrire(élève, matière, période)`.
   - **Matières (`Subject`)** : `lookup`, `create(nom)` (avec choix statique :
-    interrogation par défaut ou sans interrogation) ; actions
+    interrogation par défaut ou sans interrogation), `toutes` ; actions
     `Associer liste de groupes(période, matière, liste)` (+ paramétrage
     d'interrogation).
-  - **Colleurs (`Teacher`)** : `lookup`, `create(prénom, nom)` ; actions
+  - **Colleurs (`Teacher`)** : `lookup`, `create(prénom, nom)`, `tous` ; actions
     `Définir email`, `Définir téléphone`, `Rattacher à une matière(colleur, matière)`.
-  - **Créneaux (`Slot`)** : `create(matière, colleur, jour, heure)` ; actions
-    `Définir salle/info`, `Définir motif de semaines`, `Définir coût`.
+  - **Créneaux (`Slot`)** : `create(matière, colleur, jour, heure)`, `tous` ;
+    actions `Définir salle/info`, `Définir motif de semaines`, `Définir coût`.
   - **Incompatibilités (`Incompat`)** : `lookup(nom, matière)`,
-    `create(nom, matière)` ; actions `Ajouter un créneau horaire`,
+    `create(nom, matière)`, `toutes` ; actions `Ajouter un créneau horaire`,
     `Définir motif de semaines`, `Définir nb créneaux libres min`.
-  - **Listes de groupes (`GroupList`)** : `lookup(nom)`, `create(nom)` ; action
-    `Ajouter élève au groupe(liste, nom_groupe, élève)`.
-  - **Motifs de semaines (`WeekPattern`)** : `lookup(nom)`, `create(nom)`.
-  - **Périodes (`Period`)** : *(modélisation précise encore en discussion, voir §5.1)*.
+  - **Listes de groupes (`GroupList`)** : `lookup(nom)`, `create(nom)`,
+    `toutes` ; action `Ajouter élève au groupe(liste, nom_groupe, élève)`.
+  - **Motifs de semaines (`WeekPattern`)** : `lookup(nom)`, `create(nom)`, `tous`.
+  - **Périodes (`Period`)** : `lookup(rang)` (1re, 2e… période),
+    `create(nb_semaines)`, `toutes`. Pour garantir au moins une période sur un
+    document neuf avant d'inscrire sur toutes les périodes (cas Pronote Web), on
+    enchaîne simplement dans *Avant la boucle* :
+    `p1 = [lookup_period(1), create_period(10)]` puis
+    `périodes = toutes_les_périodes()`.
 - **Constantes** : valeur scalaire saisie à la main (ou entité choisie).
 - *(Piste ouverte)* : certaines briques génériques peuvent vivre dans le module
   `collomatique` lui-même pour alléger le script généré et servir aussi aux
@@ -278,26 +309,17 @@ hors norme) :
 
 ## 5. Points restant à trancher
 
-### 5.1 Gestion des périodes (`Period`)
+### 5.1 Conception détaillée de l'UI (panneaux 2 et 3)
 
-Comment sélectionner/créer la ou les périodes cibles (ex. pour `Inscrire` ou
-`Associer liste de groupes`) alors que les périodes n'ont pas de nom dans
-Collomatique (uniquement leur ordre) et qu'un nouveau document peut n'en contenir
-aucune. *(En cours de discussion.)*
-
-### 5.2 Détails de l'interface CLI des scripts générés
-
-- Convention exacte des arguments CLI (`sys.argv` / `argparse`) : chemin du
-  fichier, encodage, séparateur, feuille, en-têtes, `-v` / `--verbose`, et
-  **filtrage des lignes** (plage de lignes ou sélection manuelle issue de
-  `sheet_params`).
-- Interaction exacte avec `collomatique --python-file` (transmission des
-  arguments supplémentaires au script).
-
-### 5.3 Conception détaillée de l'UI (panneaux 2 et 3)
-
-- Présentation et édition d'une étape Variable vs une étape Action dans la liste
-  ordonnée sous le tableau.
+- Présentation et édition d'une étape Variable vs une étape Action dans les
+  listes *Avant la boucle* / *Pour chaque ligne* (résumé sur une ligne +
+  dialogue modal d'édition vs édition inline).
 - Placement du bouton d'annulation (avec confirmation) et navigation
-  Précédent / Suivant entre les 3 panneaux.
+  Précédent / Suivant / Exécuter entre les 3 panneaux.
 - Forme exacte du script Python généré (lisibilité, commentaires, helpers).
+
+### 5.2 API Python pour `generic/sheets`
+
+- Noms exacts et signatures des points d'entrée Python (`clm.open_csv` /
+  `clm.open_calc` / `clm.open_sheet`, accès aux colonnes par nom ou indice,
+  parseur `--rows`).
