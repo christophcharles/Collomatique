@@ -123,6 +123,26 @@ impl Cell {
         }
     }
 
+    /// `Ok(None)` on an empty or whitespace-only cell, `Err` on a document error
+    /// cell, and otherwise the trimmed text (or display form for typed cells).
+    pub fn to_text(&self) -> Result<Option<String>, CellConvError> {
+        match self {
+            Cell::Empty => Ok(None),
+            Cell::Text(t) => {
+                let trimmed = t.as_str().trim();
+                Ok((!trimmed.is_empty()).then(|| trimmed.to_owned()))
+            }
+            Cell::Error(e) => Err(CellConvError::ErrorCell(e.clone())),
+            Cell::Int(_)
+            | Cell::Float(_)
+            | Cell::Bool(_)
+            | Cell::Date(_)
+            | Cell::Time(_)
+            | Cell::DateTime(_)
+            | Cell::Duration(_) => Ok(Some(self.to_string())),
+        }
+    }
+
     /// `Ok(None)` on an empty cell, `Err` when the content cannot be read as a number.
     pub fn to_float(&self) -> Result<Option<f64>, CellConvError> {
         match self {
@@ -412,6 +432,12 @@ pub enum SubtableError {
     UnknownRow(RowId),
 }
 
+#[derive(Clone, Debug, PartialEq, Eq, thiserror::Error)]
+pub enum HeaderRowError {
+    #[error("the sheet has no row {0:?}")]
+    UnknownRow(RowId),
+}
+
 impl Sheet {
     /// Builds a sheet from columns (id and optional header) and rows (id and cells).
     ///
@@ -607,6 +633,36 @@ impl Sheet {
                 })
                 .collect(),
         })
+    }
+
+    /// Uses `row` as the new header row and drops it along with every row above it.
+    ///
+    /// Column and remaining row identities are preserved so references built on
+    /// the original document remain valid.
+    pub fn promote_header_row(&self, row: RowId) -> Result<Sheet, HeaderRowError> {
+        let position = self
+            .row_position(row)
+            .ok_or(HeaderRowError::UnknownRow(row))?;
+
+        let header_cells = &self.rows[position].cells;
+        let columns = self
+            .columns
+            .iter()
+            .zip(header_cells)
+            .map(|(column, cell)| {
+                let text = cell.to_string();
+                let trimmed = text.trim();
+                let header = (!trimmed.is_empty()).then(|| trimmed.to_owned());
+                Column {
+                    id: column.id,
+                    header,
+                }
+            })
+            .collect();
+
+        let rows = self.rows[position + 1..].to_vec();
+
+        Ok(Sheet { columns, rows })
     }
 }
 
