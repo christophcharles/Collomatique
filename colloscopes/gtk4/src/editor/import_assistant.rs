@@ -8,6 +8,8 @@ use crate::widgets::sheet_params::CalcPayload;
 #[allow(dead_code)]
 pub mod catalog;
 #[allow(dead_code)]
+pub mod codegen;
+#[allow(dead_code)]
 pub mod model;
 pub mod sheet_params_dialog;
 pub mod window;
