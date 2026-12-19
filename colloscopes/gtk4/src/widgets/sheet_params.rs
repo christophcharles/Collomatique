@@ -11,8 +11,8 @@
 
 use encoding_rs::Encoding;
 use gtk::prelude::{
-    BoxExt, ButtonExt, CheckButtonExt, EditableExt, EntryExt, OrientableExt, SelectionModelExt,
-    ToggleButtonExt, WidgetExt,
+    AdjustmentExt, BoxExt, ButtonExt, CheckButtonExt, EditableExt, EntryExt, OrientableExt,
+    ScrollableExt, SelectionModelExt, ToggleButtonExt, WidgetExt,
 };
 use relm4::gtk;
 use relm4::{
@@ -546,7 +546,7 @@ impl Component for Widget {
                     return;
                 }
                 self.show_line_numbers = show;
-                self.rebuild_preview();
+                self.rebuild_preview(false);
             }
             WidgetInput::UpdateImportType(import_type) => {
                 self.import_type = import_type;
@@ -665,7 +665,7 @@ impl Widget {
         };
 
         self.update_line_bounds(fresh);
-        self.rebuild_preview();
+        self.rebuild_preview(fresh);
 
         let valid = self.is_parsed();
         if valid != was_valid {
@@ -701,7 +701,21 @@ impl Widget {
         }
     }
 
-    fn rebuild_preview(&mut self) {
+    fn rebuild_preview(&mut self, reset_vertical_scroll: bool) {
+        // Reset horizontal scroll before replacing columns: GTK4's ColumnView
+        // can leave its internal list view allocated at the old horizontal
+        // offset when the new columns are narrower than the viewport (hiding
+        // the scrollbar while leaving cells clipped off-screen until a vertical
+        // scroll forces a reallocation).
+        if let Some(hadj) = self.column_view.view.hadjustment() {
+            hadj.set_value(0.0);
+        }
+        if reset_vertical_scroll {
+            if let Some(vadj) = self.column_view.view.vadjustment() {
+                vadj.set_value(0.0);
+            }
+        }
+
         let content = match &self.parse {
             ParseState::Parsed(sheet) => {
                 let rows: Vec<PreviewRow> = sheet
