@@ -289,7 +289,7 @@ impl Component for ScriptPanel {
                 self.script = script;
                 self.args = args;
                 self.default_filename = default_script_filename(source_path.as_deref());
-                if changed {
+                if changed || matches!(self.save_status, Some(SaveStatus::Error { .. })) {
                     self.save_status = None;
                 }
                 self.saving = false;

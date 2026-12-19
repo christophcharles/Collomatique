@@ -67,21 +67,33 @@ pub struct SheetReadParams {
 
 impl SheetReadParams {
     /// Builds the CLI arguments (`sys.argv[1:]`) describing how to read `file_path`.
+    ///
+    /// Option values beginning with `'-'` are emitted in `--opt=value` form so
+    /// Python's `argparse` never misinterprets them as flags (e.g. `--delimiter=-`
+    /// or `--sheet=-v`). Likewise, a `file_path` beginning with `'-'` is placed
+    /// after `"--"` once all options have been emitted.
     pub fn to_cli_args(&self, file_path: &Path) -> Vec<String> {
-        let mut args = vec![file_path.to_string_lossy().into_owned()];
+        let file_str = file_path.to_string_lossy().into_owned();
+        let mut trailing_file = None;
+
+        let mut args = Vec::new();
+        if file_str.starts_with('-') {
+            trailing_file = Some(file_str);
+        } else {
+            args.push(file_str);
+        }
+
         match &self.source {
             SheetSourceParams::Csv {
                 encoding,
                 delimiter,
             } => {
-                args.push(String::from("--encoding"));
-                args.push(encoding.name().to_owned());
-                args.push(String::from("--delimiter"));
-                args.push(char::from(*delimiter).to_string());
+                push_cli_option(&mut args, "--encoding", encoding.name());
+                let delimiter_str = char::from(*delimiter).to_string();
+                push_cli_option(&mut args, "--delimiter", &delimiter_str);
             }
             SheetSourceParams::Calc { sheet_name } => {
-                args.push(String::from("--sheet"));
-                args.push(sheet_name.clone());
+                push_cli_option(&mut args, "--sheet", sheet_name);
             }
         }
         if self.first_row_is_header {
@@ -91,10 +103,24 @@ impl SheetReadParams {
             args.push(String::from("--no-header"));
         }
         if let Some(rows) = &self.row_selection {
-            args.push(String::from("--rows"));
-            args.push(rows.clone());
+            push_cli_option(&mut args, "--rows", rows);
         }
+
+        if let Some(file_str) = trailing_file {
+            args.push(String::from("--"));
+            args.push(file_str);
+        }
+
         args
+    }
+}
+
+fn push_cli_option(args: &mut Vec<String>, flag: &str, value: &str) {
+    if value.starts_with('-') {
+        args.push(format!("{flag}={value}"));
+    } else {
+        args.push(flag.to_owned());
+        args.push(value.to_owned());
     }
 }
 
@@ -1098,6 +1124,89 @@ mod tests {
                 "--rows",
                 "3-8",
             ]
+        );
+    }
+
+    #[test]
+    fn to_cli_args_calc_sheet_starting_with_hyphen() {
+        for sheet_name in ["-notes", "-v"] {
+            let params = SheetReadParams {
+                source: SheetSourceParams::Calc {
+                    sheet_name: String::from(sheet_name),
+                },
+                first_row_is_header: true,
+                row_selection: None,
+            };
+            assert_eq!(
+                params.to_cli_args(Path::new("notes.xlsx")),
+                vec![
+                    "notes.xlsx".to_owned(),
+                    format!("--sheet={sheet_name}"),
+                    "--header-row".to_owned(),
+                    "1".to_owned(),
+                ]
+            );
+        }
+    }
+
+    #[test]
+    fn to_cli_args_csv_hyphen_delimiter() {
+        let params = SheetReadParams {
+            source: SheetSourceParams::Csv {
+                encoding: encoding_rs::UTF_8,
+                delimiter: b'-',
+            },
+            first_row_is_header: true,
+            row_selection: None,
+        };
+        assert_eq!(
+            params.to_cli_args(Path::new("eleves.csv")),
+            vec![
+                "eleves.csv",
+                "--encoding",
+                "UTF-8",
+                "--delimiter=-",
+                "--header-row",
+                "1",
+            ]
+        );
+    }
+
+    #[test]
+    fn to_cli_args_hyphen_prefixed_file_path_places_file_after_double_dash() {
+        let csv_params = SheetReadParams {
+            source: SheetSourceParams::Csv {
+                encoding: encoding_rs::UTF_8,
+                delimiter: b'-',
+            },
+            first_row_is_header: true,
+            row_selection: Some(String::from("2-5")),
+        };
+        assert_eq!(
+            csv_params.to_cli_args(Path::new("-eleves.csv")),
+            vec![
+                "--encoding",
+                "UTF-8",
+                "--delimiter=-",
+                "--header-row",
+                "1",
+                "--rows",
+                "2-5",
+                "--",
+                "-eleves.csv",
+            ]
+        );
+
+        let calc_params = SheetReadParams {
+            source: SheetSourceParams::Calc {
+                sheet_name: String::from("-v"),
+            },
+            first_row_is_header: false,
+            row_selection: None,
+        };
+        assert_eq!(
+            calc_params.to_cli_args(Path::new("-v")),
+            vec!["--sheet=-v", "--no-header", "--", "-v"]
         );
     }
 }

@@ -2470,6 +2470,15 @@ mod tests {
     }
 
     fn run_script(script: &str, args: &[String], initial_data: Data) -> RunOutcome {
+        run_script_in_dir(script, args, initial_data, None)
+    }
+
+    fn run_script_in_dir(
+        script: &str,
+        args: &[String],
+        initial_data: Data,
+        cwd: Option<&Path>,
+    ) -> RunOutcome {
         let _guard = PYTHON_LOCK
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
@@ -2479,23 +2488,35 @@ mod tests {
         let capture_path = tmp.path().join("stdout.txt");
         let host = FakeHost::new(initial_data);
 
+        let cwd_literal = match cwd {
+            Some(dir) => py_str(&dir.to_string_lossy()),
+            None => String::from("None"),
+        };
+
         // Execute the generated script in a fresh `__main__` globals dict while
-        // unconditionally capturing and restoring `sys.stdout` even on
-        // `SystemExit(0)` (`--help`) or raised exceptions.
+        // unconditionally capturing and restoring `sys.stdout` (and CWD if set)
+        // even on `SystemExit(0)` (`--help`) or raised exceptions.
         let wrapper = format!(
             concat!(
-                "import io as _io, sys as _sys\n",
+                "import io as _io, os as _os, sys as _sys\n",
                 "_orig_stdout = _sys.stdout\n",
+                "_orig_cwd = _os.getcwd()\n",
+                "_target_cwd = {}\n",
                 "_buf = _io.StringIO()\n",
                 "_sys.stdout = _buf\n",
                 "try:\n",
+                "    if _target_cwd is not None:\n",
+                "        _os.chdir(_target_cwd)\n",
                 "    _code = compile({}, \"import_test.py\", \"exec\")\n",
                 "    exec(_code, {{\"__name__\": \"__main__\", \"__file__\": \"import_test.py\"}})\n",
                 "finally:\n",
+                "    if _target_cwd is not None:\n",
+                "        _os.chdir(_orig_cwd)\n",
                 "    _sys.stdout = _orig_stdout\n",
                 "    with open({}, \"w\", encoding=\"utf-8\") as _f:\n",
                 "        _f.write(_buf.getvalue())\n",
             ),
+            cwd_literal,
             py_str(script),
             py_str(&capture_path.to_string_lossy()),
         );
@@ -4558,6 +4579,107 @@ mod tests {
                 .expect_err("AddStudentToGroup on AutomaticGroups must fail with ValueError")
                 .to_string()
                 .contains("ValueError")
+        );
+    }
+
+    #[test]
+    fn e2e_to_cli_args_with_leading_hyphens_csv_and_calc() {
+        let sheet = make_sheet(&[Some("Prénom"), Some("Nom")]);
+        let mut plan = ImportPlan::new();
+        let eleve = plan.alloc_var_id();
+        plan.push_step(
+            Section::PerRow,
+            Step::Variable(VariableStep {
+                id: eleve,
+                name: String::from("eleve"),
+                base_type: BaseType::Entity(EntityType::Student),
+                fallbacks: vec![FunctionCall::CreateStudent {
+                    firstname: ValueInput::Column(ColId::new(0)),
+                    surname: ValueInput::Column(ColId::new(1)),
+                }],
+            }),
+        );
+
+        // CSV with hyphen delimiter (`-`) and a filename starting with `-`.
+        let csv_params = SheetReadParams {
+            source: SheetSourceParams::Csv {
+                encoding: encoding_rs::UTF_8,
+                delimiter: b'-',
+            },
+            first_row_is_header: true,
+            row_selection: None,
+        };
+        let csv_script =
+            generate_script(&plan, &sheet, &csv_params).expect("CSV hyphen script should generate");
+
+        let tmp = TempDir::new("hyphen_cli_args");
+        tmp.write_file(
+            "-eleves.csv",
+            "Prénom-Nom\nAlice-Martin\nBob-Durand\n".as_bytes(),
+        );
+
+        let cli_args = csv_params.to_cli_args(Path::new("-eleves.csv"));
+        assert!(cli_args.contains(&String::from("--delimiter=-")));
+        assert!(cli_args.ends_with(&[String::from("--"), String::from("-eleves.csv")]));
+
+        let outcome = run_script_in_dir(&csv_script, &cli_args, Data::new(), Some(tmp.path()));
+        assert!(
+            outcome.result.is_ok(),
+            "generated script failed with hyphen delimiter and hyphen filename: {:?}\nstdout:\n{}",
+            outcome.result,
+            outcome.stdout,
+        );
+        assert_eq!(outcome.save_count, 1);
+
+        let students: BTreeSet<(String, String)> = outcome
+            .data
+            .get_inner_data()
+            .params
+            .students
+            .student_map
+            .values()
+            .map(|s| (s.desc.firstname.clone(), s.desc.surname.clone()))
+            .collect();
+        assert_eq!(
+            students,
+            BTreeSet::from([
+                ("Alice".into(), "Martin".into()),
+                ("Bob".into(), "Durand".into()),
+            ])
+        );
+
+        // Calc with sheet name `-v` (which collides with `-v/--verbose` if unguarded)
+        // and hyphen-prefixed file path: argparse must pass both straight to `clm.open_sheet`
+        // rather than failing with a `SystemExit` CLI parse error.
+        let calc_params = SheetReadParams {
+            source: SheetSourceParams::Calc {
+                sheet_name: String::from("-v"),
+            },
+            first_row_is_header: true,
+            row_selection: None,
+        };
+        let calc_script = generate_script(&plan, &sheet, &calc_params)
+            .expect("Calc hyphen script should generate");
+        std::fs::copy(
+            fixture_path("eleves.xlsx"),
+            tmp.path().join("-classeur.xlsx"),
+        )
+        .expect("copy eleves.xlsx fixture");
+
+        let calc_args = calc_params.to_cli_args(Path::new("-classeur.xlsx"));
+        let calc_outcome =
+            run_script_in_dir(&calc_script, &calc_args, Data::new(), Some(tmp.path()));
+        let err_msg = calc_outcome
+            .result
+            .expect_err("non-existent '-v' sheet should fail in open_sheet, not argparse")
+            .to_string();
+        assert!(
+            !err_msg.contains("SystemExit"),
+            "argparse rejected --sheet=-v or -classeur.xlsx: {err_msg}"
+        );
+        assert!(
+            err_msg.contains("-v"),
+            "expected open_sheet error mentioning sheet '-v', got: {err_msg}"
         );
     }
 }

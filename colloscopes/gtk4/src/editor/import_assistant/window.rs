@@ -452,6 +452,9 @@ impl SimpleComponent for Window {
                 self.can_continue_step1 = valid;
             }
             WindowInput::SheetParamsFinished { sheet, params } => {
+                if self.hidden || self.page != AssistantPage::SheetParams {
+                    return;
+                }
                 self.codegen_error = None;
                 self.last_sheet = Some(sheet.clone());
                 self.last_read_params = Some(params);
@@ -467,7 +470,7 @@ impl SimpleComponent for Window {
                 self.codegen_error = None;
             }
             WindowInput::PlanReady(plan) => {
-                if self.hidden {
+                if self.hidden || self.page != AssistantPage::Config {
                     return;
                 }
                 let (Some(sheet), Some(read_params), Some(path)) = (

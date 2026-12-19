@@ -482,12 +482,11 @@ fn format_single_arg(arg: &str) -> String {
     let needs_quotes = arg.is_empty()
         || arg
             .chars()
-            .any(|c| c.is_whitespace() || c == '"' || c == '\'');
+            .any(|c| c.is_whitespace() || c.is_control() || c == '"' || c == '\'');
     if !needs_quotes {
         return arg.to_string();
     }
-    let escaped = arg.replace('\\', "\\\\").replace('"', "\\\"");
-    format!("\"{escaped}\"")
+    format!("{arg:?}")
 }
 
 pub(super) fn format_args_label(args: &[String]) -> String {
@@ -535,6 +534,19 @@ mod tests {
         assert_eq!(
             format_args_label(&args),
             "Arguments : \"fichier élèves.csv\" \"\" \"a\\\"b\\\\c\" \"l'école.xlsx\""
+        );
+    }
+
+    #[test]
+    fn args_with_control_characters_use_escape_sequences() {
+        let args = vec![
+            "--delimiter".to_string(),
+            "\t".to_string(),
+            "ligne1\nligne2\r".to_string(),
+        ];
+        assert_eq!(
+            format_args_label(&args),
+            "Arguments : --delimiter \"\\t\" \"ligne1\\nligne2\\r\""
         );
     }
 }
