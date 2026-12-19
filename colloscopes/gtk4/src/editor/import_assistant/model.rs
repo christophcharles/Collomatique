@@ -28,6 +28,7 @@ pub enum ScalarType {
 }
 
 impl ScalarType {
+    #[allow(dead_code)]
     pub const ALL: [ScalarType; 8] = [
         ScalarType::Text,
         ScalarType::Int,
@@ -67,6 +68,7 @@ pub enum EntityType {
 }
 
 impl EntityType {
+    #[allow(dead_code)]
     pub const ALL: [EntityType; 8] = [
         EntityType::Student,
         EntityType::Subject,
@@ -126,6 +128,7 @@ impl BaseType {
         }
     }
 
+    #[allow(dead_code)]
     pub fn is_scalar(self) -> bool {
         matches!(self, BaseType::Scalar(_))
     }
@@ -176,10 +179,12 @@ impl ValueType {
         }
     }
 
+    #[allow(dead_code)]
     pub fn is_option(self) -> bool {
         matches!(self, ValueType::Option(_))
     }
 
+    #[allow(dead_code)]
     pub fn is_list(self) -> bool {
         matches!(self, ValueType::List(_))
     }
@@ -278,6 +283,7 @@ pub enum ValueInput {
     Constant(ConstantValue),
 }
 
+#[allow(dead_code)]
 impl ValueInput {
     pub fn is_unset(&self) -> bool {
         matches!(self, ValueInput::Unset)
@@ -387,6 +393,7 @@ pub enum FunctionKind {
 }
 
 impl FunctionKind {
+    #[allow(dead_code)]
     pub const ALL: [FunctionKind; 21] = [
         FunctionKind::Value,
         FunctionKind::SplitFullName,
@@ -773,6 +780,50 @@ impl FunctionCall {
             FunctionCall::CreatePeriod { week_count } => {
                 vec![(week_count, scalar(ScalarType::Int, "Nombre de semaines"))]
             }
+        }
+    }
+
+    /// Mutable references to the inputs of this function call, in the exact
+    /// same order as [`FunctionCall::inputs`].
+    pub fn inputs_mut(&mut self) -> Vec<&mut ValueInput> {
+        match self {
+            FunctionCall::Value { input, .. }
+            | FunctionCall::SplitFullName { input, .. }
+            | FunctionCall::SplitText { input, .. }
+            | FunctionCall::Translate { input, .. } => vec![input],
+
+            FunctionCall::CombineToList { items, .. } => items.iter_mut().collect(),
+            FunctionCall::AllEntities { .. } => Vec::new(),
+
+            FunctionCall::LookupStudent {
+                firstname, surname, ..
+            }
+            | FunctionCall::CreateStudent { firstname, surname }
+            | FunctionCall::LookupTeacher {
+                firstname, surname, ..
+            }
+            | FunctionCall::CreateTeacher { firstname, surname } => vec![firstname, surname],
+
+            FunctionCall::LookupSubject { name, .. }
+            | FunctionCall::CreateSubject { name, .. }
+            | FunctionCall::LookupGroupList { name, .. }
+            | FunctionCall::CreateGroupList { name, .. }
+            | FunctionCall::LookupWeekPattern { name, .. }
+            | FunctionCall::CreateWeekPattern { name } => vec![name],
+
+            FunctionCall::CreateSlot {
+                subject,
+                teacher,
+                weekday,
+                start_time,
+                ..
+            } => vec![subject, teacher, weekday, start_time],
+
+            FunctionCall::LookupIncompat { name, subject, .. }
+            | FunctionCall::CreateIncompat { name, subject, .. } => vec![name, subject],
+
+            FunctionCall::LookupPeriod { rank } => vec![rank],
+            FunctionCall::CreatePeriod { week_count } => vec![week_count],
         }
     }
 }
@@ -1170,6 +1221,75 @@ impl ActionCall {
             ],
         }
     }
+
+    /// Mutable references to the inputs of this action, in the exact same
+    /// order as [`ActionCall::inputs`].
+    pub fn inputs_mut(&mut self) -> Vec<&mut ValueInput> {
+        match self {
+            ActionCall::SetStudentEmail { student, email } => vec![student, email],
+            ActionCall::SetStudentTel { student, tel } => vec![student, tel],
+            ActionCall::SetStudentExcludedPeriod {
+                student,
+                period,
+                excluded,
+            } => vec![student, period, excluded],
+            ActionCall::AssignStudentToSubject {
+                student,
+                subject,
+                period,
+                assigned,
+            } => vec![student, subject, period, assigned],
+
+            ActionCall::AssociateSubjectGroupList {
+                period,
+                subject,
+                group_list,
+            } => vec![period, subject, group_list],
+            ActionCall::SetSubjectPeriodStatus {
+                subject,
+                period,
+                active,
+            } => vec![subject, period, active],
+            ActionCall::SetSubjectWeekPattern {
+                subject,
+                week_pattern,
+            } => vec![subject, week_pattern],
+            ActionCall::SetSubjectDuration { subject, duration } => vec![subject, duration],
+            ActionCall::SetSubjectPeriodicity {
+                subject,
+                every_n_weeks,
+            } => vec![subject, every_n_weeks],
+
+            ActionCall::SetTeacherEmail { teacher, email } => vec![teacher, email],
+            ActionCall::SetTeacherTel { teacher, tel } => vec![teacher, tel],
+            ActionCall::AttachTeacherToSubject { teacher, subject } => vec![teacher, subject],
+
+            ActionCall::SetSlotExtraInfo { slot, extra_info } => vec![slot, extra_info],
+            ActionCall::SetSlotWeekPattern { slot, week_pattern } => vec![slot, week_pattern],
+            ActionCall::SetSlotCost { slot, cost } => vec![slot, cost],
+
+            ActionCall::AddIncompatTimeSlot {
+                incompat,
+                weekday,
+                start_time,
+                duration,
+            } => vec![incompat, weekday, start_time, duration],
+            ActionCall::SetIncompatWeekPattern {
+                incompat,
+                week_pattern,
+            } => vec![incompat, week_pattern],
+            ActionCall::SetIncompatMinFreeSlots {
+                incompat,
+                min_free_slots,
+            } => vec![incompat, min_free_slots],
+
+            ActionCall::AddStudentToGroup {
+                group_list,
+                group_name,
+                student,
+            } => vec![group_list, group_name, student],
+        }
+    }
 }
 
 // ============================================================================
@@ -1183,6 +1303,40 @@ pub struct VariableStep {
     pub name: String,
     pub base_type: BaseType,
     pub fallbacks: Vec<FunctionCall>,
+}
+
+fn list_domain_from_inputs<'a>(
+    inputs: impl IntoIterator<Item = (&'a ValueInput, ExpectedInputType)>,
+    var_types: &BTreeMap<VarId, ValueType>,
+) -> Vec<VarId> {
+    let mut domain = Vec::new();
+    for (input, expected) in inputs {
+        if !expected.triggers_cartesian {
+            continue;
+        }
+        if let ValueInput::Variable(var_id) = input
+            && matches!(var_types.get(var_id), Some(ValueType::List(_)))
+            && !domain.contains(var_id)
+        {
+            domain.push(*var_id);
+        }
+    }
+    domain
+}
+
+impl VariableStep {
+    /// Infers the [`ValueType`] (`Option` vs `List`) of this variable given
+    /// the types of variables currently in scope.
+    pub fn infer_value_type(&self, var_types: &BTreeMap<VarId, ValueType>) -> ValueType {
+        let is_list = self.fallbacks.iter().any(|f| f.is_list_producer())
+            || !list_domain_from_inputs(self.fallbacks.iter().flat_map(|f| f.inputs()), var_types)
+                .is_empty();
+        if is_list {
+            ValueType::List(self.base_type)
+        } else {
+            ValueType::Option(self.base_type)
+        }
+    }
 }
 
 /// A side-effect action step.
@@ -1210,19 +1364,7 @@ impl Step {
     /// Distinct `List` variables that trigger Cartesian-product iteration for
     /// this step, in first-appearance order.
     pub fn list_domain(&self, var_types: &BTreeMap<VarId, ValueType>) -> Vec<VarId> {
-        let mut domain = Vec::new();
-        for (input, expected) in self.inputs() {
-            if !expected.triggers_cartesian {
-                continue;
-            }
-            if let ValueInput::Variable(var_id) = input
-                && matches!(var_types.get(var_id), Some(ValueType::List(_)))
-                && !domain.contains(var_id)
-            {
-                domain.push(*var_id);
-            }
-        }
-        domain
+        list_domain_from_inputs(self.inputs(), var_types)
     }
 }
 
@@ -1397,13 +1539,7 @@ impl ImportPlan {
         for section in [Section::BeforeLoop, Section::PerRow] {
             for step in self.section(section) {
                 if let Step::Variable(var) = step {
-                    let is_list = var.fallbacks.iter().any(|f| f.is_list_producer())
-                        || !step.list_domain(&var_types).is_empty();
-                    let value_type = if is_list {
-                        ValueType::List(var.base_type)
-                    } else {
-                        ValueType::Option(var.base_type)
-                    };
+                    let value_type = var.infer_value_type(&var_types);
                     var_types.insert(var.id, value_type);
                 }
             }
@@ -1413,6 +1549,7 @@ impl ImportPlan {
 
     /// Returns the distinct `List` variables driving Cartesian-product iteration
     /// for `step`, preserving first-appearance order.
+    #[allow(dead_code)]
     pub fn step_list_domain(&self, step: &Step) -> Vec<VarId> {
         let var_types = self.infer_var_types();
         step.list_domain(&var_types)
@@ -1579,13 +1716,7 @@ impl ImportPlan {
                         // Compute inferred type from variables already in scope and add to scope.
                         let scope_types: BTreeMap<VarId, ValueType> =
                             in_scope.iter().map(|(id, (_, vt))| (*id, *vt)).collect();
-                        let is_list = var.fallbacks.iter().any(|f| f.is_list_producer())
-                            || !step.list_domain(&scope_types).is_empty();
-                        let value_type = if is_list {
-                            ValueType::List(var.base_type)
-                        } else {
-                            ValueType::Option(var.base_type)
-                        };
+                        let value_type = var.infer_value_type(&scope_types);
                         in_scope.insert(var.id, (var.name.clone(), value_type));
                     }
                     Step::Action(act) => {
@@ -2788,6 +2919,135 @@ pub(crate) mod tests {
             diags
                 .iter()
                 .any(|d| d.message.contains("e-mail ne peut pas être vide"))
+        );
+    }
+
+    #[test]
+    fn function_and_action_inputs_mut_match_inputs_order() {
+        use super::super::catalog::{default_action_call, default_function_call};
+
+        for kind in FunctionKind::ALL {
+            let base = BaseType::ALL
+                .into_iter()
+                .find(|bt| FunctionKind::for_base_type(*bt).contains(&kind))
+                .expect("every FunctionKind belongs to at least one BaseType");
+            let mut call = default_function_call(kind, base, &[]);
+            let expected_len = call.inputs().len();
+            assert_eq!(
+                call.inputs_mut().len(),
+                expected_len,
+                "inputs_mut len mismatch for {kind:?}"
+            );
+
+            for (idx, slot) in call.inputs_mut().into_iter().enumerate() {
+                *slot = ValueInput::Variable(VarId::new((idx as u64) + 100));
+            }
+            let read_back: Vec<ValueInput> =
+                call.inputs().into_iter().map(|(v, _)| v.clone()).collect();
+            for (idx, val) in read_back.into_iter().enumerate() {
+                assert_eq!(
+                    val,
+                    ValueInput::Variable(VarId::new((idx as u64) + 100)),
+                    "order mismatch at slot {idx} for {kind:?}"
+                );
+            }
+        }
+
+        for kind in ActionKind::ALL {
+            let mut call = default_action_call(kind, &[]);
+            let expected_len = call.inputs().len();
+            assert_eq!(
+                call.inputs_mut().len(),
+                expected_len,
+                "inputs_mut len mismatch for {kind:?}"
+            );
+
+            for (idx, slot) in call.inputs_mut().into_iter().enumerate() {
+                *slot = ValueInput::Variable(VarId::new((idx as u64) + 200));
+            }
+            let read_back: Vec<ValueInput> =
+                call.inputs().into_iter().map(|(v, _)| v.clone()).collect();
+            for (idx, val) in read_back.into_iter().enumerate() {
+                assert_eq!(
+                    val,
+                    ValueInput::Variable(VarId::new((idx as u64) + 200)),
+                    "order mismatch at slot {idx} for {kind:?}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn variable_step_infer_value_type_covers_option_list_producer_and_cartesian() {
+        let mut scope = BTreeMap::new();
+        let opt_var = VarId::new(1);
+        let list_var = VarId::new(2);
+        scope.insert(
+            opt_var,
+            ValueType::Option(BaseType::Scalar(ScalarType::Text)),
+        );
+        scope.insert(
+            list_var,
+            ValueType::List(BaseType::Scalar(ScalarType::Text)),
+        );
+
+        // Direct scalar read -> Option
+        let step_opt = VariableStep {
+            id: VarId::new(3),
+            name: String::from("s"),
+            base_type: BaseType::Scalar(ScalarType::Text),
+            fallbacks: vec![FunctionCall::Value {
+                base_type: BaseType::Scalar(ScalarType::Text),
+                input: ValueInput::Variable(opt_var),
+            }],
+        };
+        assert_eq!(
+            step_opt.infer_value_type(&scope),
+            ValueType::Option(BaseType::Scalar(ScalarType::Text))
+        );
+
+        // List producer (AllEntities) -> List
+        let step_all = VariableStep {
+            id: VarId::new(4),
+            name: String::from("p"),
+            base_type: BaseType::Entity(EntityType::Period),
+            fallbacks: vec![FunctionCall::AllEntities {
+                entity_type: EntityType::Period,
+            }],
+        };
+        assert_eq!(
+            step_all.infer_value_type(&scope),
+            ValueType::List(BaseType::Entity(EntityType::Period))
+        );
+
+        // Cartesian propagation from list_var into LookupSubject -> List<Subject>
+        let step_cartesian = VariableStep {
+            id: VarId::new(5),
+            name: String::from("m"),
+            base_type: BaseType::Entity(EntityType::Subject),
+            fallbacks: vec![FunctionCall::LookupSubject {
+                name: ValueInput::Variable(list_var),
+                case_sensitive: false,
+            }],
+        };
+        assert_eq!(
+            step_cartesian.infer_value_type(&scope),
+            ValueType::List(BaseType::Entity(EntityType::Subject))
+        );
+
+        // CombineToList produces List directly even with only optional inputs
+        let step_combine = VariableStep {
+            id: VarId::new(6),
+            name: String::from("c"),
+            base_type: BaseType::Scalar(ScalarType::Text),
+            fallbacks: vec![FunctionCall::CombineToList {
+                base_type: BaseType::Scalar(ScalarType::Text),
+                items: vec![ValueInput::Variable(opt_var)],
+            }],
+        };
+        assert_eq!(
+            step_combine.infer_value_type(&scope),
+            ValueType::List(BaseType::Scalar(ScalarType::Text))
         );
     }
 }
