@@ -1,5 +1,12 @@
 # Import assistant — design document
 
+> **Outdated — do not take this document at face value.**
+> Parts of this design (in particular pass 1, tuples, and how import parameters
+> are passed to generated scripts) have been reconsidered. A new design document
+> is currently being written in `docs/plans/import_assistant_design_v2.md`.
+> Keep this file only as historical context for the reading layer (`generic/sheets`)
+> and the `sheet_params` widget already implemented.
+
 ## Context
 
 Entering data into Collomatique by hand is painful. The Python API and scripting
