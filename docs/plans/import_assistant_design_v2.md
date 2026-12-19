@@ -85,69 +85,90 @@ surcharges de paramètres de lecture) par la **ligne de commande (`sys.argv`)** 
 
 ## 3. Passe 1 : variables typées et transformeurs
 
-### Principe général
+### Principe général : séquence plate de variables chaînables
 
-On abandonne les **tuples hétérogènes** en sortie de transformeur (ex. une seule
-fonction renvoyant `(prénom, nom)`). À la place :
+On abandonne les **tuples hétérogènes** en sortie de transformeur ainsi que
+l'imbrication d'adaptateurs à l'intérieur d'un transformeur unique. À la place :
 
-- La Passe 1 définit une **liste de variables nommées** (une ligne = une variable
-  = un transformeur).
-- Chaque transformeur prend des **entrées** (colonnes du tableau et/ou valeurs
-  constantes saisies à la main) et produit **une valeur fortement typée** (ou
-  une liste de valeurs d'un même type — voir §4.1).
+- La Passe 1 est une **séquence ordonnée de variables nommées** (une ligne =
+  une variable).
+- Une variable peut prendre en entrée :
+  - des **colonnes** du tableau,
+  - des **valeurs constantes** saisies à la main (0 colonne ou mixte),
+  - des **variables définies plus haut** dans la Passe 1 (d'où la nécessité de
+    pouvoir réordonner les lignes et de référencer les variables par identité
+    stable).
 - Si on veut extraire le nom et le prénom d'une même colonne, on ajoute
-  simplement deux variables avec deux transformeurs distincts.
-- Les **types de sortie autorisés** (y compris pour les transformeurs en code
-  Python libre) appartiennent à un ensemble fermé et fortement typé :
-  - types scalaires : texte, nombre, booléen, date, heure, durée, jour… ;
-  - objets du colloscope (typés fortement) : matière (`Subject`), élève
-    (`Student`), colleur (`Teacher`), liste de groupes (`GroupList`), motif de
-    semaines (`WeekPattern`), période (`Period`), incompatibilité (`Incompat`)…
-- Une fois la Passe 1 parcourue, chaque ligne du tableau dispose implicitement de
-  cet ensemble de variables typées, qui alimente les menus déroulants de la
-  Passe 2.
+  simplement deux variables distinctes.
+- **Types de sortie autorisés** (y compris pour le Python libre) : un ensemble
+  fermé de types de base fortement typés :
+  - scalaires : texte, nombre, booléen, date, heure, durée, jour… ;
+  - objets du colloscope : matière (`Subject`), élève (`Student`), colleur
+    (`Teacher`), liste de groupes (`GroupList`), motif de semaines
+    (`WeekPattern`), période (`Period`), incompatibilité (`Incompat`)…
+- Chaque variable a exactement l'une de ces **deux formes de type** (jamais de
+  `List<Option<T>>` ni de `List<List<T>>`) :
+  - **`Option<T>`** (`Some(x)` ou `None`),
+  - **`List<T>`** (liste d'éléments `T` non-`None` ; une liste vide `[]` est
+    distincte de `None`).
 
-### Transformeurs de base envisagés
+### Chaîne de fonctions et produit cartésien sur une variable
 
-- Lire une chaîne, un nombre, un booléen, une date, une heure, une durée, un jour.
-- Utiliser une colonne comme nom d'objet (`Subject`, `Incompat`, `GroupList`,
-  `WeekPattern`, etc., avec options comme la sensibilité à la casse).
-- Utiliser une paire de colonnes `(nom, prénom)` pour `Student` / `Teacher`.
-- Utiliser une colonne unique `nom prénom` pour `Student` / `Teacher`.
-- **Table de correspondance (n-uplets → entité existante)** : prendre plusieurs
-  colonnes et associer à chaque n-uplet distinct rencontré dans le fichier
-  importé une entité existante du colloscope actuel (cas vécu : noms de matières
-  bizarres ou incohérents dans Pronote à traduire vers les vraies matières du
-  colloscope).
-- **Transformeur en code Python libre** : permet de gérer les cas non couverts
-  par les préréglages tout en déclarant un type de sortie dans l'ensemble fermé.
+Chaque variable de Passe 1 porte une **liste ordonnée de fonctions** (`f1`,
+`f2`, …) de même type de base de sortie `R`, essayées les unes après les autres
+jusqu'au premier résultat non-`None` :
 
-### Entrées constantes (0 colonne ou mixte)
+- **Domaine d'itération déduit automatiquement :** l'assistant collecte
+  l'ensemble des **variables de type `List`** distinctes qui apparaissent dans
+  les entrées de `f1`, `f2`, … (l'utilisateur n'a rien à déclarer à part).
+- **Cas 0 liste en entrée** (et aucune fonction productrice de liste) :
+  - Type de sortie : **`Option<R>`**.
+  - On évalue `f1` (si une de ses entrées scalaires vaut `None`, `f1` renvoie
+    `None`) ; si `f1` renvoie `None`, on essaie `f2`, et ainsi de suite.
+- **Cas ≥ 1 liste en entrée (`L1`, …, `Lk`) :**
+  - Type de sortie : **`List<R>`**.
+  - On parcourt le **produit cartésien** `L1 × … × Lk`.
+  - Pour chaque élément / n-uplet, on déroule `f1`, puis `f2` si `None`, etc.
+  - Si toutes les fonctions renvoient `None` pour un élément, cet élément est
+    simplement écarté (`filter_map` → pas de `None` dans une `List<R>`).
+  - Si une fonction est elle-même productrice de liste (ex. `split`), ses
+    résultats sont aplatis dans la liste de sortie (`extend` → pas de
+    `List<List<R>>`).
 
-Dans la Passe 1, une entrée de transformeur ne doit pas forcément venir d'une
-colonne du tableau : on doit pouvoir fournir une **valeur saisie à la main**
-(constante). Cela permet à la fois :
-- de déclarer des variables constantes disponibles à chaque ligne en Passe 2
-  (ex. une période fixe ou une matière fixe absente du CSV) ;
-- de mixer colonnes du fichier et valeurs constantes dans un même transformeur.
+Ce mécanisme permet de **séparer `lookup` et `create`** comme primitives
+indépendantes tout en conservant :
+- `[lookup]` seul → recherche uniquement (`None` si absent, filtré dans une liste) ;
+- `[lookup, create]` → *lookup-or-create* **naturellement idempotent** (y compris
+  élément par élément sur une liste : ce qui existe est retrouvé, ce qui manque
+  est créé, et la ligne suivante retrouve ce qui vient d'être créé) ;
+- `[create]` seul → toujours créer (utile si on souhaite autoriser des homonymes) ;
+- `[lookup_1, lookup_2, constante]` → replis en cascade sans concept supplémentaire.
 
-### Structure interne pressentie à deux niveaux (dans la Passe 1)
+### Catalogue de primitives envisagé
 
-Sans en faire deux étapes séparées pour l'utilisateur, la Passe 1 semble se
-décomposer naturellement en briques composables :
+L'objectif est de rester **volontairement limité** (éviter de reconstruire un
+langage visuel Turing-complet : le code Python libre ou l'édition du script
+final sert de soupape pour les cas hors norme).
 
-1. **Recherche (*lookup*)** par type d'objet : à partir de données d'entrée
-   (un nom, un couple nom/prénom, etc.), retrouver l'entité dans le document ou
-   renvoyer « non trouvé ».
-2. **Politique en cas de *no match*** (commune à tous les transformeurs d'entités) :
-   - **ignorer** (renvoie vide / `None`) ;
-   - **valeur par défaut** (renvoyer une entité existante de repli) ;
-   - **créer** une nouvelle entité (avec des valeurs par défaut pour ses champs
-     et l'injection des données d'entrée aux bons endroits — de façon idempotente
-     en cas de doublons dans le fichier ou de ré-exécution) ;
-   - *(éventuellement : erreur / signalement)*.
-3. **Composition au-dessus des entrées** (colonnes / constantes) : enchaîne
-   lecture des entrées → *lookup* → politique de *no match*.
+- **Lecture / conversions simples** : texte, nombre, booléen, date, heure, durée, jour.
+- **Transformations de chaînes / listes** :
+  - découpage nom / prénom **paramétrable** (nom en premier vs prénom en premier,
+    détection des majuscules, séparateur… pour couvrir `DUPONT Jean`,
+    `Jean DUPONT`, etc., tout en restant lisible dans le script généré) ;
+  - découpage d'une chaîne en liste (`split` par séparateur) ;
+  - regroupement de plusieurs colonnes en liste (ex. `Option 1..4` → `List<str>`) ;
+  - table de correspondance texte → texte (ou n-uplets → entité existante du
+    colloscope, pour traduire les noms de matières bizarres de Pronote).
+- **Entités du colloscope** :
+  - **`lookup`** par type d'objet (nom, nom+prénom, avec options de casse…) ;
+  - **`create`** par type d'objet (avec valeurs par défaut des champs et
+    injection des entrées) ;
+  - **`constante`** (valeur scalaire saisie à la main ou entité choisie dans le
+    colloscope courant).
+- **Code Python libre** : déclare un type de sortie dans l'ensemble fermé.
+- *(Piste ouverte)* : certaines briques génériques peuvent vivre dans le module
+  `collomatique` lui-même pour alléger le script généré et servir aussi aux
+  scripts écrits à la main.
 
 ### Référence aux colonnes dans le script généré
 
@@ -165,46 +186,42 @@ une colonne que renommer un en-tête d'une année sur l'autre).
 
 ## 4. Points ouverts et arbitrages en cours
 
-### 4.1 Listes et valeurs optionnelles (`None`) — deux modèles en balance
+### 4.1 Cases vides en lecture texte (`None` vs `""`)
 
-Pour traiter aussi bien les exports à colonnes multiples (`Option 1`..`Option 4`)
-que les colonnes uniques à nombre variable d'éléments (ex. une colonne Pronote
-`"Options"` contenant plusieurs matières), le modèle doit gérer les **listes**
-(`list[T]`) ainsi que les valeurs potentiellement absentes (`Option<T>` / `None`).
+Dans `generic/sheets`, une cellule vide (ou ne contenant que des espaces) donne
+déjà `None` pour les accesseurs typés (`to_int`, `to_date`, `to_time`…), et
+l'API Python refuse `""` pour les champs texte optionnels (`email`, `tel`, noms).
+Il reste à confirmer précisément comment une **case vide** est représentée lors
+de la lecture texte en Passe 1 (`None` par cohérence avec les autres types, ou
+`""` chaîne vide — en veillant à ne pas confondre case vide et échec de lookup).
 
-Deux approches s'opposent, avec un vrai compromis simplicité / garde-fous :
+### 4.2 Consommation des `List<T>` et `Option<T>` en Passe 2
+
+Le typage de Passe 1 distingue désormais clairement `Option<T>` et `List<T>`.
+Il reste à trancher comment la **Passe 2** les consomme — deux modèles sont en
+balance :
 
 - **Modèle A — Déstructuration explicite (`Pour chaque` + `Si` / `Sinon`)**
-  - En Passe 2, on dispose de blocs explicites :
-    - **`Pour chaque <x> dans <liste>`** : parcourt une liste (dont les éléments
-      ne sont pas optionnels) et introduit une variable locale `<x>` de type `T`.
-    - **`Si <var> est défini [Sinon ...]`** : déstructure une variable optionnelle
-      en valeur non optionnelle dans le bloc (et permet éventuellement une
-      branche `Sinon`, par ex. pour utiliser une constante de repli).
-  - *Pour* : très propre, peu de pièges (*footguns*), général (aucune hypothèse
-    sur ce qui est ligne vs liste), gère le cas `Sinon`, correspond 1-pour-1 au
-    Python généré.
-  - *Contre* : plus lourd à comprendre et à manipuler dans une interface
-    graphique pour un utilisateur qui découvre l'outil.
+  - Blocs **`Pour chaque <x> dans <liste>`** (introduit une variable locale `<x>`
+    de type `T` non optionnel) et **`Si <var> est défini [Sinon ...]`**.
+  - *Pour* : propre, peu de *footguns*, général, gère `Sinon`, miroir 1-pour-1
+    du Python généré.
+  - *Contre* : plus lourd dans l'UI pour un débutant.
 
-- **Modèle B — Produit cartésien implicite (unification `T` / `Option<T>` / `list[T]`)**
-  - Conceptuellement : `T` = liste de longueur 1, `Option<T>` = liste de longueur
-    0 ou 1, `list[T]` = liste de longueur N.
-  - Une règle s'exécute sur le **produit cartésien** de ses entrées : dès qu'une
-    entrée est vide (`None` ou `[]`), le produit est vide et la règle ne s'exécute
-    pas.
-  - Les cas « que faire s'il n'y a rien ? » sont partiellement déportés en
-    Passe 1 (via une politique *no match* → valeur par défaut).
-  - *Pour* : modèle et UI beaucoup plus simples pour les cas courants (et
-    l'utilisateur peut toujours éditer le Python généré pour les cas complexes).
-  - *Contre* : vrais *footguns* (produits cartésiens inattendus si deux listes
-    sont passées à la même règle, comportement implicite pas toujours évident),
-    et pas de branche `Sinon` en Passe 2.
+- **Modèle B — Produit cartésien implicite en Passe 2**
+  - Une règle s'exécute sur le produit cartésien de ses entrées obligatoires
+    (`Option<T>` = 0 ou 1 élément, `List<T>` = N éléments) ; si une entrée
+    obligatoire est vide, la règle ne s'exécute pas.
+  - *Attention* : pour les paramètres **optionnels** d'une action (`email`,
+    `tel`, `week_pattern` = toutes les semaines), `None` doit être transmis tel
+    quel sans annuler l'action.
+  - *Pour* : UI plus simple sur les cas courants (et édition Python en secours).
+  - *Contre* : *footguns* sur produits cartésiens inattendus, pas de `Sinon`.
 
 *Arbitrage à faire :* choisir entre A, B, ou un compromis (par ex. `Pour chaque`
-explicite pour les listes + comportement à définir pour `Option<T>`).
+explicite pour les listes + comportement clair sur `Option<T>`).
 
-### 4.2 Identification des entités dans la table de correspondance (n-uplets)
+### 4.3 Identification des entités dans la table de correspondance (n-uplets)
 
 Quand l'utilisateur associe un n-uplet du CSV à une entité existante du
 colloscope actuel, deux pistes restent à trancher pour le script généré :
@@ -217,23 +234,22 @@ colloscope actuel, deux pistes restent à trancher pour le script généré :
   à l'objet exact du fichier (reste à voir comment, sachant que les IDs internes
   ne sont pas garantis stables après compaction et que `WeekId` est renuméroté).
 
-### 4.3 Entités à dépendances multiples (`Incompat`, `Slot`) en Passe 1
+### 4.4 Entités à dépendances multiples (`Incompat`, `Slot`) en Passe 1
 
 Un objet comme `Incompat` (lié à une `Subject`) ou `Slot` (lié à une `Subject`
 et un `Teacher`) peut tout à fait être *matché* ou même créé en Passe 1 si les
-entités dont il dépend existent déjà (ou viennent d'une autre colonne / constante).
-En revanche, couvrir ces créations dans les transformeurs prédéfinis de base
-risque de compliquer l'UI : à voir si on limite la création prédéfinie aux
-entités simples en réservant les cas dépendants au Python libre / à la Passe 2.
+entités dont il dépend existent déjà ou viennent d'une variable définie plus
+haut / d'une constante. À voir si on limite la création prédéfinie aux entités
+simples en réservant les cas dépendants au Python libre / à la Passe 2.
 
-### 4.4 Aperçu en direct de la Passe 1
+### 4.5 Aperçu en direct de la Passe 1
 
 Sujet jugé **orthogonal** au modèle (on peut concevoir Passe 1 et Passe 2 sans
 aperçu), mais très souhaitable pour le confort d'utilisation. Restera à voir
 comment prévisualiser les transformeurs — en particulier si du code Python libre
 est saisi dès la Passe 1.
 
-### 4.5 Détails de l'interface CLI des scripts générés
+### 4.6 Détails de l'interface CLI des scripts générés
 
 - Convention exacte des arguments CLI (`sys.argv` / `argparse`) pour le chemin
   du fichier, l'encodage, le séparateur, la feuille, les en-têtes et surtout le
@@ -241,10 +257,9 @@ est saisi dès la Passe 1.
 - Interaction exacte avec `collomatique --python-file` (passage des arguments
   supplémentaires au script).
 
-### 4.6 Passe 2 et conception détaillée de l'UI
+### 4.7 Passe 2 et conception détaillée de l'UI
 
-Volontairement mis en attente tant que la Passe 1 (notamment §4.1 à §4.3) n'est
-pas stabilisée :
+Volontairement mis en attente jusqu'à stabilisation de §4.1–§4.4 :
 - Catalogue des actions de Passe 2 et gestion des résultats réutilisables.
 - Rapport des lignes / actions ignorées et des valeurs non reconnues (*drift*).
 - Maquette détaillée des panneaux 2, 3 et 4 (navigation, annulation, édition du
