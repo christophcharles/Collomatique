@@ -144,6 +144,22 @@ indépendantes tout en conservant :
 - `[create]` seul → toujours créer (utile si on souhaite autoriser des homonymes) ;
 - `[lookup_1, lookup_2, constante]` → replis en cascade sans concept supplémentaire.
 
+### Comportement sur les cases vides, `lookup` et `create` (v1)
+
+- **Case vide = `None` (y compris en texte)** : cohérent avec `generic/sheets`
+  (qui produit déjà `Cell::Empty` pour une chaîne vide en CSV comme en Calc) et
+  avec les autres accesseurs typés (`to_int`, `to_date`, `to_time`…). Si on
+  souhaite explicitement une chaîne vide `""` (ex. pour une propriété texte en
+  Passe 2), il suffit d'ajouter le repli `[read_text(col), constante("")]`.
+- **`lookup` (v1)** : renvoie l'objet uniquement s'il y a un **match unique** ;
+  si 0 ou plusieurs matchs, renvoie `None` (avec un avertissement dans les logs
+  en cas de matchs multiples). *Évolution v2 possible :* option « prendre le
+  premier match ».
+- **`create` (v1)** : échoue et renvoie `None` si un objet correspondant existe
+  déjà (évite de multiplier les doublons, notamment si `lookup` a renvoyé `None`
+  à cause d'une ambiguïté). *Évolution v2 possible :* option « autoriser les
+  doublons » (ex. élèves homonymes).
+
 ### Catalogue de primitives envisagé
 
 L'objectif est de rester **volontairement limité** (éviter de reconstruire un
@@ -157,8 +173,16 @@ final sert de soupape pour les cas hors norme).
     `Jean DUPONT`, etc., tout en restant lisible dans le script généré) ;
   - découpage d'une chaîne en liste (`split` par séparateur) ;
   - regroupement de plusieurs colonnes en liste (ex. `Option 1..4` → `List<str>`) ;
-  - table de correspondance texte → texte (ou n-uplets → entité existante du
-    colloscope, pour traduire les noms de matières bizarres de Pronote).
+  - **traduction (table de correspondance simple)** : associe une liste de
+    valeurs d'entrée à des valeurs de sortie (ex. noms de matières Pronote
+    bizarres → noms de matières du colloscope), renvoie `None` si la valeur
+    n'est pas dans la table. Grâce à la chaîne de repli de Passe 1, on obtient
+    sans mécanisme supplémentaire :
+    - `[traduire(x)]` seul → ignore ce qui n'est pas listé ;
+    - `[traduire(x), x]` → traduit les exceptions et conserve le reste tel quel ;
+    - `[traduire(x), constante("Autre")]` → valeur par défaut ;
+    - fonctionne aussi élément par élément sur une `List<str>`, et le Python
+      généré est un simple `dict.get(x)`.
 - **Entités du colloscope** :
   - **`lookup`** par type d'objet (nom, nom+prénom, avec options de casse…) ;
   - **`create`** par type d'objet (avec valeurs par défaut des champs et
@@ -186,16 +210,7 @@ une colonne que renommer un en-tête d'une année sur l'autre).
 
 ## 4. Points ouverts et arbitrages en cours
 
-### 4.1 Cases vides en lecture texte (`None` vs `""`)
-
-Dans `generic/sheets`, une cellule vide (ou ne contenant que des espaces) donne
-déjà `None` pour les accesseurs typés (`to_int`, `to_date`, `to_time`…), et
-l'API Python refuse `""` pour les champs texte optionnels (`email`, `tel`, noms).
-Il reste à confirmer précisément comment une **case vide** est représentée lors
-de la lecture texte en Passe 1 (`None` par cohérence avec les autres types, ou
-`""` chaîne vide — en veillant à ne pas confondre case vide et échec de lookup).
-
-### 4.2 Consommation des `List<T>` et `Option<T>` en Passe 2
+### 4.1 Consommation des `List<T>` et `Option<T>` en Passe 2
 
 Le typage de Passe 1 distingue désormais clairement `Option<T>` et `List<T>`.
 Il reste à trancher comment la **Passe 2** les consomme — deux modèles sont en
@@ -221,20 +236,7 @@ balance :
 *Arbitrage à faire :* choisir entre A, B, ou un compromis (par ex. `Pour chaque`
 explicite pour les listes + comportement clair sur `Option<T>`).
 
-### 4.3 Identification des entités dans la table de correspondance (n-uplets)
-
-Quand l'utilisateur associe un n-uplet du CSV à une entité existante du
-colloscope actuel, deux pistes restent à trancher pour le script généré :
-
-- **Par clé métier (nom, nom+prénom…)** : la table de correspondance sert de
-  table de traduction vers un nom/clé propre, puis le script fait un *lookup*
-  par nom dans le document cible. Portable entre fichiers `.collomatique`, mais
-  sensible aux renommages ou homonymes.
-- **Par identifiant unique / persistant** : attacher plus fortement la référence
-  à l'objet exact du fichier (reste à voir comment, sachant que les IDs internes
-  ne sont pas garantis stables après compaction et que `WeekId` est renuméroté).
-
-### 4.4 Entités à dépendances multiples (`Incompat`, `Slot`) en Passe 1
+### 4.2 Entités à dépendances multiples (`Incompat`, `Slot`) en Passe 1
 
 Un objet comme `Incompat` (lié à une `Subject`) ou `Slot` (lié à une `Subject`
 et un `Teacher`) peut tout à fait être *matché* ou même créé en Passe 1 si les
@@ -242,14 +244,14 @@ entités dont il dépend existent déjà ou viennent d'une variable définie plu
 haut / d'une constante. À voir si on limite la création prédéfinie aux entités
 simples en réservant les cas dépendants au Python libre / à la Passe 2.
 
-### 4.5 Aperçu en direct de la Passe 1
+### 4.3 Aperçu en direct de la Passe 1
 
 Sujet jugé **orthogonal** au modèle (on peut concevoir Passe 1 et Passe 2 sans
 aperçu), mais très souhaitable pour le confort d'utilisation. Restera à voir
 comment prévisualiser les transformeurs — en particulier si du code Python libre
 est saisi dès la Passe 1.
 
-### 4.6 Détails de l'interface CLI des scripts générés
+### 4.4 Détails de l'interface CLI des scripts générés
 
 - Convention exacte des arguments CLI (`sys.argv` / `argparse`) pour le chemin
   du fichier, l'encodage, le séparateur, la feuille, les en-têtes et surtout le
@@ -257,9 +259,9 @@ est saisi dès la Passe 1.
 - Interaction exacte avec `collomatique --python-file` (passage des arguments
   supplémentaires au script).
 
-### 4.7 Passe 2 et conception détaillée de l'UI
+### 4.5 Passe 2 et conception détaillée de l'UI
 
-Volontairement mis en attente jusqu'à stabilisation de §4.1–§4.4 :
+Volontairement mis en attente jusqu'à stabilisation de §4.1–§4.2 :
 - Catalogue des actions de Passe 2 et gestion des résultats réutilisables.
 - Rapport des lignes / actions ignorées et des valeurs non reconnues (*drift*).
 - Maquette détaillée des panneaux 2, 3 et 4 (navigation, annulation, édition du
