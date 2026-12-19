@@ -7,7 +7,7 @@ use std::path::PathBuf;
 use collomatique_sheets::Sheet;
 
 use super::DocumentPayload;
-use crate::widgets::sheet_params;
+use crate::widgets::sheet_params::{self, SheetReadParams};
 
 /// The import assistant, for now reduced to the parameters a document is read
 /// with.
@@ -33,7 +33,10 @@ pub enum WindowInput {
     Accept,
 
     WidgetValidity(bool),
-    WidgetFinished(Sheet),
+    WidgetFinished {
+        sheet: Sheet,
+        params: SheetReadParams,
+    },
 }
 
 #[derive(Debug)]
@@ -120,8 +123,8 @@ impl SimpleComponent for Window {
                     sheet_params::WidgetOutput::ValidityChanged(valid) => {
                         WindowInput::WidgetValidity(valid)
                     }
-                    sheet_params::WidgetOutput::Finished(sheet) => {
-                        WindowInput::WidgetFinished(sheet)
+                    sheet_params::WidgetOutput::Finished { sheet, params } => {
+                        WindowInput::WidgetFinished { sheet, params }
                     }
                 });
 
@@ -160,6 +163,7 @@ impl SimpleComponent for Window {
                 });
             }
             WindowInput::Cancel => {
+                self.path = None;
                 if !self.hidden {
                     self.hidden = true;
                     sender.output(WindowOutput::PresentParent).unwrap();
@@ -175,9 +179,10 @@ impl SimpleComponent for Window {
             WindowInput::WidgetValidity(valid) => {
                 self.can_validate = valid;
             }
-            WindowInput::WidgetFinished(sheet) => {
-                if let Some(path) = &self.path {
+            WindowInput::WidgetFinished { sheet, params } => {
+                if let Some(path) = self.path.take() {
                     println!("Document importé : {}", path.display());
+                    println!("Paramètres : {params:?}");
                 }
                 println!("{sheet:#?}");
 

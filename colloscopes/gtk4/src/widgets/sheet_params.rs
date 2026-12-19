@@ -9,6 +9,8 @@
 //! that doing it on the main thread is not felt, and it keeps the preview and
 //! the parameters impossible to desynchronise.
 
+use std::path::Path;
+
 use encoding_rs::Encoding;
 use gtk::prelude::{
     AdjustmentExt, BoxExt, ButtonExt, CheckButtonExt, EditableExt, EntryExt, OrientableExt,
@@ -20,7 +22,8 @@ use relm4::{
 };
 
 use collomatique_sheets::{
-    CalcOptions, CalcWorkbook, Cell, ColId, CsvOptions, RowId, Sheet, read_csv,
+    CalcOptions, CalcWorkbook, Cell, ColId, CsvOptions, RowId, Sheet, format_row_selection,
+    read_csv,
 };
 
 use crate::tools::dynamic_column_view::{DynamicColumnView, LabelColumn};
@@ -39,6 +42,59 @@ impl std::fmt::Debug for CalcPayload {
         f.debug_struct("CalcPayload")
             .field("sheets", &self.workbook.sheet_names())
             .finish()
+    }
+}
+
+/// Format-specific parameters used to read a tabular document.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum SheetSourceParams {
+    Csv {
+        encoding: &'static Encoding,
+        delimiter: u8,
+    },
+    Calc {
+        sheet_name: String,
+    },
+}
+
+/// All parameters chosen by the user to read a tabular document.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SheetReadParams {
+    pub source: SheetSourceParams,
+    pub first_row_is_header: bool,
+    pub row_selection: Option<String>,
+}
+
+impl SheetReadParams {
+    /// Builds the CLI arguments (`sys.argv[1:]`) describing how to read `file_path`.
+    pub fn to_cli_args(&self, file_path: &Path) -> Vec<String> {
+        let mut args = vec![file_path.to_string_lossy().into_owned()];
+        match &self.source {
+            SheetSourceParams::Csv {
+                encoding,
+                delimiter,
+            } => {
+                args.push(String::from("--encoding"));
+                args.push(encoding.name().to_owned());
+                args.push(String::from("--delimiter"));
+                args.push(char::from(*delimiter).to_string());
+            }
+            SheetSourceParams::Calc { sheet_name } => {
+                args.push(String::from("--sheet"));
+                args.push(sheet_name.clone());
+            }
+        }
+        if self.first_row_is_header {
+            args.push(String::from("--header-row"));
+            args.push(String::from("1"));
+        } else {
+            args.push(String::from("--no-header"));
+        }
+        if let Some(rows) = &self.row_selection {
+            args.push(String::from("--rows"));
+            args.push(rows.clone());
+        }
+        args
     }
 }
 
@@ -74,14 +130,17 @@ pub enum WidgetInput {
     UpdateImportType(ImportType),
     UpdateLineMin(u32),
     UpdateLineMax(u32),
+    SelectionChanged,
 }
 
 #[derive(Debug)]
 pub enum WidgetOutput {
-    /// Whether the document currently reads without error — nothing can be
-    /// imported while it does not.
+    /// Whether the current parameters yield at least one row to import.
     ValidityChanged(bool),
-    Finished(Sheet),
+    Finished {
+        sheet: Sheet,
+        params: SheetReadParams,
+    },
 }
 
 /// The document the parameters apply to.
@@ -104,6 +163,7 @@ enum ParseState {
 pub struct Widget {
     source: Source,
     parse: ParseState,
+    last_validity: Option<bool>,
 
     encodings: Vec<(String, &'static Encoding)>,
     encoding_index: usize,
@@ -351,7 +411,7 @@ impl Component for Widget {
                         #[block_signal(line_min_changed)]
                         set_value: model.line_min.into(),
                         #[watch]
-                        set_sensitive: model.is_parsed(),
+                        set_sensitive: model.line_bounds.is_some(),
                         set_increments: (1., 5.),
                         set_wrap: false,
                         set_snap_to_ticks: true,
@@ -374,7 +434,7 @@ impl Component for Widget {
                         #[block_signal(line_max_changed)]
                         set_value: model.line_max.into(),
                         #[watch]
-                        set_sensitive: model.is_parsed(),
+                        set_sensitive: model.line_bounds.is_some(),
                         set_increments: (1., 5.),
                         set_wrap: false,
                         set_snap_to_ticks: true,
@@ -429,9 +489,21 @@ impl Component for Widget {
                 droplist::WidgetOutput::SelectionChanged(num) => WidgetInput::UpdateSheet(num),
             });
 
+        let column_view: DynamicColumnView<PreviewRow, gtk::MultiSelection> =
+            DynamicColumnView::new();
+        {
+            let sender = sender.clone();
+            column_view
+                .selection_model
+                .connect_selection_changed(move |_, _, _| {
+                    sender.input(WidgetInput::SelectionChanged);
+                });
+        }
+
         let model = Widget {
             source: Source::None,
             parse: ParseState::None,
+            last_validity: None,
             encodings: encoding_choices(encoding_rs::UTF_8),
             encoding_index: 0,
             delimiter_entry: String::from(";"),
@@ -443,7 +515,7 @@ impl Component for Widget {
             line_bounds: None,
             line_min: 1,
             line_max: 1,
-            column_view: DynamicColumnView::new(),
+            column_view,
             encoding_droplist,
             sheet_droplist,
         };
@@ -477,6 +549,7 @@ impl Component for Widget {
                 self.delimiter_use_tab = false;
                 self.reset_common_parameters();
 
+                self.last_validity = None;
                 self.source = Source::Csv { bytes };
                 self.reparse(&sender, true);
             }
@@ -489,6 +562,7 @@ impl Component for Widget {
                     .unwrap();
                 self.reset_common_parameters();
 
+                self.last_validity = None;
                 self.source = Source::Calc(payload);
                 self.reparse(&sender, true);
             }
@@ -539,17 +613,27 @@ impl Component for Widget {
                 }
                 self.show_line_numbers = show;
                 self.rebuild_preview(false);
+                self.sync_validity(&sender);
             }
             WidgetInput::UpdateImportType(import_type) => {
                 self.import_type = import_type;
+                self.sync_validity(&sender);
             }
             WidgetInput::UpdateLineMin(line_min) => {
                 self.line_min = line_min;
+                self.sync_validity(&sender);
             }
             WidgetInput::UpdateLineMax(line_max) => {
                 self.line_max = line_max;
+                self.sync_validity(&sender);
+            }
+            WidgetInput::SelectionChanged => {
+                self.sync_validity(&sender);
             }
             WidgetInput::Finish => {
+                if !self.is_valid() {
+                    return;
+                }
                 let ParseState::Parsed(sheet) = &self.parse else {
                     return;
                 };
@@ -567,10 +651,48 @@ impl Component for Widget {
                     ImportType::Selected => self.selected_rows(),
                 };
 
+                let source = match &self.source {
+                    Source::None => return,
+                    Source::Csv { .. } => {
+                        let Ok(delimiter) = self.delimiter() else {
+                            return;
+                        };
+                        SheetSourceParams::Csv {
+                            encoding: self.encodings[self.encoding_index].1,
+                            delimiter,
+                        }
+                    }
+                    Source::Calc(payload) => {
+                        let Some(sheet_name) = payload.workbook.sheet_names().get(self.sheet_index)
+                        else {
+                            return;
+                        };
+                        SheetSourceParams::Calc {
+                            sheet_name: sheet_name.clone(),
+                        }
+                    }
+                };
+
+                let row_selection = match self.import_type {
+                    ImportType::Whole => None,
+                    ImportType::Lines | ImportType::Selected => Some(format_row_selection(&rows)),
+                };
+
+                let params = SheetReadParams {
+                    source,
+                    first_row_is_header: self.first_row_is_header,
+                    row_selection,
+                };
+
                 let extract = sheet
                     .subtable(&rows, &columns)
                     .expect("the rows and columns are the sheet's own");
-                sender.output(WidgetOutput::Finished(extract)).unwrap();
+                sender
+                    .output(WidgetOutput::Finished {
+                        sheet: extract,
+                        params,
+                    })
+                    .unwrap();
             }
         }
     }
@@ -587,6 +709,29 @@ impl Widget {
 
     fn is_parsed(&self) -> bool {
         matches!(self.parse, ParseState::Parsed(_))
+    }
+
+    /// Whether the current parameters yield at least one row to import.
+    fn is_valid(&self) -> bool {
+        let ParseState::Parsed(sheet) = &self.parse else {
+            return false;
+        };
+        match self.import_type {
+            ImportType::Whole => sheet.row_count() > 0,
+            ImportType::Lines => sheet.row_ids().any(|row| {
+                let number = line_number(row);
+                self.line_min <= number && number <= self.line_max
+            }),
+            ImportType::Selected => !self.selected_rows().is_empty(),
+        }
+    }
+
+    fn sync_validity(&mut self, sender: &ComponentSender<Self>) {
+        let valid = self.is_valid();
+        if self.last_validity != Some(valid) {
+            self.last_validity = Some(valid);
+            sender.output(WidgetOutput::ValidityChanged(valid)).unwrap();
+        }
     }
 
     fn error_message(&self) -> Option<&str> {
@@ -622,8 +767,6 @@ impl Widget {
     /// `fresh` says the row range is meaningless — a new document, or another
     /// sheet of the same workbook — and must be reset to the whole document.
     fn reparse(&mut self, sender: &ComponentSender<Self>, fresh: bool) {
-        let was_valid = self.is_parsed();
-
         let first_row_is_header = self.first_row_is_header;
         let delimiter = self.delimiter();
         let encoding = self.encodings[self.encoding_index].1;
@@ -658,11 +801,7 @@ impl Widget {
 
         self.update_line_bounds(fresh);
         self.rebuild_preview(fresh);
-
-        let valid = self.is_parsed();
-        if valid != was_valid {
-            sender.output(WidgetOutput::ValidityChanged(valid)).unwrap();
-        }
+        self.sync_validity(sender);
     }
 
     /// The line numbers the document offers, and the range within them.
@@ -839,5 +978,126 @@ impl LabelColumn for PreviewColumn {
             None => line_number(item.row).to_string(),
             Some(position) => item.cells.get(position).cloned().unwrap_or_default(),
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn to_cli_args_csv_semicolon_with_header() {
+        let params = SheetReadParams {
+            source: SheetSourceParams::Csv {
+                encoding: encoding_rs::UTF_8,
+                delimiter: b';',
+            },
+            first_row_is_header: true,
+            row_selection: None,
+        };
+        assert_eq!(
+            params.to_cli_args(Path::new("/tmp/élèves.csv")),
+            vec![
+                "/tmp/élèves.csv",
+                "--encoding",
+                "UTF-8",
+                "--delimiter",
+                ";",
+                "--header-row",
+                "1",
+            ]
+        );
+    }
+
+    #[test]
+    fn to_cli_args_csv_tab_without_header() {
+        let params = SheetReadParams {
+            source: SheetSourceParams::Csv {
+                encoding: encoding_rs::UTF_8,
+                delimiter: b'\t',
+            },
+            first_row_is_header: false,
+            row_selection: None,
+        };
+        assert_eq!(
+            params.to_cli_args(Path::new("data.tsv")),
+            vec![
+                "data.tsv",
+                "--encoding",
+                "UTF-8",
+                "--delimiter",
+                "\t",
+                "--no-header",
+            ]
+        );
+    }
+
+    #[test]
+    fn to_cli_args_csv_windows_1252_with_rows() {
+        let params = SheetReadParams {
+            source: SheetSourceParams::Csv {
+                encoding: encoding_rs::WINDOWS_1252,
+                delimiter: b',',
+            },
+            first_row_is_header: true,
+            row_selection: Some(String::from("2-10,15")),
+        };
+        assert_eq!(
+            params.to_cli_args(Path::new("export.csv")),
+            vec![
+                "export.csv",
+                "--encoding",
+                "windows-1252",
+                "--delimiter",
+                ",",
+                "--header-row",
+                "1",
+                "--rows",
+                "2-10,15",
+            ]
+        );
+    }
+
+    #[test]
+    fn to_cli_args_calc_unicode_sheet_with_header() {
+        let params = SheetReadParams {
+            source: SheetSourceParams::Calc {
+                sheet_name: String::from("Élèves — MPSI 1"),
+            },
+            first_row_is_header: true,
+            row_selection: None,
+        };
+        assert_eq!(
+            params.to_cli_args(Path::new("/tmp/liste.xlsx")),
+            vec![
+                "/tmp/liste.xlsx",
+                "--sheet",
+                "Élèves — MPSI 1",
+                "--header-row",
+                "1",
+            ]
+        );
+    }
+
+    #[test]
+    fn to_cli_args_calc_without_header_with_rows() {
+        let params = SheetReadParams {
+            source: SheetSourceParams::Calc {
+                sheet_name: String::from("Feuil1"),
+            },
+            first_row_is_header: false,
+            row_selection: Some(String::from("3-8")),
+        };
+        assert_eq!(
+            params.to_cli_args(Path::new("classeur.ods")),
+            vec![
+                "classeur.ods",
+                "--sheet",
+                "Feuil1",
+                "--no-header",
+                "--rows",
+                "3-8",
+            ]
+        );
     }
 }

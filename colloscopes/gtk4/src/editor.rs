@@ -3,6 +3,7 @@ use collomatique_state::traits::Manager;
 use gtk::prelude::{ButtonExt, ObjectExt, OrientableExt, WidgetExt};
 use libadwaita::prelude::Cast;
 use relm4::RelmWidgetExt;
+use relm4::actions::{RelmAction, RelmActionGroup};
 use relm4::prelude::ComponentController;
 use relm4::{Component, ComponentParts, ComponentSender, Controller};
 use relm4::{adw, gtk};
@@ -16,6 +17,7 @@ use collomatique_state_colloscopes::Data;
 
 use crate::editor::colloscope::ColloscopeOutput;
 use crate::tools;
+use crate::widgets::sheet_params::SheetReadParams;
 
 pub const DEFAULT_FILE_STEM: &str = "FichierSansNom";
 
@@ -82,6 +84,21 @@ mod warning_op;
 mod warning_repl_replace;
 mod warning_save_ids;
 
+relm4::new_action_group!(EditorActionGroup, "editor");
+relm4::new_stateless_action!(ImportAssistantAction, EditorActionGroup, "import_assistant");
+relm4::new_stateless_action!(
+    ImportWithScriptAction,
+    EditorActionGroup,
+    "import_with_script"
+);
+
+/// Which flow an imported tabular file is headed into once loaded from disk.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ImportTarget {
+    Assistant,
+    ExistingScript,
+}
+
 #[derive(Debug)]
 pub enum EditorInput {
     Ignore,
@@ -142,6 +159,11 @@ pub enum EditorInput {
     ExportMpsFailed(PathBuf, String),
     UpdateIlpProblem(Option<std::sync::Arc<colloscope::IlpProblem>>),
     ImportAssistantClicked,
+    ImportWithScriptClicked,
+    ImportSheetParamsAccepted {
+        path: PathBuf,
+        params: SheetReadParams,
+    },
     /// A dialog somewhere below this panel just closed. The panel hosts no
     /// window of its own, so it passes the request up to the application.
     PresentParent,
@@ -167,15 +189,26 @@ pub enum EditorCommandOutput {
     FileChosen(PathBuf),
     SaveSuccessful(PathBuf),
     SaveFailed(PathBuf, String),
-    ScriptChosen(PathBuf),
+    ScriptChosen {
+        path: PathBuf,
+        args: Vec<String>,
+    },
     ScriptNotChosen,
-    ScriptLoaded(PathBuf, String),
+    ScriptLoaded {
+        path: PathBuf,
+        text: String,
+        args: Vec<String>,
+    },
     ScriptLoadingFailed(PathBuf, String),
-    ImportFileChosen(PathBuf),
+    ImportFileChosen {
+        path: PathBuf,
+        target: ImportTarget,
+    },
     ImportFileNotChosen,
     ImportFileLoaded {
         path: PathBuf,
         payload: import_assistant::DocumentPayload,
+        target: ImportTarget,
     },
     ImportLoadingFailed(PathBuf, String),
     ExportXlsxSuccessful(PathBuf),
@@ -335,6 +368,7 @@ pub struct EditorPanel {
     run_python_script_dialog: Controller<run_python_script::Dialog>,
     python_repl_window: Controller<python_repl::Window>,
     import_assistant_window: Controller<import_assistant::window::Window>,
+    sheet_params_dialog: Controller<import_assistant::sheet_params_dialog::Dialog>,
     warning_op_dialog: Controller<warning_op::Dialog>,
     warning_repl_replace_dialog: Controller<warning_repl_replace::Dialog>,
     warning_save_ids_dialog: Controller<warning_save_ids::Dialog>,
@@ -825,11 +859,11 @@ impl Component for EditorPanel {
                         },
                         // Yellow, like every other button that opens something
                         // still under development.
-                        pack_start = &gtk::Button {
-                            set_label: "Assistant d'importation",
+                        pack_start = &gtk::MenuButton {
+                            set_label: "Importer",
                             add_css_class: "frame",
                             add_css_class: "warning",
-                            connect_clicked => EditorInput::ImportAssistantClicked,
+                            set_menu_model: Some(&import_menu),
                         },
                         pack_end = &gtk::Separator {
                             set_orientation: gtk::Orientation::Vertical,
@@ -905,6 +939,10 @@ impl Component for EditorPanel {
             section! {
                 "À propos" => super::AboutAction
             }
+        },
+        import_menu: {
+            "Assistant d'importation…" => ImportAssistantAction,
+            "Importer avec un script existant…" => ImportWithScriptAction,
         }
     }
 
@@ -1159,6 +1197,18 @@ impl Component for EditorPanel {
                 import_assistant::window::WindowOutput::PresentParent => EditorInput::PresentParent,
             });
 
+        let sheet_params_dialog = import_assistant::sheet_params_dialog::Dialog::builder()
+            .transient_for(&root)
+            .launch(())
+            .forward(sender.input_sender(), |msg| match msg {
+                import_assistant::sheet_params_dialog::DialogOutput::Finished { path, params } => {
+                    EditorInput::ImportSheetParamsAccepted { path, params }
+                }
+                import_assistant::sheet_params_dialog::DialogOutput::PresentParent => {
+                    EditorInput::PresentParent
+                }
+            });
+
         let error_dialog = error_dialog::Dialog::builder()
             .transient_for(&root)
             .launch(())
@@ -1201,6 +1251,23 @@ impl Component for EditorPanel {
                 warning_compact_ids::DialogOutput::PresentParent => EditorInput::PresentParent,
             });
 
+        let import_assistant_action: RelmAction<ImportAssistantAction> = {
+            let sender = sender.clone();
+            RelmAction::new_stateless(move |_| {
+                sender.input(EditorInput::ImportAssistantClicked);
+            })
+        };
+        let import_with_script_action: RelmAction<ImportWithScriptAction> = {
+            let sender = sender.clone();
+            RelmAction::new_stateless(move |_| {
+                sender.input(EditorInput::ImportWithScriptClicked);
+            })
+        };
+        let mut group = RelmActionGroup::<EditorActionGroup>::new();
+        group.add_action(import_assistant_action);
+        group.add_action(import_with_script_action);
+        group.register_for_widget(&root);
+
         let pages_names = PanelNumbers::iter().map(|x| x.panel_name()).collect();
         let pages_titles_map =
             BTreeMap::from_iter(PanelNumbers::iter().map(|x| (x.panel_name(), x.panel_title())));
@@ -1238,6 +1305,7 @@ impl Component for EditorPanel {
             run_python_script_dialog,
             python_repl_window,
             import_assistant_window,
+            sheet_params_dialog,
             warning_op_dialog,
             warning_repl_replace_dialog,
             warning_save_ids_dialog,
@@ -1520,24 +1588,17 @@ impl Component for EditorPanel {
                 self.send_msg_for_interface_update(sender);
             }
             EditorInput::RunScriptClicked => {
-                sender.output(EditorOutput::StartOpenSaveDialog).unwrap();
-                let parent = tools::open_save::ParentWindowHandle::from_widget(root);
-                sender.oneshot_command(async move {
-                    match tools::open_save::open_python_dialog(parent).await {
-                        Some(path) => EditorCommandOutput::ScriptChosen(path),
-                        None => EditorCommandOutput::ScriptNotChosen,
-                    }
-                });
+                self.start_script_file_picker(&sender, root, Vec::new());
             }
             EditorInput::ImportAssistantClicked => {
-                sender.output(EditorOutput::StartOpenSaveDialog).unwrap();
-                let parent = tools::open_save::ParentWindowHandle::from_widget(root);
-                sender.oneshot_command(async move {
-                    match tools::open_save::open_import_dialog(parent).await {
-                        Some(path) => EditorCommandOutput::ImportFileChosen(path),
-                        None => EditorCommandOutput::ImportFileNotChosen,
-                    }
-                });
+                self.start_import_file_picker(&sender, root, ImportTarget::Assistant);
+            }
+            EditorInput::ImportWithScriptClicked => {
+                self.start_import_file_picker(&sender, root, ImportTarget::ExistingScript);
+            }
+            EditorInput::ImportSheetParamsAccepted { path, params } => {
+                let args = params.to_cli_args(&path);
+                self.start_script_file_picker(&sender, root, args);
             }
             EditorInput::RunScript { path, script, args } => {
                 self.run_python_script_dialog
@@ -1714,11 +1775,11 @@ impl Component for EditorPanel {
                 sender.output(EditorOutput::UpdateActions).unwrap();
                 sender.output(EditorOutput::SaveError(path, error)).unwrap();
             }
-            EditorCommandOutput::ScriptChosen(path) => {
+            EditorCommandOutput::ScriptChosen { path, args } => {
                 sender.output(EditorOutput::EndOpenSaveDialog).unwrap();
                 sender.oneshot_command(async move {
                     match tokio::fs::read_to_string(&path).await {
-                        Ok(text) => EditorCommandOutput::ScriptLoaded(path, text),
+                        Ok(text) => EditorCommandOutput::ScriptLoaded { path, text, args },
                         Err(e) => EditorCommandOutput::ScriptLoadingFailed(path, e.to_string()),
                     }
                 });
@@ -1726,17 +1787,13 @@ impl Component for EditorPanel {
             EditorCommandOutput::ScriptNotChosen => {
                 sender.output(EditorOutput::EndOpenSaveDialog).unwrap();
             }
-            EditorCommandOutput::ScriptLoaded(path, text) => {
+            EditorCommandOutput::ScriptLoaded { path, text, args } => {
                 self.check_script_dialog
                     .sender()
-                    .send(check_script::DialogInput::Show {
-                        path,
-                        text,
-                        args: Vec::new(),
-                    })
+                    .send(check_script::DialogInput::Show { path, text, args })
                     .unwrap();
             }
-            EditorCommandOutput::ImportFileChosen(path) => {
+            EditorCommandOutput::ImportFileChosen { path, target } => {
                 sender.output(EditorOutput::EndOpenSaveDialog).unwrap();
                 let kind = import_assistant::detect_kind(&path);
                 // Both readers work on a file, so they block: a spreadsheet is
@@ -1765,7 +1822,11 @@ impl Component for EditorPanel {
                         }
                     };
                     match payload {
-                        Ok(payload) => EditorCommandOutput::ImportFileLoaded { path, payload },
+                        Ok(payload) => EditorCommandOutput::ImportFileLoaded {
+                            path,
+                            payload,
+                            target,
+                        },
                         Err(error) => EditorCommandOutput::ImportLoadingFailed(path, error),
                     }
                 });
@@ -1773,12 +1834,27 @@ impl Component for EditorPanel {
             EditorCommandOutput::ImportFileNotChosen => {
                 sender.output(EditorOutput::EndOpenSaveDialog).unwrap();
             }
-            EditorCommandOutput::ImportFileLoaded { path, payload } => {
-                self.import_assistant_window
-                    .sender()
-                    .send(import_assistant::window::WindowInput::Show { path, payload })
-                    .unwrap();
-            }
+            EditorCommandOutput::ImportFileLoaded {
+                path,
+                payload,
+                target,
+            } => match target {
+                ImportTarget::Assistant => {
+                    self.import_assistant_window
+                        .sender()
+                        .send(import_assistant::window::WindowInput::Show { path, payload })
+                        .unwrap();
+                }
+                ImportTarget::ExistingScript => {
+                    self.sheet_params_dialog
+                        .sender()
+                        .send(import_assistant::sheet_params_dialog::DialogInput::Show {
+                            path,
+                            payload,
+                        })
+                        .unwrap();
+                }
+            },
             EditorCommandOutput::ImportLoadingFailed(path, error) => {
                 sender
                     .output(EditorOutput::ImportLoadingError(path, error))
@@ -1841,6 +1917,40 @@ enum DataUpdate {
     Undo,
     Redo,
     Replace(AppState<Data, Desc>),
+}
+
+impl EditorPanel {
+    fn start_import_file_picker(
+        &self,
+        sender: &ComponentSender<Self>,
+        root: &adw::NavigationSplitView,
+        target: ImportTarget,
+    ) {
+        sender.output(EditorOutput::StartOpenSaveDialog).unwrap();
+        let parent = tools::open_save::ParentWindowHandle::from_widget(root);
+        sender.oneshot_command(async move {
+            match tools::open_save::open_import_dialog(parent).await {
+                Some(path) => EditorCommandOutput::ImportFileChosen { path, target },
+                None => EditorCommandOutput::ImportFileNotChosen,
+            }
+        });
+    }
+
+    fn start_script_file_picker(
+        &self,
+        sender: &ComponentSender<Self>,
+        root: &adw::NavigationSplitView,
+        args: Vec<String>,
+    ) {
+        sender.output(EditorOutput::StartOpenSaveDialog).unwrap();
+        let parent = tools::open_save::ParentWindowHandle::from_widget(root);
+        sender.oneshot_command(async move {
+            match tools::open_save::open_python_dialog(parent).await {
+                Some(path) => EditorCommandOutput::ScriptChosen { path, args },
+                None => EditorCommandOutput::ScriptNotChosen,
+            }
+        });
+    }
 }
 
 impl EditorPanel {
