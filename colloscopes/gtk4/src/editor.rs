@@ -857,12 +857,8 @@ impl Component for EditorPanel {
                                 connect_clicked => EditorInput::RedoClicked,
                             },
                         },
-                        // Yellow, like every other button that opens something
-                        // still under development.
                         pack_start = &gtk::MenuButton {
                             set_label: "Importer",
-                            add_css_class: "frame",
-                            add_css_class: "warning",
                             set_menu_model: Some(&import_menu),
                         },
                         pack_end = &gtk::Separator {
@@ -1195,6 +1191,9 @@ impl Component for EditorPanel {
             .launch(())
             .forward(sender.input_sender(), |msg| match msg {
                 import_assistant::window::WindowOutput::PresentParent => EditorInput::PresentParent,
+                import_assistant::window::WindowOutput::RunScript { path, script, args } => {
+                    EditorInput::RunScript { path, script, args }
+                }
             });
 
         let sheet_params_dialog = import_assistant::sheet_params_dialog::Dialog::builder()
