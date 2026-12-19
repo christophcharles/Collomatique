@@ -1,9 +1,9 @@
-# Assistant d'importation — nouveau design (en cours de rédaction)
+# Assistant d'importation — design v2
 
-> **Statut : brouillon vivant.** Ce document remplace progressivement
-> `docs/plans/import_assistant_design.md` (devenu partiellement caduc).
-> Il distingue explicitement ce qui est acquis, les décisions arrêtées pour
-> le nouveau modèle, et les points qui restent à trancher avant l'implémentation.
+> **Statut : design stabilisé (prêt pour implémentation).** Ce document remplace
+> `docs/plans/import_assistant_design.md` (devenu partiellement caduc). Il pose
+> l'architecture retenue pour la v1 de l'assistant d'importation et le plan
+> d'implémentation par étapes.
 
 ---
 
@@ -307,19 +307,108 @@ hors norme) :
 
 ---
 
-## 5. Points restant à trancher
+## 5. Conception détaillée de l'UI (panneaux 2 et 3)
 
-### 5.1 Conception détaillée de l'UI (panneaux 2 et 3)
+### Navigation et bouton d'annulation
 
-- Présentation et édition d'une étape Variable vs une étape Action dans les
-  listes *Avant la boucle* / *Pour chaque ligne* (résumé sur une ligne +
-  dialogue modal d'édition vs édition inline).
-- Placement du bouton d'annulation (avec confirmation) et navigation
-  Précédent / Suivant / Exécuter entre les 3 panneaux.
-- Forme exacte du script Python généré (lisibilité, commentaires, helpers).
+- **Panneau 1 (`sheet_params`)** : `[Annuler]` à gauche — `[Suivant]` à droite.
+- **Panneau 2 (Configuration)** : `[Précédent] [✕]` à gauche — `[Suivant]` à
+  droite (`Précédent` tout au bord gauche pour éviter les clics accidentels sur
+  `✕`, qui porte un tooltip « Annuler »).
+- **Panneau 3 (Script Python)** : `[Précédent] [✕]` à gauche — `[Exécuter]`
+  (accentué) à droite, et `[Enregistrer le script]` en bas du panneau.
+- **Confirmation d'annulation** : déclenchée dès qu'au moins une étape a été
+  configurée (via `✕` ou fermeture fenêtre / Échap).
+- **Navigation bidirectionnelle** : revenir au panneau 1 conserve autant que
+  possible la configuration du panneau 2 (grâce aux `ColId` stables).
 
-### 5.2 API Python pour `generic/sheets`
+### Édition des étapes (panneau 2)
 
-- Noms exacts et signatures des points d'entrée Python (`clm.open_csv` /
-  `clm.open_calc` / `clm.open_sheet`, accès aux colonnes par nom ou indice,
-  parseur `--rows`).
+- **Style retenu en v1 : liste résumée + dialogue modal d'édition** (cohérent
+  avec le reste des éditeurs GTK4 de Collomatique).
+  - Chaque étape de *Avant la boucle* et *Pour chaque ligne* s'affiche sur une
+    ligne compacte et lisible (avec boutons Monter / Descendre / Modifier /
+    Supprimer).
+  - Cliquer sur « Modifier » ou sur `+ Variable` / `+ Action` ouvre un dialogue
+    modal dédié.
+- **Notations de types compactes** (évite le jargon `Option<T>` / `List<T>`) :
+  - **`?Élève`** pour une valeur optionnelle (avec tooltip explicatif),
+  - **`[Élève]`** pour une liste d'éléments non-`None`.
+- **Langue : 100 % français dans l'UI, lien discret vers le Python** :
+  - Tous les noms de types (`Élève`, `Matière`, `Colleur`, `Créneau`,
+    `Incompatibilité`, `Liste de groupes`, `Motif de semaines`, `Période`,
+    `Texte`, `Nombre`, `Date`, `Heure`, `Durée`, `Jour`) et de fonctions
+    (`Rechercher un élève`, `Créer un élève`, `Inscrire l'élève`, …) sont en
+    français, cohérents avec le reste de l'application.
+  - Dans le **dialogue d'édition**, un petit commentaire discret précise la
+    fonction / l'appel Python correspondant (ex. `doc.students` /
+    `doc.assignments.set`) pour faciliter le passage au script généré.
+  - Le script Python généré utilise les noms de variables choisis par
+    l'utilisateur (normalisés si besoin en identifiants Python valides, sans
+    collision avec `doc`/`sheet`/`row`/`clm`) et de courts commentaires en
+    français rappelant chaque étape.
+
+---
+
+## 6. API Python pour `generic/sheets`
+
+Pour qu'un même script généré fonctionne indifféremment sur un `.csv` ou un
+tableur (`.ods`, `.xlsx`, `.xls`), on expose une **fonction unique** sur le
+module `collomatique` :
+
+```python
+sheet = clm.open_sheet(
+    path,
+    *,
+    encoding=None,    # CSV uniquement (None -> détection auto via guess_encoding)
+    delimiter=None,   # CSV uniquement (None -> ';')
+    sheet=None,       # Calc uniquement (None -> 1re feuille)
+    header_row=1,     # 1-based (cohérent avec sheet_params et Calc), ou None si pas d'en-tête
+    rows=None,        # 1-based : ex. "2-50", "2,5,8-12", ou None (= toutes les lignes)
+)
+```
+
+- **Détection du format** : automatique d'après l'extension (`.ods`, `.xlsx`,
+  `.xls` → Calc ; sinon CSV).
+- **Paramètres incompatibles** : `open_sheet` lève `ValueError` si on mélange
+  des options CSV et Calc (par ex. `encoding` ou `delimiter` sur un `.ods`, ou
+  `sheet` sur un `.csv`, ou les deux à la fois).
+- **Gestion des défauts dans le script généré** : si un script a été créé depuis
+  un CSV (avec `DEFAULT_ENCODING` / `DEFAULT_DELIMITER`) et qu'il est relancé
+  plus tard sur un `.ods`, le script n'applique ses défauts CSV que lorsque le
+  fichier cible est un CSV (et `DEFAULT_SHEET` uniquement pour un tableur). Les
+  options **explicitement** passées sur la CLI restent transmises telles quelles
+  à `open_sheet` (et déclenchent donc bien `ValueError` si incompatibles).
+
+---
+
+## 7. Plan d'implémentation par étapes
+
+1. **Plomberie CLI & `sheets` en Python**
+   - Exposer `generic/sheets` dans `colloscopes/python` (`clm.open_sheet`, objet
+     `Sheet`, lignes/cellules typées, parseur `rows` 1-based, tests pytest).
+   - Transmettre `args: Vec<String>` dans `sys.argv` via
+     `colloscopes/python-runner`, `AppInitMsg::RunPythonScript`, et
+     `collomatique --python-file <script> -- [args...]`.
+2. **Paramètres de lecture en sortie de `sheet_params`**
+   - Faire remonter les paramètres de lecture retenus (CSV vs Calc, encodage,
+     délimiteur, feuille, `header_row`, sélection de lignes) à côté de `Sheet`
+     dans `sheet_params::WidgetOutput::Finished`.
+   - Ajouter le flux GUI **« Importer avec un script existant »** (sélecteur de
+     fichier + `sheet_params` + choix de script → exécution avec `sys.argv`).
+3. **Modèle de données de l'assistant & générateur de script Python**
+   - Définir le modèle Rust pur (sans GTK) : sections *Avant la boucle* /
+     *Pour chaque ligne*, variables (chaîne de repli, typage `?T` / `[T]`,
+     produit cartésien), actions ciblées, catalogue v1, génération du script
+     Python (`argparse`, helpers lisibles, commentaires français).
+   - Tests bout-en-bout exécutant réellement le script généré sur un CSV exemple
+     (notamment un test complet reproduisant `import_pronote_web_2026_08_31.py`
+     sur document vide et sur document déjà peuplé).
+4. **UI GTK4 des panneaux 2 et 3**
+   - Intégrer la navigation 3 panneaux dans `import_assistant/window.rs`
+     (`[Précédent] [✕] ... [Suivant]/[Exécuter]`, confirmation d'annulation).
+   - Implémenter le panneau 2 (aperçu du tableau en haut, listes *Avant la
+     boucle* et *Pour chaque ligne* en bas, dialogues d'édition Variable/Action
+     avec notations `?Type`/`[Type]` et indice Python discret).
+   - Implémenter le panneau 3 (affichage monospace du script, « Enregistrer le
+     script », « Exécuter » via le même chemin `sys.argv`).
