@@ -224,10 +224,6 @@ impl Component for Widget {
                 },
             },
 
-            gtk::Separator {
-                set_orientation: gtk::Orientation::Horizontal,
-            },
-
             gtk::Frame {
                 set_vexpand: true,
 
@@ -297,10 +293,6 @@ impl Component for Widget {
                         },
                     },
                 },
-            },
-
-            gtk::Separator {
-                set_orientation: gtk::Orientation::Horizontal,
             },
 
             gtk::Box {
