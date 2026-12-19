@@ -2,8 +2,8 @@
 
 > **Statut : brouillon vivant.** Ce document remplace progressivement
 > `docs/plans/import_assistant_design.md` (devenu partiellement caduc).
-> Il distingue explicitement ce qui est acquis, les pistes retenues pour la suite,
-> et les points encore en discussion avant de passer à la Passe 2 et à l'UI.
+> Il distingue explicitement ce qui est acquis, les décisions arrêtées pour
+> le nouveau modèle, et les points qui restent à trancher avant l'implémentation.
 
 ---
 
@@ -14,6 +14,12 @@ permet de construire **un script Python réutilisable** qui importe des données
 un document Collomatique. Générer du Python (plutôt qu'importer en boîte noire)
 reste le cœur du design : le script est lisible, modifiable à la main pour les cas
 tordus, et réutilisable sur d'autres fichiers ou d'autres années.
+
+**Critère minimal de référence (« minimum syndical ») :** l'assistant doit
+permettre de reproduire (et à terme de remplacer) le script
+`scripts/import_pronote_web_2026_08_31.py` (élèves + matières/options +
+inscriptions), et couvrir proprement les autres imports usuels (colleurs,
+créneaux, incompatibilités, listes de groupes).
 
 Ce qui est **déjà implémenté et conservé** de la première version :
 
@@ -26,18 +32,46 @@ Ce qui est **déjà implémenté et conservé** de la première version :
   widget GTK4 réutilisable configurant CSV (encodage pré-rempli, séparateur,
   tabulation) ou Calc (choix de la feuille), ligne d'en-têtes, aperçu en direct,
   numéros de lignes, et sélection des lignes à importer (tout / plage / sélection).
-- **Architecture en deux passes** :
-  1. **Passe 1** : extraction et typage des données du tableau (y compris mise en
-     correspondance / création d'entités du colloscope).
-  2. **Passe 2** : exécution ligne par ligne des actions sur le document à partir
-     des variables produites en Passe 1.
 - **Exécution du script** : via le mécanisme existant d'exécution de script Python
   (sous-processus worker, résultat validé en un seul créneau d'annulation,
   `clm.default_document()` + `with doc.transaction(...)` + `doc.save()`).
 
 ---
 
-## 2. Chargement du tableau et invocation des scripts
+## 2. Structure générale de l'assistant (3 panneaux)
+
+L'assistant abandonne la découpe en 4 panneaux (« 2 passes » séparées + aperçu
+temps réel des variables) au profit de **3 panneaux** :
+
+1. **Chargement du fichier** (`sheet_params`, déjà implémenté) : choix du
+   fichier, paramètres CSV/Calc, en-têtes, sélection des lignes.
+2. **Configuration de l'import** (un seul panneau) :
+   - **En haut** : aperçu en lecture seule du tableau chargé (en-têtes, numéros
+     de colonnes et lignes retenues), pour garder les données brutes sous les
+     yeux pendant toute la configuration. Pas d'aperçu temps réel des variables
+     (inutilement complexe avec les créations ; la vérification se fait via le
+     script généré et une transaction annulable en un `Ctrl+Z`).
+   - **En bas (pleine largeur)** : une **liste ordonnée d'étapes** exécutées
+     ligne par ligne, distinguant visuellement deux sortes de lignes :
+     - des **Variables** (nommées, typées `Option<T>` ou `List<T>`, avec chaîne
+       de repli `[f1, f2, …]`) ;
+     - des **Actions** (sans nom, sans type de sortie, sans chaîne de repli :
+       uniquement des modifications du colloscope).
+3. **Script Python généré** : lecture du script, « Enregistrer le script » et
+   « Exécuter ».
+
+Dans le script Python généré, l'exécution se fait en **une seule boucle**
+`for row in sheet:` (les éventuelles valeurs qui ne dépendent d'aucune colonne
+pouvant être calculées une fois avant la boucle). L'ordre des étapes de haut en
+bas correspond exactement à l'ordre d'exécution dans le corps de boucle.
+
+*(Si un cas très rare nécessite réellement deux boucles sur le fichier — par ex.
+une référence avant de la ligne 1 vers la ligne 8 — l'utilisateur peut éditer le
+script Python généré.)*
+
+---
+
+## 3. Chargement du tableau et invocation des scripts
 
 ### Choix écartés
 
@@ -63,7 +97,8 @@ surcharges de paramètres de lecture) par la **ligne de commande (`sys.argv`)** 
   séparateur, feuille, ligne d'en-tête…).
 - **En CLI / batch** : passer simplement le chemin du fichier suffit tant que le
   format correspond à celui d'origine ; on peut aussi surcharger les paramètres
-  de lecture par options CLI.
+  de lecture par options CLI (et activer les traces de progression via
+  `-v` / `--verbose`).
 - **Sans fichier fourni** (par ex. si le script est lancé tel quel par
   « Exécuter un script » sans argument) : le script échoue proprement en
   indiquant qu'aucun fichier n'a été spécifié.
@@ -83,40 +118,43 @@ surcharges de paramètres de lecture) par la **ligne de commande (`sys.argv`)** 
 
 ---
 
-## 3. Passe 1 : variables typées et transformeurs
+## 4. Modèle de données et d'exécution (Variables et Actions)
 
-### Principe général : séquence plate de variables chaînables
+### Types et règle unique (sans exception)
 
 On abandonne les **tuples hétérogènes** en sortie de transformeur ainsi que
-l'imbrication d'adaptateurs à l'intérieur d'un transformeur unique. À la place :
+l'imbrication d'adaptateurs à l'intérieur d'un transformeur unique (pour extraire
+nom et prénom d'une même colonne, on crée deux variables distinctes).
 
-- La Passe 1 est une **séquence ordonnée de variables nommées** (une ligne =
-  une variable).
-- Une variable peut prendre en entrée :
-  - des **colonnes** du tableau,
-  - des **valeurs constantes** saisies à la main (0 colonne ou mixte),
-  - des **variables définies plus haut** dans la Passe 1 (d'où la nécessité de
-    pouvoir réordonner les lignes et de référencer les variables par identité
-    stable).
-- Si on veut extraire le nom et le prénom d'une même colonne, on ajoute
-  simplement deux variables distinctes.
-- **Types de sortie autorisés** (y compris pour le Python libre) : un ensemble
-  fermé de types de base fortement typés :
+- **Ensemble fermé de types de base fortement typés** :
   - scalaires : texte, nombre, booléen, date, heure, durée, jour… ;
   - objets du colloscope : matière (`Subject`), élève (`Student`), colleur
-    (`Teacher`), liste de groupes (`GroupList`), motif de semaines
-    (`WeekPattern`), période (`Period`), incompatibilité (`Incompat`)…
-- Chaque variable a exactement l'une de ces **deux formes de type** (jamais de
-  `List<Option<T>>` ni de `List<List<T>>`) :
+    (`Teacher`), créneau (`Slot`), incompatibilité (`Incompat`), liste de
+    groupes (`GroupList`), motif de semaines (`WeekPattern`), période (`Period`).
+- **Exactement deux formes de type** (jamais de `List<Option<T>>` ni de
+  `List<List<T>>`) :
   - **`Option<T>`** (`Some(x)` ou `None`),
   - **`List<T>`** (liste d'éléments `T` non-`None` ; une liste vide `[]` est
     distincte de `None`).
+- **Règle unique appliquée partout (Variables comme Actions, sans exception) :**
+  - **`None` est toujours ignoré** (saute l'évaluation de la fonction ou
+    l'exécution de l'action).
+  - **`List<T>` déclenche toujours le produit cartésien** sur les entrées de
+    type liste distinctes qui apparaissent dans l'étape.
+- **Pas de code Python libre dans l'assistant en v1** (ni en Variable, ni en
+  Action) : garde le modèle et l'UI simples ; pour tout cas hors norme, on édite
+  le script Python généré à l'étape 3.
 
-### Chaîne de fonctions et produit cartésien sur une variable
+### Étapes « Variable » : chaîne de repli et produit cartésien
 
-Chaque variable de Passe 1 porte une **liste ordonnée de fonctions** (`f1`,
-`f2`, …) de même type de base de sortie `R`, essayées les unes après les autres
-jusqu'au premier résultat non-`None` :
+Chaque Variable est nommée, typée, et peut prendre en entrée des **colonnes** du
+tableau, des **valeurs constantes** saisies à la main, ou des **variables
+définies plus haut** (référencées par identité stable pour supporter le
+réordonnancement).
+
+Elle porte une **liste ordonnée de fonctions** (`f1`, `f2`, …) de même type de
+base de sortie `R`, essayées les unes après les autres jusqu'au premier résultat
+non-`None` :
 
 - **Domaine d'itération déduit automatiquement :** l'assistant collecte
   l'ensemble des **variables de type `List`** distinctes qui apparaissent dans
@@ -130,41 +168,67 @@ jusqu'au premier résultat non-`None` :
   - On parcourt le **produit cartésien** `L1 × … × Lk`.
   - Pour chaque élément / n-uplet, on déroule `f1`, puis `f2` si `None`, etc.
   - Si toutes les fonctions renvoient `None` pour un élément, cet élément est
-    simplement écarté (`filter_map` → pas de `None` dans une `List<R>`).
+    écarté (`filter_map` → pas de `None` dans une `List<R>`).
   - Si une fonction est elle-même productrice de liste (ex. `split`), ses
     résultats sont aplatis dans la liste de sortie (`extend` → pas de
     `List<List<R>>`).
 
-Ce mécanisme permet de **séparer `lookup` et `create`** comme primitives
-indépendantes tout en conservant :
-- `[lookup]` seul → recherche uniquement (`None` si absent, filtré dans une liste) ;
-- `[lookup, create]` → *lookup-or-create* **naturellement idempotent** (y compris
-  élément par élément sur une liste : ce qui existe est retrouvé, ce qui manque
-  est créé, et la ligne suivante retrouve ce qui vient d'être créé) ;
-- `[create]` seul → toujours créer (utile si on souhaite autoriser des homonymes) ;
+Ce mécanisme sépare **`lookup` et `create`** comme primitives indépendantes tout
+en offrant naturellement :
+- `[lookup]` seul → recherche uniquement ;
+- `[lookup, create]` → *lookup-or-create* **idempotent** (y compris élément par
+  élément sur une liste) ;
+- `[create]` seul → création sans recherche préalable ;
 - `[lookup_1, lookup_2, constante]` → replis en cascade sans concept supplémentaire.
 
-### Comportement sur les cases vides, `lookup` et `create` (v1)
+### Étapes « Action » et création minimale
+
+Pour que la règle « `None` est toujours ignoré » reste **sans exception** même
+face aux champs facultatifs du modèle Collomatique :
+
+- **`create_*` minimal + valeurs par défaut statiques** : chaque primitive de
+  création ne prend en entrée variable que ses **champs obligatoires** (ex.
+  `create_student(prénom, nom)`, `create_subject(nom)`,
+  `create_slot(matière, colleur, jour, heure)`, `create_incompat(nom, matière)`),
+  et initialise les autres champs à des valeurs par défaut configurables sur le
+  bloc (y compris `None`, par ex. `week_pattern = None`, `extra_info = ""`,
+  `cost = 0`).
+- **Actions ciblées** : les propriétés facultatives issues de colonnes du CSV
+  sont renseignées ensuite par des actions unitaires (`Définir l'email`,
+  `Définir le téléphone`, `Définir le motif de semaines`, `Définir la salle`,
+  `Définir le coût`…). Si la colonne est vide (`None`), l'action est ignorée —
+  ce qui laisse la valeur par défaut (ou la valeur existante) intacte sans
+  jamais rien écraser par erreur.
+- **Intercalage naturel** : grâce à la liste unique ordonnée d'étapes, une action
+  préalable requise par un invariant Collomatique peut s'exécuter avant une
+  création qui en dépend (par ex. `Rattacher colleur à matière(colleur, matière)`
+  avant `créneau = [create_slot(matière, colleur, jour, heure)]`, puis
+  `Définir motif de semaines(créneau, semaines)`).
+
+### Cases vides, `lookup`, `create`, avertissements et erreurs (v1)
 
 - **Case vide = `None` (y compris en texte)** : cohérent avec `generic/sheets`
-  (qui produit déjà `Cell::Empty` pour une chaîne vide en CSV comme en Calc) et
-  avec les autres accesseurs typés (`to_int`, `to_date`, `to_time`…). Si on
-  souhaite explicitement une chaîne vide `""` (ex. pour une propriété texte en
-  Passe 2), il suffit d'ajouter le repli `[read_text(col), constante("")]`.
-- **`lookup` (v1)** : renvoie l'objet uniquement s'il y a un **match unique** ;
-  si 0 ou plusieurs matchs, renvoie `None` (avec un avertissement dans les logs
-  en cas de matchs multiples). *Évolution v2 possible :* option « prendre le
-  premier match ».
-- **`create` (v1)** : échoue et renvoie `None` si un objet correspondant existe
-  déjà (évite de multiplier les doublons, notamment si `lookup` a renvoyé `None`
-  à cause d'une ambiguïté). *Évolution v2 possible :* option « autoriser les
-  doublons » (ex. élèves homonymes).
+  (`Cell::Empty` pour une chaîne vide en CSV comme en Calc) et les autres
+  accesseurs typés. Si on souhaite explicitement une chaîne vide `""`, utiliser
+  le repli `[read_text(col), constante("")]`.
+- **`None` ignoré** : silencieux par défaut (fonctionnement normal).
+- **`lookup` (v1)** : renvoie l'objet uniquement sur **match unique** ; si 0
+  match, renvoie `None` silencieusement ; si **plusieurs matchs**, renvoie `None`
+  et affiche un `print` d'avertissement. *(Évolution v2 : option « prendre le
+  premier match ».)*
+- **`create` (v1)** : échoue, renvoie `None` et affiche un `print`
+  d'avertissement si un objet correspondant existe déjà (évite notamment de
+  créer un 3e doublon quand `lookup` a renvoyé `None` par ambiguïté).
+  *(Évolution v2 : option « autoriser les doublons ».)*
+- **Erreur API Collomatique** (ex. violation d'invariant) : on laisse
+  l'exception remonter et stopper le script (la transaction annule tout).
+- **Progression** : `print` de progression piloté par un flag CLI
+  `-v` / `--verbose`.
 
-### Catalogue de primitives envisagé
+### Catalogue envisagé (v1)
 
-L'objectif est de rester **volontairement limité** (éviter de reconstruire un
-langage visuel Turing-complet : le code Python libre ou l'édition du script
-final sert de soupape pour les cas hors norme).
+Volontairement limité (le script Python généré sert de soupape pour les cas
+hors norme) :
 
 - **Lecture / conversions simples** : texte, nombre, booléen, date, heure, durée, jour.
 - **Transformations de chaînes / listes** :
@@ -173,96 +237,67 @@ final sert de soupape pour les cas hors norme).
     `Jean DUPONT`, etc., tout en restant lisible dans le script généré) ;
   - découpage d'une chaîne en liste (`split` par séparateur) ;
   - regroupement de plusieurs colonnes en liste (ex. `Option 1..4` → `List<str>`) ;
-  - **traduction (table de correspondance simple)** : associe une liste de
-    valeurs d'entrée à des valeurs de sortie (ex. noms de matières Pronote
-    bizarres → noms de matières du colloscope), renvoie `None` si la valeur
-    n'est pas dans la table. Grâce à la chaîne de repli de Passe 1, on obtient
-    sans mécanisme supplémentaire :
-    - `[traduire(x)]` seul → ignore ce qui n'est pas listé ;
-    - `[traduire(x), x]` → traduit les exceptions et conserve le reste tel quel ;
-    - `[traduire(x), constante("Autre")]` → valeur par défaut ;
-    - fonctionne aussi élément par élément sur une `List<str>`, et le Python
-      généré est un simple `dict.get(x)`.
-- **Entités du colloscope** :
-  - **`lookup`** par type d'objet (nom, nom+prénom, avec options de casse…) ;
-  - **`create`** par type d'objet (avec valeurs par défaut des champs et
-    injection des entrées) ;
-  - **`constante`** (valeur scalaire saisie à la main ou entité choisie dans le
-    colloscope courant).
-- **Code Python libre** : déclare un type de sortie dans l'ensemble fermé.
+  - **traduction (table de correspondance simple)** : associe des valeurs
+    d'entrée à des valeurs de sortie, renvoie `None` si absent. Composée avec la
+    chaîne de repli, elle donne `[traduire(x)]` (ignore le reste),
+    `[traduire(x), x]` (traduit les exceptions), `[traduire(x), constante("Autre")]`
+    (valeur par défaut), marche sur `List<str>`, et génère un simple `dict.get(x)`.
+- **Entités du colloscope (Variables `lookup` / `create` + Actions ciblées)** :
+  - **Élèves (`Student`)** : `lookup`, `create(prénom, nom)` ; actions
+    `Définir email`, `Définir téléphone`, `Exclure / inclure`,
+    `Inscrire / désinscrire(élève, matière, période)`.
+  - **Matières (`Subject`)** : `lookup`, `create(nom)` (avec choix statique :
+    interrogation par défaut ou sans interrogation) ; actions
+    `Associer liste de groupes(période, matière, liste)` (+ paramétrage
+    d'interrogation).
+  - **Colleurs (`Teacher`)** : `lookup`, `create(prénom, nom)` ; actions
+    `Définir email`, `Définir téléphone`, `Rattacher à une matière(colleur, matière)`.
+  - **Créneaux (`Slot`)** : `create(matière, colleur, jour, heure)` ; actions
+    `Définir salle/info`, `Définir motif de semaines`, `Définir coût`.
+  - **Incompatibilités (`Incompat`)** : `lookup(nom, matière)`,
+    `create(nom, matière)` ; actions `Ajouter un créneau horaire`,
+    `Définir motif de semaines`, `Définir nb créneaux libres min`.
+  - **Listes de groupes (`GroupList`)** : `lookup(nom)`, `create(nom)` ; action
+    `Ajouter élève au groupe(liste, nom_groupe, élève)`.
+  - **Motifs de semaines (`WeekPattern`)** : `lookup(nom)`, `create(nom)`.
+  - **Périodes (`Period`)** : *(modélisation précise encore en discussion, voir §5.1)*.
+- **Constantes** : valeur scalaire saisie à la main (ou entité choisie).
 - *(Piste ouverte)* : certaines briques génériques peuvent vivre dans le module
   `collomatique` lui-même pour alléger le script généré et servir aussi aux
   scripts écrits à la main.
 
 ### Référence aux colonnes dans le script généré
 
-Les deux modes ont des cas d'usage légitimes (Pronote peut aussi bien insérer
-une colonne que renommer un en-tête d'une année sur l'autre).
-
-- **Option globale de la Passe 1** : choisir si le script généré référence les
-  colonnes **par nom d'en-tête** ou **par numéro de colonne**.
-- On ne mélange pas les deux dans l'UI de base (pour éviter la confusion ;
-  quelqu'un qui a besoin d'un mélange ponctuel édite le script Python généré).
-- Dans l'assistant lui-même, les références restent liées au fichier exemple via
-  `ColId` et se traduisent dans l'un ou l'autre schéma à la génération du script.
+- **Option globale du panneau 2** : choisir si le script généré référence les
+  colonnes **par nom d'en-tête** ou **par numéro de colonne** (sans mélanger les
+  deux dans l'UI).
+- Dans l'assistant, les références restent liées au fichier exemple via `ColId`
+  et se traduisent dans l'un ou l'autre schéma à la génération du script.
 
 ---
 
-## 4. Points ouverts et arbitrages en cours
+## 5. Points restant à trancher
 
-### 4.1 Consommation des `List<T>` et `Option<T>` en Passe 2
+### 5.1 Gestion des périodes (`Period`)
 
-Le typage de Passe 1 distingue désormais clairement `Option<T>` et `List<T>`.
-Il reste à trancher comment la **Passe 2** les consomme — deux modèles sont en
-balance :
+Comment sélectionner/créer la ou les périodes cibles (ex. pour `Inscrire` ou
+`Associer liste de groupes`) alors que les périodes n'ont pas de nom dans
+Collomatique (uniquement leur ordre) et qu'un nouveau document peut n'en contenir
+aucune. *(En cours de discussion.)*
 
-- **Modèle A — Déstructuration explicite (`Pour chaque` + `Si` / `Sinon`)**
-  - Blocs **`Pour chaque <x> dans <liste>`** (introduit une variable locale `<x>`
-    de type `T` non optionnel) et **`Si <var> est défini [Sinon ...]`**.
-  - *Pour* : propre, peu de *footguns*, général, gère `Sinon`, miroir 1-pour-1
-    du Python généré.
-  - *Contre* : plus lourd dans l'UI pour un débutant.
+### 5.2 Détails de l'interface CLI des scripts générés
 
-- **Modèle B — Produit cartésien implicite en Passe 2**
-  - Une règle s'exécute sur le produit cartésien de ses entrées obligatoires
-    (`Option<T>` = 0 ou 1 élément, `List<T>` = N éléments) ; si une entrée
-    obligatoire est vide, la règle ne s'exécute pas.
-  - *Attention* : pour les paramètres **optionnels** d'une action (`email`,
-    `tel`, `week_pattern` = toutes les semaines), `None` doit être transmis tel
-    quel sans annuler l'action.
-  - *Pour* : UI plus simple sur les cas courants (et édition Python en secours).
-  - *Contre* : *footguns* sur produits cartésiens inattendus, pas de `Sinon`.
+- Convention exacte des arguments CLI (`sys.argv` / `argparse`) : chemin du
+  fichier, encodage, séparateur, feuille, en-têtes, `-v` / `--verbose`, et
+  **filtrage des lignes** (plage de lignes ou sélection manuelle issue de
+  `sheet_params`).
+- Interaction exacte avec `collomatique --python-file` (transmission des
+  arguments supplémentaires au script).
 
-*Arbitrage à faire :* choisir entre A, B, ou un compromis (par ex. `Pour chaque`
-explicite pour les listes + comportement clair sur `Option<T>`).
+### 5.3 Conception détaillée de l'UI (panneaux 2 et 3)
 
-### 4.2 Entités à dépendances multiples (`Incompat`, `Slot`) en Passe 1
-
-Un objet comme `Incompat` (lié à une `Subject`) ou `Slot` (lié à une `Subject`
-et un `Teacher`) peut tout à fait être *matché* ou même créé en Passe 1 si les
-entités dont il dépend existent déjà ou viennent d'une variable définie plus
-haut / d'une constante. À voir si on limite la création prédéfinie aux entités
-simples en réservant les cas dépendants au Python libre / à la Passe 2.
-
-### 4.3 Aperçu en direct de la Passe 1
-
-Sujet jugé **orthogonal** au modèle (on peut concevoir Passe 1 et Passe 2 sans
-aperçu), mais très souhaitable pour le confort d'utilisation. Restera à voir
-comment prévisualiser les transformeurs — en particulier si du code Python libre
-est saisi dès la Passe 1.
-
-### 4.4 Détails de l'interface CLI des scripts générés
-
-- Convention exacte des arguments CLI (`sys.argv` / `argparse`) pour le chemin
-  du fichier, l'encodage, le séparateur, la feuille, les en-têtes et surtout le
-  **filtrage des lignes** (plage de lignes ou sélection manuelle de `sheet_params`).
-- Interaction exacte avec `collomatique --python-file` (passage des arguments
-  supplémentaires au script).
-
-### 4.5 Passe 2 et conception détaillée de l'UI
-
-Volontairement mis en attente jusqu'à stabilisation de §4.1–§4.2 :
-- Catalogue des actions de Passe 2 et gestion des résultats réutilisables.
-- Rapport des lignes / actions ignorées et des valeurs non reconnues (*drift*).
-- Maquette détaillée des panneaux 2, 3 et 4 (navigation, annulation, édition du
-  code généré).
+- Présentation et édition d'une étape Variable vs une étape Action dans la liste
+  ordonnée sous le tableau.
+- Placement du bouton d'annulation (avec confirmation) et navigation
+  Précédent / Suivant entre les 3 panneaux.
+- Forme exacte du script Python généré (lisibilité, commentaires, helpers).
