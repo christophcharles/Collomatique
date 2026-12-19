@@ -3,6 +3,12 @@ use std::path::Path;
 
 use crate::widgets::sheet_params::CalcPayload;
 
+// Pure-Rust data model and French catalog for the Import Assistant v2;
+// `allow(dead_code)` will be removed once codegen and Panel 2/3 UI wire them in.
+#[allow(dead_code)]
+pub mod catalog;
+#[allow(dead_code)]
+pub mod model;
 pub mod sheet_params_dialog;
 pub mod window;
 
