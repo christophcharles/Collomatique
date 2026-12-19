@@ -27,6 +27,6 @@ assert sys.stderr.encoding.lower().replace('-', '') == 'utf8', sys.stderr.encodi
 "
     .to_string();
 
-    collomatique_python_runner::run_python_script(script, None, None)
+    collomatique_python_runner::run_python_script(script, "<test>", &[], None, None)
         .expect("the interpreter should be in UTF-8 mode");
 }

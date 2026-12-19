@@ -114,7 +114,11 @@ pub enum EditorInput {
     ContinueOp,
     CancelOp,
     RunScriptClicked,
-    RunScript(PathBuf, String),
+    RunScript {
+        path: PathBuf,
+        script: String,
+        args: Vec<String>,
+    },
     OpenPythonRepl,
     /// The console asks for the document, as it is now.
     ReplDataRequest {
@@ -1111,9 +1115,11 @@ impl Component for EditorPanel {
             .transient_for(&root)
             .launch(())
             .forward(sender.input_sender(), |msg| match msg {
-                check_script::DialogOutput::Run(path, script) => {
-                    EditorInput::RunScript(path, script)
-                }
+                check_script::DialogOutput::Run { path, text, args } => EditorInput::RunScript {
+                    path,
+                    script: text,
+                    args,
+                },
                 check_script::DialogOutput::PresentParent => EditorInput::PresentParent,
             });
 
@@ -1533,14 +1539,15 @@ impl Component for EditorPanel {
                     }
                 });
             }
-            EditorInput::RunScript(path, script) => {
+            EditorInput::RunScript { path, script, args } => {
                 self.run_python_script_dialog
                     .sender()
-                    .send(run_python_script::DialogInput::Run(
+                    .send(run_python_script::DialogInput::Run {
                         path,
                         script,
-                        self.data.clone(),
-                    ))
+                        args,
+                        app_state: self.data.clone(),
+                    })
                     .unwrap();
             }
             EditorInput::OpenPythonRepl => {
@@ -1722,7 +1729,11 @@ impl Component for EditorPanel {
             EditorCommandOutput::ScriptLoaded(path, text) => {
                 self.check_script_dialog
                     .sender()
-                    .send(check_script::DialogInput::Show(path, text))
+                    .send(check_script::DialogInput::Show {
+                        path,
+                        text,
+                        args: Vec::new(),
+                    })
                     .unwrap();
             }
             EditorCommandOutput::ImportFileChosen(path) => {

@@ -9,18 +9,27 @@ pub struct Dialog {
     move_front: bool,
     path: PathBuf,
     text: String,
+    args: Vec<String>,
 }
 
 #[derive(Debug)]
 pub enum DialogInput {
-    Show(PathBuf, String),
+    Show {
+        path: PathBuf,
+        text: String,
+        args: Vec<String>,
+    },
     Cancel,
     Run,
 }
 
 #[derive(Debug)]
 pub enum DialogOutput {
-    Run(PathBuf, String),
+    Run {
+        path: PathBuf,
+        text: String,
+        args: Vec<String>,
+    },
     /// The dialog just closed: whoever owns the window underneath should bring
     /// it back to the front, because Windows will not do it on its own.
     PresentParent,
@@ -87,6 +96,18 @@ impl SimpleComponent for Dialog {
                         #[watch]
                         set_label: &model.path.to_string_lossy(),
                     },
+                    gtk::Label {
+                        set_margin_all: 5,
+                        add_css_class: "dimmed",
+                        add_css_class: "monospace",
+                        set_wrap: true,
+                        set_wrap_mode: gtk::pango::WrapMode::Char,
+                        set_selectable: true,
+                        #[watch]
+                        set_visible: !model.args.is_empty(),
+                        #[watch]
+                        set_label: &super::run_python_script::format_args_label(&model.args),
+                    },
                 },
             }
         }
@@ -102,6 +123,7 @@ impl SimpleComponent for Dialog {
             move_front: false,
             path: PathBuf::new(),
             text: String::new(),
+            args: Vec::new(),
         };
 
         let widgets = view_output!();
@@ -112,11 +134,12 @@ impl SimpleComponent for Dialog {
     fn update(&mut self, msg: Self::Input, sender: ComponentSender<Self>) {
         self.move_front = false;
         match msg {
-            DialogInput::Show(path, text) => {
+            DialogInput::Show { path, text, args } => {
                 self.hidden = false;
                 self.move_front = true;
                 self.path = path;
                 self.text = text;
+                self.args = args;
             }
             DialogInput::Cancel => {
                 if !self.hidden {
@@ -129,7 +152,11 @@ impl SimpleComponent for Dialog {
                     self.hidden = true;
                     sender.output(DialogOutput::PresentParent).unwrap();
                     sender
-                        .output(DialogOutput::Run(self.path.clone(), self.text.clone()))
+                        .output(DialogOutput::Run {
+                            path: self.path.clone(),
+                            text: self.text.clone(),
+                            args: self.args.clone(),
+                        })
                         .unwrap();
                 }
             }
