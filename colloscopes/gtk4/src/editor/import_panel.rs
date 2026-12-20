@@ -5,6 +5,7 @@ use std::path::PathBuf;
 
 use adw::prelude::{ActionRowExt, PreferencesRowExt};
 use gtk::prelude::{BoxExt, ButtonExt, ListBoxRowExt, OrientableExt, WidgetExt};
+use relm4::RelmWidgetExt;
 use relm4::factory::FactoryView;
 use relm4::prelude::{DynamicIndex, FactoryComponent, FactoryVecDeque};
 use relm4::{
@@ -270,61 +271,27 @@ impl Component for ImportPanel {
 
     view! {
         #[root]
-        gtk::ScrolledWindow {
+        gtk::Box {
+            set_orientation: gtk::Orientation::Vertical,
             set_hexpand: true,
             set_vexpand: true,
 
-            adw::Clamp {
-                set_maximum_size: 860,
-                set_tightening_threshold: 600,
+            adw::Banner {
+                set_title: "Fonctionnalité en cours de développement : l'assistant d'importation et le recueil de scripts sont susceptibles d'évoluer.",
+                set_revealed: true,
+            },
 
-                #[wrap(Some)]
-                set_child = &gtk::Box {
+            gtk::ScrolledWindow {
+                set_hexpand: true,
+                set_vexpand: true,
+                set_margin_all: 5,
+                set_policy: (gtk::PolicyType::Automatic, gtk::PolicyType::Automatic),
+
+                gtk::Box {
                     set_orientation: gtk::Orientation::Vertical,
-                    set_spacing: 24,
-                    set_margin_top: 24,
-                    set_margin_bottom: 24,
-                    set_margin_start: 16,
-                    set_margin_end: 16,
-
-                    // Top action bar
-                    gtk::Box {
-                        set_orientation: gtk::Orientation::Horizontal,
-                        set_spacing: 10,
-                        set_hexpand: true,
-
-                        gtk::Button {
-                            add_css_class: "suggested-action",
-                            set_tooltip_text: Some("Ouvrir l'assistant d'importation sur un fichier tableur"),
-                            adw::ButtonContent {
-                                set_icon_name: "list-add-symbolic",
-                                set_label: "Créer un nouveau script",
-                            },
-                            connect_clicked => ImportPanelInput::CreateNewScriptClicked,
-                        },
-
-                        gtk::Box {
-                            set_hexpand: true,
-                        },
-
-                        gtk::Button {
-                            set_tooltip_text: Some("Copier un fichier .py dans le recueil local"),
-                            adw::ButtonContent {
-                                set_icon_name: "document-open-symbolic",
-                                set_label: "Importer un script…",
-                            },
-                            connect_clicked => ImportPanelInput::ImportLocalScriptClicked,
-                        },
-
-                        gtk::Button {
-                            set_tooltip_text: Some("Exécuter un fichier .py depuis le disque sans l'ajouter au recueil"),
-                            adw::ButtonContent {
-                                set_icon_name: "media-playback-start-symbolic",
-                                set_label: "Exécuter un script extérieur…",
-                            },
-                            connect_clicked => ImportPanelInput::ChooseExternalScriptClicked,
-                        },
-                    },
+                    set_hexpand: true,
+                    set_margin_all: 5,
+                    set_spacing: 15,
 
                     // Unified script collection section
                     gtk::Box {
@@ -340,10 +307,12 @@ impl Component for ImportPanel {
                                 set_halign: gtk::Align::Start,
                                 set_valign: gtk::Align::Center,
                                 set_label: "Scripts d'importation",
-                                set_attributes: Some(&gtk::pango::AttrList::from_string("weight bold").unwrap()),
+                                set_attributes: Some(&gtk::pango::AttrList::from_string("weight bold, scale 1.2").unwrap()),
+                                set_margin_all: 5,
                             },
 
                             gtk::DropDown::from_strings(&["Tous", "Personnels", "Intégrés"]) {
+                                set_valign: gtk::Align::Center,
                                 set_visible: model.has_builtins,
                                 set_tooltip_text: Some("Filtrer les scripts affichés"),
                                 connect_selected_notify[sender] => move |dropdown| {
@@ -352,10 +321,24 @@ impl Component for ImportPanel {
                             },
 
                             gtk::DropDown::from_strings(&["Récents", "Nom (A → Z)"]) {
+                                set_valign: gtk::Align::Center,
                                 set_tooltip_text: Some("Ordre de tri des scripts"),
                                 connect_selected_notify[sender] => move |dropdown| {
                                     sender.input(ImportPanelInput::SortChanged(dropdown.selected()));
                                 },
+                            },
+
+                            gtk::Button {
+                                add_css_class: "frame",
+                                add_css_class: "accent",
+                                set_valign: gtk::Align::Center,
+                                set_margin_all: 5,
+                                set_tooltip_text: Some("Ouvrir l'assistant d'importation sur un fichier tableur"),
+                                adw::ButtonContent {
+                                    set_icon_name: "list-add-symbolic",
+                                    set_label: "Créer un nouveau script",
+                                },
+                                connect_clicked => ImportPanelInput::CreateNewScriptClicked,
                             },
                         },
 
@@ -367,22 +350,19 @@ impl Component for ImportPanel {
                             set_visible: !model.scripts.is_empty(),
                         },
 
-                        // Clean empty state
+                        // Empty state
                         gtk::Box {
-                            add_css_class: "card",
+                            add_css_class: "frame",
                             set_orientation: gtk::Orientation::Vertical,
-                            set_spacing: 6,
+                            set_spacing: 4,
                             set_halign: gtk::Align::Fill,
                             #[watch]
                             set_visible: model.scripts.is_empty(),
 
                             gtk::Box {
                                 set_orientation: gtk::Orientation::Vertical,
-                                set_spacing: 6,
-                                set_margin_top: 28,
-                                set_margin_bottom: 28,
-                                set_margin_start: 20,
-                                set_margin_end: 20,
+                                set_spacing: 4,
+                                set_margin_all: 15,
 
                                 gtk::Label {
                                     set_halign: gtk::Align::Center,
@@ -403,14 +383,48 @@ impl Component for ImportPanel {
                                 },
                             },
                         },
+
+                        // Actions below the list
+                        gtk::Box {
+                            set_orientation: gtk::Orientation::Horizontal,
+                            set_homogeneous: true,
+                            set_spacing: 10,
+                            set_margin_top: 5,
+
+                            gtk::Button {
+                                set_hexpand: true,
+                                set_tooltip_text: Some("Copier un fichier .py dans le recueil local"),
+                                adw::ButtonContent {
+                                    set_icon_name: "document-open-symbolic",
+                                    set_label: "Importer un script…",
+                                },
+                                connect_clicked => ImportPanelInput::ImportLocalScriptClicked,
+                            },
+
+                            gtk::Button {
+                                set_hexpand: true,
+                                set_tooltip_text: Some("Exécuter un fichier .py depuis le disque sans l'ajouter au recueil"),
+                                adw::ButtonContent {
+                                    set_icon_name: "media-playback-start-symbolic",
+                                    set_label: "Exécuter un script extérieur…",
+                                },
+                                connect_clicked => ImportPanelInput::ChooseExternalScriptClicked,
+                            },
+                        },
                     },
 
                     // Recent external scripts section (hidden when empty)
                     gtk::Box {
                         set_orientation: gtk::Orientation::Vertical,
                         set_spacing: 10,
+                        set_margin_top: 10,
                         #[watch]
                         set_visible: !model.recent_scripts.is_empty(),
+
+                        gtk::Separator {
+                            set_orientation: gtk::Orientation::Horizontal,
+                            set_margin_bottom: 5,
+                        },
 
                         gtk::Box {
                             set_orientation: gtk::Orientation::Horizontal,
@@ -421,12 +435,14 @@ impl Component for ImportPanel {
                                 set_halign: gtk::Align::Start,
                                 set_valign: gtk::Align::Center,
                                 set_label: "Scripts extérieurs récents",
-                                set_attributes: Some(&gtk::pango::AttrList::from_string("weight bold").unwrap()),
+                                set_attributes: Some(&gtk::pango::AttrList::from_string("weight bold, scale 1.2").unwrap()),
+                                set_margin_all: 5,
                             },
 
                             gtk::Button {
                                 set_icon_name: "edit-delete-symbolic",
                                 add_css_class: "flat",
+                                set_valign: gtk::Align::Center,
                                 set_tooltip_text: Some("Effacer la liste"),
                                 connect_clicked => ImportPanelInput::ClearRecentScripts,
                             },

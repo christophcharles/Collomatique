@@ -178,6 +178,9 @@ impl SimpleComponent for Window {
         root_window = adw::Window {
             set_modal: true,
             set_resizable: true,
+            // The assistant is not finished: keep the devel headerbar style
+            // while the feature is still evolving.
+            add_css_class: "devel",
             #[watch]
             set_visible: !model.hidden,
             #[watch]
@@ -268,12 +271,11 @@ impl SimpleComponent for Window {
                 },
 
                 #[wrap(Some)]
+                #[name(page_stack)]
                 set_content = &gtk::Stack {
                     set_hexpand: true,
                     set_vexpand: true,
                     set_transition_type: gtk::StackTransitionType::SlideLeftRight,
-                    #[watch]
-                    set_visible_child_name: model.page.stack_name(),
 
                     add_named[Some("sheet_params")] = model.params.widget(),
                     add_named[Some("config_panel")] = model.config_panel.widget(),
@@ -519,6 +521,10 @@ impl SimpleComponent for Window {
     }
 
     fn post_view(&self, widgets: &mut Self::Widgets, _sender: ComponentSender<Self>) {
+        let target_page = self.page.stack_name();
+        if widgets.page_stack.visible_child_name().as_deref() != Some(target_page) {
+            widgets.page_stack.set_visible_child_name(target_page);
+        }
         if self.move_front {
             widgets.root_window.present();
         }
