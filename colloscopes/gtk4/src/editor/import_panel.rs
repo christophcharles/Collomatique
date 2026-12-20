@@ -959,11 +959,8 @@ impl FactoryComponent for RecentScriptRow {
             set_title_lines: 1,
             set_subtitle_lines: 1,
             set_tooltip_text: Some(&self.entry.display.to_string_lossy()),
-            set_activatable: self.available,
+            set_activatable: false,
             set_sensitive: self.available,
-            connect_activated[sender, path = self.entry.access.clone()] => move |_| {
-                sender.output(RecentScriptRowOutput::Run(path.clone())).unwrap();
-            },
 
             add_suffix = &gtk::Box {
                 set_orientation: gtk::Orientation::Horizontal,

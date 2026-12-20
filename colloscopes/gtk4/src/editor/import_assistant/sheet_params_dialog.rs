@@ -78,6 +78,16 @@ impl SimpleComponent for Dialog {
                 sender.input(DialogInput::Cancel);
                 gtk::glib::Propagation::Stop
             },
+            add_controller = gtk::EventControllerKey {
+                connect_key_pressed[sender] => move |_, key, _, _| {
+                    if key == gtk::gdk::Key::Escape {
+                        sender.input(DialogInput::Cancel);
+                        gtk::glib::Propagation::Stop
+                    } else {
+                        gtk::glib::Propagation::Proceed
+                    }
+                }
+            },
 
             adw::ToolbarView {
                 add_top_bar = &adw::HeaderBar {

@@ -229,23 +229,39 @@ pub enum EditorCommandOutput {
         args: Vec<String>,
     },
     ScriptLoadingFailed(PathBuf, String),
-    ExternalImportScriptChosen(PathBuf),
+    ExternalImportScriptChosen {
+        generation: u64,
+        path: PathBuf,
+    },
     ExternalImportScriptLoaded {
+        generation: u64,
         path: PathBuf,
         text: String,
     },
-    ExternalImportScriptLoadingFailed(PathBuf, String),
+    ExternalImportScriptLoadingFailed {
+        generation: u64,
+        path: PathBuf,
+        error: String,
+    },
     ImportFileChosen {
+        generation: u64,
         path: PathBuf,
         target: ImportTarget,
     },
-    ImportFileNotChosen,
+    ImportFileNotChosen {
+        generation: u64,
+    },
     ImportFileLoaded {
+        generation: u64,
         path: PathBuf,
         payload: import_assistant::DocumentPayload,
         target: ImportTarget,
     },
-    ImportLoadingFailed(PathBuf, String),
+    ImportLoadingFailed {
+        generation: u64,
+        path: PathBuf,
+        error: String,
+    },
     ExportXlsxSuccessful(PathBuf),
     ExportXlsxFailed(PathBuf, String),
 }
@@ -381,6 +397,9 @@ pub struct EditorPanel {
     /// blocked on the answer, and it must be told even if it is no longer the
     /// session that asked.
     repl_replace_pending: Option<(u64, collomatique_rpc_colloscopes::InternalDataStream)>,
+    /// Monotonic token incremented whenever an import flow starts or resets,
+    /// so stale background file reads / spreadsheet parses are discarded.
+    import_flow_gen: u64,
     /// Existing import script waiting for tabular file selection + `sheet_params_dialog`.
     pending_import_script: Option<PendingImportScript>,
     /// Origin of the import script currently shown in `check_script_dialog`,
@@ -1348,6 +1367,7 @@ impl Component for EditorPanel {
             state_to_commit: None,
             save_pending_compaction: None,
             repl_replace_pending: None,
+            import_flow_gen: 0,
             pending_import_script: None,
             pending_script_usage: None,
             error_dialog,
@@ -1424,8 +1444,7 @@ impl Component for EditorPanel {
             EditorInput::NewFile { file_name, data } => {
                 self.file_name = file_name;
                 self.dirty = false;
-                self.pending_import_script = None;
-                self.pending_script_usage = None;
+                self.bump_import_flow();
                 self.show_particular_panel = Some(PanelNumbers::GeneralPlanning);
                 self.update_data(DataUpdate::Replace(AppState::new(data)));
                 self.colloscope
@@ -1666,18 +1685,15 @@ impl Component for EditorPanel {
                 self.send_msg_for_interface_update(sender);
             }
             EditorInput::RunScriptClicked => {
-                self.pending_import_script = None;
-                self.pending_script_usage = None;
+                self.bump_import_flow();
                 self.start_script_file_picker(&sender, root, Vec::new());
             }
             EditorInput::CreateNewImportScript => {
-                self.pending_import_script = None;
-                self.pending_script_usage = None;
-                self.start_import_file_picker(&sender, root, ImportTarget::Assistant);
+                let generation = self.bump_import_flow();
+                self.start_import_file_picker(&sender, root, ImportTarget::Assistant, generation);
             }
             EditorInput::RunManagedImportScript { id, name } => {
-                self.pending_import_script = None;
-                self.pending_script_usage = None;
+                let generation = self.bump_import_flow();
                 match collomatique_settings::import_scripts::read_content(&id) {
                     Ok(text) => {
                         let path = match &id {
@@ -1694,7 +1710,12 @@ impl Component for EditorPanel {
                             path,
                             text,
                         });
-                        self.start_import_file_picker(&sender, root, ImportTarget::ExistingScript);
+                        self.start_import_file_picker(
+                            &sender,
+                            root,
+                            ImportTarget::ExistingScript,
+                            generation,
+                        );
                     }
                     Err(err) => {
                         self.error_dialog
@@ -1705,26 +1726,31 @@ impl Component for EditorPanel {
                 }
             }
             EditorInput::RunExternalImportScript(path) => {
-                self.pending_import_script = None;
-                self.pending_script_usage = None;
+                let generation = self.bump_import_flow();
                 sender.oneshot_command(async move {
                     match tokio::fs::read_to_string(&path).await {
-                        Ok(text) => EditorCommandOutput::ExternalImportScriptLoaded { path, text },
-                        Err(e) => EditorCommandOutput::ExternalImportScriptLoadingFailed(
+                        Ok(text) => EditorCommandOutput::ExternalImportScriptLoaded {
+                            generation,
                             path,
-                            e.to_string(),
-                        ),
+                            text,
+                        },
+                        Err(e) => EditorCommandOutput::ExternalImportScriptLoadingFailed {
+                            generation,
+                            path,
+                            error: e.to_string(),
+                        },
                     }
                 });
             }
             EditorInput::ChooseExternalImportScript => {
-                self.pending_import_script = None;
-                self.pending_script_usage = None;
+                let generation = self.bump_import_flow();
                 sender.output(EditorOutput::StartOpenSaveDialog).unwrap();
                 let parent = tools::open_save::ParentWindowHandle::from_widget(root);
                 sender.oneshot_command(async move {
                     match tools::open_save::open_python_dialog(parent).await {
-                        Some(path) => EditorCommandOutput::ExternalImportScriptChosen(path),
+                        Some(path) => {
+                            EditorCommandOutput::ExternalImportScriptChosen { generation, path }
+                        }
                         None => EditorCommandOutput::ScriptNotChosen,
                     }
                 });
@@ -2011,8 +2037,15 @@ impl Component for EditorPanel {
                     .send(check_script::DialogInput::Show { path, text, args })
                     .unwrap();
             }
-            EditorCommandOutput::ImportFileChosen { path, target } => {
+            EditorCommandOutput::ImportFileChosen {
+                generation,
+                path,
+                target,
+            } => {
                 sender.output(EditorOutput::EndOpenSaveDialog).unwrap();
+                if generation != self.import_flow_gen {
+                    return;
+                }
                 let kind = import_assistant::detect_kind(&path);
                 // Both readers work on a file, so they block: a spreadsheet is
                 // unzipped and parsed whole on opening.
@@ -2041,39 +2074,73 @@ impl Component for EditorPanel {
                     };
                     match payload {
                         Ok(payload) => EditorCommandOutput::ImportFileLoaded {
+                            generation,
                             path,
                             payload,
                             target,
                         },
-                        Err(error) => EditorCommandOutput::ImportLoadingFailed(path, error),
+                        Err(error) => EditorCommandOutput::ImportLoadingFailed {
+                            generation,
+                            path,
+                            error,
+                        },
                     }
                 });
             }
-            EditorCommandOutput::ImportFileNotChosen => {
-                self.pending_import_script = None;
+            EditorCommandOutput::ImportFileNotChosen { generation } => {
                 sender.output(EditorOutput::EndOpenSaveDialog).unwrap();
+                if generation == self.import_flow_gen {
+                    self.pending_import_script = None;
+                }
             }
-            EditorCommandOutput::ExternalImportScriptChosen(path) => {
+            EditorCommandOutput::ExternalImportScriptChosen { generation, path } => {
                 sender.output(EditorOutput::EndOpenSaveDialog).unwrap();
+                if generation != self.import_flow_gen {
+                    return;
+                }
                 sender.oneshot_command(async move {
                     match tokio::fs::read_to_string(&path).await {
-                        Ok(text) => EditorCommandOutput::ExternalImportScriptLoaded { path, text },
-                        Err(e) => EditorCommandOutput::ExternalImportScriptLoadingFailed(
+                        Ok(text) => EditorCommandOutput::ExternalImportScriptLoaded {
+                            generation,
                             path,
-                            e.to_string(),
-                        ),
+                            text,
+                        },
+                        Err(e) => EditorCommandOutput::ExternalImportScriptLoadingFailed {
+                            generation,
+                            path,
+                            error: e.to_string(),
+                        },
                     }
                 });
             }
-            EditorCommandOutput::ExternalImportScriptLoaded { path, text } => {
+            EditorCommandOutput::ExternalImportScriptLoaded {
+                generation,
+                path,
+                text,
+            } => {
+                if generation != self.import_flow_gen {
+                    return;
+                }
                 self.pending_import_script = Some(PendingImportScript {
                     source: PendingImportScriptSource::External(path.clone()),
                     path,
                     text,
                 });
-                self.start_import_file_picker(&sender, root, ImportTarget::ExistingScript);
+                self.start_import_file_picker(
+                    &sender,
+                    root,
+                    ImportTarget::ExistingScript,
+                    generation,
+                );
             }
-            EditorCommandOutput::ExternalImportScriptLoadingFailed(path, error) => {
+            EditorCommandOutput::ExternalImportScriptLoadingFailed {
+                generation,
+                path,
+                error,
+            } => {
+                if generation != self.import_flow_gen {
+                    return;
+                }
                 self.pending_import_script = None;
                 self.import_panel
                     .emit(import_panel::ImportPanelInput::Refresh);
@@ -2082,27 +2149,43 @@ impl Component for EditorPanel {
                     .unwrap();
             }
             EditorCommandOutput::ImportFileLoaded {
+                generation,
                 path,
                 payload,
                 target,
-            } => match target {
-                ImportTarget::Assistant => {
-                    self.import_assistant_window
-                        .sender()
-                        .send(import_assistant::window::WindowInput::Show { path, payload })
-                        .unwrap();
+            } => {
+                if generation != self.import_flow_gen {
+                    return;
                 }
-                ImportTarget::ExistingScript => {
-                    self.sheet_params_dialog
-                        .sender()
-                        .send(import_assistant::sheet_params_dialog::DialogInput::Show {
-                            path,
-                            payload,
-                        })
-                        .unwrap();
+                match target {
+                    ImportTarget::Assistant => {
+                        self.import_assistant_window
+                            .sender()
+                            .send(import_assistant::window::WindowInput::Show { path, payload })
+                            .unwrap();
+                    }
+                    ImportTarget::ExistingScript => {
+                        if self.pending_import_script.is_none() {
+                            return;
+                        }
+                        self.sheet_params_dialog
+                            .sender()
+                            .send(import_assistant::sheet_params_dialog::DialogInput::Show {
+                                path,
+                                payload,
+                            })
+                            .unwrap();
+                    }
                 }
-            },
-            EditorCommandOutput::ImportLoadingFailed(path, error) => {
+            }
+            EditorCommandOutput::ImportLoadingFailed {
+                generation,
+                path,
+                error,
+            } => {
+                if generation != self.import_flow_gen {
+                    return;
+                }
                 self.pending_import_script = None;
                 sender
                     .output(EditorOutput::ImportLoadingError(path, error))
@@ -2168,18 +2251,30 @@ enum DataUpdate {
 }
 
 impl EditorPanel {
+    fn bump_import_flow(&mut self) -> u64 {
+        self.import_flow_gen = self.import_flow_gen.wrapping_add(1);
+        self.pending_import_script = None;
+        self.pending_script_usage = None;
+        self.import_flow_gen
+    }
+
     fn start_import_file_picker(
         &self,
         sender: &ComponentSender<Self>,
         root: &adw::NavigationSplitView,
         target: ImportTarget,
+        generation: u64,
     ) {
         sender.output(EditorOutput::StartOpenSaveDialog).unwrap();
         let parent = tools::open_save::ParentWindowHandle::from_widget(root);
         sender.oneshot_command(async move {
             match tools::open_save::open_import_dialog(parent).await {
-                Some(path) => EditorCommandOutput::ImportFileChosen { path, target },
-                None => EditorCommandOutput::ImportFileNotChosen,
+                Some(path) => EditorCommandOutput::ImportFileChosen {
+                    generation,
+                    path,
+                    target,
+                },
+                None => EditorCommandOutput::ImportFileNotChosen { generation },
             }
         });
     }
@@ -2264,6 +2359,7 @@ impl EditorPanel {
             match toast_info {
                 ToastInfo::Toast { text, timeout } => {
                     let new_toast = adw::Toast::new(&text);
+                    new_toast.set_use_markup(false);
                     new_toast.set_timeout(match timeout {
                         Some(t) => t.get(),
                         None => 0,

@@ -753,8 +753,25 @@ mod tests {
 
     #[test]
     fn compiled_builtin_scripts_slice_is_valid() {
-        // `scripts/builtin/` currently holds no `.py` files, so the compiled
-        // slice is empty and compiles cleanly.
-        assert!(builtin_scripts().is_empty());
+        let mut seen_ids = std::collections::BTreeSet::new();
+        for script in builtin_scripts() {
+            assert!(
+                !script.id.is_empty(),
+                "built-in script id must not be empty"
+            );
+            assert!(
+                !script.name.is_empty(),
+                "built-in script name must not be empty"
+            );
+            assert!(
+                !script.content.is_empty(),
+                "built-in script content must not be empty"
+            );
+            assert!(
+                seen_ids.insert(script.id),
+                "duplicate built-in script id: {}",
+                script.id
+            );
+        }
     }
 }

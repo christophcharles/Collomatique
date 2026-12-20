@@ -181,6 +181,7 @@ impl Component for Dialog {
             widgets.toast_overlay.add_toast(toast);
         }
         if self.move_front {
+            widgets.toast_overlay.dismiss_all();
             widgets.root_window.present();
         }
     }
