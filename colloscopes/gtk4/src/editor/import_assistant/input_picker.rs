@@ -73,25 +73,33 @@ pub(crate) fn index_to_weekday(index: u32) -> Weekday {
 /// Which kind of source feeds an [`InputPickerRow`].
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum SourceKind {
-    Unset,
     Column,
     Variable,
     Constant,
 }
 
 impl SourceKind {
-    pub fn from_input(input: &ValueInput) -> Self {
+    /// Returns the default [`SourceKind`] to display when no value is set yet
+    /// for a parameter expecting `base_type` in `section`.
+    pub fn default_for(base_type: BaseType, section: Section, has_columns: bool) -> Self {
+        match (base_type, section) {
+            (BaseType::Entity(_), _) => SourceKind::Variable,
+            (BaseType::Scalar(_), Section::PerRow) if has_columns => SourceKind::Column,
+            (BaseType::Scalar(_), _) => SourceKind::Constant,
+        }
+    }
+
+    pub fn from_input(input: &ValueInput) -> Option<Self> {
         match input {
-            ValueInput::Unset => SourceKind::Unset,
-            ValueInput::Column(_) => SourceKind::Column,
-            ValueInput::Variable(_) => SourceKind::Variable,
-            ValueInput::Constant(_) => SourceKind::Constant,
+            ValueInput::Unset => None,
+            ValueInput::Column(_) => Some(SourceKind::Column),
+            ValueInput::Variable(_) => Some(SourceKind::Variable),
+            ValueInput::Constant(_) => Some(SourceKind::Constant),
         }
     }
 
     pub fn french_label(self) -> &'static str {
         match self {
-            SourceKind::Unset => "— Non défini —",
             SourceKind::Column => "Colonne",
             SourceKind::Variable => "Variable",
             SourceKind::Constant => "Constante",
@@ -102,23 +110,22 @@ impl SourceKind {
 /// Returns the valid [`SourceKind`] choices for a parameter expecting
 /// `base_type` in `section`.
 ///
-/// - Entities can only be unset or bound to an in-scope variable.
+/// - Entities can only be bound to an in-scope variable.
 /// - Scalars in [`Section::BeforeLoop`] have no access to sheet columns.
 /// - Scalars in [`Section::PerRow`] allow columns, variables, and constants.
 pub fn allowed_source_kinds(base_type: BaseType, section: Section) -> Vec<SourceKind> {
     match (base_type, section) {
-        (BaseType::Scalar(_), Section::PerRow) => vec![
-            SourceKind::Unset,
-            SourceKind::Column,
-            SourceKind::Variable,
-            SourceKind::Constant,
-        ],
-        (BaseType::Scalar(_), Section::BeforeLoop) => vec![
-            SourceKind::Unset,
-            SourceKind::Variable,
-            SourceKind::Constant,
-        ],
-        (BaseType::Entity(_), _) => vec![SourceKind::Unset, SourceKind::Variable],
+        (BaseType::Scalar(_), Section::PerRow) => {
+            vec![
+                SourceKind::Column,
+                SourceKind::Variable,
+                SourceKind::Constant,
+            ]
+        }
+        (BaseType::Scalar(_), Section::BeforeLoop) => {
+            vec![SourceKind::Variable, SourceKind::Constant]
+        }
+        (BaseType::Entity(_), _) => vec![SourceKind::Variable],
     }
 }
 
@@ -814,14 +821,7 @@ impl InputPickerRow {
         (entries, selected)
     }
 
-    fn rebuild_models(&mut self) {
-        let new_sources =
-            effective_source_kinds(self.data.base_type, self.data.section, self.selected_kind);
-        if new_sources != self.source_kinds {
-            self.source_kinds = new_sources;
-            self.source_model_dirty = true;
-        }
-
+    fn rebuild_value_models(&mut self) {
         let (new_cols, new_col_sel) =
             Self::build_column_entries(&self.data.sheet, &self.data.value);
         if new_cols != self.column_entries {
@@ -850,6 +850,20 @@ impl InputPickerRow {
                     scalar,
                 )));
         }
+    }
+
+    fn rebuild_source_kinds(&mut self) {
+        let new_sources =
+            effective_source_kinds(self.data.base_type, self.data.section, self.selected_kind);
+        if new_sources != self.source_kinds {
+            self.source_kinds = new_sources;
+            self.source_model_dirty = true;
+        }
+    }
+
+    fn rebuild_models(&mut self) {
+        self.rebuild_value_models();
+        self.rebuild_source_kinds();
     }
 }
 
@@ -882,6 +896,8 @@ impl FactoryComponent for InputPickerRow {
             #[name(source_dropdown)]
             gtk::DropDown {
                 set_width_request: 135,
+                #[watch]
+                set_visible: self.source_kinds.len() > 1,
                 #[track(self.source_model_dirty)]
                 #[block_signal(source_changed)]
                 set_model: Some(&self.source_model()),
@@ -995,12 +1011,14 @@ impl FactoryComponent for InputPickerRow {
                     ConstantEditorOutput::Changed(val) => InputPickerInput::ConstantChanged(val),
                 });
 
-        let selected_kind = SourceKind::from_input(&data.value);
-        let source_kinds = effective_source_kinds(data.base_type, data.section, selected_kind);
         let (column_entries, column_selected) =
             Self::build_column_entries(&data.sheet, &data.value);
         let (var_entries, var_selected) =
             Self::build_var_entries(&data.available_vars, data.base_type, &data.value);
+        let selected_kind = SourceKind::from_input(&data.value).unwrap_or_else(|| {
+            SourceKind::default_for(data.base_type, data.section, !column_entries.is_empty())
+        });
+        let source_kinds = effective_source_kinds(data.base_type, data.section, selected_kind);
 
         Self {
             index: index.clone(),
@@ -1041,27 +1059,27 @@ impl FactoryComponent for InputPickerRow {
                     && new_data.base_type == self.data.base_type
                     && new_data.section == self.data.section;
                 self.data = new_data;
-                self.rebuild_models();
-                if !keep_context || !self.data.value.is_unset() {
-                    self.selected_kind = SourceKind::from_input(&self.data.value);
-                } else {
-                    let keep_empty_hint = (self.selected_kind == SourceKind::Variable
-                        && self.var_entries.is_empty())
-                        || (self.selected_kind == SourceKind::Column
-                            && self.column_entries.is_empty());
-                    if !keep_empty_hint {
-                        self.selected_kind = SourceKind::Unset;
+                self.rebuild_value_models();
+                self.selected_kind = match SourceKind::from_input(&self.data.value) {
+                    Some(kind) => kind,
+                    None => {
+                        let keep_empty_hint = keep_context
+                            && ((self.selected_kind == SourceKind::Variable
+                                && self.var_entries.is_empty())
+                                || (self.selected_kind == SourceKind::Column
+                                    && self.column_entries.is_empty()));
+                        if keep_empty_hint {
+                            self.selected_kind
+                        } else {
+                            SourceKind::default_for(
+                                self.data.base_type,
+                                self.data.section,
+                                !self.column_entries.is_empty(),
+                            )
+                        }
                     }
-                }
-                let new_sources = effective_source_kinds(
-                    self.data.base_type,
-                    self.data.section,
-                    self.selected_kind,
-                );
-                if new_sources != self.source_kinds {
-                    self.source_kinds = new_sources;
-                    self.source_model_dirty = true;
-                }
+                };
+                self.rebuild_source_kinds();
             }
             InputPickerInput::SourceKindSelected(idx) => {
                 let Some(&new_kind) = self.source_kinds.get(idx as usize) else {
@@ -1072,7 +1090,6 @@ impl FactoryComponent for InputPickerRow {
                 }
                 self.selected_kind = new_kind;
                 let new_value = match new_kind {
-                    SourceKind::Unset => ValueInput::Unset,
                     SourceKind::Column => match self.column_entries.first() {
                         Some((col_id, _)) => {
                             self.column_selected = 0;
@@ -1182,31 +1199,76 @@ mod tests {
             assert_eq!(
                 allowed_source_kinds(BaseType::Scalar(scalar), Section::PerRow),
                 vec![
-                    SourceKind::Unset,
                     SourceKind::Column,
                     SourceKind::Variable,
-                    SourceKind::Constant,
+                    SourceKind::Constant
                 ]
             );
             assert_eq!(
                 allowed_source_kinds(BaseType::Scalar(scalar), Section::BeforeLoop),
-                vec![
-                    SourceKind::Unset,
-                    SourceKind::Variable,
-                    SourceKind::Constant,
-                ]
+                vec![SourceKind::Variable, SourceKind::Constant]
             );
         }
 
         for entity in EntityType::ALL {
             assert_eq!(
                 allowed_source_kinds(BaseType::Entity(entity), Section::PerRow),
-                vec![SourceKind::Unset, SourceKind::Variable]
+                vec![SourceKind::Variable]
             );
             assert_eq!(
                 allowed_source_kinds(BaseType::Entity(entity), Section::BeforeLoop),
-                vec![SourceKind::Unset, SourceKind::Variable]
+                vec![SourceKind::Variable]
             );
+        }
+
+        // Legacy/unexpected Column in BeforeLoop is preserved in effective_source_kinds
+        // so the user can switch away from it.
+        assert_eq!(
+            effective_source_kinds(
+                BaseType::Scalar(ScalarType::Text),
+                Section::BeforeLoop,
+                SourceKind::Column,
+            ),
+            vec![
+                SourceKind::Variable,
+                SourceKind::Constant,
+                SourceKind::Column
+            ]
+        );
+    }
+
+    #[test]
+    fn source_kind_default_for_matches_type_section_and_columns() {
+        for scalar in ScalarType::ALL {
+            let bt = BaseType::Scalar(scalar);
+            assert_eq!(
+                SourceKind::default_for(bt, Section::PerRow, true),
+                SourceKind::Column
+            );
+            assert_eq!(
+                SourceKind::default_for(bt, Section::PerRow, false),
+                SourceKind::Constant
+            );
+            assert_eq!(
+                SourceKind::default_for(bt, Section::BeforeLoop, true),
+                SourceKind::Constant
+            );
+            assert_eq!(
+                SourceKind::default_for(bt, Section::BeforeLoop, false),
+                SourceKind::Constant
+            );
+        }
+
+        for entity in EntityType::ALL {
+            let bt = BaseType::Entity(entity);
+            for section in [Section::BeforeLoop, Section::PerRow] {
+                for has_columns in [false, true] {
+                    assert_eq!(
+                        SourceKind::default_for(bt, section, has_columns),
+                        SourceKind::Variable
+                    );
+                }
+            }
         }
     }
 

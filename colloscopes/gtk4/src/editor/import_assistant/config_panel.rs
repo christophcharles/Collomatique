@@ -700,7 +700,9 @@ impl Component for ConfigPanel {
                     fallbacks: vec![catalog::default_function_call(
                         default_kind,
                         base_type,
+                        section,
                         &available_vars,
+                        &self.sheet,
                     )],
                 };
                 self.pending_edit = Some(PendingEdit::NewVariable(section));
@@ -717,7 +719,12 @@ impl Component for ConfigPanel {
                 let available_vars = self.plan.available_vars_before(section, idx);
                 let kind = default_action_kind_for(&available_vars);
                 let step = ActionStep {
-                    action: catalog::default_action_call(kind, &available_vars),
+                    action: catalog::default_action_call(
+                        kind,
+                        section,
+                        &available_vars,
+                        &self.sheet,
+                    ),
                 };
                 self.pending_edit = Some(PendingEdit::NewAction(section));
                 self.action_dialog.emit(ActionDialogInput::Show {

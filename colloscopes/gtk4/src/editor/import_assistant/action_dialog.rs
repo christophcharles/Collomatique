@@ -345,7 +345,8 @@ impl SimpleComponent for ActionDialog {
         let empty_sheet = Arc::new(Sheet::new(Vec::new(), Vec::new()).expect("empty sheet valid"));
         let target_entity = ACTIONABLE_ENTITIES[0];
         let available_kinds = ActionKind::for_entity(target_entity);
-        let action = catalog::default_action_call(available_kinds[0], &[]);
+        let action =
+            catalog::default_action_call(available_kinds[0], Section::PerRow, &[], &empty_sheet);
 
         let model = ActionDialog {
             hidden: true,
@@ -398,7 +399,14 @@ impl SimpleComponent for ActionDialog {
                     self.available_kinds = ActionKind::for_entity(new_entity);
                     self.kinds_model_dirty = true;
                 }
-                self.action = step.action;
+                let mut action = step.action;
+                catalog::resolve_unset_action_inputs(
+                    &mut action,
+                    self.section,
+                    &self.available_vars,
+                    &self.sheet,
+                );
+                self.action = action;
                 self.input_rows.guard().clear();
                 self.sync_input_rows();
             }
@@ -428,8 +436,12 @@ impl SimpleComponent for ActionDialog {
                 self.target_entity = new_entity;
                 self.available_kinds = ActionKind::for_entity(new_entity);
                 self.kinds_model_dirty = true;
-                self.action =
-                    catalog::default_action_call(self.available_kinds[0], &self.available_vars);
+                self.action = catalog::default_action_call(
+                    self.available_kinds[0],
+                    self.section,
+                    &self.available_vars,
+                    &self.sheet,
+                );
                 self.sync_input_rows();
             }
             ActionDialogInput::ActionKindSelected(idx) => {
@@ -439,7 +451,12 @@ impl SimpleComponent for ActionDialog {
                 if new_kind == self.action.kind() {
                     return;
                 }
-                self.action = catalog::default_action_call(new_kind, &self.available_vars);
+                self.action = catalog::default_action_call(
+                    new_kind,
+                    self.section,
+                    &self.available_vars,
+                    &self.sheet,
+                );
                 self.sync_input_rows();
             }
             // Deliberately does NOT push `Update` back into `InputPickerRow` so

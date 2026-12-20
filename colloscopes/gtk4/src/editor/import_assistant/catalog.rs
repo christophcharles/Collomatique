@@ -750,56 +750,122 @@ pub fn summarize_step(step: &Step, plan: &ImportPlan, sheet: &Sheet) -> String {
 // Default factories (with verified Collomatique defaults)
 // ============================================================================
 
-/// Default [`ValueInput`] for a parameter expecting `base_type`.
+/// Default [`ValueInput`] for a parameter expecting `base_type` in `section`.
 ///
-/// For Collomatique entities, pre-selects the most recently defined in-scope
-/// variable of that entity type when one exists; otherwise returns
-/// [`ValueInput::Unset`]. Scalars always start [`ValueInput::Unset`] so the
-/// user explicitly binds a column, variable, or constant.
-pub fn default_input_for(base_type: BaseType, available_vars: &[VarInfo]) -> ValueInput {
-    if base_type.is_entity()
-        && let Some(var) = available_vars
-            .iter()
-            .rev()
-            .find(|v| v.value_type.base_type() == base_type)
-    {
-        return ValueInput::Variable(var.id);
+/// - For Collomatique entities, pre-selects the most recently defined in-scope
+///   variable of that entity type when one exists; otherwise returns
+///   [`ValueInput::Unset`] (displayed as a dimmed hint in the picker).
+/// - For scalars in [`Section::PerRow`], pre-selects the first sheet column
+///   when the sheet has at least one column, or the scalar's default constant
+///   when the sheet has no columns.
+/// - For scalars in [`Section::BeforeLoop`], pre-selects the scalar's default
+///   constant (sheet columns are unavailable outside the row loop).
+pub fn default_input_for(
+    base_type: BaseType,
+    section: Section,
+    available_vars: &[VarInfo],
+    sheet: &Sheet,
+) -> ValueInput {
+    match base_type {
+        BaseType::Entity(_) => {
+            if let Some(var) = available_vars
+                .iter()
+                .rev()
+                .find(|v| v.value_type.base_type() == base_type)
+            {
+                ValueInput::Variable(var.id)
+            } else {
+                ValueInput::Unset
+            }
+        }
+        BaseType::Scalar(scalar) => match section {
+            Section::PerRow => match sheet.column_ids().next() {
+                Some(first_col) => ValueInput::Column(first_col),
+                None => ValueInput::Constant(ConstantValue::default_for(scalar)),
+            },
+            Section::BeforeLoop => ValueInput::Constant(ConstantValue::default_for(scalar)),
+        },
     }
-    ValueInput::Unset
+}
+
+/// Replaces any [`ValueInput::Unset`] slot in `call` with
+/// [`default_input_for`] so the dialog model stays synchronized with what
+/// `InputPickerRow` displays.
+pub fn resolve_unset_function_inputs(
+    call: &mut FunctionCall,
+    section: Section,
+    available_vars: &[VarInfo],
+    sheet: &Sheet,
+) {
+    let expected_types: Vec<BaseType> = call
+        .inputs()
+        .into_iter()
+        .map(|(_, expected)| expected.base_type)
+        .collect();
+    for (slot, base_type) in call.inputs_mut().into_iter().zip(expected_types) {
+        if slot.is_unset() {
+            *slot = default_input_for(base_type, section, available_vars, sheet);
+        }
+    }
+}
+
+/// Replaces any [`ValueInput::Unset`] slot in `call` with
+/// [`default_input_for`] so the dialog model stays synchronized with what
+/// `InputPickerRow` displays.
+pub fn resolve_unset_action_inputs(
+    call: &mut ActionCall,
+    section: Section,
+    available_vars: &[VarInfo],
+    sheet: &Sheet,
+) {
+    let expected_types: Vec<BaseType> = call
+        .inputs()
+        .into_iter()
+        .map(|(_, expected)| expected.base_type)
+        .collect();
+    for (slot, base_type) in call.inputs_mut().into_iter().zip(expected_types) {
+        if slot.is_unset() {
+            *slot = default_input_for(base_type, section, available_vars, sheet);
+        }
+    }
 }
 
 /// Builds a default [`FunctionCall`] of `kind` targeting `base_type` with
-/// Collomatique-verified defaults.
+/// Collomatique-verified defaults and direct pre-selection of valid inputs.
 pub fn default_function_call(
     kind: FunctionKind,
     base_type: BaseType,
+    section: Section,
     available_vars: &[VarInfo],
+    sheet: &Sheet,
 ) -> FunctionCall {
-    let entity_input = |e: EntityType| default_input_for(BaseType::Entity(e), available_vars);
+    let input_for = |bt: BaseType| default_input_for(bt, section, available_vars, sheet);
+    let entity_input = |e: EntityType| input_for(BaseType::Entity(e));
+    let scalar_input = |s: ScalarType| input_for(BaseType::Scalar(s));
 
     match kind {
         FunctionKind::Value => FunctionCall::Value {
             base_type,
-            input: default_input_for(base_type, available_vars),
+            input: input_for(base_type),
         },
         FunctionKind::SplitFullName => FunctionCall::SplitFullName {
-            input: ValueInput::Unset,
+            input: scalar_input(ScalarType::Text),
             part: NamePart::Firstname,
             mode: FullNameSplitMode::UppercasePrefixSurname,
             separator: String::from(","),
         },
         FunctionKind::SplitText => FunctionCall::SplitText {
-            input: ValueInput::Unset,
+            input: scalar_input(ScalarType::Text),
             separator: String::from(","),
             trim: true,
         },
         FunctionKind::CombineToList => FunctionCall::CombineToList {
             base_type,
-            items: vec![ValueInput::Unset, ValueInput::Unset],
+            items: vec![input_for(base_type), input_for(base_type)],
         },
         FunctionKind::Translate => FunctionCall::Translate {
             output_type: base_type.as_scalar().unwrap_or(ScalarType::Text),
-            input: ValueInput::Unset,
+            input: scalar_input(ScalarType::Text),
             entries: Vec::new(),
             case_sensitive: false,
         },
@@ -807,58 +873,58 @@ pub fn default_function_call(
             entity_type: base_type.as_entity().unwrap_or(EntityType::Student),
         },
         FunctionKind::LookupStudent => FunctionCall::LookupStudent {
-            firstname: ValueInput::Unset,
-            surname: ValueInput::Unset,
+            firstname: scalar_input(ScalarType::Text),
+            surname: scalar_input(ScalarType::Text),
             case_sensitive: false,
         },
         FunctionKind::CreateStudent => FunctionCall::CreateStudent {
-            firstname: ValueInput::Unset,
-            surname: ValueInput::Unset,
+            firstname: scalar_input(ScalarType::Text),
+            surname: scalar_input(ScalarType::Text),
         },
         FunctionKind::LookupSubject => FunctionCall::LookupSubject {
-            name: ValueInput::Unset,
+            name: scalar_input(ScalarType::Text),
             case_sensitive: false,
         },
         FunctionKind::CreateSubject => FunctionCall::CreateSubject {
-            name: ValueInput::Unset,
+            name: scalar_input(ScalarType::Text),
             // Matches `clm.SubjectData(name)` default (interrogation enabled).
             with_interrogation: true,
         },
         FunctionKind::LookupTeacher => FunctionCall::LookupTeacher {
-            firstname: ValueInput::Unset,
-            surname: ValueInput::Unset,
+            firstname: scalar_input(ScalarType::Text),
+            surname: scalar_input(ScalarType::Text),
             case_sensitive: false,
         },
         FunctionKind::CreateTeacher => FunctionCall::CreateTeacher {
-            firstname: ValueInput::Unset,
-            surname: ValueInput::Unset,
+            firstname: scalar_input(ScalarType::Text),
+            surname: scalar_input(ScalarType::Text),
         },
         FunctionKind::CreateSlot => FunctionCall::CreateSlot {
             subject: entity_input(EntityType::Subject),
             teacher: entity_input(EntityType::Teacher),
-            weekday: ValueInput::Unset,
-            start_time: ValueInput::Unset,
+            weekday: scalar_input(ScalarType::Weekday),
+            start_time: scalar_input(ScalarType::Time),
             // Matches `clm.SlotData` defaults (`extra_info=""`, `cost=0`).
             default_extra_info: String::new(),
             default_cost: 0,
         },
         FunctionKind::LookupIncompat => FunctionCall::LookupIncompat {
-            name: ValueInput::Unset,
+            name: scalar_input(ScalarType::Text),
             subject: entity_input(EntityType::Subject),
             case_sensitive: false,
         },
         FunctionKind::CreateIncompat => FunctionCall::CreateIncompat {
-            name: ValueInput::Unset,
+            name: scalar_input(ScalarType::Text),
             subject: entity_input(EntityType::Subject),
             // Matches `clm.IncompatData` default (`minimum_free_slots=1`).
             default_minimum_free_slots: 1,
         },
         FunctionKind::LookupGroupList => FunctionCall::LookupGroupList {
-            name: ValueInput::Unset,
+            name: scalar_input(ScalarType::Text),
             case_sensitive: false,
         },
         FunctionKind::CreateGroupList => FunctionCall::CreateGroupList {
-            name: ValueInput::Unset,
+            name: scalar_input(ScalarType::Text),
             // Matches `clm.GroupListData` defaults: `(2, 3)`, 16 groups, automatic.
             students_per_group_min: 2,
             students_per_group_max: 3,
@@ -866,11 +932,11 @@ pub fn default_function_call(
             prefilled: false,
         },
         FunctionKind::LookupWeekPattern => FunctionCall::LookupWeekPattern {
-            name: ValueInput::Unset,
+            name: scalar_input(ScalarType::Text),
             case_sensitive: false,
         },
         FunctionKind::CreateWeekPattern => FunctionCall::CreateWeekPattern {
-            name: ValueInput::Unset,
+            name: scalar_input(ScalarType::Text),
         },
         FunctionKind::LookupPeriod => FunctionCall::LookupPeriod {
             // 1-based rank: first period.
@@ -883,18 +949,27 @@ pub fn default_function_call(
 }
 
 /// Builds a default [`ActionCall`] of `kind` with Collomatique-verified
-/// defaults and automatic pre-binding of matching in-scope entity variables.
-pub fn default_action_call(kind: ActionKind, available_vars: &[VarInfo]) -> ActionCall {
-    let entity_input = |e: EntityType| default_input_for(BaseType::Entity(e), available_vars);
+/// defaults, direct pre-selection of valid scalar inputs, and automatic
+/// pre-binding of matching in-scope entity variables.
+pub fn default_action_call(
+    kind: ActionKind,
+    section: Section,
+    available_vars: &[VarInfo],
+    sheet: &Sheet,
+) -> ActionCall {
+    let entity_input =
+        |e: EntityType| default_input_for(BaseType::Entity(e), section, available_vars, sheet);
+    let scalar_input =
+        |s: ScalarType| default_input_for(BaseType::Scalar(s), section, available_vars, sheet);
 
     match kind {
         ActionKind::SetStudentEmail => ActionCall::SetStudentEmail {
             student: entity_input(EntityType::Student),
-            email: ValueInput::Unset,
+            email: scalar_input(ScalarType::Text),
         },
         ActionKind::SetStudentTel => ActionCall::SetStudentTel {
             student: entity_input(EntityType::Student),
-            tel: ValueInput::Unset,
+            tel: scalar_input(ScalarType::Text),
         },
         ActionKind::SetStudentExcludedPeriod => ActionCall::SetStudentExcludedPeriod {
             student: entity_input(EntityType::Student),
@@ -935,11 +1010,11 @@ pub fn default_action_call(kind: ActionKind, available_vars: &[VarInfo]) -> Acti
 
         ActionKind::SetTeacherEmail => ActionCall::SetTeacherEmail {
             teacher: entity_input(EntityType::Teacher),
-            email: ValueInput::Unset,
+            email: scalar_input(ScalarType::Text),
         },
         ActionKind::SetTeacherTel => ActionCall::SetTeacherTel {
             teacher: entity_input(EntityType::Teacher),
-            tel: ValueInput::Unset,
+            tel: scalar_input(ScalarType::Text),
         },
         ActionKind::AttachTeacherToSubject => ActionCall::AttachTeacherToSubject {
             teacher: entity_input(EntityType::Teacher),
@@ -948,7 +1023,7 @@ pub fn default_action_call(kind: ActionKind, available_vars: &[VarInfo]) -> Acti
 
         ActionKind::SetSlotExtraInfo => ActionCall::SetSlotExtraInfo {
             slot: entity_input(EntityType::Slot),
-            extra_info: ValueInput::Unset,
+            extra_info: scalar_input(ScalarType::Text),
         },
         ActionKind::SetSlotWeekPattern => ActionCall::SetSlotWeekPattern {
             slot: entity_input(EntityType::Slot),
@@ -962,8 +1037,8 @@ pub fn default_action_call(kind: ActionKind, available_vars: &[VarInfo]) -> Acti
 
         ActionKind::AddIncompatTimeSlot => ActionCall::AddIncompatTimeSlot {
             incompat: entity_input(EntityType::Incompat),
-            weekday: ValueInput::Unset,
-            start_time: ValueInput::Unset,
+            weekday: scalar_input(ScalarType::Weekday),
+            start_time: scalar_input(ScalarType::Time),
             duration: ValueInput::Constant(ConstantValue::Duration(60)),
         },
         ActionKind::SetIncompatWeekPattern => ActionCall::SetIncompatWeekPattern {
@@ -978,7 +1053,7 @@ pub fn default_action_call(kind: ActionKind, available_vars: &[VarInfo]) -> Acti
 
         ActionKind::AddStudentToGroup => ActionCall::AddStudentToGroup {
             group_list: entity_input(EntityType::GroupList),
-            group_name: ValueInput::Unset,
+            group_name: scalar_input(ScalarType::Text),
             student: entity_input(EntityType::Student),
         },
     }
@@ -1045,7 +1120,7 @@ mod tests {
             let kinds = FunctionKind::for_base_type(base);
             assert!(!kinds.is_empty());
             for kind in kinds {
-                let call = default_function_call(kind, base, &[]);
+                let call = default_function_call(kind, base, Section::PerRow, &[], &sheet);
                 assert_eq!(call.kind(), kind);
                 assert_eq!(call.return_base_type(), base);
                 assert!(!function_python_hint(&call).is_empty());
@@ -1068,7 +1143,7 @@ mod tests {
             assert!(!meta.description.is_empty());
             assert!(!meta.python_hint.is_empty());
 
-            let call = default_action_call(kind, &all_vars);
+            let call = default_action_call(kind, Section::PerRow, &all_vars, &sheet);
             assert_eq!(call.kind(), kind);
             assert_eq!(call.target_entity(), kind.target_entity());
 
@@ -1078,7 +1153,89 @@ mod tests {
     }
 
     #[test]
+    fn default_input_for_preselects_valid_inputs_across_sections_and_sheets() {
+        let sheet = pronote_sheet();
+        let empty_sheet = Sheet::new(Vec::new(), Vec::new()).unwrap();
+        let first_col = sheet.column_ids().next().unwrap();
+
+        let vars = vec![
+            VarInfo {
+                id: VarId::new(1),
+                name: String::from("p1"),
+                value_type: ValueType::Option(BaseType::Entity(EntityType::Period)),
+                section: Section::BeforeLoop,
+                step_index: 0,
+            },
+            VarInfo {
+                id: VarId::new(2),
+                name: String::from("periodes"),
+                value_type: ValueType::List(BaseType::Entity(EntityType::Period)),
+                section: Section::BeforeLoop,
+                step_index: 1,
+            },
+        ];
+
+        // Entity with compatible vars -> most recent matching variable (`periodes`, not `p1`).
+        assert_eq!(
+            default_input_for(
+                BaseType::Entity(EntityType::Period),
+                Section::PerRow,
+                &vars,
+                &sheet,
+            ),
+            ValueInput::Variable(VarId::new(2))
+        );
+        assert_eq!(
+            default_input_for(
+                BaseType::Entity(EntityType::Period),
+                Section::BeforeLoop,
+                &vars,
+                &empty_sheet,
+            ),
+            ValueInput::Variable(VarId::new(2))
+        );
+
+        // Entity without compatible vars -> Unset (shows dimmed hint in picker).
+        assert_eq!(
+            default_input_for(
+                BaseType::Entity(EntityType::Student),
+                Section::PerRow,
+                &vars,
+                &sheet,
+            ),
+            ValueInput::Unset
+        );
+
+        // Scalar in PerRow with non-empty sheet -> first column.
+        for scalar in ScalarType::ALL {
+            assert_eq!(
+                default_input_for(BaseType::Scalar(scalar), Section::PerRow, &vars, &sheet),
+                ValueInput::Column(first_col)
+            );
+            // Scalar in PerRow with empty sheet -> default constant.
+            assert_eq!(
+                default_input_for(
+                    BaseType::Scalar(scalar),
+                    Section::PerRow,
+                    &vars,
+                    &empty_sheet,
+                ),
+                ValueInput::Constant(ConstantValue::default_for(scalar))
+            );
+            // Scalar in BeforeLoop (even with non-empty sheet) -> default constant.
+            assert_eq!(
+                default_input_for(BaseType::Scalar(scalar), Section::BeforeLoop, &vars, &sheet),
+                ValueInput::Constant(ConstantValue::default_for(scalar))
+            );
+        }
+    }
+
+    #[test]
     fn default_factories_prebind_most_recent_entity_and_keep_collomatique_defaults() {
+        let sheet = pronote_sheet();
+        let empty_sheet = Sheet::new(Vec::new(), Vec::new()).unwrap();
+        let first_col = sheet.column_ids().next().unwrap();
+
         let vars = vec![
             VarInfo {
                 id: VarId::new(1),
@@ -1110,19 +1267,14 @@ mod tests {
             },
         ];
 
-        // Entity default picks the most recent matching variable (`periodes`, not `p1`).
+        // AssignStudentToSubject prebinds eleve, matieres, periodes and preserves assigned=true.
         assert_eq!(
-            default_input_for(BaseType::Entity(EntityType::Period), &vars),
-            ValueInput::Variable(VarId::new(2))
-        );
-        // Scalar default stays Unset.
-        assert_eq!(
-            default_input_for(BaseType::Scalar(ScalarType::Text), &vars),
-            ValueInput::Unset
-        );
-        // AssignStudentToSubject prebinds eleve, matieres, periodes and defaults assigned=true.
-        assert_eq!(
-            default_action_call(ActionKind::AssignStudentToSubject, &vars),
+            default_action_call(
+                ActionKind::AssignStudentToSubject,
+                Section::PerRow,
+                &vars,
+                &sheet,
+            ),
             ActionCall::AssignStudentToSubject {
                 student: ValueInput::Variable(VarId::new(3)),
                 subject: ValueInput::Variable(VarId::new(4)),
@@ -1131,15 +1283,81 @@ mod tests {
             }
         );
 
-        // Verified Collomatique defaults on creation functions.
+        // SetStudentEmail prebinds student and preselects first column in PerRow,
+        // or empty Text constant in BeforeLoop / empty sheet.
+        assert_eq!(
+            default_action_call(ActionKind::SetStudentEmail, Section::PerRow, &vars, &sheet),
+            ActionCall::SetStudentEmail {
+                student: ValueInput::Variable(VarId::new(3)),
+                email: ValueInput::Column(first_col),
+            }
+        );
+        assert_eq!(
+            default_action_call(
+                ActionKind::SetStudentEmail,
+                Section::BeforeLoop,
+                &vars,
+                &sheet,
+            ),
+            ActionCall::SetStudentEmail {
+                student: ValueInput::Variable(VarId::new(3)),
+                email: ValueInput::Constant(ConstantValue::Text(String::new())),
+            }
+        );
+        assert_eq!(
+            default_action_call(
+                ActionKind::SetStudentEmail,
+                Section::PerRow,
+                &vars,
+                &empty_sheet,
+            ),
+            ActionCall::SetStudentEmail {
+                student: ValueInput::Variable(VarId::new(3)),
+                email: ValueInput::Constant(ConstantValue::Text(String::new())),
+            }
+        );
+
+        // AddIncompatTimeSlot preserves duration=60 while preselecting weekday & start_time.
+        assert_eq!(
+            default_action_call(
+                ActionKind::AddIncompatTimeSlot,
+                Section::PerRow,
+                &vars,
+                &sheet,
+            ),
+            ActionCall::AddIncompatTimeSlot {
+                incompat: ValueInput::Unset,
+                weekday: ValueInput::Column(first_col),
+                start_time: ValueInput::Column(first_col),
+                duration: ValueInput::Constant(ConstantValue::Duration(60)),
+            }
+        );
+        assert_eq!(
+            default_action_call(
+                ActionKind::AddIncompatTimeSlot,
+                Section::BeforeLoop,
+                &vars,
+                &sheet,
+            ),
+            ActionCall::AddIncompatTimeSlot {
+                incompat: ValueInput::Unset,
+                weekday: ValueInput::Constant(ConstantValue::default_for(ScalarType::Weekday)),
+                start_time: ValueInput::Constant(ConstantValue::default_for(ScalarType::Time)),
+                duration: ValueInput::Constant(ConstantValue::Duration(60)),
+            }
+        );
+
+        // Verified Collomatique defaults on creation and lookup functions.
         assert_eq!(
             default_function_call(
                 FunctionKind::CreateGroupList,
                 BaseType::Entity(EntityType::GroupList),
+                Section::PerRow,
                 &[],
+                &sheet,
             ),
             FunctionCall::CreateGroupList {
-                name: ValueInput::Unset,
+                name: ValueInput::Column(first_col),
                 students_per_group_min: 2,
                 students_per_group_max: 3,
                 group_count: 16,
@@ -1150,11 +1368,134 @@ mod tests {
             default_function_call(
                 FunctionKind::CreateSubject,
                 BaseType::Entity(EntityType::Subject),
+                Section::BeforeLoop,
                 &[],
+                &sheet,
             ),
             FunctionCall::CreateSubject {
-                name: ValueInput::Unset,
+                name: ValueInput::Constant(ConstantValue::Text(String::new())),
                 with_interrogation: true,
+            }
+        );
+        assert_eq!(
+            default_function_call(
+                FunctionKind::LookupPeriod,
+                BaseType::Entity(EntityType::Period),
+                Section::PerRow,
+                &[],
+                &sheet,
+            ),
+            FunctionCall::LookupPeriod {
+                rank: ValueInput::Constant(ConstantValue::Int(1)),
+            }
+        );
+        assert_eq!(
+            default_function_call(
+                FunctionKind::CreatePeriod,
+                BaseType::Entity(EntityType::Period),
+                Section::PerRow,
+                &[],
+                &sheet,
+            ),
+            FunctionCall::CreatePeriod {
+                week_count: ValueInput::Constant(ConstantValue::Int(10)),
+            }
+        );
+        // Every scalar input across all default function & action calls is never Unset.
+        for section in [Section::BeforeLoop, Section::PerRow] {
+            for s in [&sheet, &empty_sheet] {
+                for base in BaseType::ALL {
+                    for kind in FunctionKind::for_base_type(base) {
+                        let call = default_function_call(kind, base, section, &vars, s);
+                        for (val, expected) in call.inputs() {
+                            if expected.base_type.is_scalar() {
+                                assert!(
+                                    !val.is_unset(),
+                                    "scalar input {:?} on {kind:?} should not be Unset",
+                                    expected.field_label
+                                );
+                            }
+                        }
+                    }
+                }
+                for kind in ActionKind::ALL {
+                    let call = default_action_call(kind, section, &vars, s);
+                    for (val, expected) in call.inputs() {
+                        if expected.base_type.is_scalar() {
+                            assert!(
+                                !val.is_unset(),
+                                "scalar input {:?} on {kind:?} should not be Unset",
+                                expected.field_label
+                            );
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn resolve_unset_inputs_replaces_only_unset_slots_with_defaults() {
+        let sheet = pronote_sheet();
+        let first_col = sheet.column_ids().next().unwrap();
+        let second_col = sheet.column_ids().nth(1).unwrap();
+        let vars = vec![VarInfo {
+            id: VarId::new(10),
+            name: String::from("matiere"),
+            value_type: ValueType::Option(BaseType::Entity(EntityType::Subject)),
+            section: Section::PerRow,
+            step_index: 0,
+        }];
+
+        // FunctionCall: Unset subject resolves to var#10, Unset teacher stays Unset
+        // (no Teacher var in scope), Unset weekday resolves to first_col,
+        // while already-set start_time is left untouched.
+        let mut fn_call = FunctionCall::CreateSlot {
+            subject: ValueInput::Unset,
+            teacher: ValueInput::Unset,
+            weekday: ValueInput::Unset,
+            start_time: ValueInput::Column(second_col),
+            default_extra_info: String::from("B12"),
+            default_cost: 5,
+        };
+        resolve_unset_function_inputs(&mut fn_call, Section::PerRow, &vars, &sheet);
+        assert_eq!(
+            fn_call,
+            FunctionCall::CreateSlot {
+                subject: ValueInput::Variable(VarId::new(10)),
+                teacher: ValueInput::Unset,
+                weekday: ValueInput::Column(first_col),
+                start_time: ValueInput::Column(second_col),
+                default_extra_info: String::from("B12"),
+                default_cost: 5,
+            }
+        );
+
+        // ActionCall in BeforeLoop: Unset subject resolves to var#10, Unset student
+        // stays Unset, Unset scalar resolves to default constant, while set slots remain.
+        let mut act_call = ActionCall::SetStudentEmail {
+            student: ValueInput::Unset,
+            email: ValueInput::Unset,
+        };
+        resolve_unset_action_inputs(&mut act_call, Section::BeforeLoop, &vars, &sheet);
+        assert_eq!(
+            act_call,
+            ActionCall::SetStudentEmail {
+                student: ValueInput::Unset,
+                email: ValueInput::Constant(ConstantValue::Text(String::new())),
+            }
+        );
+
+        let mut act_keep = ActionCall::SetSubjectDuration {
+            subject: ValueInput::Unset,
+            duration: ValueInput::Constant(ConstantValue::Duration(90)),
+        };
+        resolve_unset_action_inputs(&mut act_keep, Section::PerRow, &vars, &sheet);
+        assert_eq!(
+            act_keep,
+            ActionCall::SetSubjectDuration {
+                subject: ValueInput::Variable(VarId::new(10)),
+                duration: ValueInput::Constant(ConstantValue::Duration(90)),
             }
         );
     }

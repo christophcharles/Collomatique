@@ -133,6 +133,7 @@ impl BaseType {
         matches!(self, BaseType::Scalar(_))
     }
 
+    #[allow(dead_code)]
     pub fn is_entity(self) -> bool {
         matches!(self, BaseType::Entity(_))
     }
@@ -3011,13 +3012,14 @@ pub(crate) mod tests {
     #[test]
     fn function_and_action_inputs_mut_match_inputs_order() {
         use super::super::catalog::{default_action_call, default_function_call};
+        let sheet = pronote_sheet();
 
         for kind in FunctionKind::ALL {
             let base = BaseType::ALL
                 .into_iter()
                 .find(|bt| FunctionKind::for_base_type(*bt).contains(&kind))
                 .expect("every FunctionKind belongs to at least one BaseType");
-            let mut call = default_function_call(kind, base, &[]);
+            let mut call = default_function_call(kind, base, Section::PerRow, &[], &sheet);
             let expected_len = call.inputs().len();
             assert_eq!(
                 call.inputs_mut().len(),
@@ -3040,7 +3042,7 @@ pub(crate) mod tests {
         }
 
         for kind in ActionKind::ALL {
-            let mut call = default_action_call(kind, &[]);
+            let mut call = default_action_call(kind, Section::PerRow, &[], &sheet);
             let expected_len = call.inputs().len();
             assert_eq!(
                 call.inputs_mut().len(),
@@ -3152,6 +3154,7 @@ pub(crate) mod tests {
             FunctionKind::CreatePeriod,
         ];
 
+        let sheet = pronote_sheet();
         let mut side_effect_count = 0usize;
         for kind in FunctionKind::ALL {
             let expected = expected_side_effects.contains(&kind);
@@ -3168,7 +3171,7 @@ pub(crate) mod tests {
                 .into_iter()
                 .find(|bt| FunctionKind::for_base_type(*bt).contains(&kind))
                 .expect("every FunctionKind belongs to at least one BaseType");
-            let call = default_function_call(kind, base, &[]);
+            let call = default_function_call(kind, base, Section::PerRow, &[], &sheet);
             assert_eq!(call.has_side_effect(), expected);
         }
         assert_eq!(side_effect_count, 8);

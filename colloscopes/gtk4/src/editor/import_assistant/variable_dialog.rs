@@ -1069,8 +1069,13 @@ impl FactoryComponent for FallbackRow {
                 if new_kind == self.call.kind() {
                     return;
                 }
-                self.call =
-                    catalog::default_function_call(new_kind, self.base_type, &self.available_vars);
+                self.call = catalog::default_function_call(
+                    new_kind,
+                    self.base_type,
+                    self.section,
+                    &self.available_vars,
+                    &self.sheet,
+                );
                 self.sync_input_rows();
                 self.sync_translate_rows();
                 self.emit_changed(&sender);
@@ -1113,8 +1118,13 @@ impl FactoryComponent for FallbackRow {
                 }
             }
             FallbackRowInput::AddCombineItem => {
-                if let FunctionCall::CombineToList { items, .. } = &mut self.call {
-                    items.push(ValueInput::Unset);
+                if let FunctionCall::CombineToList { base_type, items } = &mut self.call {
+                    items.push(catalog::default_input_for(
+                        *base_type,
+                        self.section,
+                        &self.available_vars,
+                        &self.sheet,
+                    ));
                     self.sync_input_rows();
                     self.emit_changed(&sender);
                 }
@@ -1653,10 +1663,21 @@ impl SimpleComponent for VariableDialog {
                     vec![catalog::default_function_call(
                         default_kind,
                         self.base_type,
+                        self.section,
                         &self.available_vars,
+                        &self.sheet,
                     )]
                 } else {
-                    step.fallbacks
+                    let mut fallbacks = step.fallbacks;
+                    for call in &mut fallbacks {
+                        catalog::resolve_unset_function_inputs(
+                            call,
+                            self.section,
+                            &self.available_vars,
+                            &self.sheet,
+                        );
+                    }
+                    fallbacks
                 };
                 self.fallback_rows.guard().clear();
                 self.sync_fallback_rows();
@@ -1690,7 +1711,9 @@ impl SimpleComponent for VariableDialog {
                 self.fallbacks = vec![catalog::default_function_call(
                     default_kind,
                     self.base_type,
+                    self.section,
                     &self.available_vars,
+                    &self.sheet,
                 )];
                 self.sync_fallback_rows();
             }
@@ -1699,7 +1722,9 @@ impl SimpleComponent for VariableDialog {
                 self.fallbacks.push(catalog::default_function_call(
                     kind,
                     self.base_type,
+                    self.section,
                     &self.available_vars,
+                    &self.sheet,
                 ));
                 self.sync_fallback_rows();
             }
