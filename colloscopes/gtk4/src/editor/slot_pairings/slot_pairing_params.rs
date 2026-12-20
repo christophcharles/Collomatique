@@ -5,7 +5,7 @@ use gtk::prelude::{AdjustmentExt, BoxExt, ButtonExt, GtkWindowExt, OrientableExt
 use relm4::FactorySender;
 use relm4::factory::FactoryView;
 use relm4::prelude::{DynamicIndex, FactoryComponent, FactoryVecDeque};
-use relm4::{ComponentParts, ComponentSender, RelmWidgetExt, SimpleComponent};
+use relm4::{ComponentParts, ComponentSender, SimpleComponent};
 use relm4::{adw, gtk};
 
 use adw::prelude::ActionRowExt;
@@ -206,7 +206,7 @@ impl SimpleComponent for Dialog {
             set_visible: !model.hidden,
             #[watch]
             set_title: Some("Configuration de l'appariement de créneaux"),
-            set_default_size: (500, 400),
+            set_default_size: (520, 560),
             adw::ToolbarView {
                 add_top_bar = &adw::HeaderBar {
                     set_show_start_title_buttons: false,
@@ -237,12 +237,14 @@ impl SimpleComponent for Dialog {
                         set_policy: (gtk::PolicyType::Never, gtk::PolicyType::Automatic),
                         gtk::Box {
                             set_hexpand: true,
-                            set_margin_all: 5,
-                            set_spacing: 10,
+                            set_margin_top: 16,
+                            set_margin_bottom: 20,
+                            set_margin_start: 16,
+                            set_margin_end: 16,
+                            set_spacing: 18,
                             set_orientation: gtk::Orientation::Vertical,
                             adw::PreferencesGroup {
                                 set_title: "Antécédent",
-                                set_margin_all: 5,
                                 set_hexpand: true,
                                 adw::ComboRow {
                                     set_title: "Condition",
@@ -269,7 +271,6 @@ impl SimpleComponent for Dialog {
                             },
                             adw::PreferencesGroup {
                                 set_title: "Conséquent",
-                                set_margin_all: 5,
                                 set_hexpand: true,
                                 adw::ComboRow {
                                     set_title: "Condition",
@@ -296,7 +297,6 @@ impl SimpleComponent for Dialog {
                             },
                             adw::PreferencesGroup {
                                 set_title: "Options",
-                                set_margin_all: 5,
                                 set_hexpand: true,
                                 adw::SwitchRow {
                                     set_title: "Contrainte souple",
@@ -312,24 +312,27 @@ impl SimpleComponent for Dialog {
                             #[local_ref]
                             period_list -> adw::PreferencesGroup {
                                 set_title: "Périodes concernées",
-                                set_margin_all: 5,
                                 set_hexpand: true,
                                 #[watch]
                                 set_visible: !model.period_data.is_empty(),
                             },
                             gtk::Label {
-                                set_margin_all: 5,
+                                add_css_class: "dimmed",
+                                add_css_class: "caption",
+                                set_use_markup: false,
                                 #[watch]
                                 set_label: &format!("Matière concernée : {}", model.subject_name),
-                                set_attributes: Some(&gtk::pango::AttrList::from_string("weight bold").unwrap()),
                             },
                         },
                     },
                     gtk::Box {
                         set_orientation: gtk::Orientation::Vertical,
                         set_hexpand: true,
-                        set_spacing: 5,
-                        set_margin_all: 5,
+                        set_spacing: 6,
+                        set_margin_top: 8,
+                        set_margin_bottom: 12,
+                        set_margin_start: 16,
+                        set_margin_end: 16,
                         #[watch]
                         set_visible: !model.messages.is_empty(),
                         gtk::ScrolledWindow {
