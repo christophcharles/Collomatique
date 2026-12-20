@@ -1,7 +1,5 @@
 use gtk::prelude::{BoxExt, ButtonExt, OrientableExt, WidgetExt};
-use relm4::{
-    Component, ComponentController, ComponentParts, ComponentSender, Controller, RelmWidgetExt,
-};
+use relm4::{Component, ComponentController, ComponentParts, ComponentSender, Controller};
 use relm4::{adw, gtk};
 
 use collomatique_ops::StudentsUpdateOp;
@@ -42,7 +40,7 @@ enum StudentModificationReason {
 #[derive(Debug, PartialEq, Eq)]
 enum StudentFilter {
     NoFilter,
-    NoSubjectLinked,
+    NoPeriodLinked,
     Period(collomatique_state_colloscopes::PeriodId),
 }
 
@@ -66,19 +64,44 @@ pub struct Students {
 }
 
 impl Students {
-    fn generate_students_count_text(&self) -> String {
-        if self.current_list.is_empty() || self.current_list.len() == 1 {
-            format!(
-                "<i>{} élève sur {} affiché</i>",
-                self.current_list.len(),
-                self.students.student_map.len(),
-            )
+    fn section_subtitle(&self) -> String {
+        let total = self.students.student_map.len();
+        if total == 0 {
+            return String::from(
+                "Gérez les élèves, leurs coordonnées et les périodes auxquelles ils participent.",
+            );
+        }
+        let shown = self.current_list.len();
+        if self.current_filter == StudentFilter::NoFilter {
+            let word = if total <= 1 {
+                "élève enregistré"
+            } else {
+                "élèves enregistrés"
+            };
+            format!("{total} {word}.")
         } else {
-            format!(
-                "<i>{} élèves sur {} affichés</i>",
-                self.current_list.len(),
-                self.students.student_map.len(),
-            )
+            let word = if shown <= 1 {
+                "élève affiché"
+            } else {
+                "élèves affichés"
+            };
+            format!("{shown} {word} sur {total}.")
+        }
+    }
+
+    fn empty_state_title(&self) -> &'static str {
+        if self.students.student_map.is_empty() {
+            "Aucun élève enregistré"
+        } else {
+            "Aucun élève pour ce filtre"
+        }
+    }
+
+    fn empty_state_subtitle(&self) -> &'static str {
+        if self.students.student_map.is_empty() {
+            "Ajoutez un premier élève ou importez une liste depuis le panneau Importer."
+        } else {
+            "Changez le filtre de période ci-dessus pour afficher les autres élèves."
         }
     }
 }
@@ -94,44 +117,120 @@ impl Component for Students {
         #[root]
         gtk::ScrolledWindow {
             set_hexpand: true,
-            set_margin_all: 5,
+            set_vexpand: true,
             set_policy: (gtk::PolicyType::Automatic, gtk::PolicyType::Automatic),
-            gtk::Box {
-                set_hexpand: true,
-                set_orientation: gtk::Orientation::Vertical,
-                set_margin_all: 5,
-                set_spacing: 5,
-                gtk::Box {
+
+            adw::Clamp {
+                set_maximum_size: 840,
+                set_tightening_threshold: 600,
+
+                #[wrap(Some)]
+                set_child = &gtk::Box {
                     set_hexpand: true,
-                    set_orientation: gtk::Orientation::Horizontal,
-                    set_spacing: 5,
-                    append = &gtk::Label {
-                        set_label: "Afficher les élèves de :",
+                    set_orientation: gtk::Orientation::Vertical,
+                    set_margin_top: 24,
+                    set_margin_bottom: 32,
+                    set_margin_start: 18,
+                    set_margin_end: 18,
+                    set_spacing: 16,
+
+                    // Section header
+                    gtk::Box {
+                        set_orientation: gtk::Orientation::Horizontal,
+                        set_spacing: 12,
+                        set_valign: gtk::Align::Center,
+
+                        gtk::Box {
+                            set_orientation: gtk::Orientation::Vertical,
+                            set_hexpand: true,
+                            set_spacing: 2,
+                            set_valign: gtk::Align::Center,
+
+                            gtk::Label {
+                                add_css_class: "title-4",
+                                set_halign: gtk::Align::Start,
+                                set_label: "Élèves",
+                            },
+
+                            gtk::Label {
+                                add_css_class: "dimmed",
+                                set_use_markup: false,
+                                set_halign: gtk::Align::Start,
+                                set_xalign: 0.0,
+                                set_wrap: true,
+                                #[watch]
+                                set_label: &model.section_subtitle(),
+                            },
+                        },
+
+                        gtk::Box {
+                            set_orientation: gtk::Orientation::Horizontal,
+                            set_spacing: 8,
+                            set_valign: gtk::Align::Center,
+
+                            gtk::Box {
+                                set_valign: gtk::Align::Center,
+                                set_tooltip_text: Some("Filtrer les élèves par période"),
+                                #[watch]
+                                set_visible: !model.students.student_map.is_empty() && !model.periods.is_empty(),
+                                append: model.filter_dropdown.widget(),
+                            },
+
+                            gtk::Button {
+                                add_css_class: "suggested-action",
+                                set_valign: gtk::Align::Center,
+                                set_tooltip_text: Some("Ajouter un nouvel élève"),
+                                connect_clicked => StudentsInput::AddStudentClicked,
+                                adw::ButtonContent {
+                                    set_icon_name: "list-add-symbolic",
+                                    set_label: "Ajouter un élève",
+                                },
+                            },
+                        },
                     },
-                    append: model.filter_dropdown.widget(),
-                    append = &gtk::Box {
+
+                    #[local_ref]
+                    contact_list_widget -> gtk::Box {
                         set_hexpand: true,
                     },
-                    append = &gtk::Label {
+
+                    // Empty state card
+                    gtk::Box {
+                        add_css_class: "card",
+                        set_orientation: gtk::Orientation::Vertical,
+                        set_halign: gtk::Align::Fill,
                         #[watch]
-                        set_label: &model.generate_students_count_text(),
-                        set_use_markup: true,
+                        set_visible: model.current_list.is_empty(),
+
+                        gtk::Box {
+                            set_orientation: gtk::Orientation::Vertical,
+                            set_spacing: 8,
+                            set_margin_top: 28,
+                            set_margin_bottom: 28,
+                            set_margin_start: 24,
+                            set_margin_end: 24,
+
+                            gtk::Label {
+                                add_css_class: "title-4",
+                                set_halign: gtk::Align::Center,
+                                set_justify: gtk::Justification::Center,
+                                set_wrap: true,
+                                #[watch]
+                                set_label: model.empty_state_title(),
+                            },
+
+                            gtk::Label {
+                                add_css_class: "dimmed",
+                                set_halign: gtk::Align::Center,
+                                set_justify: gtk::Justification::Center,
+                                set_wrap: true,
+                                #[watch]
+                                set_label: model.empty_state_subtitle(),
+                            },
+                        },
                     },
                 },
-                #[local_ref]
-                contact_list_widget -> gtk::Box {
-                    set_hexpand: true,
-                    set_margin_top: 20,
-                },
-                gtk::Button {
-                    set_margin_top: 10,
-                    connect_clicked => StudentsInput::AddStudentClicked,
-                    adw::ButtonContent {
-                        set_icon_name: "list-add-symbolic",
-                        set_label: "Ajouter un élève",
-                    },
-                },
-            }
+            },
         }
     }
 
@@ -155,7 +254,7 @@ impl Component for Students {
                 initial_list: vec!["Toutes les périodes".into(), "Aucune période".into()],
                 initial_selected: Some(0),
                 enable_search: false,
-                width_request: 100,
+                width_request: 160,
             })
             .forward(sender.input_sender(), |msg| match msg {
                 crate::widgets::droplist::WidgetOutput::SelectionChanged(num) => {
@@ -236,7 +335,7 @@ impl Component for Students {
                 self.current_filter = match num {
                     None => StudentFilter::NoFilter,
                     Some(0) => StudentFilter::NoFilter,
-                    Some(1) => StudentFilter::NoSubjectLinked,
+                    Some(1) => StudentFilter::NoPeriodLinked,
                     Some(x) => {
                         let index = x - 2;
 
@@ -272,6 +371,11 @@ impl Component for Students {
 
 impl Students {
     fn fix_current_filter_if_necessary(&mut self) {
+        if self.periods.is_empty() {
+            self.current_filter = StudentFilter::NoFilter;
+            return;
+        }
+
         let StudentFilter::Period(period_id) = self.current_filter else {
             return;
         };
@@ -293,12 +397,12 @@ impl Students {
                 period_id,
             )
             .expect("the period comes from the document being displayed");
-            list.push(format!("La période {}", period));
+            list.push(format!("Période {}", period));
         }
 
         let num = match self.current_filter {
             StudentFilter::NoFilter => 0usize,
-            StudentFilter::NoSubjectLinked => 1usize,
+            StudentFilter::NoPeriodLinked => 1usize,
             StudentFilter::Period(period_id) => {
                 let pos = self
                     .periods
@@ -323,7 +427,7 @@ impl Students {
         for (student_id, student) in self.students.student_map.iter() {
             let keep_student = match self.current_filter {
                 StudentFilter::NoFilter => true,
-                StudentFilter::NoSubjectLinked => {
+                StudentFilter::NoPeriodLinked => {
                     student.excluded_periods.len() == self.periods.period_count()
                 }
                 StudentFilter::Period(period_id) => !student.excluded_periods.contains(&period_id),
