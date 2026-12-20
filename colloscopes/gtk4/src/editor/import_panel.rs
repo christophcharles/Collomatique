@@ -262,6 +262,30 @@ impl ImportPanel {
     }
 }
 
+/// Registers the lightweight CSS class for the work-in-progress warning banner
+/// once per display using Libadwaita's semantic `@warning_bg_color`.
+fn ensure_dev_banner_css() {
+    static REGISTERED: std::sync::Once = std::sync::Once::new();
+    REGISTERED.call_once(|| {
+        if let Some(display) = gtk::gdk::Display::default() {
+            let provider = gtk::CssProvider::new();
+            #[allow(deprecated)]
+            provider.load_from_data(
+                ".dev-warning-banner {\n\
+                    background-color: alpha(@warning_bg_color, 0.22);\n\
+                    border-bottom: 1px solid alpha(@warning_bg_color, 0.5);\n\
+                    padding: 8px 14px;\n\
+                }",
+            );
+            gtk::style_context_add_provider_for_display(
+                &display,
+                &provider,
+                gtk::STYLE_PROVIDER_PRIORITY_APPLICATION,
+            );
+        }
+    });
+}
+
 #[relm4::component(pub)]
 impl Component for ImportPanel {
     type Init = ();
@@ -276,9 +300,27 @@ impl Component for ImportPanel {
             set_hexpand: true,
             set_vexpand: true,
 
-            adw::Banner {
-                set_title: "Fonctionnalité en cours de développement : l'assistant d'importation et le recueil de scripts sont susceptibles d'évoluer.",
-                set_revealed: true,
+            // Work-in-progress warning banner
+            gtk::Box {
+                add_css_class: "dev-warning-banner",
+                set_orientation: gtk::Orientation::Horizontal,
+                set_spacing: 10,
+                set_hexpand: true,
+                set_halign: gtk::Align::Fill,
+
+                gtk::Image {
+                    set_icon_name: Some("dialog-warning-symbolic"),
+                    add_css_class: "warning",
+                    set_valign: gtk::Align::Center,
+                },
+
+                gtk::Label {
+                    set_hexpand: true,
+                    set_halign: gtk::Align::Start,
+                    set_wrap: true,
+                    set_use_markup: true,
+                    set_label: "<b>Fonctionnalité en cours de développement :</b> l'assistant d'importation et le recueil de scripts sont encore susceptibles d'évoluer.",
+                },
             },
 
             gtk::ScrolledWindow {
@@ -350,19 +392,22 @@ impl Component for ImportPanel {
                             set_visible: !model.scripts.is_empty(),
                         },
 
-                        // Empty state
+                        // Empty state (white card)
                         gtk::Box {
-                            add_css_class: "frame",
+                            add_css_class: "card",
                             set_orientation: gtk::Orientation::Vertical,
-                            set_spacing: 4,
+                            set_spacing: 6,
                             set_halign: gtk::Align::Fill,
                             #[watch]
                             set_visible: model.scripts.is_empty(),
 
                             gtk::Box {
                                 set_orientation: gtk::Orientation::Vertical,
-                                set_spacing: 4,
-                                set_margin_all: 15,
+                                set_spacing: 6,
+                                set_margin_top: 24,
+                                set_margin_bottom: 24,
+                                set_margin_start: 20,
+                                set_margin_end: 20,
 
                                 gtk::Label {
                                     set_halign: gtk::Align::Center,
@@ -384,42 +429,24 @@ impl Component for ImportPanel {
                             },
                         },
 
-                        // Actions below the list
-                        gtk::Box {
-                            set_orientation: gtk::Orientation::Horizontal,
-                            set_homogeneous: true,
-                            set_spacing: 10,
+                        // Action below the managed scripts list
+                        gtk::Button {
+                            set_hexpand: true,
                             set_margin_top: 5,
-
-                            gtk::Button {
-                                set_hexpand: true,
-                                set_tooltip_text: Some("Copier un fichier .py dans le recueil local"),
-                                adw::ButtonContent {
-                                    set_icon_name: "document-open-symbolic",
-                                    set_label: "Importer un script…",
-                                },
-                                connect_clicked => ImportPanelInput::ImportLocalScriptClicked,
+                            set_tooltip_text: Some("Copier un fichier .py dans le recueil local"),
+                            adw::ButtonContent {
+                                set_icon_name: "document-open-symbolic",
+                                set_label: "Importer un script…",
                             },
-
-                            gtk::Button {
-                                set_hexpand: true,
-                                set_tooltip_text: Some("Exécuter un fichier .py depuis le disque sans l'ajouter au recueil"),
-                                adw::ButtonContent {
-                                    set_icon_name: "media-playback-start-symbolic",
-                                    set_label: "Exécuter un script extérieur…",
-                                },
-                                connect_clicked => ImportPanelInput::ChooseExternalScriptClicked,
-                            },
+                            connect_clicked => ImportPanelInput::ImportLocalScriptClicked,
                         },
                     },
 
-                    // Recent external scripts section (hidden when empty)
+                    // External scripts section (always visible)
                     gtk::Box {
                         set_orientation: gtk::Orientation::Vertical,
                         set_spacing: 10,
                         set_margin_top: 10,
-                        #[watch]
-                        set_visible: !model.recent_scripts.is_empty(),
 
                         gtk::Separator {
                             set_orientation: gtk::Orientation::Horizontal,
@@ -434,7 +461,7 @@ impl Component for ImportPanel {
                                 set_hexpand: true,
                                 set_halign: gtk::Align::Start,
                                 set_valign: gtk::Align::Center,
-                                set_label: "Scripts extérieurs récents",
+                                set_label: "Scripts extérieurs",
                                 set_attributes: Some(&gtk::pango::AttrList::from_string("weight bold, scale 1.2").unwrap()),
                                 set_margin_all: 5,
                             },
@@ -443,7 +470,9 @@ impl Component for ImportPanel {
                                 set_icon_name: "edit-delete-symbolic",
                                 add_css_class: "flat",
                                 set_valign: gtk::Align::Center,
-                                set_tooltip_text: Some("Effacer la liste"),
+                                set_tooltip_text: Some("Effacer la liste des scripts récents"),
+                                #[watch]
+                                set_visible: !model.recent_scripts.is_empty(),
                                 connect_clicked => ImportPanelInput::ClearRecentScripts,
                             },
                         },
@@ -452,6 +481,55 @@ impl Component for ImportPanel {
                         recent_scripts_widget -> gtk::ListBox {
                             add_css_class: "boxed-list",
                             set_selection_mode: gtk::SelectionMode::None,
+                            #[watch]
+                            set_visible: !model.recent_scripts.is_empty(),
+                        },
+
+                        // Symmetrical empty state for recent external scripts
+                        gtk::Box {
+                            add_css_class: "card",
+                            set_orientation: gtk::Orientation::Vertical,
+                            set_spacing: 6,
+                            set_halign: gtk::Align::Fill,
+                            #[watch]
+                            set_visible: model.recent_scripts.is_empty(),
+
+                            gtk::Box {
+                                set_orientation: gtk::Orientation::Vertical,
+                                set_spacing: 6,
+                                set_margin_top: 24,
+                                set_margin_bottom: 24,
+                                set_margin_start: 20,
+                                set_margin_end: 20,
+
+                                gtk::Label {
+                                    set_halign: gtk::Align::Center,
+                                    set_justify: gtk::Justification::Center,
+                                    set_wrap: true,
+                                    set_attributes: Some(&gtk::pango::AttrList::from_string("weight bold").unwrap()),
+                                    set_label: "Aucun script extérieur exécuté récemment",
+                                },
+
+                                gtk::Label {
+                                    add_css_class: "dimmed",
+                                    set_halign: gtk::Align::Center,
+                                    set_justify: gtk::Justification::Center,
+                                    set_wrap: true,
+                                    set_label: "Exécutez un fichier .py depuis le disque pour le retrouver rapidement ici sans l'ajouter au recueil local.",
+                                },
+                            },
+                        },
+
+                        // Action below the external scripts list
+                        gtk::Button {
+                            set_hexpand: true,
+                            set_margin_top: 5,
+                            set_tooltip_text: Some("Exécuter un fichier .py depuis le disque sans l'ajouter au recueil"),
+                            adw::ButtonContent {
+                                set_icon_name: "media-playback-start-symbolic",
+                                set_label: "Exécuter un script extérieur…",
+                            },
+                            connect_clicked => ImportPanelInput::ChooseExternalScriptClicked,
                         },
                     },
                 },
@@ -464,6 +542,8 @@ impl Component for ImportPanel {
         root: Self::Root,
         sender: ComponentSender<Self>,
     ) -> ComponentParts<Self> {
+        ensure_dev_banner_css();
+
         let scripts = FactoryVecDeque::builder()
             .launch(gtk::ListBox::default())
             .forward(sender.input_sender(), |msg| match msg {
