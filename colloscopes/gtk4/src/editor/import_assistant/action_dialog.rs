@@ -172,6 +172,7 @@ impl ActionDialog {
                 columns: Arc::clone(&self.columns),
                 removable: false,
                 can_remove: false,
+                allow_list_vars: true,
             })
             .collect();
 

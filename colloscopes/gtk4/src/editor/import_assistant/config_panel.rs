@@ -14,10 +14,11 @@ use crate::tools::dynamic_column_view::{DynamicColumnView, LabelColumn};
 
 use super::action_dialog::{ActionDialog, ActionDialogInput, ActionDialogOutput};
 use super::catalog;
+use super::macro_dialog::{MacroDialog, MacroDialogInput, MacroDialogOutput, deduplicate_var_name};
 use super::model::{
     ActionKind, ActionStep, BaseType, ColumnRefMode, DiagnosticLocation, DiagnosticSeverity,
-    EntityType, FunctionKind, ImportPlan, PlanDiagnostic, ScalarType, Section, Step, ValueType,
-    VarId, VarInfo, VariableStep,
+    EntityType, FunctionKind, ImportPlan, LookupOrCreateEntity, MacroStep, PlanDiagnostic,
+    ScalarType, Section, Step, ValueType, VarId, VarInfo, VariableStep,
 };
 use super::step_list::{
     StepList, StepListInit, StepListInput, StepListOutput, StepRowData, StepRowKind,
@@ -281,6 +282,7 @@ pub struct ConfigPanel {
     per_row_list: Controller<StepList>,
     variable_dialog: Controller<VariableDialog>,
     action_dialog: Controller<ActionDialog>,
+    macro_dialog: Controller<MacroDialog>,
 }
 
 #[derive(Debug)]
@@ -303,6 +305,8 @@ pub enum ConfigPanelInput {
     TransactionLabelChanged(String),
     BeforeLoopExpandedChanged(bool),
 
+    AddMacroLookupOrCreate(Section),
+    AddMacroEnsurePeriods(Section),
     AddVariable(Section),
     AddAction(Section),
     EditStep(Section, usize),
@@ -312,6 +316,16 @@ pub enum ConfigPanelInput {
 
     VariableAccepted(VariableStep),
     ActionAccepted(ActionStep),
+    MacroSaved {
+        section: Section,
+        edit_index: Option<usize>,
+        step: MacroStep,
+    },
+    MacroUnfold {
+        section: Section,
+        index: usize,
+        step: MacroStep,
+    },
     DialogPresentParent,
 }
 
@@ -520,8 +534,8 @@ impl ConfigPanel {
                         let summary = catalog::summarize_macro_step(m, &self.plan, &self.sheet);
                         let full = catalog::summarize_step(step, &self.plan, &self.sheet);
                         (
-                            StepRowKind::Variable {
-                                name: Some(m.name.clone()),
+                            StepRowKind::Macro {
+                                name: m.name.clone(),
                                 value_type,
                             },
                             summary,
@@ -776,6 +790,10 @@ impl Component for ConfigPanel {
         let column_view: DynamicColumnView<PreviewRow, gtk::NoSelection> = DynamicColumnView::new();
 
         let forward_step_list = |msg| match msg {
+            StepListOutput::AddMacroLookupOrCreate(s) => {
+                ConfigPanelInput::AddMacroLookupOrCreate(s)
+            }
+            StepListOutput::AddMacroEnsurePeriods(s) => ConfigPanelInput::AddMacroEnsurePeriods(s),
             StepListOutput::AddVariable(s) => ConfigPanelInput::AddVariable(s),
             StepListOutput::AddAction(s) => ConfigPanelInput::AddAction(s),
             StepListOutput::Edit(s, i) => ConfigPanelInput::EditStep(s, i),
@@ -813,6 +831,31 @@ impl Component for ConfigPanel {
                 ActionDialogOutput::PresentParent => ConfigPanelInput::DialogPresentParent,
             });
 
+        let macro_dialog = MacroDialog::builder()
+            .transient_for(&parent_window)
+            .launch(())
+            .forward(sender.input_sender(), |msg| match msg {
+                MacroDialogOutput::Saved {
+                    section,
+                    edit_index,
+                    step,
+                } => ConfigPanelInput::MacroSaved {
+                    section,
+                    edit_index,
+                    step,
+                },
+                MacroDialogOutput::Unfold {
+                    section,
+                    index,
+                    step,
+                } => ConfigPanelInput::MacroUnfold {
+                    section,
+                    index,
+                    step,
+                },
+                MacroDialogOutput::PresentParent => ConfigPanelInput::DialogPresentParent,
+            });
+
         let empty_sheet = Arc::new(Sheet::new(Vec::new(), Vec::new()).expect("empty sheet valid"));
 
         let model = ConfigPanel {
@@ -830,6 +873,7 @@ impl Component for ConfigPanel {
             per_row_list,
             variable_dialog,
             action_dialog,
+            macro_dialog,
         };
 
         let column_view_widget = &model.column_view.view;
@@ -905,6 +949,76 @@ impl Component for ConfigPanel {
                     self.before_loop_expanded = expanded;
                     self.refresh_before_loop_expander();
                 }
+            }
+            ConfigPanelInput::AddMacroLookupOrCreate(section) => {
+                let idx = self.plan.section(section).len();
+                let available_vars = self.plan.available_vars_before(section, idx);
+                let existing_var_names = self.existing_var_names(None);
+                let mut kind = catalog::default_lookup_or_create(
+                    LookupOrCreateEntity::Student,
+                    section,
+                    &available_vars,
+                    &self.sheet,
+                    self.plan.columns(),
+                );
+                catalog::resolve_unset_macro_inputs(
+                    &mut kind,
+                    section,
+                    &available_vars,
+                    &self.sheet,
+                    self.plan.columns(),
+                );
+                let name = deduplicate_var_name(
+                    catalog::macro_default_var_name(&kind),
+                    &existing_var_names,
+                );
+                let step = MacroStep {
+                    // Actual VarId is allocated via `plan.alloc_var_id()` only on save.
+                    id: VarId::new(0),
+                    name,
+                    kind,
+                };
+                self.macro_dialog.emit(MacroDialogInput::Show {
+                    section,
+                    edit_index: None,
+                    step,
+                    available_vars,
+                    existing_var_names,
+                    sheet: Arc::clone(&self.sheet),
+                    columns: Arc::new(self.plan.columns().clone()),
+                });
+            }
+            ConfigPanelInput::AddMacroEnsurePeriods(section) => {
+                let idx = self.plan.section(section).len();
+                let available_vars = self.plan.available_vars_before(section, idx);
+                let existing_var_names = self.existing_var_names(None);
+                let mut kind = catalog::default_ensure_periods();
+                catalog::resolve_unset_macro_inputs(
+                    &mut kind,
+                    section,
+                    &available_vars,
+                    &self.sheet,
+                    self.plan.columns(),
+                );
+                let name = deduplicate_var_name(
+                    catalog::macro_default_var_name(&kind),
+                    &existing_var_names,
+                );
+                let step = MacroStep {
+                    // Actual VarId is allocated via `plan.alloc_var_id()` only on save.
+                    id: VarId::new(0),
+                    name,
+                    kind,
+                };
+                self.macro_dialog.emit(MacroDialogInput::Show {
+                    section,
+                    edit_index: None,
+                    step,
+                    available_vars,
+                    existing_var_names,
+                    sheet: Arc::clone(&self.sheet),
+                    columns: Arc::new(self.plan.columns().clone()),
+                });
             }
             ConfigPanelInput::AddVariable(section) => {
                 let idx = self.plan.section(section).len();
@@ -995,8 +1109,17 @@ impl Component for ConfigPanel {
                             columns: Arc::new(self.plan.columns().clone()),
                         });
                     }
-                    Step::Macro(_) => {
-                        // Dedicated MacroDialog will be wired in Commit 3.
+                    Step::Macro(m) => {
+                        let existing_var_names = self.existing_var_names(Some((section, index)));
+                        self.macro_dialog.emit(MacroDialogInput::Show {
+                            section,
+                            edit_index: Some(index),
+                            step: m,
+                            available_vars,
+                            existing_var_names,
+                            sheet: Arc::clone(&self.sheet),
+                            columns: Arc::new(self.plan.columns().clone()),
+                        });
                     }
                 }
             }
@@ -1045,6 +1168,33 @@ impl Component for ConfigPanel {
                     PendingEdit::NewVariable(_) | PendingEdit::EditVariable(_, _) => return,
                 }
                 self.sync_plan_state(&sender);
+            }
+            ConfigPanelInput::MacroSaved {
+                section,
+                edit_index,
+                mut step,
+            } => {
+                match edit_index {
+                    None => {
+                        step.id = self.plan.alloc_var_id();
+                        self.plan.push_step(section, Step::Macro(step));
+                    }
+                    Some(index) => {
+                        self.plan.update_step(section, index, Step::Macro(step));
+                    }
+                }
+                self.sync_plan_state(&sender);
+            }
+            ConfigPanelInput::MacroUnfold {
+                section,
+                index,
+                step,
+            } => {
+                if self.plan.update_step(section, index, Step::Macro(step))
+                    && self.plan.unfold_macro(section, index)
+                {
+                    self.sync_plan_state(&sender);
+                }
             }
             ConfigPanelInput::DialogPresentParent => {
                 sender.output(ConfigPanelOutput::PresentParent).unwrap();

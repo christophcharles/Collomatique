@@ -9,6 +9,7 @@ pub mod catalog;
 pub mod codegen;
 pub mod config_panel;
 pub mod input_picker;
+pub mod macro_dialog;
 pub mod model;
 pub mod persistence;
 pub mod script_panel;

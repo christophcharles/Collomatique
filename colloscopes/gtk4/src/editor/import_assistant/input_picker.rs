@@ -663,6 +663,9 @@ pub struct InputPickerData {
     pub columns: Arc<BTreeMap<PlanColId, LiveColumn>>,
     pub removable: bool,
     pub can_remove: bool,
+    /// Whether `ValueType::List(_)` variables are offered in the variable
+    /// dropdown. Set to `false` for 1-column `FullName` macro inputs.
+    pub allow_list_vars: bool,
 }
 
 #[derive(Debug)]
@@ -736,10 +739,17 @@ impl InputPickerRow {
     }
 
     fn empty_vars_hint(&self) -> String {
-        format!(
-            "Aucune variable « {} » disponible",
-            self.data.base_type.french_name()
-        )
+        if self.data.allow_list_vars {
+            format!(
+                "Aucune variable « {} » disponible",
+                self.data.base_type.french_name()
+            )
+        } else {
+            format!(
+                "Aucune variable « ?{} » disponible",
+                self.data.base_type.french_name()
+            )
+        }
     }
 
     fn build_column_entries(
@@ -804,11 +814,15 @@ impl InputPickerRow {
     fn build_var_entries(
         available_vars: &[VarInfo],
         base_type: BaseType,
+        allow_list_vars: bool,
         value: &ValueInput,
     ) -> (Vec<(VarId, String)>, u32) {
         let mut entries: Vec<(VarId, String)> = available_vars
             .iter()
-            .filter(|v| v.value_type.base_type() == base_type)
+            .filter(|v| {
+                v.value_type.base_type() == base_type
+                    && (allow_list_vars || v.value_type.is_option())
+            })
             .map(|v| {
                 let name = if v.name.trim().is_empty() {
                     format!("var#{}", v.id.get())
@@ -830,8 +844,16 @@ impl InputPickerRow {
                     } else {
                         v.name.trim().to_owned()
                     };
+                    let reason = if v.value_type.base_type() == base_type
+                        && !allow_list_vars
+                        && v.value_type.is_list()
+                    {
+                        "liste non autorisée"
+                    } else {
+                        "type incompatible"
+                    };
                     format!(
-                        "{} {name} (type incompatible)",
+                        "{} {name} ({reason})",
                         catalog::format_type_badge(v.value_type)
                     )
                 }
@@ -870,6 +892,7 @@ impl InputPickerRow {
         let (new_vars, new_var_sel) = Self::build_var_entries(
             &self.data.available_vars,
             self.data.base_type,
+            self.data.allow_list_vars,
             &self.data.value,
         );
         if new_vars != self.var_entries {
@@ -1068,8 +1091,12 @@ impl FactoryComponent for InputPickerRow {
 
         let (column_entries, column_selected) =
             Self::build_column_entries(&data.sheet, &data.columns, &data.value);
-        let (var_entries, var_selected) =
-            Self::build_var_entries(&data.available_vars, data.base_type, &data.value);
+        let (var_entries, var_selected) = Self::build_var_entries(
+            &data.available_vars,
+            data.base_type,
+            data.allow_list_vars,
+            &data.value,
+        );
         let selected_kind = SourceKind::from_input(&data.value).unwrap_or_else(|| {
             SourceKind::default_for(data.base_type, data.section, !column_entries.is_empty())
         });
@@ -1114,7 +1141,8 @@ impl FactoryComponent for InputPickerRow {
             InputPickerInput::Update(new_data) => {
                 let keep_context = new_data.value == self.data.value
                     && new_data.base_type == self.data.base_type
-                    && new_data.section == self.data.section;
+                    && new_data.section == self.data.section
+                    && new_data.allow_list_vars == self.data.allow_list_vars;
                 self.data = new_data;
                 self.column_required = self.data.value.is_required_column();
                 self.rebuild_value_models();
@@ -1249,6 +1277,17 @@ impl FactoryComponent for InputPickerRow {
                 let new_value = ValueInput::Variable(*var_id);
                 if new_value != self.data.value {
                     self.data.value = new_value.clone();
+                    let (new_vars, new_var_sel) = Self::build_var_entries(
+                        &self.data.available_vars,
+                        self.data.base_type,
+                        self.data.allow_list_vars,
+                        &self.data.value,
+                    );
+                    if new_vars != self.var_entries {
+                        self.var_entries = new_vars;
+                        self.var_model_dirty = true;
+                    }
+                    self.var_selected = new_var_sel;
                     sender
                         .output_sender()
                         .send(InputPickerOutput::Changed(
@@ -1531,5 +1570,87 @@ mod tests {
         );
         assert_eq!(entries.len(), 3);
         assert_eq!(sel, 1);
+    }
+
+    #[test]
+    fn build_var_entries_filters_list_vars_when_disallowed_and_keeps_loaded_list_selected() {
+        use crate::editor::import_assistant::model::ValueType;
+
+        let vars = vec![
+            VarInfo {
+                id: VarId::new(1),
+                name: String::from("nom_complet"),
+                value_type: ValueType::Option(BaseType::Scalar(ScalarType::Text)),
+                section: Section::PerRow,
+                step_index: 0,
+            },
+            VarInfo {
+                id: VarId::new(2),
+                name: String::from("noms_liste"),
+                value_type: ValueType::List(BaseType::Scalar(ScalarType::Text)),
+                section: Section::PerRow,
+                step_index: 1,
+            },
+            VarInfo {
+                id: VarId::new(3),
+                name: String::from("eleve"),
+                value_type: ValueType::Option(BaseType::Entity(EntityType::Student)),
+                section: Section::PerRow,
+                step_index: 2,
+            },
+        ];
+
+        // allow_list_vars = true: both ?Texte and [Texte] appear.
+        let (entries, sel) = InputPickerRow::build_var_entries(
+            &vars,
+            BaseType::Scalar(ScalarType::Text),
+            true,
+            &ValueInput::Unset,
+        );
+        assert_eq!(entries.len(), 2);
+        assert_eq!(entries[0].0, VarId::new(1));
+        assert_eq!(entries[1].0, VarId::new(2));
+        assert_eq!(sel, 1);
+
+        // allow_list_vars = false with non-list value: only ?Texte appears.
+        let (entries, sel) = InputPickerRow::build_var_entries(
+            &vars,
+            BaseType::Scalar(ScalarType::Text),
+            false,
+            &ValueInput::Unset,
+        );
+        assert_eq!(entries.len(), 1);
+        assert_eq!(
+            entries[0],
+            (VarId::new(1), String::from("?Texte nom_complet"))
+        );
+        assert_eq!(sel, 0);
+
+        // allow_list_vars = false with loaded [Texte] variable: appended at the end and kept selected.
+        let (entries, sel) = InputPickerRow::build_var_entries(
+            &vars,
+            BaseType::Scalar(ScalarType::Text),
+            false,
+            &ValueInput::Variable(VarId::new(2)),
+        );
+        assert_eq!(entries.len(), 2);
+        assert_eq!(sel, 1);
+        assert_eq!(
+            entries[1],
+            (
+                VarId::new(2),
+                String::from("[Texte] noms_liste (liste non autorisée)")
+            )
+        );
+
+        // Switching to the valid ?Texte variable drops the temporary error entry.
+        let (entries, sel) = InputPickerRow::build_var_entries(
+            &vars,
+            BaseType::Scalar(ScalarType::Text),
+            false,
+            &ValueInput::Variable(VarId::new(1)),
+        );
+        assert_eq!(entries.len(), 1);
+        assert_eq!(sel, 0);
     }
 }

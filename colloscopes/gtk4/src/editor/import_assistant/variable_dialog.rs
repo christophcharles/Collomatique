@@ -610,6 +610,7 @@ impl FallbackRow {
                     columns: Arc::clone(&self.columns),
                     removable: is_combine,
                     can_remove,
+                    allow_list_vars: true,
                 }
             })
             .collect();

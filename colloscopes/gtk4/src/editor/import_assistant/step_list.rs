@@ -21,6 +21,10 @@ pub enum StepRowKind {
         name: Option<String>,
         value_type: ValueType,
     },
+    Macro {
+        name: String,
+        value_type: ValueType,
+    },
     Action,
 }
 
@@ -64,7 +68,8 @@ impl StepRow {
             StepRowKind::Variable {
                 name: Some(_),
                 value_type,
-            } => catalog::format_type_badge(*value_type),
+            }
+            | StepRowKind::Macro { value_type, .. } => catalog::format_type_badge(*value_type),
             StepRowKind::Action => String::from("Action"),
         }
     }
@@ -77,7 +82,8 @@ impl StepRow {
             StepRowKind::Variable {
                 name: Some(_),
                 value_type,
-            } => catalog::type_badge_tooltip(*value_type),
+            }
+            | StepRowKind::Macro { value_type, .. } => catalog::type_badge_tooltip(*value_type),
             StepRowKind::Action => {
                 String::from("Action effectuant une modification dans le document Collomatique.")
             }
@@ -90,20 +96,33 @@ impl StepRow {
             StepRowKind::Variable {
                 name: Some(_),
                 value_type: ValueType::Option(_),
+            }
+            | StepRowKind::Macro {
+                value_type: ValueType::Option(_),
+                ..
             } => ["caption", "accent"],
             StepRowKind::Variable {
                 name: Some(_),
                 value_type: ValueType::List(_),
+            }
+            | StepRowKind::Macro {
+                value_type: ValueType::List(_),
+                ..
             } => ["caption", "warning"],
             StepRowKind::Action => ["caption", "dimmed"],
         }
+    }
+
+    fn is_macro(&self) -> bool {
+        matches!(self.data.kind, StepRowKind::Macro { .. })
     }
 
     fn var_name_prefix(&self) -> String {
         match &self.data.kind {
             StepRowKind::Variable {
                 name: Some(name), ..
-            } => {
+            }
+            | StepRowKind::Macro { name, .. } => {
                 let trimmed = name.trim();
                 if trimmed.is_empty() {
                     String::from("(sans nom) =")
@@ -116,7 +135,10 @@ impl StepRow {
     }
 
     fn has_var_name(&self) -> bool {
-        matches!(self.data.kind, StepRowKind::Variable { name: Some(_), .. })
+        matches!(
+            self.data.kind,
+            StepRowKind::Variable { name: Some(_), .. } | StepRowKind::Macro { .. }
+        )
     }
 
     fn diagnostic_icon(&self) -> &'static str {
@@ -171,6 +193,7 @@ impl FactoryComponent for StepRow {
                     set_tooltip_text: Some(&self.badge_tooltip()),
 
                     gtk::Label {
+                        set_use_markup: false,
                         set_margin_start: 6,
                         set_margin_end: 6,
                         set_margin_top: 2,
@@ -179,6 +202,27 @@ impl FactoryComponent for StepRow {
                         set_label: &self.badge_text(),
                         #[watch]
                         set_css_classes: &self.badge_css_classes(),
+                    },
+                },
+
+                // Subtle secondary "Macro" pill badge
+                gtk::Box {
+                    add_css_class: "card",
+                    set_valign: gtk::Align::Center,
+                    set_tooltip_text: Some(
+                        "Macro : étape raccourcie qui se développe en étapes élémentaires lors de la génération.",
+                    ),
+                    #[watch]
+                    set_visible: self.is_macro(),
+
+                    gtk::Label {
+                        set_margin_start: 6,
+                        set_margin_end: 6,
+                        set_margin_top: 2,
+                        set_margin_bottom: 2,
+                        set_label: "Macro",
+                        add_css_class: "caption",
+                        add_css_class: "dimmed",
                     },
                 },
 
@@ -339,12 +383,16 @@ pub enum StepListInput {
     RowMoveDown(usize),
     RowEdit(usize),
     RowDelete(usize),
+    AddMacroLookupOrCreate,
+    AddMacroEnsurePeriods,
     AddVariable,
     AddAction,
 }
 
 #[derive(Debug)]
 pub enum StepListOutput {
+    AddMacroLookupOrCreate(Section),
+    AddMacroEnsurePeriods(Section),
     AddVariable(Section),
     AddAction(Section),
     Edit(Section, usize),
@@ -420,15 +468,45 @@ impl Component for StepList {
                 set_spacing: 8,
                 set_margin_top: 2,
 
-                gtk::Button {
-                    #[wrap(Some)]
-                    set_child = &adw::ButtonContent {
-                        set_icon_name: "list-add-symbolic",
-                        set_label: "Variable",
+                gtk::Box {
+                    set_orientation: gtk::Orientation::Horizontal,
+                    set_spacing: 8,
+
+                    gtk::Button {
+                        set_tooltip_text: Some(
+                            "Ajouter une macro « Chercher ou créer une entité »",
+                        ),
+                        #[wrap(Some)]
+                        set_child = &adw::ButtonContent {
+                            set_icon_name: "list-add-symbolic",
+                            set_label: "Chercher ou créer",
+                        },
+                        connect_clicked => StepListInput::AddMacroLookupOrCreate,
                     },
-                    connect_clicked => StepListInput::AddVariable,
+                    gtk::Button {
+                        set_tooltip_text: Some(
+                            "Ajouter une macro « S'assurer qu'il existe des périodes »",
+                        ),
+                        #[wrap(Some)]
+                        set_child = &adw::ButtonContent {
+                            set_icon_name: "list-add-symbolic",
+                            set_label: "Périodes",
+                        },
+                        connect_clicked => StepListInput::AddMacroEnsurePeriods,
+                    },
+                    gtk::Button {
+                        set_icon_name: "list-add-symbolic",
+                        set_tooltip_text: Some("Ajouter une autre variable"),
+                        connect_clicked => StepListInput::AddVariable,
+                    },
                 },
+
+                gtk::Box {
+                    set_hexpand: true,
+                },
+
                 gtk::Button {
+                    set_tooltip_text: Some("Ajouter une action modifiant le document"),
                     #[wrap(Some)]
                     set_child = &adw::ButtonContent {
                         set_icon_name: "list-add-symbolic",
@@ -495,6 +573,16 @@ impl Component for StepList {
             StepListInput::RowDelete(idx) => {
                 sender
                     .output(StepListOutput::Delete(self.section, idx))
+                    .unwrap();
+            }
+            StepListInput::AddMacroLookupOrCreate => {
+                sender
+                    .output(StepListOutput::AddMacroLookupOrCreate(self.section))
+                    .unwrap();
+            }
+            StepListInput::AddMacroEnsurePeriods => {
+                sender
+                    .output(StepListOutput::AddMacroEnsurePeriods(self.section))
                     .unwrap();
             }
             StepListInput::AddVariable => {
