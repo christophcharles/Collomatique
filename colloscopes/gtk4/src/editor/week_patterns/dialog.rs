@@ -6,7 +6,7 @@ use gtk::prelude::{
 use relm4::FactorySender;
 use relm4::factory::FactoryView;
 use relm4::prelude::{DynamicIndex, FactoryComponent, FactoryVecDeque};
-use relm4::{ComponentParts, ComponentSender, RelmWidgetExt, SimpleComponent};
+use relm4::{ComponentParts, ComponentSender, SimpleComponent};
 use relm4::{adw, gtk};
 
 pub struct Dialog {
@@ -88,12 +88,13 @@ impl SimpleComponent for Dialog {
                     set_policy: (gtk::PolicyType::Never, gtk::PolicyType::Automatic),
                     gtk::Box {
                         set_hexpand: true,
-                        set_margin_all: 5,
-                        set_spacing: 10,
+                        set_margin_top: 16,
+                        set_margin_bottom: 20,
+                        set_margin_start: 16,
+                        set_margin_end: 16,
+                        set_spacing: 18,
                         set_orientation: gtk::Orientation::Vertical,
                         adw::PreferencesGroup {
-                            set_title: "",
-                            set_margin_all: 5,
                             set_hexpand: true,
                             #[name(name_entry)]
                             adw::EntryRow {
@@ -107,24 +108,27 @@ impl SimpleComponent for Dialog {
                                 },
                             },
                         },
-                        gtk::Label {
-                            set_label: "<b>Options de préremplissage</b>",
-                            set_use_markup: true,
-                            set_halign: gtk::Align::Start,
-                        },
-                        #[name(btn_grid)]
-                        gtk::Grid {
-                            set_hexpand: true,
-                            set_column_homogeneous: true,
-                            set_row_homogeneous: true,
-                            set_column_spacing: 5,
-                            set_row_spacing: 5,
+                        gtk::Box {
+                            set_orientation: gtk::Orientation::Vertical,
+                            set_spacing: 8,
+                            gtk::Label {
+                                add_css_class: "heading",
+                                set_label: "Options de préremplissage",
+                                set_halign: gtk::Align::Start,
+                            },
+                            #[name(btn_grid)]
+                            gtk::Grid {
+                                set_hexpand: true,
+                                set_column_homogeneous: true,
+                                set_row_homogeneous: true,
+                                set_column_spacing: 8,
+                                set_row_spacing: 8,
+                            },
                         },
                         #[local_ref]
                         period_entries_widget -> gtk::Box {
                             set_hexpand: true,
-                            set_margin_all: 0,
-                            set_spacing: 10,
+                            set_spacing: 16,
                             set_orientation: gtk::Orientation::Vertical,
                         },
                     },
@@ -474,7 +478,6 @@ impl FactoryComponent for PeriodEntry {
             week_entries_widget -> adw::PreferencesGroup {
                 #[watch]
                 set_title: &self.generate_period_title(),
-                set_margin_all: 5,
                 set_hexpand: true,
             },
         },
