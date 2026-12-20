@@ -7,7 +7,7 @@ use gtk::prelude::{AdjustmentExt, BoxExt, ButtonExt, GtkWindowExt, OrientableExt
 use relm4::FactorySender;
 use relm4::factory::FactoryView;
 use relm4::prelude::{DynamicIndex, FactoryComponent, FactoryVecDeque};
-use relm4::{ComponentParts, ComponentSender, RelmWidgetExt, SimpleComponent};
+use relm4::{ComponentParts, ComponentSender, SimpleComponent};
 use relm4::{adw, gtk};
 
 pub struct Dialog {
@@ -512,15 +512,18 @@ impl FactoryComponent for Slot {
     view! {
         #[root]
         root_widget = adw::PreferencesGroup {
-            set_margin_all: 5,
             set_hexpand: true,
             adw::ActionRow {
                 set_hexpand: true,
+                set_use_markup: false,
                 #[watch]
                 set_title: &self.generate_title_text(),
                 add_suffix = &gtk::Button {
                     add_css_class: "flat",
+                    add_css_class: "circular",
+                    set_valign: gtk::Align::Center,
                     set_icon_name: "edit-delete-symbolic",
+                    set_tooltip_text: Some("Supprimer ce créneau"),
                     connect_clicked[sender] => move |_widget| {
                         sender.input(SlotInput::DeleteSlot);
                     }

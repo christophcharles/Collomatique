@@ -5,7 +5,7 @@ use gtk::prelude::{AdjustmentExt, BoxExt, ButtonExt, GtkWindowExt, OrientableExt
 use relm4::FactorySender;
 use relm4::factory::FactoryView;
 use relm4::prelude::{DynamicIndex, FactoryComponent, FactoryVecDeque};
-use relm4::{ComponentParts, ComponentSender, RelmWidgetExt, SimpleComponent};
+use relm4::{ComponentParts, ComponentSender, SimpleComponent};
 use relm4::{adw, gtk};
 
 use collomatique_state_colloscopes::NonEmptyRangeInclusive;
@@ -386,7 +386,6 @@ impl SimpleComponent for Dialog {
                         set_orientation: gtk::Orientation::Vertical,
                         adw::PreferencesGroup {
                             set_title: "Paramètres généraux",
-                            set_margin_all: 5,
                             set_hexpand: true,
                             #[name(name_entry)]
                             adw::EntryRow {
@@ -415,7 +414,6 @@ impl SimpleComponent for Dialog {
                         adw::PreferencesGroup {
                             set_title: "Semaines de colles",
                             set_description: Some("Le modèle de périodicité retire des semaines à cette matière, en plus de celles de ses créneaux"),
-                            set_margin_all: 5,
                             set_hexpand: true,
                             #[watch]
                             set_visible: model.has_interrogations,
@@ -433,7 +431,6 @@ impl SimpleComponent for Dialog {
                         },
                         adw::PreferencesGroup {
                             set_title: "Durée des colles",
-                            set_margin_all: 5,
                             set_hexpand: true,
                             #[watch]
                             set_visible: model.has_interrogations,
@@ -474,7 +471,6 @@ impl SimpleComponent for Dialog {
                         adw::PreferencesGroup {
                             set_title: "Élèves par groupe",
                             set_description: Some("Nombre d'élèves minimum et maximum dans les groupes"),
-                            set_margin_all: 5,
                             set_hexpand: true,
                             #[watch]
                             set_visible: model.has_interrogations,
@@ -526,7 +522,6 @@ impl SimpleComponent for Dialog {
                         adw::PreferencesGroup {
                             set_title: "Groupes par colle",
                             set_description: Some("Nombre de groupes à coller simultanément"),
-                            set_margin_all: 5,
                             set_hexpand: true,
                             #[watch]
                             set_visible: model.has_interrogations,
@@ -578,7 +573,6 @@ impl SimpleComponent for Dialog {
                         adw::PreferencesGroup {
                             set_title: "Périodicité",
                             set_description: Some("Périodicité des colles de la matière"),
-                            set_margin_all: 5,
                             set_hexpand: true,
                             #[watch]
                             set_visible: model.has_interrogations,
@@ -595,7 +589,6 @@ impl SimpleComponent for Dialog {
                             },
                         },
                         adw::PreferencesGroup {
-                            set_margin_all: 5,
                             set_hexpand: true,
                             #[watch]
                             set_visible: (model.periodicity_panel == PeriodicityPanel::ExactlyPeriodic) && model.has_interrogations,
@@ -622,7 +615,6 @@ impl SimpleComponent for Dialog {
                             },
                         },
                         adw::PreferencesGroup {
-                            set_margin_all: 5,
                             set_hexpand: true,
                             #[watch]
                             set_visible: (model.periodicity_panel == PeriodicityPanel::OnceForEveryBlockOfWeeks) && model.has_interrogations,
@@ -670,7 +662,6 @@ impl SimpleComponent for Dialog {
                             },
                         },
                         adw::PreferencesGroup {
-                            set_margin_all: 5,
                             set_hexpand: true,
                             #[watch]
                             set_visible: (model.periodicity_panel == PeriodicityPanel::AmountInYear) && model.has_interrogations,
@@ -738,7 +729,6 @@ impl SimpleComponent for Dialog {
                             },
                         },
                         adw::PreferencesGroup {
-                            set_margin_all: 5,
                             set_hexpand: true,
                             #[watch]
                             set_visible: (model.periodicity_panel == PeriodicityPanel::AmountForEveryArbitraryBlock) && model.has_interrogations,
@@ -766,13 +756,13 @@ impl SimpleComponent for Dialog {
                         #[local_ref]
                         block_list -> gtk::Box {
                             set_orientation: gtk::Orientation::Vertical,
+                            set_spacing: 12,
                             #[watch]
                             set_visible: (model.periodicity_panel == PeriodicityPanel::AmountForEveryArbitraryBlock) &&
                                 (!model.amount_for_every_arbitrary_block_params.blocks.is_empty()) &&
                                 model.has_interrogations,
                         },
                         adw::PreferencesGroup {
-                            set_margin_all: 5,
                             set_hexpand: true,
                             #[watch]
                             set_visible: (model.periodicity_panel == PeriodicityPanel::AmountForEveryArbitraryBlock) &&
@@ -1177,15 +1167,18 @@ impl FactoryComponent for Block {
     view! {
         #[root]
         root_widget = adw::PreferencesGroup {
-            set_margin_all: 5,
             set_hexpand: true,
             adw::ActionRow {
                 set_hexpand: true,
+                set_use_markup: false,
                 #[watch]
                 set_title: &self.generate_title_text(),
                 add_suffix = &gtk::Button {
                     add_css_class: "flat",
+                    add_css_class: "circular",
+                    set_valign: gtk::Align::Center,
                     set_icon_name: "edit-delete-symbolic",
+                    set_tooltip_text: Some("Supprimer ce bloc"),
                     connect_clicked[sender] => move |_widget| {
                         sender.input(BlockInput::DeleteBlock);
                     }

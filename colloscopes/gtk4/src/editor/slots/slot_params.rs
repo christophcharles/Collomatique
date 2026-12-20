@@ -2,7 +2,7 @@ use std::collections::BTreeMap;
 
 use adw::prelude::{ComboRowExt, EditableExt, PreferencesGroupExt, PreferencesRowExt};
 use gtk::prelude::{AdjustmentExt, BoxExt, ButtonExt, GtkWindowExt, OrientableExt, WidgetExt};
-use relm4::{ComponentParts, ComponentSender, RelmWidgetExt, SimpleComponent};
+use relm4::{ComponentParts, ComponentSender, SimpleComponent};
 use relm4::{adw, gtk};
 
 pub struct Dialog {
@@ -62,10 +62,6 @@ pub enum DialogOutput {
 }
 
 impl Dialog {
-    fn generate_subject_name(&self) -> String {
-        format!("Matière concernée : {}", self.subject_name)
-    }
-
     fn generate_teachers_model(&self) -> gtk::StringList {
         let teacher_names: Vec<_> = self
             .ordered_teachers
@@ -179,6 +175,12 @@ impl SimpleComponent for Dialog {
                 add_top_bar = &adw::HeaderBar {
                     set_show_start_title_buttons: false,
                     set_show_end_title_buttons: false,
+                    #[wrap(Some)]
+                    set_title_widget = &adw::WindowTitle {
+                        set_title: "Configuration du créneau de colle",
+                        #[watch]
+                        set_subtitle: &model.subject_name,
+                    },
                     pack_start = &gtk::Button {
                         set_label: "Annuler",
                         connect_clicked => DialogInput::Cancel,
@@ -316,12 +318,6 @@ impl SimpleComponent for Dialog {
                                 sender.input(DialogInput::UpdateSelectedCost(cost_selected_i32));
                             },
                         },
-                    },
-                    gtk::Label {
-                        set_margin_all: 5,
-                        #[watch]
-                        set_label: &model.generate_subject_name(),
-                        set_attributes: Some(&gtk::pango::AttrList::from_string("weight bold").unwrap()),
                     },
                 },
             }
