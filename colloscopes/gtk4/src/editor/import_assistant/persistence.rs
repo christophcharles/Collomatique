@@ -1268,4 +1268,16 @@ mod tests {
             EmbeddedPlanStatus::Incompatible(_)
         ));
     }
+
+    #[test]
+    fn unknown_field_on_value_input_column_returns_incompatible() {
+        let hash = compute_python_sha256("pass\n");
+        let bad_col_input_json = format!(
+            "pass\n\n{PLAN_BLOCK_START}\n# sha256: {hash}\n# {{\"plan\":{{\"column_ref_mode\":\"ByHeader\",\"transaction_label\":\"T\",\"before_loop\":[],\"per_row\":[{{\"Variable\":{{\"id\":1,\"name\":\"x\",\"base_type\":{{\"Scalar\":\"Text\"}},\"fallbacks\":[{{\"Value\":{{\"base_type\":{{\"Scalar\":\"Text\"}},\"input\":{{\"Column\":{{\"id\":1,\"required\":false,\"future_field\":1}}}}}}}}]}}}}],\"next_var_id\":2}},\"columns\":{{\"1\":{{\"ByHeader\":\"Nom\"}}}}}}\n{PLAN_BLOCK_END}\n"
+        );
+        assert!(matches!(
+            extract_embedded_plan(&bad_col_input_json),
+            EmbeddedPlanStatus::Incompatible(_)
+        ));
+    }
 }

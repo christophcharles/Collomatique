@@ -706,6 +706,7 @@ impl Component for ConfigPanel {
                         set_icon_name: Some(model.banner_icon_name()),
                     },
                     gtk::Label {
+                        set_use_markup: false,
                         set_hexpand: true,
                         set_halign: gtk::Align::Start,
                         set_margin_end: 8,

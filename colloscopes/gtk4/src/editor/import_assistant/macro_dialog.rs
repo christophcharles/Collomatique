@@ -83,11 +83,13 @@ fn var_name_validation_error(name: &str, existing_var_names: &[String]) -> Optio
 fn macro_params_validation_error(
     kind: &MacroKind,
     var_types: &BTreeMap<VarId, ValueType>,
-) -> Option<&'static str> {
+) -> Option<String> {
     match kind {
         MacroKind::EnsurePeriods { week_count } => {
             if *week_count == 0 {
-                return Some("Le nombre de semaines doit être supérieur ou égal à 1.");
+                return Some(String::from(
+                    "Le nombre de semaines doit être supérieur ou égal à 1.",
+                ));
             }
         }
         MacroKind::LookupOrCreate { target } => match target {
@@ -110,14 +112,16 @@ fn macro_params_validation_error(
                 ..
             } => {
                 if mode.uses_separator() && separator.is_empty() {
-                    return Some("Le séparateur de découpage nom/prénom ne peut pas être vide.");
+                    return Some(String::from(
+                        "Le séparateur de découpage nom/prénom ne peut pas être vide.",
+                    ));
                 }
                 if let ValueInput::Variable(var_id) = input
                     && matches!(var_types.get(var_id), Some(ValueType::List(_)))
                 {
-                    return Some(
+                    return Some(String::from(
                         "Le mode « 1 colonne (Nom complet) » n'accepte pas une variable liste ([Texte]).",
-                    );
+                    ));
                 }
             }
             LookupOrCreateTarget::Incompat {
@@ -126,12 +130,14 @@ fn macro_params_validation_error(
                 ..
             } => {
                 if subject.is_unset() {
-                    return Some(
+                    return Some(String::from(
                         "Aucune variable « Matière » disponible : créez ou recherchez d'abord une matière.",
-                    );
+                    ));
                 }
                 if *default_minimum_free_slots == 0 {
-                    return Some("Le nombre minimal de créneaux libres doit être d'au moins 1.");
+                    return Some(String::from(
+                        "Le nombre minimal de créneaux libres doit être d'au moins 1.",
+                    ));
                 }
             }
             LookupOrCreateTarget::GroupList {
@@ -140,12 +146,14 @@ fn macro_params_validation_error(
                 ..
             } => {
                 if *students_per_group_min == 0 {
-                    return Some("Le nombre minimal d'élèves par groupe doit être d'au moins 1.");
+                    return Some(String::from(
+                        "Le nombre minimal d'élèves par groupe doit être d'au moins 1.",
+                    ));
                 }
                 if *students_per_group_min > *students_per_group_max {
-                    return Some(
+                    return Some(String::from(
                         "Le nombre minimal d'élèves par groupe ne peut pas dépasser le maximum.",
-                    );
+                    ));
                 }
             }
             LookupOrCreateTarget::Student { .. }
@@ -154,6 +162,16 @@ fn macro_params_validation_error(
             | LookupOrCreateTarget::WeekPattern { .. } => {}
         },
     }
+
+    for (input, expected) in kind.inputs() {
+        if input.is_unset() {
+            return Some(format!(
+                "Le paramètre « {} » n'est pas défini.",
+                expected.field_label
+            ));
+        }
+    }
+
     None
 }
 
@@ -163,8 +181,9 @@ fn accept_disabled_reason_for(
     kind: &MacroKind,
     existing_var_names: &[String],
     var_types: &BTreeMap<VarId, ValueType>,
-) -> Option<&'static str> {
+) -> Option<String> {
     var_name_validation_error(name, existing_var_names)
+        .map(str::to_owned)
         .or_else(|| macro_params_validation_error(kind, var_types))
 }
 
@@ -632,11 +651,11 @@ impl MacroDialog {
         var_name_validation_error(&self.name, &self.existing_var_names)
     }
 
-    fn params_validation_error(&self) -> Option<&'static str> {
+    fn params_validation_error(&self) -> Option<String> {
         macro_params_validation_error(&self.kind, &self.var_types)
     }
 
-    fn accept_disabled_reason(&self) -> Option<&'static str> {
+    fn accept_disabled_reason(&self) -> Option<String> {
         accept_disabled_reason_for(
             &self.name,
             &self.kind,
@@ -649,8 +668,9 @@ impl MacroDialog {
         self.accept_disabled_reason().is_none()
     }
 
-    fn unfold_tooltip(&self) -> &'static str {
-        self.accept_disabled_reason().unwrap_or(UNFOLD_TOOLTIP)
+    fn unfold_tooltip(&self) -> String {
+        self.accept_disabled_reason()
+            .unwrap_or_else(|| UNFOLD_TOOLTIP.to_owned())
     }
 
     fn inferred_value_type(&self) -> ValueType {
@@ -1215,7 +1235,7 @@ impl SimpleComponent for MacroDialog {
                                 #[watch]
                                 set_visible: model.params_validation_error().is_some(),
                                 #[watch]
-                                set_label: model.params_validation_error().unwrap_or(""),
+                                set_label: model.params_validation_error().as_deref().unwrap_or(""),
                             },
                         },
                     },
@@ -1235,7 +1255,7 @@ impl SimpleComponent for MacroDialog {
                         #[watch]
                         set_visible: model.edit_index.is_some(),
                         #[watch]
-                        set_tooltip_text: Some(model.unfold_tooltip()),
+                        set_tooltip_text: Some(&model.unfold_tooltip()),
 
                         gtk::Button {
                             add_css_class: "flat",
@@ -1257,7 +1277,7 @@ impl SimpleComponent for MacroDialog {
 
                     gtk::Box {
                         #[watch]
-                        set_tooltip_text: model.accept_disabled_reason(),
+                        set_tooltip_text: model.accept_disabled_reason().as_deref(),
 
                         gtk::Button {
                             set_label: "Valider",
@@ -1822,6 +1842,48 @@ mod tests {
             },
         };
         assert!(accept_disabled_reason_for("inc", &incompat_valid, &[], &var_types).is_none());
+
+        // Any unset text input (e.g. Subject name = Unset) disables validation with a clear message.
+        let subject_unset_name = MacroKind::LookupOrCreate {
+            target: LookupOrCreateTarget::Subject {
+                name: ValueInput::Unset,
+                case_sensitive: false,
+                with_interrogation: true,
+            },
+        };
+        let reason = accept_disabled_reason_for("matiere", &subject_unset_name, &[], &var_types)
+            .expect("unset Subject name must disable validation");
+        assert!(
+            reason.contains("Nom de la matière") && reason.contains("n'est pas défini"),
+            "unexpected error message: {reason}"
+        );
+
+        // Incompat with bound subject but unset name also reports the generic unset-parameter error.
+        let incompat_unset_name = MacroKind::LookupOrCreate {
+            target: LookupOrCreateTarget::Incompat {
+                name: ValueInput::Unset,
+                subject: ValueInput::Variable(VarId::new(3)),
+                case_sensitive: false,
+                default_minimum_free_slots: 1,
+            },
+        };
+        let incompat_name_reason =
+            accept_disabled_reason_for("inc", &incompat_unset_name, &[], &var_types)
+                .expect("unset Incompat name must disable validation");
+        assert!(
+            incompat_name_reason.contains("Nom")
+                && incompat_name_reason.contains("n'est pas défini"),
+            "unexpected error message: {incompat_name_reason}"
+        );
+
+        // Incompat with unset subject still keeps its specific French message.
+        let incompat_subj_reason =
+            accept_disabled_reason_for("inc", &incompat_unset, &[], &var_types)
+                .expect("unset Incompat subject must disable validation");
+        assert!(
+            incompat_subj_reason.contains("Aucune variable « Matière » disponible"),
+            "unexpected error message: {incompat_subj_reason}"
+        );
     }
 
     #[test]

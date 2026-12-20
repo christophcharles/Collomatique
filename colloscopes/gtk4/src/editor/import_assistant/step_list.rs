@@ -229,6 +229,7 @@ impl FactoryComponent for StepRow {
                 // Bold variable name + "="
                 gtk::Label {
                     add_css_class: "heading",
+                    set_use_markup: false,
                     set_valign: gtk::Align::Center,
                     #[watch]
                     set_visible: self.has_var_name(),
@@ -238,6 +239,7 @@ impl FactoryComponent for StepRow {
 
                 // Ellipsized French summary with full tooltip
                 gtk::Label {
+                    set_use_markup: false,
                     set_hexpand: true,
                     set_halign: gtk::Align::Start,
                     set_valign: gtk::Align::Center,

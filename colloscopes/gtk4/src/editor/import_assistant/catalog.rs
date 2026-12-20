@@ -394,13 +394,11 @@ pub fn column_ref_mode_label(mode: ColumnRefMode) -> &'static str {
 }
 
 /// French display label for a [`LookupOrCreateEntity`] target.
-#[allow(dead_code)]
 pub fn lookup_or_create_entity_label(entity: LookupOrCreateEntity) -> &'static str {
     entity.french_name()
 }
 
 /// French display label for a [`MacroKind`].
-#[allow(dead_code)]
 pub fn macro_kind_label(kind: &MacroKind) -> &'static str {
     match kind {
         MacroKind::EnsurePeriods { .. } => "Périodes",
@@ -409,7 +407,6 @@ pub fn macro_kind_label(kind: &MacroKind) -> &'static str {
 }
 
 /// Suggested default variable name for a newly created [`MacroKind`].
-#[allow(dead_code)]
 pub fn macro_default_var_name(kind: &MacroKind) -> &'static str {
     match kind {
         MacroKind::EnsurePeriods { .. } => "periodes",
@@ -1231,14 +1228,12 @@ pub fn default_action_call(
 }
 
 /// Default [`MacroKind::EnsurePeriods`] (10 weeks).
-#[allow(dead_code)]
 pub fn default_ensure_periods() -> MacroKind {
     MacroKind::EnsurePeriods { week_count: 10 }
 }
 
 /// Default [`LookupOrCreateTarget`] for `entity` with Collomatique-verified
 /// creation defaults and direct pre-selection of valid inputs.
-#[allow(dead_code)]
 pub fn default_lookup_or_create_target(
     entity: LookupOrCreateEntity,
     section: Section,
@@ -1295,7 +1290,6 @@ pub fn default_lookup_or_create_target(
 }
 
 /// Default [`MacroKind::LookupOrCreate`] targeting `entity`.
-#[allow(dead_code)]
 pub fn default_lookup_or_create(
     entity: LookupOrCreateEntity,
     section: Section,
@@ -1309,7 +1303,6 @@ pub fn default_lookup_or_create(
 }
 
 /// Replaces any [`ValueInput::Unset`] slot in `kind` with [`default_input_for`].
-#[allow(dead_code)]
 pub fn resolve_unset_macro_inputs(
     kind: &mut MacroKind,
     section: Section,

@@ -18,10 +18,13 @@ use collomatique_sheets::Sheet;
 use crate::widgets::sheet_params::{SheetReadParams, SheetSourceParams};
 
 use super::catalog;
+#[cfg(test)]
+use super::model::sanitize_base_identifier;
 use super::model::{
     ActionCall, BaseType, ColumnRef, ConstantValue, DiagnosticSeverity, EntityType, ExpandedPlan,
-    FullNameSplitMode, FunctionCall, ImportPlan, NamePart, PlanColId, PlanDiagnostic, ScalarType,
-    Section, Step, ValueInput, ValueType, VarId, VariableStep,
+    FullNameSplitMode, FunctionCall, ImportPlan, NamePart, PlanColId, PlanDiagnostic,
+    RESERVED_IDENTIFIERS, ScalarType, Section, Step, ValueInput, ValueType, VarId, VariableStep,
+    alloc_python_identifier,
 };
 use super::persistence;
 
@@ -121,141 +124,6 @@ pub fn generate_script(
 // Identifier sanitization & scoping
 // ============================================================================
 
-/// Python 3 keywords and script-reserved identifiers that user variables must
-/// never collide with.
-///
-/// Note that user variables are transliterated to lowercase ASCII snake_case
-/// and stripped of leading underscores, so generated helpers/temporaries
-/// prefixed with `_` can never collide with user variables either.
-const RESERVED_IDENTIFIERS: &[&str] = &[
-    // Python 3 keywords (lowercase)
-    "and",
-    "as",
-    "assert",
-    "async",
-    "await",
-    "break",
-    "class",
-    "continue",
-    "def",
-    "del",
-    "elif",
-    "else",
-    "except",
-    "finally",
-    "for",
-    "from",
-    "global",
-    "if",
-    "import",
-    "in",
-    "is",
-    "lambda",
-    "nonlocal",
-    "not",
-    "or",
-    "pass",
-    "raise",
-    "return",
-    "try",
-    "while",
-    "with",
-    "yield",
-    // Script-level reserved names (exact & lowercased)
-    "clm",
-    "doc",
-    "sheet",
-    "row",
-    "args",
-    "parser",
-    "header_group",
-    "sys",
-    "argparse",
-    "datetime",
-    "itertools",
-    "unicodedata",
-    "path",
-    "main",
-    "is_calc",
-    "encoding",
-    "delimiter",
-    "sheet_name",
-    "header_row",
-    "default_encoding",
-    "default_delimiter",
-    "default_sheet",
-    "default_header_row",
-    "transaction_label",
-    // Python builtins used in generated code (avoid shadowing inside `main()`)
-    "any",
-    "all",
-    "bool",
-    "dict",
-    "enumerate",
-    "float",
-    "int",
-    "isinstance",
-    "len",
-    "list",
-    "print",
-    "range",
-    "set",
-    "str",
-    "tuple",
-    "zip",
-];
-
-/// Transliterates a user-supplied variable label into a base ASCII snake_case
-/// Python identifier that never starts with `_` or a digit and is never empty.
-fn sanitize_base_identifier(raw: &str) -> String {
-    let mut ascii = String::with_capacity(raw.len());
-    let mut prev_sep = true;
-
-    for ch in raw.chars() {
-        let transliterated: Option<&str> = match ch {
-            'à' | 'á' | 'â' | 'ã' | 'ä' | 'å' | 'À' | 'Á' | 'Â' | 'Ã' | 'Ä' | 'Å' => {
-                Some("a")
-            }
-            'æ' | 'Æ' => Some("ae"),
-            'ç' | 'Ç' => Some("c"),
-            'è' | 'é' | 'ê' | 'ë' | 'È' | 'É' | 'Ê' | 'Ë' => Some("e"),
-            'ì' | 'í' | 'î' | 'ï' | 'Ì' | 'Í' | 'Î' | 'Ï' => Some("i"),
-            'ñ' | 'Ñ' => Some("n"),
-            'ò' | 'ó' | 'ô' | 'õ' | 'ö' | 'ø' | 'Ò' | 'Ó' | 'Ô' | 'Õ' | 'Ö' | 'Ø' => {
-                Some("o")
-            }
-            'œ' | 'Œ' => Some("oe"),
-            'ù' | 'ú' | 'û' | 'ü' | 'Ù' | 'Ú' | 'Û' | 'Ü' => Some("u"),
-            'ý' | 'ÿ' | 'Ý' | 'Ÿ' => Some("y"),
-            'ß' => Some("ss"),
-            _ => None,
-        };
-
-        if let Some(s) = transliterated {
-            ascii.push_str(s);
-            prev_sep = false;
-        } else if ch.is_ascii_alphabetic() {
-            ascii.push(ch.to_ascii_lowercase());
-            prev_sep = false;
-        } else if ch.is_ascii_digit() {
-            ascii.push(ch);
-            prev_sep = false;
-        } else if !prev_sep {
-            ascii.push('_');
-            prev_sep = true;
-        }
-    }
-
-    let trimmed = ascii.trim_matches('_');
-    if trimmed.is_empty() {
-        String::from("var")
-    } else if trimmed.as_bytes()[0].is_ascii_digit() {
-        format!("var_{trimmed}")
-    } else {
-        trimmed.to_owned()
-    }
-}
-
 /// Allocates collision-free Python variable names for every [`VarId`] in a plan.
 struct IdentifierScope {
     used: BTreeSet<String>,
@@ -289,20 +157,7 @@ impl IdentifierScope {
     }
 
     fn allocate(&mut self, var_id: VarId, raw_name: &str) -> String {
-        let base = sanitize_base_identifier(raw_name);
-        let chosen = if !self.used.contains(&base) {
-            base
-        } else {
-            let mut suffix = 2u64;
-            loop {
-                let candidate = format!("{base}_{suffix}");
-                if !self.used.contains(&candidate) {
-                    break candidate;
-                }
-                suffix += 1;
-            }
-        };
-        self.used.insert(chosen.clone());
+        let chosen = alloc_python_identifier(&mut self.used, raw_name);
         self.names.insert(var_id, chosen.clone());
         chosen
     }
@@ -327,9 +182,6 @@ struct ColumnUsage {
     col_ref: ColumnRef,
     /// Deduplicated human-readable labels of steps requiring this column (`required: true`).
     required_by: Vec<String>,
-    /// Whether at least one usage has `required: false`.
-    #[allow(dead_code)]
-    has_optional: bool,
 }
 
 struct ColumnUsagePlan {
@@ -384,17 +236,12 @@ impl ColumnUsagePlan {
                                 usages.push(ColumnUsage {
                                     col_ref,
                                     required_by: Vec::new(),
-                                    has_optional: false,
                                 });
                                 usages.last_mut().expect("just pushed")
                             }
                         };
-                        if *required {
-                            if !entry.required_by.contains(&step_label) {
-                                entry.required_by.push(step_label.clone());
-                            }
-                        } else {
-                            entry.has_optional = true;
+                        if *required && !entry.required_by.contains(&step_label) {
+                            entry.required_by.push(step_label.clone());
                         }
                     }
                 }
@@ -1400,14 +1247,20 @@ fn emit_column_checks(out: &mut String, col_usages: &ColumnUsagePlan) {
             write_indented(out, 1, &format!("# Exigée par : {req_list}"));
             match &usage.col_ref {
                 ColumnRef::ByHeader(header) => {
+                    let key = py_str(header);
+                    write_indented(out, 1, &format!("if {key} not in sheet.headers:"));
+                    let missing_msg =
+                        format!("Colonne obligatoire introuvable dans le fichier : « {header} ».");
                     write_indented(
                         out,
-                        1,
-                        &format!("if {} not in sheet.headers:", py_str(header)),
+                        2,
+                        &format!("raise ValueError({})", py_str(&missing_msg)),
                     );
-                    let msg =
-                        format!("Colonne obligatoire introuvable dans le fichier : « {header} ».");
-                    write_indented(out, 2, &format!("raise ValueError({})", py_str(&msg)));
+                    write_indented(out, 1, &format!("elif sheet.headers.count({key}) > 1:"));
+                    let ambig_msg = format!(
+                        "En-tête de colonne « {header} » ambigu : plusieurs colonnes portent ce nom."
+                    );
+                    write_indented(out, 2, &format!("raise ValueError({})", py_str(&ambig_msg)));
                 }
                 ColumnRef::ByIndex(pos) => {
                     write_indented(out, 1, &format!("if sheet.column_count <= {pos}:"));
@@ -1428,15 +1281,17 @@ fn emit_column_checks(out: &mut String, col_usages: &ColumnUsagePlan) {
         for usage in optional {
             match &usage.col_ref {
                 ColumnRef::ByHeader(header) => {
-                    write_indented(
-                        out,
-                        1,
-                        &format!("if {} not in sheet.headers:", py_str(header)),
+                    let key = py_str(header);
+                    write_indented(out, 1, &format!("if sheet.headers.count({key}) > 1:"));
+                    let ambig_msg = format!(
+                        "En-tête de colonne « {header} » ambigu : plusieurs colonnes portent ce nom."
                     );
-                    let msg = format!(
+                    write_indented(out, 2, &format!("raise ValueError({})", py_str(&ambig_msg)));
+                    write_indented(out, 1, &format!("elif {key} not in sheet.headers:"));
+                    let missing_msg = format!(
                         "Avertissement : colonne absente dans le fichier (ignorée) : « {header} »."
                     );
-                    write_indented(out, 2, &format!("print({})", py_str(&msg)));
+                    write_indented(out, 2, &format!("print({})", py_str(&missing_msg)));
                 }
                 ColumnRef::ByIndex(pos) => {
                     write_indented(out, 1, &format!("if sheet.column_count <= {pos}:"));
@@ -6618,5 +6473,128 @@ mod tests {
         assert_eq!(inner.params.incompats.incompat_map.len(), 1);
         assert_eq!(inner.params.group_lists.group_list_map.len(), 1);
         assert_eq!(inner.params.week_patterns.week_pattern_map.len(), 1);
+    }
+
+    #[test]
+    fn e2e_ambiguous_header_fails_upfront_before_transaction_even_on_zero_row_csv() {
+        use super::super::model::{LookupOrCreateTarget, MacroKind, MacroStep, PersonNameInput};
+
+        let sheet = make_sheet(&[Some("Élève"), Some("E-mail")]);
+        let mut plan = ImportPlan::new();
+        plan.column_ref_mode = ColumnRefMode::ByHeader;
+        plan.sync_columns(&sheet);
+        let p_eleve = plan.ensure_sheet_col(ColId::new(0));
+        let p_email = plan.ensure_sheet_col(ColId::new(1));
+
+        // BeforeLoop: EnsurePeriods would create a period if doc.transaction() were entered!
+        let v_periods = plan.alloc_var_id();
+        plan.push_step(
+            Section::BeforeLoop,
+            Step::Macro(MacroStep {
+                id: v_periods,
+                name: String::from("periodes"),
+                kind: MacroKind::EnsurePeriods { week_count: 10 },
+            }),
+        );
+
+        // PerRow: required "Élève" + optional "E-mail".
+        let v_student = plan.alloc_var_id();
+        plan.push_step(
+            Section::PerRow,
+            Step::Macro(MacroStep {
+                id: v_student,
+                name: String::from("eleve"),
+                kind: MacroKind::LookupOrCreate {
+                    target: LookupOrCreateTarget::Student {
+                        name_input: PersonNameInput::FullName {
+                            input: ValueInput::required_column(p_eleve),
+                            mode: FullNameSplitMode::UppercasePrefixSurname,
+                            separator: String::from(","),
+                        },
+                        case_sensitive: false,
+                    },
+                },
+            }),
+        );
+        plan.push_step(
+            Section::PerRow,
+            Step::Action(ActionStep {
+                action: ActionCall::SetStudentEmail {
+                    student: ValueInput::Variable(v_student),
+                    email: ValueInput::column(p_email),
+                },
+            }),
+        );
+
+        let script = generate_script(&plan, &sheet, &csv_read_params(b';', true))
+            .expect("valid plan should generate");
+
+        let tmp = TempDir::new("ambiguous_header_upfront");
+
+        // 1. 0-row CSV with duplicate REQUIRED header -> fails with ValueError, 0 periods created!
+        let dup_req_csv = tmp.write_file("dup_req.csv", "Élève;Élève;E-mail\n".as_bytes());
+        let run_req = run_script(
+            &script,
+            &[dup_req_csv.to_string_lossy().into_owned()],
+            Data::new(),
+        );
+        let err_req = format!(
+            "{:#}",
+            run_req
+                .result
+                .expect_err("duplicate required header must fail upfront")
+        );
+        assert!(
+            err_req.contains("ValueError") && err_req.contains("ambigu"),
+            "expected ValueError mentioning ambiguity, got: {err_req}"
+        );
+        assert_eq!(run_req.save_count, 0);
+        assert_eq!(
+            run_req.data.get_inner_data().params.periods.period_count(),
+            0,
+            "EnsurePeriods in BeforeLoop must NOT have run before upfront header check"
+        );
+
+        // 2. 0-row CSV with duplicate OPTIONAL header -> fails with ValueError, 0 periods created!
+        let dup_opt_csv = tmp.write_file("dup_opt.csv", "Élève;E-mail;E-mail\n".as_bytes());
+        let run_opt = run_script(
+            &script,
+            &[dup_opt_csv.to_string_lossy().into_owned()],
+            Data::new(),
+        );
+        let err_opt = format!(
+            "{:#}",
+            run_opt
+                .result
+                .expect_err("duplicate optional header must fail upfront")
+        );
+        assert!(
+            err_opt.contains("ValueError") && err_opt.contains("ambigu"),
+            "expected ValueError mentioning ambiguity, got: {err_opt}"
+        );
+        assert_eq!(run_opt.save_count, 0);
+        assert_eq!(
+            run_opt.data.get_inner_data().params.periods.period_count(),
+            0,
+            "EnsurePeriods in BeforeLoop must NOT have run before upfront header check"
+        );
+
+        // 3. Sanity check: 0-row CSV with unique headers DOES run EnsurePeriods and saves.
+        let ok_csv = tmp.write_file("ok.csv", "Élève;E-mail\n".as_bytes());
+        let run_ok = run_script(
+            &script,
+            &[ok_csv.to_string_lossy().into_owned()],
+            Data::new(),
+        );
+        assert!(
+            run_ok.result.is_ok(),
+            "unambiguous 0-row CSV should succeed: {:?}",
+            run_ok.result
+        );
+        assert_eq!(run_ok.save_count, 1);
+        assert_eq!(
+            run_ok.data.get_inner_data().params.periods.period_count(),
+            1
+        );
     }
 }

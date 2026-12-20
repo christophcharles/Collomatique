@@ -181,12 +181,10 @@ impl ValueType {
         }
     }
 
-    #[allow(dead_code)]
     pub fn is_option(self) -> bool {
         matches!(self, ValueType::Option(_))
     }
 
-    #[allow(dead_code)]
     pub fn is_list(self) -> bool {
         matches!(self, ValueType::List(_))
     }
@@ -311,6 +309,7 @@ impl ConstantValue {
 
 /// One input slot of a [`FunctionCall`] or [`ActionCall`].
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub enum ValueInput {
     #[default]
     Unset,
@@ -1464,7 +1463,6 @@ pub enum LookupOrCreateEntity {
     WeekPattern,
 }
 
-#[allow(dead_code)]
 impl LookupOrCreateEntity {
     pub const ALL: [LookupOrCreateEntity; 6] = [
         LookupOrCreateEntity::Student,
@@ -1528,7 +1526,6 @@ impl PersonNameInput {
         }
     }
 
-    #[allow(dead_code)]
     pub fn inputs_mut(&mut self) -> Vec<&mut ValueInput> {
         match self {
             PersonNameInput::TwoInputs { firstname, surname } => vec![firstname, surname],
@@ -1575,7 +1572,6 @@ pub enum LookupOrCreateTarget {
 }
 
 impl LookupOrCreateTarget {
-    #[allow(dead_code)]
     pub fn entity(&self) -> LookupOrCreateEntity {
         match self {
             LookupOrCreateTarget::Student { .. } => LookupOrCreateEntity::Student,
@@ -1622,7 +1618,6 @@ impl LookupOrCreateTarget {
         }
     }
 
-    #[allow(dead_code)]
     pub fn inputs_mut(&mut self) -> Vec<&mut ValueInput> {
         match self {
             LookupOrCreateTarget::Student { name_input, .. }
@@ -1677,7 +1672,6 @@ impl MacroKind {
         }
     }
 
-    #[allow(dead_code)]
     pub fn inputs_mut(&mut self) -> Vec<&mut ValueInput> {
         match self {
             MacroKind::EnsurePeriods { .. } => Vec::new(),
@@ -2216,23 +2210,6 @@ impl ImportPlan {
             .and_then(|(_, _, step)| step.var_name())
     }
 
-    /// Collects all non-empty trimmed variable names defined across both
-    /// sections (covering both [`Step::Variable`] and [`Step::Macro`]).
-    pub fn all_var_names(&self) -> BTreeSet<String> {
-        let mut names = BTreeSet::new();
-        for section in [Section::BeforeLoop, Section::PerRow] {
-            for step in self.section(section) {
-                if let Some(raw) = step.var_name() {
-                    let trimmed = raw.trim();
-                    if !trimmed.is_empty() {
-                        names.insert(trimmed.to_owned());
-                    }
-                }
-            }
-        }
-        names
-    }
-
     /// Infers the [`ValueType`] (`Option` vs `List`) of every variable-producing
     /// step (`Step::Variable` and `Step::Macro`) in execution order
     /// (`BeforeLoop`, then `PerRow`).
@@ -2344,7 +2321,7 @@ impl ImportPlan {
     /// - Every macro's final emitted [`VariableStep`] reuses `macro_step.id`
     ///   so no downstream [`ValueInput::Variable`] reference needs rewriting.
     pub fn expand_with_mapping(&self) -> ExpandedPlan {
-        let mut used_names = self.all_var_names();
+        let mut names = InternalNameAllocator::from_plan(self);
         let mut next_var_id = self.compute_next_var_id();
 
         let mut before_loop = Vec::with_capacity(self.before_loop.len());
@@ -2352,7 +2329,7 @@ impl ImportPlan {
         for (orig_idx, step) in self.before_loop.iter().enumerate() {
             match step {
                 Step::Macro(m) => {
-                    for expanded_step in expand_macro_step(m, &mut next_var_id, &mut used_names) {
+                    for expanded_step in expand_macro_step(m, &mut next_var_id, &mut names) {
                         before_loop.push(expanded_step);
                         before_loop_origin.push(orig_idx);
                     }
@@ -2369,7 +2346,7 @@ impl ImportPlan {
         for (orig_idx, step) in self.per_row.iter().enumerate() {
             match step {
                 Step::Macro(m) => {
-                    for expanded_step in expand_macro_step(m, &mut next_var_id, &mut used_names) {
+                    for expanded_step in expand_macro_step(m, &mut next_var_id, &mut names) {
                         per_row.push(expanded_step);
                         per_row_origin.push(orig_idx);
                     }
@@ -2411,15 +2388,14 @@ impl ImportPlan {
     /// Because the final expanded step reuses the macro's [`VarId`], no
     /// subsequent step needs rewriting. Returns `true` if unfolded, or `false`
     /// if `(section, index)` is out of bounds or not a [`Step::Macro`].
-    #[allow(dead_code)]
     pub fn unfold_macro(&mut self, section: Section, index: usize) -> bool {
         let Some(Step::Macro(macro_step)) = self.section(section).get(index).cloned() else {
             return false;
         };
 
-        let mut used_names = self.all_var_names();
+        let mut names = InternalNameAllocator::from_plan(self);
         let mut next_var_id = self.compute_next_var_id();
-        let expanded_steps = expand_macro_step(&macro_step, &mut next_var_id, &mut used_names);
+        let expanded_steps = expand_macro_step(&macro_step, &mut next_var_id, &mut names);
         self.next_var_id = next_var_id;
         self.section_mut(section)
             .splice(index..=index, expanded_steps);
@@ -2907,10 +2883,192 @@ impl ImportPlan {
     }
 }
 
+/// Python 3 keywords and script-reserved identifiers that user variables and
+/// macro internal helper variables must never collide with.
+///
+/// Note that user variables are transliterated to lowercase ASCII snake_case
+/// and stripped of leading underscores, so generated helpers/temporaries
+/// prefixed with `_` can never collide with user variables either.
+pub(crate) const RESERVED_IDENTIFIERS: &[&str] = &[
+    // Python 3 keywords (lowercase)
+    "and",
+    "as",
+    "assert",
+    "async",
+    "await",
+    "break",
+    "class",
+    "continue",
+    "def",
+    "del",
+    "elif",
+    "else",
+    "except",
+    "finally",
+    "for",
+    "from",
+    "global",
+    "if",
+    "import",
+    "in",
+    "is",
+    "lambda",
+    "nonlocal",
+    "not",
+    "or",
+    "pass",
+    "raise",
+    "return",
+    "try",
+    "while",
+    "with",
+    "yield",
+    // Script-level reserved names (exact & lowercased)
+    "clm",
+    "doc",
+    "sheet",
+    "row",
+    "args",
+    "parser",
+    "header_group",
+    "sys",
+    "argparse",
+    "datetime",
+    "itertools",
+    "unicodedata",
+    "path",
+    "main",
+    "is_calc",
+    "encoding",
+    "delimiter",
+    "sheet_name",
+    "header_row",
+    "default_encoding",
+    "default_delimiter",
+    "default_sheet",
+    "default_header_row",
+    "transaction_label",
+    // Python builtins used in generated code (avoid shadowing inside `main()`)
+    "any",
+    "all",
+    "bool",
+    "dict",
+    "enumerate",
+    "float",
+    "int",
+    "isinstance",
+    "len",
+    "list",
+    "print",
+    "range",
+    "set",
+    "str",
+    "tuple",
+    "zip",
+];
+
+/// Transliterates a user-supplied variable label into a base ASCII snake_case
+/// Python identifier that never starts with `_` or a digit and is never empty.
+pub(crate) fn sanitize_base_identifier(raw: &str) -> String {
+    let mut ascii = String::with_capacity(raw.len());
+    let mut prev_sep = true;
+
+    for ch in raw.chars() {
+        let transliterated: Option<&str> = match ch {
+            'à' | 'á' | 'â' | 'ã' | 'ä' | 'å' | 'À' | 'Á' | 'Â' | 'Ã' | 'Ä' | 'Å' => {
+                Some("a")
+            }
+            'æ' | 'Æ' => Some("ae"),
+            'ç' | 'Ç' => Some("c"),
+            'è' | 'é' | 'ê' | 'ë' | 'È' | 'É' | 'Ê' | 'Ë' => Some("e"),
+            'ì' | 'í' | 'î' | 'ï' | 'Ì' | 'Í' | 'Î' | 'Ï' => Some("i"),
+            'ñ' | 'Ñ' => Some("n"),
+            'ò' | 'ó' | 'ô' | 'õ' | 'ö' | 'ø' | 'Ò' | 'Ó' | 'Ô' | 'Õ' | 'Ö' | 'Ø' => {
+                Some("o")
+            }
+            'œ' | 'Œ' => Some("oe"),
+            'ù' | 'ú' | 'û' | 'ü' | 'Ù' | 'Ú' | 'Û' | 'Ü' => Some("u"),
+            'ý' | 'ÿ' | 'Ý' | 'Ÿ' => Some("y"),
+            'ß' => Some("ss"),
+            _ => None,
+        };
+
+        if let Some(s) = transliterated {
+            ascii.push_str(s);
+            prev_sep = false;
+        } else if ch.is_ascii_alphabetic() {
+            ascii.push(ch.to_ascii_lowercase());
+            prev_sep = false;
+        } else if ch.is_ascii_digit() {
+            ascii.push(ch);
+            prev_sep = false;
+        } else if !prev_sep {
+            ascii.push('_');
+            prev_sep = true;
+        }
+    }
+
+    let trimmed = ascii.trim_matches('_');
+    if trimmed.is_empty() {
+        String::from("var")
+    } else if trimmed.as_bytes()[0].is_ascii_digit() {
+        format!("var_{trimmed}")
+    } else {
+        trimmed.to_owned()
+    }
+}
+
+/// Allocates a collision-free Python identifier for `raw_name` against `used`,
+/// inserting the allocated identifier into `used`.
+pub(crate) fn alloc_python_identifier(used: &mut BTreeSet<String>, raw_name: &str) -> String {
+    let base = sanitize_base_identifier(raw_name);
+    let chosen = if !used.contains(&base) {
+        base
+    } else {
+        let mut suffix = 2u64;
+        loop {
+            let candidate = format!("{base}_{suffix}");
+            if !used.contains(&candidate) {
+                break candidate;
+            }
+            suffix += 1;
+        }
+    };
+    used.insert(chosen.clone());
+    chosen
+}
+
+struct InternalNameAllocator {
+    used_raw: BTreeSet<String>,
+    used_py: BTreeSet<String>,
+}
+
+impl InternalNameAllocator {
+    fn from_plan(plan: &ImportPlan) -> Self {
+        let mut used_raw = BTreeSet::new();
+        let mut used_py: BTreeSet<String> =
+            RESERVED_IDENTIFIERS.iter().map(|&s| s.to_owned()).collect();
+
+        for section in [Section::BeforeLoop, Section::PerRow] {
+            for step in plan.section(section) {
+                if let Some(raw) = step.var_name() {
+                    let trimmed = raw.trim();
+                    if !trimmed.is_empty() {
+                        used_raw.insert(trimmed.to_owned());
+                        let _ = alloc_python_identifier(&mut used_py, trimmed);
+                    }
+                }
+            }
+        }
+
+        InternalNameAllocator { used_raw, used_py }
+    }
+}
+
 fn alloc_unique_internal_name(
     base_prefix: &str,
     suffix: &str,
-    used_names: &mut BTreeSet<String>,
+    names: &mut InternalNameAllocator,
 ) -> String {
     let prefix = base_prefix.trim().trim_end_matches('_');
     let base = if prefix.is_empty() {
@@ -2918,17 +3076,16 @@ fn alloc_unique_internal_name(
     } else {
         format!("{prefix}_{suffix}")
     };
-    if !used_names.contains(&base) {
-        used_names.insert(base.clone());
-        return base;
-    }
+    let mut candidate = base.clone();
     let mut n = 2u64;
     loop {
-        let candidate = format!("{base}_{n}");
-        if !used_names.contains(&candidate) {
-            used_names.insert(candidate.clone());
+        let py = sanitize_base_identifier(&candidate);
+        if !names.used_raw.contains(&candidate) && !names.used_py.contains(&py) {
+            names.used_raw.insert(candidate.clone());
+            names.used_py.insert(py);
             return candidate;
         }
+        candidate = format!("{base}_{n}");
         n += 1;
     }
 }
@@ -2936,7 +3093,7 @@ fn alloc_unique_internal_name(
 fn expand_macro_step(
     macro_step: &MacroStep,
     next_var_id: &mut u64,
-    used_names: &mut BTreeSet<String>,
+    names: &mut InternalNameAllocator,
 ) -> Vec<Step> {
     let mut alloc_id = || {
         let id = VarId::new(*next_var_id);
@@ -2968,7 +3125,7 @@ fn expand_macro_step(
                 name_input,
                 *case_sensitive,
                 &mut alloc_id,
-                used_names,
+                names,
             ),
             LookupOrCreateTarget::Teacher {
                 name_input,
@@ -2979,7 +3136,7 @@ fn expand_macro_step(
                 name_input,
                 *case_sensitive,
                 &mut alloc_id,
-                used_names,
+                names,
             ),
             LookupOrCreateTarget::Subject {
                 name,
@@ -3072,7 +3229,7 @@ fn expand_person_lookup_or_create(
     name_input: &PersonNameInput,
     case_sensitive: bool,
     alloc_id: &mut impl FnMut() -> VarId,
-    used_names: &mut BTreeSet<String>,
+    names: &mut InternalNameAllocator,
 ) -> Vec<Step> {
     let make_fallbacks = |firstname: ValueInput, surname: ValueInput| match entity_type {
         EntityType::Student => vec![
@@ -3108,8 +3265,8 @@ fn expand_person_lookup_or_create(
         } => {
             let prenom_id = alloc_id();
             let nom_id = alloc_id();
-            let prenom_name = alloc_unique_internal_name(&macro_step.name, "prenom", used_names);
-            let nom_name = alloc_unique_internal_name(&macro_step.name, "nom", used_names);
+            let prenom_name = alloc_unique_internal_name(&macro_step.name, "prenom", names);
+            let nom_name = alloc_unique_internal_name(&macro_step.name, "nom", names);
 
             vec![
                 Step::Variable(VariableStep {
@@ -5866,6 +6023,88 @@ pub(crate) mod tests {
         assert_eq!(
             plan.step_list_domain(&assign_step),
             vec![v_subjects, v_periods]
+        );
+    }
+
+    #[test]
+    fn macro_internal_names_dedup_against_sanitized_python_identifiers_and_reserved() {
+        let sheet = pronote_sheet();
+        let mut plan = ImportPlan::new();
+        plan.sync_columns(&sheet);
+        let c_eleves = plan.plan_col_id_for_sheet_col(ColId::new(0)).unwrap();
+
+        // Macro named "eleve" appears BEFORE user variables whose sanitized Python
+        // identifiers collide with "eleve_prenom" and "eleve_nom".
+        let v_student = plan.alloc_var_id();
+        plan.push_step(
+            Section::PerRow,
+            Step::Macro(MacroStep {
+                id: v_student,
+                name: String::from("eleve"),
+                kind: MacroKind::LookupOrCreate {
+                    target: LookupOrCreateTarget::Student {
+                        name_input: PersonNameInput::FullName {
+                            input: ValueInput::column(c_eleves),
+                            mode: FullNameSplitMode::UppercasePrefixSurname,
+                            separator: String::from(","),
+                        },
+                        case_sensitive: false,
+                    },
+                },
+            }),
+        );
+
+        let v_user_accented = plan.alloc_var_id();
+        plan.push_step(
+            Section::PerRow,
+            Step::Variable(VariableStep {
+                id: v_user_accented,
+                name: Some(String::from("élève_prénom")),
+                base_type: BaseType::Scalar(ScalarType::Text),
+                fallbacks: vec![FunctionCall::Value {
+                    base_type: BaseType::Scalar(ScalarType::Text),
+                    input: ValueInput::Constant(ConstantValue::Text(String::from("x"))),
+                }],
+            }),
+        );
+
+        let v_user_spaced = plan.alloc_var_id();
+        plan.push_step(
+            Section::PerRow,
+            Step::Variable(VariableStep {
+                id: v_user_spaced,
+                name: Some(String::from("eleve nom")),
+                base_type: BaseType::Scalar(ScalarType::Text),
+                fallbacks: vec![FunctionCall::Value {
+                    base_type: BaseType::Scalar(ScalarType::Text),
+                    input: ValueInput::Constant(ConstantValue::Text(String::from("y"))),
+                }],
+            }),
+        );
+
+        let expanded = plan.expand();
+        let names: Vec<Option<&str>> = expanded.per_row.iter().map(Step::var_name).collect();
+        assert_eq!(
+            names,
+            vec![
+                Some("eleve_prenom_2"),
+                Some("eleve_nom_2"),
+                Some("eleve"),
+                Some("élève_prénom"),
+                Some("eleve nom"),
+            ],
+            "internal helpers must avoid colliding with sanitized Python identifiers of later user variables"
+        );
+
+        // Also check direct collision with reserved Python / script identifiers.
+        let mut alloc = InternalNameAllocator::from_plan(&ImportPlan::new());
+        assert_eq!(
+            alloc_unique_internal_name("default", "encoding", &mut alloc),
+            "default_encoding_2"
+        );
+        assert_eq!(
+            alloc_unique_internal_name("header", "row", &mut alloc),
+            "header_row_2"
         );
     }
 }
