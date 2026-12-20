@@ -6,7 +6,6 @@ use std::path::PathBuf;
 
 use adw::prelude::{ActionRowExt, PreferencesRowExt};
 use gtk::prelude::{BoxExt, ButtonExt, ListBoxRowExt, OrientableExt, WidgetExt};
-use relm4::RelmWidgetExt;
 use relm4::factory::FactoryView;
 use relm4::prelude::{DynamicIndex, FactoryComponent, FactoryVecDeque};
 use relm4::{
@@ -332,9 +331,9 @@ impl ImportPanel {
     }
 }
 
-/// Registers the lightweight CSS class for the work-in-progress warning banner
-/// once per display using Libadwaita's semantic `@warning_bg_color`.
-fn ensure_dev_banner_css() {
+/// Registers the lightweight CSS classes used by `ImportPanel` once per display
+/// using Libadwaita's semantic theme colors.
+fn ensure_import_panel_css() {
     static REGISTERED: std::sync::Once = std::sync::Once::new();
     REGISTERED.call_once(|| {
         if let Some(display) = gtk::gdk::Display::default() {
@@ -343,8 +342,16 @@ fn ensure_dev_banner_css() {
             provider.load_from_data(
                 ".dev-warning-banner {\n\
                     background-color: alpha(@warning_bg_color, 0.22);\n\
-                    border-bottom: 1px solid alpha(@warning_bg_color, 0.5);\n\
-                    padding: 8px 14px;\n\
+                    border-bottom: 1px solid alpha(@warning_bg_color, 0.45);\n\
+                    padding: 8px 16px;\n\
+                }\n\
+                .script-tag-builtin {\n\
+                    background-color: alpha(@accent_bg_color, 0.15);\n\
+                    color: @accent_color;\n\
+                    border-radius: 999px;\n\
+                    padding: 2px 9px;\n\
+                    font-size: 0.8em;\n\
+                    font-weight: 600;\n\
                 }",
             );
             gtk::style_context_add_provider_for_display(
@@ -370,236 +377,306 @@ impl Component for ImportPanel {
             set_hexpand: true,
             set_vexpand: true,
 
-            // Work-in-progress warning banner
+            // Work-in-progress warning banner (full-width bar, centered content)
             gtk::Box {
                 add_css_class: "dev-warning-banner",
                 set_orientation: gtk::Orientation::Horizontal,
-                set_spacing: 10,
                 set_hexpand: true,
                 set_halign: gtk::Align::Fill,
 
-                gtk::Image {
-                    set_icon_name: Some("dialog-warning-symbolic"),
-                    add_css_class: "warning",
-                    set_valign: gtk::Align::Center,
-                },
-
-                gtk::Label {
+                gtk::Box {
+                    set_orientation: gtk::Orientation::Horizontal,
+                    set_spacing: 10,
                     set_hexpand: true,
-                    set_halign: gtk::Align::Start,
-                    set_wrap: true,
-                    set_use_markup: true,
-                    set_label: "<b>Fonctionnalité en cours de développement :</b> l'assistant d'importation et le recueil de scripts sont encore susceptibles d'évoluer.",
+                    set_halign: gtk::Align::Center,
+
+                    gtk::Image {
+                        set_icon_name: Some("dialog-warning-symbolic"),
+                        add_css_class: "warning",
+                        set_valign: gtk::Align::Center,
+                    },
+
+                    gtk::Label {
+                        set_halign: gtk::Align::Start,
+                        set_wrap: true,
+                        set_use_markup: true,
+                        set_label: "<b>Fonctionnalité en cours de développement :</b> l'assistant d'importation et le recueil de scripts sont encore susceptibles d'évoluer.",
+                    },
                 },
             },
 
             gtk::ScrolledWindow {
                 set_hexpand: true,
                 set_vexpand: true,
-                set_margin_all: 5,
                 set_policy: (gtk::PolicyType::Automatic, gtk::PolicyType::Automatic),
 
-                gtk::Box {
-                    set_orientation: gtk::Orientation::Vertical,
-                    set_hexpand: true,
-                    set_margin_all: 5,
-                    set_spacing: 15,
+                adw::Clamp {
+                    set_maximum_size: 840,
+                    set_tightening_threshold: 600,
 
-                    // Unified script collection section
-                    gtk::Box {
+                    #[wrap(Some)]
+                    set_child = &gtk::Box {
                         set_orientation: gtk::Orientation::Vertical,
-                        set_spacing: 10,
+                        set_hexpand: true,
+                        set_margin_top: 24,
+                        set_margin_bottom: 32,
+                        set_margin_start: 18,
+                        set_margin_end: 18,
+                        set_spacing: 30,
 
+                        // Unified script collection section
                         gtk::Box {
-                            set_orientation: gtk::Orientation::Horizontal,
-                            set_spacing: 8,
-
-                            gtk::Label {
-                                set_hexpand: true,
-                                set_halign: gtk::Align::Start,
-                                set_valign: gtk::Align::Center,
-                                set_label: "Scripts d'importation",
-                                set_attributes: Some(&gtk::pango::AttrList::from_string("weight bold, scale 1.2").unwrap()),
-                                set_margin_all: 5,
-                            },
-
-                            gtk::DropDown::from_strings(&["Tous", "Personnels", "Intégrés"]) {
-                                set_valign: gtk::Align::Center,
-                                set_visible: model.has_builtins,
-                                set_tooltip_text: Some("Filtrer les scripts affichés"),
-                                connect_selected_notify[sender] => move |dropdown| {
-                                    sender.input(ImportPanelInput::FilterChanged(dropdown.selected()));
-                                },
-                            },
-
-                            gtk::DropDown::from_strings(&["Récents", "Nom (A → Z)"]) {
-                                set_valign: gtk::Align::Center,
-                                set_tooltip_text: Some("Ordre de tri des scripts"),
-                                connect_selected_notify[sender] => move |dropdown| {
-                                    sender.input(ImportPanelInput::SortChanged(dropdown.selected()));
-                                },
-                            },
-
-                            gtk::Button {
-                                add_css_class: "frame",
-                                add_css_class: "accent",
-                                set_valign: gtk::Align::Center,
-                                set_margin_all: 5,
-                                set_tooltip_text: Some("Ouvrir l'assistant d'importation sur un fichier tableur"),
-                                adw::ButtonContent {
-                                    set_icon_name: "list-add-symbolic",
-                                    set_label: "Créer un nouveau script",
-                                },
-                                connect_clicked => ImportPanelInput::CreateNewScriptClicked,
-                            },
-                        },
-
-                        #[local_ref]
-                        scripts_widget -> gtk::ListBox {
-                            add_css_class: "boxed-list",
-                            set_selection_mode: gtk::SelectionMode::None,
-                            #[watch]
-                            set_visible: !model.scripts.is_empty(),
-                        },
-
-                        // Empty state (white card)
-                        gtk::Box {
-                            add_css_class: "card",
                             set_orientation: gtk::Orientation::Vertical,
-                            set_spacing: 6,
-                            set_halign: gtk::Align::Fill,
-                            #[watch]
-                            set_visible: model.scripts.is_empty(),
+                            set_spacing: 12,
+
+                            // Section header + primary/secondary solid buttons
+                            gtk::Box {
+                                set_orientation: gtk::Orientation::Horizontal,
+                                set_spacing: 12,
+                                set_valign: gtk::Align::Center,
+
+                                gtk::Box {
+                                    set_orientation: gtk::Orientation::Vertical,
+                                    set_hexpand: true,
+                                    set_spacing: 2,
+                                    set_valign: gtk::Align::Center,
+
+                                    gtk::Label {
+                                        add_css_class: "title-4",
+                                        set_halign: gtk::Align::Start,
+                                        set_label: "Scripts d'importation",
+                                    },
+
+                                    gtk::Label {
+                                        add_css_class: "dimmed",
+                                        set_halign: gtk::Align::Start,
+                                        set_xalign: 0.0,
+                                        set_wrap: true,
+                                        set_label: "Scripts personnels et modèles fournis avec Collomatique.",
+                                    },
+                                },
+
+                                gtk::Box {
+                                    set_orientation: gtk::Orientation::Horizontal,
+                                    set_spacing: 8,
+                                    set_valign: gtk::Align::Center,
+
+                                    gtk::Button {
+                                        set_valign: gtk::Align::Center,
+                                        set_tooltip_text: Some("Copier un fichier .py dans le recueil local"),
+                                        adw::ButtonContent {
+                                            set_icon_name: "document-open-symbolic",
+                                            set_label: "Importer…",
+                                        },
+                                        connect_clicked => ImportPanelInput::ImportLocalScriptClicked,
+                                    },
+
+                                    gtk::Button {
+                                        add_css_class: "suggested-action",
+                                        set_valign: gtk::Align::Center,
+                                        set_tooltip_text: Some("Ouvrir l'assistant d'importation sur un fichier tableur"),
+                                        adw::ButtonContent {
+                                            set_icon_name: "list-add-symbolic",
+                                            set_label: "Nouveau script",
+                                        },
+                                        connect_clicked => ImportPanelInput::CreateNewScriptClicked,
+                                    },
+                                },
+                            },
+
+                            // Filter segmented control + sort dropdown
+                            gtk::Box {
+                                set_orientation: gtk::Orientation::Horizontal,
+                                set_spacing: 12,
+                                set_margin_top: 2,
+                                #[watch]
+                                set_visible: !model.all_scripts.is_empty(),
+
+                                #[local_ref]
+                                filter_toggle_group -> adw::ToggleGroup {
+                                    set_halign: gtk::Align::Start,
+                                    set_valign: gtk::Align::Center,
+                                    set_visible: model.has_builtins,
+                                    set_tooltip_text: Some("Filtrer les scripts affichés"),
+                                },
+
+                                gtk::Box {
+                                    set_hexpand: true,
+                                },
+
+                                gtk::Box {
+                                    set_orientation: gtk::Orientation::Horizontal,
+                                    set_spacing: 8,
+                                    set_valign: gtk::Align::Center,
+
+                                    gtk::Label {
+                                        add_css_class: "dimmed",
+                                        set_valign: gtk::Align::Center,
+                                        set_label: "Trier par",
+                                    },
+
+                                    gtk::DropDown::from_strings(&["Récents", "Nom (A → Z)"]) {
+                                        set_valign: gtk::Align::Center,
+                                        set_tooltip_text: Some("Ordre de tri des scripts"),
+                                        connect_selected_notify[sender] => move |dropdown| {
+                                            sender.input(ImportPanelInput::SortChanged(dropdown.selected()));
+                                        },
+                                    },
+                                },
+                            },
+
+                            #[local_ref]
+                            scripts_widget -> gtk::ListBox {
+                                add_css_class: "boxed-list",
+                                set_selection_mode: gtk::SelectionMode::None,
+                                #[watch]
+                                set_visible: !model.scripts.is_empty(),
+                            },
+
+                            // Empty state card
+                            gtk::Box {
+                                add_css_class: "card",
+                                set_orientation: gtk::Orientation::Vertical,
+                                set_halign: gtk::Align::Fill,
+                                #[watch]
+                                set_visible: model.scripts.is_empty(),
+
+                                gtk::Box {
+                                    set_orientation: gtk::Orientation::Vertical,
+                                    set_spacing: 8,
+                                    set_margin_top: 28,
+                                    set_margin_bottom: 28,
+                                    set_margin_start: 24,
+                                    set_margin_end: 24,
+
+                                    gtk::Image {
+                                        set_icon_name: Some("system-run-symbolic"),
+                                        set_pixel_size: 40,
+                                        add_css_class: "dimmed",
+                                        set_margin_bottom: 4,
+                                    },
+
+                                    gtk::Label {
+                                        add_css_class: "title-4",
+                                        set_halign: gtk::Align::Center,
+                                        set_justify: gtk::Justification::Center,
+                                        set_wrap: true,
+                                        #[watch]
+                                        set_label: model.empty_state_title(),
+                                    },
+
+                                    gtk::Label {
+                                        add_css_class: "dimmed",
+                                        set_halign: gtk::Align::Center,
+                                        set_justify: gtk::Justification::Center,
+                                        set_wrap: true,
+                                        #[watch]
+                                        set_label: model.empty_state_subtitle(),
+                                    },
+                                },
+                            },
+                        },
+
+                        // External scripts section (always visible)
+                        gtk::Box {
+                            set_orientation: gtk::Orientation::Vertical,
+                            set_spacing: 12,
 
                             gtk::Box {
-                                set_orientation: gtk::Orientation::Vertical,
-                                set_spacing: 6,
-                                set_margin_top: 24,
-                                set_margin_bottom: 24,
-                                set_margin_start: 20,
-                                set_margin_end: 20,
+                                set_orientation: gtk::Orientation::Horizontal,
+                                set_spacing: 12,
+                                set_valign: gtk::Align::Center,
 
-                                gtk::Label {
-                                    set_halign: gtk::Align::Center,
-                                    set_justify: gtk::Justification::Center,
-                                    set_wrap: true,
-                                    set_attributes: Some(&gtk::pango::AttrList::from_string("weight bold").unwrap()),
-                                    #[watch]
-                                    set_label: model.empty_state_title(),
+                                gtk::Box {
+                                    set_orientation: gtk::Orientation::Vertical,
+                                    set_hexpand: true,
+                                    set_spacing: 2,
+                                    set_valign: gtk::Align::Center,
+
+                                    gtk::Label {
+                                        add_css_class: "title-4",
+                                        set_halign: gtk::Align::Start,
+                                        set_label: "Scripts extérieurs",
+                                    },
+
+                                    gtk::Label {
+                                        add_css_class: "dimmed",
+                                        set_halign: gtk::Align::Start,
+                                        set_xalign: 0.0,
+                                        set_wrap: true,
+                                        set_label: "Exécutez ponctuellement un fichier .py depuis le disque sans l'ajouter au recueil.",
+                                    },
                                 },
 
-                                gtk::Label {
-                                    add_css_class: "dimmed",
-                                    set_halign: gtk::Align::Center,
-                                    set_justify: gtk::Justification::Center,
-                                    set_wrap: true,
-                                    #[watch]
-                                    set_label: model.empty_state_subtitle(),
+                                gtk::Box {
+                                    set_orientation: gtk::Orientation::Horizontal,
+                                    set_spacing: 8,
+                                    set_valign: gtk::Align::Center,
+
+                                    gtk::Button {
+                                        set_icon_name: "edit-delete-symbolic",
+                                        add_css_class: "flat",
+                                        add_css_class: "circular",
+                                        set_valign: gtk::Align::Center,
+                                        set_tooltip_text: Some("Effacer la liste des scripts récents"),
+                                        #[watch]
+                                        set_visible: !model.recent_scripts.is_empty(),
+                                        connect_clicked => ImportPanelInput::ClearRecentScripts,
+                                    },
+
+                                    gtk::Button {
+                                        set_valign: gtk::Align::Center,
+                                        set_tooltip_text: Some("Exécuter un fichier .py depuis le disque sans l'ajouter au recueil"),
+                                        adw::ButtonContent {
+                                            set_icon_name: "media-playback-start-symbolic",
+                                            set_label: "Exécuter un fichier…",
+                                        },
+                                        connect_clicked => ImportPanelInput::ChooseExternalScriptClicked,
+                                    },
                                 },
                             },
-                        },
 
-                        // Action below the managed scripts list
-                        gtk::Button {
-                            set_hexpand: true,
-                            set_margin_top: 5,
-                            set_tooltip_text: Some("Copier un fichier .py dans le recueil local"),
-                            adw::ButtonContent {
-                                set_icon_name: "document-open-symbolic",
-                                set_label: "Importer un script…",
-                            },
-                            connect_clicked => ImportPanelInput::ImportLocalScriptClicked,
-                        },
-                    },
-
-                    // External scripts section (always visible)
-                    gtk::Box {
-                        set_orientation: gtk::Orientation::Vertical,
-                        set_spacing: 10,
-                        set_margin_top: 10,
-
-                        gtk::Separator {
-                            set_orientation: gtk::Orientation::Horizontal,
-                            set_margin_bottom: 5,
-                        },
-
-                        gtk::Box {
-                            set_orientation: gtk::Orientation::Horizontal,
-                            set_spacing: 8,
-
-                            gtk::Label {
-                                set_hexpand: true,
-                                set_halign: gtk::Align::Start,
-                                set_valign: gtk::Align::Center,
-                                set_label: "Scripts extérieurs",
-                                set_attributes: Some(&gtk::pango::AttrList::from_string("weight bold, scale 1.2").unwrap()),
-                                set_margin_all: 5,
-                            },
-
-                            gtk::Button {
-                                set_icon_name: "edit-delete-symbolic",
-                                add_css_class: "flat",
-                                set_valign: gtk::Align::Center,
-                                set_tooltip_text: Some("Effacer la liste des scripts récents"),
+                            #[local_ref]
+                            recent_scripts_widget -> gtk::ListBox {
+                                add_css_class: "boxed-list",
+                                set_selection_mode: gtk::SelectionMode::None,
                                 #[watch]
                                 set_visible: !model.recent_scripts.is_empty(),
-                                connect_clicked => ImportPanelInput::ClearRecentScripts,
                             },
-                        },
 
-                        #[local_ref]
-                        recent_scripts_widget -> gtk::ListBox {
-                            add_css_class: "boxed-list",
-                            set_selection_mode: gtk::SelectionMode::None,
-                            #[watch]
-                            set_visible: !model.recent_scripts.is_empty(),
-                        },
-
-                        // Symmetrical empty state for recent external scripts
-                        gtk::Box {
-                            add_css_class: "card",
-                            set_orientation: gtk::Orientation::Vertical,
-                            set_spacing: 6,
-                            set_halign: gtk::Align::Fill,
-                            #[watch]
-                            set_visible: model.recent_scripts.is_empty(),
-
+                            // Symmetrical empty state for recent external scripts
                             gtk::Box {
+                                add_css_class: "card",
                                 set_orientation: gtk::Orientation::Vertical,
-                                set_spacing: 6,
-                                set_margin_top: 24,
-                                set_margin_bottom: 24,
-                                set_margin_start: 20,
-                                set_margin_end: 20,
+                                set_halign: gtk::Align::Fill,
+                                #[watch]
+                                set_visible: model.recent_scripts.is_empty(),
 
-                                gtk::Label {
-                                    set_halign: gtk::Align::Center,
-                                    set_justify: gtk::Justification::Center,
-                                    set_wrap: true,
-                                    set_attributes: Some(&gtk::pango::AttrList::from_string("weight bold").unwrap()),
-                                    set_label: "Aucun script extérieur exécuté récemment",
-                                },
+                                gtk::Box {
+                                    set_orientation: gtk::Orientation::Vertical,
+                                    set_spacing: 6,
+                                    set_margin_top: 24,
+                                    set_margin_bottom: 24,
+                                    set_margin_start: 24,
+                                    set_margin_end: 24,
 
-                                gtk::Label {
-                                    add_css_class: "dimmed",
-                                    set_halign: gtk::Align::Center,
-                                    set_justify: gtk::Justification::Center,
-                                    set_wrap: true,
-                                    set_label: "Exécutez un fichier .py depuis le disque pour le retrouver rapidement ici sans l'ajouter au recueil local.",
+                                    gtk::Label {
+                                        add_css_class: "heading",
+                                        set_halign: gtk::Align::Center,
+                                        set_justify: gtk::Justification::Center,
+                                        set_wrap: true,
+                                        set_label: "Aucun script extérieur exécuté récemment",
+                                    },
+
+                                    gtk::Label {
+                                        add_css_class: "dimmed",
+                                        set_halign: gtk::Align::Center,
+                                        set_justify: gtk::Justification::Center,
+                                        set_wrap: true,
+                                        set_label: "Les fichiers .py lancés ponctuellement apparaîtront ici pour y accéder rapidement.",
+                                    },
                                 },
                             },
-                        },
-
-                        // Action below the external scripts list
-                        gtk::Button {
-                            set_hexpand: true,
-                            set_margin_top: 5,
-                            set_tooltip_text: Some("Exécuter un fichier .py depuis le disque sans l'ajouter au recueil"),
-                            adw::ButtonContent {
-                                set_icon_name: "media-playback-start-symbolic",
-                                set_label: "Exécuter un script extérieur…",
-                            },
-                            connect_clicked => ImportPanelInput::ChooseExternalScriptClicked,
                         },
                     },
                 },
@@ -612,7 +689,19 @@ impl Component for ImportPanel {
         root: Self::Root,
         sender: ComponentSender<Self>,
     ) -> ComponentParts<Self> {
-        ensure_dev_banner_css();
+        ensure_import_panel_css();
+
+        let filter_toggle_group = adw::ToggleGroup::new();
+        filter_toggle_group.add(adw::Toggle::builder().label("Tous").build());
+        filter_toggle_group.add(adw::Toggle::builder().label("Personnels").build());
+        filter_toggle_group.add(adw::Toggle::builder().label("Intégrés").build());
+        filter_toggle_group.set_active(0);
+        {
+            let sender = sender.clone();
+            filter_toggle_group.connect_active_notify(move |group| {
+                sender.input(ImportPanelInput::FilterChanged(group.active()));
+            });
+        }
 
         let scripts = FactoryVecDeque::builder()
             .launch(gtk::ListBox::default())
@@ -1010,22 +1099,22 @@ impl FactoryComponent for ScriptRow {
 
             add_suffix = &gtk::Label {
                 set_label: "Intégré",
-                add_css_class: "caption",
-                add_css_class: "dimmed",
+                add_css_class: "script-tag-builtin",
                 set_valign: gtk::Align::Center,
-                set_margin_end: 6,
+                set_margin_end: 8,
                 set_tooltip_text: Some("Script fourni avec Collomatique"),
                 set_visible: self.entry.is_builtin(),
             },
 
             add_suffix = &gtk::Box {
                 set_orientation: gtk::Orientation::Horizontal,
-                set_spacing: 2,
+                set_spacing: 4,
                 set_valign: gtk::Align::Center,
 
                 gtk::Button {
                     set_icon_name: "media-playback-start-symbolic",
-                    add_css_class: "flat",
+                    add_css_class: "circular",
+                    set_margin_end: 4,
                     set_tooltip_text: Some("Exécuter ce script"),
                     connect_clicked[sender, id = self.entry.id.clone(), name = self.entry.name.clone()] => move |_| {
                         sender
@@ -1041,6 +1130,7 @@ impl FactoryComponent for ScriptRow {
                 gtk::Button {
                     set_icon_name: reopen_state.icon_name,
                     add_css_class: "flat",
+                    add_css_class: "circular",
                     set_sensitive: reopen_state.sensitive,
                     set_tooltip_text: Some(reopen_state.tooltip),
                     connect_clicked[sender, plan = self.loaded_plan()] => move |_| {
@@ -1055,6 +1145,7 @@ impl FactoryComponent for ScriptRow {
                 gtk::Button {
                     set_icon_name: "view-reveal-symbolic",
                     add_css_class: "flat",
+                    add_css_class: "circular",
                     set_tooltip_text: Some("Voir le code du script"),
                     connect_clicked[sender, id = self.entry.id.clone(), name = self.entry.name.clone()] => move |_| {
                         sender
@@ -1069,6 +1160,7 @@ impl FactoryComponent for ScriptRow {
                 gtk::Button {
                     set_icon_name: "document-save-symbolic",
                     add_css_class: "flat",
+                    add_css_class: "circular",
                     set_tooltip_text: Some("Exporter en fichier .py…"),
                     connect_clicked[sender, id = self.entry.id.clone(), name = self.entry.name.clone()] => move |_| {
                         sender
@@ -1083,6 +1175,7 @@ impl FactoryComponent for ScriptRow {
                 gtk::Button {
                     set_icon_name: "document-edit-symbolic",
                     add_css_class: "flat",
+                    add_css_class: "circular",
                     set_sensitive: !self.entry.is_builtin(),
                     set_tooltip_text: Some(if self.entry.is_builtin() {
                         "Impossible de renommer un script intégré"
@@ -1104,6 +1197,7 @@ impl FactoryComponent for ScriptRow {
                 gtk::Button {
                     set_icon_name: "user-trash-symbolic",
                     add_css_class: "flat",
+                    add_css_class: "circular",
                     set_sensitive: !self.entry.is_builtin(),
                     set_tooltip_text: Some(if self.entry.is_builtin() {
                         "Impossible de supprimer un script intégré"
@@ -1188,13 +1282,14 @@ impl FactoryComponent for RecentScriptRow {
 
             add_suffix = &gtk::Box {
                 set_orientation: gtk::Orientation::Horizontal,
-                set_spacing: 2,
+                set_spacing: 4,
                 set_valign: gtk::Align::Center,
                 set_visible: self.available,
 
                 gtk::Button {
                     set_icon_name: "media-playback-start-symbolic",
-                    add_css_class: "flat",
+                    add_css_class: "circular",
+                    set_margin_end: 4,
                     set_tooltip_text: Some("Exécuter ce script"),
                     connect_clicked[sender, path = self.entry.access.clone()] => move |_| {
                         sender.output(RecentScriptRowOutput::Run(path.clone())).unwrap();
@@ -1204,6 +1299,7 @@ impl FactoryComponent for RecentScriptRow {
                 gtk::Button {
                     set_icon_name: "view-reveal-symbolic",
                     add_css_class: "flat",
+                    add_css_class: "circular",
                     set_tooltip_text: Some("Voir le code du script"),
                     connect_clicked[sender, access = self.entry.access.clone(), display = self.entry.display.clone()] => move |_| {
                         sender
