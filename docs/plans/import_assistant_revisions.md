@@ -4,11 +4,11 @@ Document de travail listant les points structurels, ergonomiques et fonctionnels
 
 ## Ordre d'exécution retenu
 
-1. **Chantier 2** — Ergonomie du panneau 2 et des dialogues d'édition
-2. **Chantier 1** — Panneau dédié « Importer » et recueil local de scripts *(sans la réouverture d'un script existant dans l'assistant)*
-3. **Chantier 3** — Sauvegarde de l'état intermédiaire en commentaire dans le `.py` + intégration de *« Repartir du modèle dans l'assistant »* dans le panneau « Importer »
-4. **Chantier 4** — Colonnes absentes tolérées, macros et motifs récurrents *(avec mise à jour au fil de l'eau de la sérialisation)*
-5. **Chantier 5** — Diagnostics actionnables (corrections rapides, appuyées sur les macros)
+1. **Chantier 2** — Ergonomie du panneau 2 et des dialogues d'édition *(terminé)*
+2. **Chantier 1** — Panneau dédié « Importer » et recueil local de scripts *(terminé)*
+3. **Chantier 3** — Sauvegarde de l'état intermédiaire en commentaire dans le `.py` + intégration de *« Repartir du modèle dans l'assistant »* dans le panneau « Importer » *(terminé)*
+4. **Chantier 4** — Colonnes absentes tolérées, macros et motifs récurrents + premier script intégré `Import Pronote Web` *(terminé)*
+5. **Chantier 5** — Diagnostics actionnables (corrections rapides) *(écarté — non retenu pour la V1, probablement abandonné)*
 
 ---
 
@@ -195,11 +195,11 @@ Document de travail listant les points structurels, ergonomiques et fonctionnels
 
 ---
 
-## Chantier 5 — Diagnostics actionnables (corrections rapides)
+## Chantier 5 — Diagnostics actionnables (corrections rapides) *(écarté)*
 
-*Reporté après le Chantier 4 afin que les corrections rapides puissent s'appuyer directement sur les macros.*
+*Écarté pour la V1 (et probablement abandonné) : le bouton direct `+ Périodes`, les colonnes facultatives tolérées et le script intégré `Import Pronote Web` rendent les corrections rapides automatiques superflues au regard de la complexité ajoutée.*
 
-### Direction retenue
+### Pistes initialement envisagées (archive)
 - Permettre d'associer une action de correction rapide déclarative (`QuickFix`) à certains diagnostics affichés dans le panneau 2.
 - **Cas d'usage prioritaire :** si une étape utilise une période alors que rien avant la boucle ne garantit l'existence d'une période, afficher un avertissement clair accompagné d'un bouton (ex. *« S'assurer qu'une période existe »*) qui insère directement la macro correspondante avant la boucle (et déplie la section « Avant la boucle »).
 - **Autres pistes naturelles :** bascule en un clic vers la référence par numéro de colonne en cas d'en-tête manquant ou ambigu.
