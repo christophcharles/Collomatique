@@ -82,6 +82,14 @@ fn describe_variable_semantics(
                 })
                 .collect();
 
+            let domain_phrase = match domain_names.as_slice() {
+                [only] => format!("chaque élément de « {only} »"),
+                _ => format!(
+                    "chaque combinaison de {}",
+                    format_french_var_list(&domain_names)
+                ),
+            };
+
             if !any_list_producer {
                 match domain_names.as_slice() {
                     [only] => format!(
@@ -99,8 +107,7 @@ fn describe_variable_semantics(
                     )
                 } else {
                     format!(
-                        "Liste : pour chaque élément de {}, les fonctions sont essayées jusqu'à obtenir une liste non vide, puis les résultats sont rassemblés.",
-                        format_french_var_list(&domain_names)
+                        "Liste : pour {domain_phrase}, les fonctions sont essayées jusqu'à obtenir une liste non vide, puis les résultats sont rassemblés."
                     )
                 }
             } else if domain_names.is_empty() {
@@ -109,8 +116,7 @@ fn describe_variable_semantics(
                 )
             } else {
                 format!(
-                    "Liste : pour chaque élément de {}, les fonctions sont essayées jusqu'à obtenir une liste non vide (les fonctions renvoyant une valeur unique sont promues en liste à 1 élément), puis les résultats sont rassemblés.",
-                    format_french_var_list(&domain_names)
+                    "Liste : pour {domain_phrase}, les fonctions sont essayées jusqu'à obtenir une liste non vide (les fonctions renvoyant une valeur unique sont promues en liste à 1 élément), puis les résultats sont rassemblés."
                 )
             }
         }
@@ -1280,6 +1286,12 @@ impl FactoryComponent for FallbackRow {
                     && input_idx < items.len()
                 {
                     items.remove(input_idx);
+                    catalog::resolve_unset_function_inputs(
+                        &mut self.call,
+                        self.section,
+                        &self.available_vars,
+                        &self.sheet,
+                    );
                     self.sync_input_rows();
                     self.emit_changed(&sender);
                 }
@@ -1769,7 +1781,7 @@ impl SimpleComponent for VariableDialog {
                                 "Ne pas stocker le résultat dans une variable (effets de bord uniquement)",
                             ),
                             #[watch]
-                            set_sensitive: model.has_side_effect(),
+                            set_sensitive: model.has_side_effect() || model.anonymous,
                             #[track(model.anonymous != anonymous_check.is_active())]
                             #[block_signal(anonymous_toggled)]
                             set_active: model.anonymous,
@@ -2006,12 +2018,28 @@ impl SimpleComponent for VariableDialog {
             VariableDialogInput::FallbackMoveUp(idx) => {
                 if idx > 0 && idx < self.fallbacks.len() {
                     self.fallbacks.swap(idx - 1, idx);
+                    for call in &mut self.fallbacks {
+                        catalog::resolve_unset_function_inputs(
+                            call,
+                            self.section,
+                            &self.available_vars,
+                            &self.sheet,
+                        );
+                    }
                     self.sync_fallback_rows();
                 }
             }
             VariableDialogInput::FallbackMoveDown(idx) => {
                 if idx + 1 < self.fallbacks.len() {
                     self.fallbacks.swap(idx, idx + 1);
+                    for call in &mut self.fallbacks {
+                        catalog::resolve_unset_function_inputs(
+                            call,
+                            self.section,
+                            &self.available_vars,
+                            &self.sheet,
+                        );
+                    }
                     self.sync_fallback_rows();
                 }
             }
@@ -2019,6 +2047,14 @@ impl SimpleComponent for VariableDialog {
                 if self.fallbacks.len() > 1 && idx < self.fallbacks.len() {
                     self.fallbacks.remove(idx);
                     self.enforce_anonymous_invariant();
+                    for call in &mut self.fallbacks {
+                        catalog::resolve_unset_function_inputs(
+                            call,
+                            self.section,
+                            &self.available_vars,
+                            &self.sheet,
+                        );
+                    }
                     self.sync_fallback_rows();
                 }
             }
@@ -2217,6 +2253,40 @@ mod tests {
         assert_eq!(
             describe_variable_semantics(&step_with_domain, &vars, &var_types),
             "Liste : pour chaque élément de « groupes », les fonctions sont essayées jusqu'à obtenir une liste non vide (les fonctions renvoyant une valeur unique sont promues en liste à 1 élément), puis les résultats sont rassemblés."
+        );
+
+        let multi_vars = vec![
+            var_info(
+                1,
+                "groupes",
+                ValueType::List(BaseType::Scalar(ScalarType::Text)),
+            ),
+            var_info(
+                2,
+                "defauts",
+                ValueType::List(BaseType::Scalar(ScalarType::Text)),
+            ),
+        ];
+        let multi_var_types = var_types_from(&multi_vars);
+        let step_multi_domain = VariableStep {
+            id: VarId::new(3),
+            name: Some(String::from("tokens")),
+            base_type: BaseType::Scalar(ScalarType::Text),
+            fallbacks: vec![
+                FunctionCall::SplitText {
+                    input: ValueInput::Variable(VarId::new(1)),
+                    separator: String::from(","),
+                    trim: true,
+                },
+                FunctionCall::Value {
+                    base_type: BaseType::Scalar(ScalarType::Text),
+                    input: ValueInput::Variable(VarId::new(2)),
+                },
+            ],
+        };
+        assert_eq!(
+            describe_variable_semantics(&step_multi_domain, &multi_vars, &multi_var_types),
+            "Liste : pour chaque combinaison de « groupes » et « defauts », les fonctions sont essayées jusqu'à obtenir une liste non vide (les fonctions renvoyant une valeur unique sont promues en liste à 1 élément), puis les résultats sont rassemblés."
         );
     }
 
