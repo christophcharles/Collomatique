@@ -42,7 +42,6 @@ pub struct SerializedImportPlan {
 
 /// Result of extracting a valid embedded plan from a Python script.
 #[derive(Clone, Debug, PartialEq)]
-#[allow(dead_code)]
 pub struct LoadedImportPlan {
     pub serialized: SerializedImportPlan,
     /// `true` when the Python code outside the embedded block no longer
@@ -53,7 +52,6 @@ pub struct LoadedImportPlan {
 impl LoadedImportPlan {
     /// Clones the deserialized plan and binds its serialized column references
     /// against `sheet`, returning a ready-to-edit [`ImportPlan`].
-    #[allow(dead_code)]
     pub fn to_bound_plan(&self, sheet: &Sheet) -> ImportPlan {
         let mut plan = self.serialized.plan.clone();
         plan.bind_serialized_columns(self.serialized.columns.clone(), sheet);
@@ -63,7 +61,6 @@ impl LoadedImportPlan {
 
 /// Outcome of scanning a Python script for an embedded Collomatique import plan.
 #[derive(Clone, Debug, PartialEq)]
-#[allow(dead_code)]
 pub enum EmbeddedPlanStatus {
     /// A valid embedded plan was found and deserialized.
     Valid(LoadedImportPlan),
@@ -71,7 +68,7 @@ pub enum EmbeddedPlanStatus {
     None,
     /// An embedded plan marker was found, but the block is truncated,
     /// malformed, or incompatible with this version of Collomatique.
-    Incompatible(String),
+    Incompatible(#[allow(dead_code)] String),
 }
 
 fn normalize_line_endings(text: &str) -> String {
@@ -170,7 +167,6 @@ pub fn append_embedded_plan(
 /// Scans `script` for an embedded Collomatique import plan comment block,
 /// deserializes it without needing an open spreadsheet, and checks whether the
 /// surrounding Python code has diverged from the recorded SHA-256 fingerprint.
-#[allow(dead_code)]
 pub fn extract_embedded_plan(script: &str) -> EmbeddedPlanStatus {
     let normalized = normalize_line_endings(script);
     let lines: Vec<&str> = normalized.split('\n').collect();

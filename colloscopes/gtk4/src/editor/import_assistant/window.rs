@@ -11,6 +11,7 @@ use super::cancel_dialog::{CancelDialog, CancelDialogInput, CancelDialogOutput};
 use super::codegen;
 use super::config_panel::{ConfigPanel, ConfigPanelInput, ConfigPanelOutput};
 use super::model::ImportPlan;
+use super::persistence::LoadedImportPlan;
 use super::script_panel::{ScriptPanel, ScriptPanelInput, ScriptPanelOutput};
 use crate::widgets::sheet_params::{self, SheetReadParams};
 
@@ -65,6 +66,12 @@ pub struct Window {
     /// Defensive error message shown in an `adw::Banner` if script generation
     /// fails unexpectedly.
     codegen_error: Option<String>,
+    /// Optional embedded plan waiting to be bound against the sheet once the
+    /// user advances from Panel 1 to Panel 2.
+    pending_initial_plan: Option<Box<LoadedImportPlan>>,
+    /// Non-blocking warning banner shown on Panel 2 when the reopened script's
+    /// Python code was manually modified after generation.
+    python_diverged_banner: bool,
 
     params: Controller<sheet_params::Widget>,
     config_panel: Controller<ConfigPanel>,
@@ -77,6 +84,7 @@ pub enum WindowInput {
     Show {
         path: PathBuf,
         payload: DocumentPayload,
+        initial_plan: Option<Box<LoadedImportPlan>>,
     },
     RequestCancel,
     ConfirmCancel,
@@ -84,6 +92,7 @@ pub enum WindowInput {
     Next,
     Execute,
     DismissCodegenError,
+    DismissPythonDivergedBanner,
     PresentSelf,
 
     SheetParamsValidity(bool),
@@ -161,6 +170,8 @@ impl Window {
         self.last_sheet = None;
         self.last_read_params = None;
         self.codegen_error = None;
+        self.pending_initial_plan = None;
+        self.python_diverged_banner = false;
         self.config_panel.emit(ConfigPanelInput::Reset);
         self.script_panel.emit(ScriptPanelInput::Reset);
     }
@@ -270,6 +281,14 @@ impl SimpleComponent for Window {
                     connect_button_clicked => WindowInput::DismissCodegenError,
                 },
 
+                add_top_bar = &adw::Banner {
+                    #[watch]
+                    set_revealed: model.python_diverged_banner && model.page == AssistantPage::Config,
+                    set_title: "Le code Python de ce script a été modifié manuellement : le modèle embarqué ne reflète plus exactement son comportement actuel.",
+                    set_button_label: Some("Fermer"),
+                    connect_button_clicked => WindowInput::DismissPythonDivergedBanner,
+                },
+
                 #[wrap(Some)]
                 #[name(page_stack)]
                 set_content = &gtk::Stack {
@@ -345,6 +364,8 @@ impl SimpleComponent for Window {
             last_sheet: None,
             last_read_params: None,
             codegen_error: None,
+            pending_initial_plan: None,
+            python_diverged_banner: false,
             params,
             config_panel,
             script_panel,
@@ -359,11 +380,16 @@ impl SimpleComponent for Window {
     fn update(&mut self, msg: Self::Input, sender: ComponentSender<Self>) {
         self.move_front = false;
         match msg {
-            WindowInput::Show { path, payload } => {
+            WindowInput::Show {
+                path,
+                payload,
+                initial_plan,
+            } => {
                 self.reset_session();
                 self.hidden = false;
                 self.move_front = true;
                 self.path = Some(path);
+                self.pending_initial_plan = initial_plan;
                 // Whether the fresh document reads is the widget's answer to
                 // give, and it comes back as `SheetParamsValidity`.
                 self.params.emit(match payload {
@@ -436,6 +462,9 @@ impl SimpleComponent for Window {
             WindowInput::DismissCodegenError => {
                 self.codegen_error = None;
             }
+            WindowInput::DismissPythonDivergedBanner => {
+                self.python_diverged_banner = false;
+            }
             WindowInput::PresentSelf => {
                 if !self.hidden {
                     self.move_front = true;
@@ -451,7 +480,16 @@ impl SimpleComponent for Window {
                 self.codegen_error = None;
                 self.last_sheet = Some(sheet.clone());
                 self.last_read_params = Some(params);
-                self.config_panel.emit(ConfigPanelInput::SetSheet(sheet));
+                if let Some(loaded) = self.pending_initial_plan.take() {
+                    self.python_diverged_banner = loaded.python_diverged;
+                    let bound_plan = loaded.to_bound_plan(&sheet);
+                    self.config_panel.emit(ConfigPanelInput::LoadPlan {
+                        sheet,
+                        plan: bound_plan,
+                    });
+                } else {
+                    self.config_panel.emit(ConfigPanelInput::SetSheet(sheet));
+                }
                 self.page = AssistantPage::Config;
             }
             WindowInput::ConfigValidity {

@@ -1,6 +1,7 @@
 //! Dedicated « Importer » sidebar panel managing local, built-in, and recent
 //! external import scripts.
 
+use std::collections::BTreeMap;
 use std::path::PathBuf;
 
 use adw::prelude::{ActionRowExt, PreferencesRowExt};
@@ -16,6 +17,7 @@ use relm4::{
 use collomatique_settings::import_scripts::{self, ScriptEntry, ScriptId};
 use collomatique_settings::recent_import_scripts::{self, Entry as RecentEntry};
 
+use super::import_assistant::persistence::{self, EmbeddedPlanStatus, LoadedImportPlan};
 use super::import_assistant::script_panel::suggested_export_filename;
 use crate::tools;
 
@@ -115,6 +117,46 @@ fn format_last_used(last_used_at: Option<u64>) -> String {
     format_last_used_with_tz(last_used_at, &chrono::Local)
 }
 
+/// Visual state of the « Repartir de ce modèle dans l'assistant » button on a
+/// managed script row.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct ReopenButtonState {
+    sensitive: bool,
+    icon_name: &'static str,
+    warning_class: bool,
+    tooltip: &'static str,
+}
+
+fn reopen_button_state(status: &EmbeddedPlanStatus) -> ReopenButtonState {
+    match status {
+        EmbeddedPlanStatus::Valid(_) => ReopenButtonState {
+            sensitive: true,
+            icon_name: "document-edit-symbolic",
+            warning_class: false,
+            tooltip: "Repartir de ce modèle dans l'assistant",
+        },
+        EmbeddedPlanStatus::None => ReopenButtonState {
+            sensitive: false,
+            icon_name: "document-edit-symbolic",
+            warning_class: false,
+            tooltip: "Ce script n'a pas été généré par l'assistant",
+        },
+        EmbeddedPlanStatus::Incompatible(_) => ReopenButtonState {
+            sensitive: false,
+            icon_name: "dialog-warning-symbolic",
+            warning_class: true,
+            tooltip: "Le modèle embarqué n'est pas compatible avec cette version de Collomatique",
+        },
+    }
+}
+
+fn inspect_embedded_plan(content_result: Result<String, String>) -> EmbeddedPlanStatus {
+    match content_result {
+        Ok(content) => persistence::extract_embedded_plan(&content),
+        Err(_) => EmbeddedPlanStatus::None,
+    }
+}
+
 // ============================================================================
 // ImportPanel component
 // ============================================================================
@@ -122,6 +164,7 @@ fn format_last_used(last_used_at: Option<u64>) -> String {
 pub struct ImportPanel {
     has_builtins: bool,
     all_scripts: Vec<ScriptEntry>,
+    plan_statuses: BTreeMap<ScriptId, EmbeddedPlanStatus>,
     filter: ScriptFilter,
     sort: ScriptSort,
     scripts: FactoryVecDeque<ScriptRow>,
@@ -144,6 +187,7 @@ pub enum ImportPanelInput {
         id: ScriptId,
         name: String,
     },
+    ReopenInAssistant(Box<LoadedImportPlan>),
     ViewManagedCode {
         id: ScriptId,
         name: String,
@@ -183,6 +227,7 @@ pub enum ImportPanelInput {
 #[derive(Debug)]
 pub enum ImportPanelOutput {
     CreateNewScript,
+    ReopenInAssistant(Box<LoadedImportPlan>),
     RunManagedScript { id: ScriptId, name: String },
     RunExternalScript(PathBuf),
     ChooseExternalScript,
@@ -221,6 +266,14 @@ pub enum ImportPanelCommandOutput {
 impl ImportPanel {
     fn reload_all(&mut self) {
         self.all_scripts = import_scripts::list();
+        self.plan_statuses = self
+            .all_scripts
+            .iter()
+            .map(|entry| {
+                let status = inspect_embedded_plan(import_scripts::read_content(&entry.id));
+                (entry.id.clone(), status)
+            })
+            .collect();
         self.rebuild_script_rows();
 
         let mut recents_guard = self.recent_scripts.guard();
@@ -241,7 +294,12 @@ impl ImportPanel {
         let mut guard = self.scripts.guard();
         guard.clear();
         for entry in visible {
-            guard.push_back(entry);
+            let plan_status = self
+                .plan_statuses
+                .get(&entry.id)
+                .cloned()
+                .unwrap_or(EmbeddedPlanStatus::None);
+            guard.push_back(ScriptRowInit { entry, plan_status });
         }
     }
 
@@ -550,6 +608,9 @@ impl Component for ImportPanel {
                 ScriptRowOutput::Run { id, name } => {
                     ImportPanelInput::RunManagedScript { id, name }
                 }
+                ScriptRowOutput::ReopenInAssistant(plan) => {
+                    ImportPanelInput::ReopenInAssistant(plan)
+                }
                 ScriptRowOutput::ViewCode { id, name } => {
                     ImportPanelInput::ViewManagedCode { id, name }
                 }
@@ -603,6 +664,7 @@ impl Component for ImportPanel {
         let model = ImportPanel {
             has_builtins: !import_scripts::builtin_scripts().is_empty(),
             all_scripts: Vec::new(),
+            plan_statuses: BTreeMap::new(),
             filter: ScriptFilter::All,
             sort: ScriptSort::Recency,
             scripts,
@@ -663,6 +725,11 @@ impl Component for ImportPanel {
             ImportPanelInput::RunManagedScript { id, name } => {
                 sender
                     .output(ImportPanelOutput::RunManagedScript { id, name })
+                    .unwrap();
+            }
+            ImportPanelInput::ReopenInAssistant(plan) => {
+                sender
+                    .output(ImportPanelOutput::ReopenInAssistant(plan))
                     .unwrap();
             }
             ImportPanelInput::ViewManagedCode { id, name } => {
@@ -878,13 +945,29 @@ impl Component for ImportPanel {
 // ScriptRow (FactoryComponent for unified managed script list)
 // ============================================================================
 
+struct ScriptRowInit {
+    entry: ScriptEntry,
+    plan_status: EmbeddedPlanStatus,
+}
+
 struct ScriptRow {
     entry: ScriptEntry,
+    plan_status: EmbeddedPlanStatus,
+}
+
+impl ScriptRow {
+    fn loaded_plan(&self) -> Option<LoadedImportPlan> {
+        match &self.plan_status {
+            EmbeddedPlanStatus::Valid(plan) => Some(plan.clone()),
+            EmbeddedPlanStatus::None | EmbeddedPlanStatus::Incompatible(_) => None,
+        }
+    }
 }
 
 #[derive(Debug)]
 enum ScriptRowOutput {
     Run { id: ScriptId, name: String },
+    ReopenInAssistant(Box<LoadedImportPlan>),
     ViewCode { id: ScriptId, name: String },
     Export { id: ScriptId, name: String },
     Rename { id: String, current_name: String },
@@ -893,7 +976,7 @@ enum ScriptRowOutput {
 
 #[relm4::factory]
 impl FactoryComponent for ScriptRow {
-    type Init = ScriptEntry;
+    type Init = ScriptRowInit;
     type Input = ();
     type Output = ScriptRowOutput;
     type CommandOutput = ();
@@ -936,6 +1019,21 @@ impl FactoryComponent for ScriptRow {
                                 name: name.clone(),
                             })
                             .unwrap();
+                    },
+                },
+
+                #[name(reopen_button)]
+                gtk::Button {
+                    set_icon_name: reopen_state.icon_name,
+                    add_css_class: "flat",
+                    set_sensitive: reopen_state.sensitive,
+                    set_tooltip_text: Some(reopen_state.tooltip),
+                    connect_clicked[sender, plan = self.loaded_plan()] => move |_| {
+                        if let Some(loaded) = plan.clone() {
+                            sender
+                                .output(ScriptRowOutput::ReopenInAssistant(Box::new(loaded)))
+                                .unwrap();
+                        }
                     },
                 },
 
@@ -1004,8 +1102,11 @@ impl FactoryComponent for ScriptRow {
         }
     }
 
-    fn init_model(entry: Self::Init, _index: &DynamicIndex, _sender: FactorySender<Self>) -> Self {
-        Self { entry }
+    fn init_model(init: Self::Init, _index: &DynamicIndex, _sender: FactorySender<Self>) -> Self {
+        Self {
+            entry: init.entry,
+            plan_status: init.plan_status,
+        }
     }
 
     fn init_widgets(
@@ -1015,7 +1116,11 @@ impl FactoryComponent for ScriptRow {
         _returned_widget: &<Self::ParentWidget as FactoryView>::ReturnedWidget,
         sender: FactorySender<Self>,
     ) -> Self::Widgets {
+        let reopen_state = reopen_button_state(&self.plan_status);
         let widgets = view_output!();
+        if reopen_state.warning_class {
+            widgets.reopen_button.add_css_class("warning");
+        }
         widgets
     }
 
@@ -1235,5 +1340,86 @@ mod tests {
         assert_eq!(ScriptSort::from_index(0), ScriptSort::Recency);
         assert_eq!(ScriptSort::from_index(1), ScriptSort::Name);
         assert_eq!(ScriptSort::from_index(99), ScriptSort::Recency);
+    }
+
+    #[test]
+    fn reopen_button_state_maps_all_three_embedded_plan_statuses() {
+        use crate::editor::import_assistant::model::ImportPlan;
+        use crate::editor::import_assistant::persistence::SerializedImportPlan;
+
+        let make_valid = |python_diverged: bool| {
+            EmbeddedPlanStatus::Valid(LoadedImportPlan {
+                serialized: SerializedImportPlan {
+                    plan: ImportPlan::new(),
+                    columns: BTreeMap::new(),
+                },
+                python_diverged,
+            })
+        };
+
+        for diverged in [false, true] {
+            let state = reopen_button_state(&make_valid(diverged));
+            assert_eq!(
+                state,
+                ReopenButtonState {
+                    sensitive: true,
+                    icon_name: "document-edit-symbolic",
+                    warning_class: false,
+                    tooltip: "Repartir de ce modèle dans l'assistant",
+                }
+            );
+        }
+
+        let none_state = reopen_button_state(&EmbeddedPlanStatus::None);
+        assert_eq!(
+            none_state,
+            ReopenButtonState {
+                sensitive: false,
+                icon_name: "document-edit-symbolic",
+                warning_class: false,
+                tooltip: "Ce script n'a pas été généré par l'assistant",
+            }
+        );
+
+        let incompat_state =
+            reopen_button_state(&EmbeddedPlanStatus::Incompatible(String::from("bad json")));
+        assert_eq!(
+            incompat_state,
+            ReopenButtonState {
+                sensitive: false,
+                icon_name: "dialog-warning-symbolic",
+                warning_class: true,
+                tooltip: "Le modèle embarqué n'est pas compatible avec cette version de Collomatique",
+            }
+        );
+    }
+
+    #[test]
+    fn inspect_embedded_plan_handles_read_errors_and_script_variants() {
+        use crate::editor::import_assistant::model::ImportPlan;
+
+        assert_eq!(
+            inspect_embedded_plan(Err(String::from("I/O error"))),
+            EmbeddedPlanStatus::None
+        );
+
+        assert_eq!(
+            inspect_embedded_plan(Ok(String::from("print('hello')\n"))),
+            EmbeddedPlanStatus::None
+        );
+
+        let valid_script =
+            persistence::append_embedded_plan("print('ok')\n", &ImportPlan::new(), BTreeMap::new())
+                .unwrap();
+        assert!(matches!(
+            inspect_embedded_plan(Ok(valid_script)),
+            EmbeddedPlanStatus::Valid(_)
+        ));
+
+        let malformed = format!("print('ok')\n{}\n# broken\n", persistence::PLAN_BLOCK_START);
+        assert!(matches!(
+            inspect_embedded_plan(Ok(malformed)),
+            EmbeddedPlanStatus::Incompatible(_)
+        ));
     }
 }

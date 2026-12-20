@@ -290,6 +290,12 @@ pub enum ConfigPanelInput {
     /// Loads the sheet produced by Panel 1 while preserving any existing plan
     /// configured during the same assistant session.
     SetSheet(Sheet),
+    /// Loads a pre-populated plan (e.g. reopened from an existing script)
+    /// together with the active sheet produced by Panel 1.
+    LoadPlan {
+        sheet: Sheet,
+        plan: ImportPlan,
+    },
     /// Emits [`ConfigPanelOutput::PlanReady`] if the plan has no errors.
     Finish,
 
@@ -843,6 +849,17 @@ impl Component for ConfigPanel {
                 if !self.user_chose_column_ref_mode {
                     self.plan.column_ref_mode = default_column_ref_mode(&self.sheet);
                 }
+                self.rebuild_preview();
+                self.sync_plan_state(&sender);
+            }
+            ConfigPanelInput::LoadPlan { sheet, plan } => {
+                self.sheet = Arc::new(sheet);
+                self.plan = plan;
+                self.plan.sync_columns(&self.sheet);
+                self.user_chose_column_ref_mode = true;
+                self.before_loop_expanded = !self.plan.before_loop.is_empty();
+                self.prev_before_loop_empty = self.plan.before_loop.is_empty();
+                self.pending_edit = None;
                 self.rebuild_preview();
                 self.sync_plan_state(&sender);
             }

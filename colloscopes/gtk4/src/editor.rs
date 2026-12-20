@@ -85,9 +85,11 @@ mod warning_repl_replace;
 mod warning_save_ids;
 
 /// Which flow an imported tabular file is headed into once loaded from disk.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Debug)]
 pub enum ImportTarget {
-    Assistant,
+    Assistant {
+        initial_plan: Option<Box<import_assistant::persistence::LoadedImportPlan>>,
+    },
     ExistingScript,
 }
 
@@ -175,6 +177,7 @@ pub enum EditorInput {
     ExportMpsFailed(PathBuf, String),
     UpdateIlpProblem(Option<std::sync::Arc<colloscope::IlpProblem>>),
     CreateNewImportScript,
+    ReopenImportScriptInAssistant(Box<import_assistant::persistence::LoadedImportPlan>),
     RunManagedImportScript {
         id: collomatique_settings::import_scripts::ScriptId,
         name: String,
@@ -1163,6 +1166,9 @@ impl Component for EditorPanel {
                     import_panel::ImportPanelOutput::CreateNewScript => {
                         EditorInput::CreateNewImportScript
                     }
+                    import_panel::ImportPanelOutput::ReopenInAssistant(plan) => {
+                        EditorInput::ReopenImportScriptInAssistant(plan)
+                    }
                     import_panel::ImportPanelOutput::RunManagedScript { id, name } => {
                         EditorInput::RunManagedImportScript { id, name }
                     }
@@ -1690,7 +1696,23 @@ impl Component for EditorPanel {
             }
             EditorInput::CreateNewImportScript => {
                 let generation = self.bump_import_flow();
-                self.start_import_file_picker(&sender, root, ImportTarget::Assistant, generation);
+                self.start_import_file_picker(
+                    &sender,
+                    root,
+                    ImportTarget::Assistant { initial_plan: None },
+                    generation,
+                );
+            }
+            EditorInput::ReopenImportScriptInAssistant(plan) => {
+                let generation = self.bump_import_flow();
+                self.start_import_file_picker(
+                    &sender,
+                    root,
+                    ImportTarget::Assistant {
+                        initial_plan: Some(plan),
+                    },
+                    generation,
+                );
             }
             EditorInput::RunManagedImportScript { id, name } => {
                 let generation = self.bump_import_flow();
@@ -2158,10 +2180,14 @@ impl Component for EditorPanel {
                     return;
                 }
                 match target {
-                    ImportTarget::Assistant => {
+                    ImportTarget::Assistant { initial_plan } => {
                         self.import_assistant_window
                             .sender()
-                            .send(import_assistant::window::WindowInput::Show { path, payload })
+                            .send(import_assistant::window::WindowInput::Show {
+                                path,
+                                payload,
+                                initial_plan,
+                            })
                             .unwrap();
                     }
                     ImportTarget::ExistingScript => {
