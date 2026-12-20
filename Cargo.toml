@@ -51,6 +51,7 @@ pyo3 = "0.29"
 # features across the workspace, so a crate asking for `async-std` here would
 # hand every other crate a `zbus` with both runtimes turned on.
 rfd = { version = "0.15", default-features = false, features = [ "xdg-portal", "tokio" ] }
+sha2 = "0.10"
 
 # Unoptimized, building the model and moving it between processes is slow
 # enough to get in the way of testing. So the crates that do that work are

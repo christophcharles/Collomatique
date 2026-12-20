@@ -10,6 +10,7 @@ pub mod codegen;
 pub mod config_panel;
 pub mod input_picker;
 pub mod model;
+pub mod persistence;
 pub mod script_panel;
 pub mod sheet_params_dialog;
 pub mod step_list;

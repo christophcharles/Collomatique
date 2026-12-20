@@ -23,6 +23,7 @@ use super::model::{
     FullNameSplitMode, FunctionCall, ImportPlan, NamePart, PlanColId, PlanDiagnostic, ScalarType,
     Section, Step, ValueInput, ValueType, VarId, VariableStep,
 };
+use super::persistence;
 
 // ============================================================================
 // Public error type & entry point
@@ -95,7 +96,13 @@ pub fn generate_script(
     emit_helpers(&mut out, &features);
     emit_main(&mut out, plan, sheet, read_params, &var_types, &scope);
 
-    Ok(out)
+    let columns = plan
+        .export_columns(sheet)
+        .expect("validated plan guarantees every referenced column is exportable");
+    let script_with_plan = persistence::append_embedded_plan(&out, plan, columns)
+        .expect("validated plan guarantees JSON-serializable values");
+
+    Ok(script_with_plan)
 }
 
 // ============================================================================
@@ -5181,5 +5188,126 @@ mod tests {
             .expect_err("partially unresolved plan must block codegen");
         let CodegenError::InvalidPlan(diags) = err;
         assert!(diags.iter().any(|d| d.message.contains("« Nom »")));
+    }
+
+    #[test]
+    fn e2e_generated_script_embeds_valid_plan_and_executes_cleanly() {
+        let sheet = make_sheet(&[
+            Some("Prénom"),
+            Some("Nom"),
+            Some("E-mail"),
+            Some("Colonne ignorée"),
+        ]);
+        let mut plan = ImportPlan::new();
+        plan.column_ref_mode = ColumnRefMode::ByHeader;
+        plan.transaction_label = String::from("Importation des élèves (test embarqué)");
+        plan.sync_columns(&sheet);
+
+        let cols: Vec<_> = sheet.column_ids().collect();
+        let p_first = plan.ensure_sheet_col(cols[0]);
+        let p_last = plan.ensure_sheet_col(cols[1]);
+        let p_email = plan.ensure_sheet_col(cols[2]);
+
+        let v_student = plan.alloc_var_id();
+        plan.push_step(
+            Section::PerRow,
+            Step::Variable(VariableStep {
+                id: v_student,
+                name: Some(String::from("élève")),
+                base_type: BaseType::Entity(EntityType::Student),
+                fallbacks: vec![
+                    FunctionCall::LookupStudent {
+                        firstname: ValueInput::Column(p_first),
+                        surname: ValueInput::Column(p_last),
+                        case_sensitive: false,
+                    },
+                    FunctionCall::CreateStudent {
+                        firstname: ValueInput::Column(p_first),
+                        surname: ValueInput::Column(p_last),
+                    },
+                ],
+            }),
+        );
+        plan.push_step(
+            Section::PerRow,
+            Step::Action(ActionStep {
+                action: ActionCall::SetStudentEmail {
+                    student: ValueInput::Variable(v_student),
+                    email: ValueInput::Column(p_email),
+                },
+            }),
+        );
+
+        let read_params = csv_read_params(b';', true);
+        let script = generate_script(&plan, &sheet, &read_params)
+            .expect("valid plan should generate Python script with embedded plan");
+
+        // Embedded block must be present and extract cleanly with zero divergence.
+        assert!(script.contains(persistence::PLAN_BLOCK_START));
+        assert!(script.contains(persistence::PLAN_BLOCK_END));
+        assert!(!script.contains("Colonne ignorée"));
+
+        let persistence::EmbeddedPlanStatus::Valid(loaded) =
+            persistence::extract_embedded_plan(&script)
+        else {
+            panic!("generated script must contain a valid embedded plan");
+        };
+        assert!(!loaded.python_diverged);
+
+        // Rebinding on the same sheet and regenerating produces a byte-for-byte identical script.
+        let rebound = loaded.to_bound_plan(&sheet);
+        let regenerated = generate_script(&rebound, &sheet, &read_params)
+            .expect("rebound plan should regenerate cleanly");
+        assert_eq!(regenerated, script);
+
+        // Execute the generated script end-to-end in Python.
+        let tmp = TempDir::new("embedded_plan_e2e");
+        let csv_file = tmp.write_file(
+            "students.csv",
+            concat!(
+                "Prénom;Nom;E-mail;Colonne ignorée\n",
+                "Alice;Martin;alice@example.org;xyz\n",
+                "Bob;Durand;bob@example.org;abc\n",
+            )
+            .as_bytes(),
+        );
+        let args = vec![csv_file.to_string_lossy().into_owned()];
+        let run = run_script(&script, &args, Data::new());
+        assert!(
+            run.result.is_ok(),
+            "Python execution failed: {:?}\nScript:\n{script}\nStdout:\n{}",
+            run.result,
+            run.stdout
+        );
+
+        let data = run.data.get_inner_data();
+        let students: BTreeSet<(String, String, Option<String>)> = data
+            .params
+            .students
+            .student_map
+            .values()
+            .map(|s| {
+                (
+                    s.desc.firstname.clone(),
+                    s.desc.surname.clone(),
+                    s.desc.email.as_ref().map(|e| e.to_string()),
+                )
+            })
+            .collect();
+        assert_eq!(
+            students,
+            BTreeSet::from([
+                (
+                    "Alice".into(),
+                    "Martin".into(),
+                    Some("alice@example.org".into())
+                ),
+                (
+                    "Bob".into(),
+                    "Durand".into(),
+                    Some("bob@example.org".into())
+                ),
+            ])
+        );
     }
 }

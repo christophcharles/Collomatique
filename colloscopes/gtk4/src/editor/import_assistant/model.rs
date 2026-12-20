@@ -9,13 +9,14 @@ use std::collections::{BTreeMap, BTreeSet};
 use chrono::{NaiveDate, NaiveTime, Timelike};
 use collomatique_sheets::{ColId, HeaderLookupError, Sheet};
 use collomatique_time::Weekday;
+use serde::{Deserialize, Serialize};
 
 // ============================================================================
 // Closed type system
 // ============================================================================
 
 /// Scalar value types supported by the import assistant.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub enum ScalarType {
     Text,
     Int,
@@ -55,7 +56,7 @@ impl ScalarType {
 }
 
 /// Collomatique document entity types supported by the import assistant.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub enum EntityType {
     Student,
     Subject,
@@ -95,7 +96,7 @@ impl EntityType {
 }
 
 /// Closed set of base types (8 scalars + 8 Collomatique entities).
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub enum BaseType {
     Scalar(ScalarType),
     Entity(EntityType),
@@ -167,7 +168,7 @@ impl From<EntityType> for BaseType {
 
 /// The two value shapes in the import assistant: optional single value or flat
 /// list of non-`None` values (never `List<Option<T>>` or `List<List<T>>`).
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub enum ValueType {
     Option(BaseType),
     List(BaseType),
@@ -196,7 +197,7 @@ impl ValueType {
 // ============================================================================
 
 /// Stable identifier of a [`VariableStep`], monotonically allocated from 1.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
 pub struct VarId(u64);
 
 impl VarId {
@@ -211,7 +212,7 @@ impl VarId {
 
 /// Stable internal identifier of a column referenced by an [`ImportPlan`],
 /// monotonically allocated from 1.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
 pub struct PlanColId(u64);
 
 impl PlanColId {
@@ -226,7 +227,7 @@ impl PlanColId {
 }
 
 /// Portable column reference used for serialized plans and unresolved bindings.
-#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+#[derive(Clone, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub enum ColumnRef {
     /// Column referenced by its header text (e.g. `row["Élèves"]`).
     ByHeader(String),
@@ -244,7 +245,7 @@ pub enum LiveColumn {
 }
 
 /// Execution section of an [`ImportPlan`].
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub enum Section {
     /// Executed once before iterating over rows (no access to sheet columns).
     BeforeLoop,
@@ -253,7 +254,7 @@ pub enum Section {
 }
 
 /// How the generated Python script references columns of the input sheet.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub enum ColumnRefMode {
     /// Reference columns by their header text (e.g. `row["Élèves"]`).
     #[default]
@@ -263,7 +264,7 @@ pub enum ColumnRefMode {
 }
 
 /// A typed literal constant entered by the user.
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub enum ConstantValue {
     Text(String),
     Int(i64),
@@ -309,7 +310,7 @@ impl ConstantValue {
 }
 
 /// One input slot of a [`FunctionCall`] or [`ActionCall`].
-#[derive(Clone, Debug, Default, PartialEq)]
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 pub enum ValueInput {
     #[default]
     Unset,
@@ -362,7 +363,7 @@ pub struct ExpectedInputType {
 // ============================================================================
 
 /// Which part of a full name to extract.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub enum NamePart {
     Surname,
     Firstname,
@@ -373,7 +374,7 @@ impl NamePart {
 }
 
 /// Strategy used by [`FunctionCall::SplitFullName`].
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub enum FullNameSplitMode {
     /// Leading uppercase tokens form the surname (e.g. `"DUPONT DE LA TOUR Jean"`).
     UppercasePrefixSurname,
@@ -402,7 +403,7 @@ impl FullNameSplitMode {
 }
 
 /// Discriminant for the 21 supported function primitives.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub enum FunctionKind {
     Value,
     SplitFullName,
@@ -557,7 +558,8 @@ impl FunctionKind {
 }
 
 /// One function invocation in a [`VariableStep`]'s fallback chain.
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub enum FunctionCall {
     /// Direct value read/conversion (column cell, variable, or constant).
     Value {
@@ -903,7 +905,7 @@ impl FunctionCall {
 // ============================================================================
 
 /// Discriminant for the 19 supported Collomatique side-effect actions.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub enum ActionKind {
     // Student (4)
     SetStudentEmail,
@@ -999,7 +1001,8 @@ impl ActionKind {
 }
 
 /// One side-effect action modifying the Collomatique document.
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub enum ActionCall {
     // Student (4)
     SetStudentEmail {
@@ -1368,7 +1371,8 @@ impl ActionCall {
 
 /// A variable step (named, or anonymous when `name` is `None` for
 /// side-effect-only steps) with an ordered fallback chain of functions.
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct VariableStep {
     pub id: VarId,
     pub name: Option<String>,
@@ -1417,13 +1421,14 @@ impl VariableStep {
 }
 
 /// A side-effect action step.
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct ActionStep {
     pub action: ActionCall,
 }
 
 /// One ordered step in either section of an [`ImportPlan`].
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub enum Step {
     Variable(VariableStep),
     Action(ActionStep),
@@ -1477,15 +1482,22 @@ pub struct PlanDiagnostic {
     pub message: String,
 }
 
+fn default_next_id() -> u64 {
+    1
+}
+
 /// Complete configuration of an Import Assistant v2 script.
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct ImportPlan {
     pub column_ref_mode: ColumnRefMode,
     pub transaction_label: String,
     pub before_loop: Vec<Step>,
     pub per_row: Vec<Step>,
+    #[serde(skip)]
     columns: BTreeMap<PlanColId, LiveColumn>,
     next_var_id: u64,
+    #[serde(skip, default = "default_next_id")]
     next_col_id: u64,
 }
 
@@ -1584,6 +1596,34 @@ impl ImportPlan {
         }
     }
 
+    /// Ensures `next_var_id` and `next_col_id` are at least `1` and strictly
+    /// greater than every identifier already present in the plan.
+    pub(crate) fn ensure_next_id_invariants(&mut self) {
+        let mut next_var = self.next_var_id.max(1);
+        let mut next_col = self.next_col_id.max(1);
+        for step in self.before_loop.iter().chain(self.per_row.iter()) {
+            if let Step::Variable(var) = step
+                && var.id.get() >= next_var
+            {
+                next_var = var.id.get().saturating_add(1);
+            }
+            for (input, _) in step.inputs() {
+                if let ValueInput::Column(plan_col_id) = input
+                    && plan_col_id.get() >= next_col
+                {
+                    next_col = plan_col_id.get().saturating_add(1);
+                }
+            }
+        }
+        for plan_col_id in self.columns.keys() {
+            if plan_col_id.get() >= next_col {
+                next_col = plan_col_id.get().saturating_add(1);
+            }
+        }
+        self.next_var_id = next_var;
+        self.next_col_id = next_col;
+    }
+
     /// Replaces the live column table by binding each serialized
     /// `(PlanColId, ColumnRef)` pair against `sheet` (`Bound` when uniquely
     /// matched, `Unresolved` otherwise), advancing `next_col_id` past all seen
@@ -1595,14 +1635,10 @@ impl ImportPlan {
         sheet: &Sheet,
     ) {
         self.columns.clear();
-        for plan_col_id in self.referenced_col_ids() {
-            if plan_col_id.get() >= self.next_col_id {
-                self.next_col_id = plan_col_id.get() + 1;
-            }
-        }
+        self.ensure_next_id_invariants();
         for (plan_col_id, col_ref) in serialized {
             if plan_col_id.get() >= self.next_col_id {
-                self.next_col_id = plan_col_id.get() + 1;
+                self.next_col_id = plan_col_id.get().saturating_add(1);
             }
             let live = match &col_ref {
                 ColumnRef::ByHeader(header) => match sheet.column_with_header(header) {
@@ -1621,7 +1657,6 @@ impl ImportPlan {
 
     /// Collects all [`PlanColId`]s actually referenced anywhere in `before_loop`
     /// or `per_row`.
-    #[allow(dead_code)]
     pub fn referenced_col_ids(&self) -> BTreeSet<PlanColId> {
         let mut ids = BTreeSet::new();
         for section in [Section::BeforeLoop, Section::PerRow] {
@@ -1650,7 +1685,6 @@ impl ImportPlan {
     /// Returns `None` if any referenced column is unbound, absent from `sheet`,
     /// or (in [`ColumnRefMode::ByHeader`]) lacks a unique header. Guaranteed to
     /// return `Some` for any validated plan.
-    #[allow(dead_code)]
     pub fn export_columns(&self, sheet: &Sheet) -> Option<BTreeMap<PlanColId, ColumnRef>> {
         let mut exported = BTreeMap::new();
         for plan_col_id in self.referenced_col_ids() {
