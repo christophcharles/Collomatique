@@ -1280,4 +1280,46 @@ mod tests {
             EmbeddedPlanStatus::Incompatible(_)
         ));
     }
+
+    #[test]
+    fn all_builtin_scripts_have_valid_non_diverged_embedded_plans() {
+        let builtins = collomatique_settings::import_scripts::builtin_scripts();
+        assert!(
+            !builtins.is_empty(),
+            "expected at least one built-in import script in scripts/builtin/"
+        );
+        for script in builtins {
+            assert!(
+                !script.name.trim().is_empty(),
+                "built-in script `{}` has an empty display name",
+                script.id
+            );
+            assert_ne!(
+                script.name, script.id,
+                "built-in script `{}` is missing a `# name: ...` header directive",
+                script.id
+            );
+            match extract_embedded_plan(script.content) {
+                EmbeddedPlanStatus::Valid(loaded) => {
+                    assert!(
+                        !loaded.python_diverged,
+                        "built-in script `{}` has a diverged SHA-256 fingerprint",
+                        script.id
+                    );
+                }
+                EmbeddedPlanStatus::None => {
+                    panic!(
+                        "built-in script `{}` has no embedded Collomatique import plan",
+                        script.id
+                    );
+                }
+                EmbeddedPlanStatus::Incompatible(err) => {
+                    panic!(
+                        "built-in script `{}` has an incompatible embedded plan: {err}",
+                        script.id
+                    );
+                }
+            }
+        }
+    }
 }

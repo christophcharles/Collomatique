@@ -6614,4 +6614,64 @@ mod tests {
         assert_eq!(lines[0], "#!/usr/bin/env python3");
         assert_eq!(lines[1], "# name: Import Pronote Web");
     }
+
+    #[test]
+    fn e2e_builtin_import_pronote_web_script() {
+        let builtin = collomatique_settings::import_scripts::builtin_scripts()
+            .iter()
+            .find(|s| s.id == "import_pronote_web")
+            .expect("import_pronote_web built-in script must be embedded");
+        assert_eq!(builtin.name, "Import Pronote Web");
+
+        let tmp = TempDir::new("builtin_pronote_web");
+
+        // 1. Full CSV with 3 options + email (case-insensitive re-run too).
+        let full_csv = tmp.write_file(
+            "pronote_full.csv",
+            "Élèves;Adresse E-mail;Option 1;Option 2;Option 3\n\
+             DUPONT Jean;jean.dupont@example.com;Maths;Physique;Anglais\n\
+             MARTIN Alice;;Maths;Informatique;\n"
+                .as_bytes(),
+        );
+        let run1 = run_script(
+            builtin.content,
+            &[full_csv.to_string_lossy().into_owned()],
+            Data::new(),
+        );
+        assert!(run1.result.is_ok(), "run1 failed: {:?}", run1.result);
+        let d1 = run1.data.get_inner_data();
+        assert_eq!(d1.params.periods.period_count(), 1);
+        assert_eq!(d1.params.students.student_map.len(), 2);
+        assert_eq!(d1.params.subjects.ordered_subject_list.len(), 4);
+        assert!(
+            d1.params
+                .students
+                .student_map
+                .values()
+                .any(|s| s.desc.surname == "DUPONT"
+                    && s.desc.firstname == "Jean"
+                    && s.desc.email.as_ref().map(|e| e.as_str())
+                        == Some("jean.dupont@example.com"))
+        );
+
+        // 2. Partial CSV without Option 3 or Adresse E-mail, with different casing for existing student/subject.
+        let partial_csv = tmp.write_file(
+            "pronote_partial.csv",
+            "Élèves;Option 1;Option 2\n\
+             DUPONT jean;maths;Chimie\n"
+                .as_bytes(),
+        );
+        let run2 = run_script(
+            builtin.content,
+            &[partial_csv.to_string_lossy().into_owned()],
+            run1.data.clone(),
+        );
+        assert!(run2.result.is_ok(), "run2 failed: {:?}", run2.result);
+        let d2 = run2.data.get_inner_data();
+        // Existing student "DUPONT Jean" and subject "Maths" matched case-insensitively (no duplicates);
+        // only "Chimie" is newly added.
+        assert_eq!(d2.params.periods.period_count(), 1);
+        assert_eq!(d2.params.students.student_map.len(), 2);
+        assert_eq!(d2.params.subjects.ordered_subject_list.len(), 5);
+    }
 }
