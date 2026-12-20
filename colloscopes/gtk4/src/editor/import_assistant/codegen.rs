@@ -607,6 +607,11 @@ fn col_read_expr(
 
 fn emit_header_and_imports(out: &mut String, tx_label: &str, features: &UsedFeatures) {
     out.push_str("#!/usr/bin/env python3\n");
+    let display_name = sanitize_comment(tx_label);
+    let display_name = display_name.trim();
+    if !display_name.is_empty() {
+        let _ = writeln!(out, "# name: {display_name}");
+    }
     let _ = writeln!(
         out,
         "\"\"\"Script d'importation Collomatique — {}.\"\"\"",
@@ -6596,5 +6601,17 @@ mod tests {
             run_ok.data.get_inner_data().params.periods.period_count(),
             1
         );
+    }
+
+    #[test]
+    fn emits_name_header_directive_for_builtin_discovery() {
+        let sheet = make_sheet(&[Some("Élèves")]);
+        let mut plan = ImportPlan::new();
+        plan.transaction_label = String::from("Import Pronote Web");
+        let script =
+            generate_script(&plan, &sheet, &csv_read_params(b';', true)).expect("script generates");
+        let lines: Vec<&str> = script.lines().collect();
+        assert_eq!(lines[0], "#!/usr/bin/env python3");
+        assert_eq!(lines[1], "# name: Import Pronote Web");
     }
 }
