@@ -1222,18 +1222,15 @@ impl Component for Colloscope {
                 // the choke point below relaunches from the current data.
                 // Otherwise attach the verification only if the problem is still
                 // the one it was computed against and the colloscope still matches.
-                if let Some(ilp_repr) = repr {
-                    if ilp_repr.colloscope == self.colloscope {
-                        if let Some(ComputationArtifact::Built {
-                            ilp_problem,
-                            ilp_repr: slot,
-                        }) = &mut self.computation_artifact
-                        {
-                            if ilp_problem.env == self.params {
-                                *slot = Some(ilp_repr);
-                            }
-                        }
-                    }
+                if let Some(ilp_repr) = repr
+                    && ilp_repr.colloscope == self.colloscope
+                    && let Some(ComputationArtifact::Built {
+                        ilp_problem,
+                        ilp_repr: slot,
+                    }) = &mut self.computation_artifact
+                    && ilp_problem.env == self.params
+                {
+                    *slot = Some(ilp_repr);
                 }
             }
         }

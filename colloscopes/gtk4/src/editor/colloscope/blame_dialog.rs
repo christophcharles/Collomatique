@@ -56,24 +56,15 @@ pub enum DialogInput {
 
 impl Dialog {
     fn is_debouncing(&self) -> bool {
-        match &self.warnings {
-            ComputationState::Debouncing => true,
-            _ => false,
-        }
+        matches!(&self.warnings, ComputationState::Debouncing)
     }
 
     fn is_constructing_constraints(&self) -> bool {
-        match &self.warnings {
-            ComputationState::ComputingConstraints => true,
-            _ => false,
-        }
+        matches!(&self.warnings, ComputationState::ComputingConstraints)
     }
 
     fn is_rebuilding_warnings(&self) -> bool {
-        match &self.warnings {
-            ComputationState::RecomputingWarnings => true,
-            _ => false,
-        }
+        matches!(&self.warnings, ComputationState::RecomputingWarnings)
     }
 }
 

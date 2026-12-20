@@ -1487,9 +1487,9 @@ impl Component for EditorPanel {
                         parent,
                         match default_path {
                             Some(path) => tools::open_save::DefaultSaveFile::ExistingFile(path),
-                            None => tools::open_save::DefaultSaveFile::SuggestedName(
-                                format!("{DEFAULT_FILE_STEM}.collomatique").into(),
-                            ),
+                            None => tools::open_save::DefaultSaveFile::SuggestedName(format!(
+                                "{DEFAULT_FILE_STEM}.collomatique"
+                            )),
                         },
                     )
                     .await
@@ -1941,9 +1941,9 @@ impl Component for EditorPanel {
                         mps_path.set_extension("mps");
                         tools::open_save::DefaultSaveFile::ExistingFile(mps_path)
                     }
-                    None => tools::open_save::DefaultSaveFile::SuggestedName(
-                        format!("{DEFAULT_FILE_STEM}.mps").into(),
-                    ),
+                    None => tools::open_save::DefaultSaveFile::SuggestedName(format!(
+                        "{DEFAULT_FILE_STEM}.mps"
+                    )),
                 };
                 let inner_data = self.data.get_data().get_inner_data();
                 self.advanced_tools

@@ -280,15 +280,11 @@ impl SimpleComponent for Dialog {
                 self.weeks[week_num] = new_status;
             }
             DialogInput::AllWeeksClicked => {
-                for status in &mut self.weeks {
-                    *status = true;
-                }
+                self.weeks.fill(true);
                 self.update_factory();
             }
             DialogInput::NoWeeksClicked => {
-                for status in &mut self.weeks {
-                    *status = false;
-                }
+                self.weeks.fill(false);
                 self.update_factory();
             }
             DialogInput::EvenCalendarWeeksClicked => {

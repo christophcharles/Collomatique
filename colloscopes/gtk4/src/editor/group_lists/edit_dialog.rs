@@ -554,13 +554,9 @@ impl Dialog {
                     .collect();
                 self.available_students = self
                     .filtered_students
-                    .iter()
-                    .filter_map(|(id, _student)| {
-                        if selected_students.contains(id) {
-                            return None;
-                        }
-                        Some(*id)
-                    })
+                    .keys()
+                    .filter(|id| !selected_students.contains(*id))
+                    .copied()
                     .collect();
                 // Use data from prefilled groups (should match group_names.len())
                 self.group_data = groups
@@ -631,13 +627,9 @@ impl Dialog {
             .collect();
         self.available_students = self
             .filtered_students
-            .iter()
-            .filter_map(|(id, _student)| {
-                if selected_students.contains(id) {
-                    return None;
-                }
-                Some(*id)
-            })
+            .keys()
+            .filter(|id| !selected_students.contains(*id))
+            .copied()
             .collect();
 
         let mut students_so_far = BTreeSet::new();

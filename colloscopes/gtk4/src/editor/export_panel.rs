@@ -750,9 +750,10 @@ impl Component for ExportPanel {
                         xlsx_path.set_extension("xlsx");
                         tools::open_save::DefaultSaveFile::ExistingFile(xlsx_path)
                     }
-                    None => tools::open_save::DefaultSaveFile::SuggestedName(
-                        format!("{}.xlsx", super::DEFAULT_FILE_STEM).into(),
-                    ),
+                    None => tools::open_save::DefaultSaveFile::SuggestedName(format!(
+                        "{}.xlsx",
+                        super::DEFAULT_FILE_STEM
+                    )),
                 };
                 let parent = tools::open_save::ParentWindowHandle::from_widget(root);
                 sender.oneshot_command(async move {
