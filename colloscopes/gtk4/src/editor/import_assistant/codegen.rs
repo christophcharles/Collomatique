@@ -4726,8 +4726,9 @@ mod tests {
             "Prénom-Nom\nAlice-Martin\nBob-Durand\n".as_bytes(),
         );
 
-        let cli_args = csv_params.to_cli_args(Path::new("-eleves.csv"));
+        let cli_args = csv_params.to_cli_args(Path::new("-eleves.csv"), true);
         assert!(cli_args.contains(&String::from("--delimiter=-")));
+        assert!(cli_args.contains(&String::from("--verbose")));
         assert!(cli_args.ends_with(&[String::from("--"), String::from("-eleves.csv")]));
 
         let outcome = run_script_in_dir(&csv_script, &cli_args, Data::new(), Some(tmp.path()));
@@ -4735,6 +4736,11 @@ mod tests {
             outcome.result.is_ok(),
             "generated script failed with hyphen delimiter and hyphen filename: {:?}\nstdout:\n{}",
             outcome.result,
+            outcome.stdout,
+        );
+        assert!(
+            outcome.stdout.contains("Importation terminée"),
+            "expected verbose output from GUI CLI args, got:\n{}",
             outcome.stdout,
         );
         assert_eq!(outcome.save_count, 1);
@@ -4774,7 +4780,7 @@ mod tests {
         )
         .expect("copy eleves.xlsx fixture");
 
-        let calc_args = calc_params.to_cli_args(Path::new("-classeur.xlsx"));
+        let calc_args = calc_params.to_cli_args(Path::new("-classeur.xlsx"), true);
         let calc_outcome =
             run_script_in_dir(&calc_script, &calc_args, Data::new(), Some(tmp.path()));
         let err_msg = calc_outcome

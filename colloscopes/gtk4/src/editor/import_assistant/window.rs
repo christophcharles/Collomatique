@@ -523,7 +523,7 @@ impl SimpleComponent for Window {
                 match codegen::generate_script(&plan, sheet, read_params) {
                     Ok(script) => {
                         self.codegen_error = None;
-                        let args = read_params.to_cli_args(path);
+                        let args = read_params.to_cli_args(path, true);
                         let trimmed = plan.transaction_label.trim();
                         let script_name = if trimmed.is_empty() {
                             String::from("Import")

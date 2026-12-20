@@ -71,8 +71,9 @@ impl SheetReadParams {
     /// Option values beginning with `'-'` are emitted in `--opt=value` form so
     /// Python's `argparse` never misinterprets them as flags (e.g. `--delimiter=-`
     /// or `--sheet=-v`). Likewise, a `file_path` beginning with `'-'` is placed
-    /// after `"--"` once all options have been emitted.
-    pub fn to_cli_args(&self, file_path: &Path) -> Vec<String> {
+    /// after `"--"` once all options (including optional `--verbose`) have been
+    /// emitted.
+    pub fn to_cli_args(&self, file_path: &Path, verbose: bool) -> Vec<String> {
         let file_str = file_path.to_string_lossy().into_owned();
         let mut trailing_file = None;
 
@@ -104,6 +105,9 @@ impl SheetReadParams {
         }
         if let Some(rows) = &self.row_selection {
             push_cli_option(&mut args, "--rows", rows);
+        }
+        if verbose {
+            args.push(String::from("--verbose"));
         }
 
         if let Some(file_str) = trailing_file {
@@ -1022,7 +1026,7 @@ mod tests {
             row_selection: None,
         };
         assert_eq!(
-            params.to_cli_args(Path::new("/tmp/élèves.csv")),
+            params.to_cli_args(Path::new("/tmp/élèves.csv"), false),
             vec![
                 "/tmp/élèves.csv",
                 "--encoding",
@@ -1031,6 +1035,19 @@ mod tests {
                 ";",
                 "--header-row",
                 "1",
+            ]
+        );
+        assert_eq!(
+            params.to_cli_args(Path::new("/tmp/élèves.csv"), true),
+            vec![
+                "/tmp/élèves.csv",
+                "--encoding",
+                "UTF-8",
+                "--delimiter",
+                ";",
+                "--header-row",
+                "1",
+                "--verbose",
             ]
         );
     }
@@ -1046,7 +1063,7 @@ mod tests {
             row_selection: None,
         };
         assert_eq!(
-            params.to_cli_args(Path::new("data.tsv")),
+            params.to_cli_args(Path::new("data.tsv"), false),
             vec![
                 "data.tsv",
                 "--encoding",
@@ -1069,7 +1086,7 @@ mod tests {
             row_selection: Some(String::from("2-10,15")),
         };
         assert_eq!(
-            params.to_cli_args(Path::new("export.csv")),
+            params.to_cli_args(Path::new("export.csv"), false),
             vec![
                 "export.csv",
                 "--encoding",
@@ -1094,7 +1111,7 @@ mod tests {
             row_selection: None,
         };
         assert_eq!(
-            params.to_cli_args(Path::new("/tmp/liste.xlsx")),
+            params.to_cli_args(Path::new("/tmp/liste.xlsx"), false),
             vec![
                 "/tmp/liste.xlsx",
                 "--sheet",
@@ -1115,7 +1132,7 @@ mod tests {
             row_selection: Some(String::from("3-8")),
         };
         assert_eq!(
-            params.to_cli_args(Path::new("classeur.ods")),
+            params.to_cli_args(Path::new("classeur.ods"), false),
             vec![
                 "classeur.ods",
                 "--sheet",
@@ -1138,7 +1155,7 @@ mod tests {
                 row_selection: None,
             };
             assert_eq!(
-                params.to_cli_args(Path::new("notes.xlsx")),
+                params.to_cli_args(Path::new("notes.xlsx"), false),
                 vec![
                     "notes.xlsx".to_owned(),
                     format!("--sheet={sheet_name}"),
@@ -1160,7 +1177,7 @@ mod tests {
             row_selection: None,
         };
         assert_eq!(
-            params.to_cli_args(Path::new("eleves.csv")),
+            params.to_cli_args(Path::new("eleves.csv"), false),
             vec![
                 "eleves.csv",
                 "--encoding",
@@ -1183,7 +1200,7 @@ mod tests {
             row_selection: Some(String::from("2-5")),
         };
         assert_eq!(
-            csv_params.to_cli_args(Path::new("-eleves.csv")),
+            csv_params.to_cli_args(Path::new("-eleves.csv"), false),
             vec![
                 "--encoding",
                 "UTF-8",
@@ -1192,6 +1209,21 @@ mod tests {
                 "1",
                 "--rows",
                 "2-5",
+                "--",
+                "-eleves.csv",
+            ]
+        );
+        assert_eq!(
+            csv_params.to_cli_args(Path::new("-eleves.csv"), true),
+            vec![
+                "--encoding",
+                "UTF-8",
+                "--delimiter=-",
+                "--header-row",
+                "1",
+                "--rows",
+                "2-5",
+                "--verbose",
                 "--",
                 "-eleves.csv",
             ]
@@ -1205,8 +1237,12 @@ mod tests {
             row_selection: None,
         };
         assert_eq!(
-            calc_params.to_cli_args(Path::new("-v")),
+            calc_params.to_cli_args(Path::new("-v"), false),
             vec!["--sheet=-v", "--no-header", "--", "-v"]
+        );
+        assert_eq!(
+            calc_params.to_cli_args(Path::new("-v"), true),
+            vec!["--sheet=-v", "--no-header", "--verbose", "--", "-v"]
         );
     }
 }

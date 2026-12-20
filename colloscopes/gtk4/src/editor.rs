@@ -1778,7 +1778,7 @@ impl Component for EditorPanel {
                 });
             }
             EditorInput::ImportSheetParamsAccepted { path, params } => {
-                let args = params.to_cli_args(&path);
+                let args = params.to_cli_args(&path, true);
                 let Some(pending) = self.pending_import_script.take() else {
                     return;
                 };
