@@ -62,7 +62,7 @@ Document de travail listant les points structurels, ergonomiques et fonctionnels
 - **Résultat non nommé (effets de bord uniquement) :**
   - Introduire `FunctionCall::has_side_effect(&self) -> bool` (vrai uniquement pour les fonctions `Create*`) et rendre `VariableStep.name` optionnel (`Option<String>`).
   - Proposer une case à cocher *« Ne pas stocker le résultat dans une variable (effets de bord uniquement) »*, décochée par défaut :
-    - **grisée** avec tooltip explicatif tant qu'aucune fonction de la chaîne n'a d'effet de bord ;
+    - **grisée** avec tooltip explicatif tant qu'aucune fonction de la chaîne n'a d'effet de bord **ou** tant qu'un nom de variable est saisi (il faut effacer le nom avant de pouvoir cocher la case) ;
     - décochée automatiquement si l'utilisateur retire la dernière fonction à effet de bord ;
     - lorsque cochée, le champ Nom est désactivé et l'étape n'expose aucune variable en portée (émise avec une variable temporaire dans `codegen.rs`).
 

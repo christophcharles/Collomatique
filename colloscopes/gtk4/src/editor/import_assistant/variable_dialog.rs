@@ -123,10 +123,20 @@ fn describe_variable_semantics(
     }
 }
 
+/// Returns whether the anonymous (side-effect-only) checkbox should be
+/// interactive given the current name, checked state, and fallback chain.
+///
+/// The checkbox can only be checked when the name is empty and at least one
+/// fallback has a side effect; once checked, it always remains interactive so
+/// the user can uncheck it.
+fn can_toggle_anonymous(name: &str, anonymous: bool, fallbacks: &[FunctionCall]) -> bool {
+    anonymous || (name.trim().is_empty() && fallbacks.iter().any(|f| f.has_side_effect()))
+}
+
 /// Returns whether the anonymous (side-effect-only) checkbox should remain
-/// checked given the current fallback chain.
-fn should_keep_anonymous(anonymous: bool, fallbacks: &[FunctionCall]) -> bool {
-    anonymous && fallbacks.iter().any(|f| f.has_side_effect())
+/// checked given the current name and fallback chain.
+fn should_keep_anonymous(name: &str, anonymous: bool, fallbacks: &[FunctionCall]) -> bool {
+    anonymous && name.trim().is_empty() && fallbacks.iter().any(|f| f.has_side_effect())
 }
 
 /// Explains why the "Valider" button is disabled, or returns `None` when the
@@ -1564,15 +1574,21 @@ impl VariableDialog {
         self.fallbacks.iter().any(|f| f.has_side_effect())
     }
 
+    fn can_toggle_anonymous(&self) -> bool {
+        can_toggle_anonymous(&self.name, self.anonymous, &self.fallbacks)
+    }
+
     fn enforce_anonymous_invariant(&mut self) {
-        self.anonymous = should_keep_anonymous(self.anonymous, &self.fallbacks);
+        self.anonymous = should_keep_anonymous(&self.name, self.anonymous, &self.fallbacks);
     }
 
     fn anonymous_checkbox_tooltip(&self) -> &'static str {
-        if self.has_side_effect() {
-            "Exécute la chaîne pour ses effets de bord (création d'entités) sans créer de variable."
-        } else {
+        if !self.has_side_effect() {
             "Impossible d'ignorer le résultat : aucune fonction de la chaîne ne modifie le document."
+        } else if !self.anonymous && !self.name.trim().is_empty() {
+            "Effacez le nom de la variable pour pouvoir ignorer le résultat."
+        } else {
+            "Exécute la chaîne pour ses effets de bord (création d'entités) sans créer de variable."
         }
     }
 
@@ -1781,7 +1797,7 @@ impl SimpleComponent for VariableDialog {
                                 "Ne pas stocker le résultat dans une variable (effets de bord uniquement)",
                             ),
                             #[watch]
-                            set_sensitive: model.has_side_effect() || model.anonymous,
+                            set_sensitive: model.can_toggle_anonymous(),
                             #[track(model.anonymous != anonymous_check.is_active())]
                             #[block_signal(anonymous_toggled)]
                             set_active: model.anonymous,
@@ -1974,7 +1990,7 @@ impl SimpleComponent for VariableDialog {
                 self.name = name;
             }
             VariableDialogInput::AnonymousToggled(active) => {
-                self.anonymous = should_keep_anonymous(active, &self.fallbacks);
+                self.anonymous = should_keep_anonymous(&self.name, active, &self.fallbacks);
             }
             VariableDialogInput::BaseTypeSelected(idx) => {
                 let Some(&new_type) = BaseType::ALL.get(idx as usize) else {
@@ -2325,7 +2341,7 @@ mod tests {
     }
 
     #[test]
-    fn should_keep_anonymous_resets_when_side_effect_removed() {
+    fn anonymous_checkbox_requires_empty_name_and_side_effect() {
         let lookup = FunctionCall::LookupPeriod {
             rank: ValueInput::Constant(ConstantValue::Int(1)),
         };
@@ -2333,12 +2349,46 @@ mod tests {
             week_count: ValueInput::Constant(ConstantValue::Int(10)),
         };
 
+        // Can check only when name is empty (or whitespace) and a Create* is present.
+        assert!(can_toggle_anonymous(
+            "",
+            false,
+            &[lookup.clone(), create.clone()]
+        ));
+        assert!(can_toggle_anonymous(
+            "   ",
+            false,
+            std::slice::from_ref(&create)
+        ));
+        assert!(!can_toggle_anonymous(
+            "p1",
+            false,
+            &[lookup.clone(), create.clone()]
+        ));
+        assert!(!can_toggle_anonymous(
+            "",
+            false,
+            std::slice::from_ref(&lookup)
+        ));
+        // Already checked stays interactive so the user can always uncheck it.
+        assert!(can_toggle_anonymous(
+            "",
+            true,
+            std::slice::from_ref(&lookup)
+        ));
+
         assert!(should_keep_anonymous(
+            "",
             true,
             &[lookup.clone(), create.clone()]
         ));
-        assert!(!should_keep_anonymous(true, &[lookup]));
-        assert!(!should_keep_anonymous(false, &[create]));
-        assert!(!should_keep_anonymous(true, &[]));
+        assert!(!should_keep_anonymous(
+            "p1",
+            true,
+            &[lookup.clone(), create.clone()]
+        ));
+        assert!(!should_keep_anonymous("", true, &[lookup]));
+        assert!(!should_keep_anonymous("", false, &[create]));
+        assert!(!should_keep_anonymous("", true, &[]));
     }
 }
