@@ -19,7 +19,7 @@ use crate::widgets::sheet_params::{SheetReadParams, SheetSourceParams};
 
 use super::catalog;
 use super::model::{
-    ActionCall, BaseType, ColumnRef, ConstantValue, DiagnosticSeverity, EntityType,
+    ActionCall, BaseType, ColumnRef, ConstantValue, DiagnosticSeverity, EntityType, ExpandedPlan,
     FullNameSplitMode, FunctionCall, ImportPlan, NamePart, PlanColId, PlanDiagnostic, ScalarType,
     Section, Step, ValueInput, ValueType, VarId, VariableStep,
 };
@@ -76,10 +76,13 @@ pub fn generate_script(
         return Err(CodegenError::InvalidPlan(errors));
     }
 
-    let var_types = plan.infer_var_types();
-    let scope = IdentifierScope::from_plan(plan);
-    let col_usages = ColumnUsagePlan::analyze(plan, sheet);
-    let features = UsedFeatures::scan(plan, sheet, &var_types, &col_usages);
+    let expanded = plan.expand_with_mapping();
+    let elem_plan = &expanded.plan;
+
+    let var_types = elem_plan.infer_var_types();
+    let scope = IdentifierScope::from_plan(elem_plan);
+    let col_usages = ColumnUsagePlan::analyze(plan, &expanded, sheet);
+    let features = UsedFeatures::scan(elem_plan, sheet, &var_types, &col_usages);
 
     let tx_label = {
         let trimmed = plan.transaction_label.trim();
@@ -97,7 +100,7 @@ pub fn generate_script(
     emit_helpers(&mut out, &features);
     emit_main(
         &mut out,
-        plan,
+        elem_plan,
         sheet,
         read_params,
         &var_types,
@@ -352,18 +355,27 @@ fn step_requirement_label(step: &Step) -> String {
             }
         },
         Step::Action(act) => sanitize_comment(catalog::action_meta(act.action.kind()).label),
+        Step::Macro(m) => {
+            if m.name.trim().is_empty() {
+                format!("var#{}", m.id.get())
+            } else {
+                sanitize_comment(m.name.trim())
+            }
+        }
     }
 }
 
 impl ColumnUsagePlan {
-    fn analyze(plan: &ImportPlan, sheet: &Sheet) -> Self {
+    fn analyze(original: &ImportPlan, expanded: &ExpandedPlan, sheet: &Sheet) -> Self {
         let mut usages: Vec<ColumnUsage> = Vec::new();
         for section in [Section::BeforeLoop, Section::PerRow] {
-            for step in plan.section(section) {
-                let step_label = step_requirement_label(step);
+            for (exp_idx, step) in expanded.plan.section(section).iter().enumerate() {
+                let orig_step = &original.section(section)[expanded.origin(section, exp_idx)];
+                let step_label = step_requirement_label(orig_step);
                 for (input, _) in step.inputs() {
                     if let ValueInput::Column { id, required } = input {
-                        let col_ref = plan
+                        let col_ref = expanded
+                            .plan
                             .resolve_col_ref_for_codegen(*id, sheet)
                             .expect("validated plan guarantees column resolves for codegen");
                         let entry = match usages.iter_mut().find(|u| u.col_ref == col_ref) {
@@ -475,6 +487,9 @@ impl UsedFeatures {
                     }
                     Step::Action(act) => {
                         used.record_action(&act.action);
+                    }
+                    Step::Macro(_) => {
+                        unreachable!("macros must be expanded before feature scanning")
                     }
                 }
             }
@@ -1672,6 +1687,7 @@ impl<'a> EmitContext<'a> {
         match step {
             Step::Variable(var) => self.emit_variable_step(out, section, step, var, indent),
             Step::Action(act) => self.emit_action_step(out, step, &act.action, indent),
+            Step::Macro(_) => unreachable!("macros must be expanded before code generation"),
         }
     }
 
@@ -6071,5 +6087,536 @@ mod tests {
                 .len(),
             1
         );
+    }
+
+    // ------------------------------------------------------------------------
+    // Internal macros E2E tests (Chantier 4.2)
+    // ------------------------------------------------------------------------
+
+    #[test]
+    fn e2e_pronote_web_macro_plan_idempotent_embedded_intact_and_matches_unfolded() {
+        use super::super::model::{LookupOrCreateTarget, MacroKind, MacroStep, PersonNameInput};
+
+        // Template sheet has 4 columns including "Option 3", which will be absent from the CSV!
+        let template_sheet = make_sheet(&[
+            Some("Élèves"),
+            Some("Option 1"),
+            Some("Option 2"),
+            Some("Option 3"),
+        ]);
+
+        let mut plan = ImportPlan::new();
+        plan.column_ref_mode = ColumnRefMode::ByHeader;
+        plan.transaction_label = String::from("Importation Pronote Web");
+        plan.sync_columns(&template_sheet);
+
+        let p_eleves = plan.ensure_sheet_col(ColId::new(0));
+        let p_opt1 = plan.ensure_sheet_col(ColId::new(1));
+        let p_opt2 = plan.ensure_sheet_col(ColId::new(2));
+        let p_opt3 = plan.ensure_sheet_col(ColId::new(3));
+
+        // BeforeLoop: EnsurePeriods (10 weeks)
+        let v_periods = plan.alloc_var_id();
+        plan.push_step(
+            Section::BeforeLoop,
+            Step::Macro(MacroStep {
+                id: v_periods,
+                name: String::from("periodes"),
+                kind: MacroKind::EnsurePeriods { week_count: 10 },
+            }),
+        );
+
+        // PerRow[0]: LookupOrCreate Student (FullName, required column)
+        let v_student = plan.alloc_var_id();
+        plan.push_step(
+            Section::PerRow,
+            Step::Macro(MacroStep {
+                id: v_student,
+                name: String::from("eleve"),
+                kind: MacroKind::LookupOrCreate {
+                    target: LookupOrCreateTarget::Student {
+                        name_input: PersonNameInput::FullName {
+                            input: ValueInput::required_column(p_eleves),
+                            mode: FullNameSplitMode::UppercasePrefixSurname,
+                            separator: String::from(","),
+                        },
+                        case_sensitive: false,
+                    },
+                },
+            }),
+        );
+
+        // PerRow[1]: CombineToList of Option 1, Option 2, Option 3 (all optional)
+        let v_opts = plan.alloc_var_id();
+        plan.push_step(
+            Section::PerRow,
+            Step::Variable(VariableStep {
+                id: v_opts,
+                name: Some(String::from("noms_matieres")),
+                base_type: BaseType::Scalar(ScalarType::Text),
+                fallbacks: vec![FunctionCall::CombineToList {
+                    base_type: BaseType::Scalar(ScalarType::Text),
+                    items: vec![
+                        ValueInput::column(p_opt1),
+                        ValueInput::column(p_opt2),
+                        ValueInput::column(p_opt3),
+                    ],
+                }],
+            }),
+        );
+
+        // PerRow[2]: LookupOrCreate Subject (Cartesian over noms_matieres -> [Matière])
+        let v_subjects = plan.alloc_var_id();
+        plan.push_step(
+            Section::PerRow,
+            Step::Macro(MacroStep {
+                id: v_subjects,
+                name: String::from("matieres"),
+                kind: MacroKind::LookupOrCreate {
+                    target: LookupOrCreateTarget::Subject {
+                        name: ValueInput::Variable(v_opts),
+                        case_sensitive: false,
+                        with_interrogation: true,
+                    },
+                },
+            }),
+        );
+
+        // PerRow[3]: AssignStudentToSubject
+        plan.push_step(
+            Section::PerRow,
+            Step::Action(ActionStep {
+                action: ActionCall::AssignStudentToSubject {
+                    student: ValueInput::Variable(v_student),
+                    subject: ValueInput::Variable(v_subjects),
+                    period: ValueInput::Variable(v_periods),
+                    assigned: ValueInput::Constant(ConstantValue::Bool(true)),
+                },
+            }),
+        );
+
+        let read_params = csv_read_params(b';', true);
+        let macro_script = generate_script(&plan, &template_sheet, &read_params)
+            .expect("macro plan should generate cleanly");
+
+        // Required column attribution uses the original macro name (`eleve`), not internal helpers.
+        assert!(
+            macro_script.contains("# Exigée par : eleve\n"),
+            "expected clean macro name in required column comment:\n{macro_script}"
+        );
+        assert!(!macro_script.contains("# Exigée par : eleve_prenom"));
+
+        // Embedded JSON preserves the ORIGINAL unexpanded Step::Macro steps!
+        let persistence::EmbeddedPlanStatus::Valid(loaded) =
+            persistence::extract_embedded_plan(&macro_script)
+        else {
+            panic!("expected valid embedded macro plan");
+        };
+        assert!(!loaded.python_diverged);
+        assert_eq!(loaded.serialized.plan.before_loop, plan.before_loop);
+        assert_eq!(loaded.serialized.plan.per_row, plan.per_row);
+        assert!(matches!(
+            loaded.serialized.plan.before_loop[0],
+            Step::Macro(_)
+        ));
+        assert!(matches!(loaded.serialized.plan.per_row[0], Step::Macro(_)));
+        assert!(matches!(loaded.serialized.plan.per_row[2], Step::Macro(_)));
+
+        // Run against a real CSV missing "Option 3".
+        let tmp = TempDir::new("pronote_macros");
+        let csv_file = tmp.write_file(
+            "pronote.csv",
+            concat!(
+                "Élèves;Option 1;Option 2\n",
+                "DUPONT Alice;Maths;Anglais\n",
+                "DE LA TOUR Bob;Maths;Allemand\n",
+                "MARTIN Chloé;Anglais;\n",
+            )
+            .as_bytes(),
+        );
+        let args = vec![csv_file.to_string_lossy().into_owned()];
+
+        let run1 = run_script(&macro_script, &args, Data::new());
+        assert!(
+            run1.result.is_ok(),
+            "run 1 failed: {:?}\nScript:\n{macro_script}\nStdout:\n{}",
+            run1.result,
+            run1.stdout
+        );
+        assert_eq!(run1.save_count, 1);
+        assert_eq!(
+            run1.stdout
+                .lines()
+                .filter(|l| l.contains("Avertissement"))
+                .count(),
+            1,
+            "expected 1 warning for missing Option 3, got:\n{}",
+            run1.stdout
+        );
+
+        let d1 = run1.data.get_inner_data();
+        assert_eq!(d1.params.periods.period_count(), 1);
+        let p1 = d1.params.periods.period_ids().next().unwrap();
+        assert_eq!(d1.params.weeks.weeks_for_period(p1).unwrap().count(), 10);
+        let students: BTreeSet<(String, String)> = d1
+            .params
+            .students
+            .student_map
+            .values()
+            .map(|s| (s.desc.firstname.clone(), s.desc.surname.clone()))
+            .collect();
+        assert_eq!(
+            students,
+            BTreeSet::from([
+                ("Alice".into(), "DUPONT".into()),
+                ("Bob".into(), "DE LA TOUR".into()),
+                ("Chloé".into(), "MARTIN".into()),
+            ])
+        );
+        let subjects: BTreeSet<String> = d1
+            .params
+            .subjects
+            .ordered_subject_list
+            .iter()
+            .map(|(_, s)| s.parameters.name.clone())
+            .collect();
+        assert_eq!(
+            subjects,
+            BTreeSet::from(["Maths".into(), "Anglais".into(), "Allemand".into()])
+        );
+
+        let collect_assignments = |data: &Data| -> BTreeSet<(String, String)> {
+            let inner = data.get_inner_data();
+            let period_id = inner.params.periods.period_ids().next().unwrap();
+            let mut out = BTreeSet::new();
+            for (subj_id, subj) in inner.params.subjects.ordered_subject_list.iter() {
+                if let Some(stu_set) = inner.params.assignments.students(period_id, subj_id) {
+                    for stu_id in stu_set {
+                        let stu = inner.params.students.student_map.get(stu_id).unwrap();
+                        out.insert((stu.desc.firstname.clone(), subj.parameters.name.clone()));
+                    }
+                }
+            }
+            out
+        };
+
+        let expected_assignments = BTreeSet::from([
+            ("Alice".into(), "Maths".into()),
+            ("Alice".into(), "Anglais".into()),
+            ("Bob".into(), "Maths".into()),
+            ("Bob".into(), "Allemand".into()),
+            ("Chloé".into(), "Anglais".into()),
+        ]);
+        assert_eq!(collect_assignments(&run1.data), expected_assignments);
+
+        // Run 2 on the resulting Data: completely idempotent!
+        let run2 = run_script(&macro_script, &args, run1.data.clone());
+        assert!(
+            run2.result.is_ok(),
+            "run 2 failed: {:?}\nStdout:\n{}",
+            run2.result,
+            run2.stdout
+        );
+        assert_eq!(run2.data.get_inner_data().params.periods.period_count(), 1);
+        assert_eq!(
+            run2.data.get_inner_data().params.students.student_map.len(),
+            3
+        );
+        assert_eq!(
+            run2.data
+                .get_inner_data()
+                .params
+                .subjects
+                .ordered_subject_list
+                .len(),
+            3
+        );
+        assert_eq!(collect_assignments(&run2.data), expected_assignments);
+
+        // Unfold all macros in-place and compare Python code & E2E execution!
+        let mut unfolded = plan.clone();
+        assert!(unfolded.unfold_macro(Section::BeforeLoop, 0));
+        assert!(unfolded.unfold_macro(Section::PerRow, 0));
+        assert!(unfolded.unfold_macro(Section::PerRow, 4)); // shifted after FullName (3 steps) + CombineToList
+
+        let unfolded_script = generate_script(&unfolded, &template_sheet, &read_params)
+            .expect("unfolded plan should generate cleanly");
+
+        // Strip embedded plan block and compare executable Python lines (everything except `# Exigée par : ...` comment).
+        let python_code_lines = |script: &str| -> Vec<String> {
+            script
+                .split(persistence::PLAN_BLOCK_START)
+                .next()
+                .unwrap()
+                .lines()
+                .filter(|l| !l.trim_start().starts_with("# Exigée par :"))
+                .map(str::to_owned)
+                .collect()
+        };
+        assert_eq!(
+            python_code_lines(&macro_script),
+            python_code_lines(&unfolded_script),
+            "unfolding macros must produce identical Python code"
+        );
+
+        let run_unfolded = run_script(&unfolded_script, &args, Data::new());
+        assert!(
+            run_unfolded.result.is_ok(),
+            "unfolded run failed: {:?}",
+            run_unfolded.result
+        );
+        assert_eq!(run_unfolded.stdout, run1.stdout);
+        assert_eq!(
+            collect_assignments(&run_unfolded.data),
+            expected_assignments
+        );
+        assert_eq!(
+            run_unfolded
+                .data
+                .get_inner_data()
+                .params
+                .students
+                .student_map
+                .len(),
+            3
+        );
+    }
+
+    #[test]
+    fn e2e_macro_fullname_helper_dedup_prevents_runtime_shadowing() {
+        use super::super::model::{LookupOrCreateTarget, MacroKind, MacroStep, PersonNameInput};
+
+        let sheet = make_sheet(&[Some("Élève"), Some("E-mail")]);
+        let mut plan = ImportPlan::new();
+        plan.column_ref_mode = ColumnRefMode::ByHeader;
+        plan.sync_columns(&sheet);
+        let p_eleve = plan.ensure_sheet_col(ColId::new(0));
+        let p_email = plan.ensure_sheet_col(ColId::new(1));
+
+        // User already defined a variable named `eleve_prenom` holding the email!
+        let v_user_var = plan.alloc_var_id();
+        plan.push_step(
+            Section::PerRow,
+            Step::Variable(VariableStep {
+                id: v_user_var,
+                name: Some(String::from("eleve_prenom")),
+                base_type: BaseType::Scalar(ScalarType::Text),
+                fallbacks: vec![FunctionCall::Value {
+                    base_type: BaseType::Scalar(ScalarType::Text),
+                    input: ValueInput::column(p_email),
+                }],
+            }),
+        );
+
+        // FullName macro named `eleve` must allocate `eleve_prenom_2` and NOT clobber `eleve_prenom`.
+        let v_student = plan.alloc_var_id();
+        plan.push_step(
+            Section::PerRow,
+            Step::Macro(MacroStep {
+                id: v_student,
+                name: String::from("eleve"),
+                kind: MacroKind::LookupOrCreate {
+                    target: LookupOrCreateTarget::Student {
+                        name_input: PersonNameInput::FullName {
+                            input: ValueInput::column(p_eleve),
+                            mode: FullNameSplitMode::UppercasePrefixSurname,
+                            separator: String::from(","),
+                        },
+                        case_sensitive: false,
+                    },
+                },
+            }),
+        );
+
+        // Downstream action uses BOTH `eleve` AND the user's `eleve_prenom` (email).
+        plan.push_step(
+            Section::PerRow,
+            Step::Action(ActionStep {
+                action: ActionCall::SetStudentEmail {
+                    student: ValueInput::Variable(v_student),
+                    email: ValueInput::Variable(v_user_var),
+                },
+            }),
+        );
+
+        let read_params = csv_read_params(b';', true);
+        let script = generate_script(&plan, &sheet, &read_params)
+            .expect("plan with colliding user var name should generate");
+
+        // Since p_eleve is optional (not required), unfolding produces 100% byte-for-byte
+        // identical Python body before PLAN_BLOCK_START!
+        let mut unfolded = plan.clone();
+        assert!(unfolded.unfold_macro(Section::PerRow, 1));
+        let unfolded_script = generate_script(&unfolded, &sheet, &read_params).unwrap();
+        assert_eq!(
+            script.split(persistence::PLAN_BLOCK_START).next().unwrap(),
+            unfolded_script
+                .split(persistence::PLAN_BLOCK_START)
+                .next()
+                .unwrap()
+        );
+
+        let tmp = TempDir::new("macro_dedup_e2e");
+        let csv_file = tmp.write_file(
+            "data.csv",
+            "Élève;E-mail\nDUPONT Alice;alice@example.org\n".as_bytes(),
+        );
+        let outcome = run_script(
+            &script,
+            &[csv_file.to_string_lossy().into_owned()],
+            Data::new(),
+        );
+        assert!(
+            outcome.result.is_ok(),
+            "run failed: {:?}\nScript:\n{script}",
+            outcome.result
+        );
+
+        let student = outcome
+            .data
+            .get_inner_data()
+            .params
+            .students
+            .student_map
+            .values()
+            .next()
+            .expect("student created");
+        assert_eq!(student.desc.firstname, "Alice");
+        assert_eq!(student.desc.surname, "DUPONT");
+        assert_eq!(
+            student.desc.email.as_ref().map(|e| e.to_string()),
+            Some(String::from("alice@example.org"))
+        );
+    }
+
+    #[test]
+    fn e2e_macro_lookup_or_create_teacher_incompat_group_list_week_pattern() {
+        use super::super::model::{LookupOrCreateTarget, MacroKind, MacroStep, PersonNameInput};
+
+        let sheet = make_sheet(&[
+            Some("Colleur"),
+            Some("Matière"),
+            Some("Incompat"),
+            Some("Groupes"),
+            Some("Motif"),
+        ]);
+        let mut plan = ImportPlan::new();
+        plan.column_ref_mode = ColumnRefMode::ByHeader;
+        plan.sync_columns(&sheet);
+        let cols: Vec<PlanColId> = (0..5)
+            .map(|idx| plan.ensure_sheet_col(ColId::new(idx)))
+            .collect();
+        let c = |idx: usize| cols[idx];
+
+        let v_teacher = plan.alloc_var_id();
+        plan.push_step(
+            Section::PerRow,
+            Step::Macro(MacroStep {
+                id: v_teacher,
+                name: String::from("colleur"),
+                kind: MacroKind::LookupOrCreate {
+                    target: LookupOrCreateTarget::Teacher {
+                        name_input: PersonNameInput::FullName {
+                            input: ValueInput::column(c(0)),
+                            mode: FullNameSplitMode::SeparatorSurnameFirst,
+                            separator: String::from(","),
+                        },
+                        case_sensitive: false,
+                    },
+                },
+            }),
+        );
+        let v_subject = plan.alloc_var_id();
+        plan.push_step(
+            Section::PerRow,
+            Step::Macro(MacroStep {
+                id: v_subject,
+                name: String::from("matiere"),
+                kind: MacroKind::LookupOrCreate {
+                    target: LookupOrCreateTarget::Subject {
+                        name: ValueInput::column(c(1)),
+                        case_sensitive: false,
+                        with_interrogation: true,
+                    },
+                },
+            }),
+        );
+        let v_incompat = plan.alloc_var_id();
+        plan.push_step(
+            Section::PerRow,
+            Step::Macro(MacroStep {
+                id: v_incompat,
+                name: String::from("incompat"),
+                kind: MacroKind::LookupOrCreate {
+                    target: LookupOrCreateTarget::Incompat {
+                        name: ValueInput::column(c(2)),
+                        subject: ValueInput::Variable(v_subject),
+                        case_sensitive: false,
+                        default_minimum_free_slots: 2,
+                    },
+                },
+            }),
+        );
+        let v_gl = plan.alloc_var_id();
+        plan.push_step(
+            Section::PerRow,
+            Step::Macro(MacroStep {
+                id: v_gl,
+                name: String::from("groupes"),
+                kind: MacroKind::LookupOrCreate {
+                    target: LookupOrCreateTarget::GroupList {
+                        name: ValueInput::column(c(3)),
+                        case_sensitive: false,
+                        students_per_group_min: 2,
+                        students_per_group_max: 3,
+                        group_count: 8,
+                        prefilled: false,
+                    },
+                },
+            }),
+        );
+        let v_wp = plan.alloc_var_id();
+        plan.push_step(
+            Section::PerRow,
+            Step::Macro(MacroStep {
+                id: v_wp,
+                name: String::from("motif"),
+                kind: MacroKind::LookupOrCreate {
+                    target: LookupOrCreateTarget::WeekPattern {
+                        name: ValueInput::column(c(4)),
+                        case_sensitive: false,
+                    },
+                },
+            }),
+        );
+
+        let script = generate_script(&plan, &sheet, &csv_read_params(b';', true))
+            .expect("all-entities macro plan should generate");
+        let tmp = TempDir::new("macro_entities_e2e");
+        let csv_file = tmp.write_file(
+            "entities.csv",
+            "Colleur;Matière;Incompat;Groupes;Motif\nCURIE, Marie;Physique;DS samedi;Trinômes;Semaines paires\n".as_bytes(),
+        );
+
+        let outcome = run_script(
+            &script,
+            &[csv_file.to_string_lossy().into_owned()],
+            Data::new(),
+        );
+        assert!(
+            outcome.result.is_ok(),
+            "run failed: {:?}\nScript:\n{script}",
+            outcome.result
+        );
+
+        let inner = outcome.data.get_inner_data();
+        assert_eq!(inner.params.teachers.teacher_map.len(), 1);
+        let teacher = inner.params.teachers.teacher_map.values().next().unwrap();
+        assert_eq!(teacher.desc.firstname, "Marie");
+        assert_eq!(teacher.desc.surname, "CURIE");
+        assert_eq!(inner.params.subjects.ordered_subject_list.len(), 1);
+        assert_eq!(inner.params.incompats.incompat_map.len(), 1);
+        assert_eq!(inner.params.group_lists.group_list_map.len(), 1);
+        assert_eq!(inner.params.week_patterns.week_pattern_map.len(), 1);
     }
 }

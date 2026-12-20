@@ -4,7 +4,7 @@
 //! that plan manipulation, scoping, type inference, validation, and downstream
 //! Python code generation can be tested without a display server.
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, HashSet};
 
 use chrono::{NaiveDate, NaiveTime, Timelike};
 use collomatique_sheets::{ColId, HeaderLookupError, Sheet};
@@ -1448,19 +1448,310 @@ pub struct ActionStep {
     pub action: ActionCall,
 }
 
+// ============================================================================
+// Internal macros (expanded to elementary steps for validation & codegen)
+// ============================================================================
+
+/// Helper discriminant for the 6 Collomatique entity types supported by
+/// [`MacroKind::LookupOrCreate`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub enum LookupOrCreateEntity {
+    Student,
+    Teacher,
+    Subject,
+    Incompat,
+    GroupList,
+    WeekPattern,
+}
+
+#[allow(dead_code)]
+impl LookupOrCreateEntity {
+    pub const ALL: [LookupOrCreateEntity; 6] = [
+        LookupOrCreateEntity::Student,
+        LookupOrCreateEntity::Teacher,
+        LookupOrCreateEntity::Subject,
+        LookupOrCreateEntity::Incompat,
+        LookupOrCreateEntity::GroupList,
+        LookupOrCreateEntity::WeekPattern,
+    ];
+
+    pub fn entity_type(self) -> EntityType {
+        match self {
+            LookupOrCreateEntity::Student => EntityType::Student,
+            LookupOrCreateEntity::Teacher => EntityType::Teacher,
+            LookupOrCreateEntity::Subject => EntityType::Subject,
+            LookupOrCreateEntity::Incompat => EntityType::Incompat,
+            LookupOrCreateEntity::GroupList => EntityType::GroupList,
+            LookupOrCreateEntity::WeekPattern => EntityType::WeekPattern,
+        }
+    }
+
+    pub fn french_name(self) -> &'static str {
+        self.entity_type().french_name()
+    }
+}
+
+/// How a person's name (student or teacher) is provided to a
+/// [`LookupOrCreateTarget`].
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub enum PersonNameInput {
+    /// Separate firstname and surname inputs.
+    TwoInputs {
+        firstname: ValueInput,
+        surname: ValueInput,
+    },
+    /// Combined full-name input split using [`FullNameSplitMode`].
+    /// Restricted to scalar inputs (column, constant, or `?Texte` variable)
+    /// to avoid an N×N Cartesian product.
+    FullName {
+        input: ValueInput,
+        mode: FullNameSplitMode,
+        separator: String,
+    },
+}
+
+impl PersonNameInput {
+    pub fn inputs(&self) -> Vec<(&ValueInput, ExpectedInputType)> {
+        let text = |field_label: &'static str| ExpectedInputType {
+            base_type: BaseType::Scalar(ScalarType::Text),
+            field_label,
+            triggers_cartesian: true,
+        };
+        match self {
+            PersonNameInput::TwoInputs { firstname, surname } => {
+                vec![(firstname, text("Prénom")), (surname, text("Nom"))]
+            }
+            PersonNameInput::FullName { input, .. } => {
+                vec![(input, text("Nom complet"))]
+            }
+        }
+    }
+
+    #[allow(dead_code)]
+    pub fn inputs_mut(&mut self) -> Vec<&mut ValueInput> {
+        match self {
+            PersonNameInput::TwoInputs { firstname, surname } => vec![firstname, surname],
+            PersonNameInput::FullName { input, .. } => vec![input],
+        }
+    }
+}
+
+/// Entity-specific configuration for [`MacroKind::LookupOrCreate`].
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub enum LookupOrCreateTarget {
+    Student {
+        name_input: PersonNameInput,
+        case_sensitive: bool,
+    },
+    Teacher {
+        name_input: PersonNameInput,
+        case_sensitive: bool,
+    },
+    Subject {
+        name: ValueInput,
+        case_sensitive: bool,
+        with_interrogation: bool,
+    },
+    Incompat {
+        name: ValueInput,
+        subject: ValueInput,
+        case_sensitive: bool,
+        default_minimum_free_slots: u32,
+    },
+    GroupList {
+        name: ValueInput,
+        case_sensitive: bool,
+        students_per_group_min: u32,
+        students_per_group_max: u32,
+        group_count: u32,
+        prefilled: bool,
+    },
+    WeekPattern {
+        name: ValueInput,
+        case_sensitive: bool,
+    },
+}
+
+impl LookupOrCreateTarget {
+    #[allow(dead_code)]
+    pub fn entity(&self) -> LookupOrCreateEntity {
+        match self {
+            LookupOrCreateTarget::Student { .. } => LookupOrCreateEntity::Student,
+            LookupOrCreateTarget::Teacher { .. } => LookupOrCreateEntity::Teacher,
+            LookupOrCreateTarget::Subject { .. } => LookupOrCreateEntity::Subject,
+            LookupOrCreateTarget::Incompat { .. } => LookupOrCreateEntity::Incompat,
+            LookupOrCreateTarget::GroupList { .. } => LookupOrCreateEntity::GroupList,
+            LookupOrCreateTarget::WeekPattern { .. } => LookupOrCreateEntity::WeekPattern,
+        }
+    }
+
+    pub fn entity_type(&self) -> EntityType {
+        self.entity().entity_type()
+    }
+
+    pub fn inputs(&self) -> Vec<(&ValueInput, ExpectedInputType)> {
+        let scalar = |s: ScalarType, field_label: &'static str| ExpectedInputType {
+            base_type: BaseType::Scalar(s),
+            field_label,
+            triggers_cartesian: true,
+        };
+        let entity = |e: EntityType, field_label: &'static str| ExpectedInputType {
+            base_type: BaseType::Entity(e),
+            field_label,
+            triggers_cartesian: true,
+        };
+
+        match self {
+            LookupOrCreateTarget::Student { name_input, .. }
+            | LookupOrCreateTarget::Teacher { name_input, .. } => name_input.inputs(),
+            LookupOrCreateTarget::Subject { name, .. } => {
+                vec![(name, scalar(ScalarType::Text, "Nom de la matière"))]
+            }
+            LookupOrCreateTarget::Incompat { name, subject, .. } => vec![
+                (name, scalar(ScalarType::Text, "Nom")),
+                (subject, entity(EntityType::Subject, "Matière")),
+            ],
+            LookupOrCreateTarget::GroupList { name, .. } => {
+                vec![(name, scalar(ScalarType::Text, "Nom de la liste"))]
+            }
+            LookupOrCreateTarget::WeekPattern { name, .. } => {
+                vec![(name, scalar(ScalarType::Text, "Nom du motif"))]
+            }
+        }
+    }
+
+    #[allow(dead_code)]
+    pub fn inputs_mut(&mut self) -> Vec<&mut ValueInput> {
+        match self {
+            LookupOrCreateTarget::Student { name_input, .. }
+            | LookupOrCreateTarget::Teacher { name_input, .. } => name_input.inputs_mut(),
+            LookupOrCreateTarget::Subject { name, .. }
+            | LookupOrCreateTarget::GroupList { name, .. }
+            | LookupOrCreateTarget::WeekPattern { name, .. } => vec![name],
+            LookupOrCreateTarget::Incompat { name, subject, .. } => vec![name, subject],
+        }
+    }
+}
+
+/// Supported high-level macro patterns inside an [`ImportPlan`].
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub enum MacroKind {
+    /// Returns all existing periods, or creates a first period of `week_count`
+    /// weeks (default 10) when none exist yet. Always produces `[Période]`.
+    EnsurePeriods { week_count: u32 },
+    /// Looks up an existing entity and creates it when not found.
+    LookupOrCreate { target: LookupOrCreateTarget },
+}
+
+impl MacroKind {
+    pub fn base_type(&self) -> BaseType {
+        match self {
+            MacroKind::EnsurePeriods { .. } => BaseType::Entity(EntityType::Period),
+            MacroKind::LookupOrCreate { target } => BaseType::Entity(target.entity_type()),
+        }
+    }
+
+    pub fn infer_value_type(&self, var_types: &BTreeMap<VarId, ValueType>) -> ValueType {
+        match self {
+            MacroKind::EnsurePeriods { .. } => {
+                ValueType::List(BaseType::Entity(EntityType::Period))
+            }
+            MacroKind::LookupOrCreate { target } => {
+                let base = BaseType::Entity(target.entity_type());
+                if !list_domain_from_inputs(target.inputs(), var_types).is_empty() {
+                    ValueType::List(base)
+                } else {
+                    ValueType::Option(base)
+                }
+            }
+        }
+    }
+
+    pub fn inputs(&self) -> Vec<(&ValueInput, ExpectedInputType)> {
+        match self {
+            MacroKind::EnsurePeriods { .. } => Vec::new(),
+            MacroKind::LookupOrCreate { target } => target.inputs(),
+        }
+    }
+
+    #[allow(dead_code)]
+    pub fn inputs_mut(&mut self) -> Vec<&mut ValueInput> {
+        match self {
+            MacroKind::EnsurePeriods { .. } => Vec::new(),
+            MacroKind::LookupOrCreate { target } => target.inputs_mut(),
+        }
+    }
+}
+
+/// A high-level macro step exposing a named variable with stable [`VarId`].
+///
+/// Macros never emit Python directly: [`ImportPlan::expand_with_mapping`]
+/// expands them into elementary [`Step::Variable`] steps where the final step
+/// reuses `self.id`, preserving all downstream variable references.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct MacroStep {
+    pub id: VarId,
+    pub name: String,
+    pub kind: MacroKind,
+}
+
+impl MacroStep {
+    #[allow(dead_code)]
+    pub fn base_type(&self) -> BaseType {
+        self.kind.base_type()
+    }
+
+    pub fn infer_value_type(&self, var_types: &BTreeMap<VarId, ValueType>) -> ValueType {
+        self.kind.infer_value_type(var_types)
+    }
+
+    pub fn inputs(&self) -> Vec<(&ValueInput, ExpectedInputType)> {
+        self.kind.inputs()
+    }
+
+    #[allow(dead_code)]
+    pub fn inputs_mut(&mut self) -> Vec<&mut ValueInput> {
+        self.kind.inputs_mut()
+    }
+}
+
 /// One ordered step in either section of an [`ImportPlan`].
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub enum Step {
     Variable(VariableStep),
     Action(ActionStep),
+    Macro(MacroStep),
 }
 
 impl Step {
+    /// Returns the [`VarId`] produced by this step (`Variable` or `Macro`), if any.
+    pub fn var_id(&self) -> Option<VarId> {
+        match self {
+            Step::Variable(var) => Some(var.id),
+            Step::Macro(m) => Some(m.id),
+            Step::Action(_) => None,
+        }
+    }
+
+    /// Returns the variable name exposed by this step, if any.
+    pub fn var_name(&self) -> Option<&str> {
+        match self {
+            Step::Variable(var) => var.name.as_deref(),
+            Step::Macro(m) => Some(m.name.as_str()),
+            Step::Action(_) => None,
+        }
+    }
+
     /// All inputs referenced by this step in evaluation order.
     pub fn inputs(&self) -> Vec<(&ValueInput, ExpectedInputType)> {
         match self {
             Step::Variable(var) => var.fallbacks.iter().flat_map(|f| f.inputs()).collect(),
             Step::Action(act) => act.action.inputs(),
+            Step::Macro(m) => m.inputs(),
         }
     }
 
@@ -1468,6 +1759,33 @@ impl Step {
     /// this step, in first-appearance order.
     pub fn list_domain(&self, var_types: &BTreeMap<VarId, ValueType>) -> Vec<VarId> {
         list_domain_from_inputs(self.inputs(), var_types)
+    }
+}
+
+/// Result of expanding all [`Step::Macro`] steps of an [`ImportPlan`] into
+/// elementary [`Step::Variable`] and [`Step::Action`] steps, together with the
+/// index mapping back to the unexpanded plan.
+#[derive(Clone, Debug, PartialEq)]
+pub struct ExpandedPlan {
+    /// Elementary plan containing strictly [`Step::Variable`] and [`Step::Action`]
+    /// steps (zero [`Step::Macro`]).
+    pub plan: ImportPlan,
+    /// For each step index in `plan.before_loop`, the originating step index in
+    /// the unexpanded plan's `before_loop`.
+    pub before_loop_origin: Vec<usize>,
+    /// For each step index in `plan.per_row`, the originating step index in
+    /// the unexpanded plan's `per_row`.
+    pub per_row_origin: Vec<usize>,
+}
+
+impl ExpandedPlan {
+    /// Returns the original step index in `section` that expanded into
+    /// `expanded_idx` in `self.plan`.
+    pub fn origin(&self, section: Section, expanded_idx: usize) -> usize {
+        match section {
+            Section::BeforeLoop => self.before_loop_origin[expanded_idx],
+            Section::PerRow => self.per_row_origin[expanded_idx],
+        }
     }
 }
 
@@ -1482,21 +1800,21 @@ pub struct VarInfo {
 }
 
 /// Severity of a plan validation diagnostic.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum DiagnosticSeverity {
     Error,
     Warning,
 }
 
 /// Where a diagnostic originates.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum DiagnosticLocation {
     Plan,
     Step { section: Section, index: usize },
 }
 
 /// One validation finding on an [`ImportPlan`].
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub struct PlanDiagnostic {
     pub location: DiagnosticLocation,
     pub severity: DiagnosticSeverity,
@@ -1617,28 +1935,38 @@ impl ImportPlan {
         }
     }
 
+    fn compute_next_var_id(&self) -> u64 {
+        let mut next_var = self.next_var_id.max(1);
+        for step in self.before_loop.iter().chain(self.per_row.iter()) {
+            if let Some(id) = step.var_id()
+                && id.get() >= next_var
+            {
+                next_var = id.get().saturating_add(1);
+            }
+            for (input, _) in step.inputs() {
+                if let ValueInput::Variable(var_id) = input
+                    && var_id.get() >= next_var
+                {
+                    next_var = var_id.get().saturating_add(1);
+                }
+            }
+        }
+        next_var
+    }
+
     /// Ensures `next_var_id` and `next_col_id` are at least `1` and strictly
     /// greater than every identifier already present in the plan.
     pub(crate) fn ensure_next_id_invariants(&mut self) {
-        let mut next_var = self.next_var_id.max(1);
+        let next_var = self.compute_next_var_id();
         let mut next_col = self.next_col_id.max(1);
         for step in self.before_loop.iter().chain(self.per_row.iter()) {
-            if let Step::Variable(var) = step
-                && var.id.get() >= next_var
-            {
-                next_var = var.id.get().saturating_add(1);
-            }
             for (input, _) in step.inputs() {
-                match input {
-                    ValueInput::Column {
-                        id: plan_col_id, ..
-                    } if plan_col_id.get() >= next_col => {
-                        next_col = plan_col_id.get().saturating_add(1);
-                    }
-                    ValueInput::Variable(var_id) if var_id.get() >= next_var => {
-                        next_var = var_id.get().saturating_add(1);
-                    }
-                    _ => {}
+                if let ValueInput::Column {
+                    id: plan_col_id, ..
+                } = input
+                    && plan_col_id.get() >= next_col
+                {
+                    next_col = plan_col_id.get().saturating_add(1);
                 }
             }
         }
@@ -1783,10 +2111,10 @@ impl ImportPlan {
     }
 
     fn record_step_ids(&mut self, step: &Step) {
-        if let Step::Variable(var) = step
-            && var.id.get() >= self.next_var_id
+        if let Some(id) = step.var_id()
+            && id.get() >= self.next_var_id
         {
-            self.next_var_id = var.id.get() + 1;
+            self.next_var_id = id.get() + 1;
         }
         for (input, _) in step.inputs() {
             if let ValueInput::Column {
@@ -1853,6 +2181,7 @@ impl ImportPlan {
     }
 
     /// Finds the variable step with `id`, returning its `(section, index, step)`.
+    #[allow(dead_code)]
     pub fn find_variable(&self, id: VarId) -> Option<(Section, usize, &VariableStep)> {
         for section in [Section::BeforeLoop, Section::PerRow] {
             for (index, step) in self.section(section).iter().enumerate() {
@@ -1866,30 +2195,70 @@ impl ImportPlan {
         None
     }
 
-    /// Returns the display name of variable `id`, if it exists in the plan and is named.
-    #[allow(dead_code)]
-    pub fn variable_name(&self, id: VarId) -> Option<&str> {
-        self.find_variable(id)
-            .and_then(|(_, _, var)| var.name.as_deref())
+    /// Finds any variable-producing step (`Step::Variable` or `Step::Macro`)
+    /// with `id`, returning its `(section, index, step)`.
+    pub fn find_var_step(&self, id: VarId) -> Option<(Section, usize, &Step)> {
+        for section in [Section::BeforeLoop, Section::PerRow] {
+            for (index, step) in self.section(section).iter().enumerate() {
+                if step.var_id() == Some(id) {
+                    return Some((section, index, step));
+                }
+            }
+        }
+        None
     }
 
-    /// Infers the [`ValueType`] (`Option` vs `List`) of every variable step in
-    /// execution order (`BeforeLoop`, then `PerRow`).
+    /// Returns the display name of variable `id` (from either `Step::Variable`
+    /// or `Step::Macro`), if it exists in the plan and is named.
+    #[allow(dead_code)]
+    pub fn variable_name(&self, id: VarId) -> Option<&str> {
+        self.find_var_step(id)
+            .and_then(|(_, _, step)| step.var_name())
+    }
+
+    /// Collects all non-empty trimmed variable names defined across both
+    /// sections (covering both [`Step::Variable`] and [`Step::Macro`]).
+    pub fn all_var_names(&self) -> BTreeSet<String> {
+        let mut names = BTreeSet::new();
+        for section in [Section::BeforeLoop, Section::PerRow] {
+            for step in self.section(section) {
+                if let Some(raw) = step.var_name() {
+                    let trimmed = raw.trim();
+                    if !trimmed.is_empty() {
+                        names.insert(trimmed.to_owned());
+                    }
+                }
+            }
+        }
+        names
+    }
+
+    /// Infers the [`ValueType`] (`Option` vs `List`) of every variable-producing
+    /// step (`Step::Variable` and `Step::Macro`) in execution order
+    /// (`BeforeLoop`, then `PerRow`).
     ///
-    /// Anonymous steps (`name: None`) are still recorded in the returned map
-    /// (e.g. for UI type badges), but only named steps enter scope for
-    /// downstream inference.
+    /// Anonymous `VariableStep`s (`name: None`) are still recorded in the
+    /// returned map (e.g. for UI type badges), but only named steps enter scope
+    /// for downstream inference.
     pub fn infer_var_types(&self) -> BTreeMap<VarId, ValueType> {
         let mut all_types = BTreeMap::new();
         let mut in_scope_types = BTreeMap::new();
         for section in [Section::BeforeLoop, Section::PerRow] {
             for step in self.section(section) {
-                if let Step::Variable(var) = step {
-                    let value_type = var.infer_value_type(&in_scope_types);
-                    all_types.insert(var.id, value_type);
-                    if var.name.is_some() {
-                        in_scope_types.insert(var.id, value_type);
+                match step {
+                    Step::Variable(var) => {
+                        let value_type = var.infer_value_type(&in_scope_types);
+                        all_types.insert(var.id, value_type);
+                        if var.name.is_some() {
+                            in_scope_types.insert(var.id, value_type);
+                        }
                     }
+                    Step::Macro(m) => {
+                        let value_type = m.infer_value_type(&in_scope_types);
+                        all_types.insert(m.id, value_type);
+                        in_scope_types.insert(m.id, value_type);
+                    }
+                    Step::Action(_) => {}
                 }
             }
         }
@@ -1912,34 +2281,9 @@ impl ImportPlan {
         let var_types = self.infer_var_types();
         let mut vars = Vec::new();
 
-        let before_limit = match section {
-            Section::BeforeLoop => index.min(self.before_loop.len()),
-            Section::PerRow => self.before_loop.len(),
-        };
-        for (i, step) in self.before_loop.iter().take(before_limit).enumerate() {
-            if let Step::Variable(var) = step
-                && let Some(ref name) = var.name
-            {
-                let value_type = var_types
-                    .get(&var.id)
-                    .copied()
-                    .unwrap_or(ValueType::Option(var.base_type));
-                vars.push(VarInfo {
-                    id: var.id,
-                    name: name.clone(),
-                    value_type,
-                    section: Section::BeforeLoop,
-                    step_index: i,
-                });
-            }
-        }
-
-        if section == Section::PerRow {
-            let per_row_limit = index.min(self.per_row.len());
-            for (i, step) in self.per_row.iter().take(per_row_limit).enumerate() {
-                if let Step::Variable(var) = step
-                    && let Some(ref name) = var.name
-                {
+        let push_var = |vars: &mut Vec<VarInfo>, sec: Section, i: usize, step: &Step| match step {
+            Step::Variable(var) => {
+                if let Some(ref name) = var.name {
                     let value_type = var_types
                         .get(&var.id)
                         .copied()
@@ -1948,14 +2292,138 @@ impl ImportPlan {
                         id: var.id,
                         name: name.clone(),
                         value_type,
-                        section: Section::PerRow,
+                        section: sec,
                         step_index: i,
                     });
                 }
             }
+            Step::Macro(m) => {
+                let value_type = var_types
+                    .get(&m.id)
+                    .copied()
+                    .unwrap_or_else(|| m.infer_value_type(&var_types));
+                vars.push(VarInfo {
+                    id: m.id,
+                    name: m.name.clone(),
+                    value_type,
+                    section: sec,
+                    step_index: i,
+                });
+            }
+            Step::Action(_) => {}
+        };
+
+        let before_limit = match section {
+            Section::BeforeLoop => index.min(self.before_loop.len()),
+            Section::PerRow => self.before_loop.len(),
+        };
+        for (i, step) in self.before_loop.iter().take(before_limit).enumerate() {
+            push_var(&mut vars, Section::BeforeLoop, i, step);
+        }
+
+        if section == Section::PerRow {
+            let per_row_limit = index.min(self.per_row.len());
+            for (i, step) in self.per_row.iter().take(per_row_limit).enumerate() {
+                push_var(&mut vars, Section::PerRow, i, step);
+            }
         }
 
         vars
+    }
+
+    /// Expands every [`Step::Macro`] in this plan into elementary
+    /// [`Step::Variable`] steps, returning both the elementary plan and the
+    /// index mapping back to the original plan.
+    ///
+    /// - Temporary [`VarId`]s are allocated strictly above
+    ///   `max(self.next_var_id, all existing VarIds + 1)`.
+    /// - Internal helper variable names (for 1-column `FullName` macros) are
+    ///   derived from the macro's name and deduplicated against all existing
+    ///   variable names in the entire plan and all previously allocated helper
+    ///   names.
+    /// - Every macro's final emitted [`VariableStep`] reuses `macro_step.id`
+    ///   so no downstream [`ValueInput::Variable`] reference needs rewriting.
+    pub fn expand_with_mapping(&self) -> ExpandedPlan {
+        let mut used_names = self.all_var_names();
+        let mut next_var_id = self.compute_next_var_id();
+
+        let mut before_loop = Vec::with_capacity(self.before_loop.len());
+        let mut before_loop_origin = Vec::with_capacity(self.before_loop.len());
+        for (orig_idx, step) in self.before_loop.iter().enumerate() {
+            match step {
+                Step::Macro(m) => {
+                    for expanded_step in expand_macro_step(m, &mut next_var_id, &mut used_names) {
+                        before_loop.push(expanded_step);
+                        before_loop_origin.push(orig_idx);
+                    }
+                }
+                Step::Variable(_) | Step::Action(_) => {
+                    before_loop.push(step.clone());
+                    before_loop_origin.push(orig_idx);
+                }
+            }
+        }
+
+        let mut per_row = Vec::with_capacity(self.per_row.len());
+        let mut per_row_origin = Vec::with_capacity(self.per_row.len());
+        for (orig_idx, step) in self.per_row.iter().enumerate() {
+            match step {
+                Step::Macro(m) => {
+                    for expanded_step in expand_macro_step(m, &mut next_var_id, &mut used_names) {
+                        per_row.push(expanded_step);
+                        per_row_origin.push(orig_idx);
+                    }
+                }
+                Step::Variable(_) | Step::Action(_) => {
+                    per_row.push(step.clone());
+                    per_row_origin.push(orig_idx);
+                }
+            }
+        }
+
+        let plan = ImportPlan {
+            column_ref_mode: self.column_ref_mode,
+            transaction_label: self.transaction_label.clone(),
+            before_loop,
+            per_row,
+            columns: self.columns.clone(),
+            next_var_id,
+            next_col_id: self.next_col_id,
+        };
+
+        ExpandedPlan {
+            plan,
+            before_loop_origin,
+            per_row_origin,
+        }
+    }
+
+    /// Expands every [`Step::Macro`] in this plan into elementary steps.
+    #[allow(dead_code)]
+    pub fn expand(&self) -> ImportPlan {
+        self.expand_with_mapping().plan
+    }
+
+    /// Replaces the [`Step::Macro`] at `(section, index)` in-place with the
+    /// exact elementary [`Step::Variable`] steps produced by its expansion,
+    /// updating `next_var_id` past any newly allocated helper [`VarId`]s.
+    ///
+    /// Because the final expanded step reuses the macro's [`VarId`], no
+    /// subsequent step needs rewriting. Returns `true` if unfolded, or `false`
+    /// if `(section, index)` is out of bounds or not a [`Step::Macro`].
+    #[allow(dead_code)]
+    pub fn unfold_macro(&mut self, section: Section, index: usize) -> bool {
+        let Some(Step::Macro(macro_step)) = self.section(section).get(index).cloned() else {
+            return false;
+        };
+
+        let mut used_names = self.all_var_names();
+        let mut next_var_id = self.compute_next_var_id();
+        let expanded_steps = expand_macro_step(&macro_step, &mut next_var_id, &mut used_names);
+        self.next_var_id = next_var_id;
+        self.section_mut(section)
+            .splice(index..=index, expanded_steps);
+        true
     }
 
     /// Returns `true` if [`ImportPlan::validate`] reports at least one
@@ -1966,9 +2434,88 @@ impl ImportPlan {
             .any(|d| d.severity == DiagnosticSeverity::Error)
     }
 
-    /// Validates the entire plan against `sheet`, checking structural, scoping,
-    /// column/header, type, and Collomatique domain constraints.
+    /// Validates the entire plan against `sheet`, checking macro-specific
+    /// constraints, structural, scoping, column/header, type, and Collomatique
+    /// domain constraints.
+    ///
+    /// Diagnostics produced on macro-expanded elementary steps are remapped
+    /// back to the originating [`Step::Macro`] index and deduplicated.
     pub fn validate(&self, sheet: &Sheet) -> Vec<PlanDiagnostic> {
+        let mut before_diags: Vec<Vec<PlanDiagnostic>> = vec![Vec::new(); self.before_loop.len()];
+        let mut per_row_diags: Vec<Vec<PlanDiagnostic>> = vec![Vec::new(); self.per_row.len()];
+
+        // 1. Validate macro-specific constraints on original steps.
+        let mut in_scope_types: BTreeMap<VarId, ValueType> = BTreeMap::new();
+        for section in [Section::BeforeLoop, Section::PerRow] {
+            for (index, step) in self.section(section).iter().enumerate() {
+                match step {
+                    Step::Variable(var) => {
+                        if var.name.is_some() {
+                            let vt = var.infer_value_type(&in_scope_types);
+                            in_scope_types.insert(var.id, vt);
+                        }
+                    }
+                    Step::Macro(m) => {
+                        let loc = DiagnosticLocation::Step { section, index };
+                        let bucket = match section {
+                            Section::BeforeLoop => &mut before_diags[index],
+                            Section::PerRow => &mut per_row_diags[index],
+                        };
+                        validate_macro_specific(loc, m, &in_scope_types, bucket);
+                        let vt = m.infer_value_type(&in_scope_types);
+                        in_scope_types.insert(m.id, vt);
+                    }
+                    Step::Action(_) => {}
+                }
+            }
+        }
+
+        // 2. Expand macros and validate the elementary plan.
+        let expanded = self.expand_with_mapping();
+        let elementary_diags = expanded.plan.validate_elementary(sheet);
+
+        // 3. Remap step locations back to the original plan.
+        let mut plan_diags: Vec<PlanDiagnostic> = Vec::new();
+        for diag in elementary_diags {
+            match diag.location {
+                DiagnosticLocation::Plan => plan_diags.push(diag),
+                DiagnosticLocation::Step { section, index } => {
+                    let orig_index = expanded.origin(section, index);
+                    let remapped = PlanDiagnostic {
+                        location: DiagnosticLocation::Step {
+                            section,
+                            index: orig_index,
+                        },
+                        severity: diag.severity,
+                        message: diag.message,
+                    };
+                    match section {
+                        Section::BeforeLoop => before_diags[orig_index].push(remapped),
+                        Section::PerRow => per_row_diags[orig_index].push(remapped),
+                    }
+                }
+            }
+        }
+
+        // 4. Assemble in execution order (Plan -> BeforeLoop -> PerRow),
+        //    deduplicating identical `(severity, location, message)` diagnostics.
+        let mut diagnostics = Vec::new();
+        let mut seen: HashSet<PlanDiagnostic> = HashSet::new();
+        for diag in plan_diags
+            .into_iter()
+            .chain(before_diags.into_iter().flatten())
+            .chain(per_row_diags.into_iter().flatten())
+        {
+            if seen.insert(diag.clone()) {
+                diagnostics.push(diag);
+            }
+        }
+        diagnostics
+    }
+
+    /// Validates an already-expanded elementary plan (containing zero
+    /// [`Step::Macro`] steps) against `sheet`.
+    fn validate_elementary(&self, sheet: &Sheet) -> Vec<PlanDiagnostic> {
         let mut diagnostics = Vec::new();
 
         if !self.has_steps() {
@@ -2104,6 +2651,9 @@ impl ImportPlan {
                             );
                         }
                         validate_action_domain(loc, &act.action, &mut diagnostics);
+                    }
+                    Step::Macro(_) => {
+                        unreachable!("validate_elementary must only be called on an expanded plan")
                     }
                 }
             }
@@ -2353,6 +2903,290 @@ impl ImportPlan {
                     }
                 }
             },
+        }
+    }
+}
+
+fn alloc_unique_internal_name(
+    base_prefix: &str,
+    suffix: &str,
+    used_names: &mut BTreeSet<String>,
+) -> String {
+    let prefix = base_prefix.trim().trim_end_matches('_');
+    let base = if prefix.is_empty() {
+        suffix.to_owned()
+    } else {
+        format!("{prefix}_{suffix}")
+    };
+    if !used_names.contains(&base) {
+        used_names.insert(base.clone());
+        return base;
+    }
+    let mut n = 2u64;
+    loop {
+        let candidate = format!("{base}_{n}");
+        if !used_names.contains(&candidate) {
+            used_names.insert(candidate.clone());
+            return candidate;
+        }
+        n += 1;
+    }
+}
+
+fn expand_macro_step(
+    macro_step: &MacroStep,
+    next_var_id: &mut u64,
+    used_names: &mut BTreeSet<String>,
+) -> Vec<Step> {
+    let mut alloc_id = || {
+        let id = VarId::new(*next_var_id);
+        *next_var_id = next_var_id.saturating_add(1);
+        id
+    };
+
+    match &macro_step.kind {
+        MacroKind::EnsurePeriods { week_count } => vec![Step::Variable(VariableStep {
+            id: macro_step.id,
+            name: Some(macro_step.name.clone()),
+            base_type: BaseType::Entity(EntityType::Period),
+            fallbacks: vec![
+                FunctionCall::AllEntities {
+                    entity_type: EntityType::Period,
+                },
+                FunctionCall::CreatePeriod {
+                    week_count: ValueInput::Constant(ConstantValue::Int(*week_count as i64)),
+                },
+            ],
+        })],
+        MacroKind::LookupOrCreate { target } => match target {
+            LookupOrCreateTarget::Student {
+                name_input,
+                case_sensitive,
+            } => expand_person_lookup_or_create(
+                macro_step,
+                EntityType::Student,
+                name_input,
+                *case_sensitive,
+                &mut alloc_id,
+                used_names,
+            ),
+            LookupOrCreateTarget::Teacher {
+                name_input,
+                case_sensitive,
+            } => expand_person_lookup_or_create(
+                macro_step,
+                EntityType::Teacher,
+                name_input,
+                *case_sensitive,
+                &mut alloc_id,
+                used_names,
+            ),
+            LookupOrCreateTarget::Subject {
+                name,
+                case_sensitive,
+                with_interrogation,
+            } => vec![Step::Variable(VariableStep {
+                id: macro_step.id,
+                name: Some(macro_step.name.clone()),
+                base_type: BaseType::Entity(EntityType::Subject),
+                fallbacks: vec![
+                    FunctionCall::LookupSubject {
+                        name: name.clone(),
+                        case_sensitive: *case_sensitive,
+                    },
+                    FunctionCall::CreateSubject {
+                        name: name.clone(),
+                        with_interrogation: *with_interrogation,
+                    },
+                ],
+            })],
+            LookupOrCreateTarget::Incompat {
+                name,
+                subject,
+                case_sensitive,
+                default_minimum_free_slots,
+            } => vec![Step::Variable(VariableStep {
+                id: macro_step.id,
+                name: Some(macro_step.name.clone()),
+                base_type: BaseType::Entity(EntityType::Incompat),
+                fallbacks: vec![
+                    FunctionCall::LookupIncompat {
+                        name: name.clone(),
+                        subject: subject.clone(),
+                        case_sensitive: *case_sensitive,
+                    },
+                    FunctionCall::CreateIncompat {
+                        name: name.clone(),
+                        subject: subject.clone(),
+                        default_minimum_free_slots: *default_minimum_free_slots,
+                    },
+                ],
+            })],
+            LookupOrCreateTarget::GroupList {
+                name,
+                case_sensitive,
+                students_per_group_min,
+                students_per_group_max,
+                group_count,
+                prefilled,
+            } => vec![Step::Variable(VariableStep {
+                id: macro_step.id,
+                name: Some(macro_step.name.clone()),
+                base_type: BaseType::Entity(EntityType::GroupList),
+                fallbacks: vec![
+                    FunctionCall::LookupGroupList {
+                        name: name.clone(),
+                        case_sensitive: *case_sensitive,
+                    },
+                    FunctionCall::CreateGroupList {
+                        name: name.clone(),
+                        students_per_group_min: *students_per_group_min,
+                        students_per_group_max: *students_per_group_max,
+                        group_count: *group_count,
+                        prefilled: *prefilled,
+                    },
+                ],
+            })],
+            LookupOrCreateTarget::WeekPattern {
+                name,
+                case_sensitive,
+            } => vec![Step::Variable(VariableStep {
+                id: macro_step.id,
+                name: Some(macro_step.name.clone()),
+                base_type: BaseType::Entity(EntityType::WeekPattern),
+                fallbacks: vec![
+                    FunctionCall::LookupWeekPattern {
+                        name: name.clone(),
+                        case_sensitive: *case_sensitive,
+                    },
+                    FunctionCall::CreateWeekPattern { name: name.clone() },
+                ],
+            })],
+        },
+    }
+}
+
+fn expand_person_lookup_or_create(
+    macro_step: &MacroStep,
+    entity_type: EntityType,
+    name_input: &PersonNameInput,
+    case_sensitive: bool,
+    alloc_id: &mut impl FnMut() -> VarId,
+    used_names: &mut BTreeSet<String>,
+) -> Vec<Step> {
+    let make_fallbacks = |firstname: ValueInput, surname: ValueInput| match entity_type {
+        EntityType::Student => vec![
+            FunctionCall::LookupStudent {
+                firstname: firstname.clone(),
+                surname: surname.clone(),
+                case_sensitive,
+            },
+            FunctionCall::CreateStudent { firstname, surname },
+        ],
+        EntityType::Teacher => vec![
+            FunctionCall::LookupTeacher {
+                firstname: firstname.clone(),
+                surname: surname.clone(),
+                case_sensitive,
+            },
+            FunctionCall::CreateTeacher { firstname, surname },
+        ],
+        _ => unreachable!("expand_person_lookup_or_create only supports Student and Teacher"),
+    };
+
+    match name_input {
+        PersonNameInput::TwoInputs { firstname, surname } => vec![Step::Variable(VariableStep {
+            id: macro_step.id,
+            name: Some(macro_step.name.clone()),
+            base_type: BaseType::Entity(entity_type),
+            fallbacks: make_fallbacks(firstname.clone(), surname.clone()),
+        })],
+        PersonNameInput::FullName {
+            input,
+            mode,
+            separator,
+        } => {
+            let prenom_id = alloc_id();
+            let nom_id = alloc_id();
+            let prenom_name = alloc_unique_internal_name(&macro_step.name, "prenom", used_names);
+            let nom_name = alloc_unique_internal_name(&macro_step.name, "nom", used_names);
+
+            vec![
+                Step::Variable(VariableStep {
+                    id: prenom_id,
+                    name: Some(prenom_name),
+                    base_type: BaseType::Scalar(ScalarType::Text),
+                    fallbacks: vec![FunctionCall::SplitFullName {
+                        input: input.clone(),
+                        part: NamePart::Firstname,
+                        mode: *mode,
+                        separator: separator.clone(),
+                    }],
+                }),
+                Step::Variable(VariableStep {
+                    id: nom_id,
+                    name: Some(nom_name),
+                    base_type: BaseType::Scalar(ScalarType::Text),
+                    fallbacks: vec![FunctionCall::SplitFullName {
+                        input: input.clone(),
+                        part: NamePart::Surname,
+                        mode: *mode,
+                        separator: separator.clone(),
+                    }],
+                }),
+                Step::Variable(VariableStep {
+                    id: macro_step.id,
+                    name: Some(macro_step.name.clone()),
+                    base_type: BaseType::Entity(entity_type),
+                    fallbacks: make_fallbacks(
+                        ValueInput::Variable(prenom_id),
+                        ValueInput::Variable(nom_id),
+                    ),
+                }),
+            ]
+        }
+    }
+}
+
+fn validate_macro_specific(
+    loc: DiagnosticLocation,
+    macro_step: &MacroStep,
+    in_scope_types: &BTreeMap<VarId, ValueType>,
+    diagnostics: &mut Vec<PlanDiagnostic>,
+) {
+    match &macro_step.kind {
+        MacroKind::EnsurePeriods { week_count } => {
+            if *week_count == 0 {
+                diagnostics.push(PlanDiagnostic {
+                    location: loc,
+                    severity: DiagnosticSeverity::Error,
+                    message: String::from("Le nombre de semaines doit être supérieur ou égal à 1."),
+                });
+            }
+        }
+        MacroKind::LookupOrCreate { target } => {
+            let full_name_input = match target {
+                LookupOrCreateTarget::Student {
+                    name_input: PersonNameInput::FullName { input, .. },
+                    ..
+                }
+                | LookupOrCreateTarget::Teacher {
+                    name_input: PersonNameInput::FullName { input, .. },
+                    ..
+                } => Some(input),
+                _ => None,
+            };
+            if let Some(ValueInput::Variable(var_id)) = full_name_input
+                && matches!(in_scope_types.get(var_id), Some(ValueType::List(_)))
+            {
+                diagnostics.push(PlanDiagnostic {
+                    location: loc,
+                    severity: DiagnosticSeverity::Error,
+                    message: String::from(
+                        "Le mode 1 colonne « Nom complet » n'accepte qu'une colonne ou une variable scalaire (?Texte), pas une variable liste ([Texte]), afin d'éviter un produit cartésien N×N.",
+                    ),
+                });
+            }
         }
     }
 }
@@ -4191,5 +5025,847 @@ pub(crate) mod tests {
         );
         assert_eq!(diags[1].severity, DiagnosticSeverity::Warning);
         assert!(diags[1].message.contains("« Option 3 »") && diags[1].message.contains("ignorée"));
+    }
+
+    // ------------------------------------------------------------------------
+    // Internal macros, dynamic expansion, unfolding & remapped validation (4.2)
+    // ------------------------------------------------------------------------
+
+    #[test]
+    fn macro_expansion_covers_ensure_periods_and_all_6_lookup_or_create_entities() {
+        let sheet = Sheet::new(
+            vec![
+                (ColId::new(0), Some("Élève".into())),
+                (ColId::new(1), Some("Prénom".into())),
+                (ColId::new(2), Some("Nom".into())),
+                (ColId::new(3), Some("Colleur".into())),
+                (ColId::new(4), Some("Matière".into())),
+                (ColId::new(5), Some("Incompat".into())),
+                (ColId::new(6), Some("Groupes".into())),
+                (ColId::new(7), Some("Motif".into())),
+            ],
+            Vec::new(),
+        )
+        .unwrap();
+
+        let mut plan = ImportPlan::new();
+        plan.sync_columns(&sheet);
+        let cols: Vec<PlanColId> = (0..8)
+            .map(|idx| plan.plan_col_id_for_sheet_col(ColId::new(idx)).unwrap())
+            .collect();
+        let c = |idx: usize| cols[idx];
+
+        // BeforeLoop[0]: EnsurePeriods
+        let v_periods = plan.alloc_var_id();
+        plan.push_step(
+            Section::BeforeLoop,
+            Step::Macro(MacroStep {
+                id: v_periods,
+                name: String::from("periodes"),
+                kind: MacroKind::EnsurePeriods { week_count: 12 },
+            }),
+        );
+
+        // PerRow[0]: Student FullName -> expands to 3 steps
+        let v_stu_full = plan.alloc_var_id();
+        plan.push_step(
+            Section::PerRow,
+            Step::Macro(MacroStep {
+                id: v_stu_full,
+                name: String::from("eleve"),
+                kind: MacroKind::LookupOrCreate {
+                    target: LookupOrCreateTarget::Student {
+                        name_input: PersonNameInput::FullName {
+                            input: ValueInput::required_column(c(0)),
+                            mode: FullNameSplitMode::UppercasePrefixSurname,
+                            separator: String::from(","),
+                        },
+                        case_sensitive: false,
+                    },
+                },
+            }),
+        );
+
+        // PerRow[1]: Student TwoInputs -> expands to 1 step
+        let v_stu_two = plan.alloc_var_id();
+        plan.push_step(
+            Section::PerRow,
+            Step::Macro(MacroStep {
+                id: v_stu_two,
+                name: String::from("eleve_2"),
+                kind: MacroKind::LookupOrCreate {
+                    target: LookupOrCreateTarget::Student {
+                        name_input: PersonNameInput::TwoInputs {
+                            firstname: ValueInput::column(c(1)),
+                            surname: ValueInput::column(c(2)),
+                        },
+                        case_sensitive: true,
+                    },
+                },
+            }),
+        );
+
+        // PerRow[2]: Teacher FullName -> expands to 3 steps
+        let v_tch_full = plan.alloc_var_id();
+        plan.push_step(
+            Section::PerRow,
+            Step::Macro(MacroStep {
+                id: v_tch_full,
+                name: String::from("colleur"),
+                kind: MacroKind::LookupOrCreate {
+                    target: LookupOrCreateTarget::Teacher {
+                        name_input: PersonNameInput::FullName {
+                            input: ValueInput::column(c(3)),
+                            mode: FullNameSplitMode::SeparatorSurnameFirst,
+                            separator: String::from(","),
+                        },
+                        case_sensitive: false,
+                    },
+                },
+            }),
+        );
+
+        // PerRow[3]: Teacher TwoInputs -> expands to 1 step
+        let v_tch_two = plan.alloc_var_id();
+        plan.push_step(
+            Section::PerRow,
+            Step::Macro(MacroStep {
+                id: v_tch_two,
+                name: String::from("colleur_2"),
+                kind: MacroKind::LookupOrCreate {
+                    target: LookupOrCreateTarget::Teacher {
+                        name_input: PersonNameInput::TwoInputs {
+                            firstname: ValueInput::column(c(1)),
+                            surname: ValueInput::column(c(2)),
+                        },
+                        case_sensitive: false,
+                    },
+                },
+            }),
+        );
+
+        // PerRow[4]: Subject -> expands to 1 step
+        let v_subj = plan.alloc_var_id();
+        plan.push_step(
+            Section::PerRow,
+            Step::Macro(MacroStep {
+                id: v_subj,
+                name: String::from("matiere"),
+                kind: MacroKind::LookupOrCreate {
+                    target: LookupOrCreateTarget::Subject {
+                        name: ValueInput::column(c(4)),
+                        case_sensitive: false,
+                        with_interrogation: false,
+                    },
+                },
+            }),
+        );
+
+        // PerRow[5]: Incompat -> expands to 1 step
+        let v_incompat = plan.alloc_var_id();
+        plan.push_step(
+            Section::PerRow,
+            Step::Macro(MacroStep {
+                id: v_incompat,
+                name: String::from("incompat"),
+                kind: MacroKind::LookupOrCreate {
+                    target: LookupOrCreateTarget::Incompat {
+                        name: ValueInput::column(c(5)),
+                        subject: ValueInput::Variable(v_subj),
+                        case_sensitive: true,
+                        default_minimum_free_slots: 2,
+                    },
+                },
+            }),
+        );
+
+        // PerRow[6]: GroupList -> expands to 1 step
+        let v_gl = plan.alloc_var_id();
+        plan.push_step(
+            Section::PerRow,
+            Step::Macro(MacroStep {
+                id: v_gl,
+                name: String::from("groupes"),
+                kind: MacroKind::LookupOrCreate {
+                    target: LookupOrCreateTarget::GroupList {
+                        name: ValueInput::column(c(6)),
+                        case_sensitive: false,
+                        students_per_group_min: 2,
+                        students_per_group_max: 4,
+                        group_count: 10,
+                        prefilled: true,
+                    },
+                },
+            }),
+        );
+
+        // PerRow[7]: WeekPattern -> expands to 1 step
+        let v_wp = plan.alloc_var_id();
+        plan.push_step(
+            Section::PerRow,
+            Step::Macro(MacroStep {
+                id: v_wp,
+                name: String::from("motif"),
+                kind: MacroKind::LookupOrCreate {
+                    target: LookupOrCreateTarget::WeekPattern {
+                        name: ValueInput::column(c(7)),
+                        case_sensitive: true,
+                    },
+                },
+            }),
+        );
+
+        assert!(
+            plan.validate(&sheet).is_empty(),
+            "{:?}",
+            plan.validate(&sheet)
+        );
+
+        // Verify type inference & scope helpers see all macros seamlessly.
+        let types = plan.infer_var_types();
+        assert_eq!(
+            types.get(&v_periods),
+            Some(&ValueType::List(BaseType::Entity(EntityType::Period)))
+        );
+        assert_eq!(
+            types.get(&v_stu_full),
+            Some(&ValueType::Option(BaseType::Entity(EntityType::Student)))
+        );
+        assert_eq!(
+            types.get(&v_subj),
+            Some(&ValueType::Option(BaseType::Entity(EntityType::Subject)))
+        );
+        assert_eq!(plan.variable_name(v_periods), Some("periodes"));
+        assert_eq!(plan.variable_name(v_wp), Some("motif"));
+        assert_eq!(plan.available_vars_before(Section::PerRow, 5).len(), 6);
+        assert_eq!(plan.referenced_col_ids().len(), 8);
+
+        let expanded = plan.expand_with_mapping();
+
+        // Zero macros left in expanded plan.
+        assert!(
+            expanded
+                .plan
+                .before_loop
+                .iter()
+                .chain(expanded.plan.per_row.iter())
+                .all(|s| !matches!(s, Step::Macro(_)))
+        );
+
+        // BeforeLoop: 1 step -> 1 step, reusing v_periods.
+        assert_eq!(expanded.plan.before_loop.len(), 1);
+        assert_eq!(expanded.before_loop_origin, vec![0]);
+        assert_eq!(
+            expanded.plan.before_loop[0],
+            Step::Variable(VariableStep {
+                id: v_periods,
+                name: Some(String::from("periodes")),
+                base_type: BaseType::Entity(EntityType::Period),
+                fallbacks: vec![
+                    FunctionCall::AllEntities {
+                        entity_type: EntityType::Period,
+                    },
+                    FunctionCall::CreatePeriod {
+                        week_count: ValueInput::Constant(ConstantValue::Int(12)),
+                    },
+                ],
+            })
+        );
+
+        // PerRow: 3 + 1 + 3 + 1 + 1 + 1 + 1 + 1 = 12 steps.
+        assert_eq!(expanded.plan.per_row.len(), 12);
+        assert_eq!(
+            expanded.per_row_origin,
+            vec![0, 0, 0, 1, 2, 2, 2, 3, 4, 5, 6, 7]
+        );
+        assert_eq!(expanded.origin(Section::PerRow, 2), 0);
+        assert_eq!(expanded.origin(Section::PerRow, 6), 2);
+        assert_eq!(expanded.origin(Section::PerRow, 11), 7);
+
+        // Student FullName expanded steps: eleve_prenom, eleve_nom, eleve (reusing v_stu_full).
+        let (Step::Variable(s0), Step::Variable(s1), Step::Variable(s2)) = (
+            &expanded.plan.per_row[0],
+            &expanded.plan.per_row[1],
+            &expanded.plan.per_row[2],
+        ) else {
+            panic!("expected 3 VariableSteps for Student FullName");
+        };
+        assert_eq!(s0.name.as_deref(), Some("eleve_prenom"));
+        assert_eq!(s1.name.as_deref(), Some("eleve_nom"));
+        assert!(s0.id.get() > v_wp.get());
+        assert!(s1.id.get() > s0.id.get());
+        assert_eq!(s2.id, v_stu_full);
+        assert_eq!(s2.name.as_deref(), Some("eleve"));
+        assert_eq!(
+            s2.fallbacks,
+            vec![
+                FunctionCall::LookupStudent {
+                    firstname: ValueInput::Variable(s0.id),
+                    surname: ValueInput::Variable(s1.id),
+                    case_sensitive: false,
+                },
+                FunctionCall::CreateStudent {
+                    firstname: ValueInput::Variable(s0.id),
+                    surname: ValueInput::Variable(s1.id),
+                },
+            ]
+        );
+
+        // Subject preserves with_interrogation=false.
+        let Step::Variable(subj_step) = &expanded.plan.per_row[8] else {
+            panic!("expected VariableStep for Subject");
+        };
+        assert_eq!(subj_step.id, v_subj);
+        assert!(matches!(
+            subj_step.fallbacks[1],
+            FunctionCall::CreateSubject {
+                with_interrogation: false,
+                ..
+            }
+        ));
+
+        // Incompat preserves default_minimum_free_slots=2 and subject VarId.
+        let Step::Variable(inc_step) = &expanded.plan.per_row[9] else {
+            panic!("expected VariableStep for Incompat");
+        };
+        assert_eq!(inc_step.id, v_incompat);
+        assert!(matches!(
+            inc_step.fallbacks[1],
+            FunctionCall::CreateIncompat {
+                default_minimum_free_slots: 2,
+                subject: ValueInput::Variable(id),
+                ..
+            } if id == v_subj
+        ));
+
+        // GroupList preserves min/max/count/prefilled.
+        let Step::Variable(gl_step) = &expanded.plan.per_row[10] else {
+            panic!("expected VariableStep for GroupList");
+        };
+        assert_eq!(gl_step.id, v_gl);
+        assert!(matches!(
+            gl_step.fallbacks[1],
+            FunctionCall::CreateGroupList {
+                students_per_group_min: 2,
+                students_per_group_max: 4,
+                group_count: 10,
+                prefilled: true,
+                ..
+            }
+        ));
+
+        // WeekPattern preserves case_sensitive=true.
+        let Step::Variable(wp_step) = &expanded.plan.per_row[11] else {
+            panic!("expected VariableStep for WeekPattern");
+        };
+        assert_eq!(wp_step.id, v_wp);
+        assert!(matches!(
+            wp_step.fallbacks[0],
+            FunctionCall::LookupWeekPattern {
+                case_sensitive: true,
+                ..
+            }
+        ));
+    }
+
+    #[test]
+    fn macro_expansion_deduplicates_internal_helper_names_against_entire_plan() {
+        let sheet = pronote_sheet();
+        let mut plan = ImportPlan::new();
+        plan.sync_columns(&sheet);
+        let c0 = plan.plan_col_id_for_sheet_col(ColId::new(0)).unwrap();
+
+        // User already defined `eleve_prenom` BEFORE the macro, and `eleve_nom` AFTER the macro!
+        let v_before = plan.alloc_var_id();
+        plan.push_step(
+            Section::PerRow,
+            Step::Variable(VariableStep {
+                id: v_before,
+                name: Some(String::from("eleve_prenom")),
+                base_type: BaseType::Scalar(ScalarType::Text),
+                fallbacks: vec![FunctionCall::Value {
+                    base_type: BaseType::Scalar(ScalarType::Text),
+                    input: ValueInput::Constant(ConstantValue::Text(String::from("custom"))),
+                }],
+            }),
+        );
+
+        let v_macro = plan.alloc_var_id();
+        plan.push_step(
+            Section::PerRow,
+            Step::Macro(MacroStep {
+                id: v_macro,
+                name: String::from("eleve"),
+                kind: MacroKind::LookupOrCreate {
+                    target: LookupOrCreateTarget::Student {
+                        name_input: PersonNameInput::FullName {
+                            input: ValueInput::column(c0),
+                            mode: FullNameSplitMode::UppercasePrefixSurname,
+                            separator: String::from(","),
+                        },
+                        case_sensitive: false,
+                    },
+                },
+            }),
+        );
+
+        let v_after = plan.alloc_var_id();
+        plan.push_step(
+            Section::PerRow,
+            Step::Variable(VariableStep {
+                id: v_after,
+                name: Some(String::from("eleve_nom")),
+                base_type: BaseType::Scalar(ScalarType::Text),
+                fallbacks: vec![FunctionCall::Value {
+                    base_type: BaseType::Scalar(ScalarType::Text),
+                    input: ValueInput::Constant(ConstantValue::Text(String::from("later"))),
+                }],
+            }),
+        );
+
+        // Zero errors! Helper names collide with neither earlier nor later user variables.
+        assert!(
+            plan.validate(&sheet).is_empty(),
+            "{:?}",
+            plan.validate(&sheet)
+        );
+
+        let expanded = plan.expand();
+        let names: Vec<Option<&str>> = expanded.per_row.iter().map(|s| s.var_name()).collect();
+        assert_eq!(
+            names,
+            vec![
+                Some("eleve_prenom"),
+                Some("eleve_prenom_2"),
+                Some("eleve_nom_2"),
+                Some("eleve"),
+                Some("eleve_nom"),
+            ]
+        );
+    }
+
+    #[test]
+    fn unfold_macro_preserves_downstream_refs_and_matches_expansion() {
+        let sheet = pronote_sheet();
+        let mut plan = ImportPlan::new();
+        plan.sync_columns(&sheet);
+        let c_eleves = plan.plan_col_id_for_sheet_col(ColId::new(0)).unwrap();
+        let c_opt1 = plan.plan_col_id_for_sheet_col(ColId::new(1)).unwrap();
+
+        let v_periods = plan.alloc_var_id();
+        plan.push_step(
+            Section::BeforeLoop,
+            Step::Macro(MacroStep {
+                id: v_periods,
+                name: String::from("periodes"),
+                kind: MacroKind::EnsurePeriods { week_count: 10 },
+            }),
+        );
+        let v_student = plan.alloc_var_id();
+        plan.push_step(
+            Section::PerRow,
+            Step::Macro(MacroStep {
+                id: v_student,
+                name: String::from("eleve"),
+                kind: MacroKind::LookupOrCreate {
+                    target: LookupOrCreateTarget::Student {
+                        name_input: PersonNameInput::FullName {
+                            input: ValueInput::column(c_eleves),
+                            mode: FullNameSplitMode::UppercasePrefixSurname,
+                            separator: String::from(","),
+                        },
+                        case_sensitive: false,
+                    },
+                },
+            }),
+        );
+        let v_subj = plan.alloc_var_id();
+        plan.push_step(
+            Section::PerRow,
+            Step::Macro(MacroStep {
+                id: v_subj,
+                name: String::from("matiere"),
+                kind: MacroKind::LookupOrCreate {
+                    target: LookupOrCreateTarget::Subject {
+                        name: ValueInput::column(c_opt1),
+                        case_sensitive: false,
+                        with_interrogation: true,
+                    },
+                },
+            }),
+        );
+        plan.push_step(
+            Section::PerRow,
+            Step::Action(ActionStep {
+                action: ActionCall::AssignStudentToSubject {
+                    student: ValueInput::Variable(v_student),
+                    subject: ValueInput::Variable(v_subj),
+                    period: ValueInput::Variable(v_periods),
+                    assigned: ValueInput::Constant(ConstantValue::Bool(true)),
+                },
+            }),
+        );
+
+        let expanded_before = plan.expand();
+
+        // Non-macro indices return false without mutating.
+        assert!(!plan.unfold_macro(Section::PerRow, 2)); // Action
+        assert!(!plan.unfold_macro(Section::PerRow, 99)); // Out of bounds
+
+        // Unfold all 3 macros in place.
+        assert!(plan.unfold_macro(Section::BeforeLoop, 0));
+        assert!(plan.unfold_macro(Section::PerRow, 0)); // expands to 3 steps (indices 0,1,2)
+        assert!(plan.unfold_macro(Section::PerRow, 3)); // Subject macro shifted to index 3
+
+        assert!(
+            plan.validate(&sheet).is_empty(),
+            "{:?}",
+            plan.validate(&sheet)
+        );
+        assert_eq!(plan.per_row.len(), 5);
+        assert_eq!(plan, expanded_before);
+
+        // Allocating a new VarId after unfolding never collides with helper VarIds.
+        let fresh = plan.alloc_var_id();
+        for step in plan.before_loop.iter().chain(plan.per_row.iter()) {
+            assert_ne!(step.var_id(), Some(fresh));
+        }
+    }
+
+    #[test]
+    fn macro_validation_remaps_deduplicates_and_enforces_macro_rules() {
+        let sheet = Sheet::new(
+            vec![
+                (ColId::new(0), Some("Élèves".into())),
+                (ColId::new(1), Some("Option 1".into())),
+            ],
+            Vec::new(),
+        )
+        .unwrap();
+        let p_eleves = PlanColId::new(1);
+        let p_missing_req = PlanColId::new(2);
+        let p_missing_opt = PlanColId::new(3);
+
+        let serialized = BTreeMap::from([
+            (p_eleves, ColumnRef::ByHeader(String::from("Élèves"))),
+            (
+                p_missing_req,
+                ColumnRef::ByHeader(String::from("AbsenteReq")),
+            ),
+            (
+                p_missing_opt,
+                ColumnRef::ByHeader(String::from("AbsenteOpt")),
+            ),
+        ]);
+
+        let mut plan = ImportPlan::new();
+
+        // BeforeLoop[0]: EnsurePeriods with week_count == 0 -> Error
+        let v_p0 = plan.alloc_var_id();
+        plan.push_step(
+            Section::BeforeLoop,
+            Step::Macro(MacroStep {
+                id: v_p0,
+                name: String::from("periodes"),
+                kind: MacroKind::EnsurePeriods { week_count: 0 },
+            }),
+        );
+
+        // PerRow[0]: List<Text> variable to test FullName rejection
+        let v_list = plan.alloc_var_id();
+        plan.push_step(
+            Section::PerRow,
+            Step::Variable(VariableStep {
+                id: v_list,
+                name: Some(String::from("noms_liste")),
+                base_type: BaseType::Scalar(ScalarType::Text),
+                fallbacks: vec![FunctionCall::CombineToList {
+                    base_type: BaseType::Scalar(ScalarType::Text),
+                    items: vec![ValueInput::column(p_eleves)],
+                }],
+            }),
+        );
+
+        // PerRow[1]: FullName Student macro with [Texte] variable -> Error (avoid N×N)
+        let v_stu_list = plan.alloc_var_id();
+        plan.push_step(
+            Section::PerRow,
+            Step::Macro(MacroStep {
+                id: v_stu_list,
+                name: String::from("eleve_liste"),
+                kind: MacroKind::LookupOrCreate {
+                    target: LookupOrCreateTarget::Student {
+                        name_input: PersonNameInput::FullName {
+                            input: ValueInput::Variable(v_list),
+                            mode: FullNameSplitMode::UppercasePrefixSurname,
+                            separator: String::from(","),
+                        },
+                        case_sensitive: false,
+                    },
+                },
+            }),
+        );
+
+        // PerRow[2]: FullName Teacher macro with missing required column -> Error ONCE (deduped!)
+        let v_tch_missing = plan.alloc_var_id();
+        plan.push_step(
+            Section::PerRow,
+            Step::Macro(MacroStep {
+                id: v_tch_missing,
+                name: String::from("colleur_manquant"),
+                kind: MacroKind::LookupOrCreate {
+                    target: LookupOrCreateTarget::Teacher {
+                        name_input: PersonNameInput::FullName {
+                            input: ValueInput::required_column(p_missing_req),
+                            mode: FullNameSplitMode::UppercasePrefixSurname,
+                            separator: String::from(","),
+                        },
+                        case_sensitive: false,
+                    },
+                },
+            }),
+        );
+
+        // PerRow[3]: Subject macro with missing optional column -> Warning ONCE (deduped!)
+        let v_subj_opt = plan.alloc_var_id();
+        plan.push_step(
+            Section::PerRow,
+            Step::Macro(MacroStep {
+                id: v_subj_opt,
+                name: String::from("matiere_opt"),
+                kind: MacroKind::LookupOrCreate {
+                    target: LookupOrCreateTarget::Subject {
+                        name: ValueInput::column(p_missing_opt),
+                        case_sensitive: false,
+                        with_interrogation: true,
+                    },
+                },
+            }),
+        );
+
+        // PerRow[4]: Duplicate macro name ("eleve_liste") + empty name on PerRow[5]
+        let v_dup = plan.alloc_var_id();
+        plan.push_step(
+            Section::PerRow,
+            Step::Macro(MacroStep {
+                id: v_dup,
+                name: String::from("eleve_liste"),
+                kind: MacroKind::LookupOrCreate {
+                    target: LookupOrCreateTarget::Student {
+                        name_input: PersonNameInput::FullName {
+                            input: ValueInput::column(p_eleves),
+                            mode: FullNameSplitMode::UppercasePrefixSurname,
+                            separator: String::from(","),
+                        },
+                        case_sensitive: false,
+                    },
+                },
+            }),
+        );
+        let v_empty = plan.alloc_var_id();
+        plan.push_step(
+            Section::PerRow,
+            Step::Macro(MacroStep {
+                id: v_empty,
+                name: String::from("   "),
+                kind: MacroKind::LookupOrCreate {
+                    target: LookupOrCreateTarget::Student {
+                        name_input: PersonNameInput::FullName {
+                            input: ValueInput::column(p_eleves),
+                            mode: FullNameSplitMode::UppercasePrefixSurname,
+                            separator: String::from(","),
+                        },
+                        case_sensitive: false,
+                    },
+                },
+            }),
+        );
+
+        plan.bind_serialized_columns(serialized, &sheet);
+
+        let diags = plan.validate(&sheet);
+
+        // Helper to filter diagnostics at a specific original step.
+        let at = |section: Section, index: usize| -> Vec<&PlanDiagnostic> {
+            diags
+                .iter()
+                .filter(|d| d.location == DiagnosticLocation::Step { section, index })
+                .collect()
+        };
+
+        // BeforeLoop[0]: week_count == 0
+        let d_b0 = at(Section::BeforeLoop, 0);
+        assert_eq!(d_b0.len(), 1, "BeforeLoop[0] diags: {d_b0:#?}");
+        assert_eq!(d_b0[0].severity, DiagnosticSeverity::Error);
+        assert!(d_b0[0].message.contains("supérieur ou égal à 1"));
+
+        // PerRow[1]: FullName rejects [Texte] variable
+        let d_r1 = at(Section::PerRow, 1);
+        assert_eq!(d_r1.len(), 1, "PerRow[1] diags: {d_r1:#?}");
+        assert_eq!(d_r1[0].severity, DiagnosticSeverity::Error);
+        assert!(d_r1[0].message.contains("Nom complet"));
+        assert!(d_r1[0].message.contains("liste"));
+
+        // PerRow[2]: Missing required column reported ONCE on macro (not twice for Firstname+Surname)
+        let d_r2 = at(Section::PerRow, 2);
+        assert_eq!(d_r2.len(), 1, "PerRow[2] diags: {d_r2:#?}");
+        assert_eq!(d_r2[0].severity, DiagnosticSeverity::Error);
+        assert!(d_r2[0].message.contains("« AbsenteReq »"));
+
+        // PerRow[3]: Missing optional column reported ONCE as Warning (not twice for Lookup+Create)
+        let d_r3 = at(Section::PerRow, 3);
+        assert_eq!(d_r3.len(), 1, "PerRow[3] diags: {d_r3:#?}");
+        assert_eq!(d_r3[0].severity, DiagnosticSeverity::Warning);
+        assert!(d_r3[0].message.contains("« AbsenteOpt »"));
+
+        // PerRow[4]: Duplicate macro name reported ONCE, never mentioning helper names
+        let d_r4 = at(Section::PerRow, 4);
+        assert_eq!(d_r4.len(), 1, "PerRow[4] diags: {d_r4:#?}");
+        assert_eq!(d_r4[0].severity, DiagnosticSeverity::Error);
+        assert!(d_r4[0].message.contains("« eleve_liste »"));
+        assert!(!d_r4[0].message.contains("_prenom"));
+
+        // PerRow[5]: Empty macro name reported ONCE, never mentioning helper names
+        let d_r5 = at(Section::PerRow, 5);
+        assert_eq!(d_r5.len(), 1, "PerRow[5] diags: {d_r5:#?}");
+        assert_eq!(d_r5[0].severity, DiagnosticSeverity::Error);
+        assert!(d_r5[0].message.contains("vide"));
+        assert!(!d_r5[0].message.contains("prenom"));
+    }
+
+    #[test]
+    fn macro_cartesian_product_and_scalar_fullname_var_inference() {
+        let sheet = pronote_sheet();
+        let mut plan = ImportPlan::new();
+        plan.sync_columns(&sheet);
+        let c_eleves = plan.plan_col_id_for_sheet_col(ColId::new(0)).unwrap();
+        let c_opt1 = plan.plan_col_id_for_sheet_col(ColId::new(1)).unwrap();
+        let c_opt2 = plan.plan_col_id_for_sheet_col(ColId::new(2)).unwrap();
+
+        let v_periods = plan.alloc_var_id();
+        plan.push_step(
+            Section::BeforeLoop,
+            Step::Macro(MacroStep {
+                id: v_periods,
+                name: String::from("periodes"),
+                kind: MacroKind::EnsurePeriods { week_count: 10 },
+            }),
+        );
+
+        // Scalar ?Texte variable IS allowed in FullName 1-column macro.
+        let v_raw_name = plan.alloc_var_id();
+        plan.push_step(
+            Section::PerRow,
+            Step::Variable(VariableStep {
+                id: v_raw_name,
+                name: Some(String::from("nom_brut")),
+                base_type: BaseType::Scalar(ScalarType::Text),
+                fallbacks: vec![FunctionCall::Value {
+                    base_type: BaseType::Scalar(ScalarType::Text),
+                    input: ValueInput::column(c_eleves),
+                }],
+            }),
+        );
+        let v_student = plan.alloc_var_id();
+        plan.push_step(
+            Section::PerRow,
+            Step::Macro(MacroStep {
+                id: v_student,
+                name: String::from("eleve"),
+                kind: MacroKind::LookupOrCreate {
+                    target: LookupOrCreateTarget::Student {
+                        name_input: PersonNameInput::FullName {
+                            input: ValueInput::Variable(v_raw_name),
+                            mode: FullNameSplitMode::UppercasePrefixSurname,
+                            separator: String::from(","),
+                        },
+                        case_sensitive: false,
+                    },
+                },
+            }),
+        );
+
+        // List [Texte] variable drives Cartesian product through LookupOrCreate(Subject) -> [Matière].
+        let v_opts = plan.alloc_var_id();
+        plan.push_step(
+            Section::PerRow,
+            Step::Variable(VariableStep {
+                id: v_opts,
+                name: Some(String::from("noms_matieres")),
+                base_type: BaseType::Scalar(ScalarType::Text),
+                fallbacks: vec![FunctionCall::CombineToList {
+                    base_type: BaseType::Scalar(ScalarType::Text),
+                    items: vec![ValueInput::column(c_opt1), ValueInput::column(c_opt2)],
+                }],
+            }),
+        );
+        let v_subjects = plan.alloc_var_id();
+        plan.push_step(
+            Section::PerRow,
+            Step::Macro(MacroStep {
+                id: v_subjects,
+                name: String::from("matieres"),
+                kind: MacroKind::LookupOrCreate {
+                    target: LookupOrCreateTarget::Subject {
+                        name: ValueInput::Variable(v_opts),
+                        case_sensitive: false,
+                        with_interrogation: true,
+                    },
+                },
+            }),
+        );
+
+        // TwoInputs Student macro with a List variable also triggers Cartesian product -> [Élève].
+        let v_students_list = plan.alloc_var_id();
+        plan.push_step(
+            Section::PerRow,
+            Step::Macro(MacroStep {
+                id: v_students_list,
+                name: String::from("eleves_multi"),
+                kind: MacroKind::LookupOrCreate {
+                    target: LookupOrCreateTarget::Student {
+                        name_input: PersonNameInput::TwoInputs {
+                            firstname: ValueInput::Variable(v_opts),
+                            surname: ValueInput::column(c_eleves),
+                        },
+                        case_sensitive: false,
+                    },
+                },
+            }),
+        );
+
+        let assign_step = Step::Action(ActionStep {
+            action: ActionCall::AssignStudentToSubject {
+                student: ValueInput::Variable(v_student),
+                subject: ValueInput::Variable(v_subjects),
+                period: ValueInput::Variable(v_periods),
+                assigned: ValueInput::Constant(ConstantValue::Bool(true)),
+            },
+        });
+        plan.push_step(Section::PerRow, assign_step.clone());
+
+        assert!(
+            plan.validate(&sheet).is_empty(),
+            "{:?}",
+            plan.validate(&sheet)
+        );
+
+        let types = plan.infer_var_types();
+        assert_eq!(
+            types.get(&v_student),
+            Some(&ValueType::Option(BaseType::Entity(EntityType::Student)))
+        );
+        assert_eq!(
+            types.get(&v_subjects),
+            Some(&ValueType::List(BaseType::Entity(EntityType::Subject)))
+        );
+        assert_eq!(
+            types.get(&v_students_list),
+            Some(&ValueType::List(BaseType::Entity(EntityType::Student)))
+        );
+        assert_eq!(
+            plan.step_list_domain(&assign_step),
+            vec![v_subjects, v_periods]
+        );
     }
 }

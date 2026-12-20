@@ -399,9 +399,7 @@ impl ConfigPanel {
                 if exclude == Some((section, index)) {
                     continue;
                 }
-                if let Step::Variable(var) = step
-                    && let Some(ref raw) = var.name
-                {
+                if let Some(raw) = step.var_name() {
                     let trimmed = raw.trim();
                     if !trimmed.is_empty() {
                         names.push(trimmed.to_owned());
@@ -513,6 +511,22 @@ impl ConfigPanel {
                     Step::Action(act) => {
                         let summary = catalog::summarize_action_step(act, &self.plan, &self.sheet);
                         (StepRowKind::Action, summary.clone(), summary)
+                    }
+                    Step::Macro(m) => {
+                        let value_type = var_types
+                            .get(&m.id)
+                            .copied()
+                            .unwrap_or_else(|| m.infer_value_type(&var_types));
+                        let summary = catalog::summarize_macro_step(m, &self.plan, &self.sheet);
+                        let full = catalog::summarize_step(step, &self.plan, &self.sheet);
+                        (
+                            StepRowKind::Variable {
+                                name: Some(m.name.clone()),
+                                value_type,
+                            },
+                            summary,
+                            full,
+                        )
                     }
                 };
 
@@ -980,6 +994,9 @@ impl Component for ConfigPanel {
                             sheet: Arc::clone(&self.sheet),
                             columns: Arc::new(self.plan.columns().clone()),
                         });
+                    }
+                    Step::Macro(_) => {
+                        // Dedicated MacroDialog will be wired in Commit 3.
                     }
                 }
             }

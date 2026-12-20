@@ -1061,4 +1061,211 @@ mod tests {
         assert!(!loaded.python_diverged);
         assert_eq!(loaded.serialized.plan.transaction_label, "A ".repeat(140));
     }
+
+    #[test]
+    fn round_trip_pronote_web_plan_and_all_macro_variants_survive_intact() {
+        use crate::editor::import_assistant::model::{
+            LookupOrCreateTarget, MacroKind, MacroStep, PersonNameInput,
+        };
+
+        let sheet = make_sheet(&[
+            Some("Élèves"),
+            Some("Option 1"),
+            Some("Option 2"),
+            Some("Colleur Prénom"),
+            Some("Colleur Nom"),
+            Some("Incompat"),
+            Some("Groupes"),
+            Some("Motif"),
+            Some("Inutilisée"),
+        ]);
+
+        let mut plan = ImportPlan::new();
+        plan.column_ref_mode = ColumnRefMode::ByHeader;
+        plan.transaction_label = String::from("Importation Pronote Web (macros)");
+        plan.sync_columns(&sheet);
+
+        let cols: Vec<ColId> = sheet.column_ids().collect();
+        let p_eleves = plan.ensure_sheet_col(cols[0]);
+        let p_opt1 = plan.ensure_sheet_col(cols[1]);
+        let p_opt2 = plan.ensure_sheet_col(cols[2]);
+        let p_t_first = plan.ensure_sheet_col(cols[3]);
+        let p_t_last = plan.ensure_sheet_col(cols[4]);
+        let p_incompat = plan.ensure_sheet_col(cols[5]);
+        let p_groups = plan.ensure_sheet_col(cols[6]);
+        let p_wp = plan.ensure_sheet_col(cols[7]);
+        let p_unused = plan.ensure_sheet_col(cols[8]);
+
+        // BeforeLoop: EnsurePeriods
+        let v_periods = plan.alloc_var_id();
+        plan.push_step(
+            Section::BeforeLoop,
+            Step::Macro(MacroStep {
+                id: v_periods,
+                name: String::from("periodes"),
+                kind: MacroKind::EnsurePeriods { week_count: 10 },
+            }),
+        );
+
+        // PerRow: Student FullName + CombineToList + Subject + Assign + Teacher TwoInputs + Incompat + GroupList + WeekPattern
+        let v_student = plan.alloc_var_id();
+        plan.push_step(
+            Section::PerRow,
+            Step::Macro(MacroStep {
+                id: v_student,
+                name: String::from("eleve"),
+                kind: MacroKind::LookupOrCreate {
+                    target: LookupOrCreateTarget::Student {
+                        name_input: PersonNameInput::FullName {
+                            input: ValueInput::required_column(p_eleves),
+                            mode: FullNameSplitMode::UppercasePrefixSurname,
+                            separator: String::from(","),
+                        },
+                        case_sensitive: false,
+                    },
+                },
+            }),
+        );
+        let v_opts = plan.alloc_var_id();
+        plan.push_step(
+            Section::PerRow,
+            Step::Variable(VariableStep {
+                id: v_opts,
+                name: Some(String::from("noms_matieres")),
+                base_type: BaseType::Scalar(ScalarType::Text),
+                fallbacks: vec![FunctionCall::CombineToList {
+                    base_type: BaseType::Scalar(ScalarType::Text),
+                    items: vec![ValueInput::column(p_opt1), ValueInput::column(p_opt2)],
+                }],
+            }),
+        );
+        let v_subjects = plan.alloc_var_id();
+        plan.push_step(
+            Section::PerRow,
+            Step::Macro(MacroStep {
+                id: v_subjects,
+                name: String::from("matieres"),
+                kind: MacroKind::LookupOrCreate {
+                    target: LookupOrCreateTarget::Subject {
+                        name: ValueInput::Variable(v_opts),
+                        case_sensitive: false,
+                        with_interrogation: true,
+                    },
+                },
+            }),
+        );
+        plan.push_step(
+            Section::PerRow,
+            Step::Action(ActionStep {
+                action: ActionCall::AssignStudentToSubject {
+                    student: ValueInput::Variable(v_student),
+                    subject: ValueInput::Variable(v_subjects),
+                    period: ValueInput::Variable(v_periods),
+                    assigned: ValueInput::Constant(ConstantValue::Bool(true)),
+                },
+            }),
+        );
+        let v_teacher = plan.alloc_var_id();
+        plan.push_step(
+            Section::PerRow,
+            Step::Macro(MacroStep {
+                id: v_teacher,
+                name: String::from("colleur"),
+                kind: MacroKind::LookupOrCreate {
+                    target: LookupOrCreateTarget::Teacher {
+                        name_input: PersonNameInput::TwoInputs {
+                            firstname: ValueInput::column(p_t_first),
+                            surname: ValueInput::column(p_t_last),
+                        },
+                        case_sensitive: true,
+                    },
+                },
+            }),
+        );
+        let v_incompat = plan.alloc_var_id();
+        plan.push_step(
+            Section::PerRow,
+            Step::Macro(MacroStep {
+                id: v_incompat,
+                name: String::from("incompat"),
+                kind: MacroKind::LookupOrCreate {
+                    target: LookupOrCreateTarget::Incompat {
+                        name: ValueInput::column(p_incompat),
+                        subject: ValueInput::Variable(v_subjects),
+                        case_sensitive: false,
+                        default_minimum_free_slots: 2,
+                    },
+                },
+            }),
+        );
+        let v_gl = plan.alloc_var_id();
+        plan.push_step(
+            Section::PerRow,
+            Step::Macro(MacroStep {
+                id: v_gl,
+                name: String::from("groupes"),
+                kind: MacroKind::LookupOrCreate {
+                    target: LookupOrCreateTarget::GroupList {
+                        name: ValueInput::column(p_groups),
+                        case_sensitive: false,
+                        students_per_group_min: 2,
+                        students_per_group_max: 3,
+                        group_count: 16,
+                        prefilled: true,
+                    },
+                },
+            }),
+        );
+        let v_wp = plan.alloc_var_id();
+        plan.push_step(
+            Section::PerRow,
+            Step::Macro(MacroStep {
+                id: v_wp,
+                name: String::from("motif"),
+                kind: MacroKind::LookupOrCreate {
+                    target: LookupOrCreateTarget::WeekPattern {
+                        name: ValueInput::column(p_wp),
+                        case_sensitive: false,
+                    },
+                },
+            }),
+        );
+
+        let exported_cols = plan
+            .export_columns(&sheet)
+            .expect("valid macro plan export");
+        assert!(exported_cols.contains_key(&p_eleves));
+        assert!(exported_cols.contains_key(&p_t_first));
+        assert!(exported_cols.contains_key(&p_wp));
+        assert!(!exported_cols.contains_key(&p_unused));
+
+        let script = append_embedded_plan("def main():\n    pass\n", &plan, exported_cols.clone())
+            .expect("embedding macro plan should succeed");
+        let EmbeddedPlanStatus::Valid(mut loaded) = extract_embedded_plan(&script) else {
+            panic!("expected Valid embedded macro plan");
+        };
+        assert!(!loaded.python_diverged);
+        assert_eq!(loaded.serialized.columns, exported_cols);
+        assert_eq!(loaded.serialized.plan.before_loop, plan.before_loop);
+        assert_eq!(loaded.serialized.plan.per_row, plan.per_row);
+        assert!(matches!(
+            loaded.serialized.plan.before_loop[0],
+            Step::Macro(_)
+        ));
+        assert!(matches!(loaded.serialized.plan.per_row[0], Step::Macro(_)));
+
+        // Next VarId allocated after reload is strictly greater than all macro VarIds.
+        let fresh_var = loaded.serialized.plan.alloc_var_id();
+        assert!(fresh_var.get() > v_wp.get());
+
+        // Unknown field inside a MacroStep is rejected by #[serde(deny_unknown_fields)].
+        let hash = compute_python_sha256("pass\n");
+        let bad_macro_json = format!(
+            "pass\n\n{PLAN_BLOCK_START}\n# sha256: {hash}\n# {{\"plan\":{{\"column_ref_mode\":\"ByHeader\",\"transaction_label\":\"T\",\"before_loop\":[{{\"Macro\":{{\"id\":1,\"name\":\"p\",\"kind\":{{\"EnsurePeriods\":{{\"week_count\":10}}}},\"unknown\":1}}}}],\"per_row\":[],\"next_var_id\":2}},\"columns\":{{}}}}\n{PLAN_BLOCK_END}\n"
+        );
+        assert!(matches!(
+            extract_embedded_plan(&bad_macro_json),
+            EmbeddedPlanStatus::Incompatible(_)
+        ));
+    }
 }

@@ -11,7 +11,8 @@ use collomatique_sheets::{HeaderLookupError, Sheet};
 
 use super::model::{
     ActionCall, ActionKind, ActionStep, BaseType, ColumnRef, ColumnRefMode, ConstantValue,
-    EntityType, FullNameSplitMode, FunctionCall, FunctionKind, ImportPlan, LiveColumn, NamePart,
+    EntityType, FullNameSplitMode, FunctionCall, FunctionKind, ImportPlan, LiveColumn,
+    LookupOrCreateEntity, LookupOrCreateTarget, MacroKind, MacroStep, NamePart, PersonNameInput,
     PlanColId, ScalarType, Section, Step, ValueInput, ValueType, VarInfo, VariableStep,
 };
 
@@ -392,6 +393,37 @@ pub fn column_ref_mode_label(mode: ColumnRefMode) -> &'static str {
     }
 }
 
+/// French display label for a [`LookupOrCreateEntity`] target.
+#[allow(dead_code)]
+pub fn lookup_or_create_entity_label(entity: LookupOrCreateEntity) -> &'static str {
+    entity.french_name()
+}
+
+/// French display label for a [`MacroKind`].
+#[allow(dead_code)]
+pub fn macro_kind_label(kind: &MacroKind) -> &'static str {
+    match kind {
+        MacroKind::EnsurePeriods { .. } => "Périodes",
+        MacroKind::LookupOrCreate { .. } => "Chercher ou créer",
+    }
+}
+
+/// Suggested default variable name for a newly created [`MacroKind`].
+#[allow(dead_code)]
+pub fn macro_default_var_name(kind: &MacroKind) -> &'static str {
+    match kind {
+        MacroKind::EnsurePeriods { .. } => "periodes",
+        MacroKind::LookupOrCreate { target } => match target {
+            LookupOrCreateTarget::Student { .. } => "eleve",
+            LookupOrCreateTarget::Teacher { .. } => "colleur",
+            LookupOrCreateTarget::Subject { .. } => "matiere",
+            LookupOrCreateTarget::Incompat { .. } => "incompatibilite",
+            LookupOrCreateTarget::GroupList { .. } => "liste_groupes",
+            LookupOrCreateTarget::WeekPattern { .. } => "motif",
+        },
+    }
+}
+
 // ============================================================================
 // Formatting & concise one-line French summaries
 // ============================================================================
@@ -501,8 +533,8 @@ pub fn summarize_input(input: &ValueInput, plan: &ImportPlan, sheet: &Sheet) -> 
                 base
             }
         }
-        ValueInput::Variable(var_id) => match plan.find_variable(*var_id) {
-            Some((_, _, var)) => match var.name.as_deref() {
+        ValueInput::Variable(var_id) => match plan.find_var_step(*var_id) {
+            Some((_, _, step)) => match step.var_name() {
                 Some(name) if !name.trim().is_empty() => name.trim().to_owned(),
                 Some(_) => format!("var#{}", var_id.get()),
                 None => format!("var#{} (sans nom)", var_id.get()),
@@ -774,6 +806,67 @@ pub fn summarize_action_step(step: &ActionStep, plan: &ImportPlan, sheet: &Sheet
     }
 }
 
+/// Concise one-line French summary of a [`MacroStep`].
+pub fn summarize_macro_step(step: &MacroStep, plan: &ImportPlan, sheet: &Sheet) -> String {
+    let inp = |input: &ValueInput| summarize_input(input, plan, sheet);
+
+    match &step.kind {
+        MacroKind::EnsurePeriods { week_count } => {
+            format!("Périodes existantes, sinon créer ({week_count} sem.)")
+        }
+        MacroKind::LookupOrCreate { target } => match target {
+            LookupOrCreateTarget::Student { name_input, .. } => match name_input {
+                PersonNameInput::TwoInputs { firstname, surname } => {
+                    format!(
+                        "Chercher ou créer élève({}, {})",
+                        inp(firstname),
+                        inp(surname)
+                    )
+                }
+                PersonNameInput::FullName { input, .. } => {
+                    format!("Chercher ou créer élève(Nom complet : {})", inp(input))
+                }
+            },
+            LookupOrCreateTarget::Teacher { name_input, .. } => match name_input {
+                PersonNameInput::TwoInputs { firstname, surname } => {
+                    format!(
+                        "Chercher ou créer colleur({}, {})",
+                        inp(firstname),
+                        inp(surname)
+                    )
+                }
+                PersonNameInput::FullName { input, .. } => {
+                    format!("Chercher ou créer colleur(Nom complet : {})", inp(input))
+                }
+            },
+            LookupOrCreateTarget::Subject {
+                name,
+                with_interrogation,
+                ..
+            } => {
+                if *with_interrogation {
+                    format!("Chercher ou créer matière({})", inp(name))
+                } else {
+                    format!("Chercher ou créer matière({}, sans colle)", inp(name))
+                }
+            }
+            LookupOrCreateTarget::Incompat { name, subject, .. } => {
+                format!(
+                    "Chercher ou créer incompatibilité({}, {})",
+                    inp(name),
+                    inp(subject)
+                )
+            }
+            LookupOrCreateTarget::GroupList { name, .. } => {
+                format!("Chercher ou créer liste de groupes({})", inp(name))
+            }
+            LookupOrCreateTarget::WeekPattern { name, .. } => {
+                format!("Chercher ou créer motif({})", inp(name))
+            }
+        },
+    }
+}
+
 /// Concise one-line French summary of any [`Step`].
 pub fn summarize_step(step: &Step, plan: &ImportPlan, sheet: &Sheet) -> String {
     match step {
@@ -792,6 +885,15 @@ pub fn summarize_step(step: &Step, plan: &ImportPlan, sheet: &Sheet) -> String {
             }
         }
         Step::Action(act) => summarize_action_step(act, plan, sheet),
+        Step::Macro(m) => {
+            let rhs = summarize_macro_step(m, plan, sheet);
+            let name = if m.name.trim().is_empty() {
+                format!("var#{}", m.id.get())
+            } else {
+                m.name.trim().to_owned()
+            };
+            format!("{name} = {rhs}")
+        }
     }
 }
 
@@ -1125,6 +1227,105 @@ pub fn default_action_call(
             group_name: scalar_input(ScalarType::Text),
             student: entity_input(EntityType::Student),
         },
+    }
+}
+
+/// Default [`MacroKind::EnsurePeriods`] (10 weeks).
+#[allow(dead_code)]
+pub fn default_ensure_periods() -> MacroKind {
+    MacroKind::EnsurePeriods { week_count: 10 }
+}
+
+/// Default [`LookupOrCreateTarget`] for `entity` with Collomatique-verified
+/// creation defaults and direct pre-selection of valid inputs.
+#[allow(dead_code)]
+pub fn default_lookup_or_create_target(
+    entity: LookupOrCreateEntity,
+    section: Section,
+    available_vars: &[VarInfo],
+    sheet: &Sheet,
+    columns: &BTreeMap<PlanColId, LiveColumn>,
+) -> LookupOrCreateTarget {
+    let entity_input = |e: EntityType| {
+        default_input_for(BaseType::Entity(e), section, available_vars, sheet, columns)
+    };
+    let scalar_input = |s: ScalarType| {
+        default_input_for(BaseType::Scalar(s), section, available_vars, sheet, columns)
+    };
+
+    match entity {
+        LookupOrCreateEntity::Student => LookupOrCreateTarget::Student {
+            name_input: PersonNameInput::TwoInputs {
+                firstname: scalar_input(ScalarType::Text),
+                surname: scalar_input(ScalarType::Text),
+            },
+            case_sensitive: false,
+        },
+        LookupOrCreateEntity::Teacher => LookupOrCreateTarget::Teacher {
+            name_input: PersonNameInput::TwoInputs {
+                firstname: scalar_input(ScalarType::Text),
+                surname: scalar_input(ScalarType::Text),
+            },
+            case_sensitive: false,
+        },
+        LookupOrCreateEntity::Subject => LookupOrCreateTarget::Subject {
+            name: scalar_input(ScalarType::Text),
+            case_sensitive: false,
+            with_interrogation: true,
+        },
+        LookupOrCreateEntity::Incompat => LookupOrCreateTarget::Incompat {
+            name: scalar_input(ScalarType::Text),
+            subject: entity_input(EntityType::Subject),
+            case_sensitive: false,
+            default_minimum_free_slots: 1,
+        },
+        LookupOrCreateEntity::GroupList => LookupOrCreateTarget::GroupList {
+            name: scalar_input(ScalarType::Text),
+            case_sensitive: false,
+            students_per_group_min: 2,
+            students_per_group_max: 3,
+            group_count: 16,
+            prefilled: false,
+        },
+        LookupOrCreateEntity::WeekPattern => LookupOrCreateTarget::WeekPattern {
+            name: scalar_input(ScalarType::Text),
+            case_sensitive: false,
+        },
+    }
+}
+
+/// Default [`MacroKind::LookupOrCreate`] targeting `entity`.
+#[allow(dead_code)]
+pub fn default_lookup_or_create(
+    entity: LookupOrCreateEntity,
+    section: Section,
+    available_vars: &[VarInfo],
+    sheet: &Sheet,
+    columns: &BTreeMap<PlanColId, LiveColumn>,
+) -> MacroKind {
+    MacroKind::LookupOrCreate {
+        target: default_lookup_or_create_target(entity, section, available_vars, sheet, columns),
+    }
+}
+
+/// Replaces any [`ValueInput::Unset`] slot in `kind` with [`default_input_for`].
+#[allow(dead_code)]
+pub fn resolve_unset_macro_inputs(
+    kind: &mut MacroKind,
+    section: Section,
+    available_vars: &[VarInfo],
+    sheet: &Sheet,
+    columns: &BTreeMap<PlanColId, LiveColumn>,
+) {
+    let expected_types: Vec<BaseType> = kind
+        .inputs()
+        .into_iter()
+        .map(|(_, expected)| expected.base_type)
+        .collect();
+    for (slot, base_type) in kind.inputs_mut().into_iter().zip(expected_types) {
+        if slot.is_unset() {
+            *slot = default_input_for(base_type, section, available_vars, sheet, columns);
+        }
     }
 }
 
@@ -1822,6 +2023,105 @@ mod tests {
         assert_eq!(
             summarize_input(&ValueInput::required_column(c0), &plan, &sheet),
             "col « Élèves » (obligatoire)"
+        );
+    }
+
+    #[test]
+    fn macro_catalog_labels_defaults_and_summaries() {
+        let sheet = pronote_sheet();
+        let mut plan = ImportPlan::new();
+        plan.sync_columns(&sheet);
+        let c0 = plan.ensure_sheet_col(ColId::new(0));
+        let c1 = plan.ensure_sheet_col(ColId::new(1));
+
+        let ensure = default_ensure_periods();
+        assert_eq!(ensure, MacroKind::EnsurePeriods { week_count: 10 });
+        assert_eq!(macro_kind_label(&ensure), "Périodes");
+        assert_eq!(macro_default_var_name(&ensure), "periodes");
+
+        let v_p = plan.alloc_var_id();
+        let p_step = MacroStep {
+            id: v_p,
+            name: String::from("periodes"),
+            kind: ensure,
+        };
+        plan.push_step(Section::BeforeLoop, Step::Macro(p_step.clone()));
+        assert_eq!(
+            summarize_macro_step(&p_step, &plan, &sheet),
+            "Périodes existantes, sinon créer (10 sem.)"
+        );
+        assert_eq!(
+            summarize_step(&Step::Macro(p_step), &plan, &sheet),
+            "periodes = Périodes existantes, sinon créer (10 sem.)"
+        );
+
+        let v_s = plan.alloc_var_id();
+        let stu_full = MacroStep {
+            id: v_s,
+            name: String::from("eleve"),
+            kind: MacroKind::LookupOrCreate {
+                target: LookupOrCreateTarget::Student {
+                    name_input: PersonNameInput::FullName {
+                        input: ValueInput::required_column(c0),
+                        mode: FullNameSplitMode::UppercasePrefixSurname,
+                        separator: String::from(","),
+                    },
+                    case_sensitive: false,
+                },
+            },
+        };
+        plan.push_step(Section::PerRow, Step::Macro(stu_full.clone()));
+        assert_eq!(
+            summarize_step(&Step::Macro(stu_full), &plan, &sheet),
+            "eleve = Chercher ou créer élève(Nom complet : col « Élèves » (obligatoire))"
+        );
+
+        // Referencing a macro variable from a downstream step displays the macro's name.
+        assert_eq!(
+            summarize_input(&ValueInput::Variable(v_s), &plan, &sheet),
+            "eleve"
+        );
+        assert_eq!(
+            summarize_input(&ValueInput::Variable(v_p), &plan, &sheet),
+            "periodes"
+        );
+
+        let available = plan.available_vars_before(Section::PerRow, 1);
+        for entity in LookupOrCreateEntity::ALL {
+            assert!(!lookup_or_create_entity_label(entity).is_empty());
+            let kind = default_lookup_or_create(
+                entity,
+                Section::PerRow,
+                &available,
+                &sheet,
+                plan.columns(),
+            );
+            assert_eq!(macro_kind_label(&kind), "Chercher ou créer");
+            assert!(!macro_default_var_name(&kind).is_empty());
+            let m = MacroStep {
+                id: VarId::new(99),
+                name: macro_default_var_name(&kind).to_owned(),
+                kind,
+            };
+            let summary = summarize_macro_step(&m, &plan, &sheet);
+            assert!(summary.starts_with("Chercher ou créer"));
+        }
+
+        // Check Subject without interrogation summary wording.
+        let subj_no_int = MacroStep {
+            id: VarId::new(100),
+            name: String::from("mat"),
+            kind: MacroKind::LookupOrCreate {
+                target: LookupOrCreateTarget::Subject {
+                    name: ValueInput::column(c1),
+                    case_sensitive: false,
+                    with_interrogation: false,
+                },
+            },
+        };
+        assert_eq!(
+            summarize_macro_step(&subj_no_int, &plan, &sheet),
+            "Chercher ou créer matière(col « Option 1 », sans colle)"
         );
     }
 }
