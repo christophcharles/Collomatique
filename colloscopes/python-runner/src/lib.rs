@@ -81,6 +81,13 @@ pub fn initialize() {
 
 /// Runs one script, hosted or not
 ///
+/// `script_name` and `args` populate `sys.argv` as `[script_name, ...args]`
+/// for the duration of the run; the previous `sys.argv` is restored
+/// unconditionally afterwards, and `sys.stdout` / `sys.stderr` are flushed
+/// even when the script exits via `SystemExit` or raises an error.
+/// A `SystemExit` with `None` or integer `0` (such as `argparse --help` or
+/// `sys.exit(0)`) is treated as a normal completion (`Ok(())`).
+///
 /// `host` is the application a hosted script talks to. `engine` is the
 /// collomatique binary the script's solves re-execute, when the caller is in a
 /// position to know one — a script may still name its own, or the environment
@@ -88,23 +95,50 @@ pub fn initialize() {
 /// afterwards, so a second run in the same process starts clean.
 pub fn run_python_script(
     script: String,
+    script_name: &str,
+    args: &[String],
     host: Option<Arc<dyn Host>>,
     engine: Option<EngineExe>,
 ) -> anyhow::Result<()> {
+    // Validate the script before mutating process-global state so an interior
+    // NUL byte cannot leave `host` or `engine` installed.
+    let cscript = std::ffi::CString::new(script)?;
+
     // Store shared state for Python to access
     collomatique_python::set_host(host);
     collomatique_python::set_engine(engine);
 
-    let cscript = std::ffi::CString::new(script)?;
-    let flush_script = std::ffi::CString::new(
-        "import sys
-sys.stdout.flush()
-sys.stderr.flush()",
-    )?;
-    let result = Python::attach(|py| {
-        py.run(&cscript, None, None)?;
-        py.run(&flush_script, None, None)?;
-        Ok(())
+    let result = Python::attach(|py| -> anyhow::Result<()> {
+        let sys = py.import("sys")?;
+        let prev_argv = sys.getattr("argv").ok();
+        let argv = pyo3::types::PyList::new(
+            py,
+            std::iter::once(script_name).chain(args.iter().map(String::as_str)),
+        )?;
+        sys.setattr("argv", argv)?;
+
+        let run_result = py.run(&cscript, None, None);
+
+        // Flush stdout and stderr unconditionally (even on `SystemExit` or an
+        // exception), so output written before exit is not lost on a pipe.
+        flush_stdio(&sys);
+
+        // Restore `sys.argv` unconditionally so subsequent runs in the same
+        // interpreter start clean even if the script mutated or deleted it.
+        match prev_argv {
+            Some(prev) => {
+                let _ = sys.setattr("argv", prev);
+            }
+            None => {
+                let _ = sys.delattr("argv");
+            }
+        }
+
+        match run_result {
+            Ok(()) => Ok(()),
+            Err(err) if is_zero_system_exit(py, &err) => Ok(()),
+            Err(err) => Err(err.into()),
+        }
     });
 
     // Clear the shared state
@@ -112,6 +146,26 @@ sys.stderr.flush()",
     collomatique_python::set_engine(None);
 
     result
+}
+
+fn flush_stdio(sys: &Bound<'_, pyo3::types::PyModule>) {
+    for stream_name in ["stdout", "stderr"] {
+        if let Ok(stream) = sys.getattr(stream_name)
+            && !stream.is_none()
+        {
+            let _ = stream.call_method0("flush");
+        }
+    }
+}
+
+fn is_zero_system_exit(py: Python<'_>, err: &PyErr) -> bool {
+    if !err.is_instance_of::<pyo3::exceptions::PySystemExit>(py) {
+        return false;
+    }
+    let Ok(code) = err.value(py).getattr("code") else {
+        return false;
+    };
+    code.is_none() || code.extract::<i64>().is_ok_and(|n| n == 0)
 }
 
 /// Where an interactive console's lines come from

@@ -32,7 +32,9 @@ rustPlatform.buildRustPackage rec {
             !(baseName == "target" && type == "directory");
     };
 
-    cargoHash = "sha256-B3fi0k3cD0B7CzcpruK3o2dU93xklx2rEldzEKWVqfs=";
+    cargoLock = {
+        lockFile = ../../Cargo.lock;
+    };
 
     # The test suite is run from the dev shell, not from the package build.
     doCheck = false;

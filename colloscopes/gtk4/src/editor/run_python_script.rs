@@ -25,6 +25,7 @@ pub struct Dialog {
     move_front: bool,
     path: PathBuf,
     script: String,
+    args: Vec<String>,
     end_with_error: bool,
     debug_view: Controller<DebugView>,
     worker: Option<Worker<ColloProtocol>>,
@@ -37,7 +38,12 @@ pub struct Dialog {
 
 #[derive(Debug)]
 pub enum DialogInput {
-    Run(PathBuf, String, AppState<Data, Desc>),
+    Run {
+        path: PathBuf,
+        script: String,
+        args: Vec<String>,
+        app_state: AppState<Data, Desc>,
+    },
     CancelRequest,
     Accept,
 
@@ -193,6 +199,18 @@ impl Component for Dialog {
                         #[watch]
                         set_label: &model.path.to_string_lossy(),
                     },
+                    gtk::Label {
+                        set_margin_all: 5,
+                        add_css_class: "dimmed",
+                        add_css_class: "monospace",
+                        set_wrap: true,
+                        set_wrap_mode: gtk::pango::WrapMode::Char,
+                        set_selectable: true,
+                        #[watch]
+                        set_visible: !model.args.is_empty(),
+                        #[watch]
+                        set_label: &format_args_label(&model.args),
+                    },
                 }
             }
         }
@@ -229,6 +247,7 @@ impl Component for Dialog {
             move_front: false,
             path: PathBuf::new(),
             script: String::new(),
+            args: Vec::new(),
             end_with_error: false,
             debug_view,
             worker: None,
@@ -250,11 +269,17 @@ impl Component for Dialog {
         self.adjust_scrolling = false;
         self.move_front = false;
         match msg {
-            DialogInput::Run(path, script, app_state) => {
+            DialogInput::Run {
+                path,
+                script,
+                args,
+                app_state,
+            } => {
                 self.hidden = false;
                 self.move_front = true;
                 self.path = path;
                 self.script = script;
+                self.args = args;
                 self.app_session = Some(AppSession::new(app_state));
                 self.errors.guard().clear();
                 self.end_with_error = false;
@@ -278,7 +303,11 @@ impl Component for Dialog {
 
                 let spawn_result = Worker::spawn(
                     &EngineExe::Current,
-                    ColloInitMsg::App(AppInitMsg::RunPythonScript(self.script.clone())),
+                    ColloInitMsg::App(AppInitMsg::RunPythonScript {
+                        script: self.script.clone(),
+                        script_name: self.path.to_string_lossy().into_owned(),
+                        args: self.args.clone(),
+                    }),
                     callback,
                 );
 
@@ -446,5 +475,78 @@ impl Dialog {
             tokio::time::sleep(std::time::Duration::from_millis(10)).await;
             DialogCmdOutput::AdjustScrolling
         });
+    }
+}
+
+fn format_single_arg(arg: &str) -> String {
+    let needs_quotes = arg.is_empty()
+        || arg
+            .chars()
+            .any(|c| c.is_whitespace() || c.is_control() || c == '"' || c == '\'');
+    if !needs_quotes {
+        return arg.to_string();
+    }
+    format!("{arg:?}")
+}
+
+pub(super) fn format_args_label(args: &[String]) -> String {
+    if args.is_empty() {
+        return String::new();
+    }
+    let formatted = args
+        .iter()
+        .map(|arg| format_single_arg(arg))
+        .collect::<Vec<_>>()
+        .join(" ");
+    format!("Arguments : {formatted}")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::format_args_label;
+
+    #[test]
+    fn empty_args_produce_empty_label() {
+        assert_eq!(format_args_label(&[]), "");
+    }
+
+    #[test]
+    fn simple_args_are_space_separated_without_quotes() {
+        let args = vec![
+            "--sheet".to_string(),
+            "Feuil1".to_string(),
+            "/tmp/élèves.csv".to_string(),
+        ];
+        assert_eq!(
+            format_args_label(&args),
+            "Arguments : --sheet Feuil1 /tmp/élèves.csv"
+        );
+    }
+
+    #[test]
+    fn args_with_spaces_quotes_or_empty_are_quoted_and_escaped() {
+        let args = vec![
+            "fichier élèves.csv".to_string(),
+            "".to_string(),
+            "a\"b\\c".to_string(),
+            "l'école.xlsx".to_string(),
+        ];
+        assert_eq!(
+            format_args_label(&args),
+            "Arguments : \"fichier élèves.csv\" \"\" \"a\\\"b\\\\c\" \"l'école.xlsx\""
+        );
+    }
+
+    #[test]
+    fn args_with_control_characters_use_escape_sequences() {
+        let args = vec![
+            "--delimiter".to_string(),
+            "\t".to_string(),
+            "ligne1\nligne2\r".to_string(),
+        ];
+        assert_eq!(
+            format_args_label(&args),
+            "Arguments : --delimiter \"\\t\" \"ligne1\\nligne2\\r\""
+        );
     }
 }

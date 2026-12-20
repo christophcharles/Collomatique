@@ -179,6 +179,23 @@ pub async fn save_mps_dialog(
     .map(|h| h.path().to_owned())
 }
 
+pub async fn save_python_dialog(
+    parent: Option<ParentWindowHandle>,
+    default: DefaultSaveFile,
+) -> Option<PathBuf> {
+    with_parent(
+        build_save_dialog(
+            "Enregistrer le script Python",
+            &[("Scripts Python (*.py)", "py"), ("Tous les fichiers", "*")],
+            default,
+        ),
+        parent,
+    )
+    .save_file()
+    .await
+    .map(|h| h.path().to_owned())
+}
+
 pub async fn open_dialog(parent: Option<ParentWindowHandle>) -> Option<PathBuf> {
     generic_open_dialog(
         parent,

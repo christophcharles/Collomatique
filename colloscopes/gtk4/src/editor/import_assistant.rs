@@ -3,6 +3,17 @@ use std::path::Path;
 
 use crate::widgets::sheet_params::CalcPayload;
 
+pub mod action_dialog;
+pub mod cancel_dialog;
+pub mod catalog;
+pub mod codegen;
+pub mod config_panel;
+pub mod input_picker;
+pub mod model;
+pub mod script_panel;
+pub mod sheet_params_dialog;
+pub mod step_list;
+pub mod variable_dialog;
 pub mod window;
 
 /// Which reader a document goes through.

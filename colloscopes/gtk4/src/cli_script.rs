@@ -66,6 +66,8 @@ impl Host for CliHost {
 /// keep is warned about on stderr rather than dropped quietly.
 pub fn run(
     code: String,
+    script_name: String,
+    args: Vec<String>,
     new: bool,
     file: Option<PathBuf>,
     out: Option<PathBuf>,
@@ -107,6 +109,8 @@ pub fn run(
     collomatique_python_runner::initialize();
     let result = collomatique_python_runner::run_python_script(
         code,
+        &script_name,
+        &args,
         host.clone().map(|host| host as Arc<dyn Host>),
         engine,
     );

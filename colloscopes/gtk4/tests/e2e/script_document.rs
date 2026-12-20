@@ -66,10 +66,6 @@ fn reload(path: &Path) -> collomatique_state_colloscopes::Data {
 /// `current_document()`, the script sends an edited one back, and what the run
 /// leaves at `--out` is that one — read back here through the invariant gate,
 /// with the added student in it.
-///
-/// `--out` comes before the positional because `gtk_options` is a trailing
-/// var-arg that takes hyphenated values: after the file, the option would be
-/// swallowed as a GTK argument.
 #[test]
 fn an_opened_document_is_modified_sent_and_written_out() {
     let dir = workspace("out");
@@ -184,5 +180,124 @@ fn a_script_that_only_reads_is_not_warned_at() {
     assert!(
         !stderr.contains(collomatique_ui_text::script::lost_modifications_text()),
         "no warning for a document that was never sent: {stderr}"
+    );
+}
+
+/// Arguments after `--` reach `--python-file` via `sys.argv` alongside a hosted document
+///
+/// Placing `--out` after `[FILE]` also verifies that `--out` is no longer swallowed
+/// by a trailing var-arg: only arguments after `--` go to the script.
+#[test]
+fn script_file_receives_arguments_after_double_dash() {
+    let dir = workspace("args-file");
+    let saved = dir.join("args.collomatique");
+
+    let mut command = Command::new(COLLOMATIQUE);
+    command
+        .arg("--python-file")
+        .arg(manifest_path("tests/e2e/scripts/script_args_e2e.py"))
+        .arg(fixture())
+        .arg("--out")
+        .arg(&saved)
+        .arg("--")
+        .arg("--firstname")
+        .arg("Cédric")
+        .arg("--surname")
+        .arg("Diggory")
+        .env_remove("COLLOMATIQUE_ENGINE");
+
+    let output = succeeds(command);
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    assert!(
+        stdout.contains("added Cédric Diggory"),
+        "expected script output on stdout, got: {stdout}"
+    );
+
+    let data = reload(&saved);
+    let students = &data.get_inner_data().params.students.student_map;
+    assert_eq!(students.len(), 25);
+    assert!(
+        students
+            .iter()
+            .any(|(_, s)| s.desc.firstname == "Cédric" && s.desc.surname == "Diggory"),
+        "the student passed on the command line should be in the saved file"
+    );
+
+    std::fs::remove_dir_all(&dir).expect("the temporary directory should be removable");
+}
+
+/// `-- --help` reaches the Python script's `argparse`, flushes stdout, and exits 0
+#[test]
+fn script_help_after_double_dash_succeeds_and_prints_script_usage() {
+    let mut command = Command::new(COLLOMATIQUE);
+    command
+        .arg("--python-file")
+        .arg(manifest_path("tests/e2e/scripts/script_args_e2e.py"))
+        .arg("--")
+        .arg("--help")
+        .env_remove("COLLOMATIQUE_ENGINE");
+
+    let output = succeeds(command);
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    assert!(
+        stdout.contains("--firstname") && stdout.contains("--surname"),
+        "expected script argparse help on stdout, got: {stdout}"
+    );
+    assert!(
+        !stdout.contains("--rpc-engine"),
+        "clap should not intercept --help after `--`: {stdout}"
+    );
+}
+
+/// `--python` sets `sys.argv[0]` to `"-c"` and forwards arguments verbatim after `--`
+#[test]
+fn inline_python_sets_dash_c_and_forwards_extra_args() {
+    let mut command = Command::new(COLLOMATIQUE);
+    command
+        .arg("--python")
+        .arg("import json, sys; print(json.dumps(sys.argv, ensure_ascii=False))")
+        .arg("--")
+        .arg("--flag")
+        .arg("un argument avec espaces")
+        .arg("élèves_2026.csv")
+        .env_remove("COLLOMATIQUE_ENGINE");
+
+    let output = succeeds(command);
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    assert_eq!(
+        stdout.trim(),
+        r#"["-c", "--flag", "un argument avec espaces", "élèves_2026.csv"]"#
+    );
+}
+
+/// A non-zero `SystemExit` from `argparse` fails the CLI and flushes stderr
+#[test]
+fn script_invalid_args_fail_and_flush_stderr() {
+    let mut command = Command::new(COLLOMATIQUE);
+    command
+        .arg("--python-file")
+        .arg(manifest_path("tests/e2e/scripts/script_args_e2e.py"))
+        .arg("--")
+        .arg("--firstname")
+        .arg("Harry")
+        .arg("--surname")
+        .arg("Potter")
+        .arg("--unknown-flag")
+        .env_remove("COLLOMATIQUE_ENGINE");
+
+    let output = command
+        .output()
+        .expect("the collomatique binary should start");
+
+    assert!(
+        !output.status.success(),
+        "argparse invalid flag should exit non-zero, stdout: {}, stderr: {}",
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr),
+    );
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(
+        stderr.contains("usage: script_args_e2e.py") && stderr.contains("--unknown-flag"),
+        "expected argparse error on stderr, got: {stderr}"
     );
 }

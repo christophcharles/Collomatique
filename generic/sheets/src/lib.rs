@@ -14,12 +14,14 @@
 mod calc;
 mod csv;
 mod encoding;
+mod rows;
 mod sheet;
 
 pub use calc::{CalcError, CalcOptions, CalcWorkbook};
 pub use csv::{CsvError, CsvOptions, read_csv, read_csv_file};
 pub use encoding::guess_encoding;
+pub use rows::{RowSelection, RowSelectionError, format_row_selection, parse_row_selection};
 pub use sheet::{
-    Cell, CellConvError, CellType, ColId, HeaderLookupError, RowId, Sheet, SheetBuildError,
-    SubtableError,
+    Cell, CellConvError, CellType, ColId, HeaderLookupError, HeaderRowError, RowId, Sheet,
+    SheetBuildError, SubtableError,
 };

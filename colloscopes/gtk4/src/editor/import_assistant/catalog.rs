@@ -1,0 +1,1246 @@
+//! Pure-Rust French catalog, formatting, one-line summaries, and default
+//! factories for Import Assistant v2.
+//!
+//! Keeps all French labels, discrete Python API hints, summary formatting, and
+//! Collomatique-verified default builders decoupled from GTK4 widgets.
+
+use chrono::Timelike;
+use collomatique_sheets::{ColId, Sheet};
+
+use super::model::{
+    ActionCall, ActionKind, ActionStep, BaseType, ColumnRefMode, ConstantValue, EntityType,
+    FullNameSplitMode, FunctionCall, FunctionKind, ImportPlan, NamePart, ScalarType, Section, Step,
+    ValueInput, ValueType, VarInfo, VariableStep,
+};
+
+// ============================================================================
+// Types, badges, and tooltips
+// ============================================================================
+
+/// French display name of a [`BaseType`].
+pub fn base_type_name(base_type: BaseType) -> &'static str {
+    base_type.french_name()
+}
+
+/// French plural label for [`FunctionCall::AllEntities`] (e.g. `"Tous les élèves"`).
+pub fn entity_plural_label(entity: EntityType) -> &'static str {
+    match entity {
+        EntityType::Student => "Tous les élèves",
+        EntityType::Subject => "Toutes les matières",
+        EntityType::Teacher => "Tous les colleurs",
+        EntityType::Slot => "Tous les créneaux",
+        EntityType::Incompat => "Toutes les incompatibilités",
+        EntityType::GroupList => "Toutes les listes de groupes",
+        EntityType::WeekPattern => "Tous les motifs de semaines",
+        EntityType::Period => "Toutes les périodes",
+    }
+}
+
+/// Concrete Python expression corresponding to [`FunctionCall::AllEntities`].
+pub fn all_entities_python_hint(entity: EntityType) -> &'static str {
+    match entity {
+        EntityType::Student => "list(doc.students)",
+        EntityType::Subject => "list(doc.subjects)",
+        EntityType::Teacher => "list(doc.teachers)",
+        EntityType::Slot => "list(doc.slots)",
+        EntityType::Incompat => "list(doc.incompats)",
+        EntityType::GroupList => "list(doc.group_lists)",
+        EntityType::WeekPattern => "list(doc.week_patterns)",
+        EntityType::Period => "list(doc.periods)",
+    }
+}
+
+/// Compact French type badge shown next to variables: `?Élève` or `[Matière]`.
+pub fn format_type_badge(value_type: ValueType) -> String {
+    match value_type {
+        ValueType::Option(base) => format!("?{}", base_type_name(base)),
+        ValueType::List(base) => format!("[{}]", base_type_name(base)),
+    }
+}
+
+/// French explanatory tooltip for a variable's type badge.
+pub fn type_badge_tooltip(value_type: ValueType) -> String {
+    match value_type {
+        ValueType::Option(base) => format!(
+            "Valeur optionnelle de type {} (peut être absente / None ; les étapes qui l'utilisent sont ignorées si elle vaut None).",
+            base_type_name(base)
+        ),
+        ValueType::List(base) => format!(
+            "Liste de valeurs de type {} (sans None ; déclenche une itération / produit cartésien sur les étapes qui l'utilisent).",
+            base_type_name(base)
+        ),
+    }
+}
+
+// ============================================================================
+// Function & Action metadata + enum labels
+// ============================================================================
+
+/// French UI metadata and discrete Python API hint for one [`FunctionKind`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct FunctionMeta {
+    pub kind: FunctionKind,
+    pub label: &'static str,
+    pub description: &'static str,
+    pub python_hint: &'static str,
+}
+
+/// Returns the catalog metadata for `kind`.
+pub fn function_meta(kind: FunctionKind) -> FunctionMeta {
+    let (label, description, python_hint) = match kind {
+        FunctionKind::Value => (
+            "Valeur directe / lecture",
+            "Lit et convertit une colonne du tableau, reprend une variable ou renvoie une constante.",
+            "cell.to_*() / valeur directe",
+        ),
+        FunctionKind::SplitFullName => (
+            "Extraire nom ou prénom",
+            "Sépare le nom de famille et le prénom depuis un nom complet.",
+            "split_full_name(...)",
+        ),
+        FunctionKind::SplitText => (
+            "Découper en liste",
+            "Découpe une chaîne de texte en liste selon un séparateur.",
+            "text.split(sep)",
+        ),
+        FunctionKind::CombineToList => (
+            "Regrouper en liste",
+            "Regroupe plusieurs colonnes, variables ou constantes en une seule liste plate.",
+            "[x for x in (...) if x is not None]",
+        ),
+        FunctionKind::Translate => (
+            "Traduire (table de correspondance)",
+            "Associe des valeurs texte à des valeurs cibles ; renvoie None si absente.",
+            "table.get(x)",
+        ),
+        FunctionKind::AllEntities => (
+            "Toutes les entités du document",
+            "Récupère la liste complète des entités déjà présentes dans le document.",
+            "list(doc.<collection>)",
+        ),
+        FunctionKind::LookupStudent => (
+            "Rechercher un élève",
+            "Recherche un élève existant par prénom et nom (correspondance unique).",
+            "doc.students",
+        ),
+        FunctionKind::CreateStudent => (
+            "Créer un élève",
+            "Crée un nouvel élève dans le document s'il n'existe pas déjà.",
+            "doc.students.add(clm.StudentData(firstname, surname))",
+        ),
+        FunctionKind::LookupSubject => (
+            "Rechercher une matière",
+            "Recherche une matière existante par son nom (correspondance unique).",
+            "doc.subjects",
+        ),
+        FunctionKind::CreateSubject => (
+            "Créer une matière",
+            "Crée une nouvelle matière dans le document si elle n'existe pas déjà.",
+            "doc.subjects.add(clm.SubjectData(name))",
+        ),
+        FunctionKind::LookupTeacher => (
+            "Rechercher un colleur",
+            "Recherche un colleur existant par prénom et nom (correspondance unique).",
+            "doc.teachers",
+        ),
+        FunctionKind::CreateTeacher => (
+            "Créer un colleur",
+            "Crée un nouveau colleur dans le document s'il n'existe pas déjà.",
+            "doc.teachers.add(clm.TeacherData(firstname, surname))",
+        ),
+        FunctionKind::CreateSlot => (
+            "Créer un créneau",
+            "Crée un nouveau créneau horaire pour une matière et un colleur.",
+            "doc.slots.add(clm.SlotData(subject, teacher, weekday, start_time))",
+        ),
+        FunctionKind::LookupIncompat => (
+            "Rechercher une incompatibilité",
+            "Recherche une incompatibilité existante par nom et matière.",
+            "doc.incompats",
+        ),
+        FunctionKind::CreateIncompat => (
+            "Créer une incompatibilité",
+            "Crée une nouvelle incompatibilité horaire pour une matière.",
+            "doc.incompats.add(clm.IncompatData(name, subject))",
+        ),
+        FunctionKind::LookupGroupList => (
+            "Rechercher une liste de groupes",
+            "Recherche une liste de groupes existante par son nom.",
+            "doc.group_lists",
+        ),
+        FunctionKind::CreateGroupList => (
+            "Créer une liste de groupes",
+            "Crée une nouvelle liste de groupes dans le document.",
+            "doc.group_lists.add(clm.GroupListData(name))",
+        ),
+        FunctionKind::LookupWeekPattern => (
+            "Rechercher un motif de semaines",
+            "Recherche un motif de semaines existant par son nom.",
+            "doc.week_patterns",
+        ),
+        FunctionKind::CreateWeekPattern => (
+            "Créer un motif de semaines",
+            "Crée un nouveau motif de semaines dans le document.",
+            "doc.week_patterns.add(clm.WeekPatternData(name))",
+        ),
+        FunctionKind::LookupPeriod => (
+            "Rechercher une période",
+            "Recherche une période existante par son rang (1 pour la première période).",
+            "list(doc.periods)[rang - 1]",
+        ),
+        FunctionKind::CreatePeriod => (
+            "Créer une période",
+            "Ajoute une nouvelle période avec le nombre de semaines indiqué.",
+            "doc.periods.add(week_count)",
+        ),
+    };
+
+    FunctionMeta {
+        kind,
+        label,
+        description,
+        python_hint,
+    }
+}
+
+/// Returns the most specific Python API hint for a concrete [`FunctionCall`].
+pub fn function_python_hint(call: &FunctionCall) -> &'static str {
+    match call {
+        FunctionCall::AllEntities { entity_type } => all_entities_python_hint(*entity_type),
+        FunctionCall::Value { base_type, .. } => match base_type {
+            BaseType::Scalar(ScalarType::Text) => "cell.to_text()",
+            BaseType::Scalar(ScalarType::Int) => "cell.to_int()",
+            BaseType::Scalar(ScalarType::Float) => "cell.to_float()",
+            BaseType::Scalar(ScalarType::Bool) => "cell.to_bool()",
+            BaseType::Scalar(ScalarType::Date) => "cell.to_date()",
+            BaseType::Scalar(ScalarType::Time) => "cell.to_time()",
+            BaseType::Scalar(ScalarType::Duration) => "cell.to_duration()",
+            BaseType::Scalar(ScalarType::Weekday) => "parse_weekday(cell.to_text())",
+            BaseType::Entity(_) => "valeur directe",
+        },
+        FunctionCall::CreateSubject {
+            with_interrogation: false,
+            ..
+        } => "doc.subjects.add(clm.SubjectData(name, interrogation=None))",
+        _ => function_meta(call.kind()).python_hint,
+    }
+}
+
+/// French UI metadata and discrete Python API hint for one [`ActionKind`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ActionMeta {
+    pub kind: ActionKind,
+    pub target_entity: EntityType,
+    pub label: &'static str,
+    pub description: &'static str,
+    pub python_hint: &'static str,
+}
+
+/// Returns the catalog metadata for `kind`.
+pub fn action_meta(kind: ActionKind) -> ActionMeta {
+    let (label, description, python_hint) = match kind {
+        // Student (4)
+        ActionKind::SetStudentEmail => (
+            "Définir l'e-mail d'un élève",
+            "Renseigne l'adresse e-mail de l'élève.",
+            "doc.students.update(student, data)",
+        ),
+        ActionKind::SetStudentTel => (
+            "Définir le téléphone d'un élève",
+            "Renseigne le numéro de téléphone de l'élève.",
+            "doc.students.update(student, data)",
+        ),
+        ActionKind::SetStudentExcludedPeriod => (
+            "Exclure / inclure un élève d'une période",
+            "Exclut l'élève d'une période ou l'y réintègre.",
+            "doc.students.update(student, data)",
+        ),
+        ActionKind::AssignStudentToSubject => (
+            "Inscrire / désinscrire un élève",
+            "Inscrit ou désinscrit un élève dans une matière pour une période.",
+            "doc.assignments.set(period, subject, student, assigned)",
+        ),
+
+        // Subject (5)
+        ActionKind::AssociateSubjectGroupList => (
+            "Associer une liste de groupes",
+            "Associe une liste de groupes à une matière sur une période.",
+            "doc.group_lists.set_association(period, subject, group_list)",
+        ),
+        ActionKind::SetSubjectPeriodStatus => (
+            "Activer / désactiver une matière sur une période",
+            "Indique si la matière a lieu pendant la période donnée.",
+            "doc.subjects.set_period_status(subject, period, active)",
+        ),
+        ActionKind::SetSubjectWeekPattern => (
+            "Définir le motif de semaines d'une matière",
+            "Applique un motif de semaines aux interrogations de la matière.",
+            "doc.subjects.update(subject, data)",
+        ),
+        ActionKind::SetSubjectDuration => (
+            "Définir la durée d'interrogation",
+            "Règle la durée (en minutes) des interrogations de la matière.",
+            "doc.subjects.update(subject, data)",
+        ),
+        ActionKind::SetSubjectPeriodicity => (
+            "Définir la périodicité d'interrogation",
+            "Règle la périodicité des interrogations (toutes les N semaines).",
+            "doc.subjects.update(subject, data)",
+        ),
+
+        // Teacher (3)
+        ActionKind::SetTeacherEmail => (
+            "Définir l'e-mail d'un colleur",
+            "Renseigne l'adresse e-mail du colleur.",
+            "doc.teachers.update(teacher, data)",
+        ),
+        ActionKind::SetTeacherTel => (
+            "Définir le téléphone d'un colleur",
+            "Renseigne le numéro de téléphone du colleur.",
+            "doc.teachers.update(teacher, data)",
+        ),
+        ActionKind::AttachTeacherToSubject => (
+            "Rattacher un colleur à une matière",
+            "Déclare que le colleur interroge dans la matière indiquée.",
+            "doc.teachers.update(teacher, data)",
+        ),
+
+        // Slot (3)
+        ActionKind::SetSlotExtraInfo => (
+            "Définir la salle / info d'un créneau",
+            "Renseigne l'information complémentaire (salle, remarque) du créneau.",
+            "doc.slots.update(slot, data)",
+        ),
+        ActionKind::SetSlotWeekPattern => (
+            "Définir le motif de semaines d'un créneau",
+            "Applique un motif de semaines au créneau.",
+            "doc.slots.update(slot, data)",
+        ),
+        ActionKind::SetSlotCost => (
+            "Définir le coût d'un créneau",
+            "Règle le coût (préférence solveur) du créneau.",
+            "doc.slots.update(slot, data)",
+        ),
+
+        // Incompat (3)
+        ActionKind::AddIncompatTimeSlot => (
+            "Ajouter un créneau d'incompatibilité",
+            "Ajoute une plage horaire indisponible à l'incompatibilité.",
+            "doc.incompats.update(incompat, data)",
+        ),
+        ActionKind::SetIncompatWeekPattern => (
+            "Définir le motif de semaines d'une incompatibilité",
+            "Applique un motif de semaines à l'incompatibilité.",
+            "doc.incompats.update(incompat, data)",
+        ),
+        ActionKind::SetIncompatMinFreeSlots => (
+            "Définir le nb min de créneaux libres",
+            "Fixe le nombre minimal de créneaux devant rester libres.",
+            "doc.incompats.update(incompat, data)",
+        ),
+
+        // GroupList (1)
+        ActionKind::AddStudentToGroup => (
+            "Ajouter un élève à un groupe",
+            "Ajoute un élève dans le groupe nommé d'une liste pré-remplie.",
+            "doc.group_lists.update(group_list, data)",
+        ),
+    };
+
+    ActionMeta {
+        kind,
+        target_entity: kind.target_entity(),
+        label,
+        description,
+        python_hint,
+    }
+}
+
+pub fn name_part_label(part: NamePart) -> &'static str {
+    match part {
+        NamePart::Surname => "Nom de famille",
+        NamePart::Firstname => "Prénom",
+    }
+}
+
+pub fn split_mode_label(mode: FullNameSplitMode) -> &'static str {
+    match mode {
+        FullNameSplitMode::UppercasePrefixSurname => "NOM en majuscules au début (ex. DUPONT Jean)",
+        FullNameSplitMode::UppercaseSuffixSurname => "NOM en majuscules à la fin (ex. Jean DUPONT)",
+        FullNameSplitMode::SeparatorSurnameFirst => {
+            "Séparateur : Nom puis Prénom (ex. DUPONT, Jean)"
+        }
+        FullNameSplitMode::SeparatorFirstnameFirst => {
+            "Séparateur : Prénom puis Nom (ex. Jean, DUPONT)"
+        }
+    }
+}
+
+pub fn section_label(section: Section) -> &'static str {
+    match section {
+        Section::BeforeLoop => "Avant la boucle",
+        Section::PerRow => "Pour chaque ligne",
+    }
+}
+
+pub fn column_ref_mode_label(mode: ColumnRefMode) -> &'static str {
+    match mode {
+        ColumnRefMode::ByHeader => "Par nom d'en-tête",
+        ColumnRefMode::ByIndex => "Par numéro de colonne",
+    }
+}
+
+// ============================================================================
+// Formatting & concise one-line French summaries
+// ============================================================================
+
+/// Full column label for dropdown pickers (e.g. `"Col. 1 — Élèves"` or `"Col. 3"`).
+pub fn format_column_label(sheet: &Sheet, col_id: ColId) -> String {
+    match sheet.column_position(col_id) {
+        Some(pos) => match sheet.header(col_id) {
+            Some(header) => format!("Col. {} — {header}", pos + 1),
+            None => format!("Col. {}", pos + 1),
+        },
+        None => format!("Colonne supprimée (#{})", col_id.get() + 1),
+    }
+}
+
+/// Compact column label for one-line step summaries (e.g. `"col « Élèves »"`).
+pub fn format_column_short(sheet: &Sheet, col_id: ColId) -> String {
+    match sheet.column_position(col_id) {
+        Some(pos) => match sheet.header(col_id) {
+            Some(header) => format!("col « {header} »"),
+            None => format!("col #{}", pos + 1),
+        },
+        None => format!("col #{} (?)", col_id.get() + 1),
+    }
+}
+
+/// Formats a [`ConstantValue`] concisely in French.
+pub fn format_constant(constant: &ConstantValue) -> String {
+    match constant {
+        ConstantValue::Text(s) => format!("« {s} »"),
+        ConstantValue::Int(i) => i.to_string(),
+        ConstantValue::Float(x) => format!("{x}"),
+        ConstantValue::Bool(true) => String::from("Vrai"),
+        ConstantValue::Bool(false) => String::from("Faux"),
+        ConstantValue::Date(d) => d.format("%d/%m/%Y").to_string(),
+        ConstantValue::Time(t) => {
+            if t.second() == 0 && t.nanosecond() == 0 {
+                format!("{:02}h{:02}", t.hour(), t.minute())
+            } else {
+                t.format("%H:%M:%S").to_string()
+            }
+        }
+        ConstantValue::Duration(mins) => {
+            if *mins == 0 {
+                String::from("0 min")
+            } else if mins % 60 == 0 {
+                format!("{}h", mins / 60)
+            } else if *mins >= 60 {
+                format!("{}h{:02}", mins / 60, mins % 60)
+            } else {
+                format!("{mins} min")
+            }
+        }
+        ConstantValue::Weekday(w) => w.capitalize().to_owned(),
+    }
+}
+
+/// Formats a [`ValueInput`] concisely for step summaries.
+pub fn summarize_input(input: &ValueInput, plan: &ImportPlan, sheet: &Sheet) -> String {
+    match input {
+        ValueInput::Unset => String::from("(non défini)"),
+        ValueInput::Column(col_id) => format_column_short(sheet, *col_id),
+        ValueInput::Variable(var_id) => match plan.variable_name(*var_id) {
+            Some(name) if !name.trim().is_empty() => name.trim().to_owned(),
+            Some(_) => format!("var#{}", var_id.get()),
+            None => format!("var#{} (supprimée)", var_id.get()),
+        },
+        ValueInput::Constant(c) => format_constant(c),
+    }
+}
+
+/// Concise one-line French summary of a [`FunctionCall`].
+pub fn summarize_function(call: &FunctionCall, plan: &ImportPlan, sheet: &Sheet) -> String {
+    let inp = |input: &ValueInput| summarize_input(input, plan, sheet);
+
+    match call {
+        FunctionCall::Value { input, .. } => inp(input),
+        FunctionCall::SplitFullName { input, part, .. } => {
+            let tag = match part {
+                NamePart::Surname => "Nom",
+                NamePart::Firstname => "Prénom",
+            };
+            format!("{tag}({})", inp(input))
+        }
+        FunctionCall::SplitText {
+            input, separator, ..
+        } => format!("Découper({}, « {separator} »)", inp(input)),
+        FunctionCall::CombineToList { items, .. } => {
+            let parts: Vec<String> = items.iter().map(inp).collect();
+            format!("Regrouper({})", parts.join(", "))
+        }
+        FunctionCall::Translate { input, entries, .. } => {
+            format!("Traduire({}, {} corresp.)", inp(input), entries.len())
+        }
+        FunctionCall::AllEntities { entity_type } => entity_plural_label(*entity_type).to_owned(),
+        FunctionCall::LookupStudent {
+            firstname, surname, ..
+        } => format!("Rechercher élève({}, {})", inp(firstname), inp(surname)),
+        FunctionCall::CreateStudent { firstname, surname } => {
+            format!("Créer élève({}, {})", inp(firstname), inp(surname))
+        }
+        FunctionCall::LookupSubject { name, .. } => format!("Rechercher matière({})", inp(name)),
+        FunctionCall::CreateSubject {
+            name,
+            with_interrogation,
+        } => {
+            if *with_interrogation {
+                format!("Créer matière({})", inp(name))
+            } else {
+                format!("Créer matière({}, sans colle)", inp(name))
+            }
+        }
+        FunctionCall::LookupTeacher {
+            firstname, surname, ..
+        } => format!("Rechercher colleur({}, {})", inp(firstname), inp(surname)),
+        FunctionCall::CreateTeacher { firstname, surname } => {
+            format!("Créer colleur({}, {})", inp(firstname), inp(surname))
+        }
+        FunctionCall::CreateSlot {
+            subject,
+            teacher,
+            weekday,
+            start_time,
+            ..
+        } => format!(
+            "Créer créneau({}, {}, {}, {})",
+            inp(subject),
+            inp(teacher),
+            inp(weekday),
+            inp(start_time),
+        ),
+        FunctionCall::LookupIncompat { name, subject, .. } => {
+            format!(
+                "Rechercher incompatibilité({}, {})",
+                inp(name),
+                inp(subject)
+            )
+        }
+        FunctionCall::CreateIncompat { name, subject, .. } => {
+            format!("Créer incompatibilité({}, {})", inp(name), inp(subject))
+        }
+        FunctionCall::LookupGroupList { name, .. } => {
+            format!("Rechercher liste de groupes({})", inp(name))
+        }
+        FunctionCall::CreateGroupList { name, .. } => {
+            format!("Créer liste de groupes({})", inp(name))
+        }
+        FunctionCall::LookupWeekPattern { name, .. } => {
+            format!("Rechercher motif({})", inp(name))
+        }
+        FunctionCall::CreateWeekPattern { name } => format!("Créer motif({})", inp(name)),
+        FunctionCall::LookupPeriod { rank } => format!("Rechercher période(rang {})", inp(rank)),
+        FunctionCall::CreatePeriod { week_count } => {
+            format!("Créer période({} sem.)", inp(week_count))
+        }
+    }
+}
+
+/// Concise one-line French summary of a [`VariableStep`]'s fallback chain.
+pub fn summarize_variable_step(step: &VariableStep, plan: &ImportPlan, sheet: &Sheet) -> String {
+    if step.fallbacks.is_empty() {
+        return String::from("(aucune fonction)");
+    }
+    step.fallbacks
+        .iter()
+        .map(|f| summarize_function(f, plan, sheet))
+        .collect::<Vec<_>>()
+        .join(" puis ")
+}
+
+/// Concise one-line French summary of an [`ActionStep`].
+pub fn summarize_action_step(step: &ActionStep, plan: &ImportPlan, sheet: &Sheet) -> String {
+    let inp = |input: &ValueInput| summarize_input(input, plan, sheet);
+
+    match &step.action {
+        ActionCall::SetStudentEmail { student, email } => {
+            format!("E-mail de {} ← {}", inp(student), inp(email))
+        }
+        ActionCall::SetStudentTel { student, tel } => {
+            format!("Téléphone de {} ← {}", inp(student), inp(tel))
+        }
+        ActionCall::SetStudentExcludedPeriod {
+            student,
+            period,
+            excluded,
+        } => match excluded {
+            ValueInput::Constant(ConstantValue::Bool(true)) => {
+                format!("Exclure {} de {}", inp(student), inp(period))
+            }
+            ValueInput::Constant(ConstantValue::Bool(false)) => {
+                format!("Inclure {} dans {}", inp(student), inp(period))
+            }
+            _ => format!(
+                "Exclusion({}, {}, {})",
+                inp(student),
+                inp(period),
+                inp(excluded)
+            ),
+        },
+        ActionCall::AssignStudentToSubject {
+            student,
+            subject,
+            period,
+            assigned,
+        } => match assigned {
+            ValueInput::Constant(ConstantValue::Bool(true)) => {
+                format!(
+                    "Inscrire {} en {} ({})",
+                    inp(student),
+                    inp(subject),
+                    inp(period)
+                )
+            }
+            ValueInput::Constant(ConstantValue::Bool(false)) => {
+                format!(
+                    "Désinscrire {} de {} ({})",
+                    inp(student),
+                    inp(subject),
+                    inp(period)
+                )
+            }
+            _ => format!(
+                "Inscription({}, {}, {}, {})",
+                inp(student),
+                inp(subject),
+                inp(period),
+                inp(assigned)
+            ),
+        },
+
+        ActionCall::AssociateSubjectGroupList {
+            period,
+            subject,
+            group_list,
+        } => format!(
+            "Associer {} à {} ({})",
+            inp(group_list),
+            inp(subject),
+            inp(period)
+        ),
+        ActionCall::SetSubjectPeriodStatus {
+            subject,
+            period,
+            active,
+        } => match active {
+            ValueInput::Constant(ConstantValue::Bool(true)) => {
+                format!("Activer {} sur {}", inp(subject), inp(period))
+            }
+            ValueInput::Constant(ConstantValue::Bool(false)) => {
+                format!("Désactiver {} sur {}", inp(subject), inp(period))
+            }
+            _ => format!(
+                "Statut période({}, {}, {})",
+                inp(subject),
+                inp(period),
+                inp(active)
+            ),
+        },
+        ActionCall::SetSubjectWeekPattern {
+            subject,
+            week_pattern,
+        } => format!("Motif de {} ← {}", inp(subject), inp(week_pattern)),
+        ActionCall::SetSubjectDuration { subject, duration } => {
+            format!("Durée de {} ← {}", inp(subject), inp(duration))
+        }
+        ActionCall::SetSubjectPeriodicity {
+            subject,
+            every_n_weeks,
+        } => format!(
+            "Périodicité de {} ← toutes les {} sem.",
+            inp(subject),
+            inp(every_n_weeks)
+        ),
+
+        ActionCall::SetTeacherEmail { teacher, email } => {
+            format!("E-mail de {} ← {}", inp(teacher), inp(email))
+        }
+        ActionCall::SetTeacherTel { teacher, tel } => {
+            format!("Téléphone de {} ← {}", inp(teacher), inp(tel))
+        }
+        ActionCall::AttachTeacherToSubject { teacher, subject } => {
+            format!("Rattacher {} à {}", inp(teacher), inp(subject))
+        }
+
+        ActionCall::SetSlotExtraInfo { slot, extra_info } => {
+            format!("Salle / info de {} ← {}", inp(slot), inp(extra_info))
+        }
+        ActionCall::SetSlotWeekPattern { slot, week_pattern } => {
+            format!("Motif de {} ← {}", inp(slot), inp(week_pattern))
+        }
+        ActionCall::SetSlotCost { slot, cost } => {
+            format!("Coût de {} ← {}", inp(slot), inp(cost))
+        }
+
+        ActionCall::AddIncompatTimeSlot {
+            incompat,
+            weekday,
+            start_time,
+            duration,
+        } => format!(
+            "Ajouter créneau à {} : {} {} ({})",
+            inp(incompat),
+            inp(weekday),
+            inp(start_time),
+            inp(duration)
+        ),
+        ActionCall::SetIncompatWeekPattern {
+            incompat,
+            week_pattern,
+        } => format!("Motif de {} ← {}", inp(incompat), inp(week_pattern)),
+        ActionCall::SetIncompatMinFreeSlots {
+            incompat,
+            min_free_slots,
+        } => format!(
+            "Créneaux libres min de {} ← {}",
+            inp(incompat),
+            inp(min_free_slots)
+        ),
+
+        ActionCall::AddStudentToGroup {
+            group_list,
+            group_name,
+            student,
+        } => format!(
+            "Ajouter {} au groupe {} ({})",
+            inp(student),
+            inp(group_name),
+            inp(group_list)
+        ),
+    }
+}
+
+/// Concise one-line French summary of any [`Step`].
+pub fn summarize_step(step: &Step, plan: &ImportPlan, sheet: &Sheet) -> String {
+    match step {
+        Step::Variable(var) => {
+            let name = if var.name.trim().is_empty() {
+                format!("var#{}", var.id.get())
+            } else {
+                var.name.trim().to_owned()
+            };
+            format!("{name} = {}", summarize_variable_step(var, plan, sheet))
+        }
+        Step::Action(act) => summarize_action_step(act, plan, sheet),
+    }
+}
+
+// ============================================================================
+// Default factories (with verified Collomatique defaults)
+// ============================================================================
+
+/// Default [`ValueInput`] for a parameter expecting `base_type`.
+///
+/// For Collomatique entities, pre-selects the most recently defined in-scope
+/// variable of that entity type when one exists; otherwise returns
+/// [`ValueInput::Unset`]. Scalars always start [`ValueInput::Unset`] so the
+/// user explicitly binds a column, variable, or constant.
+pub fn default_input_for(base_type: BaseType, available_vars: &[VarInfo]) -> ValueInput {
+    if base_type.is_entity()
+        && let Some(var) = available_vars
+            .iter()
+            .rev()
+            .find(|v| v.value_type.base_type() == base_type)
+    {
+        return ValueInput::Variable(var.id);
+    }
+    ValueInput::Unset
+}
+
+/// Builds a default [`FunctionCall`] of `kind` targeting `base_type` with
+/// Collomatique-verified defaults.
+pub fn default_function_call(
+    kind: FunctionKind,
+    base_type: BaseType,
+    available_vars: &[VarInfo],
+) -> FunctionCall {
+    let entity_input = |e: EntityType| default_input_for(BaseType::Entity(e), available_vars);
+
+    match kind {
+        FunctionKind::Value => FunctionCall::Value {
+            base_type,
+            input: default_input_for(base_type, available_vars),
+        },
+        FunctionKind::SplitFullName => FunctionCall::SplitFullName {
+            input: ValueInput::Unset,
+            part: NamePart::Firstname,
+            mode: FullNameSplitMode::UppercasePrefixSurname,
+            separator: String::from(","),
+        },
+        FunctionKind::SplitText => FunctionCall::SplitText {
+            input: ValueInput::Unset,
+            separator: String::from(","),
+            trim: true,
+        },
+        FunctionKind::CombineToList => FunctionCall::CombineToList {
+            base_type,
+            items: vec![ValueInput::Unset, ValueInput::Unset],
+        },
+        FunctionKind::Translate => FunctionCall::Translate {
+            output_type: base_type.as_scalar().unwrap_or(ScalarType::Text),
+            input: ValueInput::Unset,
+            entries: Vec::new(),
+            case_sensitive: false,
+        },
+        FunctionKind::AllEntities => FunctionCall::AllEntities {
+            entity_type: base_type.as_entity().unwrap_or(EntityType::Student),
+        },
+        FunctionKind::LookupStudent => FunctionCall::LookupStudent {
+            firstname: ValueInput::Unset,
+            surname: ValueInput::Unset,
+            case_sensitive: false,
+        },
+        FunctionKind::CreateStudent => FunctionCall::CreateStudent {
+            firstname: ValueInput::Unset,
+            surname: ValueInput::Unset,
+        },
+        FunctionKind::LookupSubject => FunctionCall::LookupSubject {
+            name: ValueInput::Unset,
+            case_sensitive: false,
+        },
+        FunctionKind::CreateSubject => FunctionCall::CreateSubject {
+            name: ValueInput::Unset,
+            // Matches `clm.SubjectData(name)` default (interrogation enabled).
+            with_interrogation: true,
+        },
+        FunctionKind::LookupTeacher => FunctionCall::LookupTeacher {
+            firstname: ValueInput::Unset,
+            surname: ValueInput::Unset,
+            case_sensitive: false,
+        },
+        FunctionKind::CreateTeacher => FunctionCall::CreateTeacher {
+            firstname: ValueInput::Unset,
+            surname: ValueInput::Unset,
+        },
+        FunctionKind::CreateSlot => FunctionCall::CreateSlot {
+            subject: entity_input(EntityType::Subject),
+            teacher: entity_input(EntityType::Teacher),
+            weekday: ValueInput::Unset,
+            start_time: ValueInput::Unset,
+            // Matches `clm.SlotData` defaults (`extra_info=""`, `cost=0`).
+            default_extra_info: String::new(),
+            default_cost: 0,
+        },
+        FunctionKind::LookupIncompat => FunctionCall::LookupIncompat {
+            name: ValueInput::Unset,
+            subject: entity_input(EntityType::Subject),
+            case_sensitive: false,
+        },
+        FunctionKind::CreateIncompat => FunctionCall::CreateIncompat {
+            name: ValueInput::Unset,
+            subject: entity_input(EntityType::Subject),
+            // Matches `clm.IncompatData` default (`minimum_free_slots=1`).
+            default_minimum_free_slots: 1,
+        },
+        FunctionKind::LookupGroupList => FunctionCall::LookupGroupList {
+            name: ValueInput::Unset,
+            case_sensitive: false,
+        },
+        FunctionKind::CreateGroupList => FunctionCall::CreateGroupList {
+            name: ValueInput::Unset,
+            // Matches `clm.GroupListData` defaults: `(2, 3)`, 16 groups, automatic.
+            students_per_group_min: 2,
+            students_per_group_max: 3,
+            group_count: 16,
+            prefilled: false,
+        },
+        FunctionKind::LookupWeekPattern => FunctionCall::LookupWeekPattern {
+            name: ValueInput::Unset,
+            case_sensitive: false,
+        },
+        FunctionKind::CreateWeekPattern => FunctionCall::CreateWeekPattern {
+            name: ValueInput::Unset,
+        },
+        FunctionKind::LookupPeriod => FunctionCall::LookupPeriod {
+            // 1-based rank: first period.
+            rank: ValueInput::Constant(ConstantValue::Int(1)),
+        },
+        FunctionKind::CreatePeriod => FunctionCall::CreatePeriod {
+            week_count: ValueInput::Constant(ConstantValue::Int(10)),
+        },
+    }
+}
+
+/// Builds a default [`ActionCall`] of `kind` with Collomatique-verified
+/// defaults and automatic pre-binding of matching in-scope entity variables.
+pub fn default_action_call(kind: ActionKind, available_vars: &[VarInfo]) -> ActionCall {
+    let entity_input = |e: EntityType| default_input_for(BaseType::Entity(e), available_vars);
+
+    match kind {
+        ActionKind::SetStudentEmail => ActionCall::SetStudentEmail {
+            student: entity_input(EntityType::Student),
+            email: ValueInput::Unset,
+        },
+        ActionKind::SetStudentTel => ActionCall::SetStudentTel {
+            student: entity_input(EntityType::Student),
+            tel: ValueInput::Unset,
+        },
+        ActionKind::SetStudentExcludedPeriod => ActionCall::SetStudentExcludedPeriod {
+            student: entity_input(EntityType::Student),
+            period: entity_input(EntityType::Period),
+            excluded: ValueInput::Constant(ConstantValue::Bool(true)),
+        },
+        ActionKind::AssignStudentToSubject => ActionCall::AssignStudentToSubject {
+            student: entity_input(EntityType::Student),
+            subject: entity_input(EntityType::Subject),
+            period: entity_input(EntityType::Period),
+            assigned: ValueInput::Constant(ConstantValue::Bool(true)),
+        },
+
+        ActionKind::AssociateSubjectGroupList => ActionCall::AssociateSubjectGroupList {
+            period: entity_input(EntityType::Period),
+            subject: entity_input(EntityType::Subject),
+            group_list: entity_input(EntityType::GroupList),
+        },
+        ActionKind::SetSubjectPeriodStatus => ActionCall::SetSubjectPeriodStatus {
+            subject: entity_input(EntityType::Subject),
+            period: entity_input(EntityType::Period),
+            active: ValueInput::Constant(ConstantValue::Bool(false)),
+        },
+        ActionKind::SetSubjectWeekPattern => ActionCall::SetSubjectWeekPattern {
+            subject: entity_input(EntityType::Subject),
+            week_pattern: entity_input(EntityType::WeekPattern),
+        },
+        ActionKind::SetSubjectDuration => ActionCall::SetSubjectDuration {
+            subject: entity_input(EntityType::Subject),
+            // Matches `clm.InterrogationData` default (`duration=60`).
+            duration: ValueInput::Constant(ConstantValue::Duration(60)),
+        },
+        ActionKind::SetSubjectPeriodicity => ActionCall::SetSubjectPeriodicity {
+            subject: entity_input(EntityType::Subject),
+            // Matches `clm.InterrogationData` default (`EveryNWeeks(2)`).
+            every_n_weeks: ValueInput::Constant(ConstantValue::Int(2)),
+        },
+
+        ActionKind::SetTeacherEmail => ActionCall::SetTeacherEmail {
+            teacher: entity_input(EntityType::Teacher),
+            email: ValueInput::Unset,
+        },
+        ActionKind::SetTeacherTel => ActionCall::SetTeacherTel {
+            teacher: entity_input(EntityType::Teacher),
+            tel: ValueInput::Unset,
+        },
+        ActionKind::AttachTeacherToSubject => ActionCall::AttachTeacherToSubject {
+            teacher: entity_input(EntityType::Teacher),
+            subject: entity_input(EntityType::Subject),
+        },
+
+        ActionKind::SetSlotExtraInfo => ActionCall::SetSlotExtraInfo {
+            slot: entity_input(EntityType::Slot),
+            extra_info: ValueInput::Unset,
+        },
+        ActionKind::SetSlotWeekPattern => ActionCall::SetSlotWeekPattern {
+            slot: entity_input(EntityType::Slot),
+            week_pattern: entity_input(EntityType::WeekPattern),
+        },
+        ActionKind::SetSlotCost => ActionCall::SetSlotCost {
+            slot: entity_input(EntityType::Slot),
+            // Matches `clm.SlotData` default (`cost=0`).
+            cost: ValueInput::Constant(ConstantValue::Int(0)),
+        },
+
+        ActionKind::AddIncompatTimeSlot => ActionCall::AddIncompatTimeSlot {
+            incompat: entity_input(EntityType::Incompat),
+            weekday: ValueInput::Unset,
+            start_time: ValueInput::Unset,
+            duration: ValueInput::Constant(ConstantValue::Duration(60)),
+        },
+        ActionKind::SetIncompatWeekPattern => ActionCall::SetIncompatWeekPattern {
+            incompat: entity_input(EntityType::Incompat),
+            week_pattern: entity_input(EntityType::WeekPattern),
+        },
+        ActionKind::SetIncompatMinFreeSlots => ActionCall::SetIncompatMinFreeSlots {
+            incompat: entity_input(EntityType::Incompat),
+            // Matches `clm.IncompatData` default (`minimum_free_slots=1`).
+            min_free_slots: ValueInput::Constant(ConstantValue::Int(1)),
+        },
+
+        ActionKind::AddStudentToGroup => ActionCall::AddStudentToGroup {
+            group_list: entity_input(EntityType::GroupList),
+            group_name: ValueInput::Unset,
+            student: entity_input(EntityType::Student),
+        },
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::editor::import_assistant::model::VarId;
+    use crate::editor::import_assistant::model::tests::{pronote_plan, pronote_sheet};
+    use chrono::{NaiveDate, NaiveTime};
+    use collomatique_time::Weekday;
+
+    #[test]
+    fn all_16_base_types_x_2_shapes_badges_and_tooltips() {
+        for base in BaseType::ALL {
+            let name = base_type_name(base);
+            assert!(!name.is_empty());
+
+            let opt = ValueType::Option(base);
+            assert_eq!(format_type_badge(opt), format!("?{name}"));
+            let opt_tip = type_badge_tooltip(opt);
+            assert!(opt_tip.contains(name));
+            assert!(opt_tip.contains("None"));
+
+            let list = ValueType::List(base);
+            assert_eq!(format_type_badge(list), format!("[{name}]"));
+            let list_tip = type_badge_tooltip(list);
+            assert!(list_tip.contains(name));
+            assert!(list_tip.contains("produit cartésien"));
+        }
+
+        // Spot-check design v2 examples.
+        assert_eq!(
+            format_type_badge(ValueType::Option(BaseType::Entity(EntityType::Student))),
+            "?Élève"
+        );
+        assert_eq!(
+            format_type_badge(ValueType::List(BaseType::Entity(EntityType::Subject))),
+            "[Matière]"
+        );
+
+        for entity in EntityType::ALL {
+            assert!(!entity_plural_label(entity).is_empty());
+            assert!(all_entities_python_hint(entity).starts_with("list(doc."));
+        }
+    }
+
+    #[test]
+    fn all_21_functions_catalog_defaults_and_summaries() {
+        let sheet = pronote_sheet();
+        let plan = pronote_plan();
+
+        for kind in FunctionKind::ALL {
+            let meta = function_meta(kind);
+            assert_eq!(meta.kind, kind);
+            assert!(!meta.label.is_empty());
+            assert!(!meta.description.is_empty());
+            assert!(!meta.python_hint.is_empty());
+        }
+
+        // For every BaseType, every compatible FunctionKind produces a matching return_base_type.
+        for base in BaseType::ALL {
+            let kinds = FunctionKind::for_base_type(base);
+            assert!(!kinds.is_empty());
+            for kind in kinds {
+                let call = default_function_call(kind, base, &[]);
+                assert_eq!(call.kind(), kind);
+                assert_eq!(call.return_base_type(), base);
+                assert!(!function_python_hint(&call).is_empty());
+                assert!(!summarize_function(&call, &plan, &sheet).is_empty());
+            }
+        }
+    }
+
+    #[test]
+    fn all_19_actions_catalog_defaults_and_summaries() {
+        let sheet = pronote_sheet();
+        let plan = pronote_plan();
+        let all_vars = plan.available_vars_before(Section::PerRow, plan.per_row.len());
+
+        for kind in ActionKind::ALL {
+            let meta = action_meta(kind);
+            assert_eq!(meta.kind, kind);
+            assert_eq!(meta.target_entity, kind.target_entity());
+            assert!(!meta.label.is_empty());
+            assert!(!meta.description.is_empty());
+            assert!(!meta.python_hint.is_empty());
+
+            let call = default_action_call(kind, &all_vars);
+            assert_eq!(call.kind(), kind);
+            assert_eq!(call.target_entity(), kind.target_entity());
+
+            let summary = summarize_action_step(&ActionStep { action: call }, &plan, &sheet);
+            assert!(!summary.is_empty());
+        }
+    }
+
+    #[test]
+    fn default_factories_prebind_most_recent_entity_and_keep_collomatique_defaults() {
+        let vars = vec![
+            VarInfo {
+                id: VarId::new(1),
+                name: String::from("p1"),
+                value_type: ValueType::Option(BaseType::Entity(EntityType::Period)),
+                section: Section::BeforeLoop,
+                step_index: 0,
+            },
+            VarInfo {
+                id: VarId::new(2),
+                name: String::from("periodes"),
+                value_type: ValueType::List(BaseType::Entity(EntityType::Period)),
+                section: Section::BeforeLoop,
+                step_index: 1,
+            },
+            VarInfo {
+                id: VarId::new(3),
+                name: String::from("eleve"),
+                value_type: ValueType::Option(BaseType::Entity(EntityType::Student)),
+                section: Section::PerRow,
+                step_index: 0,
+            },
+            VarInfo {
+                id: VarId::new(4),
+                name: String::from("matieres"),
+                value_type: ValueType::List(BaseType::Entity(EntityType::Subject)),
+                section: Section::PerRow,
+                step_index: 1,
+            },
+        ];
+
+        // Entity default picks the most recent matching variable (`periodes`, not `p1`).
+        assert_eq!(
+            default_input_for(BaseType::Entity(EntityType::Period), &vars),
+            ValueInput::Variable(VarId::new(2))
+        );
+        // Scalar default stays Unset.
+        assert_eq!(
+            default_input_for(BaseType::Scalar(ScalarType::Text), &vars),
+            ValueInput::Unset
+        );
+        // AssignStudentToSubject prebinds eleve, matieres, periodes and defaults assigned=true.
+        assert_eq!(
+            default_action_call(ActionKind::AssignStudentToSubject, &vars),
+            ActionCall::AssignStudentToSubject {
+                student: ValueInput::Variable(VarId::new(3)),
+                subject: ValueInput::Variable(VarId::new(4)),
+                period: ValueInput::Variable(VarId::new(2)),
+                assigned: ValueInput::Constant(ConstantValue::Bool(true)),
+            }
+        );
+
+        // Verified Collomatique defaults on creation functions.
+        assert_eq!(
+            default_function_call(
+                FunctionKind::CreateGroupList,
+                BaseType::Entity(EntityType::GroupList),
+                &[],
+            ),
+            FunctionCall::CreateGroupList {
+                name: ValueInput::Unset,
+                students_per_group_min: 2,
+                students_per_group_max: 3,
+                group_count: 16,
+                prefilled: false,
+            }
+        );
+        assert_eq!(
+            default_function_call(
+                FunctionKind::CreateSubject,
+                BaseType::Entity(EntityType::Subject),
+                &[],
+            ),
+            FunctionCall::CreateSubject {
+                name: ValueInput::Unset,
+                with_interrogation: true,
+            }
+        );
+    }
+
+    #[test]
+    fn enum_labels_and_formatting_helpers() {
+        for part in NamePart::ALL {
+            assert!(!name_part_label(part).is_empty());
+        }
+        for mode in FullNameSplitMode::ALL {
+            assert!(!split_mode_label(mode).is_empty());
+        }
+        assert_eq!(section_label(Section::BeforeLoop), "Avant la boucle");
+        assert_eq!(section_label(Section::PerRow), "Pour chaque ligne");
+        assert_eq!(
+            column_ref_mode_label(ColumnRefMode::ByHeader),
+            "Par nom d'en-tête"
+        );
+        assert_eq!(
+            column_ref_mode_label(ColumnRefMode::ByIndex),
+            "Par numéro de colonne"
+        );
+
+        let sheet = pronote_sheet();
+        assert_eq!(
+            format_column_label(&sheet, ColId::new(0)),
+            "Col. 1 — Élèves"
+        );
+        assert_eq!(format_column_short(&sheet, ColId::new(0)), "col « Élèves »");
+        assert_eq!(
+            format_column_label(&sheet, ColId::new(99)),
+            "Colonne supprimée (#100)"
+        );
+
+        assert_eq!(
+            format_constant(&ConstantValue::Text(String::from("Maths"))),
+            "« Maths »"
+        );
+        assert_eq!(format_constant(&ConstantValue::Int(42)), "42");
+        assert_eq!(format_constant(&ConstantValue::Bool(true)), "Vrai");
+        assert_eq!(format_constant(&ConstantValue::Bool(false)), "Faux");
+        assert_eq!(
+            format_constant(&ConstantValue::Date(
+                NaiveDate::from_ymd_opt(2026, 9, 7).unwrap()
+            )),
+            "07/09/2026"
+        );
+        assert_eq!(
+            format_constant(&ConstantValue::Time(
+                NaiveTime::from_hms_opt(14, 30, 0).unwrap()
+            )),
+            "14h30"
+        );
+        assert_eq!(format_constant(&ConstantValue::Duration(60)), "1h");
+        assert_eq!(format_constant(&ConstantValue::Duration(90)), "1h30");
+        assert_eq!(format_constant(&ConstantValue::Duration(45)), "45 min");
+        assert_eq!(
+            format_constant(&ConstantValue::Weekday(Weekday(chrono::Weekday::Thu))),
+            "Jeudi"
+        );
+    }
+
+    #[test]
+    fn pronote_web_plan_summaries_are_concise_and_readable() {
+        let sheet = pronote_sheet();
+        let plan = pronote_plan();
+
+        let before_summaries: Vec<String> = plan
+            .before_loop
+            .iter()
+            .map(|s| summarize_step(s, &plan, &sheet))
+            .collect();
+        assert_eq!(
+            before_summaries,
+            vec![
+                "p1 = Rechercher période(rang 1) puis Créer période(10 sem.)",
+                "periodes = Toutes les périodes",
+            ]
+        );
+
+        let per_row_summaries: Vec<String> = plan
+            .per_row
+            .iter()
+            .map(|s| summarize_step(s, &plan, &sheet))
+            .collect();
+        assert_eq!(
+            per_row_summaries,
+            vec![
+                "prenom = Prénom(col « Élèves »)",
+                "nom = Nom(col « Élèves »)",
+                "eleve = Rechercher élève(prenom, nom) puis Créer élève(prenom, nom)",
+                "noms_options = Regrouper(col « Option 1 », col « Option 2 », col « Option 3 », col « Autres options »)",
+                "matieres = Rechercher matière(noms_options) puis Créer matière(noms_options)",
+                "Inscrire eleve en matieres (periodes)",
+            ]
+        );
+    }
+}

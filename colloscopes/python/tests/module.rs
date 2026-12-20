@@ -16191,3 +16191,110 @@ fn document_reports_incompatibility_violations_per_cell() {
 
     std::fs::remove_dir_all(&dir).expect("the temporary directory should be removable");
 }
+
+#[test]
+fn sheets_open_read_filter_and_convert() {
+    let dir = workspace("sheets");
+
+    let fixtures_dir = Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("../../generic/sheets/tests/fixtures")
+        .canonicalize()
+        .expect("generic/sheets fixtures should be in the repository");
+    let fixture_ods = fixtures_dir.join("eleves.ods");
+    let fixture_xlsx = fixtures_dir.join("eleves.xlsx");
+
+    let upper_xlsx = dir.join("UPPER.XLSX");
+    std::fs::copy(&fixture_xlsx, &upper_xlsx).expect("fixture xlsx should be copyable");
+
+    // UTF-8 with BOM, semicolon-delimited, exercising all cell conversions,
+    // whitespace-only cells, empty cells, empty headers, and ragged rows.
+    let csv_utf8_bom = dir.join("utf8_bom.csv");
+    let mut bom_bytes = vec![0xEF, 0xBB, 0xBF];
+    bom_bytes.extend_from_slice(
+        concat!(
+            "Prénom;Nom;Entier;Flottant;Bool;Date;Heure;DateHeure;Durée;\n",
+            "  Éléonore  ;Dupont;42;12,5;vrai;2007-01-01;08:30;2007-01-01T08:30:15;1:30:45;extra\n",
+            "   ;Martin;-7;3.25;faux;31/12/2008;8h;31/12/2008 14h15;-0:15:00\n",
+            ";Dupont;abc;xyz;peut-être;pas-une-date;pas-une-heure;pas-une-dateheure;pas-une-durée\n",
+        )
+        .as_bytes(),
+    );
+    std::fs::write(&csv_utf8_bom, bom_bytes).expect("utf8 bom csv should be writable");
+
+    // Windows-1252, comma-delimited, with enough French accented words for
+    // statistical encoding detection as well as explicit encoding override.
+    let csv_win1252 = dir.join("win1252.csv");
+    let win_text = concat!(
+        "Prénom,Ville\n",
+        "Chloé,Épinal\n",
+        "Jérôme,Besançon\n",
+        "Noémie,Orléans\n",
+        "Gaëlle,Béziers\n",
+        "Hélène,Périgueux\n",
+    );
+    let (win_bytes, _, had_errors) = encoding_rs::WINDOWS_1252.encode(win_text);
+    assert!(!had_errors, "all characters fit in windows-1252");
+    std::fs::write(&csv_win1252, win_bytes.as_ref()).expect("win1252 csv should be writable");
+
+    // Tab-delimited CSV.
+    let csv_tsv = dir.join("tab.tsv");
+    std::fs::write(&csv_tsv, "Nom\tGroupe\nDupont\tG1\n").expect("tsv should be writable");
+
+    // CSV with 2-line preamble and header on line 3.
+    let csv_preamble = dir.join("preamble.csv");
+    std::fs::write(
+        &csv_preamble,
+        concat!(
+            "Export Collomatique;\n",
+            "Année 2026;\n",
+            "  Nom ; Classe \n",
+            "Alpha;MPSI\n",
+            "Beta;PCSI\n",
+            "Gamma;MP2I\n",
+        ),
+    )
+    .expect("preamble csv should be writable");
+
+    // CSV with duplicate headers.
+    let csv_dup_headers = dir.join("dup_headers.csv");
+    std::fs::write(&csv_dup_headers, "Nom;Note;Note\nDupont;14;17\n")
+        .expect("dup_headers csv should be writable");
+
+    // Empty CSV file.
+    let csv_empty = dir.join("empty.csv");
+    std::fs::write(&csv_empty, b"").expect("empty csv should be writable");
+
+    // Corrupt spreadsheet files.
+    let corrupt_xlsx = dir.join("corrupt.xlsx");
+    std::fs::write(&corrupt_xlsx, b"not a valid xlsx archive")
+        .expect("corrupt xlsx should be writable");
+    let corrupt_ods = dir.join("corrupt.ods");
+    std::fs::write(&corrupt_ods, b"not a valid ods archive")
+        .expect("corrupt ods should be writable");
+
+    // Nonexistent paths used to assert validation runs before disk I/O and
+    // missing files raise LoadError.
+    let missing_csv = dir.join("missing.csv");
+    let missing_xlsx = dir.join("missing.xlsx");
+    let missing_ods = dir.join("missing.ods");
+
+    run(include_str!("scripts/sheets.py"), |globals| {
+        globals.set_item("fixture_ods", &fixture_ods)?;
+        globals.set_item("fixture_xlsx", &fixture_xlsx)?;
+        globals.set_item("upper_xlsx", &upper_xlsx)?;
+        globals.set_item("csv_utf8_bom", &csv_utf8_bom)?;
+        globals.set_item("csv_win1252", &csv_win1252)?;
+        globals.set_item("csv_tsv", &csv_tsv)?;
+        globals.set_item("csv_preamble", &csv_preamble)?;
+        globals.set_item("csv_dup_headers", &csv_dup_headers)?;
+        globals.set_item("csv_empty", &csv_empty)?;
+        globals.set_item("corrupt_xlsx", &corrupt_xlsx)?;
+        globals.set_item("corrupt_ods", &corrupt_ods)?;
+        globals.set_item("missing_csv", &missing_csv)?;
+        globals.set_item("missing_xlsx", &missing_xlsx)?;
+        globals.set_item("missing_ods", &missing_ods)?;
+        Ok(())
+    });
+
+    std::fs::remove_dir_all(&dir).expect("the temporary directory should be removable");
+}

@@ -70,3 +70,30 @@ fn console_messages_round_trip() {
         );
     }
 }
+
+#[test]
+fn run_python_script_init_message_round_trips() {
+    for init in [
+        ColloInitMsg::App(AppInitMsg::RunPythonScript {
+            script: "print('hello')".to_string(),
+            script_name: "script.py".to_string(),
+            args: Vec::new(),
+        }),
+        ColloInitMsg::App(AppInitMsg::RunPythonScript {
+            script: "import sys\nprint(sys.argv)".to_string(),
+            script_name: "/chemin/avec espaces/import élèves.py".to_string(),
+            args: vec![
+                "--flag".to_string(),
+                "-v".to_string(),
+                "--".to_string(),
+                "fichier avec espaces.csv".to_string(),
+                "élèves_2026_éàü.xlsx".to_string(),
+            ],
+        }),
+    ] {
+        assert_eq!(
+            ColloInitMsg::from_text_msg(&init.to_text_msg()).unwrap(),
+            init
+        );
+    }
+}

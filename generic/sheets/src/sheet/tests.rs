@@ -46,6 +46,7 @@ fn empty_text_is_not_representable() {
 #[test]
 fn empty_and_blank_cells_convert_to_nothing() {
     for cell in [Cell::Empty, Cell::text("   "), Cell::text("\t")] {
+        assert_eq!(cell.to_text(), Ok(None), "{cell:?}");
         assert_eq!(cell.to_float(), Ok(None), "{cell:?}");
         assert_eq!(cell.to_int(), Ok(None), "{cell:?}");
         assert_eq!(cell.to_bool(), Ok(None), "{cell:?}");
@@ -60,6 +61,7 @@ fn empty_and_blank_cells_convert_to_nothing() {
 fn error_cells_never_convert_but_still_display() {
     let cell = Cell::Error("#DIV/0!".to_string());
     let expected = CellConvError::ErrorCell("#DIV/0!".to_string());
+    assert_eq!(cell.to_text().unwrap_err(), expected);
     assert_eq!(cell.to_float().unwrap_err(), expected);
     assert_eq!(cell.to_int().unwrap_err(), expected);
     assert_eq!(cell.to_bool().unwrap_err(), expected);
@@ -68,6 +70,40 @@ fn error_cells_never_convert_but_still_display() {
     assert_eq!(cell.to_datetime().unwrap_err(), expected);
     assert_eq!(cell.to_duration().unwrap_err(), expected);
     assert_eq!(cell.to_string(), "#DIV/0!");
+}
+
+#[test]
+fn to_text_trims_text_and_formats_every_typed_variant() {
+    assert_eq!(
+        Cell::text("  Éloïse  ").to_text(),
+        Ok(Some("Éloïse".to_string()))
+    );
+    assert_eq!(Cell::text("\tNom\n").to_text(), Ok(Some("Nom".to_string())));
+    assert_eq!(Cell::Int(12).to_text(), Ok(Some("12".to_string())));
+    assert_eq!(Cell::Float(12.5).to_text(), Ok(Some("12.5".to_string())));
+    assert_eq!(Cell::Float(12.0).to_text(), Ok(Some("12".to_string())));
+    assert_eq!(Cell::Bool(true).to_text(), Ok(Some("true".to_string())));
+    assert_eq!(Cell::Bool(false).to_text(), Ok(Some("false".to_string())));
+    assert_eq!(
+        Cell::Date(date(2026, 8, 30)).to_text(),
+        Ok(Some("2026-08-30".to_string()))
+    );
+    assert_eq!(
+        Cell::Time(time(8, 30, 0)).to_text(),
+        Ok(Some("08:30:00".to_string()))
+    );
+    assert_eq!(
+        Cell::DateTime(date(2026, 8, 30).and_time(time(8, 30, 0))).to_text(),
+        Ok(Some("2026-08-30 08:30:00".to_string()))
+    );
+    assert_eq!(
+        Cell::Duration(Duration::seconds(3 * 3600 + 5 * 60 + 7)).to_text(),
+        Ok(Some("3:05:07".to_string()))
+    );
+    assert_eq!(
+        Cell::Duration(-Duration::seconds(90)).to_text(),
+        Ok(Some("-0:01:30".to_string()))
+    );
 }
 
 #[test]
@@ -392,5 +428,206 @@ fn ill_formed_sheets_are_refused() {
             found: 1,
             expected: 2,
         })
+    );
+}
+
+#[test]
+fn promote_header_row_drops_banner_rows_and_preserves_identities() {
+    let raw = Sheet::new(
+        vec![
+            (ColId::new(0), None),
+            (ColId::new(1), None),
+            (ColId::new(2), None),
+        ],
+        vec![
+            (
+                RowId::new(0),
+                vec![Cell::text("Lycée Henri-IV"), Cell::Empty, Cell::Empty],
+            ),
+            (RowId::new(1), vec![Cell::Empty, Cell::Empty, Cell::Empty]),
+            (
+                RowId::new(2),
+                vec![Cell::text("  Nom  "), Cell::Int(2026), Cell::text("   ")],
+            ),
+            (
+                RowId::new(3),
+                vec![Cell::text("Éloïse"), Cell::Int(1), Cell::Empty],
+            ),
+            (
+                RowId::new(4),
+                vec![Cell::text("Bruno"), Cell::Int(2), Cell::text("noté")],
+            ),
+        ],
+    )
+    .unwrap();
+
+    let promoted = raw.promote_header_row(RowId::new(2)).unwrap();
+    assert_eq!(
+        promoted.column_ids().collect::<Vec<_>>(),
+        vec![ColId::new(0), ColId::new(1), ColId::new(2)]
+    );
+    assert_eq!(
+        promoted.headers().collect::<Vec<_>>(),
+        vec![Some("Nom"), Some("2026"), None]
+    );
+    assert_eq!(
+        promoted.row_ids().collect::<Vec<_>>(),
+        vec![RowId::new(3), RowId::new(4)]
+    );
+    assert_eq!(
+        promoted.get(RowId::new(3), ColId::new(0)),
+        Some(&Cell::text("Éloïse"))
+    );
+    assert_eq!(
+        promoted.get(RowId::new(4), ColId::new(2)),
+        Some(&Cell::text("noté"))
+    );
+}
+
+#[test]
+fn promote_header_row_replaces_existing_headers() {
+    let existing = sheet();
+    // Row 1 has ["Éloïse", 1, Empty]; column 2 already had None, column 0 and 1 had headers.
+    // Let's also test replacing a previously non-empty header with None.
+    let with_all_headers = Sheet::new(
+        vec![
+            (ColId::new(0), Some("Old0".to_string())),
+            (ColId::new(1), Some("Old1".to_string())),
+            (ColId::new(2), Some("Old2".to_string())),
+        ],
+        vec![
+            (
+                RowId::new(1),
+                vec![Cell::text("Nom"), Cell::Empty, Cell::text("   ")],
+            ),
+            (
+                RowId::new(2),
+                vec![Cell::text("Bruno"), Cell::Int(2), Cell::text("noté")],
+            ),
+        ],
+    )
+    .unwrap();
+
+    let promoted = with_all_headers.promote_header_row(RowId::new(1)).unwrap();
+    assert_eq!(
+        promoted.headers().collect::<Vec<_>>(),
+        vec![Some("Nom"), None, None]
+    );
+    assert_eq!(promoted.row_ids().collect::<Vec<_>>(), vec![RowId::new(2)]);
+
+    let promoted_existing = existing.promote_header_row(RowId::new(1)).unwrap();
+    assert_eq!(
+        promoted_existing.headers().collect::<Vec<_>>(),
+        vec![Some("Éloïse"), Some("1"), None]
+    );
+    assert_eq!(
+        promoted_existing.row_ids().collect::<Vec<_>>(),
+        vec![RowId::new(2), RowId::new(3)]
+    );
+}
+
+#[test]
+fn promote_last_row_leaves_zero_data_rows() {
+    let sheet = sheet();
+    let promoted = sheet.promote_header_row(RowId::new(3)).unwrap();
+    assert_eq!(
+        promoted.headers().collect::<Vec<_>>(),
+        vec![Some("Camille"), Some("1"), None]
+    );
+    assert_eq!(promoted.row_count(), 0);
+    assert_eq!(promoted.row_ids().collect::<Vec<_>>(), vec![]);
+}
+
+#[test]
+fn promote_header_row_rejects_unknown_row_and_empty_sheet() {
+    let sheet = sheet();
+    assert_eq!(
+        sheet.promote_header_row(RowId::new(0)),
+        Err(HeaderRowError::UnknownRow(RowId::new(0)))
+    );
+    assert_eq!(
+        sheet.promote_header_row(RowId::new(99)),
+        Err(HeaderRowError::UnknownRow(RowId::new(99)))
+    );
+
+    let empty = Sheet::new(vec![(ColId::new(0), None)], vec![]).unwrap();
+    assert_eq!(
+        empty.promote_header_row(RowId::new(0)),
+        Err(HeaderRowError::UnknownRow(RowId::new(0)))
+    );
+}
+
+#[test]
+fn promote_header_row_preserves_sparse_ids_from_subtable() {
+    let raw = Sheet::new(
+        vec![
+            (ColId::new(0), None),
+            (ColId::new(1), None),
+            (ColId::new(2), None),
+            (ColId::new(3), None),
+        ],
+        vec![
+            (
+                RowId::new(0),
+                vec![Cell::text("Banner"), Cell::Empty, Cell::Empty, Cell::Empty],
+            ),
+            (
+                RowId::new(2),
+                vec![
+                    Cell::text("Skip"),
+                    Cell::text("Prénom"),
+                    Cell::text("Skip2"),
+                    Cell::text("Note"),
+                ],
+            ),
+            (
+                RowId::new(5),
+                vec![
+                    Cell::text("x"),
+                    Cell::text("Alice"),
+                    Cell::text("y"),
+                    Cell::Int(18),
+                ],
+            ),
+            (
+                RowId::new(9),
+                vec![
+                    Cell::text("x"),
+                    Cell::text("Bob"),
+                    Cell::text("y"),
+                    Cell::Int(15),
+                ],
+            ),
+        ],
+    )
+    .unwrap();
+
+    let sub = raw
+        .subtable(
+            &[RowId::new(2), RowId::new(5), RowId::new(9)],
+            &[ColId::new(1), ColId::new(3)],
+        )
+        .unwrap();
+
+    let promoted = sub.promote_header_row(RowId::new(2)).unwrap();
+    assert_eq!(
+        promoted.column_ids().collect::<Vec<_>>(),
+        vec![ColId::new(1), ColId::new(3)]
+    );
+    assert_eq!(
+        promoted.headers().collect::<Vec<_>>(),
+        vec![Some("Prénom"), Some("Note")]
+    );
+    assert_eq!(
+        promoted.row_ids().collect::<Vec<_>>(),
+        vec![RowId::new(5), RowId::new(9)]
+    );
+    assert_eq!(
+        promoted.get(RowId::new(5), ColId::new(1)),
+        Some(&Cell::text("Alice"))
+    );
+    assert_eq!(
+        promoted.get(RowId::new(9), ColId::new(3)),
+        Some(&Cell::Int(15))
     );
 }
