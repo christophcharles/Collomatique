@@ -182,74 +182,50 @@ impl Component for GeneralPlanning {
                     set_margin_end: 18,
                     set_spacing: 30,
 
-                    // Calendar overview section
-                    gtk::Box {
-                        set_orientation: gtk::Orientation::Vertical,
-                        set_spacing: 12,
+                    // Global start-date setting (no competing section heading above it)
+                    gtk::ListBox {
+                        add_css_class: "boxed-list",
+                        set_selection_mode: gtk::SelectionMode::None,
 
-                        gtk::Box {
-                            set_orientation: gtk::Orientation::Vertical,
-                            set_spacing: 2,
+                        adw::ActionRow {
+                            set_use_markup: false,
+                            set_activatable: false,
+                            set_title: "Début de la première semaine",
+                            set_subtitle: "Lundi de la première semaine de colles",
 
-                            gtk::Label {
-                                add_css_class: "title-4",
-                                set_halign: gtk::Align::Start,
-                                set_label: "Calendrier",
-                            },
+                            add_suffix = &gtk::Box {
+                                set_orientation: gtk::Orientation::Horizontal,
+                                set_spacing: 4,
+                                set_valign: gtk::Align::Center,
 
-                            gtk::Label {
-                                add_css_class: "dimmed",
-                                set_halign: gtk::Align::Start,
-                                set_xalign: 0.0,
-                                set_wrap: true,
-                                set_label: "Date de rentrée utilisée pour calculer les dates des semaines.",
-                            },
-                        },
-
-                        gtk::ListBox {
-                            add_css_class: "boxed-list",
-                            set_selection_mode: gtk::SelectionMode::None,
-
-                            adw::ActionRow {
-                                set_use_markup: false,
-                                set_activatable: false,
-                                set_title: "Début de la première semaine",
-                                set_subtitle: "Lundi de la première semaine de colles",
-
-                                add_suffix = &gtk::Box {
-                                    set_orientation: gtk::Orientation::Horizontal,
-                                    set_spacing: 4,
+                                gtk::Label {
+                                    set_use_markup: false,
                                     set_valign: gtk::Align::Center,
+                                    set_margin_end: 6,
+                                    #[watch]
+                                    set_label: &model.first_week_value_text(),
+                                    #[watch]
+                                    set_css_classes: model.first_week_css_classes(),
+                                },
 
-                                    gtk::Label {
-                                        set_use_markup: false,
-                                        set_valign: gtk::Align::Center,
-                                        set_margin_end: 6,
-                                        #[watch]
-                                        set_label: &model.first_week_value_text(),
-                                        #[watch]
-                                        set_css_classes: model.first_week_css_classes(),
-                                    },
+                                gtk::Button {
+                                    set_icon_name: "document-edit-symbolic",
+                                    add_css_class: "flat",
+                                    add_css_class: "circular",
+                                    set_valign: gtk::Align::Center,
+                                    set_tooltip_text: Some("Modifier la date de début"),
+                                    connect_clicked => GeneralPlanningInput::EditFirstWeekClicked,
+                                },
 
-                                    gtk::Button {
-                                        set_icon_name: "document-edit-symbolic",
-                                        add_css_class: "flat",
-                                        add_css_class: "circular",
-                                        set_valign: gtk::Align::Center,
-                                        set_tooltip_text: Some("Modifier la date de début"),
-                                        connect_clicked => GeneralPlanningInput::EditFirstWeekClicked,
-                                    },
-
-                                    gtk::Button {
-                                        #[watch]
-                                        set_sensitive: model.periods.first_week.is_some(),
-                                        set_icon_name: "edit-delete-symbolic",
-                                        add_css_class: "flat",
-                                        add_css_class: "circular",
-                                        set_valign: gtk::Align::Center,
-                                        set_tooltip_text: Some("Effacer la date de début"),
-                                        connect_clicked => GeneralPlanningInput::DeleteFirstWeekClicked,
-                                    },
+                                gtk::Button {
+                                    #[watch]
+                                    set_sensitive: model.periods.first_week.is_some(),
+                                    set_icon_name: "edit-delete-symbolic",
+                                    add_css_class: "flat",
+                                    add_css_class: "circular",
+                                    set_valign: gtk::Align::Center,
+                                    set_tooltip_text: Some("Effacer la date de début"),
+                                    connect_clicked => GeneralPlanningInput::DeleteFirstWeekClicked,
                                 },
                             },
                         },
@@ -272,7 +248,7 @@ impl Component for GeneralPlanning {
                                 set_valign: gtk::Align::Center,
 
                                 gtk::Label {
-                                    add_css_class: "title-4",
+                                    add_css_class: "title-3",
                                     set_halign: gtk::Align::Start,
                                     set_label: "Périodes",
                                 },
@@ -309,37 +285,33 @@ impl Component for GeneralPlanning {
                             set_visible: !model.periods.is_empty(),
                         },
 
-                        // Empty state card
+                        // Empty state (directly on background, no card, since items are period groups)
                         gtk::Box {
-                            add_css_class: "card",
                             set_orientation: gtk::Orientation::Vertical,
-                            set_halign: gtk::Align::Fill,
+                            set_spacing: 8,
+                            set_halign: gtk::Align::Center,
+                            set_margin_top: 32,
+                            set_margin_bottom: 32,
+                            set_margin_start: 24,
+                            set_margin_end: 24,
                             #[watch]
                             set_visible: model.periods.is_empty(),
 
-                            gtk::Box {
-                                set_orientation: gtk::Orientation::Vertical,
-                                set_spacing: 8,
-                                set_margin_top: 28,
-                                set_margin_bottom: 28,
-                                set_margin_start: 24,
-                                set_margin_end: 24,
+                            gtk::Label {
+                                add_css_class: "title-4",
+                                add_css_class: "dimmed",
+                                set_halign: gtk::Align::Center,
+                                set_justify: gtk::Justification::Center,
+                                set_wrap: true,
+                                set_label: "Aucune période configurée",
+                            },
 
-                                gtk::Label {
-                                    add_css_class: "title-4",
-                                    set_halign: gtk::Align::Center,
-                                    set_justify: gtk::Justification::Center,
-                                    set_wrap: true,
-                                    set_label: "Aucune période configurée",
-                                },
-
-                                gtk::Label {
-                                    add_css_class: "dimmed",
-                                    set_halign: gtk::Align::Center,
-                                    set_justify: gtk::Justification::Center,
-                                    set_wrap: true,
-                                    set_label: "Ajoutez une première période pour définir les semaines de colles de l'année.",
-                                },
+                            gtk::Label {
+                                add_css_class: "dimmed",
+                                set_halign: gtk::Align::Center,
+                                set_justify: gtk::Justification::Center,
+                                set_wrap: true,
+                                set_label: "Ajoutez une première période pour définir les semaines de colles de l'année.",
                             },
                         },
                     },
