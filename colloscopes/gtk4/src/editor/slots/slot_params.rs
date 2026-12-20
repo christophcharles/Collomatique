@@ -192,12 +192,14 @@ impl SimpleComponent for Dialog {
                 #[wrap(Some)]
                 set_content = &gtk::Box {
                     set_hexpand: true,
-                    set_margin_all: 5,
-                    set_spacing: 10,
+                    set_margin_top: 16,
+                    set_margin_bottom: 20,
+                    set_margin_start: 16,
+                    set_margin_end: 16,
+                    set_spacing: 18,
                     set_orientation: gtk::Orientation::Vertical,
                     adw::PreferencesGroup {
                         set_title: "Paramètres généraux",
-                        set_margin_all: 5,
                         set_hexpand: true,
                         adw::ComboRow {
                             set_title: "Colleur",
@@ -213,7 +215,6 @@ impl SimpleComponent for Dialog {
                     },
                     adw::PreferencesGroup {
                         set_title: "Configuration de l'horaire",
-                        set_margin_all: 5,
                         set_hexpand: true,
                         adw::ComboRow {
                             set_title: "Jour de la colle",
@@ -269,7 +270,6 @@ impl SimpleComponent for Dialog {
                     },
                     adw::PreferencesGroup {
                         set_title: "Périodicité",
-                        set_margin_all: 5,
                         set_hexpand: true,
                         adw::ComboRow {
                             set_title: "Modèle à utiliser",
@@ -285,7 +285,6 @@ impl SimpleComponent for Dialog {
                     },
                     adw::PreferencesGroup {
                         set_title: "Paramètres supplémentaires",
-                        set_margin_all: 5,
                         set_hexpand: true,
                         adw::EntryRow {
                             set_hexpand: true,

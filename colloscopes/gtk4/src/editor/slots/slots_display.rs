@@ -1,8 +1,9 @@
 use std::collections::BTreeMap;
 
-use gtk::prelude::{BoxExt, ButtonExt, OrientableExt, WidgetExt};
+use adw::prelude::{ActionRowExt, PreferencesRowExt};
+use gtk::pango;
+use gtk::prelude::{BoxExt, ButtonExt, ListBoxRowExt, OrientableExt, WidgetExt};
 use relm4::FactorySender;
-use relm4::RelmWidgetExt;
 use relm4::factory::FactoryView;
 use relm4::prelude::{DynamicIndex, FactoryComponent, FactoryVecDeque};
 use relm4::{adw, gtk};
@@ -88,15 +89,42 @@ impl Entry {
         }
     }
 
-    fn generate_tooltip_text(&self) -> Option<String> {
+    fn generate_summary_text(&self) -> String {
+        let teacher_count = self.teachers.len();
+        if teacher_count == 0 {
+            return String::from("Aucun colleur associé à cette matière");
+        }
+        let slot_count = self.subject_slots.len();
+        let slot_word = if slot_count <= 1 {
+            "créneau"
+        } else {
+            "créneaux"
+        };
+        let teacher_word = if teacher_count <= 1 {
+            "colleur"
+        } else {
+            "colleurs"
+        };
+        format!("{slot_count} {slot_word} · {teacher_count} {teacher_word}")
+    }
+
+    fn generate_tooltip_text(&self) -> String {
         if !self.teachers.is_empty() {
-            return None;
+            return format!("Ajouter un créneau en « {} »", self.subject_params.name);
         }
 
-        Some(format!(
-            "Ajouter des colleurs en \"{}\" pour ajouter des créneaux",
+        format!(
+            "Ajoutez d'abord un colleur en « {} » dans le panneau Colleurs",
             self.subject_params.name,
-        ))
+        )
+    }
+
+    fn empty_state_text(&self) -> &'static str {
+        if self.teachers.is_empty() {
+            "Aucun colleur associé à cette matière. Ajoutez-en un dans le panneau Colleurs pour créer des créneaux."
+        } else {
+            "Aucun créneau configuré pour cette matière"
+        }
     }
 }
 
@@ -113,20 +141,58 @@ impl FactoryComponent for Entry {
         gtk::Box {
             set_hexpand: true,
             set_orientation: gtk::Orientation::Vertical,
-            set_spacing: 10,
-            gtk::Label {
-                set_halign: gtk::Align::Start,
-                #[watch]
-                set_label: &self.subject_params.name,
-                set_attributes: Some(&gtk::pango::AttrList::from_string("weight bold, scale 1.2").unwrap()),
+            set_spacing: 8,
+
+            gtk::Box {
+                set_hexpand: true,
+                set_orientation: gtk::Orientation::Horizontal,
+                set_spacing: 12,
+                set_valign: gtk::Align::Center,
+
+                gtk::Box {
+                    set_orientation: gtk::Orientation::Vertical,
+                    set_spacing: 2,
+                    set_hexpand: true,
+                    set_valign: gtk::Align::Center,
+
+                    gtk::Label {
+                        add_css_class: "heading",
+                        set_use_markup: false,
+                        set_halign: gtk::Align::Start,
+                        set_xalign: 0.0,
+                        set_ellipsize: pango::EllipsizeMode::End,
+                        #[watch]
+                        set_label: &self.subject_params.name,
+                        #[watch]
+                        set_tooltip_text: Some(&self.subject_params.name),
+                    },
+
+                    gtk::Label {
+                        add_css_class: "dimmed",
+                        add_css_class: "caption",
+                        set_use_markup: false,
+                        set_halign: gtk::Align::Start,
+                        set_xalign: 0.0,
+                        set_ellipsize: pango::EllipsizeMode::End,
+                        #[watch]
+                        set_label: &self.generate_summary_text(),
+                    },
+                },
+
+                gtk::Button {
+                    set_valign: gtk::Align::Center,
+                    adw::ButtonContent {
+                        set_icon_name: "list-add-symbolic",
+                        set_label: "Ajouter un créneau",
+                    },
+                    #[watch]
+                    set_sensitive: !self.teachers.is_empty(),
+                    #[watch]
+                    set_tooltip_text: Some(&self.generate_tooltip_text()),
+                    connect_clicked => EntryInput::AddSlotClicked,
+                },
             },
-            gtk::Label {
-                set_halign: gtk::Align::Start,
-                set_label: "<i>Aucun créneau à afficher</i>",
-                set_use_markup: true,
-                #[watch]
-                set_visible: self.slots.is_empty(),
-            },
+
             #[local_ref]
             slots_list -> gtk::ListBox {
                 set_hexpand: true,
@@ -135,18 +201,28 @@ impl FactoryComponent for Entry {
                 #[watch]
                 set_visible: !self.slots.is_empty(),
             },
-            gtk::Button {
-                set_margin_top: 10,
-                adw::ButtonContent {
-                    set_icon_name: "list-add-symbolic",
-                    set_label: "Ajouter un créneau",
+
+            // Empty slots card
+            gtk::Box {
+                add_css_class: "card",
+                set_orientation: gtk::Orientation::Vertical,
+                set_halign: gtk::Align::Fill,
+                #[watch]
+                set_visible: self.slots.is_empty(),
+
+                gtk::Label {
+                    add_css_class: "dimmed",
+                    set_halign: gtk::Align::Center,
+                    set_justify: gtk::Justification::Center,
+                    set_wrap: true,
+                    set_margin_top: 16,
+                    set_margin_bottom: 16,
+                    set_margin_start: 16,
+                    set_margin_end: 16,
+                    #[watch]
+                    set_label: self.empty_state_text(),
                 },
-                #[watch]
-                set_sensitive: !self.teachers.is_empty(),
-                #[watch]
-                set_tooltip_text: self.generate_tooltip_text().as_deref(),
-                connect_clicked => EntryInput::AddSlotClicked,
-            }
+            },
         },
     }
 
@@ -270,15 +346,24 @@ impl Slot {
         self.data.slot_start.capitalize()
     }
 
-    fn generate_extra(&self) -> String {
-        let mut extra_texts = Vec::new();
+    fn generate_subtitle(&self) -> String {
+        let mut parts = vec![self.data.week_pattern_name.clone()];
         if !self.data.extra_info.is_empty() {
-            extra_texts.push(self.data.extra_info.clone());
+            parts.push(self.data.extra_info.clone());
         }
         if self.data.cost != 0 {
-            extra_texts.push(format!("coût : {}", self.data.cost));
+            parts.push(format!("coût : {}", self.data.cost));
         }
-        extra_texts.join(", ")
+        parts.join(" · ")
+    }
+
+    fn generate_tooltip(&self) -> String {
+        format!(
+            "{} ({})\n{}",
+            self.generate_teacher_name(),
+            self.generate_slot_start_text(),
+            self.generate_subtitle(),
+        )
     }
 }
 
@@ -292,98 +377,64 @@ impl FactoryComponent for Slot {
 
     view! {
         #[root]
-        root_widget = gtk::Box {
-            set_hexpand: true,
-            set_margin_all: 5,
-            set_orientation: gtk::Orientation::Horizontal,
-            set_spacing: 5,
-            gtk::Button {
-                set_icon_name: "document-edit-symbolic",
-                add_css_class: "flat",
-                connect_clicked => SlotInput::EditSlotClicked,
-                set_tooltip_text: Some("Modifier le créneau"),
-            },
-            gtk::Separator {
-                set_orientation: gtk::Orientation::Vertical,
-            },
-            gtk::Label {
-                set_halign: gtk::Align::Start,
-                set_xalign: 0.,
-                set_margin_start: 5,
-                set_margin_end: 5,
-                set_ellipsize: gtk::pango::EllipsizeMode::End,
-                set_width_chars: 24,
-                set_max_width_chars: 24,
-                #[watch]
-                set_label: &self.generate_teacher_name(),
-                #[watch]
-                set_tooltip_text: Some(&self.generate_teacher_name()),
-            },
-            gtk::Separator {
-                set_orientation: gtk::Orientation::Vertical,
-            },
-            gtk::Label {
-                set_halign: gtk::Align::Start,
-                set_xalign: 0.,
-                set_margin_start: 5,
-                set_margin_end: 5,
-                #[watch]
-                set_label: &self.generate_slot_start_text(),
-                set_size_request: (130, -1),
-            },
-            gtk::Separator {
-                set_orientation: gtk::Orientation::Vertical,
-            },
-            gtk::Label {
-                set_halign: gtk::Align::Start,
-                set_xalign: 0.,
-                set_margin_start: 5,
-                set_margin_end: 5,
-                set_ellipsize: gtk::pango::EllipsizeMode::End,
-                set_width_chars: 20,
-                set_max_width_chars: 20,
-                #[watch]
-                set_label: &self.data.week_pattern_name,
-                #[watch]
-                set_tooltip_text: Some(&self.data.week_pattern_name),
-            },
-            gtk::Box {
-                set_hexpand: true,
-            },
-            gtk::Label {
-                set_halign: gtk::Align::End,
-                set_margin_end: 5,
-                #[watch]
-                set_label: &self.generate_extra(),
-                set_attributes: Some(&gtk::pango::AttrList::from_string("style italic, scale 0.8").unwrap()),
-            },
-            gtk::Separator {
-                set_orientation: gtk::Orientation::Vertical,
-            },
-            gtk::Button {
-                set_icon_name: "go-up-symbolic",
-                add_css_class: "flat",
-                #[watch]
-                set_sensitive: self.index.current_index() != 0,
-                set_tooltip_text: Some("Remonter dans la liste"),
-                connect_clicked => SlotInput::MoveUpClicked,
-            },
-            gtk::Button {
-                set_icon_name: "go-down-symbolic",
-                add_css_class: "flat",
-                #[watch]
-                set_sensitive: self.index.current_index() < self.data.slot_count-1,
-                set_tooltip_text: Some("Descendre dans la liste"),
-                connect_clicked => SlotInput::MoveDownClicked,
-            },
-            gtk::Separator {
-                set_orientation: gtk::Orientation::Vertical,
-            },
-            gtk::Button {
-                set_icon_name: "edit-delete-symbolic",
-                add_css_class: "flat",
-                connect_clicked => SlotInput::DeleteClicked,
-                set_tooltip_text: Some("Supprimer le créneau"),
+        root_widget = adw::ActionRow {
+            set_use_markup: false,
+            set_activatable: false,
+            set_title_lines: 1,
+            set_subtitle_lines: 1,
+            #[watch]
+            set_title: &self.generate_teacher_name(),
+            #[watch]
+            set_subtitle: &self.generate_subtitle(),
+            #[watch]
+            set_tooltip_text: Some(&self.generate_tooltip()),
+
+            add_suffix = &gtk::Box {
+                set_orientation: gtk::Orientation::Horizontal,
+                set_spacing: 2,
+                set_valign: gtk::Align::Center,
+
+                gtk::Label {
+                    add_css_class: "numeric",
+                    set_use_markup: false,
+                    set_valign: gtk::Align::Center,
+                    set_margin_end: 8,
+                    #[watch]
+                    set_label: &self.generate_slot_start_text(),
+                },
+
+                gtk::Button {
+                    set_icon_name: "document-edit-symbolic",
+                    add_css_class: "flat",
+                    add_css_class: "circular",
+                    connect_clicked => SlotInput::EditSlotClicked,
+                    set_tooltip_text: Some("Modifier le créneau"),
+                },
+                gtk::Button {
+                    set_icon_name: "go-up-symbolic",
+                    add_css_class: "flat",
+                    add_css_class: "circular",
+                    #[watch]
+                    set_sensitive: self.index.current_index() != 0,
+                    set_tooltip_text: Some("Remonter dans la liste"),
+                    connect_clicked => SlotInput::MoveUpClicked,
+                },
+                gtk::Button {
+                    set_icon_name: "go-down-symbolic",
+                    add_css_class: "flat",
+                    add_css_class: "circular",
+                    #[watch]
+                    set_sensitive: self.index.current_index() + 1 < self.data.slot_count,
+                    set_tooltip_text: Some("Descendre dans la liste"),
+                    connect_clicked => SlotInput::MoveDownClicked,
+                },
+                gtk::Button {
+                    set_icon_name: "user-trash-symbolic",
+                    add_css_class: "flat",
+                    add_css_class: "circular",
+                    connect_clicked => SlotInput::DeleteClicked,
+                    set_tooltip_text: Some("Supprimer le créneau"),
+                },
             },
         }
     }

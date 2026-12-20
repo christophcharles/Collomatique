@@ -2,8 +2,8 @@ use std::collections::BTreeMap;
 
 use gtk::prelude::{BoxExt, OrientableExt, WidgetExt};
 use relm4::factory::FactoryVecDeque;
-use relm4::{Component, ComponentParts, ComponentSender, Controller, RelmWidgetExt};
-use relm4::{ComponentController, gtk};
+use relm4::{Component, ComponentController, ComponentParts, ComponentSender, Controller};
+use relm4::{adw, gtk};
 
 use collomatique_ops::SlotsUpdateOp;
 
@@ -66,31 +66,85 @@ impl Component for Slots {
         #[root]
         gtk::ScrolledWindow {
             set_hexpand: true,
-            set_margin_all: 5,
+            set_vexpand: true,
             set_policy: (gtk::PolicyType::Automatic, gtk::PolicyType::Automatic),
-            gtk::Box {
-                set_hexpand: true,
-                set_orientation: gtk::Orientation::Vertical,
-                set_margin_all: 5,
-                set_spacing: 5,
-                gtk::Label {
-                    set_margin_top: 10,
-                    #[watch]
-                    set_visible: !model.has_subjects_with_interrogations(),
-                    set_halign: gtk::Align::Start,
-                    set_label: "<big><b>Aucune matière à afficher</b></big>",
-                    set_use_markup: true,
-                },
-                #[local_ref]
-                subjects_box -> gtk::Box {
+
+            adw::Clamp {
+                set_maximum_size: 840,
+                set_tightening_threshold: 600,
+
+                #[wrap(Some)]
+                set_child = &gtk::Box {
                     set_hexpand: true,
                     set_orientation: gtk::Orientation::Vertical,
-                    set_margin_top: 20,
-                    set_spacing: 30,
-                    #[watch]
-                    set_visible: model.has_subjects_with_interrogations(),
+                    set_margin_top: 24,
+                    set_margin_bottom: 32,
+                    set_margin_start: 18,
+                    set_margin_end: 18,
+                    set_spacing: 20,
+
+                    // Section header
+                    gtk::Box {
+                        set_orientation: gtk::Orientation::Vertical,
+                        set_spacing: 2,
+
+                        gtk::Label {
+                            add_css_class: "title-3",
+                            set_halign: gtk::Align::Start,
+                            set_label: "Créneaux de colles",
+                        },
+
+                        gtk::Label {
+                            add_css_class: "dimmed",
+                            set_use_markup: false,
+                            set_halign: gtk::Align::Start,
+                            set_xalign: 0.0,
+                            set_wrap: true,
+                            #[watch]
+                            set_label: &model.section_subtitle(),
+                        },
+                    },
+
+                    #[local_ref]
+                    subjects_box -> gtk::Box {
+                        set_hexpand: true,
+                        set_orientation: gtk::Orientation::Vertical,
+                        set_spacing: 26,
+                        #[watch]
+                        set_visible: model.has_subjects_with_interrogations(),
+                    },
+
+                    // Empty state (directly on background, no card, since items are subject groups)
+                    gtk::Box {
+                        set_orientation: gtk::Orientation::Vertical,
+                        set_spacing: 8,
+                        set_halign: gtk::Align::Center,
+                        set_margin_top: 32,
+                        set_margin_bottom: 32,
+                        set_margin_start: 24,
+                        set_margin_end: 24,
+                        #[watch]
+                        set_visible: !model.has_subjects_with_interrogations(),
+
+                        gtk::Label {
+                            add_css_class: "title-4",
+                            add_css_class: "dimmed",
+                            set_halign: gtk::Align::Center,
+                            set_justify: gtk::Justification::Center,
+                            set_wrap: true,
+                            set_label: "Aucune matière avec colles",
+                        },
+
+                        gtk::Label {
+                            add_css_class: "dimmed",
+                            set_halign: gtk::Align::Center,
+                            set_justify: gtk::Justification::Center,
+                            set_wrap: true,
+                            set_label: "Ajoutez d'abord une matière comportant des colles dans le panneau Matières.",
+                        },
+                    },
                 },
-            }
+            },
         }
     }
 
@@ -290,6 +344,43 @@ impl Component for Slots {
 }
 
 impl Slots {
+    fn section_subtitle(&self) -> String {
+        let subjects_with_interrogations: Vec<_> = self
+            .subjects
+            .ordered_subject_list
+            .iter()
+            .filter(|(_, subject)| subject.parameters.interrogation_parameters.is_some())
+            .collect();
+        let subject_count = subjects_with_interrogations.len();
+        if subject_count == 0 {
+            return String::from("Définissez les créneaux horaires de colles pour chaque matière.");
+        }
+        let total_slots: usize = subjects_with_interrogations
+            .iter()
+            .map(|(id, _)| {
+                self.slots
+                    .slots_vec_for_subject(*id)
+                    .map(|v| v.len())
+                    .unwrap_or(0)
+            })
+            .sum();
+        let subject_word = if subject_count <= 1 {
+            "matière"
+        } else {
+            "matières"
+        };
+        if total_slots == 0 {
+            format!("Aucun créneau configuré ({subject_count} {subject_word}).")
+        } else {
+            let slot_word = if total_slots <= 1 {
+                "créneau configuré"
+            } else {
+                "créneaux configurés"
+            };
+            format!("{total_slots} {slot_word} sur {subject_count} {subject_word}.")
+        }
+    }
+
     /// Whether the panel has anything to show
     ///
     /// The same predicate the subject list is built on: a subject without
