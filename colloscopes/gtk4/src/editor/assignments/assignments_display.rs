@@ -218,6 +218,7 @@ impl FactoryComponent for PeriodEntry {
                 },
 
                 gtk::Button {
+                    add_css_class: "flat",
                     set_valign: gtk::Align::Center,
                     #[watch]
                     set_visible: self.data.period_index != 0,
@@ -225,7 +226,7 @@ impl FactoryComponent for PeriodEntry {
                     connect_clicked => PeriodEntryInput::CopyPreviousPeriod,
                     adw::ButtonContent {
                         set_icon_name: "edit-copy-symbolic",
-                        set_label: "Copier la période précédente",
+                        set_label: "Copier la précédente",
                     },
                 },
             },

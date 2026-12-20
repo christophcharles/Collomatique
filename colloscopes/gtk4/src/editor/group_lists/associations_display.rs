@@ -86,14 +86,6 @@ impl PeriodEntry {
         }
     }
 
-    fn copy_tooltip(&self) -> &'static str {
-        if self.index.current_index() == 0 {
-            "Aucune période précédente à dupliquer"
-        } else {
-            "Dupliquer les associations de la période précédente"
-        }
-    }
-
     fn clear_tooltip(&self) -> &'static str {
         if self.data.group_list_associations.is_empty() {
             "Aucune association à effacer sur cette période"
@@ -156,24 +148,29 @@ impl FactoryComponent for PeriodEntry {
 
                 gtk::Box {
                     set_orientation: gtk::Orientation::Horizontal,
-                    set_spacing: 2,
+                    set_spacing: 4,
                     set_valign: gtk::Align::Center,
 
                     gtk::Button {
-                        set_icon_name: "edit-copy-symbolic",
                         add_css_class: "flat",
-                        add_css_class: "circular",
+                        set_valign: gtk::Align::Center,
                         #[watch]
-                        set_sensitive: self.index.current_index() != 0,
-                        #[watch]
-                        set_tooltip_text: Some(self.copy_tooltip()),
+                        set_visible: self.index.current_index() != 0,
+                        set_tooltip_text: Some(
+                            "Dupliquer les associations de la période précédente",
+                        ),
                         connect_clicked => PeriodEntryInput::CopyPreviousPeriod,
+                        adw::ButtonContent {
+                            set_icon_name: "edit-copy-symbolic",
+                            set_label: "Copier la précédente",
+                        },
                     },
 
                     gtk::Button {
                         set_icon_name: "edit-delete-symbolic",
                         add_css_class: "flat",
                         add_css_class: "circular",
+                        set_valign: gtk::Align::Center,
                         #[watch]
                         set_sensitive: !self.data.group_list_associations.is_empty(),
                         #[watch]
