@@ -44,7 +44,7 @@ impl SimpleComponent for Dialog {
         root_window = adw::Window {
             set_modal: true,
             set_resizable: false,
-            set_default_size: (420, -1),
+            set_size_request: (-1, -1),
             #[watch]
             set_visible: !model.hidden,
             set_title: Some("Renommer le script"),
@@ -72,7 +72,7 @@ impl SimpleComponent for Dialog {
                         connect_clicked => DialogInput::Cancel,
                     },
                     pack_end = &gtk::Button {
-                        set_label: "Renommer",
+                        set_label: "Valider",
                         add_css_class: "suggested-action",
                         #[watch]
                         set_sensitive: !model.name.trim().is_empty(),
@@ -83,10 +83,13 @@ impl SimpleComponent for Dialog {
                 set_content = &gtk::Box {
                     set_orientation: gtk::Orientation::Vertical,
                     set_hexpand: true,
-                    set_margin_all: 16,
-                    set_spacing: 10,
+                    set_valign: gtk::Align::Start,
+                    set_width_request: 360,
+                    set_margin_all: 10,
+                    set_spacing: 15,
 
                     gtk::Label {
+                        set_hexpand: true,
                         set_halign: gtk::Align::Start,
                         set_label: "Nouveau nom du script :",
                     },

@@ -64,14 +64,16 @@ impl SimpleComponent for Dialog {
                 set_orientation: gtk::Orientation::Vertical,
                 set_spacing: 20,
                 set_margin_all: 25,
-                set_size_request: (420, -1),
 
                 gtk::Label {
                     set_use_markup: false,
                     set_wrap: true,
+                    set_max_width_chars: 45,
                     set_halign: gtk::Align::Center,
                     set_justify: gtk::Justification::Center,
-                    set_attributes: Some(&gtk::pango::AttrList::from_string("weight bold scale 1.15").unwrap()),
+                    set_attributes: Some(
+                        &gtk::pango::AttrList::from_string("weight bold, scale 1.2").unwrap(),
+                    ),
                     #[watch]
                     set_label: &format!("Supprimer le script « {} » ?", model.script_name),
                 },
@@ -90,13 +92,13 @@ impl SimpleComponent for Dialog {
 
                     #[name(cancel_button)]
                     gtk::Button {
-                        set_size_request: (160, 40),
+                        set_size_request: (200, 40),
                         set_label: "Annuler",
                         connect_clicked => DialogInput::Cancel,
                     },
 
                     gtk::Button {
-                        set_size_request: (160, 40),
+                        set_size_request: (200, 40),
                         set_label: "Supprimer",
                         add_css_class: "destructive-action",
                         connect_clicked => DialogInput::Confirm,
