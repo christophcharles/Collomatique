@@ -77,9 +77,10 @@ struct Args {
     /// Pass a file as argument to open it with Collomatique
     file: Option<PathBuf>,
 
-    /// Everything after gets passed through to GTK.
-    #[arg(allow_hyphen_values = true, trailing_var_arg = true)]
-    gtk_options: Vec<String>,
+    /// Extra arguments after `--`: passed as `sys.argv[1:]` to `--python`/`--python-file`,
+    /// or passed through to GTK otherwise.
+    #[arg(last = true, allow_hyphen_values = true)]
+    extra_args: Vec<String>,
 }
 
 fn main() -> Result<(), anyhow::Error> {
@@ -100,7 +101,7 @@ fn main() -> Result<(), anyhow::Error> {
         return collomatique_rpc_engine_colloscopes::run_rpc_engine();
     }
 
-    if let Some(code) = python_code(&args)? {
+    if let Some(script) = python_script(&args)? {
         // This process is a collomatique binary, so it is an engine a solve
         // can re-execute, and it says so — unless `--python-no-engine`
         // withholds it, which is what lets a script (or a test) exercise the
@@ -109,7 +110,15 @@ fn main() -> Result<(), anyhow::Error> {
         // saves it — is `cli_script`'s.
         let engine =
             (!args.python_no_engine).then_some(collomatique_python_runner::EngineExe::Current);
-        return cli_script::run(code, args.new, args.file, args.out, engine);
+        return cli_script::run(
+            script.code,
+            script.script_name,
+            args.extra_args,
+            args.new,
+            args.file,
+            args.out,
+            engine,
+        );
     }
 
     let payload = collomatique_gtk4::AppInit {
@@ -119,7 +128,7 @@ fn main() -> Result<(), anyhow::Error> {
 
     let program_invocation = std::env::args().next().unwrap();
     let mut gtk_args = vec![program_invocation];
-    gtk_args.extend(args.gtk_options.clone());
+    gtk_args.extend(args.extra_args);
 
     relm4::RELM_THREADS
         .set(WORKER_THREAD_COUNT)
@@ -132,17 +141,26 @@ fn main() -> Result<(), anyhow::Error> {
     Ok(())
 }
 
+struct PythonScript {
+    code: String,
+    script_name: String,
+}
+
 /// The script the two python arguments name between them, if either was given
 ///
-/// `--python` is the code itself; `--python-file` is a path to read it from.
-/// The clap group above has already made sure at most one of them is here, so
-/// the order of the two tests is not a precedence.
+/// `--python` is the code itself (with `sys.argv[0] == "-c"`, matching Python);
+/// `--python-file` is a path to read it from (with `sys.argv[0]` set to that
+/// path). The clap group above has already made sure at most one of them is
+/// here, so the order of the two tests is not a precedence.
 ///
 /// A file that cannot be read is an ordinary error naming the path: the script
 /// never starts, and nothing has been done yet that would need undoing.
-fn python_code(args: &Args) -> Result<Option<String>, anyhow::Error> {
+fn python_script(args: &Args) -> Result<Option<PythonScript>, anyhow::Error> {
     if let Some(code) = &args.python {
-        return Ok(Some(code.clone()));
+        return Ok(Some(PythonScript {
+            code: code.clone(),
+            script_name: "-c".to_string(),
+        }));
     }
 
     let Some(path) = &args.python_file else {
@@ -152,5 +170,118 @@ fn python_code(args: &Args) -> Result<Option<String>, anyhow::Error> {
     let code = std::fs::read_to_string(path)
         .with_context(|| format!("cannot read the python script {}", path.display()))?;
 
-    Ok(Some(code))
+    Ok(Some(PythonScript {
+        code,
+        script_name: path.to_string_lossy().into_owned(),
+    }))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parse_gui_without_args() {
+        let args = Args::try_parse_from(["collomatique"]).unwrap();
+        assert!(!args.rpc_engine);
+        assert!(!args.new);
+        assert!(args.python.is_none());
+        assert!(args.python_file.is_none());
+        assert!(args.file.is_none());
+        assert!(args.extra_args.is_empty());
+    }
+
+    #[test]
+    fn parse_gui_with_file_and_gtk_options_after_double_dash() {
+        let args = Args::try_parse_from([
+            "collomatique",
+            "doc.collomatique",
+            "--",
+            "--gapplication-service",
+            "--gtk-debug=interactive",
+        ])
+        .unwrap();
+        assert_eq!(args.file, Some(PathBuf::from("doc.collomatique")));
+        assert_eq!(
+            args.extra_args,
+            vec!["--gapplication-service", "--gtk-debug=interactive"]
+        );
+    }
+
+    #[test]
+    fn parse_gui_with_gtk_options_only_after_double_dash() {
+        let args = Args::try_parse_from(["collomatique", "--", "--gapplication-service"]).unwrap();
+        assert!(args.file.is_none());
+        assert_eq!(args.extra_args, vec!["--gapplication-service"]);
+    }
+
+    #[test]
+    fn parse_inline_python_with_hyphenated_script_args() {
+        let args = Args::try_parse_from([
+            "collomatique",
+            "--python",
+            "import sys",
+            "--",
+            "--help",
+            "-n",
+            "3",
+        ])
+        .unwrap();
+        assert_eq!(args.python.as_deref(), Some("import sys"));
+        assert!(args.file.is_none());
+        assert_eq!(args.extra_args, vec!["--help", "-n", "3"]);
+    }
+
+    #[test]
+    fn parse_python_file_with_document_out_after_file_and_script_args() {
+        let args = Args::try_parse_from([
+            "collomatique",
+            "--python-file",
+            "import.py",
+            "doc.collomatique",
+            "--out",
+            "out.collomatique",
+            "--",
+            "data.csv",
+            "--sheet",
+            "Feuil 1",
+        ])
+        .unwrap();
+        assert_eq!(args.python_file, Some(PathBuf::from("import.py")));
+        assert_eq!(args.file, Some(PathBuf::from("doc.collomatique")));
+        assert_eq!(args.out, Some(PathBuf::from("out.collomatique")));
+        assert_eq!(args.extra_args, vec!["data.csv", "--sheet", "Feuil 1"]);
+    }
+
+    #[test]
+    fn parse_python_file_with_new_out_and_script_args_requires_double_dash() {
+        let args = Args::try_parse_from([
+            "collomatique",
+            "--python-file",
+            "import.py",
+            "--new",
+            "--out",
+            "out.collomatique",
+            "--",
+            "data.csv",
+        ])
+        .unwrap();
+        assert_eq!(args.python_file, Some(PathBuf::from("import.py")));
+        assert!(args.new);
+        assert_eq!(args.out, Some(PathBuf::from("out.collomatique")));
+        assert!(args.file.is_none());
+        assert_eq!(args.extra_args, vec!["data.csv"]);
+
+        // Without `--`, a second positional is rejected rather than silently swallowed.
+        assert!(
+            Args::try_parse_from([
+                "collomatique",
+                "--python-file",
+                "import.py",
+                "doc.collomatique",
+                "unexpected.csv",
+            ])
+            .is_err()
+        );
+    }
 }

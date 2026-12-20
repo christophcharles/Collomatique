@@ -5,8 +5,9 @@ resolver = "2"
 members = [
     "generic/collo-cbc", "generic/ilp", "generic/ilp-modeler",
     "generic/ilp-modeler-derive", "generic/mps", "generic/rpc",
-    "generic/rpc-engine", "generic/state", "generic/state-derive",
-    "generic/strategies", "generic/subprocesses", "generic/time",
+    "generic/rpc-engine", "generic/sheets", "generic/state",
+    "generic/state-derive", "generic/strategies", "generic/subprocesses",
+    "generic/time",
 
     "colloscopes/constraints-colloscopes", "colloscopes/greedy-groups",
     "colloscopes/gtk4", "colloscopes/ops", "colloscopes/python",
@@ -36,7 +37,11 @@ tokio = "1.45"
 clap = "4.5"
 ordered-float = "4.2"
 async-trait = "0.1"
+calamine = { version = "0.36", features = [ "dates" ] }
+chardetng = "0.1"
 chrono = "0.4"
+csv = "1.3"
+encoding_rs = "0.8"
 futures = "0.3"
 non-empty-string = "0.2.6"
 pyo3 = "0.29"
@@ -46,6 +51,7 @@ pyo3 = "0.29"
 # features across the workspace, so a crate asking for `async-std` here would
 # hand every other crate a `zbus` with both runtimes turned on.
 rfd = { version = "0.15", default-features = false, features = [ "xdg-portal", "tokio" ] }
+sha2 = "0.10"
 
 # Unoptimized, building the model and moving it between processes is slow
 # enough to get in the way of testing. So the crates that do that work are

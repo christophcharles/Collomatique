@@ -1,0 +1,14 @@
+[package]
+name = "collomatique-sheets"
+version.workspace = true
+edition.workspace = true
+authors.workspace = true
+
+[dependencies]
+calamine.workspace = true
+chardetng.workspace = true
+chrono.workspace = true
+csv.workspace = true
+encoding_rs.workspace = true
+non-empty-string.workspace = true
+thiserror.workspace = true

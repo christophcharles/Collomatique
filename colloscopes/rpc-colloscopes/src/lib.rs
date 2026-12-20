@@ -31,7 +31,11 @@ impl collomatique_rpc::AppProtocol for ColloProtocol {
 /// What the host opens the channel with.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub enum AppInitMsg {
-    RunPythonScript(String),
+    RunPythonScript {
+        script: String,
+        script_name: String,
+        args: Vec<String>,
+    },
     StartPythonRepl,
 }
 

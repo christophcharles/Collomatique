@@ -18,7 +18,10 @@ use std::path::PathBuf;
 pub use semver::Version;
 
 pub mod development_warning;
+pub mod import_scripts;
 pub mod recent_files;
+mod recent_history;
+pub mod recent_import_scripts;
 
 /// Returns the version number of the compiled Collomatique package
 ///

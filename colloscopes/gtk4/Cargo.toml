@@ -31,6 +31,7 @@ collomatique-rpc-colloscopes = { path = "../../colloscopes/rpc-colloscopes" }
 # drives the generic engine underneath.
 collomatique-rpc-engine-colloscopes = { path = "../../colloscopes/rpc-engine-colloscopes" }
 collomatique-settings = { path = "../../colloscopes/settings" }
+collomatique-sheets = { path = "../../generic/sheets" }
 collomatique-constraints-colloscopes = { path = "../../colloscopes/constraints-colloscopes" }
 collomatique-greedy-groups = { path = "../../colloscopes/greedy-groups" }
 collomatique-xlsx = { path = "../../colloscopes/xlsx" }
@@ -44,8 +45,13 @@ relm4 = { version = "0.9", features = [ "libadwaita" ] }
 rfd.workspace = true
 clap = { workspace = true, features = ["derive"] }
 tokio = { workspace = true, features = ["rt", "rt-multi-thread", "time", "process"] }
-chrono.workspace = true
+chrono = { workspace = true, features = ["serde"] }
 anyhow.workspace = true
+serde = { workspace = true, features = ["derive"] }
+serde_json.workspace = true
+sha2.workspace = true
+# Only to name the encodings the CSV import parameters offer.
+encoding_rs.workspace = true
 non-empty-string.workspace = true
 # Only to mint the seed the anonymize op carries, at the moment the button is
 # clicked.

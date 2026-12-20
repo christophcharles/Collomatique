@@ -124,6 +124,7 @@ pub enum AppInput {
     ColloscopeLoadingFailed(PathBuf, String),
     ColloscopeSavingFailed(PathBuf, String),
     PythonLoadingFailed(PathBuf, String),
+    ImportLoadingFailed(PathBuf, String),
     RequestOpenExistingColloscopeWithDialog,
     OpenExistingColloscopeWithDialog,
     RequestQuit,
@@ -218,6 +219,9 @@ impl Component for AppModel {
                 }
                 editor::EditorOutput::PythonLoadingError(path, error) => {
                     AppInput::PythonLoadingFailed(path, error)
+                }
+                editor::EditorOutput::ImportLoadingError(path, error) => {
+                    AppInput::ImportLoadingFailed(path, error)
                 }
                 editor::EditorOutput::ExportError(path, error) => {
                     AppInput::ColloscopeSavingFailed(path, error)
@@ -580,6 +584,17 @@ impl Component for AppModel {
                     .unwrap();
             }
             AppInput::PythonLoadingFailed(path, error) => {
+                self.controllers
+                    .file_error
+                    .sender()
+                    .send(dialogs::file_error::DialogInput::Show(
+                        dialogs::file_error::Type::Open,
+                        path,
+                        error,
+                    ))
+                    .unwrap();
+            }
+            AppInput::ImportLoadingFailed(path, error) => {
                 self.controllers
                     .file_error
                     .sender()
