@@ -60,14 +60,24 @@ pub enum StepRowOutput {
 impl StepRow {
     fn badge_text(&self) -> String {
         match &self.data.kind {
-            StepRowKind::Variable { value_type, .. } => catalog::format_type_badge(*value_type),
+            StepRowKind::Variable { name: None, .. } => String::from("Effet"),
+            StepRowKind::Variable {
+                name: Some(_),
+                value_type,
+            } => catalog::format_type_badge(*value_type),
             StepRowKind::Action => String::from("Action"),
         }
     }
 
     fn badge_tooltip(&self) -> String {
         match &self.data.kind {
-            StepRowKind::Variable { value_type, .. } => catalog::type_badge_tooltip(*value_type),
+            StepRowKind::Variable { name: None, .. } => String::from(
+                "Étape exécutée uniquement pour ses effets de bord (résultat non stocké dans une variable).",
+            ),
+            StepRowKind::Variable {
+                name: Some(_),
+                value_type,
+            } => catalog::type_badge_tooltip(*value_type),
             StepRowKind::Action => {
                 String::from("Action effectuant une modification dans le document Collomatique.")
             }
@@ -76,13 +86,14 @@ impl StepRow {
 
     fn badge_css_classes(&self) -> [&'static str; 2] {
         match &self.data.kind {
+            StepRowKind::Variable { name: None, .. } => ["caption", "dimmed"],
             StepRowKind::Variable {
+                name: Some(_),
                 value_type: ValueType::Option(_),
-                ..
             } => ["caption", "accent"],
             StepRowKind::Variable {
+                name: Some(_),
                 value_type: ValueType::List(_),
-                ..
             } => ["caption", "warning"],
             StepRowKind::Action => ["caption", "dimmed"],
         }
@@ -305,11 +316,18 @@ impl FactoryComponent for StepRow {
 }
 
 // ============================================================================
-// StepList (Component, Init = Section)
+// StepList (Component, Init = StepListInit)
 // ============================================================================
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct StepListInit {
+    pub section: Section,
+    pub show_title: bool,
+}
 
 pub struct StepList {
     section: Section,
+    show_title: bool,
     is_empty: bool,
     rows: FactoryVecDeque<StepRow>,
 }
@@ -348,7 +366,7 @@ impl StepList {
 
 #[relm4::component(pub)]
 impl Component for StepList {
-    type Init = Section;
+    type Init = StepListInit;
     type Input = StepListInput;
     type Output = StepListOutput;
     type CommandOutput = ();
@@ -367,6 +385,7 @@ impl Component for StepList {
                 gtk::Label {
                     add_css_class: "heading",
                     set_halign: gtk::Align::Start,
+                    set_visible: model.show_title,
                     set_label: catalog::section_label(model.section),
                 },
                 gtk::Label {
@@ -422,7 +441,7 @@ impl Component for StepList {
     }
 
     fn init(
-        section: Self::Init,
+        init: Self::Init,
         root: Self::Root,
         sender: ComponentSender<Self>,
     ) -> ComponentParts<Self> {
@@ -436,7 +455,8 @@ impl Component for StepList {
             });
 
         let model = StepList {
-            section,
+            section: init.section,
+            show_title: init.show_title,
             is_empty: true,
             rows,
         };

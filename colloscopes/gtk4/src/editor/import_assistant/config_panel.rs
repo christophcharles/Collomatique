@@ -19,7 +19,9 @@ use super::model::{
     EntityType, FunctionKind, ImportPlan, PlanDiagnostic, ScalarType, Section, Step, ValueType,
     VarId, VarInfo, VariableStep,
 };
-use super::step_list::{StepList, StepListInput, StepListOutput, StepRowData, StepRowKind};
+use super::step_list::{
+    StepList, StepListInit, StepListInput, StepListOutput, StepRowData, StepRowKind,
+};
 use super::variable_dialog::{VariableDialog, VariableDialogInput, VariableDialogOutput};
 
 // ============================================================================
@@ -79,6 +81,77 @@ fn default_action_kind_for(available_vars: &[VarInfo]) -> ActionKind {
     }
 
     ActionKind::AssignStudentToSubject
+}
+
+/// Display state for the collapsible "Avant la boucle" `gtk::Expander` header.
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct BeforeLoopExpanderState {
+    label: String,
+    css_class: &'static str,
+    collapsed_diagnostic: Option<(DiagnosticSeverity, String)>,
+}
+
+fn before_loop_expander_state(
+    step_count: usize,
+    expanded: bool,
+    diagnostics: &[PlanDiagnostic],
+) -> BeforeLoopExpanderState {
+    let (label, css_class) = match step_count {
+        0 => (String::from("Avant la boucle (aucune étape)"), "dimmed"),
+        1 => (String::from("Avant la boucle (1 étape)"), "heading"),
+        n => (format!("Avant la boucle ({n} étapes)"), "heading"),
+    };
+
+    let collapsed_diagnostic = if expanded {
+        None
+    } else {
+        let section_diags: Vec<&PlanDiagnostic> = diagnostics
+            .iter()
+            .filter(|d| {
+                matches!(
+                    d.location,
+                    DiagnosticLocation::Step {
+                        section: Section::BeforeLoop,
+                        ..
+                    }
+                )
+            })
+            .collect();
+        if section_diags.is_empty() {
+            None
+        } else {
+            let severity = if section_diags
+                .iter()
+                .any(|d| d.severity == DiagnosticSeverity::Error)
+            {
+                DiagnosticSeverity::Error
+            } else {
+                DiagnosticSeverity::Warning
+            };
+            let tooltip = section_diags
+                .iter()
+                .map(|d| {
+                    let sev = match d.severity {
+                        DiagnosticSeverity::Error => "Erreur",
+                        DiagnosticSeverity::Warning => "Avertissement",
+                    };
+                    let step_num = match d.location {
+                        DiagnosticLocation::Step { index, .. } => index + 1,
+                        DiagnosticLocation::Plan => 0,
+                    };
+                    format!("[{sev} — étape #{step_num}] {}", d.message)
+                })
+                .collect::<Vec<_>>()
+                .join("\n");
+            Some((severity, tooltip))
+        }
+    };
+
+    BeforeLoopExpanderState {
+        label,
+        css_class,
+        collapsed_diagnostic,
+    }
 }
 
 /// Summarizes plan validation diagnostics for the Panel 2 banner.
@@ -198,6 +271,9 @@ pub struct ConfigPanel {
     user_chose_column_ref_mode: bool,
     diagnostics: Vec<PlanDiagnostic>,
     banner: Option<ValidationBanner>,
+    before_loop_expanded: bool,
+    prev_before_loop_empty: bool,
+    before_loop_expander: BeforeLoopExpanderState,
     pending_edit: Option<PendingEdit>,
 
     column_view: DynamicColumnView<PreviewRow, gtk::NoSelection>,
@@ -219,6 +295,7 @@ pub enum ConfigPanelInput {
 
     ColumnRefModeSelected(u32),
     TransactionLabelChanged(String),
+    BeforeLoopExpandedChanged(bool),
 
     AddVariable(Section),
     AddAction(Section),
@@ -276,6 +353,57 @@ impl ConfigPanel {
 
     fn banner_tooltip(&self) -> Option<&str> {
         self.banner.as_ref().map(|b| b.tooltip.as_str())
+    }
+
+    fn refresh_before_loop_expander(&mut self) {
+        self.before_loop_expander = before_loop_expander_state(
+            self.plan.before_loop.len(),
+            self.before_loop_expanded,
+            &self.diagnostics,
+        );
+    }
+
+    fn before_loop_diag_icon(&self) -> &'static str {
+        match self.before_loop_expander.collapsed_diagnostic {
+            Some((DiagnosticSeverity::Error, _)) => "dialog-error-symbolic",
+            Some((DiagnosticSeverity::Warning, _)) => "dialog-warning-symbolic",
+            None => "dialog-information-symbolic",
+        }
+    }
+
+    fn before_loop_diag_css_classes(&self) -> [&'static str; 1] {
+        match self.before_loop_expander.collapsed_diagnostic {
+            Some((DiagnosticSeverity::Error, _)) => ["error"],
+            Some((DiagnosticSeverity::Warning, _)) => ["warning"],
+            None => ["dimmed"],
+        }
+    }
+
+    fn before_loop_diag_tooltip(&self) -> Option<&str> {
+        self.before_loop_expander
+            .collapsed_diagnostic
+            .as_ref()
+            .map(|(_, msg)| msg.as_str())
+    }
+
+    fn existing_var_names(&self, exclude: Option<(Section, usize)>) -> Vec<String> {
+        let mut names = Vec::new();
+        for section in [Section::BeforeLoop, Section::PerRow] {
+            for (index, step) in self.plan.section(section).iter().enumerate() {
+                if exclude == Some((section, index)) {
+                    continue;
+                }
+                if let Step::Variable(var) = step
+                    && let Some(ref raw) = var.name
+                {
+                    let trimmed = raw.trim();
+                    if !trimmed.is_empty() {
+                        names.push(trimmed.to_owned());
+                    }
+                }
+            }
+        }
+        names
     }
 
     fn rebuild_preview(&mut self) {
@@ -397,6 +525,13 @@ impl ConfigPanel {
     fn sync_plan_state(&mut self, sender: &ComponentSender<Self>) {
         self.diagnostics = self.plan.validate(&self.sheet);
         self.banner = summarize_diagnostics(&self.diagnostics);
+
+        let now_empty = self.plan.before_loop.is_empty();
+        if self.prev_before_loop_empty && !now_empty {
+            self.before_loop_expanded = true;
+        }
+        self.prev_before_loop_empty = now_empty;
+        self.refresh_before_loop_expander();
 
         let before_rows = self.build_step_rows(Section::BeforeLoop);
         let per_row_rows = self.build_step_rows(Section::PerRow);
@@ -560,10 +695,50 @@ impl Component for ConfigPanel {
                         set_margin_top: 4,
                         set_margin_bottom: 4,
 
-                        append: model.before_loop_list.widget(),
+                        #[name(before_loop_expander)]
+                        gtk::Expander {
+                            #[track(model.before_loop_expanded != before_loop_expander.is_expanded())]
+                            #[block_signal(before_loop_expanded_changed)]
+                            set_expanded: model.before_loop_expanded,
+                            connect_expanded_notify[sender] => move |exp| {
+                                sender.input(ConfigPanelInput::BeforeLoopExpandedChanged(
+                                    exp.is_expanded(),
+                                ));
+                            } @before_loop_expanded_changed,
 
-                        gtk::Separator {
-                            set_orientation: gtk::Orientation::Horizontal,
+                            #[wrap(Some)]
+                            set_label_widget = &gtk::Box {
+                                set_orientation: gtk::Orientation::Horizontal,
+                                set_spacing: 6,
+                                set_valign: gtk::Align::Center,
+
+                                gtk::Label {
+                                    #[watch]
+                                    set_label: &model.before_loop_expander.label,
+                                    #[watch]
+                                    set_css_classes: &[model.before_loop_expander.css_class],
+                                },
+
+                                gtk::Image {
+                                    set_valign: gtk::Align::Center,
+                                    #[watch]
+                                    set_visible: model.before_loop_expander.collapsed_diagnostic.is_some(),
+                                    #[watch]
+                                    set_icon_name: Some(model.before_loop_diag_icon()),
+                                    #[watch]
+                                    set_css_classes: &model.before_loop_diag_css_classes(),
+                                    #[watch]
+                                    set_tooltip_text: model.before_loop_diag_tooltip(),
+                                },
+                            },
+
+                            #[wrap(Some)]
+                            set_child = &gtk::Box {
+                                set_orientation: gtk::Orientation::Vertical,
+                                set_margin_top: 6,
+
+                                append: model.before_loop_list.widget(),
+                            },
                         },
 
                         append: model.per_row_list.widget(),
@@ -590,10 +765,16 @@ impl Component for ConfigPanel {
         };
 
         let before_loop_list = StepList::builder()
-            .launch(Section::BeforeLoop)
+            .launch(StepListInit {
+                section: Section::BeforeLoop,
+                show_title: false,
+            })
             .forward(sender.input_sender(), forward_step_list);
         let per_row_list = StepList::builder()
-            .launch(Section::PerRow)
+            .launch(StepListInit {
+                section: Section::PerRow,
+                show_title: true,
+            })
             .forward(sender.input_sender(), forward_step_list);
 
         let variable_dialog = VariableDialog::builder()
@@ -620,6 +801,9 @@ impl Component for ConfigPanel {
             user_chose_column_ref_mode: false,
             diagnostics: Vec::new(),
             banner: None,
+            before_loop_expanded: false,
+            prev_before_loop_empty: true,
+            before_loop_expander: before_loop_expander_state(0, false, &[]),
             pending_edit: None,
             column_view,
             before_loop_list,
@@ -640,6 +824,8 @@ impl Component for ConfigPanel {
                     Arc::new(Sheet::new(Vec::new(), Vec::new()).expect("empty sheet valid"));
                 self.plan = ImportPlan::new();
                 self.user_chose_column_ref_mode = false;
+                self.before_loop_expanded = false;
+                self.prev_before_loop_empty = true;
                 self.pending_edit = None;
                 if let Some(hadj) = self.column_view.view.hadjustment() {
                     hadj.set_value(0.0);
@@ -682,6 +868,12 @@ impl Component for ConfigPanel {
                     self.sync_plan_state(&sender);
                 }
             }
+            ConfigPanelInput::BeforeLoopExpandedChanged(expanded) => {
+                if self.before_loop_expanded != expanded {
+                    self.before_loop_expanded = expanded;
+                    self.refresh_before_loop_expander();
+                }
+            }
             ConfigPanelInput::AddVariable(section) => {
                 let idx = self.plan.section(section).len();
                 let available_vars = self.plan.available_vars_before(section, idx);
@@ -705,12 +897,14 @@ impl Component for ConfigPanel {
                         &self.sheet,
                     )],
                 };
+                let existing_var_names = self.existing_var_names(None);
                 self.pending_edit = Some(PendingEdit::NewVariable(section));
                 self.variable_dialog.emit(VariableDialogInput::Show {
                     section,
                     step,
                     is_new: true,
                     available_vars,
+                    existing_var_names,
                     sheet: Arc::clone(&self.sheet),
                 });
             }
@@ -742,12 +936,14 @@ impl Component for ConfigPanel {
                 let available_vars = self.plan.available_vars_before(section, index);
                 match step {
                     Step::Variable(var) => {
+                        let existing_var_names = self.existing_var_names(Some((section, index)));
                         self.pending_edit = Some(PendingEdit::EditVariable(section, index));
                         self.variable_dialog.emit(VariableDialogInput::Show {
                             section,
                             step: var,
                             is_new: false,
                             available_vars,
+                            existing_var_names,
                             sheet: Arc::clone(&self.sheet),
                         });
                     }
@@ -892,5 +1088,78 @@ mod tests {
             default_action_kind_for(&teacher_only),
             ActionKind::SetTeacherEmail
         );
+    }
+
+    #[test]
+    fn before_loop_expander_label_and_css_reflect_step_count() {
+        let empty = before_loop_expander_state(0, false, &[]);
+        assert_eq!(empty.label, "Avant la boucle (aucune étape)");
+        assert_eq!(empty.css_class, "dimmed");
+        assert!(empty.collapsed_diagnostic.is_none());
+
+        let one = before_loop_expander_state(1, true, &[]);
+        assert_eq!(one.label, "Avant la boucle (1 étape)");
+        assert_eq!(one.css_class, "heading");
+        assert!(one.collapsed_diagnostic.is_none());
+
+        let many = before_loop_expander_state(3, false, &[]);
+        assert_eq!(many.label, "Avant la boucle (3 étapes)");
+        assert_eq!(many.css_class, "heading");
+        assert!(many.collapsed_diagnostic.is_none());
+    }
+
+    #[test]
+    fn before_loop_expander_collapsed_diagnostics_filter_and_prioritize_errors() {
+        let diags = vec![
+            PlanDiagnostic {
+                location: DiagnosticLocation::Plan,
+                severity: DiagnosticSeverity::Warning,
+                message: String::from("Plan warning"),
+            },
+            PlanDiagnostic {
+                location: DiagnosticLocation::Step {
+                    section: Section::PerRow,
+                    index: 0,
+                },
+                severity: DiagnosticSeverity::Error,
+                message: String::from("Per-row error"),
+            },
+            PlanDiagnostic {
+                location: DiagnosticLocation::Step {
+                    section: Section::BeforeLoop,
+                    index: 0,
+                },
+                severity: DiagnosticSeverity::Warning,
+                message: String::from("Avertissement avant boucle"),
+            },
+        ];
+
+        // Hidden when expanded
+        let expanded = before_loop_expander_state(1, true, &diags);
+        assert!(expanded.collapsed_diagnostic.is_none());
+
+        // Warning when collapsed with only BeforeLoop warning (ignores PerRow error)
+        let collapsed_warn = before_loop_expander_state(1, false, &diags);
+        let (sev, tip) = collapsed_warn.collapsed_diagnostic.unwrap();
+        assert_eq!(sev, DiagnosticSeverity::Warning);
+        assert!(tip.contains("Avertissement avant boucle"));
+        assert!(!tip.contains("Per-row error"));
+        assert!(!tip.contains("Plan warning"));
+
+        // Error takes precedence when a BeforeLoop error is also present
+        let mut with_error = diags;
+        with_error.push(PlanDiagnostic {
+            location: DiagnosticLocation::Step {
+                section: Section::BeforeLoop,
+                index: 1,
+            },
+            severity: DiagnosticSeverity::Error,
+            message: String::from("Erreur avant boucle"),
+        });
+        let collapsed_err = before_loop_expander_state(2, false, &with_error);
+        let (sev, tip) = collapsed_err.collapsed_diagnostic.unwrap();
+        assert_eq!(sev, DiagnosticSeverity::Error);
+        assert!(tip.contains("Avertissement avant boucle"));
+        assert!(tip.contains("Erreur avant boucle"));
     }
 }

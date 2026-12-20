@@ -23,8 +23,131 @@ use super::input_picker::{
 };
 use super::model::{
     BaseType, ConstantValue, FullNameSplitMode, FunctionCall, FunctionKind, NamePart, ScalarType,
-    Section, ValueInput, ValueType, VarId, VarInfo, VariableStep,
+    Section, Step, ValueInput, ValueType, VarId, VarInfo, VariableStep,
 };
+
+// ============================================================================
+// Pure helpers
+// ============================================================================
+
+fn format_french_var_list(names: &[String]) -> String {
+    match names {
+        [] => String::new(),
+        [only] => format!("« {only} »"),
+        [first, second] => format!("« {first} » et « {second} »"),
+        [head @ .., last] => {
+            let joined = head
+                .iter()
+                .map(|n| format!("« {n} »"))
+                .collect::<Vec<_>>()
+                .join(", ");
+            format!("{joined} et « {last} »")
+        }
+    }
+}
+
+/// Produces a clear French explanation of the active evaluation semantics of a
+/// [`VariableStep`] (single optional value, Cartesian iteration over list
+/// variable(s), list producer chain, or mixed list + scalar promotion).
+fn describe_variable_semantics(
+    step: &VariableStep,
+    available_vars: &[VarInfo],
+    var_types: &BTreeMap<VarId, ValueType>,
+) -> String {
+    match step.infer_value_type(var_types) {
+        ValueType::Option(_) => String::from(
+            "Valeur unique : les fonctions sont essayées dans l'ordre jusqu'à obtenir une valeur.",
+        ),
+        ValueType::List(_) => {
+            let domain = Step::Variable(step.clone()).list_domain(var_types);
+            let any_list_producer = step.fallbacks.iter().any(|f| f.is_list_producer());
+            let all_list_producers =
+                !step.fallbacks.is_empty() && step.fallbacks.iter().all(|f| f.is_list_producer());
+
+            let domain_names: Vec<String> = domain
+                .iter()
+                .map(|id| {
+                    available_vars
+                        .iter()
+                        .find(|v| v.id == *id)
+                        .map(|v| {
+                            let trimmed = v.name.trim();
+                            if trimmed.is_empty() {
+                                format!("var#{}", id.get())
+                            } else {
+                                trimmed.to_owned()
+                            }
+                        })
+                        .unwrap_or_else(|| format!("var#{}", id.get()))
+                })
+                .collect();
+
+            if !any_list_producer {
+                match domain_names.as_slice() {
+                    [only] => format!(
+                        "Liste : la chaîne de replis est appliquée à chaque élément de « {only} »."
+                    ),
+                    _ => format!(
+                        "Liste : la chaîne de replis est appliquée au produit cartésien de {}.",
+                        format_french_var_list(&domain_names)
+                    ),
+                }
+            } else if all_list_producers {
+                if domain_names.is_empty() {
+                    String::from(
+                        "Liste : les fonctions sont essayées dans l'ordre jusqu'à obtenir une liste non vide.",
+                    )
+                } else {
+                    format!(
+                        "Liste : pour chaque élément de {}, les fonctions sont essayées jusqu'à obtenir une liste non vide, puis les résultats sont rassemblés.",
+                        format_french_var_list(&domain_names)
+                    )
+                }
+            } else if domain_names.is_empty() {
+                String::from(
+                    "Liste : les fonctions sont essayées dans l'ordre jusqu'à obtenir une liste non vide. Les fonctions renvoyant une valeur unique sont promues en liste à 1 élément.",
+                )
+            } else {
+                format!(
+                    "Liste : pour chaque élément de {}, les fonctions sont essayées jusqu'à obtenir une liste non vide (les fonctions renvoyant une valeur unique sont promues en liste à 1 élément), puis les résultats sont rassemblés.",
+                    format_french_var_list(&domain_names)
+                )
+            }
+        }
+    }
+}
+
+/// Returns whether the anonymous (side-effect-only) checkbox should remain
+/// checked given the current fallback chain.
+fn should_keep_anonymous(anonymous: bool, fallbacks: &[FunctionCall]) -> bool {
+    anonymous && fallbacks.iter().any(|f| f.has_side_effect())
+}
+
+/// Explains why the "Valider" button is disabled, or returns `None` when the
+/// dialog can be accepted.
+fn accept_disabled_reason_for(
+    name: &str,
+    anonymous: bool,
+    fallbacks: &[FunctionCall],
+) -> Option<&'static str> {
+    if fallbacks.is_empty() {
+        return Some("Ajoutez au moins une fonction.");
+    }
+    let has_side_effect = fallbacks.iter().any(|f| f.has_side_effect());
+    if anonymous && !has_side_effect {
+        return Some(
+            "Aucune fonction de la chaîne ne modifie le document : donnez un nom à la variable ou ajoutez une fonction de création.",
+        );
+    }
+    if !anonymous && name.trim().is_empty() {
+        return if has_side_effect {
+            Some("Saisissez un nom de variable ou cochez « Ne pas stocker le résultat ».")
+        } else {
+            Some("Saisissez un nom de variable pour valider.")
+        };
+    }
+    None
+}
 
 // ============================================================================
 // TranslateEntryRow (FactoryComponent for FunctionCall::Translate)
@@ -281,6 +404,31 @@ impl FallbackRow {
         format!("Python : {}", catalog::function_python_hint(&self.call))
     }
 
+    fn return_shape_badge_text(&self) -> String {
+        let shape = if self.call.is_list_producer() {
+            ValueType::List(self.base_type)
+        } else {
+            ValueType::Option(self.base_type)
+        };
+        catalog::format_type_badge(shape)
+    }
+
+    fn return_shape_badge_tooltip(&self) -> &'static str {
+        if self.call.is_list_producer() {
+            "Cette fonction produit une liste."
+        } else {
+            "Cette fonction produit une valeur unique (ou vide)."
+        }
+    }
+
+    fn return_shape_badge_css_classes(&self) -> [&'static str; 2] {
+        if self.call.is_list_producer() {
+            ["caption", "warning"]
+        } else {
+            ["caption", "dimmed"]
+        }
+    }
+
     fn has_inputs(&self) -> bool {
         !self.call.inputs().is_empty()
     }
@@ -526,6 +674,25 @@ impl FactoryComponent for FallbackRow {
                                 sender.input(FallbackRowInput::KindSelected(selected));
                             }
                         } @kind_changed,
+                    },
+
+                    // Compact per-fallback return shape badge (?T / [T])
+                    gtk::Box {
+                        add_css_class: "card",
+                        set_valign: gtk::Align::Center,
+                        #[watch]
+                        set_tooltip_text: Some(self.return_shape_badge_tooltip()),
+
+                        gtk::Label {
+                            set_margin_start: 6,
+                            set_margin_end: 6,
+                            set_margin_top: 2,
+                            set_margin_bottom: 2,
+                            #[watch]
+                            set_label: &self.return_shape_badge_text(),
+                            #[watch]
+                            set_css_classes: &self.return_shape_badge_css_classes(),
+                        },
                     },
 
                     gtk::Box {
@@ -1315,10 +1482,12 @@ pub struct VariableDialog {
     section: Section,
     var_id: VarId,
     name: String,
+    anonymous: bool,
     base_type: BaseType,
     fallbacks: Vec<FunctionCall>,
 
     available_vars: Vec<VarInfo>,
+    existing_var_names: Vec<String>,
     var_types: BTreeMap<VarId, ValueType>,
     sheet: Arc<Sheet>,
 
@@ -1332,12 +1501,14 @@ pub enum VariableDialogInput {
         step: VariableStep,
         is_new: bool,
         available_vars: Vec<VarInfo>,
+        existing_var_names: Vec<String>,
         sheet: Arc<Sheet>,
     },
     Cancel,
     Accept,
 
     NameChanged(String),
+    AnonymousToggled(bool),
     BaseTypeSelected(u32),
     AddFallback,
     FallbackChanged(usize, FunctionCall),
@@ -1377,14 +1548,46 @@ impl VariableDialog {
         }
     }
 
+    fn has_side_effect(&self) -> bool {
+        self.fallbacks.iter().any(|f| f.has_side_effect())
+    }
+
+    fn enforce_anonymous_invariant(&mut self) {
+        self.anonymous = should_keep_anonymous(self.anonymous, &self.fallbacks);
+    }
+
+    fn anonymous_checkbox_tooltip(&self) -> &'static str {
+        if self.has_side_effect() {
+            "Exécute la chaîne pour ses effets de bord (création d'entités) sans créer de variable."
+        } else {
+            "Impossible d'ignorer le résultat : aucune fonction de la chaîne ne modifie le document."
+        }
+    }
+
+    fn accept_disabled_reason(&self) -> Option<&'static str> {
+        accept_disabled_reason_for(&self.name, self.anonymous, &self.fallbacks)
+    }
+
     fn can_accept(&self) -> bool {
-        !self.name.trim().is_empty() && !self.fallbacks.is_empty()
+        self.accept_disabled_reason().is_none()
+    }
+
+    fn is_duplicate_name(&self) -> bool {
+        if self.anonymous {
+            return false;
+        }
+        let trimmed = self.name.trim();
+        !trimmed.is_empty() && self.existing_var_names.iter().any(|n| n == trimmed)
     }
 
     fn current_step(&self) -> VariableStep {
         VariableStep {
             id: self.var_id,
-            name: Some(self.name.clone()),
+            name: if self.anonymous {
+                None
+            } else {
+                Some(self.name.clone())
+            },
             base_type: self.base_type,
             fallbacks: self.fallbacks.clone(),
         }
@@ -1407,6 +1610,10 @@ impl VariableDialog {
             ValueType::Option(_) => ["caption", "accent"],
             ValueType::List(_) => ["caption", "warning"],
         }
+    }
+
+    fn inferred_semantics_text(&self) -> String {
+        describe_variable_semantics(&self.current_step(), &self.available_vars, &self.var_types)
     }
 
     fn sync_fallback_rows(&mut self) {
@@ -1475,12 +1682,17 @@ impl SimpleComponent for VariableDialog {
                         set_label: "Annuler",
                         connect_clicked => VariableDialogInput::Cancel,
                     },
-                    pack_end = &gtk::Button {
-                        set_label: "Valider",
-                        add_css_class: "suggested-action",
+                    pack_end = &gtk::Box {
                         #[watch]
-                        set_sensitive: model.can_accept(),
-                        connect_clicked => VariableDialogInput::Accept,
+                        set_tooltip_text: model.accept_disabled_reason(),
+
+                        gtk::Button {
+                            set_label: "Valider",
+                            add_css_class: "suggested-action",
+                            #[watch]
+                            set_sensitive: model.can_accept(),
+                            connect_clicked => VariableDialogInput::Accept,
+                        },
                     },
                 },
 
@@ -1492,7 +1704,7 @@ impl SimpleComponent for VariableDialog {
                     set_hexpand: true,
                     set_vexpand: true,
 
-                    // Top bar: Name, BaseType, live inferred type badge
+                    // Top bar: Name and BaseType
                     gtk::Box {
                         set_orientation: gtk::Orientation::Horizontal,
                         set_spacing: 10,
@@ -1505,6 +1717,8 @@ impl SimpleComponent for VariableDialog {
                         gtk::Entry {
                             set_hexpand: true,
                             set_placeholder_text: Some("ex. eleve, matieres, p1"),
+                            #[watch]
+                            set_sensitive: !model.anonymous,
                             #[track(model.name.as_str() != name_entry.text().as_str())]
                             #[block_signal(name_changed)]
                             set_text: &model.name,
@@ -1529,6 +1743,47 @@ impl SimpleComponent for VariableDialog {
                                 }
                             } @base_type_changed,
                         },
+                    },
+
+                    // Inline duplicate-name hint
+                    gtk::Label {
+                        add_css_class: "warning",
+                        add_css_class: "caption",
+                        set_xalign: 0.0,
+                        set_wrap: true,
+                        set_label: "Une autre variable porte déjà ce nom.",
+                        #[watch]
+                        set_visible: model.is_duplicate_name(),
+                    },
+
+                    // Side-effect-only anonymous checkbox (wrapped in Box so tooltip works when insensitive)
+                    gtk::Box {
+                        set_orientation: gtk::Orientation::Horizontal,
+                        set_halign: gtk::Align::Start,
+                        #[watch]
+                        set_tooltip_text: Some(model.anonymous_checkbox_tooltip()),
+
+                        #[name(anonymous_check)]
+                        gtk::CheckButton {
+                            set_label: Some(
+                                "Ne pas stocker le résultat dans une variable (effets de bord uniquement)",
+                            ),
+                            #[watch]
+                            set_sensitive: model.has_side_effect(),
+                            #[track(model.anonymous != anonymous_check.is_active())]
+                            #[block_signal(anonymous_toggled)]
+                            set_active: model.anonymous,
+                            connect_toggled[sender] => move |cb| {
+                                sender.input(VariableDialogInput::AnonymousToggled(cb.is_active()));
+                            } @anonymous_toggled,
+                        },
+                    },
+
+                    // Dedicated inferred-type explanation line
+                    gtk::Box {
+                        set_orientation: gtk::Orientation::Horizontal,
+                        set_spacing: 8,
+                        set_valign: gtk::Align::Center,
 
                         gtk::Box {
                             add_css_class: "card",
@@ -1547,14 +1802,16 @@ impl SimpleComponent for VariableDialog {
                                 set_css_classes: &model.inferred_badge_css_classes(),
                             },
                         },
-                    },
 
-                    gtk::Label {
-                        add_css_class: "dimmed",
-                        add_css_class: "caption",
-                        set_xalign: 0.0,
-                        set_wrap: true,
-                        set_label: "Chaîne de replis : les fonctions sont essayées dans l'ordre jusqu'à obtenir une valeur (ex. rechercher puis créer).",
+                        gtk::Label {
+                            add_css_class: "dimmed",
+                            add_css_class: "caption",
+                            set_hexpand: true,
+                            set_xalign: 0.0,
+                            set_wrap: true,
+                            #[watch]
+                            set_label: &model.inferred_semantics_text(),
+                        },
                     },
 
                     #[name(scrolled_window)]
@@ -1619,9 +1876,11 @@ impl SimpleComponent for VariableDialog {
             section: Section::PerRow,
             var_id: VarId::new(1),
             name: String::new(),
+            anonymous: false,
             base_type: BaseType::Scalar(ScalarType::Text),
             fallbacks: Vec::new(),
             available_vars: Vec::new(),
+            existing_var_names: Vec::new(),
             var_types: BTreeMap::new(),
             sheet: empty_sheet,
             fallback_rows,
@@ -1642,6 +1901,7 @@ impl SimpleComponent for VariableDialog {
                 step,
                 is_new,
                 available_vars,
+                existing_var_names,
                 sheet,
             } => {
                 self.hidden = false;
@@ -1650,6 +1910,7 @@ impl SimpleComponent for VariableDialog {
                 self.is_new = is_new;
                 self.section = section;
                 self.var_id = step.id;
+                self.anonymous = step.name.is_none();
                 self.name = step.name.unwrap_or_default();
                 self.base_type = step.base_type;
                 self.var_types = available_vars
@@ -1657,6 +1918,7 @@ impl SimpleComponent for VariableDialog {
                     .map(|v| (v.id, v.value_type))
                     .collect();
                 self.available_vars = available_vars;
+                self.existing_var_names = existing_var_names;
                 self.sheet = sheet;
                 self.fallbacks = if step.fallbacks.is_empty() {
                     let default_kind = FunctionKind::for_base_type(self.base_type)[0];
@@ -1699,6 +1961,9 @@ impl SimpleComponent for VariableDialog {
             VariableDialogInput::NameChanged(name) => {
                 self.name = name;
             }
+            VariableDialogInput::AnonymousToggled(active) => {
+                self.anonymous = should_keep_anonymous(active, &self.fallbacks);
+            }
             VariableDialogInput::BaseTypeSelected(idx) => {
                 let Some(&new_type) = BaseType::ALL.get(idx as usize) else {
                     return;
@@ -1715,6 +1980,7 @@ impl SimpleComponent for VariableDialog {
                     &self.available_vars,
                     &self.sheet,
                 )];
+                self.enforce_anonymous_invariant();
                 self.sync_fallback_rows();
             }
             VariableDialogInput::AddFallback => {
@@ -1726,6 +1992,7 @@ impl SimpleComponent for VariableDialog {
                     &self.available_vars,
                     &self.sheet,
                 ));
+                self.enforce_anonymous_invariant();
                 self.sync_fallback_rows();
             }
             // Deliberately does NOT push `Update` back into `FallbackRow` so we
@@ -1733,6 +2000,7 @@ impl SimpleComponent for VariableDialog {
             VariableDialogInput::FallbackChanged(idx, call) => {
                 if let Some(slot) = self.fallbacks.get_mut(idx) {
                     *slot = call;
+                    self.enforce_anonymous_invariant();
                 }
             }
             VariableDialogInput::FallbackMoveUp(idx) => {
@@ -1750,6 +2018,7 @@ impl SimpleComponent for VariableDialog {
             VariableDialogInput::FallbackRemove(idx) => {
                 if self.fallbacks.len() > 1 && idx < self.fallbacks.len() {
                     self.fallbacks.remove(idx);
+                    self.enforce_anonymous_invariant();
                     self.sync_fallback_rows();
                 }
             }
@@ -1762,7 +2031,244 @@ impl SimpleComponent for VariableDialog {
         }
         if self.focus_name {
             widgets.scrolled_window.vadjustment().set_value(0.0);
-            widgets.name_entry.grab_focus();
+            if !self.anonymous {
+                widgets.name_entry.grab_focus();
+            }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::editor::import_assistant::model::EntityType;
+    use collomatique_sheets::ColId;
+
+    fn var_info(id: u64, name: &str, value_type: ValueType) -> VarInfo {
+        VarInfo {
+            id: VarId::new(id),
+            name: String::from(name),
+            value_type,
+            section: Section::PerRow,
+            step_index: 0,
+        }
+    }
+
+    fn var_types_from(vars: &[VarInfo]) -> BTreeMap<VarId, ValueType> {
+        vars.iter().map(|v| (v.id, v.value_type)).collect()
+    }
+
+    #[test]
+    fn describe_semantics_option() {
+        let step = VariableStep {
+            id: VarId::new(1),
+            name: Some(String::from("p1")),
+            base_type: BaseType::Entity(EntityType::Period),
+            fallbacks: vec![
+                FunctionCall::LookupPeriod {
+                    rank: ValueInput::Constant(ConstantValue::Int(1)),
+                },
+                FunctionCall::CreatePeriod {
+                    week_count: ValueInput::Constant(ConstantValue::Int(10)),
+                },
+            ],
+        };
+        assert_eq!(
+            describe_variable_semantics(&step, &[], &BTreeMap::new()),
+            "Valeur unique : les fonctions sont essayées dans l'ordre jusqu'à obtenir une valeur."
+        );
+    }
+
+    #[test]
+    fn describe_semantics_list_cartesian_single_var() {
+        let vars = vec![var_info(
+            1,
+            "noms_matieres",
+            ValueType::List(BaseType::Scalar(ScalarType::Text)),
+        )];
+        let var_types = var_types_from(&vars);
+        let step = VariableStep {
+            id: VarId::new(2),
+            name: Some(String::from("matieres")),
+            base_type: BaseType::Entity(EntityType::Subject),
+            fallbacks: vec![FunctionCall::LookupSubject {
+                name: ValueInput::Variable(VarId::new(1)),
+                case_sensitive: false,
+            }],
+        };
+        assert_eq!(
+            describe_variable_semantics(&step, &vars, &var_types),
+            "Liste : la chaîne de replis est appliquée à chaque élément de « noms_matieres »."
+        );
+    }
+
+    #[test]
+    fn describe_semantics_list_cartesian_multiple_vars() {
+        let vars = vec![
+            var_info(
+                1,
+                "prenoms",
+                ValueType::List(BaseType::Scalar(ScalarType::Text)),
+            ),
+            var_info(
+                2,
+                "noms",
+                ValueType::List(BaseType::Scalar(ScalarType::Text)),
+            ),
+        ];
+        let var_types = var_types_from(&vars);
+        let step = VariableStep {
+            id: VarId::new(3),
+            name: Some(String::from("eleves")),
+            base_type: BaseType::Entity(EntityType::Student),
+            fallbacks: vec![FunctionCall::LookupStudent {
+                firstname: ValueInput::Variable(VarId::new(1)),
+                surname: ValueInput::Variable(VarId::new(2)),
+                case_sensitive: false,
+            }],
+        };
+        assert_eq!(
+            describe_variable_semantics(&step, &vars, &var_types),
+            "Liste : la chaîne de replis est appliquée au produit cartésien de « prenoms » et « noms »."
+        );
+    }
+
+    #[test]
+    fn describe_semantics_list_pure_producer_without_and_with_domain() {
+        let step_no_domain = VariableStep {
+            id: VarId::new(1),
+            name: Some(String::from("tags")),
+            base_type: BaseType::Scalar(ScalarType::Text),
+            fallbacks: vec![FunctionCall::SplitText {
+                input: ValueInput::Column(ColId::new(0)),
+                separator: String::from(","),
+                trim: true,
+            }],
+        };
+        assert_eq!(
+            describe_variable_semantics(&step_no_domain, &[], &BTreeMap::new()),
+            "Liste : les fonctions sont essayées dans l'ordre jusqu'à obtenir une liste non vide."
+        );
+
+        let vars = vec![var_info(
+            1,
+            "lignes",
+            ValueType::List(BaseType::Scalar(ScalarType::Text)),
+        )];
+        let var_types = var_types_from(&vars);
+        let step_with_domain = VariableStep {
+            id: VarId::new(2),
+            name: Some(String::from("mots")),
+            base_type: BaseType::Scalar(ScalarType::Text),
+            fallbacks: vec![FunctionCall::SplitText {
+                input: ValueInput::Variable(VarId::new(1)),
+                separator: String::from(";"),
+                trim: true,
+            }],
+        };
+        assert_eq!(
+            describe_variable_semantics(&step_with_domain, &vars, &var_types),
+            "Liste : pour chaque élément de « lignes », les fonctions sont essayées jusqu'à obtenir une liste non vide, puis les résultats sont rassemblés."
+        );
+    }
+
+    #[test]
+    fn describe_semantics_list_mixed_without_and_with_domain() {
+        let step_no_domain = VariableStep {
+            id: VarId::new(1),
+            name: Some(String::from("periodes")),
+            base_type: BaseType::Entity(EntityType::Period),
+            fallbacks: vec![
+                FunctionCall::AllEntities {
+                    entity_type: EntityType::Period,
+                },
+                FunctionCall::CreatePeriod {
+                    week_count: ValueInput::Constant(ConstantValue::Int(12)),
+                },
+            ],
+        };
+        assert_eq!(
+            describe_variable_semantics(&step_no_domain, &[], &BTreeMap::new()),
+            "Liste : les fonctions sont essayées dans l'ordre jusqu'à obtenir une liste non vide. Les fonctions renvoyant une valeur unique sont promues en liste à 1 élément."
+        );
+
+        let vars = vec![var_info(
+            1,
+            "groupes",
+            ValueType::List(BaseType::Scalar(ScalarType::Text)),
+        )];
+        let var_types = var_types_from(&vars);
+        let step_with_domain = VariableStep {
+            id: VarId::new(2),
+            name: Some(String::from("tokens")),
+            base_type: BaseType::Scalar(ScalarType::Text),
+            fallbacks: vec![
+                FunctionCall::SplitText {
+                    input: ValueInput::Variable(VarId::new(1)),
+                    separator: String::from(","),
+                    trim: true,
+                },
+                FunctionCall::Value {
+                    base_type: BaseType::Scalar(ScalarType::Text),
+                    input: ValueInput::Constant(ConstantValue::Text(String::from("defaut"))),
+                },
+            ],
+        };
+        assert_eq!(
+            describe_variable_semantics(&step_with_domain, &vars, &var_types),
+            "Liste : pour chaque élément de « groupes », les fonctions sont essayées jusqu'à obtenir une liste non vide (les fonctions renvoyant une valeur unique sont promues en liste à 1 élément), puis les résultats sont rassemblés."
+        );
+    }
+
+    #[test]
+    fn accept_disabled_reason_covers_all_cases() {
+        let lookup = FunctionCall::LookupPeriod {
+            rank: ValueInput::Constant(ConstantValue::Int(1)),
+        };
+        let create = FunctionCall::CreatePeriod {
+            week_count: ValueInput::Constant(ConstantValue::Int(10)),
+        };
+
+        assert_eq!(
+            accept_disabled_reason_for("p1", false, &[]),
+            Some("Ajoutez au moins une fonction.")
+        );
+        assert_eq!(
+            accept_disabled_reason_for("", true, std::slice::from_ref(&lookup)),
+            Some(
+                "Aucune fonction de la chaîne ne modifie le document : donnez un nom à la variable ou ajoutez une fonction de création."
+            )
+        );
+        assert_eq!(
+            accept_disabled_reason_for("   ", false, std::slice::from_ref(&lookup)),
+            Some("Saisissez un nom de variable pour valider.")
+        );
+        assert_eq!(
+            accept_disabled_reason_for("", false, &[lookup.clone(), create.clone()]),
+            Some("Saisissez un nom de variable ou cochez « Ne pas stocker le résultat ».")
+        );
+        assert_eq!(
+            accept_disabled_reason_for("", true, &[lookup.clone(), create.clone()]),
+            None
+        );
+        assert_eq!(accept_disabled_reason_for("p1", false, &[lookup]), None);
+    }
+
+    #[test]
+    fn should_keep_anonymous_resets_when_side_effect_removed() {
+        let lookup = FunctionCall::LookupPeriod {
+            rank: ValueInput::Constant(ConstantValue::Int(1)),
+        };
+        let create = FunctionCall::CreatePeriod {
+            week_count: ValueInput::Constant(ConstantValue::Int(10)),
+        };
+
+        assert!(should_keep_anonymous(
+            true,
+            &[lookup.clone(), create.clone()]
+        ));
+        assert!(!should_keep_anonymous(true, &[lookup]));
+        assert!(!should_keep_anonymous(false, &[create]));
+        assert!(!should_keep_anonymous(true, &[]));
     }
 }
