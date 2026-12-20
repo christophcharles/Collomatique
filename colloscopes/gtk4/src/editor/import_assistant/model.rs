@@ -418,6 +418,35 @@ impl FunctionKind {
         FunctionKind::CreatePeriod,
     ];
 
+    /// Whether evaluating this function modifies the Collomatique document.
+    ///
+    /// Returns `true` exclusively for entity-creation functions (`Create*`).
+    pub fn has_side_effect(self) -> bool {
+        match self {
+            FunctionKind::CreateStudent
+            | FunctionKind::CreateSubject
+            | FunctionKind::CreateTeacher
+            | FunctionKind::CreateSlot
+            | FunctionKind::CreateIncompat
+            | FunctionKind::CreateGroupList
+            | FunctionKind::CreateWeekPattern
+            | FunctionKind::CreatePeriod => true,
+            FunctionKind::Value
+            | FunctionKind::SplitFullName
+            | FunctionKind::SplitText
+            | FunctionKind::CombineToList
+            | FunctionKind::Translate
+            | FunctionKind::AllEntities
+            | FunctionKind::LookupStudent
+            | FunctionKind::LookupSubject
+            | FunctionKind::LookupTeacher
+            | FunctionKind::LookupIncompat
+            | FunctionKind::LookupGroupList
+            | FunctionKind::LookupWeekPattern
+            | FunctionKind::LookupPeriod => false,
+        }
+    }
+
     /// Functions that can produce values of `base_type`, in UI display order.
     pub fn for_base_type(base_type: BaseType) -> Vec<FunctionKind> {
         match base_type {
@@ -674,6 +703,12 @@ impl FunctionCall {
                 BaseType::Entity(EntityType::Period)
             }
         }
+    }
+
+    /// Whether evaluating this function modifies the Collomatique document
+    /// (true exclusively for `Create*` functions).
+    pub fn has_side_effect(&self) -> bool {
+        self.kind().has_side_effect()
     }
 
     /// Whether a single evaluation of this function yields a list of values
@@ -1296,11 +1331,12 @@ impl ActionCall {
 // Steps & ImportPlan
 // ============================================================================
 
-/// A named variable step with an ordered fallback chain of functions.
+/// A variable step (named, or anonymous when `name` is `None` for
+/// side-effect-only steps) with an ordered fallback chain of functions.
 #[derive(Clone, Debug, PartialEq)]
 pub struct VariableStep {
     pub id: VarId,
-    pub name: String,
+    pub name: Option<String>,
     pub base_type: BaseType,
     pub fallbacks: Vec<FunctionCall>,
 }
@@ -1325,6 +1361,12 @@ fn list_domain_from_inputs<'a>(
 }
 
 impl VariableStep {
+    /// Whether at least one fallback in this step modifies the Collomatique
+    /// document (i.e. contains a `Create*` function).
+    pub fn has_side_effect(&self) -> bool {
+        self.fallbacks.iter().any(|f| f.has_side_effect())
+    }
+
     /// Infers the [`ValueType`] (`Option` vs `List`) of this variable given
     /// the types of variables currently in scope.
     pub fn infer_value_type(&self, var_types: &BTreeMap<VarId, ValueType>) -> ValueType {
@@ -1527,24 +1569,34 @@ impl ImportPlan {
         None
     }
 
-    /// Returns the display name of variable `id`, if it exists in the plan.
+    /// Returns the display name of variable `id`, if it exists in the plan and is named.
+    #[allow(dead_code)]
     pub fn variable_name(&self, id: VarId) -> Option<&str> {
-        self.find_variable(id).map(|(_, _, var)| var.name.as_str())
+        self.find_variable(id)
+            .and_then(|(_, _, var)| var.name.as_deref())
     }
 
-    /// Infers the [`ValueType`] (`Option` vs `List`) of every variable in
+    /// Infers the [`ValueType`] (`Option` vs `List`) of every variable step in
     /// execution order (`BeforeLoop`, then `PerRow`).
+    ///
+    /// Anonymous steps (`name: None`) are still recorded in the returned map
+    /// (e.g. for UI type badges), but only named steps enter scope for
+    /// downstream inference.
     pub fn infer_var_types(&self) -> BTreeMap<VarId, ValueType> {
-        let mut var_types = BTreeMap::new();
+        let mut all_types = BTreeMap::new();
+        let mut in_scope_types = BTreeMap::new();
         for section in [Section::BeforeLoop, Section::PerRow] {
             for step in self.section(section) {
                 if let Step::Variable(var) = step {
-                    let value_type = var.infer_value_type(&var_types);
-                    var_types.insert(var.id, value_type);
+                    let value_type = var.infer_value_type(&in_scope_types);
+                    all_types.insert(var.id, value_type);
+                    if var.name.is_some() {
+                        in_scope_types.insert(var.id, value_type);
+                    }
                 }
             }
         }
-        var_types
+        all_types
     }
 
     /// Returns the distinct `List` variables driving Cartesian-product iteration
@@ -1568,14 +1620,16 @@ impl ImportPlan {
             Section::PerRow => self.before_loop.len(),
         };
         for (i, step) in self.before_loop.iter().take(before_limit).enumerate() {
-            if let Step::Variable(var) = step {
+            if let Step::Variable(var) = step
+                && let Some(ref name) = var.name
+            {
                 let value_type = var_types
                     .get(&var.id)
                     .copied()
                     .unwrap_or(ValueType::Option(var.base_type));
                 vars.push(VarInfo {
                     id: var.id,
-                    name: var.name.clone(),
+                    name: name.clone(),
                     value_type,
                     section: Section::BeforeLoop,
                     step_index: i,
@@ -1586,14 +1640,16 @@ impl ImportPlan {
         if section == Section::PerRow {
             let per_row_limit = index.min(self.per_row.len());
             for (i, step) in self.per_row.iter().take(per_row_limit).enumerate() {
-                if let Step::Variable(var) = step {
+                if let Step::Variable(var) = step
+                    && let Some(ref name) = var.name
+                {
                     let value_type = var_types
                         .get(&var.id)
                         .copied()
                         .unwrap_or(ValueType::Option(var.base_type));
                     vars.push(VarInfo {
                         id: var.id,
-                        name: var.name.clone(),
+                        name: name.clone(),
                         value_type,
                         section: Section::PerRow,
                         step_index: i,
@@ -1646,21 +1702,36 @@ impl ImportPlan {
                 let loc = DiagnosticLocation::Step { section, index };
                 match step {
                     Step::Variable(var) => {
-                        let trimmed_name = var.name.trim();
-                        if trimmed_name.is_empty() {
-                            diagnostics.push(PlanDiagnostic {
-                                location: loc,
-                                severity: DiagnosticSeverity::Error,
-                                message: String::from("Le nom de la variable est vide."),
-                            });
-                        } else if !seen_names.insert(trimmed_name.to_owned()) {
-                            diagnostics.push(PlanDiagnostic {
-                                location: loc,
-                                severity: DiagnosticSeverity::Error,
-                                message: format!(
-                                    "Une autre variable porte déjà le nom « {trimmed_name} »."
-                                ),
-                            });
+                        match var.name.as_deref() {
+                            Some(name) => {
+                                let trimmed_name = name.trim();
+                                if trimmed_name.is_empty() {
+                                    diagnostics.push(PlanDiagnostic {
+                                        location: loc,
+                                        severity: DiagnosticSeverity::Error,
+                                        message: String::from("Le nom de la variable est vide."),
+                                    });
+                                } else if !seen_names.insert(trimmed_name.to_owned()) {
+                                    diagnostics.push(PlanDiagnostic {
+                                        location: loc,
+                                        severity: DiagnosticSeverity::Error,
+                                        message: format!(
+                                            "Une autre variable porte déjà le nom « {trimmed_name} »."
+                                        ),
+                                    });
+                                }
+                            }
+                            None => {
+                                if !var.has_side_effect() {
+                                    diagnostics.push(PlanDiagnostic {
+                                        location: loc,
+                                        severity: DiagnosticSeverity::Error,
+                                        message: String::from(
+                                            "Cette étape sans nom ne contient aucune fonction modifiant le document : donnez-lui un nom ou ajoutez une fonction de création.",
+                                        ),
+                                    });
+                                }
+                            }
                         }
 
                         if !seen_ids.insert(var.id) {
@@ -1713,11 +1784,14 @@ impl ImportPlan {
                             validate_function_domain(loc, func, &mut diagnostics);
                         }
 
-                        // Compute inferred type from variables already in scope and add to scope.
-                        let scope_types: BTreeMap<VarId, ValueType> =
-                            in_scope.iter().map(|(id, (_, vt))| (*id, *vt)).collect();
-                        let value_type = var.infer_value_type(&scope_types);
-                        in_scope.insert(var.id, (var.name.clone(), value_type));
+                        // Compute inferred type from variables already in scope;
+                        // only named variables enter scope for subsequent steps.
+                        if let Some(ref name) = var.name {
+                            let scope_types: BTreeMap<VarId, ValueType> =
+                                in_scope.iter().map(|(id, (_, vt))| (*id, *vt)).collect();
+                            let value_type = var.infer_value_type(&scope_types);
+                            in_scope.insert(var.id, (name.clone(), value_type));
+                        }
                     }
                     Step::Action(act) => {
                         for (input, expected) in act.action.inputs() {
@@ -1848,14 +1922,26 @@ impl ImportPlan {
                             ),
                         });
                     } else if let Some((_, _, later_var)) = self.find_variable(*var_id) {
-                        diagnostics.push(PlanDiagnostic {
-                            location: loc,
-                            severity: DiagnosticSeverity::Error,
-                            message: format!(
-                                "Le champ « {label} » référence la variable « {} » qui n'est pas encore définie à cet endroit.",
-                                later_var.name
-                            ),
-                        });
+                        match later_var.name.as_deref() {
+                            None => {
+                                diagnostics.push(PlanDiagnostic {
+                                    location: loc,
+                                    severity: DiagnosticSeverity::Error,
+                                    message: format!(
+                                        "Le champ « {label} » référence une étape dont le résultat n'est pas stocké dans une variable."
+                                    ),
+                                });
+                            }
+                            Some(name) => {
+                                diagnostics.push(PlanDiagnostic {
+                                    location: loc,
+                                    severity: DiagnosticSeverity::Error,
+                                    message: format!(
+                                        "Le champ « {label} » référence la variable « {name} » qui n'est pas encore définie à cet endroit."
+                                    ),
+                                });
+                            }
+                        }
                     } else {
                         diagnostics.push(PlanDiagnostic {
                             location: loc,
@@ -2287,7 +2373,7 @@ pub(crate) mod tests {
             Section::BeforeLoop,
             Step::Variable(VariableStep {
                 id: p1_id,
-                name: String::from("p1"),
+                name: Some(String::from("p1")),
                 base_type: BaseType::Entity(EntityType::Period),
                 fallbacks: vec![
                     FunctionCall::LookupPeriod {
@@ -2305,7 +2391,7 @@ pub(crate) mod tests {
             Section::BeforeLoop,
             Step::Variable(VariableStep {
                 id: periodes_id,
-                name: String::from("periodes"),
+                name: Some(String::from("periodes")),
                 base_type: BaseType::Entity(EntityType::Period),
                 fallbacks: vec![FunctionCall::AllEntities {
                     entity_type: EntityType::Period,
@@ -2319,7 +2405,7 @@ pub(crate) mod tests {
             Section::PerRow,
             Step::Variable(VariableStep {
                 id: prenom_id,
-                name: String::from("prenom"),
+                name: Some(String::from("prenom")),
                 base_type: BaseType::Scalar(ScalarType::Text),
                 fallbacks: vec![FunctionCall::SplitFullName {
                     input: ValueInput::Column(ColId::new(0)),
@@ -2335,7 +2421,7 @@ pub(crate) mod tests {
             Section::PerRow,
             Step::Variable(VariableStep {
                 id: nom_id,
-                name: String::from("nom"),
+                name: Some(String::from("nom")),
                 base_type: BaseType::Scalar(ScalarType::Text),
                 fallbacks: vec![FunctionCall::SplitFullName {
                     input: ValueInput::Column(ColId::new(0)),
@@ -2351,7 +2437,7 @@ pub(crate) mod tests {
             Section::PerRow,
             Step::Variable(VariableStep {
                 id: eleve_id,
-                name: String::from("eleve"),
+                name: Some(String::from("eleve")),
                 base_type: BaseType::Entity(EntityType::Student),
                 fallbacks: vec![
                     FunctionCall::LookupStudent {
@@ -2372,7 +2458,7 @@ pub(crate) mod tests {
             Section::PerRow,
             Step::Variable(VariableStep {
                 id: noms_options_id,
-                name: String::from("noms_options"),
+                name: Some(String::from("noms_options")),
                 base_type: BaseType::Scalar(ScalarType::Text),
                 fallbacks: vec![FunctionCall::CombineToList {
                     base_type: BaseType::Scalar(ScalarType::Text),
@@ -2391,7 +2477,7 @@ pub(crate) mod tests {
             Section::PerRow,
             Step::Variable(VariableStep {
                 id: matieres_id,
-                name: String::from("matieres"),
+                name: Some(String::from("matieres")),
                 base_type: BaseType::Entity(EntityType::Subject),
                 fallbacks: vec![
                     FunctionCall::LookupSubject {
@@ -2522,7 +2608,7 @@ pub(crate) mod tests {
             Section::PerRow,
             Step::Variable(VariableStep {
                 id: list_a,
-                name: String::from("a"),
+                name: Some(String::from("a")),
                 base_type: BaseType::Scalar(ScalarType::Text),
                 fallbacks: vec![FunctionCall::SplitText {
                     input: ValueInput::Column(ColId::new(1)),
@@ -2534,7 +2620,7 @@ pub(crate) mod tests {
         let combined = plan.alloc_var_id();
         let combined_step = Step::Variable(VariableStep {
             id: combined,
-            name: String::from("toutes_options"),
+            name: Some(String::from("toutes_options")),
             base_type: BaseType::Scalar(ScalarType::Text),
             fallbacks: vec![FunctionCall::CombineToList {
                 base_type: BaseType::Scalar(ScalarType::Text),
@@ -2609,7 +2695,7 @@ pub(crate) mod tests {
             Section::PerRow,
             Step::Variable(VariableStep {
                 id: v1,
-                name: String::from("opt"),
+                name: Some(String::from("opt")),
                 base_type: BaseType::Scalar(ScalarType::Text),
                 fallbacks: vec![FunctionCall::Value {
                     base_type: BaseType::Scalar(ScalarType::Text),
@@ -2622,7 +2708,7 @@ pub(crate) mod tests {
             Section::PerRow,
             Step::Variable(VariableStep {
                 id: v2,
-                name: String::from("sans_entete"),
+                name: Some(String::from("sans_entete")),
                 base_type: BaseType::Scalar(ScalarType::Text),
                 fallbacks: vec![FunctionCall::Value {
                     base_type: BaseType::Scalar(ScalarType::Text),
@@ -2648,7 +2734,7 @@ pub(crate) mod tests {
             Section::BeforeLoop,
             Step::Variable(VariableStep {
                 id: v3,
-                name: String::from("bad_before"),
+                name: Some(String::from("bad_before")),
                 base_type: BaseType::Scalar(ScalarType::Text),
                 fallbacks: vec![FunctionCall::Value {
                     base_type: BaseType::Scalar(ScalarType::Text),
@@ -2688,7 +2774,7 @@ pub(crate) mod tests {
             Section::BeforeLoop,
             Step::Variable(VariableStep {
                 id: p_id,
-                name: String::from("p"),
+                name: Some(String::from("p")),
                 base_type: BaseType::Entity(EntityType::Period),
                 fallbacks: vec![
                     FunctionCall::LookupPeriod {
@@ -2707,7 +2793,7 @@ pub(crate) mod tests {
             Section::BeforeLoop,
             Step::Variable(VariableStep {
                 id: subj_id,
-                name: String::from("maths"),
+                name: Some(String::from("maths")),
                 base_type: BaseType::Entity(EntityType::Subject),
                 fallbacks: vec![FunctionCall::CreateSubject {
                     name: ValueInput::Constant(ConstantValue::Text(String::from("Maths"))),
@@ -2722,7 +2808,7 @@ pub(crate) mod tests {
             Section::BeforeLoop,
             Step::Variable(VariableStep {
                 id: inc_id,
-                name: String::from("inc"),
+                name: Some(String::from("inc")),
                 base_type: BaseType::Entity(EntityType::Incompat),
                 fallbacks: vec![FunctionCall::CreateIncompat {
                     name: ValueInput::Constant(ConstantValue::Text(String::from("Midi"))),
@@ -2775,7 +2861,7 @@ pub(crate) mod tests {
             Section::BeforeLoop,
             Step::Variable(VariableStep {
                 id: gl_id,
-                name: String::from("gl"),
+                name: Some(String::from("gl")),
                 base_type: BaseType::Entity(EntityType::GroupList),
                 fallbacks: vec![FunctionCall::CreateGroupList {
                     name: ValueInput::Constant(ConstantValue::Text(String::from("G"))),
@@ -2820,7 +2906,7 @@ pub(crate) mod tests {
             Section::PerRow,
             Step::Variable(VariableStep {
                 id: v1,
-                name: String::from("code"),
+                name: Some(String::from("code")),
                 base_type: BaseType::Scalar(ScalarType::Int),
                 fallbacks: vec![FunctionCall::Translate {
                     output_type: ScalarType::Int,
@@ -2839,7 +2925,7 @@ pub(crate) mod tests {
             Section::PerRow,
             Step::Variable(VariableStep {
                 id: v2,
-                name: String::from("code"),
+                name: Some(String::from("code")),
                 base_type: BaseType::Scalar(ScalarType::Text),
                 fallbacks: vec![],
             }),
@@ -2875,7 +2961,7 @@ pub(crate) mod tests {
             Section::PerRow,
             Step::Variable(VariableStep {
                 id: v1,
-                name: String::from("self_ref"),
+                name: Some(String::from("self_ref")),
                 base_type: BaseType::Scalar(ScalarType::Text),
                 fallbacks: vec![FunctionCall::Value {
                     base_type: BaseType::Scalar(ScalarType::Text),
@@ -2889,7 +2975,7 @@ pub(crate) mod tests {
             Section::PerRow,
             Step::Variable(VariableStep {
                 id: v2,
-                name: String::from("bad_entity"),
+                name: Some(String::from("bad_entity")),
                 base_type: BaseType::Entity(EntityType::Student),
                 fallbacks: vec![FunctionCall::Value {
                     base_type: BaseType::Entity(EntityType::Student),
@@ -2994,7 +3080,7 @@ pub(crate) mod tests {
         // Direct scalar read -> Option
         let step_opt = VariableStep {
             id: VarId::new(3),
-            name: String::from("s"),
+            name: Some(String::from("s")),
             base_type: BaseType::Scalar(ScalarType::Text),
             fallbacks: vec![FunctionCall::Value {
                 base_type: BaseType::Scalar(ScalarType::Text),
@@ -3009,7 +3095,7 @@ pub(crate) mod tests {
         // List producer (AllEntities) -> List
         let step_all = VariableStep {
             id: VarId::new(4),
-            name: String::from("p"),
+            name: Some(String::from("p")),
             base_type: BaseType::Entity(EntityType::Period),
             fallbacks: vec![FunctionCall::AllEntities {
                 entity_type: EntityType::Period,
@@ -3023,7 +3109,7 @@ pub(crate) mod tests {
         // Cartesian propagation from list_var into LookupSubject -> List<Subject>
         let step_cartesian = VariableStep {
             id: VarId::new(5),
-            name: String::from("m"),
+            name: Some(String::from("m")),
             base_type: BaseType::Entity(EntityType::Subject),
             fallbacks: vec![FunctionCall::LookupSubject {
                 name: ValueInput::Variable(list_var),
@@ -3038,7 +3124,7 @@ pub(crate) mod tests {
         // CombineToList produces List directly even with only optional inputs
         let step_combine = VariableStep {
             id: VarId::new(6),
-            name: String::from("c"),
+            name: Some(String::from("c")),
             base_type: BaseType::Scalar(ScalarType::Text),
             fallbacks: vec![FunctionCall::CombineToList {
                 base_type: BaseType::Scalar(ScalarType::Text),
@@ -3048,6 +3134,230 @@ pub(crate) mod tests {
         assert_eq!(
             step_combine.infer_value_type(&scope),
             ValueType::List(BaseType::Scalar(ScalarType::Text))
+        );
+    }
+
+    #[test]
+    fn has_side_effect_classification_on_kind_call_and_step() {
+        use super::super::catalog::default_function_call;
+
+        let expected_side_effects = [
+            FunctionKind::CreateStudent,
+            FunctionKind::CreateSubject,
+            FunctionKind::CreateTeacher,
+            FunctionKind::CreateSlot,
+            FunctionKind::CreateIncompat,
+            FunctionKind::CreateGroupList,
+            FunctionKind::CreateWeekPattern,
+            FunctionKind::CreatePeriod,
+        ];
+
+        let mut side_effect_count = 0usize;
+        for kind in FunctionKind::ALL {
+            let expected = expected_side_effects.contains(&kind);
+            assert_eq!(
+                kind.has_side_effect(),
+                expected,
+                "unexpected has_side_effect for {kind:?}"
+            );
+            if expected {
+                side_effect_count += 1;
+            }
+
+            let base = BaseType::ALL
+                .into_iter()
+                .find(|bt| FunctionKind::for_base_type(*bt).contains(&kind))
+                .expect("every FunctionKind belongs to at least one BaseType");
+            let call = default_function_call(kind, base, &[]);
+            assert_eq!(call.has_side_effect(), expected);
+        }
+        assert_eq!(side_effect_count, 8);
+
+        let empty_step = VariableStep {
+            id: VarId::new(1),
+            name: None,
+            base_type: BaseType::Entity(EntityType::Period),
+            fallbacks: vec![],
+        };
+        assert!(!empty_step.has_side_effect());
+
+        let lookup_only = VariableStep {
+            id: VarId::new(2),
+            name: None,
+            base_type: BaseType::Entity(EntityType::Period),
+            fallbacks: vec![FunctionCall::LookupPeriod {
+                rank: ValueInput::Constant(ConstantValue::Int(1)),
+            }],
+        };
+        assert!(!lookup_only.has_side_effect());
+
+        let lookup_or_create = VariableStep {
+            id: VarId::new(3),
+            name: None,
+            base_type: BaseType::Entity(EntityType::Period),
+            fallbacks: vec![
+                FunctionCall::LookupPeriod {
+                    rank: ValueInput::Constant(ConstantValue::Int(1)),
+                },
+                FunctionCall::CreatePeriod {
+                    week_count: ValueInput::Constant(ConstantValue::Int(10)),
+                },
+            ],
+        };
+        assert!(lookup_or_create.has_side_effect());
+    }
+
+    #[test]
+    fn anonymous_variable_step_validation_and_scoping() {
+        let sheet = pronote_sheet();
+
+        // 1. Valid plan with multiple anonymous side-effect steps (BeforeLoop + PerRow)
+        //    and named steps: 0 diagnostics, anonymous steps excluded from scope.
+        let mut plan = ImportPlan::new();
+        let anon_period = plan.alloc_var_id();
+        plan.push_step(
+            Section::BeforeLoop,
+            Step::Variable(VariableStep {
+                id: anon_period,
+                name: None,
+                base_type: BaseType::Entity(EntityType::Period),
+                fallbacks: vec![
+                    FunctionCall::LookupPeriod {
+                        rank: ValueInput::Constant(ConstantValue::Int(1)),
+                    },
+                    FunctionCall::CreatePeriod {
+                        week_count: ValueInput::Constant(ConstantValue::Int(10)),
+                    },
+                ],
+            }),
+        );
+        let anon_subj = plan.alloc_var_id();
+        plan.push_step(
+            Section::BeforeLoop,
+            Step::Variable(VariableStep {
+                id: anon_subj,
+                name: None,
+                base_type: BaseType::Entity(EntityType::Subject),
+                fallbacks: vec![FunctionCall::CreateSubject {
+                    name: ValueInput::Constant(ConstantValue::Text(String::from("Maths"))),
+                    with_interrogation: true,
+                }],
+            }),
+        );
+        let periodes_id = plan.alloc_var_id();
+        plan.push_step(
+            Section::BeforeLoop,
+            Step::Variable(VariableStep {
+                id: periodes_id,
+                name: Some(String::from("periodes")),
+                base_type: BaseType::Entity(EntityType::Period),
+                fallbacks: vec![FunctionCall::AllEntities {
+                    entity_type: EntityType::Period,
+                }],
+            }),
+        );
+        let anon_row_subj = plan.alloc_var_id();
+        plan.push_step(
+            Section::PerRow,
+            Step::Variable(VariableStep {
+                id: anon_row_subj,
+                name: None,
+                base_type: BaseType::Entity(EntityType::Subject),
+                fallbacks: vec![FunctionCall::CreateSubject {
+                    name: ValueInput::Column(ColId::new(1)),
+                    with_interrogation: true,
+                }],
+            }),
+        );
+
+        let diags = plan.validate(&sheet);
+        assert!(diags.is_empty(), "Expected 0 diagnostics, got: {diags:#?}");
+
+        // Anonymous steps are findable by ID, have variable_name() == None, and
+        // are NEVER exposed in available_vars_before().
+        assert!(plan.find_variable(anon_period).is_some());
+        assert_eq!(plan.variable_name(anon_period), None);
+        assert_eq!(plan.variable_name(periodes_id), Some("periodes"));
+
+        let before_avail = plan.available_vars_before(Section::BeforeLoop, plan.before_loop.len());
+        assert_eq!(
+            before_avail.iter().map(|v| v.id).collect::<Vec<_>>(),
+            vec![periodes_id]
+        );
+        let per_row_avail = plan.available_vars_before(Section::PerRow, plan.per_row.len());
+        assert_eq!(
+            per_row_avail.iter().map(|v| v.id).collect::<Vec<_>>(),
+            vec![periodes_id]
+        );
+
+        // 2. Anonymous step without any side-effect function -> Error.
+        let mut no_side_effect_plan = ImportPlan::new();
+        let pure_anon = no_side_effect_plan.alloc_var_id();
+        no_side_effect_plan.push_step(
+            Section::BeforeLoop,
+            Step::Variable(VariableStep {
+                id: pure_anon,
+                name: None,
+                base_type: BaseType::Entity(EntityType::Period),
+                fallbacks: vec![FunctionCall::LookupPeriod {
+                    rank: ValueInput::Constant(ConstantValue::Int(1)),
+                }],
+            }),
+        );
+        let diags = no_side_effect_plan.validate(&sheet);
+        assert_eq!(diags.len(), 1);
+        assert_eq!(diags[0].severity, DiagnosticSeverity::Error);
+        assert_eq!(
+            diags[0].message,
+            "Cette étape sans nom ne contient aucune fonction modifiant le document : donnez-lui un nom ou ajoutez une fonction de création."
+        );
+
+        // 3. Downstream reference to an anonymous step -> clear error message.
+        let mut bad_ref_plan = plan.clone();
+        bad_ref_plan.push_step(
+            Section::PerRow,
+            Step::Action(ActionStep {
+                action: ActionCall::SetSubjectDuration {
+                    subject: ValueInput::Variable(anon_subj),
+                    duration: ValueInput::Constant(ConstantValue::Duration(60)),
+                },
+            }),
+        );
+        let diags = bad_ref_plan.validate(&sheet);
+        assert_eq!(diags.len(), 1, "Expected 1 error, got: {diags:#?}");
+        assert_eq!(diags[0].severity, DiagnosticSeverity::Error);
+        assert_eq!(
+            diags[0].message,
+            "Le champ « Matière » référence une étape dont le résultat n'est pas stocké dans une variable."
+        );
+
+        // 4. Anonymous step still validates empty fallbacks, type mismatch, and domain rules.
+        let mut bad_anon_details = ImportPlan::new();
+        let bad_id = bad_anon_details.alloc_var_id();
+        bad_anon_details.push_step(
+            Section::BeforeLoop,
+            Step::Variable(VariableStep {
+                id: bad_id,
+                name: None,
+                base_type: BaseType::Entity(EntityType::Student),
+                fallbacks: vec![FunctionCall::CreatePeriod {
+                    week_count: ValueInput::Constant(ConstantValue::Int(-1)),
+                }],
+            }),
+        );
+        let diags = bad_anon_details.validate(&sheet);
+        assert!(
+            diags
+                .iter()
+                .any(|d| d.severity == DiagnosticSeverity::Error
+                    && d.message.contains("incompatible")),
+            "expected return type mismatch error: {diags:#?}"
+        );
+        assert!(
+            diags
+                .iter()
+                .any(|d| d.severity == DiagnosticSeverity::Error && d.message.contains("négatif")),
+            "expected domain constraint error: {diags:#?}"
         );
     }
 }

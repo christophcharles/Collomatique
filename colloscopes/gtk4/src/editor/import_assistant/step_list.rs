@@ -17,7 +17,10 @@ use super::model::{DiagnosticSeverity, Section, ValueType};
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum StepRowKind {
-    Variable { name: String, value_type: ValueType },
+    Variable {
+        name: Option<String>,
+        value_type: ValueType,
+    },
     Action,
 }
 
@@ -87,7 +90,9 @@ impl StepRow {
 
     fn var_name_prefix(&self) -> String {
         match &self.data.kind {
-            StepRowKind::Variable { name, .. } => {
+            StepRowKind::Variable {
+                name: Some(name), ..
+            } => {
                 let trimmed = name.trim();
                 if trimmed.is_empty() {
                     String::from("(sans nom) =")
@@ -95,12 +100,12 @@ impl StepRow {
                     format!("{trimmed} =")
                 }
             }
-            StepRowKind::Action => String::new(),
+            StepRowKind::Variable { name: None, .. } | StepRowKind::Action => String::new(),
         }
     }
 
-    fn is_variable(&self) -> bool {
-        matches!(self.data.kind, StepRowKind::Variable { .. })
+    fn has_var_name(&self) -> bool {
+        matches!(self.data.kind, StepRowKind::Variable { name: Some(_), .. })
     }
 
     fn diagnostic_icon(&self) -> &'static str {
@@ -171,7 +176,7 @@ impl FactoryComponent for StepRow {
                     add_css_class: "heading",
                     set_valign: gtk::Align::Center,
                     #[watch]
-                    set_visible: self.is_variable(),
+                    set_visible: self.has_var_name(),
                     #[watch]
                     set_label: &self.var_name_prefix(),
                 },

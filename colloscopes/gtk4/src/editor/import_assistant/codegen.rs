@@ -259,8 +259,10 @@ impl IdentifierScope {
         let mut scope = Self::new();
         for section in [Section::BeforeLoop, Section::PerRow] {
             for step in plan.section(section) {
-                if let Step::Variable(var) = step {
-                    scope.allocate(var.id, &var.name);
+                if let Step::Variable(var) = step
+                    && let Some(ref name) = var.name
+                {
+                    scope.allocate(var.id, name);
                 }
             }
         }
@@ -1398,108 +1400,157 @@ impl<'a> EmitContext<'a> {
         var: &VariableStep,
         indent: usize,
     ) {
-        let target = self.scope.py_name(var.id);
+        let target = var.name.as_ref().map(|_| self.scope.py_name(var.id));
         let domain = step.list_domain(self.var_types);
         let domain_set: BTreeSet<VarId> = domain.iter().copied().collect();
         let any_list_producer = var.fallbacks.iter().any(|f| f.is_list_producer());
         let is_list = any_list_producer || !domain.is_empty();
 
         if !is_list {
-            // Option<T>: evaluate fallback chain directly into `target`.
+            // Option<T>: evaluate fallback chain directly into `target` (or disposable `_tmp`).
+            let (dest, init_first_none) = match target {
+                Some(name) => (name, true),
+                None => ("_tmp", var.fallbacks.len() > 1),
+            };
             self.emit_scalar_fallback_chain(
                 out,
                 section,
-                target,
+                dest,
                 &var.fallbacks,
                 &domain_set,
                 indent,
+                init_first_none,
             );
             return;
         }
 
         // List<T>
         if domain.is_empty() {
-            // Fast paths for single list-producing fallback with no Cartesian loop.
-            if var.fallbacks.len() == 1 {
-                match &var.fallbacks[0] {
-                    FunctionCall::AllEntities { entity_type } => {
-                        write_indented(
-                            out,
-                            indent,
-                            &format!(
-                                "{target} = list(doc.{})",
-                                entity_collection_attr(*entity_type)
-                            ),
-                        );
-                        return;
-                    }
-                    FunctionCall::SplitText {
-                        input,
-                        separator,
-                        trim,
-                    } => {
-                        let expr = self.single_input_expr_allow_none(
+            if let Some(target) = target {
+                // Fast paths for single list-producing fallback with no Cartesian loop.
+                if var.fallbacks.len() == 1 {
+                    match &var.fallbacks[0] {
+                        FunctionCall::AllEntities { entity_type } => {
+                            write_indented(
+                                out,
+                                indent,
+                                &format!(
+                                    "{target} = list(doc.{})",
+                                    entity_collection_attr(*entity_type)
+                                ),
+                            );
+                            return;
+                        }
+                        FunctionCall::SplitText {
                             input,
-                            BaseType::Scalar(ScalarType::Text),
-                            &domain_set,
-                        );
-                        write_indented(
-                            out,
-                            indent,
-                            &format!(
-                                "{target} = _split_text({expr}, {}, {})",
-                                py_str(separator),
-                                py_bool(*trim),
-                            ),
-                        );
-                        return;
+                            separator,
+                            trim,
+                        } => {
+                            let expr = self.single_input_expr_allow_none(
+                                input,
+                                BaseType::Scalar(ScalarType::Text),
+                                &domain_set,
+                            );
+                            write_indented(
+                                out,
+                                indent,
+                                &format!(
+                                    "{target} = _split_text({expr}, {}, {})",
+                                    py_str(separator),
+                                    py_bool(*trim),
+                                ),
+                            );
+                            return;
+                        }
+                        FunctionCall::CombineToList { base_type, items } => {
+                            write_indented(out, indent, &format!("{target} = []"));
+                            self.emit_combine_to_list(out, target, *base_type, items, indent);
+                            return;
+                        }
+                        _ => {}
                     }
-                    FunctionCall::CombineToList { base_type, items } => {
-                        write_indented(out, indent, &format!("{target} = []"));
-                        self.emit_combine_to_list(out, target, *base_type, items, indent);
-                        return;
-                    }
-                    _ => {}
                 }
-            }
 
-            // Multiple fallbacks with at least one list producer, no Cartesian domain.
-            write_indented(out, indent, &format!("{target} = []"));
-            self.emit_list_fallback_chain(
-                out,
-                section,
-                target,
-                &var.fallbacks,
-                &domain_set,
-                indent,
-            );
-        } else if !any_list_producer {
-            // Non-empty Cartesian domain, every fallback produces `Option<T>`.
-            write_indented(out, indent, &format!("{target} = []"));
-            self.emit_domain_loop_header(out, &domain, indent);
-            self.emit_scalar_fallback_chain(
-                out,
-                section,
-                "_val",
-                &var.fallbacks,
-                &domain_set,
-                indent + 1,
-            );
-            write_indented(out, indent + 1, "if _val is not None:");
-            write_indented(out, indent + 2, &format!("{target}.append(_val)"));
-        } else {
-            // Non-empty Cartesian domain AND at least one fallback produces `List<T>`.
-            write_indented(out, indent, &format!("{target} = []"));
-            self.emit_domain_loop_header(out, &domain, indent);
-            if var.fallbacks.len() == 1 {
-                self.emit_list_producer_into(
+                // Multiple fallbacks with at least one list producer, no Cartesian domain.
+                write_indented(out, indent, &format!("{target} = []"));
+                self.emit_list_fallback_chain(
                     out,
+                    section,
                     target,
-                    &var.fallbacks[0],
+                    &var.fallbacks,
                     &domain_set,
-                    indent + 1,
+                    indent,
                 );
             } else {
+                // Anonymous list fallback chain (e.g. AllEntities |> Create*):
+                // use disposable `_tmp` so fallback short-circuiting works identically.
+                write_indented(out, indent, "_tmp = []");
+                self.emit_list_fallback_chain(
+                    out,
+                    section,
+                    "_tmp",
+                    &var.fallbacks,
+                    &domain_set,
+                    indent,
+                );
+            }
+        } else if !any_list_producer {
+            // Non-empty Cartesian domain, every fallback produces `Option<T>`.
+            if let Some(target) = target {
+                write_indented(out, indent, &format!("{target} = []"));
+                self.emit_domain_loop_header(out, &domain, indent);
+                self.emit_scalar_fallback_chain(
+                    out,
+                    section,
+                    "_val",
+                    &var.fallbacks,
+                    &domain_set,
+                    indent + 1,
+                    true,
+                );
+                write_indented(out, indent + 1, "if _val is not None:");
+                write_indented(out, indent + 2, &format!("{target}.append(_val)"));
+            } else {
+                // Anonymous Cartesian step: execute side-effect chain per item without
+                // building a discarded output list.
+                self.emit_domain_loop_header(out, &domain, indent);
+                self.emit_scalar_fallback_chain(
+                    out,
+                    section,
+                    "_val",
+                    &var.fallbacks,
+                    &domain_set,
+                    indent + 1,
+                    var.fallbacks.len() > 1,
+                );
+            }
+        } else {
+            // Non-empty Cartesian domain AND at least one fallback produces `List<T>`.
+            if let Some(target) = target {
+                write_indented(out, indent, &format!("{target} = []"));
+                self.emit_domain_loop_header(out, &domain, indent);
+                if var.fallbacks.len() == 1 {
+                    self.emit_list_producer_into(
+                        out,
+                        target,
+                        &var.fallbacks[0],
+                        &domain_set,
+                        indent + 1,
+                    );
+                } else {
+                    write_indented(out, indent + 1, "_items = []");
+                    self.emit_list_fallback_chain(
+                        out,
+                        section,
+                        "_items",
+                        &var.fallbacks,
+                        &domain_set,
+                        indent + 1,
+                    );
+                    write_indented(out, indent + 1, &format!("{target}.extend(_items)"));
+                }
+            } else {
+                self.emit_domain_loop_header(out, &domain, indent);
                 write_indented(out, indent + 1, "_items = []");
                 self.emit_list_fallback_chain(
                     out,
@@ -1509,11 +1560,11 @@ impl<'a> EmitContext<'a> {
                     &domain_set,
                     indent + 1,
                 );
-                write_indented(out, indent + 1, &format!("{target}.extend(_items)"));
             }
         }
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn emit_scalar_fallback_chain(
         &self,
         out: &mut String,
@@ -1522,11 +1573,18 @@ impl<'a> EmitContext<'a> {
         fallbacks: &[FunctionCall],
         domain_set: &BTreeSet<VarId>,
         indent: usize,
+        initialize_first_none: bool,
     ) {
         for (idx, func) in fallbacks.iter().enumerate() {
             if idx == 0 {
                 self.emit_scalar_function_assignment(
-                    out, section, target, func, domain_set, indent, true,
+                    out,
+                    section,
+                    target,
+                    func,
+                    domain_set,
+                    indent,
+                    initialize_first_none,
                 );
             } else {
                 self.emit_guarded_scalar_fallback(out, section, target, func, domain_set, indent);
@@ -2686,7 +2744,7 @@ mod tests {
             Section::PerRow,
             Step::Variable(VariableStep {
                 id: v,
-                name: String::from("x"),
+                name: Some(String::from("x")),
                 base_type: BaseType::Scalar(ScalarType::Text),
                 fallbacks: vec![FunctionCall::Value {
                     base_type: BaseType::Scalar(ScalarType::Text),
@@ -2728,7 +2786,7 @@ mod tests {
             Section::PerRow,
             Step::Variable(VariableStep {
                 id: eleve,
-                name: String::from("eleve"),
+                name: Some(String::from("eleve")),
                 base_type: BaseType::Entity(EntityType::Student),
                 fallbacks: vec![FunctionCall::CreateStudent {
                     firstname: ValueInput::Column(ColId::new(0)),
@@ -2948,7 +3006,7 @@ mod tests {
             Section::PerRow,
             Step::Variable(VariableStep {
                 id: eleve,
-                name: String::from("eleve"),
+                name: Some(String::from("eleve")),
                 base_type: BaseType::Entity(EntityType::Student),
                 fallbacks: vec![
                     FunctionCall::LookupStudent {
@@ -3078,7 +3136,7 @@ mod tests {
             Section::PerRow,
             Step::Variable(VariableStep {
                 id: eleve,
-                name: String::from("eleve"),
+                name: Some(String::from("eleve")),
                 base_type: BaseType::Entity(EntityType::Student),
                 fallbacks: vec![FunctionCall::CreateStudent {
                     firstname: ValueInput::Column(ColId::new(0)),
@@ -3223,7 +3281,7 @@ mod tests {
                 Section::PerRow,
                 Step::Variable(VariableStep {
                     id: fn_id,
-                    name: format!("prenom_{tag}"),
+                    name: Some(format!("prenom_{tag}")),
                     base_type: BaseType::Scalar(ScalarType::Text),
                     fallbacks: vec![FunctionCall::SplitFullName {
                         input: ValueInput::Column(ColId::new(col_idx)),
@@ -3238,7 +3296,7 @@ mod tests {
                 Section::PerRow,
                 Step::Variable(VariableStep {
                     id: sn_id,
-                    name: format!("nom_{tag}"),
+                    name: Some(format!("nom_{tag}")),
                     base_type: BaseType::Scalar(ScalarType::Text),
                     fallbacks: vec![FunctionCall::SplitFullName {
                         input: ValueInput::Column(ColId::new(col_idx)),
@@ -3253,7 +3311,7 @@ mod tests {
                 Section::PerRow,
                 Step::Variable(VariableStep {
                     id: st_id,
-                    name: format!("eleve_{tag}"),
+                    name: Some(format!("eleve_{tag}")),
                     base_type: BaseType::Entity(EntityType::Student),
                     fallbacks: vec![FunctionCall::CreateStudent {
                         firstname: ValueInput::Variable(fn_id),
@@ -3313,7 +3371,7 @@ mod tests {
             Section::BeforeLoop,
             Step::Variable(VariableStep {
                 id: p1,
-                name: String::from("p1"),
+                name: Some(String::from("p1")),
                 base_type: BaseType::Entity(EntityType::Period),
                 fallbacks: vec![
                     FunctionCall::LookupPeriod {
@@ -3331,7 +3389,7 @@ mod tests {
             Section::PerRow,
             Step::Variable(VariableStep {
                 id: eleve,
-                name: String::from("eleve"),
+                name: Some(String::from("eleve")),
                 base_type: BaseType::Entity(EntityType::Student),
                 fallbacks: vec![
                     FunctionCall::LookupStudent {
@@ -3372,7 +3430,7 @@ mod tests {
             Section::PerRow,
             Step::Variable(VariableStep {
                 id: raw_opts,
-                name: String::from("codes_options"),
+                name: Some(String::from("codes_options")),
                 base_type: BaseType::Scalar(ScalarType::Text),
                 fallbacks: vec![FunctionCall::SplitText {
                     input: ValueInput::Column(ColId::new(4)),
@@ -3386,7 +3444,7 @@ mod tests {
             Section::PerRow,
             Step::Variable(VariableStep {
                 id: opt_names,
-                name: String::from("noms_matieres"),
+                name: Some(String::from("noms_matieres")),
                 base_type: BaseType::Scalar(ScalarType::Text),
                 fallbacks: vec![
                     FunctionCall::Translate {
@@ -3410,7 +3468,7 @@ mod tests {
             Section::PerRow,
             Step::Variable(VariableStep {
                 id: matieres,
-                name: String::from("matieres"),
+                name: Some(String::from("matieres")),
                 base_type: BaseType::Entity(EntityType::Subject),
                 fallbacks: vec![
                     FunctionCall::LookupSubject {
@@ -3431,7 +3489,7 @@ mod tests {
             Section::PerRow,
             Step::Variable(VariableStep {
                 id: est_exclu,
-                name: String::from("est_exclu"),
+                name: Some(String::from("est_exclu")),
                 base_type: BaseType::Scalar(ScalarType::Bool),
                 fallbacks: vec![
                     FunctionCall::Translate {
@@ -3588,7 +3646,7 @@ mod tests {
             Section::BeforeLoop,
             Step::Variable(VariableStep {
                 id: p1,
-                name: String::from("p1"),
+                name: Some(String::from("p1")),
                 base_type: BaseType::Entity(EntityType::Period),
                 fallbacks: vec![
                     FunctionCall::LookupPeriod {
@@ -3606,7 +3664,7 @@ mod tests {
             Section::BeforeLoop,
             Step::Variable(VariableStep {
                 id: sport,
-                name: String::from("sport"),
+                name: Some(String::from("sport")),
                 base_type: BaseType::Entity(EntityType::Subject),
                 fallbacks: vec![
                     FunctionCall::LookupSubject {
@@ -3638,7 +3696,7 @@ mod tests {
             Section::BeforeLoop,
             Step::Variable(VariableStep {
                 id: gl_auto,
-                name: String::from("liste_auto"),
+                name: Some(String::from("liste_auto")),
                 base_type: BaseType::Entity(EntityType::GroupList),
                 fallbacks: vec![
                     FunctionCall::LookupGroupList {
@@ -3661,7 +3719,7 @@ mod tests {
             Section::BeforeLoop,
             Step::Variable(VariableStep {
                 id: gl_prefilled,
-                name: String::from("liste_fixe"),
+                name: Some(String::from("liste_fixe")),
                 base_type: BaseType::Entity(EntityType::GroupList),
                 fallbacks: vec![
                     FunctionCall::LookupGroupList {
@@ -3687,7 +3745,7 @@ mod tests {
             Section::PerRow,
             Step::Variable(VariableStep {
                 id: wp,
-                name: String::from("motif"),
+                name: Some(String::from("motif")),
                 base_type: BaseType::Entity(EntityType::WeekPattern),
                 fallbacks: vec![
                     FunctionCall::LookupWeekPattern {
@@ -3706,7 +3764,7 @@ mod tests {
             Section::PerRow,
             Step::Variable(VariableStep {
                 id: subj,
-                name: String::from("matiere"),
+                name: Some(String::from("matiere")),
                 base_type: BaseType::Entity(EntityType::Subject),
                 fallbacks: vec![
                     FunctionCall::LookupSubject {
@@ -3764,7 +3822,7 @@ mod tests {
             Section::PerRow,
             Step::Variable(VariableStep {
                 id: teacher,
-                name: String::from("colleur"),
+                name: Some(String::from("colleur")),
                 base_type: BaseType::Entity(EntityType::Teacher),
                 fallbacks: vec![
                     FunctionCall::LookupTeacher {
@@ -3812,7 +3870,7 @@ mod tests {
             Section::PerRow,
             Step::Variable(VariableStep {
                 id: slot,
-                name: String::from("creneau"),
+                name: Some(String::from("creneau")),
                 base_type: BaseType::Entity(EntityType::Slot),
                 fallbacks: vec![FunctionCall::CreateSlot {
                     subject: ValueInput::Variable(subj),
@@ -3857,7 +3915,7 @@ mod tests {
             Section::PerRow,
             Step::Variable(VariableStep {
                 id: incompat,
-                name: String::from("incompat"),
+                name: Some(String::from("incompat")),
                 base_type: BaseType::Entity(EntityType::Incompat),
                 fallbacks: vec![
                     FunctionCall::LookupIncompat {
@@ -3908,7 +3966,7 @@ mod tests {
             Section::PerRow,
             Step::Variable(VariableStep {
                 id: student,
-                name: String::from("eleve"),
+                name: Some(String::from("eleve")),
                 base_type: BaseType::Entity(EntityType::Student),
                 fallbacks: vec![
                     FunctionCall::LookupStudent {
@@ -4245,7 +4303,7 @@ mod tests {
             Section::BeforeLoop,
             Step::Variable(VariableStep {
                 id: before_ambig,
-                name: String::from("avant_ambig"),
+                name: Some(String::from("avant_ambig")),
                 base_type: BaseType::Entity(EntityType::Subject),
                 fallbacks: vec![FunctionCall::LookupSubject {
                     name: ValueInput::Constant(ConstantValue::Text("MATHS".into())),
@@ -4260,7 +4318,7 @@ mod tests {
             Section::PerRow,
             Step::Variable(VariableStep {
                 id: row_ambig,
-                name: String::from("trouvee"),
+                name: Some(String::from("trouvee")),
                 base_type: BaseType::Entity(EntityType::Subject),
                 fallbacks: vec![FunctionCall::LookupSubject {
                     name: ValueInput::Column(ColId::new(0)),
@@ -4273,7 +4331,7 @@ mod tests {
             Section::PerRow,
             Step::Variable(VariableStep {
                 id: row_dup,
-                name: String::from("creee"),
+                name: Some(String::from("creee")),
                 base_type: BaseType::Entity(EntityType::Subject),
                 fallbacks: vec![FunctionCall::CreateSubject {
                     name: ValueInput::Column(ColId::new(1)),
@@ -4351,7 +4409,7 @@ mod tests {
             Section::PerRow,
             Step::Variable(VariableStep {
                 id: split_a,
-                name: String::from("split_a"),
+                name: Some(String::from("split_a")),
                 base_type: BaseType::Scalar(ScalarType::Text),
                 fallbacks: vec![FunctionCall::SplitText {
                     input: ValueInput::Column(ColId::new(0)),
@@ -4365,7 +4423,7 @@ mod tests {
             Section::PerRow,
             Step::Variable(VariableStep {
                 id: opt_extra,
-                name: String::from("opt_extra"),
+                name: Some(String::from("opt_extra")),
                 base_type: BaseType::Scalar(ScalarType::Text),
                 fallbacks: vec![FunctionCall::Value {
                     base_type: BaseType::Scalar(ScalarType::Text),
@@ -4378,7 +4436,7 @@ mod tests {
             Section::PerRow,
             Step::Variable(VariableStep {
                 id: combined,
-                name: String::from("toutes_matieres"),
+                name: Some(String::from("toutes_matieres")),
                 base_type: BaseType::Scalar(ScalarType::Text),
                 fallbacks: vec![FunctionCall::CombineToList {
                     base_type: BaseType::Scalar(ScalarType::Text),
@@ -4395,7 +4453,7 @@ mod tests {
             Section::PerRow,
             Step::Variable(VariableStep {
                 id: matieres,
-                name: String::from("matieres"),
+                name: Some(String::from("matieres")),
                 base_type: BaseType::Entity(EntityType::Subject),
                 fallbacks: vec![
                     FunctionCall::LookupSubject {
@@ -4424,7 +4482,7 @@ mod tests {
             Section::BeforeLoop,
             Step::Variable(VariableStep {
                 id: teacher,
-                name: String::from("prof"),
+                name: Some(String::from("prof")),
                 base_type: BaseType::Entity(EntityType::Teacher),
                 fallbacks: vec![FunctionCall::CreateTeacher {
                     firstname: ValueInput::Constant(ConstantValue::Text("Alan".into())),
@@ -4446,7 +4504,7 @@ mod tests {
             Section::PerRow,
             Step::Variable(VariableStep {
                 id: slots,
-                name: String::from("creneaux"),
+                name: Some(String::from("creneaux")),
                 base_type: BaseType::Entity(EntityType::Slot),
                 fallbacks: vec![FunctionCall::CreateSlot {
                     subject: ValueInput::Variable(matieres),
@@ -4532,7 +4590,7 @@ mod tests {
             Section::BeforeLoop,
             Step::Variable(VariableStep {
                 id: gl,
-                name: String::from("auto_gl"),
+                name: Some(String::from("auto_gl")),
                 base_type: BaseType::Entity(EntityType::GroupList),
                 fallbacks: vec![FunctionCall::CreateGroupList {
                     name: ValueInput::Constant(ConstantValue::Text("Auto".into())),
@@ -4548,7 +4606,7 @@ mod tests {
             Section::BeforeLoop,
             Step::Variable(VariableStep {
                 id: st,
-                name: String::from("st"),
+                name: Some(String::from("st")),
                 base_type: BaseType::Entity(EntityType::Student),
                 fallbacks: vec![FunctionCall::CreateStudent {
                     firstname: ValueInput::Constant(ConstantValue::Text("A".into())),
@@ -4591,7 +4649,7 @@ mod tests {
             Section::PerRow,
             Step::Variable(VariableStep {
                 id: eleve,
-                name: String::from("eleve"),
+                name: Some(String::from("eleve")),
                 base_type: BaseType::Entity(EntityType::Student),
                 fallbacks: vec![FunctionCall::CreateStudent {
                     firstname: ValueInput::Column(ColId::new(0)),
@@ -4681,5 +4739,338 @@ mod tests {
             err_msg.contains("-v"),
             "expected open_sheet error mentioning sheet '-v', got: {err_msg}"
         );
+    }
+
+    // ------------------------------------------------------------------------
+    // 9. E2E 7 — Anonymous side-effect-only variable steps
+    // ------------------------------------------------------------------------
+
+    #[test]
+    fn e2e_anonymous_before_loop_and_multiple_anonymous_steps() {
+        let sheet = make_sheet(&[Some("Prénom"), Some("Nom")]);
+        let mut plan = ImportPlan::new();
+
+        // Anonymous BeforeLoop step 1: ensure at least one period exists (LookupPeriod(1) |> CreatePeriod(10)).
+        let anon_p1 = plan.alloc_var_id();
+        plan.push_step(
+            Section::BeforeLoop,
+            Step::Variable(VariableStep {
+                id: anon_p1,
+                name: None,
+                base_type: BaseType::Entity(EntityType::Period),
+                fallbacks: vec![
+                    FunctionCall::LookupPeriod {
+                        rank: ValueInput::Constant(ConstantValue::Int(1)),
+                    },
+                    FunctionCall::CreatePeriod {
+                        week_count: ValueInput::Constant(ConstantValue::Int(10)),
+                    },
+                ],
+            }),
+        );
+
+        // Named step right after: fetch all periods.
+        let periodes_id = plan.alloc_var_id();
+        plan.push_step(
+            Section::BeforeLoop,
+            Step::Variable(VariableStep {
+                id: periodes_id,
+                name: Some(String::from("periodes")),
+                base_type: BaseType::Entity(EntityType::Period),
+                fallbacks: vec![FunctionCall::AllEntities {
+                    entity_type: EntityType::Period,
+                }],
+            }),
+        );
+
+        // Anonymous BeforeLoop step 2: single-fallback CreateSubject (no name collision!).
+        let anon_maths = plan.alloc_var_id();
+        plan.push_step(
+            Section::BeforeLoop,
+            Step::Variable(VariableStep {
+                id: anon_maths,
+                name: None,
+                base_type: BaseType::Entity(EntityType::Subject),
+                fallbacks: vec![
+                    FunctionCall::LookupSubject {
+                        name: ValueInput::Constant(ConstantValue::Text(String::from("Maths"))),
+                        case_sensitive: false,
+                    },
+                    FunctionCall::CreateSubject {
+                        name: ValueInput::Constant(ConstantValue::Text(String::from("Maths"))),
+                        with_interrogation: true,
+                    },
+                ],
+            }),
+        );
+
+        // Named variable literally called "var" to prove anonymous steps do NOT
+        // reserve user variable names in IdentifierScope.
+        let var_subj = plan.alloc_var_id();
+        plan.push_step(
+            Section::BeforeLoop,
+            Step::Variable(VariableStep {
+                id: var_subj,
+                name: Some(String::from("var")),
+                base_type: BaseType::Entity(EntityType::Subject),
+                fallbacks: vec![FunctionCall::LookupSubject {
+                    name: ValueInput::Constant(ConstantValue::Text(String::from("Maths"))),
+                    case_sensitive: false,
+                }],
+            }),
+        );
+
+        // PerRow: lookup/create student (named) and assign to `var` on `periodes`.
+        let eleve_id = plan.alloc_var_id();
+        plan.push_step(
+            Section::PerRow,
+            Step::Variable(VariableStep {
+                id: eleve_id,
+                name: Some(String::from("eleve")),
+                base_type: BaseType::Entity(EntityType::Student),
+                fallbacks: vec![
+                    FunctionCall::LookupStudent {
+                        firstname: ValueInput::Column(ColId::new(0)),
+                        surname: ValueInput::Column(ColId::new(1)),
+                        case_sensitive: false,
+                    },
+                    FunctionCall::CreateStudent {
+                        firstname: ValueInput::Column(ColId::new(0)),
+                        surname: ValueInput::Column(ColId::new(1)),
+                    },
+                ],
+            }),
+        );
+        plan.push_step(
+            Section::PerRow,
+            Step::Action(ActionStep {
+                action: ActionCall::AssignStudentToSubject {
+                    student: ValueInput::Variable(eleve_id),
+                    subject: ValueInput::Variable(var_subj),
+                    period: ValueInput::Variable(periodes_id),
+                    assigned: ValueInput::Constant(ConstantValue::Bool(true)),
+                },
+            }),
+        );
+
+        let script = generate_script(&plan, &sheet, &csv_read_params(b';', true))
+            .expect("anonymous BeforeLoop plan should generate valid Python");
+
+        // Verify anonymous step comment omits `name = `, uses `_tmp`, and `var` was not suffixed.
+        assert!(
+            script.contains("# Rechercher période(rang 1) puis Créer période(10 sem.)\n"),
+            "expected clean comment without assignment prefix:\n{script}"
+        );
+        assert!(script.contains("_tmp = _lookup_period(doc, 1)"));
+        assert!(script.contains("if _tmp is None:"));
+        assert!(script.contains("        var = _lookup_subject("));
+        assert!(!script.contains("var_2"));
+
+        let tmp = TempDir::new("anon_before_loop");
+        let csv_file = tmp.write_file("eleves.csv", "Prénom;Nom\nAlice;Durand\n".as_bytes());
+        let args = vec![csv_file.to_string_lossy().into_owned()];
+
+        // Run 1 on empty document: creates 1 period (10 weeks), Maths, Alice, and assigns Alice.
+        let run1 = run_script(&script, &args, Data::new());
+        assert!(
+            run1.result.is_ok(),
+            "Run 1 failed: {:?}\nScript:\n{script}\nStdout:\n{}",
+            run1.result,
+            run1.stdout
+        );
+        let d1 = run1.data.get_inner_data();
+        assert_eq!(d1.params.periods.period_count(), 1);
+        let p1 = d1.params.periods.period_ids().next().unwrap();
+        assert_eq!(d1.params.weeks.weeks_for_period(p1).unwrap().count(), 10);
+        assert_eq!(d1.params.subjects.ordered_subject_list.len(), 1);
+        assert_eq!(d1.params.students.student_map.len(), 1);
+        let s_alice = d1.params.students.student_map.iter().next().unwrap().0;
+        let sub_maths = d1
+            .params
+            .subjects
+            .ordered_subject_list
+            .iter()
+            .next()
+            .unwrap()
+            .0;
+        assert_eq!(
+            d1.params.assignments.students(p1, sub_maths),
+            Some(&BTreeSet::from([s_alice]))
+        );
+
+        // Run 2 when a period already exists (with 6 weeks): must NOT create a second period!
+        let existing_period_doc = run_helper_python(
+            "import collomatique as clm\ndoc = clm.default_document()\ndoc.periods.add(6)\ndoc.save()\n",
+            Data::new(),
+        );
+        let run2 = run_script(&script, &args, existing_period_doc);
+        assert!(run2.result.is_ok(), "Run 2 failed: {:?}", run2.result);
+        let d2 = run2.data.get_inner_data();
+        assert_eq!(
+            d2.params.periods.period_count(),
+            1,
+            "anonymous LookupPeriod |> CreatePeriod must not create a second period"
+        );
+        let p_existing = d2.params.periods.period_ids().next().unwrap();
+        assert_eq!(
+            d2.params
+                .weeks
+                .weeks_for_period(p_existing)
+                .unwrap()
+                .count(),
+            6
+        );
+    }
+
+    #[test]
+    fn e2e_anonymous_per_row_cartesian_and_list_fallback() {
+        let sheet = make_sheet(&[Some("Matières"), Some("Prénom"), Some("Nom")]);
+        let mut plan = ImportPlan::new();
+
+        // Anonymous BeforeLoop list fallback: AllEntities(Period) |> CreatePeriod(8).
+        let anon_ensure_period = plan.alloc_var_id();
+        plan.push_step(
+            Section::BeforeLoop,
+            Step::Variable(VariableStep {
+                id: anon_ensure_period,
+                name: None,
+                base_type: BaseType::Entity(EntityType::Period),
+                fallbacks: vec![
+                    FunctionCall::AllEntities {
+                        entity_type: EntityType::Period,
+                    },
+                    FunctionCall::CreatePeriod {
+                        week_count: ValueInput::Constant(ConstantValue::Int(8)),
+                    },
+                ],
+            }),
+        );
+
+        // Named PerRow list: split comma-separated subject names.
+        let noms_matieres = plan.alloc_var_id();
+        plan.push_step(
+            Section::PerRow,
+            Step::Variable(VariableStep {
+                id: noms_matieres,
+                name: Some(String::from("noms_matieres")),
+                base_type: BaseType::Scalar(ScalarType::Text),
+                fallbacks: vec![FunctionCall::SplitText {
+                    input: ValueInput::Column(ColId::new(0)),
+                    separator: String::from(","),
+                    trim: true,
+                }],
+            }),
+        );
+
+        // Anonymous PerRow Cartesian step: ensure every subject in `noms_matieres` exists
+        // without storing a `[Subject]` variable.
+        let anon_subjects = plan.alloc_var_id();
+        plan.push_step(
+            Section::PerRow,
+            Step::Variable(VariableStep {
+                id: anon_subjects,
+                name: None,
+                base_type: BaseType::Entity(EntityType::Subject),
+                fallbacks: vec![
+                    FunctionCall::LookupSubject {
+                        name: ValueInput::Variable(noms_matieres),
+                        case_sensitive: false,
+                    },
+                    FunctionCall::CreateSubject {
+                        name: ValueInput::Variable(noms_matieres),
+                        with_interrogation: true,
+                    },
+                ],
+            }),
+        );
+
+        // Anonymous single-fallback PerRow scalar step with nullable column inputs.
+        let anon_student = plan.alloc_var_id();
+        plan.push_step(
+            Section::PerRow,
+            Step::Variable(VariableStep {
+                id: anon_student,
+                name: None,
+                base_type: BaseType::Entity(EntityType::Student),
+                fallbacks: vec![FunctionCall::CreateStudent {
+                    firstname: ValueInput::Column(ColId::new(1)),
+                    surname: ValueInput::Column(ColId::new(2)),
+                }],
+            }),
+        );
+
+        let script = generate_script(&plan, &sheet, &csv_read_params(b';', true))
+            .expect("anonymous Cartesian plan should generate valid Python");
+
+        // Cartesian anonymous step should loop without building a discarded result list,
+        // and single-fallback anonymous step should not emit a dead `_tmp = None`.
+        let per_row_part = script
+            .split("for row in sheet:")
+            .nth(1)
+            .expect("script must contain per-row loop");
+        assert!(per_row_part.contains("for _noms_matieres_item in noms_matieres:"));
+        assert!(!per_row_part.contains(".append("));
+        assert!(!script.contains("_tmp = None"));
+
+        let tmp = TempDir::new("anon_cartesian");
+        let csv_file = tmp.write_file(
+            "items.csv",
+            concat!(
+                "Matières;Prénom;Nom\n",
+                "Maths, Physique;Alice;Martin\n",
+                "Physique, Chimie;;\n",
+                ";Bob;Durand\n",
+            )
+            .as_bytes(),
+        );
+        let args = vec![csv_file.to_string_lossy().into_owned()];
+
+        let run1 = run_script(&script, &args, Data::new());
+        assert!(
+            run1.result.is_ok(),
+            "Run 1 failed: {:?}\nScript:\n{script}\nStdout:\n{}",
+            run1.result,
+            run1.stdout
+        );
+        let d1 = run1.data.get_inner_data();
+        assert_eq!(d1.params.periods.period_count(), 1);
+        let p1 = d1.params.periods.period_ids().next().unwrap();
+        assert_eq!(d1.params.weeks.weeks_for_period(p1).unwrap().count(), 8);
+
+        let subjects: BTreeSet<String> = d1
+            .params
+            .subjects
+            .ordered_subject_list
+            .values()
+            .map(|s| s.parameters.name.clone())
+            .collect();
+        assert_eq!(
+            subjects,
+            BTreeSet::from(["Maths".into(), "Physique".into(), "Chimie".into()])
+        );
+
+        let students: BTreeSet<(String, String)> = d1
+            .params
+            .students
+            .student_map
+            .values()
+            .map(|s| (s.desc.firstname.clone(), s.desc.surname.clone()))
+            .collect();
+        assert_eq!(
+            students,
+            BTreeSet::from([
+                ("Alice".into(), "Martin".into()),
+                ("Bob".into(), "Durand".into()),
+            ])
+        );
+
+        // Re-running on populated doc: anonymous AllEntities |> CreatePeriod does not add a 2nd period,
+        // and Cartesian LookupSubject |> CreateSubject does not duplicate subjects.
+        let run2 = run_script(&script, &args, run1.data.clone());
+        assert!(run2.result.is_ok(), "Run 2 failed: {:?}", run2.result);
+        let d2 = run2.data.get_inner_data();
+        assert_eq!(d2.params.periods.period_count(), 1);
+        assert_eq!(d2.params.subjects.ordered_subject_list.len(), 3);
+        assert_eq!(d2.params.students.student_map.len(), 2);
     }
 }

@@ -452,9 +452,12 @@ pub fn summarize_input(input: &ValueInput, plan: &ImportPlan, sheet: &Sheet) -> 
     match input {
         ValueInput::Unset => String::from("(non défini)"),
         ValueInput::Column(col_id) => format_column_short(sheet, *col_id),
-        ValueInput::Variable(var_id) => match plan.variable_name(*var_id) {
-            Some(name) if !name.trim().is_empty() => name.trim().to_owned(),
-            Some(_) => format!("var#{}", var_id.get()),
+        ValueInput::Variable(var_id) => match plan.find_variable(*var_id) {
+            Some((_, _, var)) => match var.name.as_deref() {
+                Some(name) if !name.trim().is_empty() => name.trim().to_owned(),
+                Some(_) => format!("var#{}", var_id.get()),
+                None => format!("var#{} (sans nom)", var_id.get()),
+            },
             None => format!("var#{} (supprimée)", var_id.get()),
         },
         ValueInput::Constant(c) => format_constant(c),
@@ -726,12 +729,18 @@ pub fn summarize_action_step(step: &ActionStep, plan: &ImportPlan, sheet: &Sheet
 pub fn summarize_step(step: &Step, plan: &ImportPlan, sheet: &Sheet) -> String {
     match step {
         Step::Variable(var) => {
-            let name = if var.name.trim().is_empty() {
-                format!("var#{}", var.id.get())
-            } else {
-                var.name.trim().to_owned()
-            };
-            format!("{name} = {}", summarize_variable_step(var, plan, sheet))
+            let rhs = summarize_variable_step(var, plan, sheet);
+            match var.name.as_deref() {
+                Some(raw) => {
+                    let name = if raw.trim().is_empty() {
+                        format!("var#{}", var.id.get())
+                    } else {
+                        raw.trim().to_owned()
+                    };
+                    format!("{name} = {rhs}")
+                }
+                None => rhs,
+            }
         }
         Step::Action(act) => summarize_action_step(act, plan, sheet),
     }
@@ -1241,6 +1250,36 @@ mod tests {
                 "matieres = Rechercher matière(noms_options) puis Créer matière(noms_options)",
                 "Inscrire eleve en matieres (periodes)",
             ]
+        );
+    }
+
+    #[test]
+    fn anonymous_variable_step_summary_omits_assignment_prefix() {
+        let sheet = pronote_sheet();
+        let mut plan = ImportPlan::new();
+        let anon_id = plan.alloc_var_id();
+        let anon_step = Step::Variable(VariableStep {
+            id: anon_id,
+            name: None,
+            base_type: BaseType::Entity(EntityType::Period),
+            fallbacks: vec![
+                FunctionCall::LookupPeriod {
+                    rank: ValueInput::Constant(ConstantValue::Int(1)),
+                },
+                FunctionCall::CreatePeriod {
+                    week_count: ValueInput::Constant(ConstantValue::Int(10)),
+                },
+            ],
+        });
+        plan.push_step(Section::BeforeLoop, anon_step.clone());
+
+        assert_eq!(
+            summarize_step(&anon_step, &plan, &sheet),
+            "Rechercher période(rang 1) puis Créer période(10 sem.)"
+        );
+        assert_eq!(
+            summarize_input(&ValueInput::Variable(anon_id), &plan, &sheet),
+            "var#1 (sans nom)"
         );
     }
 }

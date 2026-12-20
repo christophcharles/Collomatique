@@ -1374,7 +1374,7 @@ impl VariableDialog {
     fn current_step(&self) -> VariableStep {
         VariableStep {
             id: self.var_id,
-            name: self.name.clone(),
+            name: Some(self.name.clone()),
             base_type: self.base_type,
             fallbacks: self.fallbacks.clone(),
         }
@@ -1640,7 +1640,7 @@ impl SimpleComponent for VariableDialog {
                 self.is_new = is_new;
                 self.section = section;
                 self.var_id = step.id;
-                self.name = step.name;
+                self.name = step.name.unwrap_or_default();
                 self.base_type = step.base_type;
                 self.var_types = available_vars
                     .iter()

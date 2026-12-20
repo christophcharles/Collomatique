@@ -695,7 +695,7 @@ impl Component for ConfigPanel {
                 let step = VariableStep {
                     // Actual VarId is allocated via `plan.alloc_var_id()` only on save.
                     id: VarId::new(0),
-                    name: String::new(),
+                    name: Some(String::new()),
                     base_type,
                     fallbacks: vec![catalog::default_function_call(
                         default_kind,
