@@ -1,7 +1,7 @@
 use gtk::prelude::{BoxExt, OrientableExt, WidgetExt};
 use relm4::factory::FactoryVecDeque;
-use relm4::gtk;
-use relm4::{Component, ComponentParts, ComponentSender, RelmWidgetExt};
+use relm4::{Component, ComponentParts, ComponentSender};
+use relm4::{adw, gtk};
 
 use collomatique_ops::AssignmentsUpdateOp;
 
@@ -51,27 +51,88 @@ impl Component for Assignments {
         #[root]
         gtk::ScrolledWindow {
             set_hexpand: true,
-            set_margin_all: 5,
-            set_policy: (gtk::PolicyType::Never, gtk::PolicyType::Automatic),
-            gtk::Box {
-                set_hexpand: true,
-                set_orientation: gtk::Orientation::Vertical,
-                gtk::Label {
-                    set_margin_top: 10,
-                    #[watch]
-                    set_visible: model.periods.is_empty(),
-                    set_halign: gtk::Align::Start,
-                    set_label: "<big><b>Aucune période à afficher</b></big>",
-                    set_use_markup: true,
-                },
-                #[local_ref]
-                periods_widget -> gtk::Box {
+            set_vexpand: true,
+            set_policy: (gtk::PolicyType::Automatic, gtk::PolicyType::Automatic),
+
+            // Wider clamp than text/row panels (840) so multi-column
+            // student x subject matrices fit comfortably on large screens
+            // without premature horizontal scrolling, while staying centered.
+            adw::Clamp {
+                set_maximum_size: 1100,
+                set_tightening_threshold: 700,
+
+                #[wrap(Some)]
+                set_child = &gtk::Box {
                     set_hexpand: true,
                     set_orientation: gtk::Orientation::Vertical,
-                    set_margin_all: 5,
-                    set_spacing: 20,
+                    set_margin_top: 24,
+                    set_margin_bottom: 32,
+                    set_margin_start: 18,
+                    set_margin_end: 18,
+                    set_spacing: 24,
+
+                    // Page header
+                    gtk::Box {
+                        set_orientation: gtk::Orientation::Vertical,
+                        set_spacing: 2,
+
+                        gtk::Label {
+                            add_css_class: "title-3",
+                            set_halign: gtk::Align::Start,
+                            set_label: "Inscriptions dans les matières",
+                        },
+
+                        gtk::Label {
+                            add_css_class: "dimmed",
+                            set_use_markup: false,
+                            set_halign: gtk::Align::Start,
+                            set_xalign: 0.0,
+                            set_wrap: true,
+                            #[watch]
+                            set_label: &model.section_subtitle(),
+                        },
+                    },
+
+                    #[local_ref]
+                    periods_widget -> gtk::Box {
+                        set_hexpand: true,
+                        set_orientation: gtk::Orientation::Vertical,
+                        set_spacing: 24,
+                        #[watch]
+                        set_visible: !model.periods.is_empty(),
+                    },
+
+                    // Empty state (directly on background, no card, since items are period groups)
+                    gtk::Box {
+                        set_orientation: gtk::Orientation::Vertical,
+                        set_spacing: 8,
+                        set_halign: gtk::Align::Center,
+                        set_margin_top: 32,
+                        set_margin_bottom: 32,
+                        set_margin_start: 24,
+                        set_margin_end: 24,
+                        #[watch]
+                        set_visible: model.periods.is_empty(),
+
+                        gtk::Label {
+                            add_css_class: "title-4",
+                            add_css_class: "dimmed",
+                            set_halign: gtk::Align::Center,
+                            set_justify: gtk::Justification::Center,
+                            set_wrap: true,
+                            set_label: "Aucune période configurée",
+                        },
+
+                        gtk::Label {
+                            add_css_class: "dimmed",
+                            set_halign: gtk::Align::Center,
+                            set_justify: gtk::Justification::Center,
+                            set_wrap: true,
+                            set_label: "Ajoutez d'abord des périodes dans le panneau Planning général pour gérer les inscriptions.",
+                        },
+                    },
                 },
-            }
+            },
         }
     }
 
@@ -156,15 +217,42 @@ impl Component for Assignments {
 }
 
 impl Assignments {
+    fn section_subtitle(&self) -> String {
+        let period_count = self.periods.period_count();
+        if period_count == 0 {
+            return String::from(
+                "Indiquez pour chaque période les matières suivies par chaque élève.",
+            );
+        }
+        let student_count = self.students.student_map.len();
+        let subject_count = self.subjects.ordered_subject_list.len();
+        let period_word = if period_count <= 1 {
+            "période"
+        } else {
+            "périodes"
+        };
+        let student_word = if student_count <= 1 {
+            "élève"
+        } else {
+            "élèves"
+        };
+        let subject_word = if subject_count <= 1 {
+            "matière"
+        } else {
+            "matières"
+        };
+        format!(
+            "{period_count} {period_word} · {student_count} {student_word} · {subject_count} {subject_word}."
+        )
+    }
+
     fn update_period_factory(&mut self) {
         let new_data = self
             .periods
             .period_ids()
-            .scan(0usize, |acc, id| {
-                let period_len = self.weeks.week_count_for_period(id).unwrap_or(0);
+            .enumerate()
+            .map(|(period_index, id)| {
                 let id = &id;
-                let current_first_week = *acc;
-                *acc += period_len;
 
                 let filtered_subjects = self
                     .subjects
@@ -201,15 +289,15 @@ impl Assignments {
                     a.0.cmp(&b.0)
                 });
 
-                Some(assignments_display::PeriodEntryData {
+                assignments_display::PeriodEntryData {
                     period_id: *id,
+                    period_index,
                     title: collomatique_ui_text::rendering::render_period(
                         &self.periods,
                         &self.weeks,
                         *id,
                     )
                     .expect("the period comes from the document being displayed"),
-                    first_week_num: current_first_week,
                     filtered_subjects,
                     filtered_students,
                     period_assignments: self
@@ -217,7 +305,7 @@ impl Assignments {
                         .subjects_for_period(*id)
                         .map(|(subject_id, students)| (subject_id, students.clone()))
                         .collect(),
-                })
+                }
             })
             .collect::<Vec<_>>();
 
