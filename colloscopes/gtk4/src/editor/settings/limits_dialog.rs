@@ -1,6 +1,6 @@
 use adw::prelude::{PreferencesGroupExt, PreferencesRowExt};
 use gtk::prelude::{AdjustmentExt, BoxExt, ButtonExt, GtkWindowExt, OrientableExt, WidgetExt};
-use relm4::{ComponentParts, ComponentSender, RelmWidgetExt, SimpleComponent};
+use relm4::{ComponentParts, ComponentSender, SimpleComponent};
 use relm4::{adw, gtk};
 
 use std::num::NonZeroU32;
@@ -56,7 +56,7 @@ pub enum DialogOutput {
 impl Dialog {
     fn generate_params_name(&self) -> String {
         match &self.student_name {
-            Some(name) => format!("Élève concerné : {}", name),
+            Some(name) => name.clone(),
             None => "Paramètres globaux".into(),
         }
     }
@@ -76,12 +76,18 @@ impl SimpleComponent for Dialog {
             set_resizable: true,
             #[watch]
             set_visible: !model.hidden,
-            set_title: Some("Paramètres supplémentaires"),
-            set_default_size: (500, 500),
+            set_title: Some("Limites de colles"),
+            set_default_size: (500, 520),
             adw::ToolbarView {
                 add_top_bar = &adw::HeaderBar {
                     set_show_start_title_buttons: false,
                     set_show_end_title_buttons: false,
+                    #[wrap(Some)]
+                    set_title_widget = &adw::WindowTitle {
+                        set_title: "Limites de colles",
+                        #[watch]
+                        set_subtitle: &model.generate_params_name(),
+                    },
                     pack_start = &gtk::Button {
                         set_label: "Annuler",
                         connect_clicked => DialogInput::Cancel,
@@ -92,193 +98,181 @@ impl SimpleComponent for Dialog {
                         connect_clicked => DialogInput::Accept,
                     },
                 },
+                #[name(scrolled_window)]
                 #[wrap(Some)]
-                set_content = &gtk::Box {
+                set_content = &gtk::ScrolledWindow {
                     set_hexpand: true,
-                    set_vexpand: true,
-                    set_margin_all: 5,
-                    set_spacing: 10,
-                    set_orientation: gtk::Orientation::Vertical,
-                    #[name(scrolled_window)]
-                    gtk::ScrolledWindow {
+                    set_policy: (gtk::PolicyType::Never, gtk::PolicyType::Automatic),
+                    gtk::Box {
                         set_hexpand: true,
-                        set_vexpand: true,
-                        set_policy: (gtk::PolicyType::Never, gtk::PolicyType::Automatic),
-                        gtk::Box {
+                        set_margin_top: 16,
+                        set_margin_bottom: 20,
+                        set_margin_start: 16,
+                        set_margin_end: 16,
+                        set_spacing: 18,
+                        set_orientation: gtk::Orientation::Vertical,
+                        adw::PreferencesGroup {
+                            set_title: "Colles par semaine",
                             set_hexpand: true,
-                            set_margin_all: 5,
-                            set_spacing: 10,
-                            set_orientation: gtk::Orientation::Vertical,
-                            adw::PreferencesGroup {
-                                set_title: "Colles par semaine",
-                                set_margin_all: 5,
+                            adw::SwitchRow {
                                 set_hexpand: true,
-                                adw::SwitchRow {
-                                    set_hexpand: true,
-                                    set_use_markup: false,
-                                    set_title: "Imposer un nombre maximum de colles par semaine",
-                                    #[track(self.should_redraw)]
-                                    set_active: model.has_max_interrogations_per_week,
-                                    connect_active_notify[sender] => move |widget| {
-                                        let value = widget.is_active();
-                                        sender.input(DialogInput::UpdateHasMaxInterrogationsPerWeek(value));
-                                    },
-                                },
-                                adw::SpinRow {
-                                    set_hexpand: true,
-                                    set_title: "Nombre maximum de colles par semaine",
-                                    #[wrap(Some)]
-                                    set_adjustment = &gtk::Adjustment {
-                                        #[watch]
-                                        set_lower: if model.has_min_interrogations_per_week {
-                                            model.selected_min_interrogations_per_week as f64
-                                        } else {
-                                            0.
-                                        },
-                                        set_upper: u32::MAX as f64,
-                                        set_step_increment: 1.,
-                                        set_page_increment: 5.,
-                                    },
-                                    set_wrap: false,
-                                    set_snap_to_ticks: true,
-                                    set_numeric: true,
-                                    #[watch]
-                                    set_visible: model.has_max_interrogations_per_week,
-                                    #[track(self.should_redraw)]
-                                    set_value: model.selected_max_interrogations_per_week as f64,
-                                    connect_value_notify[sender] => move |widget| {
-                                        let value = widget.value() as u32;
-                                        sender.input(DialogInput::UpdateSelectedMaxInterrogationsPerWeek(value));
-                                    },
-                                },
-                                adw::SwitchRow {
-                                    set_hexpand: true,
-                                    set_use_markup: false,
-                                    set_title: "Contrainte douce",
-                                    #[watch]
-                                    set_visible: model.has_max_interrogations_per_week,
-                                    #[track(self.should_redraw)]
-                                    set_active: model.soft_max_interrogations_per_week,
-                                    connect_active_notify[sender] => move |widget| {
-                                        let value = widget.is_active();
-                                        sender.input(DialogInput::UpdateSoftMaxInterrogationsPerWeek(value));
-                                    },
+                                set_use_markup: false,
+                                set_title: "Imposer un nombre maximum de colles par semaine",
+                                #[track(self.should_redraw)]
+                                set_active: model.has_max_interrogations_per_week,
+                                connect_active_notify[sender] => move |widget| {
+                                    let value = widget.is_active();
+                                    sender.input(DialogInput::UpdateHasMaxInterrogationsPerWeek(value));
                                 },
                             },
-                            adw::PreferencesGroup {
-                                set_title: "",
-                                set_margin_all: 5,
+                            adw::SpinRow {
                                 set_hexpand: true,
-                                adw::SwitchRow {
-                                    set_hexpand: true,
-                                    set_use_markup: false,
-                                    set_title: "Imposer un nombre minimum de colles par semaine",
-                                    #[track(self.should_redraw)]
-                                    set_active: model.has_min_interrogations_per_week,
-                                    connect_active_notify[sender] => move |widget| {
-                                        let value = widget.is_active();
-                                        sender.input(DialogInput::UpdateHasMinInterrogationsPerWeek(value));
-                                    },
-                                },
-                                adw::SpinRow {
-                                    set_hexpand: true,
-                                    set_title: "Nombre minimum de colles par semaine",
-                                    #[wrap(Some)]
-                                    set_adjustment = &gtk::Adjustment {
-                                        set_lower: 0.,
-                                        #[watch]
-                                        set_upper: if model.has_max_interrogations_per_week {
-                                            model.selected_max_interrogations_per_week as f64
-                                        } else {
-                                            u32::MAX as f64
-                                        },
-                                        set_step_increment: 1.,
-                                        set_page_increment: 5.,
-                                    },
-                                    set_wrap: false,
-                                    set_snap_to_ticks: true,
-                                    set_numeric: true,
+                                set_use_markup: false,
+                                set_title: "Nombre maximum de colles par semaine",
+                                #[wrap(Some)]
+                                set_adjustment = &gtk::Adjustment {
                                     #[watch]
-                                    set_visible: model.has_min_interrogations_per_week,
-                                    #[track(self.should_redraw)]
-                                    set_value: model.selected_min_interrogations_per_week as f64,
-                                    connect_value_notify[sender] => move |widget| {
-                                        let value = widget.value() as u32;
-                                        sender.input(DialogInput::UpdateSelectedMinInterrogationsPerWeek(value));
+                                    set_lower: if model.has_min_interrogations_per_week {
+                                        model.selected_min_interrogations_per_week as f64
+                                    } else {
+                                        0.
                                     },
+                                    set_upper: u32::MAX as f64,
+                                    set_step_increment: 1.,
+                                    set_page_increment: 5.,
                                 },
-                                adw::SwitchRow {
-                                    set_hexpand: true,
-                                    set_use_markup: false,
-                                    set_title: "Contrainte douce",
-                                    #[watch]
-                                    set_visible: model.has_min_interrogations_per_week,
-                                    #[track(self.should_redraw)]
-                                    set_active: model.soft_min_interrogations_per_week,
-                                    connect_active_notify[sender] => move |widget| {
-                                        let value = widget.is_active();
-                                        sender.input(DialogInput::UpdateSoftMinInterrogationsPerWeek(value));
-                                    },
+                                set_wrap: false,
+                                set_snap_to_ticks: true,
+                                set_numeric: true,
+                                #[watch]
+                                set_visible: model.has_max_interrogations_per_week,
+                                #[track(self.should_redraw)]
+                                set_value: model.selected_max_interrogations_per_week as f64,
+                                connect_value_notify[sender] => move |widget| {
+                                    let value = widget.value() as u32;
+                                    sender.input(DialogInput::UpdateSelectedMaxInterrogationsPerWeek(value));
                                 },
                             },
-                            adw::PreferencesGroup {
-                                set_title: "Colles par jour",
-                                set_margin_all: 5,
+                            adw::SwitchRow {
                                 set_hexpand: true,
-                                adw::SwitchRow {
-                                    set_hexpand: true,
-                                    set_use_markup: false,
-                                    set_title: "Imposer un nombre maximum de colles par jour",
-                                    #[track(self.should_redraw)]
-                                    set_active: model.has_max_interrogations_per_day,
-                                    connect_active_notify[sender] => move |widget| {
-                                        let has_max_interrogations_per_day = widget.is_active();
-                                        sender.input(DialogInput::UpdateHasMaxInterrogationsPerDay(has_max_interrogations_per_day));
-                                    },
-                                },
-                                adw::SpinRow {
-                                    set_hexpand: true,
-                                    set_title: "Nombre maximum de colles par jour",
-                                    #[wrap(Some)]
-                                    set_adjustment = &gtk::Adjustment {
-                                        set_lower: 1.,
-                                        set_upper: u32::MAX as f64,
-                                        set_step_increment: 1.,
-                                        set_page_increment: 5.,
-                                    },
-                                    set_wrap: false,
-                                    set_snap_to_ticks: true,
-                                    set_numeric: true,
-                                    #[watch]
-                                    set_visible: model.has_max_interrogations_per_day,
-                                    #[track(self.should_redraw)]
-                                    set_value: model.selected_max_interrogations_per_day as f64,
-                                    connect_value_notify[sender] => move |widget| {
-                                        let value = widget.value() as u32;
-                                        sender.input(DialogInput::UpdateSelectedMaxInterrogationsPerDay(value));
-                                    },
-                                },
-                                adw::SwitchRow {
-                                    set_hexpand: true,
-                                    set_use_markup: false,
-                                    set_title: "Contrainte douce",
-                                    #[watch]
-                                    set_visible: model.has_max_interrogations_per_day,
-                                    #[track(self.should_redraw)]
-                                    set_active: model.soft_max_interrogations_per_day,
-                                    connect_active_notify[sender] => move |widget| {
-                                        let value = widget.is_active();
-                                        sender.input(DialogInput::UpdateSoftMaxInterrogationsPerDay(value));
-                                    },
+                                set_use_markup: false,
+                                set_title: "Contrainte douce",
+                                #[watch]
+                                set_visible: model.has_max_interrogations_per_week,
+                                #[track(self.should_redraw)]
+                                set_active: model.soft_max_interrogations_per_week,
+                                connect_active_notify[sender] => move |widget| {
+                                    let value = widget.is_active();
+                                    sender.input(DialogInput::UpdateSoftMaxInterrogationsPerWeek(value));
                                 },
                             },
                         },
-                    },
-                    gtk::Label {
-                        set_margin_all: 5,
-                        #[watch]
-                        set_label: &model.generate_params_name(),
-                        set_attributes: Some(&gtk::pango::AttrList::from_string("weight bold").unwrap()),
+                        adw::PreferencesGroup {
+                            set_hexpand: true,
+                            adw::SwitchRow {
+                                set_hexpand: true,
+                                set_use_markup: false,
+                                set_title: "Imposer un nombre minimum de colles par semaine",
+                                #[track(self.should_redraw)]
+                                set_active: model.has_min_interrogations_per_week,
+                                connect_active_notify[sender] => move |widget| {
+                                    let value = widget.is_active();
+                                    sender.input(DialogInput::UpdateHasMinInterrogationsPerWeek(value));
+                                },
+                            },
+                            adw::SpinRow {
+                                set_hexpand: true,
+                                set_use_markup: false,
+                                set_title: "Nombre minimum de colles par semaine",
+                                #[wrap(Some)]
+                                set_adjustment = &gtk::Adjustment {
+                                    set_lower: 0.,
+                                    #[watch]
+                                    set_upper: if model.has_max_interrogations_per_week {
+                                        model.selected_max_interrogations_per_week as f64
+                                    } else {
+                                        u32::MAX as f64
+                                    },
+                                    set_step_increment: 1.,
+                                    set_page_increment: 5.,
+                                },
+                                set_wrap: false,
+                                set_snap_to_ticks: true,
+                                set_numeric: true,
+                                #[watch]
+                                set_visible: model.has_min_interrogations_per_week,
+                                #[track(self.should_redraw)]
+                                set_value: model.selected_min_interrogations_per_week as f64,
+                                connect_value_notify[sender] => move |widget| {
+                                    let value = widget.value() as u32;
+                                    sender.input(DialogInput::UpdateSelectedMinInterrogationsPerWeek(value));
+                                },
+                            },
+                            adw::SwitchRow {
+                                set_hexpand: true,
+                                set_use_markup: false,
+                                set_title: "Contrainte douce",
+                                #[watch]
+                                set_visible: model.has_min_interrogations_per_week,
+                                #[track(self.should_redraw)]
+                                set_active: model.soft_min_interrogations_per_week,
+                                connect_active_notify[sender] => move |widget| {
+                                    let value = widget.is_active();
+                                    sender.input(DialogInput::UpdateSoftMinInterrogationsPerWeek(value));
+                                },
+                            },
+                        },
+                        adw::PreferencesGroup {
+                            set_title: "Colles par jour",
+                            set_hexpand: true,
+                            adw::SwitchRow {
+                                set_hexpand: true,
+                                set_use_markup: false,
+                                set_title: "Imposer un nombre maximum de colles par jour",
+                                #[track(self.should_redraw)]
+                                set_active: model.has_max_interrogations_per_day,
+                                connect_active_notify[sender] => move |widget| {
+                                    let has_max_interrogations_per_day = widget.is_active();
+                                    sender.input(DialogInput::UpdateHasMaxInterrogationsPerDay(has_max_interrogations_per_day));
+                                },
+                            },
+                            adw::SpinRow {
+                                set_hexpand: true,
+                                set_use_markup: false,
+                                set_title: "Nombre maximum de colles par jour",
+                                #[wrap(Some)]
+                                set_adjustment = &gtk::Adjustment {
+                                    set_lower: 1.,
+                                    set_upper: u32::MAX as f64,
+                                    set_step_increment: 1.,
+                                    set_page_increment: 5.,
+                                },
+                                set_wrap: false,
+                                set_snap_to_ticks: true,
+                                set_numeric: true,
+                                #[watch]
+                                set_visible: model.has_max_interrogations_per_day,
+                                #[track(self.should_redraw)]
+                                set_value: model.selected_max_interrogations_per_day as f64,
+                                connect_value_notify[sender] => move |widget| {
+                                    let value = widget.value() as u32;
+                                    sender.input(DialogInput::UpdateSelectedMaxInterrogationsPerDay(value));
+                                },
+                            },
+                            adw::SwitchRow {
+                                set_hexpand: true,
+                                set_use_markup: false,
+                                set_title: "Contrainte douce",
+                                #[watch]
+                                set_visible: model.has_max_interrogations_per_day,
+                                #[track(self.should_redraw)]
+                                set_active: model.soft_max_interrogations_per_day,
+                                connect_active_notify[sender] => move |widget| {
+                                    let value = widget.is_active();
+                                    sender.input(DialogInput::UpdateSoftMaxInterrogationsPerDay(value));
+                                },
+                            },
+                        },
                     },
                 },
             }
