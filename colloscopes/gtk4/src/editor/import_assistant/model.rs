@@ -2363,7 +2363,7 @@ pub(crate) mod tests {
     }
 
     /// Builds the canonical Pronote Web import plan (matching
-    /// `scripts/import_pronote_web_2026_08_31.py`).
+    /// `scripts/examples/import_pronote_web_2026_08_31.py`).
     pub(crate) fn pronote_plan() -> ImportPlan {
         let mut plan = ImportPlan::new();
         plan.transaction_label = String::from("Import Pronote");
