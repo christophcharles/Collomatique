@@ -20,26 +20,37 @@ Document de travail listant les points structurels, ergonomiques et fonctionnels
 
 ### Direction retenue
 1. **Retirer le bouton « Importer » de la barre d'en-tête** ainsi que `EditorActionGroup`, `ImportAssistantAction` et `ImportWithScriptAction` dans `colloscopes/gtk4/src/editor.rs`.
-2. **Ajouter un panneau dédié « Importer »** dans la barre latérale de l'éditeur (en symétrie avec le panneau « Exporter »).
+2. **Ajouter un panneau dédié « Importer »** dans la barre latérale de l'éditeur, placé juste avant « Exporter » (`Colloscope` → `Importer` → `Exporter` → `Outils avancés`).
    - *Perspective ultérieure (hors de ce chantier) :* la découvrabilité d'un panneau placé en bas de barre latérale sera résolue plus tard par un premier panneau « Vue globale » contenant une checklist d'avancement du document, un bouton vers la prochaine étape manquante, et un raccourci direct vers le panneau « Importer ». Ce panneau « Vue globale » n'est pas un prérequis pour migrer l'importation.
-3. **Structure du panneau « Importer » :**
-   - **Créer un nouveau script** : lance l'assistant d'importation.
-   - **Scripts fournis avec Collomatique (embarqués)** : scripts prêts à l'emploi intégrés au logiciel (ex. import Pronote Web), exécutables directement (et idéalement visualisables / exportables pour servir de base).
-   - **Scripts locaux (recueil géré par Collomatique)** : stockés dans le répertoire local de Collomatique (via la crate `collomatique-settings`), alimentés de deux façons :
-     - **Enregistrement automatique à l'exécution** depuis l'assistant : dès qu'on clique sur « Exécuter », le script généré est enregistré dans le recueil local (nommé automatiquement, par exemple à partir du libellé d'action de l'importation, avec un suffixe numérique en cas de collision).
-     - **Bouton « Importer un script… »** : copie un fichier `.py` extérieur dans le recueil local (permet le cycle *exporter → modifier dans un éditeur externe → réimporter*, sans avoir besoin d'éditeur de code intégré dans Collomatique).
-     - **Actions sur chaque script local :** exécuter, voir le code, renommer, exporter (`.py`), supprimer.
+3. **Organisation du répertoire `scripts/` et scripts embarqués :**
+   - Déplacer les scripts existants dans `scripts/examples/`.
+   - Créer un dossier `scripts/builtin/` (laissé vide de `.py` pour l'instant, avec un `README.md` documentant la convention).
+   - Découverte à la compilation via un `build.rs` dans `collomatique-settings` qui scanne `scripts/builtin/*.py` et intègre automatiquement chaque script dans le binaire (nom affiché issu d'une directive `# name: ...` en tête de fichier, ou du nom de fichier par défaut).
+4. **Structure du panneau « Importer » :**
+   - **Bouton principal « Créer un nouveau script »** : lance l'assistant d'importation.
+   - **Recueil unifié de scripts (`boxed-list` libadwaita)** regroupant dans une seule liste les scripts locaux (créés par l'assistant ou importés) et les scripts intégrés fournis avec Collomatique :
+     - **Distinction visuelle :** badge discret *« Intégré »* sur les scripts fournis avec Collomatique.
+     - **Bouton « Importer un script… »** : copie un fichier `.py` extérieur dans le recueil local (permet le cycle *exporter → modifier dans un éditeur externe → réimporter*, sans éditeur de code intégré dans Collomatique).
+     - **Tri et filtre :** sélecteur de tri compact (*« Récents »* par défaut / *« Nom (A → Z) »*) et sélecteur de filtre (*« Tous » / « Personnels » / « Intégrés »*, masqué automatiquement s'il n'y a aucun script intégré).
+     - **Dates et ordre par récence :** chaque script local stocke `created_at` (date de création/importation) et `last_used_at: Option<u64>`. Le tri par récence utilise `last_used_at.unwrap_or(created_at)` en ordre décroissant : un script tout juste importé apparaît donc immédiatement en haut (avec le sous-titre *« Jamais exécuté »*) puis descend naturellement au fil des autres exécutions. Les scripts intégrés mémorisent également leur `last_used_at` dans l'index (jamais utilisés ils apparaissent en bas triés par nom, et remontent automatiquement dès qu'on les exécute).
+     - **Actions par ligne :**
+       - scripts locaux : *Exécuter*, *Voir le code*, *Renommer*, *Exporter (`.py`)*, *Supprimer* ;
+       - scripts intégrés : *Exécuter*, *Voir le code*, *Exporter (`.py`)* (pas de renommage ni de suppression).
    - **Scripts extérieurs (disque) :**
-     - Bouton « Exécuter un script extérieur… » (sélection sur disque).
-     - **Liste des scripts extérieurs récemment utilisés** : réutilise le même modèle que `collomatique_settings::recent_files` (vérification de l'existence/accessibilité du fichier à chaque rafraîchissement, affichage grisé si indisponible, prise en charge sandbox/portail, effacement de la liste).
-4. **Simplification de l'assistant (panneau 3) :**
-   - Retirer le bouton « Enregistrer » de la fenêtre de l'assistant : l'exécution suffit à conserver le script dans le recueil local, et l'export en `.py` se fait ensuite depuis la liste du panneau « Importer ».
-
-### Points à préciser avant implémentation
-- **Emplacement dans la barre latérale** : juste avant « Exporter » (symétrie Importer / Exporter / Outils avancés) ou ailleurs ?
-- **Tri des scripts locaux** : ordre alphabétique ou par date de dernière utilisation (les plus récents en haut) ?
-- **Dédoublonnage / mise à jour lors de l'auto-sauvegarde** : si le contenu exact existe déjà dans le recueil, met-on juste à jour sa date d'utilisation au lieu de créer un doublon numéroté ?
-- **Modification d'un script local existant** : pour la V1, uniquement *voir le code* + *exporter / réimporter*, pas d'édition en place dans Collomatique.
+     - Bouton « Exécuter un script extérieur… » (sélection du `.py` sur disque puis choix du tableur).
+     - **Liste des scripts extérieurs récemment utilisés** : section dédiée en dessous, calquée sur `collomatique_settings::recent_files` (double chemin `access`/`display` pour le portail XDG, vérification de l'existence/accessibilité à chaque rafraîchissement, affichage grisé si indisponible, bouton d'effacement de la liste).
+5. **Deux chemins bien distincts entre création et exécution :**
+   - **Exécution d'un script existant** (intégré, local ou extérieur) :
+     - Ne crée **jamais** de nouvelle entrée dans le recueil local ; met uniquement à jour `last_used_at` (recueil) ou l'historique des scripts extérieurs récents.
+     - Flux uniforme : *choix du fichier tableur (CSV/ODS/XLSX)* → *`sheet_params_dialog`* → **confirmation de sécurité (`check_script_dialog`) systématique** pour tous les scripts lancés depuis le panneau → exécution.
+   - **Création d'un nouveau script dans l'assistant (panneau 3) :**
+     - Retirer le bouton « Enregistrer » de l'assistant et afficher une courte mention discrète indiquant que l'exécution enregistrera automatiquement le script dans le recueil local.
+     - À l'exécution depuis l'étape 3 (sans passer par `check_script_dialog` puisque l'utilisateur vient de lire le script généré), enregistrer le nouveau script dans le recueil local sous le libellé d'action (`action_desc`, suffixé ` (2)`, ` (3)`… en cas de collision de nom), **sans dédoublonnage par contenu**, avec `created_at = last_used_at = now`.
+6. **Stockage dans `collomatique-settings` (zéro dépendance GTK/GLib) :**
+   - Dans `config_dir()` (même emplacement que `recent-files.json`) :
+     - sous-dossier `import-scripts/` avec un `index.json` (métadonnées des scripts locaux + map `last_used_at` des scripts intégrés) et un fichier `<id>.py` par script local (évite tout problème d'encodage, de caractères spéciaux ou de casse dans les noms de fichiers) ;
+     - fichier séparé `recent-import-scripts.json` utilisant le même mécanisme verrouillé/atomique que `recent_files`.
+   - Horodatages stockés en secondes Unix (`u64`) dans `collomatique-settings` ; formatage des dates côté UI en Rust pur via `chrono` (déjà dépendance du workspace et de `collomatique-gtk4`), sans dépendance à `glib`.
 
 ---
 
