@@ -378,8 +378,11 @@ impl SimpleComponent for Dialog {
                     set_policy: (gtk::PolicyType::Never, gtk::PolicyType::Automatic),
                     gtk::Box {
                         set_hexpand: true,
-                        set_margin_all: 5,
-                        set_spacing: 10,
+                        set_margin_top: 16,
+                        set_margin_bottom: 20,
+                        set_margin_start: 16,
+                        set_margin_end: 16,
+                        set_spacing: 18,
                         set_orientation: gtk::Orientation::Vertical,
                         adw::PreferencesGroup {
                             set_title: "Paramètres généraux",
@@ -458,7 +461,7 @@ impl SimpleComponent for Dialog {
                             adw::SwitchRow {
                                 set_hexpand: true,
                                 set_use_markup: false,
-                                set_title: "Durée compatibilisée",
+                                set_title: "Durée comptabilisée",
                                 set_subtitle: "Pour équilibrer le nombre d'heures par semaine",
                                 #[track(model.should_redraw)]
                                 set_active: model.interrogation_params.take_duration_into_account,
