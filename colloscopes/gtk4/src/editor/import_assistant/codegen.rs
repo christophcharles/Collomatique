@@ -922,10 +922,8 @@ def _read_weekday(row, key):
     if features.create_student {
         out.push_str(
             r#"def _create_student(doc, firstname, surname, line=None):
-    fn = firstname.casefold()
-    sn = surname.casefold()
     if any(
-        s.firstname.casefold() == fn and s.surname.casefold() == sn
+        s.firstname == firstname and s.surname == surname
         for s in doc.students
     ):
         prefix = f"Ligne {line} : " if line is not None else ""
@@ -967,8 +965,7 @@ def _read_weekday(row, key):
     if features.create_subject {
         out.push_str(
             r#"def _create_subject(doc, name, with_interrogation=True, line=None):
-    key = name.casefold()
-    if any(s.name.casefold() == key for s in doc.subjects):
+    if any(s.name == name for s in doc.subjects):
         prefix = f"Ligne {line} : " if line is not None else ""
         print(
             f"{prefix}Attention : la matière « {name} » existe déjà ; "
@@ -1022,10 +1019,8 @@ def _read_weekday(row, key):
     if features.create_teacher {
         out.push_str(
             r#"def _create_teacher(doc, firstname, surname, line=None):
-    fn = firstname.casefold()
-    sn = surname.casefold()
     if any(
-        t.firstname.casefold() == fn and t.surname.casefold() == sn
+        t.firstname == firstname and t.surname == surname
         for t in doc.teachers
     ):
         prefix = f"Ligne {line} : " if line is not None else ""
@@ -1075,9 +1070,8 @@ def _read_weekday(row, key):
     if features.create_incompat {
         out.push_str(
             r#"def _create_incompat(doc, name, subject, minimum_free_slots=1, line=None):
-    key = name.casefold()
     if any(
-        inc.name.casefold() == key and inc.subject.id == subject.id
+        inc.name == name and inc.subject.id == subject.id
         for inc in doc.incompats
     ):
         prefix = f"Ligne {line} : " if line is not None else ""
@@ -1123,8 +1117,7 @@ def _read_weekday(row, key):
             r#"def _create_group_list(
     doc, name, students_per_group, group_count, prefilled=False, line=None
 ):
-    key = name.casefold()
-    if any(g.name.casefold() == key for g in doc.group_lists):
+    if any(g.name == name for g in doc.group_lists):
         prefix = f"Ligne {line} : " if line is not None else ""
         print(
             f"{prefix}Attention : la liste de groupes « {name} » existe déjà ; "
@@ -1177,8 +1170,7 @@ def _read_weekday(row, key):
     if features.create_week_pattern {
         out.push_str(
             r#"def _create_week_pattern(doc, name, line=None):
-    key = name.casefold()
-    if any(wp.name.casefold() == key for wp in doc.week_patterns):
+    if any(wp.name == name for wp in doc.week_patterns):
         prefix = f"Ligne {line} : " if line is not None else ""
         print(
             f"{prefix}Attention : le motif de semaines « {name} » existe déjà ; "
@@ -4585,7 +4577,7 @@ mod tests {
         let tmp = TempDir::new("warnings");
         let csv_file = tmp.write_file(
             "warnings.csv",
-            "Chercher;Créer\nMATHS;\n;physique\n;Chimie\n".as_bytes(),
+            "Chercher;Créer\nMATHS;\n;Physique\n;Chimie\n".as_bytes(),
         );
 
         let outcome = run_script(
@@ -4619,12 +4611,12 @@ mod tests {
         assert!(
             outcome
                 .stdout
-                .contains("Ligne 3 : Attention : la matière « physique » existe déjà"),
+                .contains("Ligne 3 : Attention : la matière « Physique » existe déjà"),
             "expected Line 3 duplicate warning, got:\n{}",
             outcome.stdout
         );
 
-        // Only "Chimie" (line 4) was added -> total 4 subjects (no duplicate "physique").
+        // Only "Chimie" (line 4) was added -> total 4 subjects (no duplicate "Physique").
         let subject_names: Vec<String> = outcome
             .data
             .get_inner_data()
@@ -6673,5 +6665,53 @@ mod tests {
         assert_eq!(d2.params.periods.period_count(), 1);
         assert_eq!(d2.params.students.student_map.len(), 2);
         assert_eq!(d2.params.subjects.ordered_subject_list.len(), 5);
+    }
+
+    #[test]
+    fn e2e_create_duplicate_guard_is_case_sensitive() {
+        use super::super::model::{LookupOrCreateTarget, MacroKind, MacroStep};
+
+        let sheet = make_sheet(&[Some("Matière")]);
+        let mut plan = ImportPlan::new();
+        plan.column_ref_mode = ColumnRefMode::ByHeader;
+        let c0 = col(&mut plan, 0);
+
+        let v_mat = plan.alloc_var_id();
+        plan.push_step(
+            Section::PerRow,
+            Step::Macro(MacroStep {
+                id: v_mat,
+                name: String::from("matiere"),
+                kind: MacroKind::LookupOrCreate {
+                    target: LookupOrCreateTarget::Subject {
+                        name: c0,
+                        case_sensitive: true,
+                        with_interrogation: true,
+                    },
+                },
+            }),
+        );
+
+        let script = generate_script(&plan, &sheet, &csv_read_params(b';', true))
+            .expect("case-sensitive LookupOrCreate script should generate");
+        let tmp = TempDir::new("create_guard_case_sensitive");
+        let csv_path = tmp.write_file("subjects.csv", "Matière\nmaths\nMaths\nMaths\n".as_bytes());
+        let run = run_script(
+            &script,
+            &[csv_path.to_string_lossy().into_owned()],
+            Data::new(),
+        );
+        assert!(run.result.is_ok(), "script failed: {:?}", run.result);
+        let names: Vec<String> = run
+            .data
+            .get_inner_data()
+            .params
+            .subjects
+            .ordered_subject_list
+            .iter()
+            .map(|(_, s)| s.parameters.name.clone())
+            .collect();
+        // Both "maths" and "Maths" are created cleanly, while the duplicate "Maths" is matched without duplicating.
+        assert_eq!(names, vec![String::from("maths"), String::from("Maths")]);
     }
 }

@@ -83,10 +83,8 @@ def _lookup_student(doc, firstname, surname, case_sensitive=False, line=None):
 
 
 def _create_student(doc, firstname, surname, line=None):
-    fn = firstname.casefold()
-    sn = surname.casefold()
     if any(
-        s.firstname.casefold() == fn and s.surname.casefold() == sn
+        s.firstname == firstname and s.surname == surname
         for s in doc.students
     ):
         prefix = f"Ligne {line} : " if line is not None else ""
@@ -116,8 +114,7 @@ def _lookup_subject(doc, name, case_sensitive=False, line=None):
 
 
 def _create_subject(doc, name, with_interrogation=True, line=None):
-    key = name.casefold()
-    if any(s.name.casefold() == key for s in doc.subjects):
+    if any(s.name == name for s in doc.subjects):
         prefix = f"Ligne {line} : " if line is not None else ""
         print(
             f"{prefix}Attention : la matière « {name} » existe déjà ; "
@@ -309,7 +306,7 @@ if __name__ == "__main__":
     main()
 
 # === COLLOMATIQUE IMPORT PLAN ===
-# sha256: cc306ff700cef4d1a646c42bbd8830259a45e52fe7f058645d95a2efbd60e0b8
+# sha256: e79b7802e46e10ce201b0d956af2a5861a1b6d96258157f1a01151de80f9c14a
 # {"plan":{"column_ref_mode":"ByHeader","transaction_label":"Import Pronote Web","before_loop":[{"Macr
 # o":{"id":1,"name":"periodes","kind":{"EnsurePeriods":{"week_count":10}}}}],"per_row":[{"Macro":{"id"
 # :2,"name":"eleve","kind":{"LookupOrCreate":{"target":{"Student":{"name_input":{"FullName":{"input":{
