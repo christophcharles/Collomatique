@@ -1,9 +1,10 @@
 //! Typed constant editor and source/value input picker row for Import Assistant v2.
 
+use std::collections::BTreeMap;
 use std::sync::Arc;
 
 use chrono::{Datelike, NaiveDate, NaiveTime, Timelike};
-use collomatique_sheets::{ColId, Sheet};
+use collomatique_sheets::Sheet;
 use collomatique_time::Weekday;
 use gtk::pango;
 use gtk::prelude::{AdjustmentExt, BoxExt, ButtonExt, EditableExt, OrientableExt, WidgetExt};
@@ -15,7 +16,9 @@ use relm4::prelude::{
 use relm4::{FactorySender, gtk};
 
 use super::catalog;
-use super::model::{BaseType, ConstantValue, ScalarType, Section, ValueInput, VarId, VarInfo};
+use super::model::{
+    BaseType, ConstantValue, LiveColumn, PlanColId, ScalarType, Section, ValueInput, VarId, VarInfo,
+};
 
 // ============================================================================
 // Pure helpers (unit-tested without a GTK display server)
@@ -655,6 +658,7 @@ pub struct InputPickerData {
     pub value: ValueInput,
     pub available_vars: Vec<VarInfo>,
     pub sheet: Arc<Sheet>,
+    pub columns: Arc<BTreeMap<PlanColId, LiveColumn>>,
     pub removable: bool,
     pub can_remove: bool,
 }
@@ -668,7 +672,7 @@ pub struct InputPickerRow {
     source_kinds: Vec<SourceKind>,
     source_model_dirty: bool,
 
-    column_entries: Vec<(ColId, String)>,
+    column_entries: Vec<(PlanColId, String)>,
     column_selected: u32,
     column_model_dirty: bool,
 
@@ -734,22 +738,47 @@ impl InputPickerRow {
         )
     }
 
-    fn build_column_entries(sheet: &Sheet, value: &ValueInput) -> (Vec<(ColId, String)>, u32) {
-        let mut entries: Vec<(ColId, String)> = sheet
+    fn build_column_entries(
+        sheet: &Sheet,
+        columns: &BTreeMap<PlanColId, LiveColumn>,
+        value: &ValueInput,
+    ) -> (Vec<(PlanColId, String)>, u32) {
+        let mut entries: Vec<(PlanColId, String)> = sheet
             .column_ids()
-            .map(|col_id| (col_id, catalog::format_column_label(sheet, col_id)))
+            .filter_map(|col_id| {
+                // Prefer the currently selected PlanColId when it is bound to
+                // `col_id`, so we never duplicate a valid column entry.
+                let plan_col_id = match value {
+                    ValueInput::Column(selected_id)
+                        if columns.get(selected_id) == Some(&LiveColumn::Bound(col_id)) =>
+                    {
+                        Some(*selected_id)
+                    }
+                    _ => columns.iter().find_map(|(pid, live)| match live {
+                        LiveColumn::Bound(bound) if *bound == col_id => Some(*pid),
+                        _ => None,
+                    }),
+                }?;
+                Some((
+                    plan_col_id,
+                    catalog::format_plan_column_label(sheet, columns, plan_col_id),
+                ))
+            })
             .collect();
 
-        if let ValueInput::Column(col_id) = value
-            && !entries.iter().any(|(id, _)| id == col_id)
+        if let ValueInput::Column(plan_col_id) = value
+            && !entries.iter().any(|(id, _)| id == plan_col_id)
         {
-            entries.push((*col_id, catalog::format_column_label(sheet, *col_id)));
+            entries.push((
+                *plan_col_id,
+                catalog::format_plan_column_label(sheet, columns, *plan_col_id),
+            ));
         }
 
         let selected = match value {
-            ValueInput::Column(col_id) => entries
+            ValueInput::Column(plan_col_id) => entries
                 .iter()
-                .position(|(id, _)| id == col_id)
+                .position(|(id, _)| id == plan_col_id)
                 .map(|i| i as u32)
                 .unwrap_or(gtk::INVALID_LIST_POSITION),
             _ => {
@@ -823,7 +852,7 @@ impl InputPickerRow {
 
     fn rebuild_value_models(&mut self) {
         let (new_cols, new_col_sel) =
-            Self::build_column_entries(&self.data.sheet, &self.data.value);
+            Self::build_column_entries(&self.data.sheet, &self.data.columns, &self.data.value);
         if new_cols != self.column_entries {
             self.column_entries = new_cols;
             self.column_model_dirty = true;
@@ -1012,7 +1041,7 @@ impl FactoryComponent for InputPickerRow {
                 });
 
         let (column_entries, column_selected) =
-            Self::build_column_entries(&data.sheet, &data.value);
+            Self::build_column_entries(&data.sheet, &data.columns, &data.value);
         let (var_entries, var_selected) =
             Self::build_var_entries(&data.available_vars, data.base_type, &data.value);
         let selected_kind = SourceKind::from_input(&data.value).unwrap_or_else(|| {
@@ -1126,13 +1155,23 @@ impl FactoryComponent for InputPickerRow {
                 if self.selected_kind != SourceKind::Column {
                     return;
                 }
-                let Some((col_id, _)) = self.column_entries.get(idx as usize) else {
+                let Some((plan_col_id, _)) = self.column_entries.get(idx as usize) else {
                     return;
                 };
                 self.column_selected = idx;
-                let new_value = ValueInput::Column(*col_id);
+                let new_value = ValueInput::Column(*plan_col_id);
                 if new_value != self.data.value {
                     self.data.value = new_value.clone();
+                    let (new_cols, new_col_sel) = Self::build_column_entries(
+                        &self.data.sheet,
+                        &self.data.columns,
+                        &self.data.value,
+                    );
+                    if new_cols != self.column_entries {
+                        self.column_entries = new_cols;
+                        self.column_model_dirty = true;
+                    }
+                    self.column_selected = new_col_sel;
                     sender
                         .output_sender()
                         .send(InputPickerOutput::Changed(
@@ -1300,5 +1339,127 @@ mod tests {
             assert_eq!(idx, expected_idx as u32);
             assert_eq!(index_to_weekday(idx), day);
         }
+    }
+
+    #[test]
+    fn build_column_entries_keeps_unresolved_and_absent_entries_selected() {
+        use crate::editor::import_assistant::model::ColumnRef;
+        use collomatique_sheets::ColId;
+
+        let sheet = Sheet::new(
+            vec![
+                (ColId::new(0), Some("Élèves".into())),
+                (ColId::new(1), Some("Option".into())),
+                (ColId::new(2), Some("Option".into())),
+            ],
+            Vec::new(),
+        )
+        .unwrap();
+
+        let columns = BTreeMap::from([
+            (PlanColId::new(1), LiveColumn::Bound(ColId::new(0))),
+            (PlanColId::new(2), LiveColumn::Bound(ColId::new(1))),
+            (PlanColId::new(3), LiveColumn::Bound(ColId::new(2))),
+            (PlanColId::new(4), LiveColumn::Bound(ColId::new(9))),
+            (
+                PlanColId::new(5),
+                LiveColumn::Unresolved(ColumnRef::ByHeader(String::from("Classe"))),
+            ),
+            (
+                PlanColId::new(6),
+                LiveColumn::Unresolved(ColumnRef::ByHeader(String::from("Option"))),
+            ),
+            (
+                PlanColId::new(7),
+                LiveColumn::Unresolved(ColumnRef::ByIndex(5)),
+            ),
+        ]);
+
+        // Valid bound column: only the 3 sheet columns appear, selected at index 0.
+        let (entries, sel) = InputPickerRow::build_column_entries(
+            &sheet,
+            &columns,
+            &ValueInput::Column(PlanColId::new(1)),
+        );
+        assert_eq!(entries.len(), 3);
+        assert_eq!(sel, 0);
+        assert_eq!(
+            entries[0],
+            (PlanColId::new(1), String::from("Col. 1 — Élèves"))
+        );
+
+        // Unresolved missing header: appended at end and kept selected (index 3, never 0).
+        let (entries, sel) = InputPickerRow::build_column_entries(
+            &sheet,
+            &columns,
+            &ValueInput::Column(PlanColId::new(5)),
+        );
+        assert_eq!(entries.len(), 4);
+        assert_eq!(sel, 3);
+        assert_eq!(
+            entries[3],
+            (PlanColId::new(5), String::from("« Classe » (introuvable)"))
+        );
+
+        // Unresolved ambiguous header: appended with "(ambiguë)".
+        let (entries, sel) = InputPickerRow::build_column_entries(
+            &sheet,
+            &columns,
+            &ValueInput::Column(PlanColId::new(6)),
+        );
+        assert_eq!(entries.len(), 4);
+        assert_eq!(sel, 3);
+        assert_eq!(
+            entries[3],
+            (PlanColId::new(6), String::from("« Option » (ambiguë)"))
+        );
+
+        // Unresolved ByIndex: appended with "Col. 6 (introuvable)".
+        let (entries, sel) = InputPickerRow::build_column_entries(
+            &sheet,
+            &columns,
+            &ValueInput::Column(PlanColId::new(7)),
+        );
+        assert_eq!(entries.len(), 4);
+        assert_eq!(sel, 3);
+        assert_eq!(
+            entries[3],
+            (PlanColId::new(7), String::from("Col. 6 (introuvable)"))
+        );
+
+        // Absent bound column: appended with "Colonne absente (#10)".
+        let (entries, sel) = InputPickerRow::build_column_entries(
+            &sheet,
+            &columns,
+            &ValueInput::Column(PlanColId::new(4)),
+        );
+        assert_eq!(entries.len(), 4);
+        assert_eq!(sel, 3);
+        assert_eq!(
+            entries[3],
+            (PlanColId::new(4), String::from("Colonne absente (#10)"))
+        );
+
+        // Unknown PlanColId: appended with "Colonne inconnue (#42)".
+        let (entries, sel) = InputPickerRow::build_column_entries(
+            &sheet,
+            &columns,
+            &ValueInput::Column(PlanColId::new(42)),
+        );
+        assert_eq!(entries.len(), 4);
+        assert_eq!(sel, 3);
+        assert_eq!(
+            entries[3],
+            (PlanColId::new(42), String::from("Colonne inconnue (#42)"))
+        );
+
+        // Rebuilding after switching to a valid column drops the temporary error entry.
+        let (entries, sel) = InputPickerRow::build_column_entries(
+            &sheet,
+            &columns,
+            &ValueInput::Column(PlanColId::new(2)),
+        );
+        assert_eq!(entries.len(), 3);
+        assert_eq!(sel, 1);
     }
 }

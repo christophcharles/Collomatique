@@ -4,13 +4,15 @@
 //! Keeps all French labels, discrete Python API hints, summary formatting, and
 //! Collomatique-verified default builders decoupled from GTK4 widgets.
 
+use std::collections::BTreeMap;
+
 use chrono::Timelike;
-use collomatique_sheets::{ColId, Sheet};
+use collomatique_sheets::{HeaderLookupError, Sheet};
 
 use super::model::{
-    ActionCall, ActionKind, ActionStep, BaseType, ColumnRefMode, ConstantValue, EntityType,
-    FullNameSplitMode, FunctionCall, FunctionKind, ImportPlan, NamePart, ScalarType, Section, Step,
-    ValueInput, ValueType, VarInfo, VariableStep,
+    ActionCall, ActionKind, ActionStep, BaseType, ColumnRef, ColumnRefMode, ConstantValue,
+    EntityType, FullNameSplitMode, FunctionCall, FunctionKind, ImportPlan, LiveColumn, NamePart,
+    PlanColId, ScalarType, Section, Step, ValueInput, ValueType, VarInfo, VariableStep,
 };
 
 // ============================================================================
@@ -394,25 +396,65 @@ pub fn column_ref_mode_label(mode: ColumnRefMode) -> &'static str {
 // Formatting & concise one-line French summaries
 // ============================================================================
 
-/// Full column label for dropdown pickers (e.g. `"Col. 1 — Élèves"` or `"Col. 3"`).
-pub fn format_column_label(sheet: &Sheet, col_id: ColId) -> String {
-    match sheet.column_position(col_id) {
-        Some(pos) => match sheet.header(col_id) {
-            Some(header) => format!("Col. {} — {header}", pos + 1),
-            None => format!("Col. {}", pos + 1),
+/// Full column label for dropdown pickers (e.g. `"Col. 1 — Élèves"` or `"« Élèves » (introuvable)"`).
+pub fn format_plan_column_label(
+    sheet: &Sheet,
+    columns: &BTreeMap<PlanColId, LiveColumn>,
+    plan_col_id: PlanColId,
+) -> String {
+    match columns.get(&plan_col_id) {
+        Some(LiveColumn::Bound(col_id)) => match sheet.column_position(*col_id) {
+            Some(pos) => match sheet.header(*col_id) {
+                Some(header) => format!("Col. {} — {header}", pos + 1),
+                None => format!("Col. {}", pos + 1),
+            },
+            None => format!("Colonne absente (#{})", col_id.get() + 1),
         },
-        None => format!("Colonne supprimée (#{})", col_id.get() + 1),
+        Some(LiveColumn::Unresolved(ColumnRef::ByHeader(header))) => {
+            if matches!(
+                sheet.column_with_header(header),
+                Err(HeaderLookupError::Ambiguous { .. })
+            ) {
+                format!("« {header} » (ambiguë)")
+            } else {
+                format!("« {header} » (introuvable)")
+            }
+        }
+        Some(LiveColumn::Unresolved(ColumnRef::ByIndex(pos))) => {
+            format!("Col. {} (introuvable)", pos + 1)
+        }
+        None => format!("Colonne inconnue (#{})", plan_col_id.get()),
     }
 }
 
 /// Compact column label for one-line step summaries (e.g. `"col « Élèves »"`).
-pub fn format_column_short(sheet: &Sheet, col_id: ColId) -> String {
-    match sheet.column_position(col_id) {
-        Some(pos) => match sheet.header(col_id) {
-            Some(header) => format!("col « {header} »"),
-            None => format!("col #{}", pos + 1),
+pub fn format_plan_column_short(
+    sheet: &Sheet,
+    columns: &BTreeMap<PlanColId, LiveColumn>,
+    plan_col_id: PlanColId,
+) -> String {
+    match columns.get(&plan_col_id) {
+        Some(LiveColumn::Bound(col_id)) => match sheet.column_position(*col_id) {
+            Some(pos) => match sheet.header(*col_id) {
+                Some(header) => format!("col « {header} »"),
+                None => format!("col #{}", pos + 1),
+            },
+            None => format!("col #{} (absente)", col_id.get() + 1),
         },
-        None => format!("col #{} (?)", col_id.get() + 1),
+        Some(LiveColumn::Unresolved(ColumnRef::ByHeader(header))) => {
+            if matches!(
+                sheet.column_with_header(header),
+                Err(HeaderLookupError::Ambiguous { .. })
+            ) {
+                format!("col « {header} » (ambiguë)")
+            } else {
+                format!("col « {header} » (introuvable)")
+            }
+        }
+        Some(LiveColumn::Unresolved(ColumnRef::ByIndex(pos))) => {
+            format!("col #{} (introuvable)", pos + 1)
+        }
+        None => format!("col #{} (?)", plan_col_id.get()),
     }
 }
 
@@ -451,7 +493,9 @@ pub fn format_constant(constant: &ConstantValue) -> String {
 pub fn summarize_input(input: &ValueInput, plan: &ImportPlan, sheet: &Sheet) -> String {
     match input {
         ValueInput::Unset => String::from("(non défini)"),
-        ValueInput::Column(col_id) => format_column_short(sheet, *col_id),
+        ValueInput::Column(plan_col_id) => {
+            format_plan_column_short(sheet, plan.columns(), *plan_col_id)
+        }
         ValueInput::Variable(var_id) => match plan.find_variable(*var_id) {
             Some((_, _, var)) => match var.name.as_deref() {
                 Some(name) if !name.trim().is_empty() => name.trim().to_owned(),
@@ -750,14 +794,27 @@ pub fn summarize_step(step: &Step, plan: &ImportPlan, sheet: &Sheet) -> String {
 // Default factories (with verified Collomatique defaults)
 // ============================================================================
 
+/// Returns the [`PlanColId`] bound to the first real column of `sheet`, if any.
+pub fn first_sheet_plan_col_id(
+    sheet: &Sheet,
+    columns: &BTreeMap<PlanColId, LiveColumn>,
+) -> Option<PlanColId> {
+    sheet.column_ids().find_map(|col_id| {
+        columns.iter().find_map(|(plan_col_id, live)| match live {
+            LiveColumn::Bound(bound) if *bound == col_id => Some(*plan_col_id),
+            _ => None,
+        })
+    })
+}
+
 /// Default [`ValueInput`] for a parameter expecting `base_type` in `section`.
 ///
 /// - For Collomatique entities, pre-selects the most recently defined in-scope
 ///   variable of that entity type when one exists; otherwise returns
 ///   [`ValueInput::Unset`] (displayed as a dimmed hint in the picker).
-/// - For scalars in [`Section::PerRow`], pre-selects the first sheet column
-///   when the sheet has at least one column, or the scalar's default constant
-///   when the sheet has no columns.
+/// - For scalars in [`Section::PerRow`], pre-selects the first sheet column's
+///   [`PlanColId`] when the sheet has at least one bound column, or the
+///   scalar's default constant otherwise.
 /// - For scalars in [`Section::BeforeLoop`], pre-selects the scalar's default
 ///   constant (sheet columns are unavailable outside the row loop).
 pub fn default_input_for(
@@ -765,6 +822,7 @@ pub fn default_input_for(
     section: Section,
     available_vars: &[VarInfo],
     sheet: &Sheet,
+    columns: &BTreeMap<PlanColId, LiveColumn>,
 ) -> ValueInput {
     match base_type {
         BaseType::Entity(_) => {
@@ -779,7 +837,7 @@ pub fn default_input_for(
             }
         }
         BaseType::Scalar(scalar) => match section {
-            Section::PerRow => match sheet.column_ids().next() {
+            Section::PerRow => match first_sheet_plan_col_id(sheet, columns) {
                 Some(first_col) => ValueInput::Column(first_col),
                 None => ValueInput::Constant(ConstantValue::default_for(scalar)),
             },
@@ -796,6 +854,7 @@ pub fn resolve_unset_function_inputs(
     section: Section,
     available_vars: &[VarInfo],
     sheet: &Sheet,
+    columns: &BTreeMap<PlanColId, LiveColumn>,
 ) {
     let expected_types: Vec<BaseType> = call
         .inputs()
@@ -804,7 +863,7 @@ pub fn resolve_unset_function_inputs(
         .collect();
     for (slot, base_type) in call.inputs_mut().into_iter().zip(expected_types) {
         if slot.is_unset() {
-            *slot = default_input_for(base_type, section, available_vars, sheet);
+            *slot = default_input_for(base_type, section, available_vars, sheet, columns);
         }
     }
 }
@@ -817,6 +876,7 @@ pub fn resolve_unset_action_inputs(
     section: Section,
     available_vars: &[VarInfo],
     sheet: &Sheet,
+    columns: &BTreeMap<PlanColId, LiveColumn>,
 ) {
     let expected_types: Vec<BaseType> = call
         .inputs()
@@ -825,7 +885,7 @@ pub fn resolve_unset_action_inputs(
         .collect();
     for (slot, base_type) in call.inputs_mut().into_iter().zip(expected_types) {
         if slot.is_unset() {
-            *slot = default_input_for(base_type, section, available_vars, sheet);
+            *slot = default_input_for(base_type, section, available_vars, sheet, columns);
         }
     }
 }
@@ -838,8 +898,9 @@ pub fn default_function_call(
     section: Section,
     available_vars: &[VarInfo],
     sheet: &Sheet,
+    columns: &BTreeMap<PlanColId, LiveColumn>,
 ) -> FunctionCall {
-    let input_for = |bt: BaseType| default_input_for(bt, section, available_vars, sheet);
+    let input_for = |bt: BaseType| default_input_for(bt, section, available_vars, sheet, columns);
     let entity_input = |e: EntityType| input_for(BaseType::Entity(e));
     let scalar_input = |s: ScalarType| input_for(BaseType::Scalar(s));
 
@@ -956,11 +1017,14 @@ pub fn default_action_call(
     section: Section,
     available_vars: &[VarInfo],
     sheet: &Sheet,
+    columns: &BTreeMap<PlanColId, LiveColumn>,
 ) -> ActionCall {
-    let entity_input =
-        |e: EntityType| default_input_for(BaseType::Entity(e), section, available_vars, sheet);
-    let scalar_input =
-        |s: ScalarType| default_input_for(BaseType::Scalar(s), section, available_vars, sheet);
+    let entity_input = |e: EntityType| {
+        default_input_for(BaseType::Entity(e), section, available_vars, sheet, columns)
+    };
+    let scalar_input = |s: ScalarType| {
+        default_input_for(BaseType::Scalar(s), section, available_vars, sheet, columns)
+    };
 
     match kind {
         ActionKind::SetStudentEmail => ActionCall::SetStudentEmail {
@@ -1065,7 +1129,14 @@ mod tests {
     use crate::editor::import_assistant::model::VarId;
     use crate::editor::import_assistant::model::tests::{pronote_plan, pronote_sheet};
     use chrono::{NaiveDate, NaiveTime};
+    use collomatique_sheets::ColId;
     use collomatique_time::Weekday;
+
+    fn synced_columns(sheet: &Sheet) -> BTreeMap<PlanColId, LiveColumn> {
+        let mut plan = ImportPlan::new();
+        plan.sync_columns(sheet);
+        plan.columns().clone()
+    }
 
     #[test]
     fn all_16_base_types_x_2_shapes_badges_and_tooltips() {
@@ -1120,7 +1191,8 @@ mod tests {
             let kinds = FunctionKind::for_base_type(base);
             assert!(!kinds.is_empty());
             for kind in kinds {
-                let call = default_function_call(kind, base, Section::PerRow, &[], &sheet);
+                let call =
+                    default_function_call(kind, base, Section::PerRow, &[], &sheet, plan.columns());
                 assert_eq!(call.kind(), kind);
                 assert_eq!(call.return_base_type(), base);
                 assert!(!function_python_hint(&call).is_empty());
@@ -1143,7 +1215,8 @@ mod tests {
             assert!(!meta.description.is_empty());
             assert!(!meta.python_hint.is_empty());
 
-            let call = default_action_call(kind, Section::PerRow, &all_vars, &sheet);
+            let call =
+                default_action_call(kind, Section::PerRow, &all_vars, &sheet, plan.columns());
             assert_eq!(call.kind(), kind);
             assert_eq!(call.target_entity(), kind.target_entity());
 
@@ -1155,8 +1228,10 @@ mod tests {
     #[test]
     fn default_input_for_preselects_valid_inputs_across_sections_and_sheets() {
         let sheet = pronote_sheet();
+        let columns = synced_columns(&sheet);
         let empty_sheet = Sheet::new(Vec::new(), Vec::new()).unwrap();
-        let first_col = sheet.column_ids().next().unwrap();
+        let empty_columns = BTreeMap::new();
+        let first_col = first_sheet_plan_col_id(&sheet, &columns).unwrap();
 
         let vars = vec![
             VarInfo {
@@ -1182,6 +1257,7 @@ mod tests {
                 Section::PerRow,
                 &vars,
                 &sheet,
+                &columns,
             ),
             ValueInput::Variable(VarId::new(2))
         );
@@ -1191,6 +1267,7 @@ mod tests {
                 Section::BeforeLoop,
                 &vars,
                 &empty_sheet,
+                &empty_columns,
             ),
             ValueInput::Variable(VarId::new(2))
         );
@@ -1202,6 +1279,7 @@ mod tests {
                 Section::PerRow,
                 &vars,
                 &sheet,
+                &columns,
             ),
             ValueInput::Unset
         );
@@ -1209,7 +1287,13 @@ mod tests {
         // Scalar in PerRow with non-empty sheet -> first column.
         for scalar in ScalarType::ALL {
             assert_eq!(
-                default_input_for(BaseType::Scalar(scalar), Section::PerRow, &vars, &sheet),
+                default_input_for(
+                    BaseType::Scalar(scalar),
+                    Section::PerRow,
+                    &vars,
+                    &sheet,
+                    &columns,
+                ),
                 ValueInput::Column(first_col)
             );
             // Scalar in PerRow with empty sheet -> default constant.
@@ -1219,12 +1303,19 @@ mod tests {
                     Section::PerRow,
                     &vars,
                     &empty_sheet,
+                    &empty_columns,
                 ),
                 ValueInput::Constant(ConstantValue::default_for(scalar))
             );
             // Scalar in BeforeLoop (even with non-empty sheet) -> default constant.
             assert_eq!(
-                default_input_for(BaseType::Scalar(scalar), Section::BeforeLoop, &vars, &sheet),
+                default_input_for(
+                    BaseType::Scalar(scalar),
+                    Section::BeforeLoop,
+                    &vars,
+                    &sheet,
+                    &columns,
+                ),
                 ValueInput::Constant(ConstantValue::default_for(scalar))
             );
         }
@@ -1233,8 +1324,10 @@ mod tests {
     #[test]
     fn default_factories_prebind_most_recent_entity_and_keep_collomatique_defaults() {
         let sheet = pronote_sheet();
+        let columns = synced_columns(&sheet);
         let empty_sheet = Sheet::new(Vec::new(), Vec::new()).unwrap();
-        let first_col = sheet.column_ids().next().unwrap();
+        let empty_columns = BTreeMap::new();
+        let first_col = first_sheet_plan_col_id(&sheet, &columns).unwrap();
 
         let vars = vec![
             VarInfo {
@@ -1274,6 +1367,7 @@ mod tests {
                 Section::PerRow,
                 &vars,
                 &sheet,
+                &columns,
             ),
             ActionCall::AssignStudentToSubject {
                 student: ValueInput::Variable(VarId::new(3)),
@@ -1286,7 +1380,13 @@ mod tests {
         // SetStudentEmail prebinds student and preselects first column in PerRow,
         // or empty Text constant in BeforeLoop / empty sheet.
         assert_eq!(
-            default_action_call(ActionKind::SetStudentEmail, Section::PerRow, &vars, &sheet),
+            default_action_call(
+                ActionKind::SetStudentEmail,
+                Section::PerRow,
+                &vars,
+                &sheet,
+                &columns,
+            ),
             ActionCall::SetStudentEmail {
                 student: ValueInput::Variable(VarId::new(3)),
                 email: ValueInput::Column(first_col),
@@ -1298,6 +1398,7 @@ mod tests {
                 Section::BeforeLoop,
                 &vars,
                 &sheet,
+                &columns,
             ),
             ActionCall::SetStudentEmail {
                 student: ValueInput::Variable(VarId::new(3)),
@@ -1310,6 +1411,7 @@ mod tests {
                 Section::PerRow,
                 &vars,
                 &empty_sheet,
+                &empty_columns,
             ),
             ActionCall::SetStudentEmail {
                 student: ValueInput::Variable(VarId::new(3)),
@@ -1324,6 +1426,7 @@ mod tests {
                 Section::PerRow,
                 &vars,
                 &sheet,
+                &columns,
             ),
             ActionCall::AddIncompatTimeSlot {
                 incompat: ValueInput::Unset,
@@ -1338,6 +1441,7 @@ mod tests {
                 Section::BeforeLoop,
                 &vars,
                 &sheet,
+                &columns,
             ),
             ActionCall::AddIncompatTimeSlot {
                 incompat: ValueInput::Unset,
@@ -1355,6 +1459,7 @@ mod tests {
                 Section::PerRow,
                 &[],
                 &sheet,
+                &columns,
             ),
             FunctionCall::CreateGroupList {
                 name: ValueInput::Column(first_col),
@@ -1371,6 +1476,7 @@ mod tests {
                 Section::BeforeLoop,
                 &[],
                 &sheet,
+                &columns,
             ),
             FunctionCall::CreateSubject {
                 name: ValueInput::Constant(ConstantValue::Text(String::new())),
@@ -1384,6 +1490,7 @@ mod tests {
                 Section::PerRow,
                 &[],
                 &sheet,
+                &columns,
             ),
             FunctionCall::LookupPeriod {
                 rank: ValueInput::Constant(ConstantValue::Int(1)),
@@ -1396,6 +1503,7 @@ mod tests {
                 Section::PerRow,
                 &[],
                 &sheet,
+                &columns,
             ),
             FunctionCall::CreatePeriod {
                 week_count: ValueInput::Constant(ConstantValue::Int(10)),
@@ -1403,10 +1511,10 @@ mod tests {
         );
         // Every scalar input across all default function & action calls is never Unset.
         for section in [Section::BeforeLoop, Section::PerRow] {
-            for s in [&sheet, &empty_sheet] {
+            for (s, cols) in [(&sheet, &columns), (&empty_sheet, &empty_columns)] {
                 for base in BaseType::ALL {
                     for kind in FunctionKind::for_base_type(base) {
-                        let call = default_function_call(kind, base, section, &vars, s);
+                        let call = default_function_call(kind, base, section, &vars, s, cols);
                         for (val, expected) in call.inputs() {
                             if expected.base_type.is_scalar() {
                                 assert!(
@@ -1419,7 +1527,7 @@ mod tests {
                     }
                 }
                 for kind in ActionKind::ALL {
-                    let call = default_action_call(kind, section, &vars, s);
+                    let call = default_action_call(kind, section, &vars, s, cols);
                     for (val, expected) in call.inputs() {
                         if expected.base_type.is_scalar() {
                             assert!(
@@ -1437,8 +1545,9 @@ mod tests {
     #[test]
     fn resolve_unset_inputs_replaces_only_unset_slots_with_defaults() {
         let sheet = pronote_sheet();
-        let first_col = sheet.column_ids().next().unwrap();
-        let second_col = sheet.column_ids().nth(1).unwrap();
+        let columns = synced_columns(&sheet);
+        let first_col = PlanColId::new(1);
+        let second_col = PlanColId::new(2);
         let vars = vec![VarInfo {
             id: VarId::new(10),
             name: String::from("matiere"),
@@ -1458,7 +1567,7 @@ mod tests {
             default_extra_info: String::from("B12"),
             default_cost: 5,
         };
-        resolve_unset_function_inputs(&mut fn_call, Section::PerRow, &vars, &sheet);
+        resolve_unset_function_inputs(&mut fn_call, Section::PerRow, &vars, &sheet, &columns);
         assert_eq!(
             fn_call,
             FunctionCall::CreateSlot {
@@ -1477,7 +1586,7 @@ mod tests {
             student: ValueInput::Unset,
             email: ValueInput::Unset,
         };
-        resolve_unset_action_inputs(&mut act_call, Section::BeforeLoop, &vars, &sheet);
+        resolve_unset_action_inputs(&mut act_call, Section::BeforeLoop, &vars, &sheet, &columns);
         assert_eq!(
             act_call,
             ActionCall::SetStudentEmail {
@@ -1490,7 +1599,7 @@ mod tests {
             subject: ValueInput::Unset,
             duration: ValueInput::Constant(ConstantValue::Duration(90)),
         };
-        resolve_unset_action_inputs(&mut act_keep, Section::PerRow, &vars, &sheet);
+        resolve_unset_action_inputs(&mut act_keep, Section::PerRow, &vars, &sheet, &columns);
         assert_eq!(
             act_keep,
             ActionCall::SetSubjectDuration {
@@ -1519,15 +1628,92 @@ mod tests {
             "Par numéro de colonne"
         );
 
-        let sheet = pronote_sheet();
+        let sheet = Sheet::new(
+            vec![
+                (ColId::new(0), Some("Élèves".into())),
+                (ColId::new(1), None),
+                (ColId::new(2), Some("Option".into())),
+                (ColId::new(3), Some("Option".into())),
+            ],
+            Vec::new(),
+        )
+        .unwrap();
+        let columns = BTreeMap::from([
+            (PlanColId::new(1), LiveColumn::Bound(ColId::new(0))),
+            (PlanColId::new(2), LiveColumn::Bound(ColId::new(1))),
+            (PlanColId::new(3), LiveColumn::Bound(ColId::new(99))),
+            (
+                PlanColId::new(4),
+                LiveColumn::Unresolved(ColumnRef::ByHeader(String::from("Classe"))),
+            ),
+            (
+                PlanColId::new(5),
+                LiveColumn::Unresolved(ColumnRef::ByHeader(String::from("Option"))),
+            ),
+            (
+                PlanColId::new(6),
+                LiveColumn::Unresolved(ColumnRef::ByIndex(5)),
+            ),
+        ]);
+
+        // Dropdown labels
         assert_eq!(
-            format_column_label(&sheet, ColId::new(0)),
+            format_plan_column_label(&sheet, &columns, PlanColId::new(1)),
             "Col. 1 — Élèves"
         );
-        assert_eq!(format_column_short(&sheet, ColId::new(0)), "col « Élèves »");
         assert_eq!(
-            format_column_label(&sheet, ColId::new(99)),
-            "Colonne supprimée (#100)"
+            format_plan_column_label(&sheet, &columns, PlanColId::new(2)),
+            "Col. 2"
+        );
+        assert_eq!(
+            format_plan_column_label(&sheet, &columns, PlanColId::new(3)),
+            "Colonne absente (#100)"
+        );
+        assert_eq!(
+            format_plan_column_label(&sheet, &columns, PlanColId::new(4)),
+            "« Classe » (introuvable)"
+        );
+        assert_eq!(
+            format_plan_column_label(&sheet, &columns, PlanColId::new(5)),
+            "« Option » (ambiguë)"
+        );
+        assert_eq!(
+            format_plan_column_label(&sheet, &columns, PlanColId::new(6)),
+            "Col. 6 (introuvable)"
+        );
+        assert_eq!(
+            format_plan_column_label(&sheet, &columns, PlanColId::new(77)),
+            "Colonne inconnue (#77)"
+        );
+
+        // Short summary labels
+        assert_eq!(
+            format_plan_column_short(&sheet, &columns, PlanColId::new(1)),
+            "col « Élèves »"
+        );
+        assert_eq!(
+            format_plan_column_short(&sheet, &columns, PlanColId::new(2)),
+            "col #2"
+        );
+        assert_eq!(
+            format_plan_column_short(&sheet, &columns, PlanColId::new(3)),
+            "col #100 (absente)"
+        );
+        assert_eq!(
+            format_plan_column_short(&sheet, &columns, PlanColId::new(4)),
+            "col « Classe » (introuvable)"
+        );
+        assert_eq!(
+            format_plan_column_short(&sheet, &columns, PlanColId::new(5)),
+            "col « Option » (ambiguë)"
+        );
+        assert_eq!(
+            format_plan_column_short(&sheet, &columns, PlanColId::new(6)),
+            "col #6 (introuvable)"
+        );
+        assert_eq!(
+            format_plan_column_short(&sheet, &columns, PlanColId::new(77)),
+            "col #77 (?)"
         );
 
         assert_eq!(

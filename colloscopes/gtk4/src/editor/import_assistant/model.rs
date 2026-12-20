@@ -209,6 +209,40 @@ impl VarId {
     }
 }
 
+/// Stable internal identifier of a column referenced by an [`ImportPlan`],
+/// monotonically allocated from 1.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct PlanColId(u64);
+
+impl PlanColId {
+    #[allow(dead_code)]
+    pub const fn new(id: u64) -> Self {
+        PlanColId(id)
+    }
+
+    pub const fn get(self) -> u64 {
+        self.0
+    }
+}
+
+/// Portable column reference used for serialized plans and unresolved bindings.
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+pub enum ColumnRef {
+    /// Column referenced by its header text (e.g. `row["Élèves"]`).
+    ByHeader(String),
+    /// Column referenced by its 0-based position in the sheet (matching `row[pos]`).
+    ByIndex(usize),
+}
+
+/// Live binding of a [`PlanColId`] against the currently open [`Sheet`].
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+pub enum LiveColumn {
+    /// Bound to a physical column of the open [`Sheet`].
+    Bound(ColId),
+    /// Expected by a reloaded model but not uniquely found in the current [`Sheet`].
+    Unresolved(ColumnRef),
+}
+
 /// Execution section of an [`ImportPlan`].
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum Section {
@@ -279,7 +313,7 @@ impl ConstantValue {
 pub enum ValueInput {
     #[default]
     Unset,
-    Column(ColId),
+    Column(PlanColId),
     Variable(VarId),
     Constant(ConstantValue),
 }
@@ -290,7 +324,7 @@ impl ValueInput {
         matches!(self, ValueInput::Unset)
     }
 
-    pub fn as_column(&self) -> Option<ColId> {
+    pub fn as_column(&self) -> Option<PlanColId> {
         match self {
             ValueInput::Column(col_id) => Some(*col_id),
             _ => None,
@@ -1450,7 +1484,9 @@ pub struct ImportPlan {
     pub transaction_label: String,
     pub before_loop: Vec<Step>,
     pub per_row: Vec<Step>,
+    columns: BTreeMap<PlanColId, LiveColumn>,
     next_var_id: u64,
+    next_col_id: u64,
 }
 
 impl Default for ImportPlan {
@@ -1466,7 +1502,9 @@ impl ImportPlan {
             transaction_label: String::from("Importation"),
             before_loop: Vec::new(),
             per_row: Vec::new(),
+            columns: BTreeMap::new(),
             next_var_id: 1,
+            next_col_id: 1,
         }
     }
 
@@ -1475,6 +1513,164 @@ impl ImportPlan {
         let id = VarId(self.next_var_id);
         self.next_var_id += 1;
         id
+    }
+
+    /// Allocates a fresh monotonically increasing [`PlanColId`] starting at 1.
+    pub fn alloc_col_id(&mut self) -> PlanColId {
+        let id = PlanColId(self.next_col_id);
+        self.next_col_id += 1;
+        id
+    }
+
+    /// Returns the live column binding table (`PlanColId -> LiveColumn`).
+    pub fn columns(&self) -> &BTreeMap<PlanColId, LiveColumn> {
+        &self.columns
+    }
+
+    /// Looks up the [`LiveColumn`] binding for `id`.
+    #[allow(dead_code)]
+    pub fn live_column(&self, id: PlanColId) -> Option<&LiveColumn> {
+        self.columns.get(&id)
+    }
+
+    /// Finds an existing [`PlanColId`] bound to `col_id`, choosing the lowest
+    /// [`PlanColId`] deterministically if multiple entries bind the same column.
+    pub fn plan_col_id_for_sheet_col(&self, col_id: ColId) -> Option<PlanColId> {
+        self.columns
+            .iter()
+            .find_map(|(plan_col_id, live)| match live {
+                LiveColumn::Bound(bound) if *bound == col_id => Some(*plan_col_id),
+                _ => None,
+            })
+    }
+
+    /// Returns the existing [`PlanColId`] bound to `col_id`, or allocates a new
+    /// one bound to `col_id`.
+    pub fn ensure_sheet_col(&mut self, col_id: ColId) -> PlanColId {
+        if let Some(existing) = self.plan_col_id_for_sheet_col(col_id) {
+            return existing;
+        }
+        let id = self.alloc_col_id();
+        self.columns.insert(id, LiveColumn::Bound(col_id));
+        id
+    }
+
+    /// Synchronizes the live column table against `sheet`:
+    ///
+    /// 1. Re-attempts resolution of every [`LiveColumn::Unresolved`] entry
+    ///    against `sheet`, promoting it to [`LiveColumn::Bound`] when uniquely
+    ///    matched.
+    /// 2. Ensures every column currently present in `sheet` has a bound
+    ///    [`PlanColId`].
+    ///
+    /// Existing entries (including bound columns currently absent from `sheet`
+    /// or still-unresolved entries) are intentionally kept during editing so
+    /// round-trips across Panel 1 ↔ Panel 2 never lose bindings.
+    pub fn sync_columns(&mut self, sheet: &Sheet) {
+        for live in self.columns.values_mut() {
+            let resolved = match live {
+                LiveColumn::Unresolved(ColumnRef::ByHeader(header)) => {
+                    sheet.column_with_header(header).ok()
+                }
+                LiveColumn::Unresolved(ColumnRef::ByIndex(pos)) => sheet.column_id_at(*pos),
+                LiveColumn::Bound(_) => None,
+            };
+            if let Some(col_id) = resolved {
+                *live = LiveColumn::Bound(col_id);
+            }
+        }
+        for col_id in sheet.column_ids() {
+            self.ensure_sheet_col(col_id);
+        }
+    }
+
+    /// Replaces the live column table by binding each serialized
+    /// `(PlanColId, ColumnRef)` pair against `sheet` (`Bound` when uniquely
+    /// matched, `Unresolved` otherwise), advancing `next_col_id` past all seen
+    /// identifiers, and then syncing all remaining columns of `sheet`.
+    #[allow(dead_code)]
+    pub fn bind_serialized_columns(
+        &mut self,
+        serialized: BTreeMap<PlanColId, ColumnRef>,
+        sheet: &Sheet,
+    ) {
+        self.columns.clear();
+        for plan_col_id in self.referenced_col_ids() {
+            if plan_col_id.get() >= self.next_col_id {
+                self.next_col_id = plan_col_id.get() + 1;
+            }
+        }
+        for (plan_col_id, col_ref) in serialized {
+            if plan_col_id.get() >= self.next_col_id {
+                self.next_col_id = plan_col_id.get() + 1;
+            }
+            let live = match &col_ref {
+                ColumnRef::ByHeader(header) => match sheet.column_with_header(header) {
+                    Ok(col_id) => LiveColumn::Bound(col_id),
+                    Err(_) => LiveColumn::Unresolved(col_ref),
+                },
+                ColumnRef::ByIndex(pos) => match sheet.column_id_at(*pos) {
+                    Some(col_id) => LiveColumn::Bound(col_id),
+                    None => LiveColumn::Unresolved(col_ref),
+                },
+            };
+            self.columns.insert(plan_col_id, live);
+        }
+        self.sync_columns(sheet);
+    }
+
+    /// Collects all [`PlanColId`]s actually referenced anywhere in `before_loop`
+    /// or `per_row`.
+    #[allow(dead_code)]
+    pub fn referenced_col_ids(&self) -> BTreeSet<PlanColId> {
+        let mut ids = BTreeSet::new();
+        for section in [Section::BeforeLoop, Section::PerRow] {
+            for step in self.section(section) {
+                for (input, _) in step.inputs() {
+                    if let ValueInput::Column(plan_col_id) = input {
+                        ids.insert(*plan_col_id);
+                    }
+                }
+            }
+        }
+        ids
+    }
+
+    /// Resolves `plan_col_id` to a physical [`ColId`] currently present in `sheet`.
+    pub fn resolve_col_for_sheet(&self, plan_col_id: PlanColId, sheet: &Sheet) -> Option<ColId> {
+        match self.columns.get(&plan_col_id)? {
+            LiveColumn::Bound(col_id) if sheet.column_position(*col_id).is_some() => Some(*col_id),
+            _ => None,
+        }
+    }
+
+    /// Exports portable [`ColumnRef`] entries for ONLY the [`PlanColId`]s
+    /// actually referenced by this plan, using `sheet` and `self.column_ref_mode`.
+    ///
+    /// Returns `None` if any referenced column is unbound, absent from `sheet`,
+    /// or (in [`ColumnRefMode::ByHeader`]) lacks a unique header. Guaranteed to
+    /// return `Some` for any validated plan.
+    #[allow(dead_code)]
+    pub fn export_columns(&self, sheet: &Sheet) -> Option<BTreeMap<PlanColId, ColumnRef>> {
+        let mut exported = BTreeMap::new();
+        for plan_col_id in self.referenced_col_ids() {
+            let col_id = self.resolve_col_for_sheet(plan_col_id, sheet)?;
+            let col_ref = match self.column_ref_mode {
+                ColumnRefMode::ByHeader => {
+                    let header = sheet.header(col_id)?;
+                    if sheet.column_with_header(header).ok()? != col_id {
+                        return None;
+                    }
+                    ColumnRef::ByHeader(header.to_owned())
+                }
+                ColumnRefMode::ByIndex => {
+                    let pos = sheet.column_position(col_id)?;
+                    ColumnRef::ByIndex(pos)
+                }
+            };
+            exported.insert(plan_col_id, col_ref);
+        }
+        Some(exported)
     }
 
     pub fn section(&self, section: Section) -> &[Step] {
@@ -1495,17 +1691,24 @@ impl ImportPlan {
         !self.before_loop.is_empty() || !self.per_row.is_empty()
     }
 
-    fn record_var_id(&mut self, step: &Step) {
+    fn record_step_ids(&mut self, step: &Step) {
         if let Step::Variable(var) = step
             && var.id.get() >= self.next_var_id
         {
             self.next_var_id = var.id.get() + 1;
         }
+        for (input, _) in step.inputs() {
+            if let ValueInput::Column(plan_col_id) = input
+                && plan_col_id.get() >= self.next_col_id
+            {
+                self.next_col_id = plan_col_id.get() + 1;
+            }
+        }
     }
 
     /// Appends a step to `section` and returns its index.
     pub fn push_step(&mut self, section: Section, step: Step) -> usize {
-        self.record_var_id(&step);
+        self.record_step_ids(&step);
         let steps = self.section_mut(section);
         let idx = steps.len();
         steps.push(step);
@@ -1514,7 +1717,7 @@ impl ImportPlan {
 
     /// Replaces the step at `(section, index)`. Returns `false` if out of bounds.
     pub fn update_step(&mut self, section: Section, index: usize, step: Step) -> bool {
-        self.record_var_id(&step);
+        self.record_step_ids(&step);
         let steps = self.section_mut(section);
         if let Some(slot) = steps.get_mut(index) {
             *slot = step;
@@ -1837,7 +2040,7 @@ impl ImportPlan {
                     message: format!("Le champ « {label} » n'est pas renseigné."),
                 });
             }
-            ValueInput::Column(col_id) => {
+            ValueInput::Column(plan_col_id) => {
                 if section == Section::BeforeLoop {
                     diagnostics.push(PlanDiagnostic {
                         location: loc,
@@ -1857,45 +2060,89 @@ impl ImportPlan {
                         ),
                     });
                 }
-                match sheet.column_position(*col_id) {
+                match self.columns.get(plan_col_id) {
+                    Some(LiveColumn::Bound(col_id)) => match sheet.column_position(*col_id) {
+                        None => {
+                            diagnostics.push(PlanDiagnostic {
+                                location: loc,
+                                severity: DiagnosticSeverity::Error,
+                                message: format!(
+                                    "La colonne n° {} référencée par « {label} » n'existe plus dans le tableau.",
+                                    col_id.get() + 1
+                                ),
+                            });
+                        }
+                        Some(pos) => {
+                            if self.column_ref_mode == ColumnRefMode::ByHeader {
+                                match sheet.header(*col_id) {
+                                    None => {
+                                        diagnostics.push(PlanDiagnostic {
+                                            location: loc,
+                                            severity: DiagnosticSeverity::Error,
+                                            message: format!(
+                                                "La colonne n° {} référencée par « {label} » n'a pas d'en-tête ; activez les en-têtes ou passez en référence par numéro de colonne.",
+                                                pos + 1
+                                            ),
+                                        });
+                                    }
+                                    Some(header) => {
+                                        if let Err(HeaderLookupError::Ambiguous { count, .. }) =
+                                            sheet.column_with_header(header)
+                                        {
+                                            diagnostics.push(PlanDiagnostic {
+                                                location: loc,
+                                                severity: DiagnosticSeverity::Error,
+                                                message: format!(
+                                                    "L'en-tête « {header} » référencé par « {label} » apparaît {count} fois ; passez en référence par numéro de colonne."
+                                                ),
+                                            });
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    },
+                    Some(LiveColumn::Unresolved(ColumnRef::ByHeader(header))) => {
+                        match sheet.column_with_header(header) {
+                            Err(HeaderLookupError::Ambiguous { count, .. }) => {
+                                diagnostics.push(PlanDiagnostic {
+                                    location: loc,
+                                    severity: DiagnosticSeverity::Error,
+                                    message: format!(
+                                        "L'en-tête « {header} » référencé par « {label} » est ambigu ({count} colonnes portent ce nom)."
+                                    ),
+                                });
+                            }
+                            Err(HeaderLookupError::NotFound(_)) | Ok(_) => {
+                                diagnostics.push(PlanDiagnostic {
+                                    location: loc,
+                                    severity: DiagnosticSeverity::Error,
+                                    message: format!(
+                                        "La colonne « {header} » référencée par « {label} » est introuvable dans ce fichier."
+                                    ),
+                                });
+                            }
+                        }
+                    }
+                    Some(LiveColumn::Unresolved(ColumnRef::ByIndex(pos))) => {
+                        diagnostics.push(PlanDiagnostic {
+                            location: loc,
+                            severity: DiagnosticSeverity::Error,
+                            message: format!(
+                                "La colonne n° {} référencée par « {label} » est introuvable dans ce fichier.",
+                                pos + 1
+                            ),
+                        });
+                    }
                     None => {
                         diagnostics.push(PlanDiagnostic {
                             location: loc,
                             severity: DiagnosticSeverity::Error,
                             message: format!(
-                                "La colonne n° {} référencée par « {label} » n'existe plus dans le tableau.",
-                                col_id.get() + 1
+                                "La colonne référencée (#{}) par « {label} » est introuvable.",
+                                plan_col_id.get()
                             ),
                         });
-                    }
-                    Some(pos) => {
-                        if self.column_ref_mode == ColumnRefMode::ByHeader {
-                            match sheet.header(*col_id) {
-                                None => {
-                                    diagnostics.push(PlanDiagnostic {
-                                        location: loc,
-                                        severity: DiagnosticSeverity::Error,
-                                        message: format!(
-                                            "La colonne n° {} référencée par « {label} » n'a pas d'en-tête ; activez les en-têtes ou passez en référence par numéro de colonne.",
-                                            pos + 1
-                                        ),
-                                    });
-                                }
-                                Some(header) => {
-                                    if let Err(HeaderLookupError::Ambiguous { count, .. }) =
-                                        sheet.column_with_header(header)
-                                    {
-                                        diagnostics.push(PlanDiagnostic {
-                                            location: loc,
-                                            severity: DiagnosticSeverity::Error,
-                                            message: format!(
-                                                "L'en-tête « {header} » référencé par « {label} » apparaît {count} fois ; passez en référence par numéro de colonne."
-                                            ),
-                                        });
-                                    }
-                                }
-                            }
-                        }
                     }
                 }
             }
@@ -2367,6 +2614,11 @@ pub(crate) mod tests {
     pub(crate) fn pronote_plan() -> ImportPlan {
         let mut plan = ImportPlan::new();
         plan.transaction_label = String::from("Import Pronote");
+        let c0 = plan.ensure_sheet_col(ColId::new(0));
+        let c1 = plan.ensure_sheet_col(ColId::new(1));
+        let c2 = plan.ensure_sheet_col(ColId::new(2));
+        let c3 = plan.ensure_sheet_col(ColId::new(3));
+        let c4 = plan.ensure_sheet_col(ColId::new(4));
 
         // BeforeLoop: ensure at least one period exists, then fetch all periods.
         let p1_id = plan.alloc_var_id();
@@ -2409,7 +2661,7 @@ pub(crate) mod tests {
                 name: Some(String::from("prenom")),
                 base_type: BaseType::Scalar(ScalarType::Text),
                 fallbacks: vec![FunctionCall::SplitFullName {
-                    input: ValueInput::Column(ColId::new(0)),
+                    input: ValueInput::Column(c0),
                     part: NamePart::Firstname,
                     mode: FullNameSplitMode::UppercasePrefixSurname,
                     separator: String::from(","),
@@ -2425,7 +2677,7 @@ pub(crate) mod tests {
                 name: Some(String::from("nom")),
                 base_type: BaseType::Scalar(ScalarType::Text),
                 fallbacks: vec![FunctionCall::SplitFullName {
-                    input: ValueInput::Column(ColId::new(0)),
+                    input: ValueInput::Column(c0),
                     part: NamePart::Surname,
                     mode: FullNameSplitMode::UppercasePrefixSurname,
                     separator: String::from(","),
@@ -2464,10 +2716,10 @@ pub(crate) mod tests {
                 fallbacks: vec![FunctionCall::CombineToList {
                     base_type: BaseType::Scalar(ScalarType::Text),
                     items: vec![
-                        ValueInput::Column(ColId::new(1)),
-                        ValueInput::Column(ColId::new(2)),
-                        ValueInput::Column(ColId::new(3)),
-                        ValueInput::Column(ColId::new(4)),
+                        ValueInput::Column(c1),
+                        ValueInput::Column(c2),
+                        ValueInput::Column(c3),
+                        ValueInput::Column(c4),
                     ],
                 }],
             }),
@@ -2604,6 +2856,8 @@ pub(crate) mod tests {
     #[test]
     fn combine_to_list_does_not_trigger_cartesian_product() {
         let mut plan = ImportPlan::new();
+        let c1 = plan.ensure_sheet_col(ColId::new(1));
+        let c2 = plan.ensure_sheet_col(ColId::new(2));
         let list_a = plan.alloc_var_id();
         plan.push_step(
             Section::PerRow,
@@ -2612,7 +2866,7 @@ pub(crate) mod tests {
                 name: Some(String::from("a")),
                 base_type: BaseType::Scalar(ScalarType::Text),
                 fallbacks: vec![FunctionCall::SplitText {
-                    input: ValueInput::Column(ColId::new(1)),
+                    input: ValueInput::Column(c1),
                     separator: String::from(","),
                     trim: true,
                 }],
@@ -2625,10 +2879,7 @@ pub(crate) mod tests {
             base_type: BaseType::Scalar(ScalarType::Text),
             fallbacks: vec![FunctionCall::CombineToList {
                 base_type: BaseType::Scalar(ScalarType::Text),
-                items: vec![
-                    ValueInput::Variable(list_a),
-                    ValueInput::Column(ColId::new(2)),
-                ],
+                items: vec![ValueInput::Variable(list_a), ValueInput::Column(c2)],
             }],
         });
         plan.push_step(Section::PerRow, combined_step.clone());
@@ -2691,6 +2942,8 @@ pub(crate) mod tests {
         .unwrap();
 
         let mut plan = ImportPlan::new();
+        let c0 = plan.ensure_sheet_col(ColId::new(0));
+        let c2 = plan.ensure_sheet_col(ColId::new(2));
         let v1 = plan.alloc_var_id();
         plan.push_step(
             Section::PerRow,
@@ -2700,7 +2953,7 @@ pub(crate) mod tests {
                 base_type: BaseType::Scalar(ScalarType::Text),
                 fallbacks: vec![FunctionCall::Value {
                     base_type: BaseType::Scalar(ScalarType::Text),
-                    input: ValueInput::Column(ColId::new(0)),
+                    input: ValueInput::Column(c0),
                 }],
             }),
         );
@@ -2713,7 +2966,7 @@ pub(crate) mod tests {
                 base_type: BaseType::Scalar(ScalarType::Text),
                 fallbacks: vec![FunctionCall::Value {
                     base_type: BaseType::Scalar(ScalarType::Text),
-                    input: ValueInput::Column(ColId::new(2)),
+                    input: ValueInput::Column(c2),
                 }],
             }),
         );
@@ -2739,7 +2992,7 @@ pub(crate) mod tests {
                 base_type: BaseType::Scalar(ScalarType::Text),
                 fallbacks: vec![FunctionCall::Value {
                     base_type: BaseType::Scalar(ScalarType::Text),
-                    input: ValueInput::Column(ColId::new(0)),
+                    input: ValueInput::Column(c0),
                 }],
             }),
         );
@@ -2901,6 +3154,7 @@ pub(crate) mod tests {
     fn validation_catches_translate_and_empty_name_and_duplicates() {
         let sheet = pronote_sheet();
         let mut plan = ImportPlan::new();
+        let c0 = plan.ensure_sheet_col(ColId::new(0));
 
         let v1 = plan.alloc_var_id();
         plan.push_step(
@@ -2911,7 +3165,7 @@ pub(crate) mod tests {
                 base_type: BaseType::Scalar(ScalarType::Int),
                 fallbacks: vec![FunctionCall::Translate {
                     output_type: ScalarType::Int,
-                    input: ValueInput::Column(ColId::new(0)),
+                    input: ValueInput::Column(c0),
                     entries: vec![
                         (String::from("A"), ConstantValue::Int(1)),
                         (String::from("a"), ConstantValue::Text(String::from("bad"))),
@@ -2956,6 +3210,7 @@ pub(crate) mod tests {
     fn validation_catches_self_reference_deleted_var_and_entity_from_column() {
         let sheet = pronote_sheet();
         let mut plan = ImportPlan::new();
+        let c0 = plan.ensure_sheet_col(ColId::new(0));
 
         let v1 = plan.alloc_var_id();
         plan.push_step(
@@ -2980,7 +3235,7 @@ pub(crate) mod tests {
                 base_type: BaseType::Entity(EntityType::Student),
                 fallbacks: vec![FunctionCall::Value {
                     base_type: BaseType::Entity(EntityType::Student),
-                    input: ValueInput::Column(ColId::new(0)),
+                    input: ValueInput::Column(c0),
                 }],
             }),
         );
@@ -3013,13 +3268,16 @@ pub(crate) mod tests {
     fn function_and_action_inputs_mut_match_inputs_order() {
         use super::super::catalog::{default_action_call, default_function_call};
         let sheet = pronote_sheet();
+        let mut plan = ImportPlan::new();
+        plan.sync_columns(&sheet);
 
         for kind in FunctionKind::ALL {
             let base = BaseType::ALL
                 .into_iter()
                 .find(|bt| FunctionKind::for_base_type(*bt).contains(&kind))
                 .expect("every FunctionKind belongs to at least one BaseType");
-            let mut call = default_function_call(kind, base, Section::PerRow, &[], &sheet);
+            let mut call =
+                default_function_call(kind, base, Section::PerRow, &[], &sheet, plan.columns());
             let expected_len = call.inputs().len();
             assert_eq!(
                 call.inputs_mut().len(),
@@ -3042,7 +3300,7 @@ pub(crate) mod tests {
         }
 
         for kind in ActionKind::ALL {
-            let mut call = default_action_call(kind, Section::PerRow, &[], &sheet);
+            let mut call = default_action_call(kind, Section::PerRow, &[], &sheet, plan.columns());
             let expected_len = call.inputs().len();
             assert_eq!(
                 call.inputs_mut().len(),
@@ -3155,6 +3413,8 @@ pub(crate) mod tests {
         ];
 
         let sheet = pronote_sheet();
+        let mut plan = ImportPlan::new();
+        plan.sync_columns(&sheet);
         let mut side_effect_count = 0usize;
         for kind in FunctionKind::ALL {
             let expected = expected_side_effects.contains(&kind);
@@ -3171,7 +3431,8 @@ pub(crate) mod tests {
                 .into_iter()
                 .find(|bt| FunctionKind::for_base_type(*bt).contains(&kind))
                 .expect("every FunctionKind belongs to at least one BaseType");
-            let call = default_function_call(kind, base, Section::PerRow, &[], &sheet);
+            let call =
+                default_function_call(kind, base, Section::PerRow, &[], &sheet, plan.columns());
             assert_eq!(call.has_side_effect(), expected);
         }
         assert_eq!(side_effect_count, 8);
@@ -3260,6 +3521,7 @@ pub(crate) mod tests {
             }),
         );
         let anon_row_subj = plan.alloc_var_id();
+        let c1 = plan.ensure_sheet_col(ColId::new(1));
         plan.push_step(
             Section::PerRow,
             Step::Variable(VariableStep {
@@ -3267,7 +3529,7 @@ pub(crate) mod tests {
                 name: None,
                 base_type: BaseType::Entity(EntityType::Subject),
                 fallbacks: vec![FunctionCall::CreateSubject {
-                    name: ValueInput::Column(ColId::new(1)),
+                    name: ValueInput::Column(c1),
                     with_interrogation: true,
                 }],
             }),
@@ -3362,5 +3624,265 @@ pub(crate) mod tests {
                 .any(|d| d.severity == DiagnosticSeverity::Error && d.message.contains("négatif")),
             "expected domain constraint error: {diags:#?}"
         );
+    }
+
+    #[test]
+    fn plan_col_id_allocation_sync_and_export_only_referenced() {
+        let sheet = pronote_sheet();
+        let mut plan = ImportPlan::new();
+        plan.sync_columns(&sheet);
+
+        // All 5 columns of pronote_sheet got deterministic PlanColIds 1..=5.
+        assert_eq!(plan.columns().len(), 5);
+        for i in 0..5u32 {
+            let plan_col = plan
+                .plan_col_id_for_sheet_col(ColId::new(i))
+                .expect("every sheet column must be bound");
+            assert_eq!(plan_col, PlanColId::new((i as u64) + 1));
+            assert_eq!(
+                plan.live_column(plan_col),
+                Some(&LiveColumn::Bound(ColId::new(i)))
+            );
+            assert_eq!(
+                plan.resolve_col_for_sheet(plan_col, &sheet),
+                Some(ColId::new(i))
+            );
+        }
+
+        // Re-syncing is idempotent and does not allocate duplicates.
+        plan.sync_columns(&sheet);
+        assert_eq!(plan.columns().len(), 5);
+        assert_eq!(plan.ensure_sheet_col(ColId::new(2)), PlanColId::new(3));
+
+        // Reference only col 0 ("Élèves") and col 3 ("Option 3").
+        let c0 = plan.ensure_sheet_col(ColId::new(0));
+        let c3 = plan.ensure_sheet_col(ColId::new(3));
+        let v1 = plan.alloc_var_id();
+        plan.push_step(
+            Section::PerRow,
+            Step::Variable(VariableStep {
+                id: v1,
+                name: Some(String::from("a")),
+                base_type: BaseType::Scalar(ScalarType::Text),
+                fallbacks: vec![FunctionCall::Value {
+                    base_type: BaseType::Scalar(ScalarType::Text),
+                    input: ValueInput::Column(c0),
+                }],
+            }),
+        );
+        let v2 = plan.alloc_var_id();
+        plan.push_step(
+            Section::PerRow,
+            Step::Variable(VariableStep {
+                id: v2,
+                name: Some(String::from("b")),
+                base_type: BaseType::Scalar(ScalarType::Text),
+                fallbacks: vec![FunctionCall::Value {
+                    base_type: BaseType::Scalar(ScalarType::Text),
+                    input: ValueInput::Column(c3),
+                }],
+            }),
+        );
+
+        assert_eq!(
+            plan.referenced_col_ids(),
+            BTreeSet::from([c0, c3]),
+            "only referenced columns should be reported"
+        );
+
+        // Export in ByHeader mode contains ONLY referenced columns as ByHeader.
+        plan.column_ref_mode = ColumnRefMode::ByHeader;
+        let exported_header = plan.export_columns(&sheet).expect("valid ByHeader export");
+        assert_eq!(
+            exported_header,
+            BTreeMap::from([
+                (c0, ColumnRef::ByHeader(String::from("Élèves"))),
+                (c3, ColumnRef::ByHeader(String::from("Option 3"))),
+            ])
+        );
+
+        // Export in ByIndex mode contains ONLY referenced columns as 0-based positions.
+        plan.column_ref_mode = ColumnRefMode::ByIndex;
+        let exported_index = plan.export_columns(&sheet).expect("valid ByIndex export");
+        assert_eq!(
+            exported_index,
+            BTreeMap::from([(c0, ColumnRef::ByIndex(0)), (c3, ColumnRef::ByIndex(3))])
+        );
+    }
+
+    #[test]
+    fn bind_serialized_columns_unresolved_validation_and_reresolution() {
+        let mut plan = ImportPlan::new();
+        let p_missing_hdr = PlanColId::new(10);
+        let p_ambig_hdr = PlanColId::new(20);
+        let p_oob_idx = PlanColId::new(30);
+        let p_ok_hdr = PlanColId::new(40);
+        let p_unknown = PlanColId::new(99);
+
+        let add_var = |plan: &mut ImportPlan, name: &str, col: PlanColId| {
+            let id = plan.alloc_var_id();
+            plan.push_step(
+                Section::PerRow,
+                Step::Variable(VariableStep {
+                    id,
+                    name: Some(String::from(name)),
+                    base_type: BaseType::Scalar(ScalarType::Text),
+                    fallbacks: vec![FunctionCall::Value {
+                        base_type: BaseType::Scalar(ScalarType::Text),
+                        input: ValueInput::Column(col),
+                    }],
+                }),
+            );
+        };
+        add_var(&mut plan, "v_missing", p_missing_hdr);
+        add_var(&mut plan, "v_ambig", p_ambig_hdr);
+        add_var(&mut plan, "v_oob", p_oob_idx);
+        add_var(&mut plan, "v_ok", p_ok_hdr);
+        add_var(&mut plan, "v_unknown", p_unknown);
+
+        // Sheet 1: has "Élèves" (unique), two "Option" (ambiguous), and only 3 columns total.
+        let sheet1 = Sheet::new(
+            vec![
+                (ColId::new(0), Some("Élèves".into())),
+                (ColId::new(1), Some("Option".into())),
+                (ColId::new(2), Some("Option".into())),
+            ],
+            Vec::new(),
+        )
+        .unwrap();
+
+        let serialized = BTreeMap::from([
+            (p_missing_hdr, ColumnRef::ByHeader(String::from("Classe"))),
+            (p_ambig_hdr, ColumnRef::ByHeader(String::from("Option"))),
+            (p_oob_idx, ColumnRef::ByIndex(5)),
+            (p_ok_hdr, ColumnRef::ByHeader(String::from("Élèves"))),
+        ]);
+
+        plan.bind_serialized_columns(serialized, &sheet1);
+
+        assert_eq!(
+            plan.live_column(p_missing_hdr),
+            Some(&LiveColumn::Unresolved(ColumnRef::ByHeader(String::from(
+                "Classe"
+            ))))
+        );
+        assert_eq!(
+            plan.live_column(p_ambig_hdr),
+            Some(&LiveColumn::Unresolved(ColumnRef::ByHeader(String::from(
+                "Option"
+            ))))
+        );
+        assert_eq!(
+            plan.live_column(p_oob_idx),
+            Some(&LiveColumn::Unresolved(ColumnRef::ByIndex(5)))
+        );
+        assert_eq!(
+            plan.live_column(p_ok_hdr),
+            Some(&LiveColumn::Bound(ColId::new(0)))
+        );
+        assert_eq!(plan.live_column(p_unknown), None);
+
+        // Remaining sheet1 columns (ColId 1 and 2) got fresh IDs > max seen (99).
+        let col1_id = plan
+            .plan_col_id_for_sheet_col(ColId::new(1))
+            .expect("sheet col 1 synced");
+        let col2_id = plan
+            .plan_col_id_for_sheet_col(ColId::new(2))
+            .expect("sheet col 2 synced");
+        assert!(col1_id.get() > 99);
+        assert!(col2_id.get() > col1_id.get());
+
+        // Validation reports clear French diagnostics for each broken column, and none for v_ok.
+        let diags = plan.validate(&sheet1);
+        assert_eq!(diags.len(), 4, "expected 4 errors, got: {diags:#?}");
+        assert!(
+            diags[0].message.contains("« Classe »") && diags[0].message.contains("introuvable")
+        );
+        assert!(
+            diags[1].message.contains("« Option »")
+                && diags[1].message.contains("ambigu")
+                && diags[1].message.contains("2 colonnes")
+        );
+        assert!(diags[2].message.contains("n° 6") && diags[2].message.contains("introuvable"));
+        assert!(diags[3].message.contains("#99") && diags[3].message.contains("introuvable"));
+
+        // export_columns returns None while unresolved/unknown columns are referenced.
+        assert!(plan.export_columns(&sheet1).is_none());
+
+        // Sheet 2 fixes "Classe", deduplicates "Option", and adds a 6th column (index 5).
+        let sheet2 = Sheet::new(
+            vec![
+                (ColId::new(0), Some("Élèves".into())),
+                (ColId::new(1), Some("Classe".into())),
+                (ColId::new(2), Some("Option".into())),
+                (ColId::new(3), Some("Autre 1".into())),
+                (ColId::new(4), Some("Autre 2".into())),
+                (ColId::new(5), Some("Sixième".into())),
+            ],
+            Vec::new(),
+        )
+        .unwrap();
+
+        // sync_columns re-attempts Unresolved entries and promotes all three to Bound!
+        plan.sync_columns(&sheet2);
+        assert_eq!(
+            plan.live_column(p_missing_hdr),
+            Some(&LiveColumn::Bound(ColId::new(1)))
+        );
+        assert_eq!(
+            plan.live_column(p_ambig_hdr),
+            Some(&LiveColumn::Bound(ColId::new(2)))
+        );
+        assert_eq!(
+            plan.live_column(p_oob_idx),
+            Some(&LiveColumn::Bound(ColId::new(5)))
+        );
+
+        // Remove the unknown-id step; now all remaining steps validate cleanly!
+        plan.remove_step(Section::PerRow, 4);
+        assert!(plan.validate(&sheet2).is_empty());
+        assert!(plan.export_columns(&sheet2).is_some());
+    }
+
+    #[test]
+    fn hidden_column_round_trip_preserves_binding_and_validates_absence() {
+        let full_sheet = pronote_sheet();
+        let mut plan = ImportPlan::new();
+        plan.sync_columns(&full_sheet);
+
+        let c1 = plan.ensure_sheet_col(ColId::new(1));
+        let v1 = plan.alloc_var_id();
+        plan.push_step(
+            Section::PerRow,
+            Step::Variable(VariableStep {
+                id: v1,
+                name: Some(String::from("opt1")),
+                base_type: BaseType::Scalar(ScalarType::Text),
+                fallbacks: vec![FunctionCall::Value {
+                    base_type: BaseType::Scalar(ScalarType::Text),
+                    input: ValueInput::Column(c1),
+                }],
+            }),
+        );
+        assert!(plan.validate(&full_sheet).is_empty());
+
+        // Hide ColId(1) via subtable (only ColId(0) and ColId(2) remain).
+        let hidden_sheet = full_sheet
+            .subtable(&[RowId::new(1)], &[ColId::new(0), ColId::new(2)])
+            .unwrap();
+        plan.sync_columns(&hidden_sheet);
+
+        // Binding is NOT pruned during editing, so c1 still points to Bound(ColId(1)).
+        assert_eq!(
+            plan.live_column(c1),
+            Some(&LiveColumn::Bound(ColId::new(1)))
+        );
+        let diags = plan.validate(&hidden_sheet);
+        assert_eq!(diags.len(), 1);
+        assert!(diags[0].message.contains("n'existe plus dans le tableau"));
+
+        // Restoring the full sheet makes the plan valid again with zero user intervention!
+        plan.sync_columns(&full_sheet);
+        assert!(plan.validate(&full_sheet).is_empty());
     }
 }

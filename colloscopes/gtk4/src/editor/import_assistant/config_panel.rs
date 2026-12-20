@@ -839,6 +839,7 @@ impl Component for ConfigPanel {
             }
             ConfigPanelInput::SetSheet(sheet) => {
                 self.sheet = Arc::new(sheet);
+                self.plan.sync_columns(&self.sheet);
                 if !self.user_chose_column_ref_mode {
                     self.plan.column_ref_mode = default_column_ref_mode(&self.sheet);
                 }
@@ -895,6 +896,7 @@ impl Component for ConfigPanel {
                         section,
                         &available_vars,
                         &self.sheet,
+                        self.plan.columns(),
                     )],
                 };
                 let existing_var_names = self.existing_var_names(None);
@@ -906,6 +908,7 @@ impl Component for ConfigPanel {
                     available_vars,
                     existing_var_names,
                     sheet: Arc::clone(&self.sheet),
+                    columns: Arc::new(self.plan.columns().clone()),
                 });
             }
             ConfigPanelInput::AddAction(section) => {
@@ -918,6 +921,7 @@ impl Component for ConfigPanel {
                         section,
                         &available_vars,
                         &self.sheet,
+                        self.plan.columns(),
                     ),
                 };
                 self.pending_edit = Some(PendingEdit::NewAction(section));
@@ -927,6 +931,7 @@ impl Component for ConfigPanel {
                     is_new: true,
                     available_vars,
                     sheet: Arc::clone(&self.sheet),
+                    columns: Arc::new(self.plan.columns().clone()),
                 });
             }
             ConfigPanelInput::EditStep(section, index) => {
@@ -945,6 +950,7 @@ impl Component for ConfigPanel {
                             available_vars,
                             existing_var_names,
                             sheet: Arc::clone(&self.sheet),
+                            columns: Arc::new(self.plan.columns().clone()),
                         });
                     }
                     Step::Action(act) => {
@@ -955,6 +961,7 @@ impl Component for ConfigPanel {
                             is_new: false,
                             available_vars,
                             sheet: Arc::clone(&self.sheet),
+                            columns: Arc::new(self.plan.columns().clone()),
                         });
                     }
                 }

@@ -14,8 +14,8 @@ use relm4::{adw, gtk};
 use super::catalog;
 use super::input_picker::{InputPickerData, InputPickerInput, InputPickerOutput, InputPickerRow};
 use super::model::{
-    ActionCall, ActionKind, ActionStep, EntityType, Section, Step, ValueInput, ValueType, VarId,
-    VarInfo,
+    ActionCall, ActionKind, ActionStep, EntityType, LiveColumn, PlanColId, Section, Step,
+    ValueInput, ValueType, VarId, VarInfo,
 };
 
 /// The 6 Collomatique entity types that expose side-effect actions.
@@ -43,6 +43,7 @@ pub struct ActionDialog {
     available_vars: Vec<VarInfo>,
     var_types: BTreeMap<VarId, ValueType>,
     sheet: Arc<Sheet>,
+    columns: Arc<BTreeMap<PlanColId, LiveColumn>>,
 
     input_rows: FactoryVecDeque<InputPickerRow>,
 }
@@ -55,6 +56,7 @@ pub enum ActionDialogInput {
         is_new: bool,
         available_vars: Vec<VarInfo>,
         sheet: Arc<Sheet>,
+        columns: Arc<BTreeMap<PlanColId, LiveColumn>>,
     },
     Cancel,
     Accept,
@@ -167,6 +169,7 @@ impl ActionDialog {
                 value: val.clone(),
                 available_vars: self.available_vars.clone(),
                 sheet: Arc::clone(&self.sheet),
+                columns: Arc::clone(&self.columns),
                 removable: false,
                 can_remove: false,
             })
@@ -343,10 +346,16 @@ impl SimpleComponent for ActionDialog {
             });
 
         let empty_sheet = Arc::new(Sheet::new(Vec::new(), Vec::new()).expect("empty sheet valid"));
+        let empty_columns = Arc::new(BTreeMap::new());
         let target_entity = ACTIONABLE_ENTITIES[0];
         let available_kinds = ActionKind::for_entity(target_entity);
-        let action =
-            catalog::default_action_call(available_kinds[0], Section::PerRow, &[], &empty_sheet);
+        let action = catalog::default_action_call(
+            available_kinds[0],
+            Section::PerRow,
+            &[],
+            &empty_sheet,
+            &empty_columns,
+        );
 
         let model = ActionDialog {
             hidden: true,
@@ -361,6 +370,7 @@ impl SimpleComponent for ActionDialog {
             available_vars: Vec::new(),
             var_types: BTreeMap::new(),
             sheet: empty_sheet,
+            columns: empty_columns,
             input_rows,
         };
 
@@ -381,6 +391,7 @@ impl SimpleComponent for ActionDialog {
                 is_new,
                 available_vars,
                 sheet,
+                columns,
             } => {
                 self.hidden = false;
                 self.move_front = true;
@@ -393,6 +404,7 @@ impl SimpleComponent for ActionDialog {
                     .collect();
                 self.available_vars = available_vars;
                 self.sheet = sheet;
+                self.columns = columns;
                 let new_entity = step.action.target_entity();
                 if new_entity != self.target_entity {
                     self.target_entity = new_entity;
@@ -405,6 +417,7 @@ impl SimpleComponent for ActionDialog {
                     self.section,
                     &self.available_vars,
                     &self.sheet,
+                    &self.columns,
                 );
                 self.action = action;
                 self.input_rows.guard().clear();
@@ -441,6 +454,7 @@ impl SimpleComponent for ActionDialog {
                     self.section,
                     &self.available_vars,
                     &self.sheet,
+                    &self.columns,
                 );
                 self.sync_input_rows();
             }
@@ -456,6 +470,7 @@ impl SimpleComponent for ActionDialog {
                     self.section,
                     &self.available_vars,
                     &self.sheet,
+                    &self.columns,
                 );
                 self.sync_input_rows();
             }

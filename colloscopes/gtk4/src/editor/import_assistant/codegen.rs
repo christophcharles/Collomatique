@@ -13,15 +13,15 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::{self, Write as _};
 
 use chrono::{Datelike, Timelike};
-use collomatique_sheets::{ColId, Sheet};
+use collomatique_sheets::Sheet;
 
 use crate::widgets::sheet_params::{SheetReadParams, SheetSourceParams};
 
 use super::catalog;
 use super::model::{
     ActionCall, BaseType, ColumnRefMode, ConstantValue, DiagnosticSeverity, EntityType,
-    FullNameSplitMode, FunctionCall, ImportPlan, NamePart, PlanDiagnostic, ScalarType, Section,
-    Step, ValueInput, ValueType, VarId, VariableStep,
+    FullNameSplitMode, FunctionCall, ImportPlan, NamePart, PlanColId, PlanDiagnostic, ScalarType,
+    Section, Step, ValueInput, ValueType, VarId, VariableStep,
 };
 
 // ============================================================================
@@ -542,12 +542,15 @@ fn entity_collection_attr(entity: EntityType) -> &'static str {
 }
 
 fn col_read_expr(
-    col_id: ColId,
+    plan_col_id: PlanColId,
     expected_base: BaseType,
+    plan: &ImportPlan,
     sheet: &Sheet,
-    column_ref_mode: ColumnRefMode,
 ) -> String {
-    let cell_expr = match column_ref_mode {
+    let col_id = plan
+        .resolve_col_for_sheet(plan_col_id, sheet)
+        .expect("validated plan guarantees column is bound and present in sheet");
+    let cell_expr = match plan.column_ref_mode {
         ColumnRefMode::ByHeader => {
             let header = sheet
                 .header(col_id)
@@ -1341,11 +1344,11 @@ impl<'a> EmitContext<'a> {
                     InputSource::NullableVar(self.scope.py_name(*vid).to_owned())
                 }
             }
-            ValueInput::Column(col_id) => InputSource::NullableExpr(col_read_expr(
-                *col_id,
+            ValueInput::Column(plan_col_id) => InputSource::NullableExpr(col_read_expr(
+                *plan_col_id,
                 expected_base,
+                self.plan,
                 self.sheet,
-                self.plan.column_ref_mode,
             )),
             ValueInput::Unset => unreachable!("validated plan cannot contain Unset inputs"),
         }
@@ -1693,8 +1696,8 @@ impl<'a> EmitContext<'a> {
             write_indented(out, indent, "for _val in (");
             for item in items {
                 let expr = match item {
-                    ValueInput::Column(col_id) => {
-                        col_read_expr(*col_id, base_type, self.sheet, self.plan.column_ref_mode)
+                    ValueInput::Column(plan_col_id) => {
+                        col_read_expr(*plan_col_id, base_type, self.plan, self.sheet)
                     }
                     ValueInput::Variable(vid) => self.scope.py_name(*vid).to_owned(),
                     ValueInput::Constant(c) => py_constant(c),
@@ -1726,9 +1729,8 @@ impl<'a> EmitContext<'a> {
                         }
                     }
                 }
-                ValueInput::Column(col_id) => {
-                    let expr =
-                        col_read_expr(*col_id, base_type, self.sheet, self.plan.column_ref_mode);
+                ValueInput::Column(plan_col_id) => {
+                    let expr = col_read_expr(*plan_col_id, base_type, self.plan, self.sheet);
                     write_indented(out, indent, &format!("_val = {expr}"));
                     write_indented(out, indent, "if _val is not None:");
                     write_indented(out, indent + 1, &format!("{target_list}.append(_val)"));
@@ -2423,13 +2425,17 @@ mod tests {
 
     use chrono::NaiveTime;
     use collomatique_python_runner::{Host, SendError, TakenDocument};
-    use collomatique_sheets::{Cell, RowId};
+    use collomatique_sheets::{Cell, ColId, RowId};
     use collomatique_state_colloscopes::group_lists::GroupListFilling;
     use collomatique_state_colloscopes::{Data, SubjectPeriodicity};
     use collomatique_time::Weekday;
 
-    use crate::editor::import_assistant::model::ActionStep;
     use crate::editor::import_assistant::model::tests::{pronote_plan, pronote_sheet};
+    use crate::editor::import_assistant::model::{ActionStep, ColumnRef};
+
+    fn col(plan: &mut ImportPlan, index: u32) -> ValueInput {
+        ValueInput::Column(plan.ensure_sheet_col(ColId::new(index)))
+    }
 
     // ------------------------------------------------------------------------
     // Embedded Python execution harness (FakeHost + stdout capture + RAII tmp)
@@ -2782,6 +2788,8 @@ mod tests {
         let sheet = make_sheet(&[Some("Prénom"), Some("Nom")]);
         let mut plan = ImportPlan::new();
         let eleve = plan.alloc_var_id();
+        let c0 = col(&mut plan, 0);
+        let c1 = col(&mut plan, 1);
         plan.push_step(
             Section::PerRow,
             Step::Variable(VariableStep {
@@ -2789,8 +2797,8 @@ mod tests {
                 name: Some(String::from("eleve")),
                 base_type: BaseType::Entity(EntityType::Student),
                 fallbacks: vec![FunctionCall::CreateStudent {
-                    firstname: ValueInput::Column(ColId::new(0)),
-                    surname: ValueInput::Column(ColId::new(1)),
+                    firstname: c0,
+                    surname: c1,
                 }],
             }),
         );
@@ -3002,6 +3010,8 @@ mod tests {
         let sheet = make_sheet(&[Some("Prénom"), Some("Nom")]);
         let mut plan = ImportPlan::new();
         let eleve = plan.alloc_var_id();
+        let c0 = col(&mut plan, 0);
+        let c1 = col(&mut plan, 1);
         plan.push_step(
             Section::PerRow,
             Step::Variable(VariableStep {
@@ -3010,13 +3020,13 @@ mod tests {
                 base_type: BaseType::Entity(EntityType::Student),
                 fallbacks: vec![
                     FunctionCall::LookupStudent {
-                        firstname: ValueInput::Column(ColId::new(0)),
-                        surname: ValueInput::Column(ColId::new(1)),
+                        firstname: c0.clone(),
+                        surname: c1.clone(),
                         case_sensitive: false,
                     },
                     FunctionCall::CreateStudent {
-                        firstname: ValueInput::Column(ColId::new(0)),
-                        surname: ValueInput::Column(ColId::new(1)),
+                        firstname: c0,
+                        surname: c1,
                     },
                 ],
             }),
@@ -3132,6 +3142,8 @@ mod tests {
         let sheet = make_sheet(&[Some("Prénom"), Some("Nom")]);
         let mut plan = ImportPlan::new();
         let eleve = plan.alloc_var_id();
+        let c0 = col(&mut plan, 0);
+        let c1 = col(&mut plan, 1);
         plan.push_step(
             Section::PerRow,
             Step::Variable(VariableStep {
@@ -3139,8 +3151,8 @@ mod tests {
                 name: Some(String::from("eleve")),
                 base_type: BaseType::Entity(EntityType::Student),
                 fallbacks: vec![FunctionCall::CreateStudent {
-                    firstname: ValueInput::Column(ColId::new(0)),
-                    surname: ValueInput::Column(ColId::new(1)),
+                    firstname: c0,
+                    surname: c1,
                 }],
             }),
         );
@@ -3276,6 +3288,7 @@ mod tests {
             (2u32, FullNameSplitMode::SeparatorSurnameFirst, ",", "m3"),
             (3u32, FullNameSplitMode::SeparatorFirstnameFirst, "/", "m4"),
         ] {
+            let c = col(&mut modes_plan, col_idx);
             let fn_id = modes_plan.alloc_var_id();
             modes_plan.push_step(
                 Section::PerRow,
@@ -3284,7 +3297,7 @@ mod tests {
                     name: Some(format!("prenom_{tag}")),
                     base_type: BaseType::Scalar(ScalarType::Text),
                     fallbacks: vec![FunctionCall::SplitFullName {
-                        input: ValueInput::Column(ColId::new(col_idx)),
+                        input: c.clone(),
                         part: NamePart::Firstname,
                         mode,
                         separator: sep.to_owned(),
@@ -3299,7 +3312,7 @@ mod tests {
                     name: Some(format!("nom_{tag}")),
                     base_type: BaseType::Scalar(ScalarType::Text),
                     fallbacks: vec![FunctionCall::SplitFullName {
-                        input: ValueInput::Column(ColId::new(col_idx)),
+                        input: c,
                         part: NamePart::Surname,
                         mode,
                         separator: sep.to_owned(),
@@ -3385,6 +3398,8 @@ mod tests {
         );
 
         let eleve = plan.alloc_var_id();
+        let c0 = col(&mut plan, 0);
+        let c1 = col(&mut plan, 1);
         plan.push_step(
             Section::PerRow,
             Step::Variable(VariableStep {
@@ -3393,39 +3408,42 @@ mod tests {
                 base_type: BaseType::Entity(EntityType::Student),
                 fallbacks: vec![
                     FunctionCall::LookupStudent {
-                        firstname: ValueInput::Column(ColId::new(0)),
-                        surname: ValueInput::Column(ColId::new(1)),
+                        firstname: c0.clone(),
+                        surname: c1.clone(),
                         case_sensitive: false,
                     },
                     FunctionCall::CreateStudent {
-                        firstname: ValueInput::Column(ColId::new(0)),
-                        surname: ValueInput::Column(ColId::new(1)),
+                        firstname: c0,
+                        surname: c1,
                     },
                 ],
             }),
         );
 
+        let c2 = col(&mut plan, 2);
         plan.push_step(
             Section::PerRow,
             Step::Action(ActionStep {
                 action: ActionCall::SetStudentEmail {
                     student: ValueInput::Variable(eleve),
-                    email: ValueInput::Column(ColId::new(2)),
+                    email: c2,
                 },
             }),
         );
+        let c3 = col(&mut plan, 3);
         plan.push_step(
             Section::PerRow,
             Step::Action(ActionStep {
                 action: ActionCall::SetStudentTel {
                     student: ValueInput::Variable(eleve),
-                    tel: ValueInput::Column(ColId::new(3)),
+                    tel: c3,
                 },
             }),
         );
 
         // SplitText -> Translate (with fallback to original token!) -> CreateSubject
         let raw_opts = plan.alloc_var_id();
+        let c4 = col(&mut plan, 4);
         plan.push_step(
             Section::PerRow,
             Step::Variable(VariableStep {
@@ -3433,7 +3451,7 @@ mod tests {
                 name: Some(String::from("codes_options")),
                 base_type: BaseType::Scalar(ScalarType::Text),
                 fallbacks: vec![FunctionCall::SplitText {
-                    input: ValueInput::Column(ColId::new(4)),
+                    input: c4,
                     separator: String::from(","),
                     trim: true,
                 }],
@@ -3485,6 +3503,7 @@ mod tests {
 
         // Translate text -> Bool (testing that `False` is NOT overwritten by fallback `True`!)
         let est_exclu = plan.alloc_var_id();
+        let c5 = col(&mut plan, 5);
         plan.push_step(
             Section::PerRow,
             Step::Variable(VariableStep {
@@ -3494,7 +3513,7 @@ mod tests {
                 fallbacks: vec![
                     FunctionCall::Translate {
                         output_type: ScalarType::Bool,
-                        input: ValueInput::Column(ColId::new(5)),
+                        input: c5,
                         entries: vec![
                             ("oui".into(), ConstantValue::Bool(true)),
                             ("non".into(), ConstantValue::Bool(false)),
@@ -3741,6 +3760,7 @@ mod tests {
         // Teacher (+ email, tel, attach), Slot (+ extra_info, week_pattern, cost),
         // Incompat (+ time slot, week_pattern, min_free_slots), Student (+ AddStudentToGroup)
         let wp = plan.alloc_var_id();
+        let c11 = col(&mut plan, 11);
         plan.push_step(
             Section::PerRow,
             Step::Variable(VariableStep {
@@ -3749,17 +3769,16 @@ mod tests {
                 base_type: BaseType::Entity(EntityType::WeekPattern),
                 fallbacks: vec![
                     FunctionCall::LookupWeekPattern {
-                        name: ValueInput::Column(ColId::new(11)),
+                        name: c11.clone(),
                         case_sensitive: false,
                     },
-                    FunctionCall::CreateWeekPattern {
-                        name: ValueInput::Column(ColId::new(11)),
-                    },
+                    FunctionCall::CreateWeekPattern { name: c11 },
                 ],
             }),
         );
 
         let subj = plan.alloc_var_id();
+        let c0 = col(&mut plan, 0);
         plan.push_step(
             Section::PerRow,
             Step::Variable(VariableStep {
@@ -3768,32 +3787,34 @@ mod tests {
                 base_type: BaseType::Entity(EntityType::Subject),
                 fallbacks: vec![
                     FunctionCall::LookupSubject {
-                        name: ValueInput::Column(ColId::new(0)),
+                        name: c0.clone(),
                         case_sensitive: false,
                     },
                     FunctionCall::CreateSubject {
-                        name: ValueInput::Column(ColId::new(0)),
+                        name: c0,
                         with_interrogation: true,
                     },
                 ],
             }),
         );
 
+        let c1 = col(&mut plan, 1);
         plan.push_step(
             Section::PerRow,
             Step::Action(ActionStep {
                 action: ActionCall::SetSubjectDuration {
                     subject: ValueInput::Variable(subj),
-                    duration: ValueInput::Column(ColId::new(1)),
+                    duration: c1,
                 },
             }),
         );
+        let c2 = col(&mut plan, 2);
         plan.push_step(
             Section::PerRow,
             Step::Action(ActionStep {
                 action: ActionCall::SetSubjectPeriodicity {
                     subject: ValueInput::Variable(subj),
-                    every_n_weeks: ValueInput::Column(ColId::new(2)),
+                    every_n_weeks: c2,
                 },
             }),
         );
@@ -3818,6 +3839,8 @@ mod tests {
         );
 
         let teacher = plan.alloc_var_id();
+        let c3 = col(&mut plan, 3);
+        let c4 = col(&mut plan, 4);
         plan.push_step(
             Section::PerRow,
             Step::Variable(VariableStep {
@@ -3826,32 +3849,34 @@ mod tests {
                 base_type: BaseType::Entity(EntityType::Teacher),
                 fallbacks: vec![
                     FunctionCall::LookupTeacher {
-                        firstname: ValueInput::Column(ColId::new(3)),
-                        surname: ValueInput::Column(ColId::new(4)),
+                        firstname: c3.clone(),
+                        surname: c4.clone(),
                         case_sensitive: false,
                     },
                     FunctionCall::CreateTeacher {
-                        firstname: ValueInput::Column(ColId::new(3)),
-                        surname: ValueInput::Column(ColId::new(4)),
+                        firstname: c3,
+                        surname: c4,
                     },
                 ],
             }),
         );
+        let c5 = col(&mut plan, 5);
         plan.push_step(
             Section::PerRow,
             Step::Action(ActionStep {
                 action: ActionCall::SetTeacherEmail {
                     teacher: ValueInput::Variable(teacher),
-                    email: ValueInput::Column(ColId::new(5)),
+                    email: c5,
                 },
             }),
         );
+        let c6 = col(&mut plan, 6);
         plan.push_step(
             Section::PerRow,
             Step::Action(ActionStep {
                 action: ActionCall::SetTeacherTel {
                     teacher: ValueInput::Variable(teacher),
-                    tel: ValueInput::Column(ColId::new(6)),
+                    tel: c6,
                 },
             }),
         );
@@ -3866,6 +3891,8 @@ mod tests {
         );
 
         let slot = plan.alloc_var_id();
+        let c7 = col(&mut plan, 7);
+        let c8 = col(&mut plan, 8);
         plan.push_step(
             Section::PerRow,
             Step::Variable(VariableStep {
@@ -3875,19 +3902,20 @@ mod tests {
                 fallbacks: vec![FunctionCall::CreateSlot {
                     subject: ValueInput::Variable(subj),
                     teacher: ValueInput::Variable(teacher),
-                    weekday: ValueInput::Column(ColId::new(7)),
-                    start_time: ValueInput::Column(ColId::new(8)),
+                    weekday: c7,
+                    start_time: c8,
                     default_extra_info: String::from("Par défaut"),
                     default_cost: 0,
                 }],
             }),
         );
+        let c9 = col(&mut plan, 9);
         plan.push_step(
             Section::PerRow,
             Step::Action(ActionStep {
                 action: ActionCall::SetSlotExtraInfo {
                     slot: ValueInput::Variable(slot),
-                    extra_info: ValueInput::Column(ColId::new(9)),
+                    extra_info: c9,
                 },
             }),
         );
@@ -3900,17 +3928,19 @@ mod tests {
                 },
             }),
         );
+        let c10 = col(&mut plan, 10);
         plan.push_step(
             Section::PerRow,
             Step::Action(ActionStep {
                 action: ActionCall::SetSlotCost {
                     slot: ValueInput::Variable(slot),
-                    cost: ValueInput::Column(ColId::new(10)),
+                    cost: c10,
                 },
             }),
         );
 
         let incompat = plan.alloc_var_id();
+        let c12 = col(&mut plan, 12);
         plan.push_step(
             Section::PerRow,
             Step::Variable(VariableStep {
@@ -3919,26 +3949,29 @@ mod tests {
                 base_type: BaseType::Entity(EntityType::Incompat),
                 fallbacks: vec![
                     FunctionCall::LookupIncompat {
-                        name: ValueInput::Column(ColId::new(12)),
+                        name: c12.clone(),
                         subject: ValueInput::Variable(subj),
                         case_sensitive: false,
                     },
                     FunctionCall::CreateIncompat {
-                        name: ValueInput::Column(ColId::new(12)),
+                        name: c12,
                         subject: ValueInput::Variable(subj),
                         default_minimum_free_slots: 1,
                     },
                 ],
             }),
         );
+        let c13 = col(&mut plan, 13);
+        let c14 = col(&mut plan, 14);
+        let c15 = col(&mut plan, 15);
         plan.push_step(
             Section::PerRow,
             Step::Action(ActionStep {
                 action: ActionCall::AddIncompatTimeSlot {
                     incompat: ValueInput::Variable(incompat),
-                    weekday: ValueInput::Column(ColId::new(13)),
-                    start_time: ValueInput::Column(ColId::new(14)),
-                    duration: ValueInput::Column(ColId::new(15)),
+                    weekday: c13,
+                    start_time: c14,
+                    duration: c15,
                 },
             }),
         );
@@ -3951,17 +3984,20 @@ mod tests {
                 },
             }),
         );
+        let c16 = col(&mut plan, 16);
         plan.push_step(
             Section::PerRow,
             Step::Action(ActionStep {
                 action: ActionCall::SetIncompatMinFreeSlots {
                     incompat: ValueInput::Variable(incompat),
-                    min_free_slots: ValueInput::Column(ColId::new(16)),
+                    min_free_slots: c16,
                 },
             }),
         );
 
         let student = plan.alloc_var_id();
+        let c17 = col(&mut plan, 17);
+        let c18 = col(&mut plan, 18);
         plan.push_step(
             Section::PerRow,
             Step::Variable(VariableStep {
@@ -3970,23 +4006,24 @@ mod tests {
                 base_type: BaseType::Entity(EntityType::Student),
                 fallbacks: vec![
                     FunctionCall::LookupStudent {
-                        firstname: ValueInput::Column(ColId::new(17)),
-                        surname: ValueInput::Column(ColId::new(18)),
+                        firstname: c17.clone(),
+                        surname: c18.clone(),
                         case_sensitive: false,
                     },
                     FunctionCall::CreateStudent {
-                        firstname: ValueInput::Column(ColId::new(17)),
-                        surname: ValueInput::Column(ColId::new(18)),
+                        firstname: c17,
+                        surname: c18,
                     },
                 ],
             }),
         );
+        let c19 = col(&mut plan, 19);
         plan.push_step(
             Section::PerRow,
             Step::Action(ActionStep {
                 action: ActionCall::AddStudentToGroup {
                     group_list: ValueInput::Variable(gl_prefilled),
-                    group_name: ValueInput::Column(ColId::new(19)),
+                    group_name: c19,
                     student: ValueInput::Variable(student),
                 },
             }),
@@ -4314,6 +4351,7 @@ mod tests {
 
         // PerRow ambiguity (with "Ligne N : " prefix) and duplicate create (no Lookup fallback)
         let row_ambig = plan.alloc_var_id();
+        let c0 = col(&mut plan, 0);
         plan.push_step(
             Section::PerRow,
             Step::Variable(VariableStep {
@@ -4321,12 +4359,13 @@ mod tests {
                 name: Some(String::from("trouvee")),
                 base_type: BaseType::Entity(EntityType::Subject),
                 fallbacks: vec![FunctionCall::LookupSubject {
-                    name: ValueInput::Column(ColId::new(0)),
+                    name: c0,
                     case_sensitive: false,
                 }],
             }),
         );
         let row_dup = plan.alloc_var_id();
+        let c1 = col(&mut plan, 1);
         plan.push_step(
             Section::PerRow,
             Step::Variable(VariableStep {
@@ -4334,7 +4373,7 @@ mod tests {
                 name: Some(String::from("creee")),
                 base_type: BaseType::Entity(EntityType::Subject),
                 fallbacks: vec![FunctionCall::CreateSubject {
-                    name: ValueInput::Column(ColId::new(1)),
+                    name: c1,
                     with_interrogation: true,
                 }],
             }),
@@ -4405,6 +4444,7 @@ mod tests {
         let mut plan = ImportPlan::new();
 
         let split_a = plan.alloc_var_id();
+        let c0 = col(&mut plan, 0);
         plan.push_step(
             Section::PerRow,
             Step::Variable(VariableStep {
@@ -4412,13 +4452,14 @@ mod tests {
                 name: Some(String::from("split_a")),
                 base_type: BaseType::Scalar(ScalarType::Text),
                 fallbacks: vec![FunctionCall::SplitText {
-                    input: ValueInput::Column(ColId::new(0)),
+                    input: c0,
                     separator: String::from(","),
                     trim: true,
                 }],
             }),
         );
         let opt_extra = plan.alloc_var_id();
+        let c1 = col(&mut plan, 1);
         plan.push_step(
             Section::PerRow,
             Step::Variable(VariableStep {
@@ -4427,7 +4468,7 @@ mod tests {
                 base_type: BaseType::Scalar(ScalarType::Text),
                 fallbacks: vec![FunctionCall::Value {
                     base_type: BaseType::Scalar(ScalarType::Text),
-                    input: ValueInput::Column(ColId::new(1)),
+                    input: c1,
                 }],
             }),
         );
@@ -4645,6 +4686,8 @@ mod tests {
         let sheet = make_sheet(&[Some("Prénom"), Some("Nom")]);
         let mut plan = ImportPlan::new();
         let eleve = plan.alloc_var_id();
+        let c0 = col(&mut plan, 0);
+        let c1 = col(&mut plan, 1);
         plan.push_step(
             Section::PerRow,
             Step::Variable(VariableStep {
@@ -4652,8 +4695,8 @@ mod tests {
                 name: Some(String::from("eleve")),
                 base_type: BaseType::Entity(EntityType::Student),
                 fallbacks: vec![FunctionCall::CreateStudent {
-                    firstname: ValueInput::Column(ColId::new(0)),
-                    surname: ValueInput::Column(ColId::new(1)),
+                    firstname: c0,
+                    surname: c1,
                 }],
             }),
         );
@@ -4822,6 +4865,8 @@ mod tests {
 
         // PerRow: lookup/create student (named) and assign to `var` on `periodes`.
         let eleve_id = plan.alloc_var_id();
+        let c0 = col(&mut plan, 0);
+        let c1 = col(&mut plan, 1);
         plan.push_step(
             Section::PerRow,
             Step::Variable(VariableStep {
@@ -4830,13 +4875,13 @@ mod tests {
                 base_type: BaseType::Entity(EntityType::Student),
                 fallbacks: vec![
                     FunctionCall::LookupStudent {
-                        firstname: ValueInput::Column(ColId::new(0)),
-                        surname: ValueInput::Column(ColId::new(1)),
+                        firstname: c0.clone(),
+                        surname: c1.clone(),
                         case_sensitive: false,
                     },
                     FunctionCall::CreateStudent {
-                        firstname: ValueInput::Column(ColId::new(0)),
-                        surname: ValueInput::Column(ColId::new(1)),
+                        firstname: c0,
+                        surname: c1,
                     },
                 ],
             }),
@@ -4948,6 +4993,7 @@ mod tests {
 
         // Named PerRow list: split comma-separated subject names.
         let noms_matieres = plan.alloc_var_id();
+        let c0 = col(&mut plan, 0);
         plan.push_step(
             Section::PerRow,
             Step::Variable(VariableStep {
@@ -4955,7 +5001,7 @@ mod tests {
                 name: Some(String::from("noms_matieres")),
                 base_type: BaseType::Scalar(ScalarType::Text),
                 fallbacks: vec![FunctionCall::SplitText {
-                    input: ValueInput::Column(ColId::new(0)),
+                    input: c0,
                     separator: String::from(","),
                     trim: true,
                 }],
@@ -4986,6 +5032,8 @@ mod tests {
 
         // Anonymous single-fallback PerRow scalar step with nullable column inputs.
         let anon_student = plan.alloc_var_id();
+        let c1 = col(&mut plan, 1);
+        let c2 = col(&mut plan, 2);
         plan.push_step(
             Section::PerRow,
             Step::Variable(VariableStep {
@@ -4993,8 +5041,8 @@ mod tests {
                 name: None,
                 base_type: BaseType::Entity(EntityType::Student),
                 fallbacks: vec![FunctionCall::CreateStudent {
-                    firstname: ValueInput::Column(ColId::new(1)),
-                    surname: ValueInput::Column(ColId::new(2)),
+                    firstname: c1,
+                    surname: c2,
                 }],
             }),
         );
@@ -5072,5 +5120,66 @@ mod tests {
         assert_eq!(d2.params.periods.period_count(), 1);
         assert_eq!(d2.params.subjects.ordered_subject_list.len(), 3);
         assert_eq!(d2.params.students.student_map.len(), 2);
+    }
+
+    #[test]
+    fn codegen_resolves_bound_plan_cols_and_rejects_unresolved() {
+        let mut plan = ImportPlan::new();
+        let p_first = PlanColId::new(10);
+        let p_last = PlanColId::new(20);
+        let v_id = plan.alloc_var_id();
+        plan.push_step(
+            Section::PerRow,
+            Step::Variable(VariableStep {
+                id: v_id,
+                name: Some(String::from("eleve")),
+                base_type: BaseType::Entity(EntityType::Student),
+                fallbacks: vec![FunctionCall::CreateStudent {
+                    firstname: ValueInput::Column(p_first),
+                    surname: ValueInput::Column(p_last),
+                }],
+            }),
+        );
+
+        let serialized = BTreeMap::from([
+            (p_first, ColumnRef::ByHeader(String::from("Prénom"))),
+            (p_last, ColumnRef::ByHeader(String::from("Nom"))),
+        ]);
+
+        // Wrong delimiter in Panel 1 yields 1 headerless column -> both unresolved -> blocked.
+        let wrong_delim_sheet = make_sheet(&[None]);
+        plan.bind_serialized_columns(serialized.clone(), &wrong_delim_sheet);
+        let err = generate_script(&plan, &wrong_delim_sheet, &csv_read_params(b';', false))
+            .expect_err("unresolved columns must block codegen");
+        let CodegenError::InvalidPlan(diags) = err;
+        assert!(diags.iter().any(|d| d.message.contains("« Prénom »")));
+        assert!(diags.iter().any(|d| d.message.contains("« Nom »")));
+
+        // Fixing delimiter in Panel 1 produces a sheet where "Nom" is col 0 and "Prénom" is col 2.
+        // `sync_columns` re-attempts both Unresolved entries and binds them cleanly.
+        let reordered_sheet = make_sheet(&[Some("Nom"), Some("Classe"), Some("Prénom")]);
+        plan.sync_columns(&reordered_sheet);
+
+        // ByHeader emits row["Prénom"] and row["Nom"].
+        plan.column_ref_mode = ColumnRefMode::ByHeader;
+        let script_hdr = generate_script(&plan, &reordered_sheet, &csv_read_params(b';', true))
+            .expect("re-resolved plan should generate in ByHeader mode");
+        assert!(script_hdr.contains("row[\"Prénom\"].to_text()"));
+        assert!(script_hdr.contains("row[\"Nom\"].to_text()"));
+
+        // ByIndex emits row[2] (Prénom) and row[0] (Nom), matching physical positions!
+        plan.column_ref_mode = ColumnRefMode::ByIndex;
+        let script_idx = generate_script(&plan, &reordered_sheet, &csv_read_params(b';', true))
+            .expect("re-resolved plan should generate in ByIndex mode");
+        assert!(script_idx.contains("row[2].to_text()"));
+        assert!(script_idx.contains("row[0].to_text()"));
+
+        // Direct `bind_serialized_columns` on a partial sheet also rejects missing columns.
+        let partial_sheet = make_sheet(&[Some("Prénom"), Some("Autre")]);
+        plan.bind_serialized_columns(serialized, &partial_sheet);
+        let err = generate_script(&plan, &partial_sheet, &csv_read_params(b';', true))
+            .expect_err("partially unresolved plan must block codegen");
+        let CodegenError::InvalidPlan(diags) = err;
+        assert!(diags.iter().any(|d| d.message.contains("« Nom »")));
     }
 }

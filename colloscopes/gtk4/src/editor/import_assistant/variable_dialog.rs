@@ -22,8 +22,8 @@ use super::input_picker::{
     InputPickerOutput, InputPickerRow,
 };
 use super::model::{
-    BaseType, ConstantValue, FullNameSplitMode, FunctionCall, FunctionKind, NamePart, ScalarType,
-    Section, Step, ValueInput, ValueType, VarId, VarInfo, VariableStep,
+    BaseType, ConstantValue, FullNameSplitMode, FunctionCall, FunctionKind, LiveColumn, NamePart,
+    PlanColId, ScalarType, Section, Step, ValueInput, ValueType, VarId, VarInfo, VariableStep,
 };
 
 // ============================================================================
@@ -326,6 +326,7 @@ struct FallbackRowData {
     call: FunctionCall,
     available_vars: Vec<VarInfo>,
     sheet: Arc<Sheet>,
+    columns: Arc<BTreeMap<PlanColId, LiveColumn>>,
     can_move_up: bool,
     can_move_down: bool,
     can_remove: bool,
@@ -339,6 +340,7 @@ struct FallbackRow {
     call: FunctionCall,
     available_vars: Vec<VarInfo>,
     sheet: Arc<Sheet>,
+    columns: Arc<BTreeMap<PlanColId, LiveColumn>>,
     can_move_up: bool,
     can_move_down: bool,
     can_remove: bool,
@@ -605,6 +607,7 @@ impl FallbackRow {
                     value: val.clone(),
                     available_vars: self.available_vars.clone(),
                     sheet: Arc::clone(&self.sheet),
+                    columns: Arc::clone(&self.columns),
                     removable: is_combine,
                     can_remove,
                 }
@@ -1199,6 +1202,7 @@ impl FactoryComponent for FallbackRow {
             call: data.call,
             available_vars: data.available_vars,
             sheet: data.sheet,
+            columns: data.columns,
             can_move_up: data.can_move_up,
             can_move_down: data.can_move_down,
             can_remove: data.can_remove,
@@ -1239,6 +1243,7 @@ impl FactoryComponent for FallbackRow {
                 self.call = data.call;
                 self.available_vars = data.available_vars;
                 self.sheet = data.sheet;
+                self.columns = data.columns;
                 self.can_move_up = data.can_move_up;
                 self.can_move_down = data.can_move_down;
                 self.can_remove = data.can_remove;
@@ -1258,6 +1263,7 @@ impl FactoryComponent for FallbackRow {
                     self.section,
                     &self.available_vars,
                     &self.sheet,
+                    &self.columns,
                 );
                 self.sync_input_rows();
                 self.sync_translate_rows();
@@ -1301,6 +1307,7 @@ impl FactoryComponent for FallbackRow {
                         self.section,
                         &self.available_vars,
                         &self.sheet,
+                        &self.columns,
                     );
                     self.sync_input_rows();
                     self.emit_changed(&sender);
@@ -1313,6 +1320,7 @@ impl FactoryComponent for FallbackRow {
                         self.section,
                         &self.available_vars,
                         &self.sheet,
+                        &self.columns,
                     ));
                     self.sync_input_rows();
                     self.emit_changed(&sender);
@@ -1512,6 +1520,7 @@ pub struct VariableDialog {
     existing_var_names: Vec<String>,
     var_types: BTreeMap<VarId, ValueType>,
     sheet: Arc<Sheet>,
+    columns: Arc<BTreeMap<PlanColId, LiveColumn>>,
 
     fallback_rows: FactoryVecDeque<FallbackRow>,
 }
@@ -1525,6 +1534,7 @@ pub enum VariableDialogInput {
         available_vars: Vec<VarInfo>,
         existing_var_names: Vec<String>,
         sheet: Arc<Sheet>,
+        columns: Arc<BTreeMap<PlanColId, LiveColumn>>,
     },
     Cancel,
     Accept,
@@ -1656,6 +1666,7 @@ impl VariableDialog {
                 call: call.clone(),
                 available_vars: self.available_vars.clone(),
                 sheet: Arc::clone(&self.sheet),
+                columns: Arc::clone(&self.columns),
                 can_move_up: i > 0,
                 can_move_down: i + 1 < len,
                 can_remove: len > 1,
@@ -1911,6 +1922,7 @@ impl SimpleComponent for VariableDialog {
             existing_var_names: Vec::new(),
             var_types: BTreeMap::new(),
             sheet: empty_sheet,
+            columns: Arc::new(BTreeMap::new()),
             fallback_rows,
         };
 
@@ -1931,6 +1943,7 @@ impl SimpleComponent for VariableDialog {
                 available_vars,
                 existing_var_names,
                 sheet,
+                columns,
             } => {
                 self.hidden = false;
                 self.move_front = true;
@@ -1948,6 +1961,7 @@ impl SimpleComponent for VariableDialog {
                 self.available_vars = available_vars;
                 self.existing_var_names = existing_var_names;
                 self.sheet = sheet;
+                self.columns = columns;
                 self.fallbacks = if step.fallbacks.is_empty() {
                     let default_kind = FunctionKind::for_base_type(self.base_type)[0];
                     vec![catalog::default_function_call(
@@ -1956,6 +1970,7 @@ impl SimpleComponent for VariableDialog {
                         self.section,
                         &self.available_vars,
                         &self.sheet,
+                        &self.columns,
                     )]
                 } else {
                     let mut fallbacks = step.fallbacks;
@@ -1965,6 +1980,7 @@ impl SimpleComponent for VariableDialog {
                             self.section,
                             &self.available_vars,
                             &self.sheet,
+                            &self.columns,
                         );
                     }
                     fallbacks
@@ -2007,6 +2023,7 @@ impl SimpleComponent for VariableDialog {
                     self.section,
                     &self.available_vars,
                     &self.sheet,
+                    &self.columns,
                 )];
                 self.enforce_anonymous_invariant();
                 self.sync_fallback_rows();
@@ -2019,6 +2036,7 @@ impl SimpleComponent for VariableDialog {
                     self.section,
                     &self.available_vars,
                     &self.sheet,
+                    &self.columns,
                 ));
                 self.enforce_anonymous_invariant();
                 self.sync_fallback_rows();
@@ -2040,6 +2058,7 @@ impl SimpleComponent for VariableDialog {
                             self.section,
                             &self.available_vars,
                             &self.sheet,
+                            &self.columns,
                         );
                     }
                     self.sync_fallback_rows();
@@ -2054,6 +2073,7 @@ impl SimpleComponent for VariableDialog {
                             self.section,
                             &self.available_vars,
                             &self.sheet,
+                            &self.columns,
                         );
                     }
                     self.sync_fallback_rows();
@@ -2069,6 +2089,7 @@ impl SimpleComponent for VariableDialog {
                             self.section,
                             &self.available_vars,
                             &self.sheet,
+                            &self.columns,
                         );
                     }
                     self.sync_fallback_rows();
@@ -2094,7 +2115,6 @@ impl SimpleComponent for VariableDialog {
 mod tests {
     use super::*;
     use crate::editor::import_assistant::model::EntityType;
-    use collomatique_sheets::ColId;
 
     fn var_info(id: u64, name: &str, value_type: ValueType) -> VarInfo {
         VarInfo {
@@ -2192,7 +2212,7 @@ mod tests {
             name: Some(String::from("tags")),
             base_type: BaseType::Scalar(ScalarType::Text),
             fallbacks: vec![FunctionCall::SplitText {
-                input: ValueInput::Column(ColId::new(0)),
+                input: ValueInput::Column(PlanColId::new(1)),
                 separator: String::from(","),
                 trim: true,
             }],
