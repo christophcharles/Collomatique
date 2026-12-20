@@ -94,6 +94,8 @@ impl SimpleComponent for WelcomePanel {
                     gtk::Button {
                         add_css_class: "suggested-action",
                         adw::ButtonContent {
+                            set_margin_top: 4,
+                            set_margin_bottom: 4,
                             set_icon_name: "document-new-symbolic",
                             set_label: "Commencer un nouveau colloscope",
                         },
@@ -101,6 +103,8 @@ impl SimpleComponent for WelcomePanel {
                     },
                     gtk::Button {
                         adw::ButtonContent {
+                            set_margin_top: 4,
+                            set_margin_bottom: 4,
                             set_icon_name: "document-open-symbolic",
                             set_label: "Ouvrir un colloscope existant",
                         },
