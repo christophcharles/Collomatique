@@ -7,7 +7,7 @@ Document de travail listant les points structurels, ergonomiques et fonctionnels
 1. **Chantier 2** — Ergonomie du panneau 2 et des dialogues d'édition
 2. **Chantier 1** — Panneau dédié « Importer » et recueil local de scripts *(sans la réouverture d'un script existant dans l'assistant)*
 3. **Chantier 3** — Sauvegarde de l'état intermédiaire en commentaire dans le `.py` + intégration de *« Repartir du modèle dans l'assistant »* dans le panneau « Importer »
-4. **Chantier 4** — Macros et motifs récurrents *(avec mise à jour au fil de l'eau de la sérialisation)*
+4. **Chantier 4** — Colonnes absentes tolérées, macros et motifs récurrents *(avec mise à jour au fil de l'eau de la sérialisation)*
 5. **Chantier 5** — Diagnostics actionnables (corrections rapides, appuyées sur les macros)
 
 ---
@@ -130,28 +130,68 @@ Document de travail listant les points structurels, ergonomiques et fonctionnels
 
 ---
 
-## Chantier 4 — Macros et motifs récurrents
+## Chantier 4 — Colonnes absentes tolérées, macros et motifs récurrents
 
 ### Constat
-Certains motifs très fréquents demandent aujourd'hui trop d'étapes manuelles et de variables intermédiaires :
-1. **S'assurer qu'il existe au moins une période** (actuellement : variable factice avec repli `Chercher période 1` → `Créer période`).
-2. **Rechercher ou créer une entité** (`Élève`, `Matière`, `Colleur`, `Liste de groupes`, etc.) — motif quasi systématique dans tout import.
-3. **Extraire nom/prénom et trouver/créer un élève ou un colleur** :
-   - depuis 2 colonnes (`Nom`, `Prénom`),
-   - ou depuis 1 seule colonne combinée (`Nom Prénom`), ce qui oblige actuellement à créer 2 variables intermédiaires (`nom`, `prénom`) puis une 3e variable avec 2 replis.
+1. **Colonnes absentes dans des exports à géométrie variable (ex. Pronote Web) :**
+   - Certains exports adaptent leur nombre de colonnes selon les données (ex. `Option 1`, `Option 2`, `Option 3`, `Autres options`). Aujourd'hui, le code Python généré accède aux colonnes via `row[...]` et plante sur `KeyError` dès qu'une colonne attendue est absente, et le panneau 2 bloque toute colonne absente comme une erreur.
+2. **Motifs répétitifs :**
+   - Certains motifs très fréquents demandent aujourd'hui trop d'étapes manuelles et de variables intermédiaires :
+     - **S'assurer qu'il existe au moins une période** et récupérer la liste des périodes ;
+     - **Rechercher ou créer une entité** (`Élève`, `Matière`, `Colleur`, `Liste de groupes`, `Motif de semaines`, `Incompatibilité`) ;
+     - **Extraire nom/prénom depuis 1 colonne combinée (`Nom complet`) et trouver/créer un élève ou un colleur**.
 
-### Direction à explorer
-- Introduire une notion de **macro** strictement interne au modèle logique (`ImportPlan`) : une macro ne génère **pas** de Python directement, elle **se développe (expansion) en étapes élémentaires** (variables + actions), et c'est le générateur Python existant qui traduit ensuite ces étapes élémentaires.
-  - S'affiche comme **une seule ligne** lisible dans la liste d'étapes, avec un libellé dynamique reflétant ses paramètres (ex. *« Élève `eleve` ← chercher ou créer depuis colonne « Nom complet » »*, *« S'assurer qu'il existe au moins une période »*) ;
-  - Dispose d'un **éditeur dédié simple** exposant uniquement les paramètres utiles du motif ;
-  - Expose 0 ou 1 variable (ou plus si pertinent) aux étapes suivantes dans la portée ; la macro ne stocke **pas** ses éventuelles variables internes — celles-ci ne sont allouées dynamiquement qu'au moment de `expand(&plan)` (validation, génération Python ou clic sur « Déplier ») avec des noms lisibles dérivés du nom de sortie et dédupliqués contre *tous* les noms déjà présents dans le plan (zéro collision et zéro synchronisation pendant l'édition) ;
-  - Peut être **« dépliée »** en un clic dans l'interface : la ligne macro est alors remplacée sur place par les étapes élémentaires issues de son expansion, permettant à l'utilisateur de personnaliser librement la suite avec garantie d'équivalence exacte.
-  - *Note sur le motif 1 colonne « Nom Prénom » :* cette macro doit restreindre son entrée à un scalaire (colonne ou `?Texte`), car découper une liste `[Texte]` en deux listes séparées produirait un produit cartésien `N×N` au lieu de coupler nom et prénom élément par élément.
-  - *Avantage architectural :* zéro duplication dans le générateur Python (`codegen.rs`) ; validation et génération s'appuient sur la même expansion.
+### Direction retenue
 
-### Points à préciser avant implémentation
-- **Rattachement des diagnostics :** lors de la validation d'un plan développé, ramener les diagnostics des étapes issues d'une macro sur l'étape macro d'origine dans l'interface.
-- **Liste exacte des macros V1 :** à arbitrer (a priori : *S'assurer qu'il existe une période*, *Chercher ou créer une entité* — avec variante 1 colonne / 2 colonnes pour Élève et Colleur).
+#### 4.1. Colonnes absentes tolérées et indicateur « Obligatoire » par usage
+- **Modèle (`ValueInput::Column { id: PlanColId, required: bool }`) :**
+  - L'indicateur `required` (`false` par défaut = colonne tolérée) est porté **par chaque usage de colonne** (et non globalement sur le `PlanColId`) afin que le modèle interne corresponde exactement au modèle visuel : décocher *« Obligatoire »* dans une étape n'affecte jamais une autre étape qui exige cette colonne.
+  - Format JSON mis à jour immédiatement (toujours sans versionnage).
+- **Interface (`InputPickerRow`) :**
+  - Lorsque la source sélectionnée est `Colonne`, afficher une petite case à cocher discrète *« Obligatoire »* (décochée par défaut) à côté du menu déroulant de colonne, avec tooltip explicatif.
+- **Validation (Panneau 2) :**
+  - **En-tête ambiguë** (plusieurs colonnes portant le même nom) → toujours une **Erreur bloquante** (même si `required = false`, car `row.get(...)` lève également `ValueError`).
+  - **Colonne absente** (`NotFound` ou indice hors bornes) + `required = true` → **Erreur bloquante** sur l'étape concernée.
+  - **Colonne absente** + `required = false` → **Avertissement non bloquant** : l'utilisateur peut continuer et régénérer le script sans perdre la référence de colonne (utile lors de la réouverture d'un modèle sur un fichier partiel).
+- **Génération Python (`codegen.rs`) :**
+  - Autoriser la génération depuis `LiveColumn::Unresolved(ColumnRef)` pour les colonnes absentes non bloquantes.
+  - Décider **statiquement à la génération** (pas de flag dynamique côté Python) quelles colonnes référencées sont obligatoires (au moins un usage `required = true`) et lesquelles sont facultatives (tous les usages à `required = false`) :
+    - **Colonnes obligatoires :** émettre avant la transaction une vérification dédiée qui lève `ValueError` si la colonne manque, accompagnée d'un commentaire indiquant les étapes qui l'exigent.
+    - **Colonnes facultatives :** émettre avant la boucle une vérification unique qui affiche un seul `print("Avertissement : ...")` par colonne absente, puis lire les cellules via des helpers `_read_*(row, key)` appuyés sur `row.get(key)` (qui renvoie `None` si la colonne n'existe pas).
+
+#### 4.2. Macros internes au modèle logique (`ImportPlan`)
+- **Principe d'expansion :**
+  - Une macro est une étape (`Step::Macro(MacroStep)`) strictement interne à `ImportPlan`, sérialisée directement en JSON avec le reste.
+  - Elle ne génère **jamais** de Python directement : `expand_with_mapping(&plan)` la développe en étapes élémentaires (`Step::Variable` / `Step::Action`), et la validation comme `codegen.rs` travaillent sur le plan développé.
+  - Une macro qui expose une variable porte un `VarId` stable ; lors de l'expansion, l'étape élémentaire finale **réutilise ce même `VarId`**, de sorte qu'aucune étape suivante n'a besoin d'être réécrite (ni à la génération, ni lors du dépliage).
+  - Les éventuelles variables internes intermédiaires (ex. `nom` / `prénom` lors d'une découpe 1 colonne) ne sont **pas stockées** dans la macro : elles sont allouées dynamiquement lors de l'expansion avec des noms lisibles dérivés du nom de sortie et dédupliqués contre *tous* les noms déjà présents dans le plan.
+  - **Rattachement des diagnostics :** la validation remappe les diagnostics du plan développé sur l'étape macro d'origine dans l'interface, en dédoublonnant les messages identiques.
+- **Catalogue des macros V1 :**
+  1. **`EnsurePeriods` — « Périodes » (`[Période]`) :**
+     - Renvoie la liste des périodes existantes, ou crée une première période de `week_count` semaines (défaut `10`) si le document n'en contient aucune, et renvoie `[p1]`.
+     - Variable de sortie nommée (défaut `periodes`).
+     - Se développe en une seule étape `VariableStep` : `[AllEntities(Period), CreatePeriod(week_count)]`.
+  2. **`LookupOrCreate` — « Chercher ou créer » (`?Entité` ou `[Entité]`) :**
+     - Disponible pour les **6 entités** disposant d'un couple `Lookup*` + `Create*` :
+       - **Élève** (`Student`) et **Colleur** (`Teacher`) : choix entre **2 entrées** (`Prénom` + `Nom`) ou **1 entrée combinée** (`Nom complet` + mode de découpe + séparateur, restreinte à une entrée scalaire colonne / `?Texte` pour éviter un produit cartésien `N×N`) + `case_sensitive`.
+       - **Matière** (`Subject`) : `Nom` + `case_sensitive` + `with_interrogation` (défaut `true`).
+       - **Incompatibilité** (`Incompat`) : `Nom` + `Matière` + `case_sensitive` + `default_minimum_free_slots`.
+       - **Liste de groupes** (`GroupList`) : `Nom` + `case_sensitive` + paramètres de création (`min/max`, `group_count`, `prefilled`).
+       - **Motif de semaines** (`WeekPattern`) : `Nom` + `case_sensitive`.
+     - Accepte naturellement les entrées listes via le produit cartésien existant (sauf le mode 1 colonne « Nom complet »).
+
+#### 4.3. Ergonomie dans le Panneau 2 (`StepList`, `MacroDialog`, `ConfigPanel`)
+- **Barre d'ajout uniforme dans les deux sections** (*Avant la boucle* et *Pour chaque ligne*, même ordre partout) :
+  - **À gauche (production de données / variables) :** 3 boutons directs sans menu déroulant superflu en V1 : **`+ Chercher ou créer`**, **`+ Périodes`**, et un bouton compact **`+`** (tooltip : *« Ajouter une autre variable »*).
+  - **À droite (modifications du document) :** **`+ Action`** comme actuellement.
+- **Affichage d'une ligne macro dans `StepList` :**
+  - Même ensemble de 4 actions que les autres étapes (`↑ ↓ ✎ 🗑`, pas de bouton « Déplier » piégeux sur la ligne).
+  - Badge de type produit (`?Élève`, `[Matière]`, `[Période]`…) accompagné d'une mention discrète *« Macro »* et d'un résumé lisible reflétant ses paramètres.
+- **Éditeur dédié (`MacroDialog`) et dépliage :**
+  - Formulaire dédié simple exposant uniquement les paramètres utiles de la macro choisie.
+  - En mode édition, bouton discret **« Déplier en étapes élémentaires »** en bas à gauche du dialogue : remplace la macro sur place dans le plan par les étapes élémentaires exactes issues de son expansion (en appliquant les réglages courants du dialogue).
+- **Script intégré Pronote Web (`scripts/builtin/`) :**
+  - Sera généré et ajouté **après** la fin du Chantier 4, une fois les macros et les colonnes absentes tolérées validées.
 
 ---
 
