@@ -136,6 +136,11 @@ pub enum EditorInput {
         script: String,
         args: Vec<String>,
     },
+    RunGeneratedImportScript {
+        name: String,
+        script: String,
+        args: Vec<String>,
+    },
     OpenPythonRepl,
     /// The console asks for the document, as it is now.
     ReplDataRequest {
@@ -1191,9 +1196,11 @@ impl Component for EditorPanel {
             .launch(())
             .forward(sender.input_sender(), |msg| match msg {
                 import_assistant::window::WindowOutput::PresentParent => EditorInput::PresentParent,
-                import_assistant::window::WindowOutput::RunScript { path, script, args } => {
-                    EditorInput::RunScript { path, script, args }
-                }
+                import_assistant::window::WindowOutput::RunGeneratedScript {
+                    name,
+                    script,
+                    args,
+                } => EditorInput::RunGeneratedImportScript { name, script, args },
             });
 
         let sheet_params_dialog = import_assistant::sheet_params_dialog::Dialog::builder()
@@ -1600,6 +1607,34 @@ impl Component for EditorPanel {
                 self.start_script_file_picker(&sender, root, args);
             }
             EditorInput::RunScript { path, script, args } => {
+                self.run_python_script_dialog
+                    .sender()
+                    .send(run_python_script::DialogInput::Run {
+                        path,
+                        script,
+                        args,
+                        app_state: self.data.clone(),
+                    })
+                    .unwrap();
+            }
+            EditorInput::RunGeneratedImportScript { name, script, args } => {
+                let path = match collomatique_settings::import_scripts::save_generated(
+                    &name, &script,
+                ) {
+                    Ok(entry) => match &entry.id {
+                        collomatique_settings::import_scripts::ScriptId::Local(local_id) => {
+                            collomatique_settings::import_scripts::local_script_path(local_id)
+                        }
+                        collomatique_settings::import_scripts::ScriptId::Builtin(_) => None,
+                    }
+                    .unwrap_or_else(|| PathBuf::from(format!("{}.py", entry.name))),
+                    Err(e) => {
+                        eprintln!(
+                            "Impossible d'enregistrer le script généré dans le recueil local : {e}"
+                        );
+                        PathBuf::from(format!("{name}.py"))
+                    }
+                };
                 self.run_python_script_dialog
                     .sender()
                     .send(run_python_script::DialogInput::Run {

@@ -1,14 +1,8 @@
-//! Import Assistant v2 — Panel 3: read-only generated Python script preview,
-//! optional save to disk, and execution handoff.
+//! Import Assistant v2 — Panel 3: read-only generated Python script preview
+//! and execution handoff.
 
-use std::path::{Path, PathBuf};
-
-use gtk::prelude::{
-    AdjustmentExt, BoxExt, ButtonExt, OrientableExt, TextBufferExt, TextViewExt, WidgetExt,
-};
-use relm4::{Component, ComponentParts, ComponentSender, adw, gtk};
-
-use crate::tools::open_save::{self, DefaultSaveFile, ParentWindowHandle};
+use gtk::prelude::{AdjustmentExt, BoxExt, OrientableExt, TextBufferExt, TextViewExt, WidgetExt};
+use relm4::{ComponentParts, ComponentSender, SimpleComponent, gtk};
 
 // ============================================================================
 // Pure helpers
@@ -58,22 +52,23 @@ fn sanitize_filename_stem(raw: &str) -> String {
     ascii.trim_matches('_').to_owned()
 }
 
-/// Suggests a default `.py` filename for saving the generated import script.
-pub fn default_script_filename(source_path: Option<&Path>) -> String {
-    let Some(stem) = source_path
-        .and_then(|p| p.file_stem())
-        .map(|s| s.to_string_lossy())
-    else {
-        return String::from("import.py");
+/// Suggests a clean `.py` filename when exporting a script named `name`.
+#[allow(dead_code)]
+pub fn suggested_export_filename(name: &str) -> String {
+    let trimmed = name.trim();
+    let stem = if trimmed.len() >= 3
+        && trimmed.as_bytes()[trimmed.len() - 3..].eq_ignore_ascii_case(b".py")
+    {
+        &trimmed[..trimmed.len() - 3]
+    } else {
+        trimmed
     };
 
-    let clean = sanitize_filename_stem(&stem);
-    if clean.is_empty() || clean == "import" {
+    let clean = sanitize_filename_stem(stem);
+    if clean.is_empty() {
         String::from("import.py")
-    } else if clean.starts_with("import_") {
-        format!("{clean}.py")
     } else {
-        format!("import_{clean}.py")
+        format!("{clean}.py")
     }
 }
 
@@ -81,21 +76,10 @@ pub fn default_script_filename(source_path: Option<&Path>) -> String {
 // Component
 // ============================================================================
 
-#[derive(Clone, Debug, PartialEq, Eq)]
-enum SaveStatus {
-    Saved(PathBuf),
-    Error { path: PathBuf, message: String },
-}
-
 pub struct ScriptPanel {
-    parent_window: adw::Window,
     script: String,
     args: Vec<String>,
-    default_filename: String,
-    saved_path: Option<PathBuf>,
-    save_status: Option<SaveStatus>,
-    saving: bool,
-    generation: u64,
+    script_name: String,
     script_dirty: bool,
     reset_scroll: bool,
 }
@@ -105,72 +89,26 @@ pub enum ScriptPanelInput {
     SetScript {
         script: String,
         args: Vec<String>,
-        source_path: Option<PathBuf>,
+        script_name: String,
     },
     Reset,
-    SaveClicked,
     RequestExecute,
 }
 
 #[derive(Debug)]
 pub enum ScriptPanelOutput {
-    StartSaveDialog,
-    EndSaveDialog,
     ExecuteScript {
-        path: PathBuf,
+        name: String,
         script: String,
         args: Vec<String>,
     },
 }
 
-#[derive(Debug)]
-pub enum ScriptPanelCmdOutput {
-    SavePathChosen {
-        generation: u64,
-        path: Option<PathBuf>,
-    },
-    WriteFinished {
-        generation: u64,
-        path: PathBuf,
-        result: Result<(), String>,
-    },
-}
-
-impl ScriptPanel {
-    fn save_status_css_classes(&self) -> &'static [&'static str] {
-        match &self.save_status {
-            Some(SaveStatus::Saved(_)) => &["success"],
-            Some(SaveStatus::Error { .. }) => &["error"],
-            None => &[],
-        }
-    }
-
-    fn save_status_text(&self) -> String {
-        match &self.save_status {
-            Some(SaveStatus::Saved(path)) => {
-                format!("Script enregistré : {}", path.display())
-            }
-            Some(SaveStatus::Error { path, message }) => {
-                format!(
-                    "Erreur lors de l'enregistrement de {} : {message}",
-                    path.display()
-                )
-            }
-            None => String::new(),
-        }
-    }
-
-    fn save_status_tooltip(&self) -> Option<String> {
-        self.save_status.as_ref().map(|_| self.save_status_text())
-    }
-}
-
 #[relm4::component(pub)]
-impl Component for ScriptPanel {
-    type Init = adw::Window;
+impl SimpleComponent for ScriptPanel {
+    type Init = ();
     type Input = ScriptPanelInput;
     type Output = ScriptPanelOutput;
-    type CommandOutput = ScriptPanelCmdOutput;
 
     view! {
         #[root]
@@ -224,49 +162,32 @@ impl Component for ScriptPanel {
                 },
             },
 
-            gtk::Box {
-                set_orientation: gtk::Orientation::Horizontal,
-                set_spacing: 12,
-                set_valign: gtk::Align::Center,
-
-                gtk::Button {
-                    set_label: "Enregistrer le script",
-                    #[watch]
-                    set_sensitive: !model.saving,
-                    connect_clicked => ScriptPanelInput::SaveClicked,
-                },
-
-                gtk::Label {
-                    set_hexpand: true,
-                    set_halign: gtk::Align::Start,
-                    set_ellipsize: gtk::pango::EllipsizeMode::End,
-                    #[watch]
-                    set_visible: model.save_status.is_some(),
-                    #[watch]
-                    set_css_classes: model.save_status_css_classes(),
-                    #[watch]
-                    set_label: &model.save_status_text(),
-                    #[watch]
-                    set_tooltip_text: model.save_status_tooltip().as_deref(),
-                },
+            gtk::Label {
+                set_halign: gtk::Align::Start,
+                set_xalign: 0.0,
+                add_css_class: "dimmed",
+                add_css_class: "caption",
+                set_wrap: true,
+                #[watch]
+                set_visible: !model.script_name.is_empty(),
+                #[watch]
+                set_label: &format!(
+                    "L'exécution enregistrera automatiquement ce script dans votre recueil local sous le nom « {} ».",
+                    model.script_name
+                ),
             },
         }
     }
 
     fn init(
-        parent_window: Self::Init,
+        _init: Self::Init,
         root: Self::Root,
-        sender: ComponentSender<Self>,
+        _sender: ComponentSender<Self>,
     ) -> ComponentParts<Self> {
         let model = ScriptPanel {
-            parent_window,
             script: String::new(),
             args: Vec::new(),
-            default_filename: String::from("import.py"),
-            saved_path: None,
-            save_status: None,
-            saving: false,
-            generation: 0,
+            script_name: String::new(),
             script_dirty: false,
             reset_scroll: false,
         };
@@ -274,7 +195,7 @@ impl Component for ScriptPanel {
         ComponentParts { model, widgets }
     }
 
-    fn update(&mut self, msg: Self::Input, sender: ComponentSender<Self>, _root: &Self::Root) {
+    fn update(&mut self, msg: Self::Input, sender: ComponentSender<Self>) {
         self.script_dirty = false;
         self.reset_scroll = false;
 
@@ -282,114 +203,34 @@ impl Component for ScriptPanel {
             ScriptPanelInput::SetScript {
                 script,
                 args,
-                source_path,
+                script_name,
             } => {
-                let changed = self.script != script || self.args != args;
-                self.generation = self.generation.wrapping_add(1);
+                let trimmed = script_name.trim();
+                self.script_name = if trimmed.is_empty() {
+                    String::from("Import")
+                } else {
+                    trimmed.to_owned()
+                };
                 self.script = script;
                 self.args = args;
-                self.default_filename = default_script_filename(source_path.as_deref());
-                if changed || matches!(self.save_status, Some(SaveStatus::Error { .. })) {
-                    self.save_status = None;
-                }
-                self.saving = false;
                 self.script_dirty = true;
                 self.reset_scroll = true;
             }
             ScriptPanelInput::Reset => {
-                self.generation = self.generation.wrapping_add(1);
                 self.script.clear();
                 self.args.clear();
-                self.default_filename = String::from("import.py");
-                self.saved_path = None;
-                self.save_status = None;
-                self.saving = false;
+                self.script_name.clear();
                 self.script_dirty = true;
                 self.reset_scroll = true;
             }
-            ScriptPanelInput::SaveClicked => {
-                if self.saving {
-                    return;
-                }
-                self.saving = true;
-                let generation = self.generation;
-                let parent = ParentWindowHandle::from_widget(&self.parent_window);
-                let default = match &self.saved_path {
-                    Some(path) => DefaultSaveFile::ExistingFile(path.clone()),
-                    None => DefaultSaveFile::SuggestedName(self.default_filename.clone()),
-                };
-
-                sender.output(ScriptPanelOutput::StartSaveDialog).unwrap();
-                sender.oneshot_command(async move {
-                    let path = open_save::save_python_dialog(parent, default).await;
-                    ScriptPanelCmdOutput::SavePathChosen { generation, path }
-                });
-            }
             ScriptPanelInput::RequestExecute => {
-                let path = self
-                    .saved_path
-                    .clone()
-                    .unwrap_or_else(|| PathBuf::from(&self.default_filename));
                 sender
                     .output(ScriptPanelOutput::ExecuteScript {
-                        path,
+                        name: self.script_name.clone(),
                         script: self.script.clone(),
                         args: self.args.clone(),
                     })
                     .unwrap();
-            }
-        }
-    }
-
-    fn update_cmd(
-        &mut self,
-        msg: Self::CommandOutput,
-        sender: ComponentSender<Self>,
-        _root: &Self::Root,
-    ) {
-        self.script_dirty = false;
-        self.reset_scroll = false;
-
-        match msg {
-            ScriptPanelCmdOutput::SavePathChosen { generation, path } => {
-                sender.output(ScriptPanelOutput::EndSaveDialog).unwrap();
-                if generation != self.generation {
-                    return;
-                }
-                let Some(path) = path else {
-                    self.saving = false;
-                    return;
-                };
-                let script = self.script.clone();
-                sender.oneshot_command(async move {
-                    let result = tokio::fs::write(&path, script.as_bytes())
-                        .await
-                        .map_err(|e| e.to_string());
-                    ScriptPanelCmdOutput::WriteFinished {
-                        generation,
-                        path,
-                        result,
-                    }
-                });
-            }
-            ScriptPanelCmdOutput::WriteFinished {
-                generation,
-                path,
-                result,
-            } => {
-                if generation != self.generation {
-                    return;
-                }
-                self.saving = false;
-                match result {
-                    Ok(()) => {
-                        self.saved_path = Some(path.clone());
-                        self.save_status = Some(SaveStatus::Saved(path));
-                    }
-                    Err(message) => {
-                        self.save_status = Some(SaveStatus::Error { path, message });
-                    }
-                }
             }
         }
     }
@@ -408,72 +249,60 @@ impl Component for ScriptPanel {
 
 #[cfg(test)]
 mod tests {
-    use super::default_script_filename;
-    use std::path::Path;
+    use super::{sanitize_filename_stem, suggested_export_filename};
 
     #[test]
-    fn none_source_path_defaults_to_import_py() {
-        assert_eq!(default_script_filename(None), "import.py");
+    fn sanitize_filename_stem_transliterates_and_normalizes() {
+        assert_eq!(sanitize_filename_stem("Élèves MP2I"), "eleves_mp2i");
+        assert_eq!(sanitize_filename_stem("Cœur & Ça — Été"), "coeur_ca_ete");
+        assert_eq!(sanitize_filename_stem("Straße Æther"), "strasse_aether");
+        assert_eq!(sanitize_filename_stem("  ___foo--bar___  "), "foo_bar");
+        assert_eq!(sanitize_filename_stem("!!! ()"), "");
     }
 
     #[test]
-    fn plain_ascii_stem_gets_import_prefix() {
+    fn suggested_export_filename_handles_plain_and_accented_names() {
+        assert_eq!(suggested_export_filename("Pronote Web"), "pronote_web.py");
         assert_eq!(
-            default_script_filename(Some(Path::new("/tmp/eleves.csv"))),
-            "import_eleves.py"
+            suggested_export_filename("Colloscope2026"),
+            "colloscope2026.py"
         );
         assert_eq!(
-            default_script_filename(Some(Path::new("Colloscope2026.xlsx"))),
-            "import_colloscope2026.py"
-        );
-    }
-
-    #[test]
-    fn accented_and_spaced_stem_is_transliterated_and_sanitized() {
-        assert_eq!(
-            default_script_filename(Some(Path::new("/home/user/Liste des élèves (MP2I).xlsx"))),
-            "import_liste_des_eleves_mp2i.py"
+            suggested_export_filename("Liste des élèves (MP2I)"),
+            "liste_des_eleves_mp2i.py"
         );
         assert_eq!(
-            default_script_filename(Some(Path::new("Cœur & Ça — Été.ods"))),
-            "import_coeur_ca_ete.py"
-        );
-    }
-
-    #[test]
-    fn stem_starting_with_import_or_equal_to_import_avoids_double_prefix() {
-        assert_eq!(
-            default_script_filename(Some(Path::new("/tmp/import.csv"))),
-            "import.py"
+            suggested_export_filename("Import Pronote (2)"),
+            "import_pronote_2.py"
         );
         assert_eq!(
-            default_script_filename(Some(Path::new("/tmp/Import.xlsx"))),
-            "import.py"
-        );
-        assert_eq!(
-            default_script_filename(Some(Path::new("/tmp/import_eleves.csv"))),
-            "import_eleves.py"
-        );
-        assert_eq!(
-            default_script_filename(Some(Path::new("/tmp/Import Élèves.ods"))),
-            "import_eleves.py"
-        );
-        assert_eq!(
-            default_script_filename(Some(Path::new("/tmp/important.csv"))),
-            "import_important.py"
+            suggested_export_filename("Cœur & Ça — Été"),
+            "coeur_ca_ete.py"
         );
     }
 
     #[test]
-    fn punctuation_only_or_empty_stem_falls_back_to_import_py() {
-        assert_eq!(
-            default_script_filename(Some(Path::new("/tmp/---.csv"))),
-            "import.py"
-        );
-        assert_eq!(
-            default_script_filename(Some(Path::new("/tmp/!!! ().xlsx"))),
-            "import.py"
-        );
-        assert_eq!(default_script_filename(Some(Path::new("/"))), "import.py");
+    fn suggested_export_filename_strips_existing_py_extension() {
+        assert_eq!(suggested_export_filename("mon_script.py"), "mon_script.py");
+        assert_eq!(suggested_export_filename("MonScript.PY"), "monscript.py");
+        assert_eq!(suggested_export_filename("  élèves.Py  "), "eleves.py");
+        assert_eq!(suggested_export_filename(".py"), "import.py");
+    }
+
+    #[test]
+    fn suggested_export_filename_falls_back_to_import_py_when_empty() {
+        assert_eq!(suggested_export_filename(""), "import.py");
+        assert_eq!(suggested_export_filename("   "), "import.py");
+        assert_eq!(suggested_export_filename("---"), "import.py");
+        assert_eq!(suggested_export_filename("!!! ()"), "import.py");
+    }
+
+    #[test]
+    fn suggested_export_filename_handles_short_and_multibyte_tail_safely() {
+        assert_eq!(suggested_export_filename("a"), "a.py");
+        assert_eq!(suggested_export_filename("É"), "e.py");
+        assert_eq!(suggested_export_filename("Été"), "ete.py");
+        assert_eq!(suggested_export_filename("œ"), "oe.py");
+        assert_eq!(suggested_export_filename("😀"), "import.py");
     }
 }

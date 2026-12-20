@@ -45,7 +45,6 @@ impl AssistantPage {
 pub struct Window {
     hidden: bool,
     move_front: bool,
-    sensitive: bool,
     /// The file being imported, shown in the window title.
     path: Option<PathBuf>,
     page: AssistantPage,
@@ -98,10 +97,8 @@ pub enum WindowInput {
     },
     PlanReady(ImportPlan),
 
-    StartSaveDialog,
-    EndSaveDialog,
     ExecuteScript {
-        path: PathBuf,
+        name: String,
         script: String,
         args: Vec<String>,
     },
@@ -113,8 +110,8 @@ pub enum WindowOutput {
     /// bring it back to the front, because Windows will not do it on its own.
     PresentParent,
     /// The user confirmed execution of the generated Python script.
-    RunScript {
-        path: PathBuf,
+    RunGeneratedScript {
+        name: String,
         script: String,
         args: Vec<String>,
     },
@@ -164,7 +161,6 @@ impl Window {
         self.last_sheet = None;
         self.last_read_params = None;
         self.codegen_error = None;
-        self.sensitive = true;
         self.config_panel.emit(ConfigPanelInput::Reset);
         self.script_panel.emit(ScriptPanelInput::Reset);
     }
@@ -184,8 +180,6 @@ impl SimpleComponent for Window {
             set_resizable: true,
             #[watch]
             set_visible: !model.hidden,
-            #[watch]
-            set_sensitive: model.sensitive,
             #[watch]
             set_title: Some(&model.generate_title()),
             set_default_size: (920, 680),
@@ -323,12 +317,10 @@ impl SimpleComponent for Window {
 
         let script_panel =
             ScriptPanel::builder()
-                .launch(root.clone())
+                .launch(())
                 .forward(sender.input_sender(), |msg| match msg {
-                    ScriptPanelOutput::StartSaveDialog => WindowInput::StartSaveDialog,
-                    ScriptPanelOutput::EndSaveDialog => WindowInput::EndSaveDialog,
-                    ScriptPanelOutput::ExecuteScript { path, script, args } => {
-                        WindowInput::ExecuteScript { path, script, args }
+                    ScriptPanelOutput::ExecuteScript { name, script, args } => {
+                        WindowInput::ExecuteScript { name, script, args }
                     }
                 });
 
@@ -343,7 +335,6 @@ impl SimpleComponent for Window {
         let model = Window {
             hidden: true,
             move_front: false,
-            sensitive: true,
             path: None,
             page: AssistantPage::SheetParams,
             can_continue_step1: false,
@@ -385,7 +376,7 @@ impl SimpleComponent for Window {
                 });
             }
             WindowInput::RequestCancel => {
-                if self.hidden || !self.sensitive {
+                if self.hidden {
                     return;
                 }
                 if self.config_has_steps {
@@ -402,7 +393,7 @@ impl SimpleComponent for Window {
                 }
             }
             WindowInput::Back => {
-                if self.hidden || !self.sensitive {
+                if self.hidden {
                     return;
                 }
                 self.codegen_error = None;
@@ -417,7 +408,7 @@ impl SimpleComponent for Window {
                 }
             }
             WindowInput::Next => {
-                if self.hidden || !self.sensitive {
+                if self.hidden {
                     return;
                 }
                 match self.page {
@@ -436,7 +427,7 @@ impl SimpleComponent for Window {
                 }
             }
             WindowInput::Execute => {
-                if !self.hidden && self.sensitive && self.page == AssistantPage::Script {
+                if !self.hidden && self.page == AssistantPage::Script {
                     self.script_panel.emit(ScriptPanelInput::RequestExecute);
                 }
             }
@@ -488,10 +479,16 @@ impl SimpleComponent for Window {
                     Ok(script) => {
                         self.codegen_error = None;
                         let args = read_params.to_cli_args(path);
+                        let trimmed = plan.transaction_label.trim();
+                        let script_name = if trimmed.is_empty() {
+                            String::from("Import")
+                        } else {
+                            trimmed.to_string()
+                        };
                         self.script_panel.emit(ScriptPanelInput::SetScript {
                             script,
                             args,
-                            source_path: Some(path.clone()),
+                            script_name,
                         });
                         self.page = AssistantPage::Script;
                     }
@@ -507,16 +504,7 @@ impl SimpleComponent for Window {
                     }
                 }
             }
-            WindowInput::StartSaveDialog => {
-                self.sensitive = false;
-            }
-            WindowInput::EndSaveDialog => {
-                self.sensitive = true;
-                if !self.hidden {
-                    self.move_front = true;
-                }
-            }
-            WindowInput::ExecuteScript { path, script, args } => {
+            WindowInput::ExecuteScript { name, script, args } => {
                 if self.hidden {
                     return;
                 }
@@ -524,7 +512,7 @@ impl SimpleComponent for Window {
                 self.hidden = true;
                 sender.output(WindowOutput::PresentParent).unwrap();
                 sender
-                    .output(WindowOutput::RunScript { path, script, args })
+                    .output(WindowOutput::RunGeneratedScript { name, script, args })
                     .unwrap();
             }
         }
