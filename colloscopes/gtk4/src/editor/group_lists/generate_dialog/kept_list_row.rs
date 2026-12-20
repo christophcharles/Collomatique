@@ -46,6 +46,7 @@ impl FactoryComponent for KeptListRow {
         #[root]
         #[name(switch_row)]
         adw::SwitchRow {
+            set_use_markup: false,
             #[watch]
             set_title: &self.data.title,
             #[watch]

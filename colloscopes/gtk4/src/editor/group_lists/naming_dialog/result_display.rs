@@ -49,6 +49,7 @@ impl FactoryComponent for ListRow {
         #[root]
         adw::ExpanderRow {
             set_hexpand: true,
+            set_use_markup: false,
             #[watch]
             set_title: &self.data.title,
             #[watch]
@@ -125,18 +126,20 @@ impl FactoryComponent for GroupRow {
         #[root]
         gtk::Box {
             set_orientation: gtk::Orientation::Vertical,
-            set_margin_start: 15,
-            set_margin_end: 15,
+            set_margin_start: 16,
+            set_margin_end: 16,
             set_margin_top: 8,
             set_margin_bottom: 8,
             set_spacing: 2,
             gtk::Label {
+                add_css_class: "heading",
+                set_use_markup: false,
                 set_halign: gtk::Align::Start,
                 #[watch]
                 set_label: &self.data.title,
-                set_attributes: Some(&gtk::pango::AttrList::from_string("weight bold").unwrap()),
             },
             gtk::Label {
+                set_use_markup: false,
                 set_hexpand: true,
                 set_wrap: true,
                 set_xalign: 0.,

@@ -1,8 +1,6 @@
 use gtk::prelude::{BoxExt, ButtonExt, OrientableExt, WidgetExt};
 use relm4::prelude::FactoryVecDeque;
-use relm4::{
-    Component, ComponentController, ComponentParts, ComponentSender, Controller, RelmWidgetExt,
-};
+use relm4::{Component, ComponentController, ComponentParts, ComponentSender, Controller};
 use relm4::{adw, gtk};
 
 use collomatique_ops::GroupListsUpdateOp;
@@ -90,82 +88,217 @@ impl Component for GroupLists {
         #[root]
         gtk::ScrolledWindow {
             set_hexpand: true,
-            set_margin_all: 5,
+            set_vexpand: true,
             set_policy: (gtk::PolicyType::Automatic, gtk::PolicyType::Automatic),
-            gtk::Box {
-                set_hexpand: true,
-                set_orientation: gtk::Orientation::Vertical,
-                set_margin_all: 5,
-                set_spacing: 30,
-                gtk::Box {
+
+            adw::Clamp {
+                set_maximum_size: 840,
+                set_tightening_threshold: 600,
+
+                #[wrap(Some)]
+                set_child = &gtk::Box {
                     set_hexpand: true,
                     set_orientation: gtk::Orientation::Vertical,
-                    set_spacing: 10,
+                    set_margin_top: 24,
+                    set_margin_bottom: 32,
+                    set_margin_start: 18,
+                    set_margin_end: 18,
+                    set_spacing: 30,
+
+                    // Section 1: Group lists (flat list)
                     gtk::Box {
                         set_hexpand: true,
-                        set_orientation: gtk::Orientation::Horizontal,
-                        gtk::Label {
-                            set_halign: gtk::Align::Start,
-                            set_label: "Listes de groupes",
-                            set_attributes: Some(&gtk::pango::AttrList::from_string("weight bold, scale 1.2").unwrap()),
-                        },
-                        gtk::Button {
-                            #[watch]
-                            set_sensitive: !model.params.group_lists.group_list_map.is_empty(),
-                            set_icon_name: "edit-delete-symbolic",
-                            add_css_class: "flat",
-                            // Not the colloscope panel's "Effacer les listes de groupes", which
-                            // empties the placements inside automatic lists: this one removes the
-                            // lists themselves.
-                            set_tooltip_text: Some("Supprimer toutes les listes de groupes"),
-                            connect_clicked => GroupListsInput::DeleteAllGroupLists,
-                        },
+                        set_orientation: gtk::Orientation::Vertical,
+                        set_spacing: 12,
+
                         gtk::Box {
                             set_hexpand: true,
                             set_orientation: gtk::Orientation::Horizontal,
-                        },
-                        gtk::Button {
-                            add_css_class: "frame",
-                            add_css_class: "accent",
-                            set_margin_all: 5,
-                            adw::ButtonContent {
-                                set_icon_name: "system-run-symbolic",
-                                set_label: "Générer des listes automatiquement",
+                            set_spacing: 12,
+                            set_valign: gtk::Align::Center,
+
+                            gtk::Box {
+                                set_orientation: gtk::Orientation::Vertical,
+                                set_hexpand: true,
+                                set_spacing: 2,
+                                set_valign: gtk::Align::Center,
+
+                                gtk::Label {
+                                    add_css_class: "title-4",
+                                    set_halign: gtk::Align::Start,
+                                    set_label: "Listes de groupes",
+                                },
+
+                                gtk::Label {
+                                    add_css_class: "dimmed",
+                                    set_use_markup: false,
+                                    set_halign: gtk::Align::Start,
+                                    set_xalign: 0.0,
+                                    set_wrap: true,
+                                    #[watch]
+                                    set_label: &model.group_lists_subtitle(),
+                                },
                             },
-                            connect_clicked => GroupListsInput::GenerateClicked,
+
+                            gtk::Box {
+                                set_orientation: gtk::Orientation::Horizontal,
+                                set_spacing: 8,
+                                set_valign: gtk::Align::Center,
+
+                                gtk::Button {
+                                    set_icon_name: "edit-delete-symbolic",
+                                    add_css_class: "flat",
+                                    add_css_class: "circular",
+                                    set_valign: gtk::Align::Center,
+                                    #[watch]
+                                    set_sensitive: !model.params.group_lists.group_list_map.is_empty(),
+                                    // Not the colloscope panel's "Effacer les listes de groupes", which
+                                    // empties the placements inside automatic lists: this one removes the
+                                    // lists themselves.
+                                    #[watch]
+                                    set_tooltip_text: Some(if model.params.group_lists.group_list_map.is_empty() {
+                                        "Aucune liste de groupes à supprimer"
+                                    } else {
+                                        "Supprimer toutes les listes de groupes"
+                                    }),
+                                    connect_clicked => GroupListsInput::DeleteAllGroupLists,
+                                },
+
+                                gtk::Button {
+                                    set_valign: gtk::Align::Center,
+                                    set_tooltip_text: Some("Ajouter une nouvelle liste de groupes"),
+                                    adw::ButtonContent {
+                                        set_icon_name: "list-add-symbolic",
+                                        set_label: "Ajouter",
+                                    },
+                                    connect_clicked => GroupListsInput::AddGroupList,
+                                },
+
+                                gtk::Button {
+                                    add_css_class: "suggested-action",
+                                    set_valign: gtk::Align::Center,
+                                    set_tooltip_text: Some("Générer automatiquement des listes de groupes"),
+                                    adw::ButtonContent {
+                                        set_icon_name: "system-run-symbolic",
+                                        set_label: "Générer automatiquement",
+                                    },
+                                    connect_clicked => GroupListsInput::GenerateClicked,
+                                },
+                            },
+                        },
+
+                        #[local_ref]
+                        list_box -> gtk::ListBox {
+                            set_hexpand: true,
+                            add_css_class: "boxed-list",
+                            set_selection_mode: gtk::SelectionMode::None,
+                            #[watch]
+                            set_visible: !model.params.group_lists.group_list_map.is_empty(),
+                        },
+
+                        // Empty state card
+                        gtk::Box {
+                            add_css_class: "card",
+                            set_orientation: gtk::Orientation::Vertical,
+                            set_halign: gtk::Align::Fill,
+                            #[watch]
+                            set_visible: model.params.group_lists.group_list_map.is_empty(),
+
+                            gtk::Box {
+                                set_orientation: gtk::Orientation::Vertical,
+                                set_spacing: 8,
+                                set_margin_top: 28,
+                                set_margin_bottom: 28,
+                                set_margin_start: 24,
+                                set_margin_end: 24,
+
+                                gtk::Label {
+                                    add_css_class: "title-4",
+                                    set_halign: gtk::Align::Center,
+                                    set_justify: gtk::Justification::Center,
+                                    set_wrap: true,
+                                    set_label: "Aucune liste de groupes",
+                                },
+
+                                gtk::Label {
+                                    add_css_class: "dimmed",
+                                    set_halign: gtk::Align::Center,
+                                    set_justify: gtk::Justification::Center,
+                                    set_wrap: true,
+                                    set_label: "Ajoutez une liste manuellement ou utilisez la génération automatique pour répartir les élèves.",
+                                },
+                            },
                         },
                     },
-                    #[local_ref]
-                    list_box -> gtk::ListBox {
+
+                    // Section 2: Associations by period (grouped section)
+                    gtk::Box {
                         set_hexpand: true,
-                        add_css_class: "boxed-list",
-                        set_selection_mode: gtk::SelectionMode::None,
-                        #[watch]
-                        set_visible: !model.params.group_lists.group_list_map.is_empty(),
-                    },
-                    gtk::Label {
-                        set_halign: gtk::Align::Start,
-                        set_label: "<i>Aucune liste à afficher</i>",
-                        set_use_markup: true,
-                        #[watch]
-                        set_visible: model.params.group_lists.group_list_map.is_empty(),
-                    },
-                    gtk::Button {
-                        set_margin_top: 10,
-                        adw::ButtonContent {
-                            set_icon_name: "list-add-symbolic",
-                            set_label: "Ajouter une liste de groupes",
+                        set_orientation: gtk::Orientation::Vertical,
+                        set_spacing: 20,
+
+                        gtk::Box {
+                            set_orientation: gtk::Orientation::Vertical,
+                            set_spacing: 2,
+
+                            gtk::Label {
+                                add_css_class: "title-3",
+                                set_halign: gtk::Align::Start,
+                                set_label: "Associations par période",
+                            },
+
+                            gtk::Label {
+                                add_css_class: "dimmed",
+                                set_use_markup: false,
+                                set_halign: gtk::Align::Start,
+                                set_xalign: 0.0,
+                                set_wrap: true,
+                                #[watch]
+                                set_label: &model.associations_subtitle(),
+                            },
                         },
-                        connect_clicked => GroupListsInput::AddGroupList,
-                    }
+
+                        #[local_ref]
+                        period_box -> gtk::Box {
+                            set_hexpand: true,
+                            set_orientation: gtk::Orientation::Vertical,
+                            set_spacing: 26,
+                            #[watch]
+                            set_visible: model.has_periods(),
+                        },
+
+                        // Empty state (directly on background, no card, since items are period groups)
+                        gtk::Box {
+                            set_orientation: gtk::Orientation::Vertical,
+                            set_spacing: 8,
+                            set_halign: gtk::Align::Center,
+                            set_margin_top: 24,
+                            set_margin_bottom: 24,
+                            set_margin_start: 24,
+                            set_margin_end: 24,
+                            #[watch]
+                            set_visible: !model.has_periods(),
+
+                            gtk::Label {
+                                add_css_class: "title-4",
+                                add_css_class: "dimmed",
+                                set_halign: gtk::Align::Center,
+                                set_justify: gtk::Justification::Center,
+                                set_wrap: true,
+                                set_label: "Aucune période définie",
+                            },
+
+                            gtk::Label {
+                                add_css_class: "dimmed",
+                                set_halign: gtk::Align::Center,
+                                set_justify: gtk::Justification::Center,
+                                set_wrap: true,
+                                set_label: "Définissez d'abord des périodes dans le planning général pour associer vos listes de groupes.",
+                            },
+                        },
+                    },
                 },
-                #[local_ref]
-                period_box -> gtk::Box {
-                    set_hexpand: true,
-                    set_orientation: gtk::Orientation::Vertical,
-                    set_spacing: 30,
-                },
-            }
+            },
         }
     }
 
@@ -406,6 +539,40 @@ impl Component for GroupLists {
 }
 
 impl GroupLists {
+    fn group_lists_subtitle(&self) -> String {
+        let count = self.params.group_lists.group_list_map.len();
+        if count == 0 {
+            return String::from(
+                "Créez des listes de groupes manuellement ou générez-les automatiquement.",
+            );
+        }
+        let word = if count <= 1 {
+            "liste configurée"
+        } else {
+            "listes configurées"
+        };
+        format!("{count} {word}.")
+    }
+
+    fn has_periods(&self) -> bool {
+        self.params.periods.period_ids().next().is_some()
+    }
+
+    fn associations_subtitle(&self) -> String {
+        let period_count = self.params.periods.period_ids().count();
+        if period_count == 0 {
+            return String::from(
+                "Associez une liste de groupes à chaque matière pour chaque période.",
+            );
+        }
+        let word = if period_count <= 1 {
+            "période"
+        } else {
+            "périodes"
+        };
+        format!("Associez une liste de groupes à chaque matière ({period_count} {word}).")
+    }
+
     fn show_edit_dialog(&self, group_list: collomatique_state_colloscopes::group_lists::GroupList) {
         // Pass all students - exclusion is handled inside the dialog
         let filtered_students = self
@@ -461,7 +628,7 @@ impl GroupLists {
                 .expect("the period comes from the document being displayed");
                 associations_display::PeriodEntryData {
                     period_id: *id,
-                    period_text: format!("Associations pour la période {}", period),
+                    period_text: format!("Période {}", period),
                     subjects: self
                         .params
                         .subjects

@@ -3,7 +3,7 @@ mod period_group;
 
 use gtk::prelude::{BoxExt, ButtonExt, GtkWindowExt, OrientableExt, WidgetExt};
 use relm4::factory::FactoryVecDeque;
-use relm4::{ComponentParts, ComponentSender, RelmWidgetExt, SimpleComponent};
+use relm4::{ComponentParts, ComponentSender, SimpleComponent};
 use relm4::{adw, gtk};
 
 use collomatique_greedy_groups::{
@@ -232,15 +232,17 @@ impl Dialog {
 
         let kept_lists_data: Vec<kept_list_row::Data> = lists
             .into_iter()
-            .map(
-                |(group_list_id, title, groups, students)| kept_list_row::Data {
+            .map(|(group_list_id, title, groups, students)| {
+                let group_word = if groups <= 1 { "groupe" } else { "groupes" };
+                let student_word = if students <= 1 { "élève" } else { "élèves" };
+                kept_list_row::Data {
                     group_list_id,
                     title,
-                    subtitle: format!("{} groupes, {} élèves", groups, students),
+                    subtitle: format!("{groups} {group_word} · {students} {student_word}"),
                     // The default: every existing prefilled list is kept as a stability anchor.
                     keep: defaults.kept_lists.contains(&group_list_id),
-                },
-            )
+                }
+            })
             .collect();
 
         self.periods_data = periods_data;
@@ -315,7 +317,8 @@ impl SimpleComponent for Dialog {
                     pack_start = &gtk::Button {
                         set_icon_name: "view-refresh-symbolic",
                         add_css_class: "flat",
-                        set_tooltip: "Réinitialiser : recalculer les matières à recalculer et les listes à conserver comme à l'ouverture",
+                        add_css_class: "circular",
+                        set_tooltip_text: Some("Réinitialiser : recalculer les matières à recalculer et les listes à conserver comme à l'ouverture"),
                         connect_clicked => DialogInput::ResetToDefaults,
                     },
                     pack_end = &gtk::Button {
@@ -338,148 +341,192 @@ impl SimpleComponent for Dialog {
                     },
                 },
                 #[wrap(Some)]
-                set_content = &gtk::Box {
+                set_content = &gtk::Paned {
                     set_hexpand: true,
                     set_vexpand: true,
-                    set_margin_all: 0,
-                    set_spacing: 0,
-                    set_orientation: gtk::Orientation::Vertical,
-                    gtk::Frame {
+                    set_orientation: gtk::Orientation::Horizontal,
+                    set_position: 510,
+                    #[wrap(Some)]
+                    set_start_child = &gtk::Box {
                         set_hexpand: true,
                         set_vexpand: true,
-                        set_margin_all: 5,
-                        gtk::Paned {
+                        set_orientation: gtk::Orientation::Vertical,
+                        set_spacing: 0,
+                        gtk::Box {
                             set_hexpand: true,
-                            set_vexpand: true,
-                            set_margin_all: 0,
                             set_orientation: gtk::Orientation::Horizontal,
-                            set_position: 510,
-                            #[wrap(Some)]
-                            set_start_child = &gtk::Box {
+                            set_spacing: 8,
+                            set_valign: gtk::Align::Center,
+                            set_margin_top: 16,
+                            set_margin_bottom: 12,
+                            set_margin_start: 16,
+                            set_margin_end: 16,
+                            #[watch]
+                            set_visible: model.has_rebuildable_pairs(),
+                            gtk::Label {
+                                add_css_class: "title-4",
+                                set_halign: gtk::Align::Start,
                                 set_hexpand: true,
-                                set_vexpand: true,
-                                set_margin_all: 0,
-                                set_orientation: gtk::Orientation::Vertical,
-                                set_spacing: 5,
-                                gtk::Box {
-                                    set_hexpand: true,
-                                    set_orientation: gtk::Orientation::Horizontal,
-                                    set_spacing: 5,
-                                    set_margin_all: 10,
-                                    #[watch]
-                                    set_visible: model.has_rebuildable_pairs(),
-                                    // Two spacers, not `set_halign: Center`: the heading stays
-                                    // optically centred on the pane while the buttons keep the
-                                    // right edge.
-                                    gtk::Box {
-                                        set_hexpand: true,
-                                    },
-                                    gtk::Label {
-                                        set_label: "<b><big>Matières à recalculer</big></b>",
-                                        set_use_markup: true,
-                                    },
-                                    gtk::Box {
-                                        set_hexpand: true,
-                                    },
-                                    gtk::Button {
-                                        set_icon_name: "object-select-symbolic",
-                                        add_css_class: "flat",
-                                        set_tooltip_text: Some("Activer toutes les listes"),
-                                        connect_clicked => DialogInput::SetAllRebuild(true),
-                                    },
-                                    gtk::Button {
-                                        set_icon_name: "edit-delete-symbolic",
-                                        add_css_class: "flat",
-                                        set_tooltip_text: Some("Désactiver toutes les listes"),
-                                        connect_clicked => DialogInput::SetAllRebuild(false),
-                                    },
+                                set_label: "Matières à recalculer",
+                            },
+                            gtk::Box {
+                                set_orientation: gtk::Orientation::Horizontal,
+                                set_spacing: 2,
+                                set_valign: gtk::Align::Center,
+                                gtk::Button {
+                                    set_icon_name: "object-select-symbolic",
+                                    add_css_class: "flat",
+                                    add_css_class: "circular",
+                                    set_tooltip_text: Some("Activer toutes les listes"),
+                                    connect_clicked => DialogInput::SetAllRebuild(true),
                                 },
-                                gtk::ScrolledWindow {
-                                    set_hexpand: true,
-                                    set_vexpand: true,
-                                    set_policy: (gtk::PolicyType::Never, gtk::PolicyType::Automatic),
-                                    #[watch]
-                                    set_visible: model.has_rebuildable_pairs(),
-                                    #[local_ref]
-                                    periods_box -> gtk::Box {
-                                        set_hexpand: true,
-                                        set_orientation: gtk::Orientation::Vertical,
-                                        set_margin_all: 5,
-                                        set_spacing: 10,
-                                    },
-                                },
-                                gtk::Label {
-                                    set_valign: gtk::Align::Center,
-                                    set_vexpand: true,
-                                    set_hexpand: true,
-                                    set_justify: gtk::Justification::Center,
-                                    set_label: "<b><big>Aucune matière avec interrogations</big></b>",
-                                    set_use_markup: true,
-                                    #[watch]
-                                    set_visible: !model.has_rebuildable_pairs(),
+                                gtk::Button {
+                                    set_icon_name: "edit-delete-symbolic",
+                                    add_css_class: "flat",
+                                    add_css_class: "circular",
+                                    set_tooltip_text: Some("Désactiver toutes les listes"),
+                                    connect_clicked => DialogInput::SetAllRebuild(false),
                                 },
                             },
-                            #[wrap(Some)]
-                            set_end_child = &gtk::Box {
+                        },
+                        gtk::ScrolledWindow {
+                            set_hexpand: true,
+                            set_vexpand: true,
+                            set_policy: (gtk::PolicyType::Never, gtk::PolicyType::Automatic),
+                            #[watch]
+                            set_visible: model.has_rebuildable_pairs(),
+                            #[local_ref]
+                            periods_box -> gtk::Box {
                                 set_hexpand: true,
-                                set_vexpand: true,
-                                set_margin_all: 0,
                                 set_orientation: gtk::Orientation::Vertical,
-                                set_spacing: 5,
-                                gtk::Box {
-                                    set_hexpand: true,
-                                    set_orientation: gtk::Orientation::Horizontal,
-                                    set_spacing: 5,
-                                    set_margin_all: 10,
-                                    #[watch]
-                                    set_visible: model.has_prefilled_lists(),
-                                    gtk::Box {
-                                        set_hexpand: true,
-                                    },
-                                    gtk::Label {
-                                        set_label: "<b><big>Listes existantes à conserver</big></b>",
-                                        set_use_markup: true,
-                                    },
-                                    gtk::Box {
-                                        set_hexpand: true,
-                                    },
-                                    // This pane's switches mean *keep*, not *rebuild*, so its
-                                    // wording follows the pane rather than the other side.
-                                    gtk::Button {
-                                        set_icon_name: "object-select-symbolic",
-                                        add_css_class: "flat",
-                                        set_tooltip_text: Some("Conserver toutes les listes"),
-                                        connect_clicked => DialogInput::SetAllKept(true),
-                                    },
-                                    gtk::Button {
-                                        set_icon_name: "edit-delete-symbolic",
-                                        add_css_class: "flat",
-                                        set_tooltip_text: Some("Ne conserver aucune liste"),
-                                        connect_clicked => DialogInput::SetAllKept(false),
-                                    },
+                                set_margin_top: 4,
+                                set_margin_bottom: 20,
+                                set_margin_start: 16,
+                                set_margin_end: 16,
+                                set_spacing: 18,
+                            },
+                        },
+                        gtk::Box {
+                            set_orientation: gtk::Orientation::Vertical,
+                            set_spacing: 8,
+                            set_valign: gtk::Align::Center,
+                            set_halign: gtk::Align::Center,
+                            set_vexpand: true,
+                            set_hexpand: true,
+                            set_margin_top: 24,
+                            set_margin_bottom: 24,
+                            set_margin_start: 24,
+                            set_margin_end: 24,
+                            #[watch]
+                            set_visible: !model.has_rebuildable_pairs(),
+                            gtk::Label {
+                                add_css_class: "title-4",
+                                add_css_class: "dimmed",
+                                set_halign: gtk::Align::Center,
+                                set_justify: gtk::Justification::Center,
+                                set_wrap: true,
+                                set_label: "Aucune matière avec colles",
+                            },
+                            gtk::Label {
+                                add_css_class: "dimmed",
+                                set_halign: gtk::Align::Center,
+                                set_justify: gtk::Justification::Center,
+                                set_wrap: true,
+                                set_label: "Configurez d'abord des matières comportant des colles pour pouvoir générer des listes.",
+                            },
+                        },
+                    },
+                    #[wrap(Some)]
+                    set_end_child = &gtk::Box {
+                        set_hexpand: true,
+                        set_vexpand: true,
+                        set_orientation: gtk::Orientation::Vertical,
+                        set_spacing: 0,
+                        gtk::Box {
+                            set_hexpand: true,
+                            set_orientation: gtk::Orientation::Horizontal,
+                            set_spacing: 8,
+                            set_valign: gtk::Align::Center,
+                            set_margin_top: 16,
+                            set_margin_bottom: 12,
+                            set_margin_start: 16,
+                            set_margin_end: 16,
+                            #[watch]
+                            set_visible: model.has_prefilled_lists(),
+                            gtk::Label {
+                                add_css_class: "title-4",
+                                set_halign: gtk::Align::Start,
+                                set_hexpand: true,
+                                set_label: "Listes existantes à conserver",
+                            },
+                            // This pane's switches mean *keep*, not *rebuild*, so its
+                            // wording follows the pane rather than the other side.
+                            gtk::Box {
+                                set_orientation: gtk::Orientation::Horizontal,
+                                set_spacing: 2,
+                                set_valign: gtk::Align::Center,
+                                gtk::Button {
+                                    set_icon_name: "object-select-symbolic",
+                                    add_css_class: "flat",
+                                    add_css_class: "circular",
+                                    set_tooltip_text: Some("Conserver toutes les listes"),
+                                    connect_clicked => DialogInput::SetAllKept(true),
                                 },
-                                gtk::ScrolledWindow {
-                                    set_hexpand: true,
-                                    set_vexpand: true,
-                                    set_policy: (gtk::PolicyType::Never, gtk::PolicyType::Automatic),
-                                    #[watch]
-                                    set_visible: model.has_prefilled_lists(),
-                                    #[local_ref]
-                                    kept_lists_box -> adw::PreferencesGroup {
-                                        set_hexpand: true,
-                                        set_margin_all: 5,
-                                    },
+                                gtk::Button {
+                                    set_icon_name: "edit-delete-symbolic",
+                                    add_css_class: "flat",
+                                    add_css_class: "circular",
+                                    set_tooltip_text: Some("Ne conserver aucune liste"),
+                                    connect_clicked => DialogInput::SetAllKept(false),
                                 },
-                                gtk::Label {
-                                    set_valign: gtk::Align::Center,
-                                    set_vexpand: true,
+                            },
+                        },
+                        gtk::ScrolledWindow {
+                            set_hexpand: true,
+                            set_vexpand: true,
+                            set_policy: (gtk::PolicyType::Never, gtk::PolicyType::Automatic),
+                            #[watch]
+                            set_visible: model.has_prefilled_lists(),
+                            gtk::Box {
+                                set_hexpand: true,
+                                set_orientation: gtk::Orientation::Vertical,
+                                set_margin_top: 4,
+                                set_margin_bottom: 20,
+                                set_margin_start: 16,
+                                set_margin_end: 16,
+                                #[local_ref]
+                                kept_lists_box -> adw::PreferencesGroup {
                                     set_hexpand: true,
-                                    set_justify: gtk::Justification::Center,
-                                    set_label: "<b><big>Aucune liste préremplie</big></b>",
-                                    set_use_markup: true,
-                                    #[watch]
-                                    set_visible: !model.has_prefilled_lists(),
                                 },
+                            },
+                        },
+                        gtk::Box {
+                            set_orientation: gtk::Orientation::Vertical,
+                            set_spacing: 8,
+                            set_valign: gtk::Align::Center,
+                            set_halign: gtk::Align::Center,
+                            set_vexpand: true,
+                            set_hexpand: true,
+                            set_margin_top: 24,
+                            set_margin_bottom: 24,
+                            set_margin_start: 24,
+                            set_margin_end: 24,
+                            #[watch]
+                            set_visible: !model.has_prefilled_lists(),
+                            gtk::Label {
+                                add_css_class: "title-4",
+                                add_css_class: "dimmed",
+                                set_halign: gtk::Align::Center,
+                                set_justify: gtk::Justification::Center,
+                                set_wrap: true,
+                                set_label: "Aucune liste préremplie",
+                            },
+                            gtk::Label {
+                                add_css_class: "dimmed",
+                                set_halign: gtk::Align::Center,
+                                set_justify: gtk::Justification::Center,
+                                set_wrap: true,
+                                set_label: "Les listes préremplies existantes apparaîtront ici si vous souhaitez tenir compte de leurs binômes.",
                             },
                         },
                     },

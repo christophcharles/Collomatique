@@ -1,9 +1,9 @@
-use gtk::prelude::{BoxExt, ButtonExt, OrientableExt, WidgetExt};
+use adw::prelude::{ActionRowExt, PreferencesRowExt};
+use gtk::prelude::{BoxExt, ButtonExt, ListBoxRowExt, OrientableExt, WidgetExt};
 use relm4::FactorySender;
-use relm4::RelmWidgetExt;
 use relm4::factory::FactoryView;
-use relm4::gtk;
 use relm4::prelude::{DynamicIndex, FactoryComponent};
+use relm4::{adw, gtk};
 
 #[derive(Debug)]
 pub struct EntryData {
@@ -32,27 +32,42 @@ pub enum EntryOutput {
 }
 
 impl Entry {
-    fn generate_list_name(&self) -> String {
-        self.data.group_list.params().name.clone()
+    fn generate_list_name(&self) -> &str {
+        &self.data.group_list.params().name
     }
 
-    fn generate_students_per_group_text(&self) -> String {
-        let range = &self.data.group_list.params().students_per_group;
-        if range.start() == range.end() {
-            format!("<b>Élèves par groupe :</b> {}", range.start())
+    fn generate_subtitle(&self) -> String {
+        let group_count = self.data.group_list.params().group_names.len();
+        let group_word = if group_count <= 1 {
+            "groupe"
         } else {
-            format!(
-                "<b>Élèves par groupe :</b> {} à {}",
-                range.start(),
-                range.end()
-            )
-        }
+            "groupes"
+        };
+        let group_part = format!("{group_count} {group_word}");
+
+        let range = &self.data.group_list.params().students_per_group;
+        let size_part = if range.start() == range.end() {
+            let n = range.start().get();
+            let student_word = if n <= 1 { "élève" } else { "élèves" };
+            format!("{n} {student_word} par groupe")
+        } else {
+            format!("{} à {} élèves par groupe", range.start(), range.end())
+        };
+
+        let filling_part = if self.data.group_list.is_prefilled() {
+            "préremplie"
+        } else {
+            "remplissage automatique"
+        };
+
+        format!("{group_part} · {size_part} · {filling_part}")
     }
 
-    fn generate_group_count_text(&self) -> String {
+    fn generate_tooltip(&self) -> String {
         format!(
-            "<b>Nombre de groupes :</b> {}",
-            self.data.group_list.params().group_names.len()
+            "{}\n{}",
+            self.generate_list_name(),
+            self.generate_subtitle()
         )
     }
 }
@@ -67,84 +82,44 @@ impl FactoryComponent for Entry {
 
     view! {
         #[root]
-        gtk::Box {
-            set_hexpand: true,
-            set_margin_all: 5,
-            set_orientation: gtk::Orientation::Horizontal,
-            set_spacing: 5,
-            gtk::Button {
-                set_icon_name: "document-edit-symbolic",
-                add_css_class: "flat",
-                connect_clicked => EntryInput::EditClicked,
-                set_tooltip_text: Some("Modifier la liste"),
-            },
-            gtk::Separator {
-                set_orientation: gtk::Orientation::Vertical,
-            },
-            gtk::Label {
-                set_halign: gtk::Align::Start,
-                set_xalign: 0.,
-                set_margin_start: 5,
-                set_margin_end: 5,
-                set_ellipsize: gtk::pango::EllipsizeMode::End,
-                set_width_chars: 20,
-                set_max_width_chars: 20,
-                #[watch]
-                set_label: &self.generate_list_name(),
-                #[watch]
-                set_tooltip_text: Some(&self.generate_list_name()),
-            },
-            gtk::Separator {
-                set_orientation: gtk::Orientation::Vertical,
-            },
-            gtk::Label {
-                set_halign: gtk::Align::Start,
-                set_xalign: 0.,
-                set_margin_start: 5,
-                set_margin_end: 5,
-                #[watch]
-                set_label: &self.generate_students_per_group_text(),
-                set_use_markup: true,
-                set_size_request: (200, -1),
-            },
-            gtk::Separator {
+        adw::ActionRow {
+            set_use_markup: false,
+            set_activatable: false,
+            set_title_lines: 1,
+            set_subtitle_lines: 1,
+            #[watch]
+            set_title: self.generate_list_name(),
+            #[watch]
+            set_subtitle: &self.generate_subtitle(),
+            #[watch]
+            set_tooltip_text: Some(&self.generate_tooltip()),
+
+            add_suffix = &gtk::Box {
                 set_orientation: gtk::Orientation::Horizontal,
-                add_css_class: "spacer",
-            },
-            gtk::Label {
-                set_halign: gtk::Align::Start,
-                set_xalign: 0.,
-                set_margin_start: 5,
-                set_margin_end: 5,
-                #[watch]
-                set_label: &self.generate_group_count_text(),
-                set_use_markup: true,
-            },
-            gtk::Box {
-                set_hexpand: true,
-            },
-            gtk::Label {
-                set_halign: gtk::Align::End,
-                set_margin_end: 5,
-                set_label: "Liste préremplie",
-                set_attributes: Some(&gtk::pango::AttrList::from_string("style italic, scale 0.8").unwrap()),
-                #[watch]
-                set_visible: self.data.group_list.is_prefilled(),
-            },
-            gtk::Separator {
-                set_orientation: gtk::Orientation::Vertical,
-            },
-            gtk::Button {
-                set_icon_name: "edit-copy-symbolic",
-                add_css_class: "flat",
-                connect_clicked => EntryInput::DuplicateClicked,
-                set_tooltip_text: Some("Dupliquer la liste"),
-            },
-            gtk::Button {
-                set_icon_name: "edit-delete-symbolic",
-                add_css_class: "flat",
-                connect_clicked => EntryInput::DeleteClicked,
-                set_tooltip_text: Some("Supprimer la liste"),
+                set_spacing: 2,
+                set_valign: gtk::Align::Center,
+
+                gtk::Button {
+                    set_icon_name: "document-edit-symbolic",
+                    add_css_class: "flat",
+                    add_css_class: "circular",
+                    connect_clicked => EntryInput::EditClicked,
+                    set_tooltip_text: Some("Modifier la liste"),
+                },
+                gtk::Button {
+                    set_icon_name: "edit-copy-symbolic",
+                    add_css_class: "flat",
+                    add_css_class: "circular",
+                    connect_clicked => EntryInput::DuplicateClicked,
+                    set_tooltip_text: Some("Dupliquer la liste"),
+                },
+                gtk::Button {
+                    set_icon_name: "user-trash-symbolic",
+                    add_css_class: "flat",
+                    add_css_class: "circular",
+                    connect_clicked => EntryInput::DeleteClicked,
+                    set_tooltip_text: Some("Supprimer la liste"),
+                },
             },
         }
     }

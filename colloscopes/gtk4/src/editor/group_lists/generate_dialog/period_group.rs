@@ -66,33 +66,43 @@ impl FactoryComponent for PeriodGroup {
         #[root]
         gtk::Box {
             set_orientation: gtk::Orientation::Vertical,
+            set_spacing: 6,
             // The period name used to be the preferences group's own title, which left
             // nowhere to hang a button. It moves out onto a label line of its own, the
             // way the association panel already lays out a period header.
             gtk::Box {
                 set_hexpand: true,
                 set_orientation: gtk::Orientation::Horizontal,
-                set_spacing: 5,
+                set_spacing: 8,
+                set_valign: gtk::Align::Center,
                 gtk::Label {
+                    add_css_class: "heading",
+                    set_use_markup: false,
                     set_halign: gtk::Align::Start,
+                    set_xalign: 0.0,
+                    set_hexpand: true,
+                    set_ellipsize: gtk::pango::EllipsizeMode::End,
                     #[watch]
                     set_label: &self.data.title,
-                    set_attributes: Some(&gtk::pango::AttrList::from_string("weight bold").unwrap()),
                 },
                 gtk::Box {
-                    set_hexpand: true,
-                },
-                gtk::Button {
-                    set_icon_name: "object-select-symbolic",
-                    add_css_class: "flat",
-                    set_tooltip_text: Some("Activer toutes les listes de la période"),
-                    connect_clicked => PeriodGroupInput::SetAll(true),
-                },
-                gtk::Button {
-                    set_icon_name: "edit-delete-symbolic",
-                    add_css_class: "flat",
-                    set_tooltip_text: Some("Désactiver toutes les listes de la période"),
-                    connect_clicked => PeriodGroupInput::SetAll(false),
+                    set_orientation: gtk::Orientation::Horizontal,
+                    set_spacing: 2,
+                    set_valign: gtk::Align::Center,
+                    gtk::Button {
+                        set_icon_name: "object-select-symbolic",
+                        add_css_class: "flat",
+                        add_css_class: "circular",
+                        set_tooltip_text: Some("Activer toutes les listes de la période"),
+                        connect_clicked => PeriodGroupInput::SetAll(true),
+                    },
+                    gtk::Button {
+                        set_icon_name: "edit-delete-symbolic",
+                        add_css_class: "flat",
+                        add_css_class: "circular",
+                        set_tooltip_text: Some("Désactiver toutes les listes de la période"),
+                        connect_clicked => PeriodGroupInput::SetAll(false),
+                    },
                 },
             },
             #[local_ref]
@@ -226,6 +236,7 @@ impl FactoryComponent for SubjectRow {
         #[root]
         #[name(switch_row)]
         adw::SwitchRow {
+            set_use_markup: false,
             #[watch]
             set_title: &self.data.title,
             // The error, when there is one, takes the subtitle line — right below the subject
