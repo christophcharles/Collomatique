@@ -1,6 +1,6 @@
 use adw::prelude::{ActionRowExt, PreferencesGroupExt, PreferencesRowExt};
 use gtk::prelude::{AdjustmentExt, BoxExt, ButtonExt, GtkWindowExt, OrientableExt, WidgetExt};
-use relm4::{ComponentParts, ComponentSender, RelmWidgetExt, SimpleComponent};
+use relm4::{ComponentParts, ComponentSender, SimpleComponent};
 use relm4::{adw, gtk};
 
 use collomatique_state_colloscopes::balancing::BalancingOptions;
@@ -57,7 +57,7 @@ pub enum DialogOutput {
 impl Dialog {
     fn generate_params_name(&self) -> String {
         match &self.subject_name {
-            Some(name) => format!("Matière concernée : {}", name),
+            Some(name) => name.clone(),
             None => "Paramètres globaux".into(),
         }
     }
@@ -83,6 +83,12 @@ impl SimpleComponent for Dialog {
                 add_top_bar = &adw::HeaderBar {
                     set_show_start_title_buttons: false,
                     set_show_end_title_buttons: false,
+                    #[wrap(Some)]
+                    set_title_widget = &adw::WindowTitle {
+                        set_title: "Paramètres d'équilibrage",
+                        #[watch]
+                        set_subtitle: &model.generate_params_name(),
+                    },
                     pack_start = &gtk::Button {
                         set_label: "Annuler",
                         connect_clicked => DialogInput::Cancel,
@@ -93,162 +99,146 @@ impl SimpleComponent for Dialog {
                         connect_clicked => DialogInput::Accept,
                     },
                 },
+                #[name(scrolled_window)]
                 #[wrap(Some)]
-                set_content = &gtk::Box {
+                set_content = &gtk::ScrolledWindow {
                     set_hexpand: true,
-                    set_vexpand: true,
-                    set_margin_all: 5,
-                    set_spacing: 10,
-                    set_orientation: gtk::Orientation::Vertical,
-                    #[name(scrolled_window)]
-                    gtk::ScrolledWindow {
+                    set_policy: (gtk::PolicyType::Never, gtk::PolicyType::Automatic),
+                    gtk::Box {
                         set_hexpand: true,
-                        set_vexpand: true,
-                        set_policy: (gtk::PolicyType::Never, gtk::PolicyType::Automatic),
-                        gtk::Box {
+                        set_margin_top: 16,
+                        set_margin_bottom: 20,
+                        set_margin_start: 16,
+                        set_margin_end: 16,
+                        set_spacing: 18,
+                        set_orientation: gtk::Orientation::Vertical,
+                        adw::PreferencesGroup {
+                            set_title: "Rotation des colleurs",
+                            set_description: Some("Un élève ne doit pas toujours tomber sur le même colleur. Ses colles sont réparties entre les colleurs de la matière, proportionnellement au nombre de créneaux de chacun. Si l'équilibrage est activé sans contrainte stricte, le logiciel s'en approche au mieux."),
                             set_hexpand: true,
-                            set_margin_all: 5,
-                            set_spacing: 10,
-                            set_orientation: gtk::Orientation::Vertical,
-                            adw::PreferencesGroup {
-                                set_title: "Rotation des colleurs",
-                                set_description: Some("Un élève ne doit pas toujours tomber sur le même colleur. Ses colles sont réparties entre les colleurs de la matière, proportionnellement au nombre de créneaux de chacun. Si l'équilibrage est activé sans contrainte stricte, le logiciel s'en approche au mieux."),
-                                set_margin_all: 5,
+                            adw::SwitchRow {
                                 set_hexpand: true,
-                                adw::SwitchRow {
-                                    set_hexpand: true,
-                                    set_use_markup: false,
-                                    set_title: "Activer",
-                                    set_subtitle: "Si désactivé, cet équilibrage n'est ni imposé ni même recherché. Le calcul du colloscope est alors plus rapide.",
-                                    #[track(self.should_redraw)]
-                                    set_active: model.has_teacher_rotation,
-                                    connect_active_notify[sender] => move |widget| {
-                                        let value = widget.is_active();
-                                        sender.input(DialogInput::UpdateHasTeacherRotation(value));
-                                    },
-                                },
-                                adw::SwitchRow {
-                                    set_hexpand: true,
-                                    set_use_markup: false,
-                                    set_title: "Contrainte stricte",
-                                    set_subtitle: "Si activé, la répartition devient obligatoire sur toute suite de semaines. Le colloscope peut alors devenir impossible à générer.",
-                                    #[watch]
-                                    set_visible: model.has_teacher_rotation,
-                                    #[track(self.should_redraw)]
-                                    set_active: model.strict_teacher_rotation,
-                                    connect_active_notify[sender] => move |widget| {
-                                        let value = widget.is_active();
-                                        sender.input(DialogInput::UpdateStrictTeacherRotation(value));
-                                    },
+                                set_use_markup: false,
+                                set_title: "Activer",
+                                set_subtitle: "Si désactivé, cet équilibrage n'est ni imposé ni même recherché. Le calcul du colloscope est alors plus rapide.",
+                                #[track(self.should_redraw)]
+                                set_active: model.has_teacher_rotation,
+                                connect_active_notify[sender] => move |widget| {
+                                    let value = widget.is_active();
+                                    sender.input(DialogInput::UpdateHasTeacherRotation(value));
                                 },
                             },
-                            adw::PreferencesGroup {
-                                set_title: "Rotation des créneaux",
-                                set_description: Some("Un élève ne doit pas toujours être collé au même horaire. Ses colles sont réparties entre les créneaux de la matière, proportionnellement à la fréquence de chacun. Si l'équilibrage est activé sans contrainte stricte, le logiciel s'en approche au mieux."),
-                                set_margin_all: 5,
+                            adw::SwitchRow {
                                 set_hexpand: true,
-                                adw::SwitchRow {
-                                    set_hexpand: true,
-                                    set_use_markup: false,
-                                    set_title: "Activer",
-                                    set_subtitle: "Si désactivé, cet équilibrage n'est ni imposé ni même recherché. Le calcul du colloscope est alors plus rapide.",
-                                    #[track(self.should_redraw)]
-                                    set_active: model.has_slot_rotation,
-                                    connect_active_notify[sender] => move |widget| {
-                                        let value = widget.is_active();
-                                        sender.input(DialogInput::UpdateHasSlotRotation(value));
-                                    },
-                                },
-                                adw::SwitchRow {
-                                    set_hexpand: true,
-                                    set_use_markup: false,
-                                    set_title: "Contrainte stricte",
-                                    set_subtitle: "Si activé, la répartition devient obligatoire sur toute suite de semaines. Le colloscope peut alors devenir impossible à générer.",
-                                    #[watch]
-                                    set_visible: model.has_slot_rotation,
-                                    #[track(self.should_redraw)]
-                                    set_active: model.strict_slot_rotation,
-                                    connect_active_notify[sender] => move |widget| {
-                                        let value = widget.is_active();
-                                        sender.input(DialogInput::UpdateStrictSlotRotation(value));
-                                    },
-                                },
-                            },
-                            adw::PreferencesGroup {
-                                set_title: "Éviter deux fois de suite le même colleur",
-                                set_description: Some("Deux colles qui se suivent ne devraient pas être assurées par le même colleur. Si la règle est activée sans contrainte stricte, une répétition reste possible mais elle est évitée autant que possible."),
-                                set_margin_all: 5,
-                                set_hexpand: true,
-                                adw::SwitchRow {
-                                    set_hexpand: true,
-                                    set_use_markup: false,
-                                    set_title: "Activer",
-                                    set_subtitle: "Si désactivé, cette règle n'est ni imposée ni même recherchée. Le calcul du colloscope est alors plus rapide.",
-                                    #[track(self.should_redraw)]
-                                    set_active: model.has_avoid_twice_in_a_row,
-                                    connect_active_notify[sender] => move |widget| {
-                                        let value = widget.is_active();
-                                        sender.input(DialogInput::UpdateHasAvoidTwiceInARow(value));
-                                    },
-                                },
-                                adw::SwitchRow {
-                                    set_hexpand: true,
-                                    set_use_markup: false,
-                                    set_title: "Contrainte stricte",
-                                    set_subtitle: "Si activé, la répétition est interdite. Attention : c'est impossible si la matière n'a qu'un seul colleur.",
-                                    #[watch]
-                                    set_visible: model.has_avoid_twice_in_a_row,
-                                    #[track(self.should_redraw)]
-                                    set_active: model.strict_avoid_twice_in_a_row,
-                                    connect_active_notify[sender] => move |widget| {
-                                        let value = widget.is_active();
-                                        sender.input(DialogInput::UpdateStrictAvoidTwiceInARow(value));
-                                    },
-                                },
-                            },
-                            adw::PreferencesGroup {
-                                set_title: "Rotation annuelle des colleurs",
-                                set_description: Some("Sur l'année entière, un élève ne peut pas dépasser la part de colles qui revient à chaque colleur. Seul le total de l'année est contrôlé, pas la régularité."),
-                                set_margin_all: 5,
-                                set_hexpand: true,
-                                adw::SwitchRow {
-                                    set_hexpand: true,
-                                    set_use_markup: false,
-                                    set_title: "Activer",
-                                    set_subtitle: "Contrainte stricte supplémentaire. Utile surtout si la rotation des colleurs n'est pas stricte.",
-                                    #[track(self.should_redraw)]
-                                    set_active: model.has_year_teacher_rotation,
-                                    connect_active_notify[sender] => move |widget| {
-                                        let value = widget.is_active();
-                                        sender.input(DialogInput::UpdateHasYearTeacherRotation(value));
-                                    },
-                                },
-                            },
-                            adw::PreferencesGroup {
-                                set_title: "Rotation des colleurs par période",
-                                set_description: Some("Même règle, mais appliquée à l'intérieur de chaque période. Un élève ne peut donc pas voir surtout un colleur au premier trimestre et surtout un autre au second."),
-                                set_margin_all: 5,
-                                set_hexpand: true,
-                                adw::SwitchRow {
-                                    set_hexpand: true,
-                                    set_use_markup: false,
-                                    set_title: "Activer",
-                                    set_subtitle: "Contrainte stricte supplémentaire, plus exigeante que la rotation annuelle.",
-                                    #[track(self.should_redraw)]
-                                    set_active: model.has_period_teacher_rotation,
-                                    connect_active_notify[sender] => move |widget| {
-                                        let value = widget.is_active();
-                                        sender.input(DialogInput::UpdateHasPeriodTeacherRotation(value));
-                                    },
+                                set_use_markup: false,
+                                set_title: "Contrainte stricte",
+                                set_subtitle: "Si activé, la répartition devient obligatoire sur toute suite de semaines. Le colloscope peut alors devenir impossible à générer.",
+                                #[watch]
+                                set_visible: model.has_teacher_rotation,
+                                #[track(self.should_redraw)]
+                                set_active: model.strict_teacher_rotation,
+                                connect_active_notify[sender] => move |widget| {
+                                    let value = widget.is_active();
+                                    sender.input(DialogInput::UpdateStrictTeacherRotation(value));
                                 },
                             },
                         },
-                    },
-                    gtk::Label {
-                        set_margin_all: 5,
-                        #[watch]
-                        set_label: &model.generate_params_name(),
-                        set_attributes: Some(&gtk::pango::AttrList::from_string("weight bold").unwrap()),
+                        adw::PreferencesGroup {
+                            set_title: "Rotation des créneaux",
+                            set_description: Some("Un élève ne doit pas toujours être collé au même horaire. Ses colles sont réparties entre les créneaux de la matière, proportionnellement à la fréquence de chacun. Si l'équilibrage est activé sans contrainte stricte, le logiciel s'en approche au mieux."),
+                            set_hexpand: true,
+                            adw::SwitchRow {
+                                set_hexpand: true,
+                                set_use_markup: false,
+                                set_title: "Activer",
+                                set_subtitle: "Si désactivé, cet équilibrage n'est ni imposé ni même recherché. Le calcul du colloscope est alors plus rapide.",
+                                #[track(self.should_redraw)]
+                                set_active: model.has_slot_rotation,
+                                connect_active_notify[sender] => move |widget| {
+                                    let value = widget.is_active();
+                                    sender.input(DialogInput::UpdateHasSlotRotation(value));
+                                },
+                            },
+                            adw::SwitchRow {
+                                set_hexpand: true,
+                                set_use_markup: false,
+                                set_title: "Contrainte stricte",
+                                set_subtitle: "Si activé, la répartition devient obligatoire sur toute suite de semaines. Le colloscope peut alors devenir impossible à générer.",
+                                #[watch]
+                                set_visible: model.has_slot_rotation,
+                                #[track(self.should_redraw)]
+                                set_active: model.strict_slot_rotation,
+                                connect_active_notify[sender] => move |widget| {
+                                    let value = widget.is_active();
+                                    sender.input(DialogInput::UpdateStrictSlotRotation(value));
+                                },
+                            },
+                        },
+                        adw::PreferencesGroup {
+                            set_title: "Éviter deux fois de suite le même colleur",
+                            set_description: Some("Deux colles qui se suivent ne devraient pas être assurées par le même colleur. Si la règle est activée sans contrainte stricte, une répétition reste possible mais elle est évitée autant que possible."),
+                            set_hexpand: true,
+                            adw::SwitchRow {
+                                set_hexpand: true,
+                                set_use_markup: false,
+                                set_title: "Activer",
+                                set_subtitle: "Si désactivé, cette règle n'est ni imposée ni même recherchée. Le calcul du colloscope est alors plus rapide.",
+                                #[track(self.should_redraw)]
+                                set_active: model.has_avoid_twice_in_a_row,
+                                connect_active_notify[sender] => move |widget| {
+                                    let value = widget.is_active();
+                                    sender.input(DialogInput::UpdateHasAvoidTwiceInARow(value));
+                                },
+                            },
+                            adw::SwitchRow {
+                                set_hexpand: true,
+                                set_use_markup: false,
+                                set_title: "Contrainte stricte",
+                                set_subtitle: "Si activé, la répétition est interdite. Attention : c'est impossible si la matière n'a qu'un seul colleur.",
+                                #[watch]
+                                set_visible: model.has_avoid_twice_in_a_row,
+                                #[track(self.should_redraw)]
+                                set_active: model.strict_avoid_twice_in_a_row,
+                                connect_active_notify[sender] => move |widget| {
+                                    let value = widget.is_active();
+                                    sender.input(DialogInput::UpdateStrictAvoidTwiceInARow(value));
+                                },
+                            },
+                        },
+                        adw::PreferencesGroup {
+                            set_title: "Rotation annuelle des colleurs",
+                            set_description: Some("Sur l'année entière, un élève ne peut pas dépasser la part de colles qui revient à chaque colleur. Seul le total de l'année est contrôlé, pas la régularité."),
+                            set_hexpand: true,
+                            adw::SwitchRow {
+                                set_hexpand: true,
+                                set_use_markup: false,
+                                set_title: "Activer",
+                                set_subtitle: "Contrainte stricte supplémentaire. Utile surtout si la rotation des colleurs n'est pas stricte.",
+                                #[track(self.should_redraw)]
+                                set_active: model.has_year_teacher_rotation,
+                                connect_active_notify[sender] => move |widget| {
+                                    let value = widget.is_active();
+                                    sender.input(DialogInput::UpdateHasYearTeacherRotation(value));
+                                },
+                            },
+                        },
+                        adw::PreferencesGroup {
+                            set_title: "Rotation des colleurs par période",
+                            set_description: Some("Même règle, mais appliquée à l'intérieur de chaque période. Un élève ne peut donc pas voir surtout un colleur au premier trimestre et surtout un autre au second."),
+                            set_hexpand: true,
+                            adw::SwitchRow {
+                                set_hexpand: true,
+                                set_use_markup: false,
+                                set_title: "Activer",
+                                set_subtitle: "Contrainte stricte supplémentaire, plus exigeante que la rotation annuelle.",
+                                #[track(self.should_redraw)]
+                                set_active: model.has_period_teacher_rotation,
+                                connect_active_notify[sender] => move |widget| {
+                                    let value = widget.is_active();
+                                    sender.input(DialogInput::UpdateHasPeriodTeacherRotation(value));
+                                },
+                            },
+                        },
                     },
                 },
             }
