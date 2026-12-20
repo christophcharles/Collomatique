@@ -19,7 +19,7 @@ use crate::widgets::sheet_params::{SheetReadParams, SheetSourceParams};
 
 use super::catalog;
 use super::model::{
-    ActionCall, BaseType, ColumnRefMode, ConstantValue, DiagnosticSeverity, EntityType,
+    ActionCall, BaseType, ColumnRef, ConstantValue, DiagnosticSeverity, EntityType,
     FullNameSplitMode, FunctionCall, ImportPlan, NamePart, PlanColId, PlanDiagnostic, ScalarType,
     Section, Step, ValueInput, ValueType, VarId, VariableStep,
 };
@@ -78,7 +78,8 @@ pub fn generate_script(
 
     let var_types = plan.infer_var_types();
     let scope = IdentifierScope::from_plan(plan);
-    let features = UsedFeatures::scan(plan, &var_types);
+    let col_usages = ColumnUsagePlan::analyze(plan, sheet);
+    let features = UsedFeatures::scan(plan, sheet, &var_types, &col_usages);
 
     let tx_label = {
         let trimmed = plan.transaction_label.trim();
@@ -94,7 +95,15 @@ pub fn generate_script(
     emit_header_and_imports(&mut out, tx_label, &features);
     emit_constants(&mut out, tx_label, read_params);
     emit_helpers(&mut out, &features);
-    emit_main(&mut out, plan, sheet, read_params, &var_types, &scope);
+    emit_main(
+        &mut out,
+        plan,
+        sheet,
+        read_params,
+        &var_types,
+        &scope,
+        &col_usages,
+    );
 
     let columns = plan
         .export_columns(sheet)
@@ -308,6 +317,97 @@ impl IdentifierScope {
 }
 
 // ============================================================================
+// Static column usage analysis (required vs optional-only columns)
+// ============================================================================
+
+struct ColumnUsage {
+    col_ref: ColumnRef,
+    /// Deduplicated human-readable labels of steps requiring this column (`required: true`).
+    required_by: Vec<String>,
+    /// Whether at least one usage has `required: false`.
+    #[allow(dead_code)]
+    has_optional: bool,
+}
+
+struct ColumnUsagePlan {
+    /// All referenced columns grouped by [`ColumnRef`] in first-seen order.
+    usages: Vec<ColumnUsage>,
+}
+
+fn step_requirement_label(step: &Step) -> String {
+    match step {
+        Step::Variable(var) => match var.name.as_deref() {
+            Some(raw) if !raw.trim().is_empty() => sanitize_comment(raw.trim()),
+            _ => {
+                let labels: Vec<&str> = var
+                    .fallbacks
+                    .iter()
+                    .map(|f| catalog::function_meta(f.kind()).label)
+                    .collect();
+                if labels.is_empty() {
+                    format!("var#{}", var.id.get())
+                } else {
+                    sanitize_comment(&labels.join(" puis "))
+                }
+            }
+        },
+        Step::Action(act) => sanitize_comment(catalog::action_meta(act.action.kind()).label),
+    }
+}
+
+impl ColumnUsagePlan {
+    fn analyze(plan: &ImportPlan, sheet: &Sheet) -> Self {
+        let mut usages: Vec<ColumnUsage> = Vec::new();
+        for section in [Section::BeforeLoop, Section::PerRow] {
+            for step in plan.section(section) {
+                let step_label = step_requirement_label(step);
+                for (input, _) in step.inputs() {
+                    if let ValueInput::Column { id, required } = input {
+                        let col_ref = plan
+                            .resolve_col_ref_for_codegen(*id, sheet)
+                            .expect("validated plan guarantees column resolves for codegen");
+                        let entry = match usages.iter_mut().find(|u| u.col_ref == col_ref) {
+                            Some(existing) => existing,
+                            None => {
+                                usages.push(ColumnUsage {
+                                    col_ref,
+                                    required_by: Vec::new(),
+                                    has_optional: false,
+                                });
+                                usages.last_mut().expect("just pushed")
+                            }
+                        };
+                        if *required {
+                            if !entry.required_by.contains(&step_label) {
+                                entry.required_by.push(step_label.clone());
+                            }
+                        } else {
+                            entry.has_optional = true;
+                        }
+                    }
+                }
+            }
+        }
+        ColumnUsagePlan { usages }
+    }
+
+    fn is_required(&self, col_ref: &ColumnRef) -> bool {
+        self.usages
+            .iter()
+            .find(|u| &u.col_ref == col_ref)
+            .is_some_and(|u| !u.required_by.is_empty())
+    }
+
+    fn required_columns(&self) -> impl Iterator<Item = &ColumnUsage> {
+        self.usages.iter().filter(|u| !u.required_by.is_empty())
+    }
+
+    fn optional_only_columns(&self) -> impl Iterator<Item = &ColumnUsage> {
+        self.usages.iter().filter(|u| u.required_by.is_empty())
+    }
+}
+
+// ============================================================================
 // Feature & helper usage scanner (minimal imports & helpers)
 // ============================================================================
 
@@ -318,8 +418,17 @@ struct UsedFeatures {
     itertools: bool,
     unicodedata: bool,
 
-    // Helper functions
+    // Optional column cell readers
+    read_text: bool,
+    read_int: bool,
+    read_float: bool,
+    read_bool: bool,
+    read_date: bool,
+    read_time: bool,
+    read_duration: bool,
     read_weekday: bool,
+
+    // Helper functions
     duration_to_minutes: bool,
     split_full_name: bool,
     split_text: bool,
@@ -340,7 +449,12 @@ struct UsedFeatures {
 }
 
 impl UsedFeatures {
-    fn scan(plan: &ImportPlan, var_types: &BTreeMap<VarId, ValueType>) -> Self {
+    fn scan(
+        plan: &ImportPlan,
+        sheet: &Sheet,
+        var_types: &BTreeMap<VarId, ValueType>,
+        col_usages: &ColumnUsagePlan,
+    ) -> Self {
         let mut used = UsedFeatures::default();
 
         for section in [Section::BeforeLoop, Section::PerRow] {
@@ -350,7 +464,7 @@ impl UsedFeatures {
                 }
 
                 for (input, expected) in step.inputs() {
-                    used.record_input(input, expected.base_type);
+                    used.record_input(input, expected.base_type, plan, sheet, col_usages);
                 }
 
                 match step {
@@ -373,11 +487,33 @@ impl UsedFeatures {
         used
     }
 
-    fn record_input(&mut self, input: &ValueInput, expected_base: BaseType) {
+    fn record_input(
+        &mut self,
+        input: &ValueInput,
+        expected_base: BaseType,
+        plan: &ImportPlan,
+        sheet: &Sheet,
+        col_usages: &ColumnUsagePlan,
+    ) {
         match input {
-            ValueInput::Column(_) => {
-                if expected_base == BaseType::Scalar(ScalarType::Weekday) {
-                    self.read_weekday = true;
+            ValueInput::Column { id, .. } => {
+                let scalar = expected_base
+                    .as_scalar()
+                    .expect("validated plan forbids reading a column as an entity");
+                let col_ref = plan
+                    .resolve_col_ref_for_codegen(*id, sheet)
+                    .expect("validated plan guarantees column resolves for codegen");
+                let is_required = col_usages.is_required(&col_ref);
+                match scalar {
+                    ScalarType::Weekday => self.read_weekday = true,
+                    ScalarType::Text if !is_required => self.read_text = true,
+                    ScalarType::Int if !is_required => self.read_int = true,
+                    ScalarType::Float if !is_required => self.read_float = true,
+                    ScalarType::Bool if !is_required => self.read_bool = true,
+                    ScalarType::Date if !is_required => self.read_date = true,
+                    ScalarType::Time if !is_required => self.read_time = true,
+                    ScalarType::Duration if !is_required => self.read_duration = true,
+                    _ => {}
                 }
             }
             ValueInput::Constant(c) => self.record_constant(c),
@@ -548,43 +684,58 @@ fn entity_collection_attr(entity: EntityType) -> &'static str {
     }
 }
 
+fn col_key_literal(col_ref: &ColumnRef) -> String {
+    match col_ref {
+        ColumnRef::ByHeader(header) => py_str(header),
+        ColumnRef::ByIndex(pos) => pos.to_string(),
+    }
+}
+
 fn col_read_expr(
     plan_col_id: PlanColId,
     expected_base: BaseType,
     plan: &ImportPlan,
     sheet: &Sheet,
+    col_usages: &ColumnUsagePlan,
 ) -> String {
-    let col_id = plan
-        .resolve_col_for_sheet(plan_col_id, sheet)
-        .expect("validated plan guarantees column is bound and present in sheet");
-    let cell_expr = match plan.column_ref_mode {
-        ColumnRefMode::ByHeader => {
-            let header = sheet
-                .header(col_id)
-                .expect("validated ByHeader plan guarantees column header exists");
-            format!("row[{}]", py_str(header))
-        }
-        ColumnRefMode::ByIndex => {
-            let pos = sheet
-                .column_position(col_id)
-                .expect("validated plan guarantees column exists");
-            format!("row[{pos}]")
-        }
-    };
+    let col_ref = plan
+        .resolve_col_ref_for_codegen(plan_col_id, sheet)
+        .expect("validated plan guarantees column resolves for codegen");
+    let key = col_key_literal(&col_ref);
+    let is_required = col_usages.is_required(&col_ref);
 
     let scalar = expected_base
         .as_scalar()
         .expect("validated plan forbids reading a column as an entity");
 
-    match scalar {
-        ScalarType::Text => format!("{cell_expr}.to_text()"),
-        ScalarType::Int => format!("{cell_expr}.to_int()"),
-        ScalarType::Float => format!("{cell_expr}.to_float()"),
-        ScalarType::Bool => format!("{cell_expr}.to_bool()"),
-        ScalarType::Date => format!("{cell_expr}.to_date()"),
-        ScalarType::Time => format!("{cell_expr}.to_time()"),
-        ScalarType::Duration => format!("{cell_expr}.to_duration()"),
-        ScalarType::Weekday => format!("_read_weekday({cell_expr})"),
+    if scalar == ScalarType::Weekday {
+        return format!("_read_weekday(row, {key})");
+    }
+
+    if is_required {
+        let method = match scalar {
+            ScalarType::Text => "to_text",
+            ScalarType::Int => "to_int",
+            ScalarType::Float => "to_float",
+            ScalarType::Bool => "to_bool",
+            ScalarType::Date => "to_date",
+            ScalarType::Time => "to_time",
+            ScalarType::Duration => "to_duration",
+            ScalarType::Weekday => unreachable!(),
+        };
+        format!("row[{key}].{method}()")
+    } else {
+        let helper = match scalar {
+            ScalarType::Text => "_read_text",
+            ScalarType::Int => "_read_int",
+            ScalarType::Float => "_read_float",
+            ScalarType::Bool => "_read_bool",
+            ScalarType::Date => "_read_date",
+            ScalarType::Time => "_read_time",
+            ScalarType::Duration => "_read_duration",
+            ScalarType::Weekday => unreachable!(),
+        };
+        format!("{helper}(row, {key})")
     }
 }
 
@@ -642,6 +793,83 @@ fn emit_constants(out: &mut String, tx_label: &str, read_params: &SheetReadParam
 }
 
 fn emit_helpers(out: &mut String, features: &UsedFeatures) {
+    if features.read_text {
+        out.push_str(
+            r#"def _read_text(row, key):
+    cell = row.get(key)
+    return cell.to_text() if cell is not None else None
+
+
+"#,
+        );
+    }
+
+    if features.read_int {
+        out.push_str(
+            r#"def _read_int(row, key):
+    cell = row.get(key)
+    return cell.to_int() if cell is not None else None
+
+
+"#,
+        );
+    }
+
+    if features.read_float {
+        out.push_str(
+            r#"def _read_float(row, key):
+    cell = row.get(key)
+    return cell.to_float() if cell is not None else None
+
+
+"#,
+        );
+    }
+
+    if features.read_bool {
+        out.push_str(
+            r#"def _read_bool(row, key):
+    cell = row.get(key)
+    return cell.to_bool() if cell is not None else None
+
+
+"#,
+        );
+    }
+
+    if features.read_date {
+        out.push_str(
+            r#"def _read_date(row, key):
+    cell = row.get(key)
+    return cell.to_date() if cell is not None else None
+
+
+"#,
+        );
+    }
+
+    if features.read_time {
+        out.push_str(
+            r#"def _read_time(row, key):
+    cell = row.get(key)
+    return cell.to_time() if cell is not None else None
+
+
+"#,
+        );
+    }
+
+    if features.read_duration {
+        out.push_str(
+            r#"def _read_duration(row, key):
+    cell = row.get(key)
+    return cell.to_duration() if cell is not None else None
+
+
+"#,
+        );
+    }
+
     if features.read_weekday {
         out.push_str(
             r#"_WEEKDAYS = {
@@ -693,7 +921,10 @@ fn emit_helpers(out: &mut String, features: &UsedFeatures) {
 }
 
 
-def _read_weekday(cell):
+def _read_weekday(row, key):
+    cell = row.get(key)
+    if cell is None:
+        return None
     text = cell.to_text()
     if text is None:
         return None
@@ -1144,6 +1375,67 @@ def _read_weekday(cell):
     }
 }
 
+fn emit_column_checks(out: &mut String, col_usages: &ColumnUsagePlan) {
+    let required: Vec<&ColumnUsage> = col_usages.required_columns().collect();
+    if !required.is_empty() {
+        out.push('\n');
+        write_indented(out, 1, "# Colonnes obligatoires");
+        for usage in required {
+            let req_list = usage.required_by.join(", ");
+            write_indented(out, 1, &format!("# Exigée par : {req_list}"));
+            match &usage.col_ref {
+                ColumnRef::ByHeader(header) => {
+                    write_indented(
+                        out,
+                        1,
+                        &format!("if {} not in sheet.headers:", py_str(header)),
+                    );
+                    let msg =
+                        format!("Colonne obligatoire introuvable dans le fichier : « {header} ».");
+                    write_indented(out, 2, &format!("raise ValueError({})", py_str(&msg)));
+                }
+                ColumnRef::ByIndex(pos) => {
+                    write_indented(out, 1, &format!("if sheet.column_count <= {pos}:"));
+                    let msg = format!(
+                        "Colonne obligatoire introuvable dans le fichier : colonne n° {}.",
+                        pos + 1
+                    );
+                    write_indented(out, 2, &format!("raise ValueError({})", py_str(&msg)));
+                }
+            }
+        }
+    }
+
+    let optional: Vec<&ColumnUsage> = col_usages.optional_only_columns().collect();
+    if !optional.is_empty() {
+        out.push('\n');
+        write_indented(out, 1, "# Colonnes facultatives");
+        for usage in optional {
+            match &usage.col_ref {
+                ColumnRef::ByHeader(header) => {
+                    write_indented(
+                        out,
+                        1,
+                        &format!("if {} not in sheet.headers:", py_str(header)),
+                    );
+                    let msg = format!(
+                        "Avertissement : colonne absente dans le fichier (ignorée) : « {header} »."
+                    );
+                    write_indented(out, 2, &format!("print({})", py_str(&msg)));
+                }
+                ColumnRef::ByIndex(pos) => {
+                    write_indented(out, 1, &format!("if sheet.column_count <= {pos}:"));
+                    let msg = format!(
+                        "Avertissement : colonne absente dans le fichier (ignorée) : colonne n° {}.",
+                        pos + 1
+                    );
+                    write_indented(out, 2, &format!("print({})", py_str(&msg)));
+                }
+            }
+        }
+    }
+}
+
 fn emit_main(
     out: &mut String,
     plan: &ImportPlan,
@@ -1151,6 +1443,7 @@ fn emit_main(
     read_params: &SheetReadParams,
     var_types: &BTreeMap<VarId, ValueType>,
     scope: &IdentifierScope,
+    col_usages: &ColumnUsagePlan,
 ) {
     out.push_str(
         r#"def main():
@@ -1259,7 +1552,13 @@ fn emit_main(
     )
     if args.verbose:
         print(f"Fichier ouvert : {len(sheet)} ligne(s) à traiter.")
+"#,
+    );
 
+    emit_column_checks(out, col_usages);
+
+    out.push_str(
+        r#"
     doc = clm.default_document(args.doc)
 
     with doc.transaction(TRANSACTION_LABEL):
@@ -1271,6 +1570,7 @@ fn emit_main(
         sheet,
         var_types,
         scope,
+        col_usages,
     };
 
     if plan.before_loop.is_empty() && plan.per_row.is_empty() {
@@ -1323,6 +1623,7 @@ struct EmitContext<'a> {
     sheet: &'a Sheet,
     var_types: &'a BTreeMap<VarId, ValueType>,
     scope: &'a IdentifierScope,
+    col_usages: &'a ColumnUsagePlan,
 }
 
 enum InputSource {
@@ -1351,11 +1652,14 @@ impl<'a> EmitContext<'a> {
                     InputSource::NullableVar(self.scope.py_name(*vid).to_owned())
                 }
             }
-            ValueInput::Column(plan_col_id) => InputSource::NullableExpr(col_read_expr(
+            ValueInput::Column {
+                id: plan_col_id, ..
+            } => InputSource::NullableExpr(col_read_expr(
                 *plan_col_id,
                 expected_base,
                 self.plan,
                 self.sheet,
+                self.col_usages,
             )),
             ValueInput::Unset => unreachable!("validated plan cannot contain Unset inputs"),
         }
@@ -1703,9 +2007,15 @@ impl<'a> EmitContext<'a> {
             write_indented(out, indent, "for _val in (");
             for item in items {
                 let expr = match item {
-                    ValueInput::Column(plan_col_id) => {
-                        col_read_expr(*plan_col_id, base_type, self.plan, self.sheet)
-                    }
+                    ValueInput::Column {
+                        id: plan_col_id, ..
+                    } => col_read_expr(
+                        *plan_col_id,
+                        base_type,
+                        self.plan,
+                        self.sheet,
+                        self.col_usages,
+                    ),
                     ValueInput::Variable(vid) => self.scope.py_name(*vid).to_owned(),
                     ValueInput::Constant(c) => py_constant(c),
                     ValueInput::Unset => unreachable!("validated plan has no Unset inputs"),
@@ -1736,8 +2046,16 @@ impl<'a> EmitContext<'a> {
                         }
                     }
                 }
-                ValueInput::Column(plan_col_id) => {
-                    let expr = col_read_expr(*plan_col_id, base_type, self.plan, self.sheet);
+                ValueInput::Column {
+                    id: plan_col_id, ..
+                } => {
+                    let expr = col_read_expr(
+                        *plan_col_id,
+                        base_type,
+                        self.plan,
+                        self.sheet,
+                        self.col_usages,
+                    );
                     write_indented(out, indent, &format!("_val = {expr}"));
                     write_indented(out, indent, "if _val is not None:");
                     write_indented(out, indent + 1, &format!("{target_list}.append(_val)"));
@@ -2438,10 +2756,10 @@ mod tests {
     use collomatique_time::Weekday;
 
     use crate::editor::import_assistant::model::tests::{pronote_plan, pronote_sheet};
-    use crate::editor::import_assistant::model::{ActionStep, ColumnRef};
+    use crate::editor::import_assistant::model::{ActionStep, ColumnRefMode};
 
     fn col(plan: &mut ImportPlan, index: u32) -> ValueInput {
-        ValueInput::Column(plan.ensure_sheet_col(ColId::new(index)))
+        ValueInput::column(plan.ensure_sheet_col(ColId::new(index)))
     }
 
     // ------------------------------------------------------------------------
@@ -5148,8 +5466,8 @@ mod tests {
                 name: Some(String::from("eleve")),
                 base_type: BaseType::Entity(EntityType::Student),
                 fallbacks: vec![FunctionCall::CreateStudent {
-                    firstname: ValueInput::Column(p_first),
-                    surname: ValueInput::Column(p_last),
+                    firstname: ValueInput::required_column(p_first),
+                    surname: ValueInput::required_column(p_last),
                 }],
             }),
         );
@@ -5223,13 +5541,13 @@ mod tests {
                 base_type: BaseType::Entity(EntityType::Student),
                 fallbacks: vec![
                     FunctionCall::LookupStudent {
-                        firstname: ValueInput::Column(p_first),
-                        surname: ValueInput::Column(p_last),
+                        firstname: ValueInput::required_column(p_first),
+                        surname: ValueInput::required_column(p_last),
                         case_sensitive: false,
                     },
                     FunctionCall::CreateStudent {
-                        firstname: ValueInput::Column(p_first),
-                        surname: ValueInput::Column(p_last),
+                        firstname: ValueInput::required_column(p_first),
+                        surname: ValueInput::required_column(p_last),
                     },
                 ],
             }),
@@ -5239,7 +5557,7 @@ mod tests {
             Step::Action(ActionStep {
                 action: ActionCall::SetStudentEmail {
                     student: ValueInput::Variable(v_student),
-                    email: ValueInput::Column(p_email),
+                    email: ValueInput::column(p_email),
                 },
             }),
         );
@@ -5314,6 +5632,444 @@ mod tests {
                     Some("bob@example.org".into())
                 ),
             ])
+        );
+    }
+
+    // ------------------------------------------------------------------------
+    // Tolerated missing columns & per-usage `required` flag (Chantier 4.1)
+    // ------------------------------------------------------------------------
+
+    #[test]
+    fn e2e_optional_missing_column_warns_once_and_succeeds_by_header_and_by_index() {
+        let full_sheet = make_sheet(&[Some("Prénom"), Some("Nom"), Some("E-mail")]);
+
+        for mode in [ColumnRefMode::ByHeader, ColumnRefMode::ByIndex] {
+            let mut plan = ImportPlan::new();
+            plan.column_ref_mode = mode;
+            plan.sync_columns(&full_sheet);
+
+            let p_first = plan.ensure_sheet_col(ColId::new(0));
+            let p_last = plan.ensure_sheet_col(ColId::new(1));
+            let p_email = plan.ensure_sheet_col(ColId::new(2));
+
+            let v_student = plan.alloc_var_id();
+            plan.push_step(
+                Section::PerRow,
+                Step::Variable(VariableStep {
+                    id: v_student,
+                    name: Some(String::from("eleve")),
+                    base_type: BaseType::Entity(EntityType::Student),
+                    fallbacks: vec![FunctionCall::CreateStudent {
+                        firstname: ValueInput::required_column(p_first),
+                        surname: ValueInput::required_column(p_last),
+                    }],
+                }),
+            );
+            plan.push_step(
+                Section::PerRow,
+                Step::Action(ActionStep {
+                    action: ActionCall::SetStudentEmail {
+                        student: ValueInput::Variable(v_student),
+                        email: ValueInput::column(p_email),
+                    },
+                }),
+            );
+
+            let script = generate_script(&plan, &full_sheet, &csv_read_params(b';', true))
+                .expect("plan with required + optional columns should generate");
+
+            assert!(script.contains("# Colonnes obligatoires"));
+            assert!(script.contains("# Colonnes facultatives"));
+            assert!(script.contains("def _read_text(row, key):"));
+            assert!(!script.contains("def _read_int(row, key):"));
+            assert!(!script.contains("def _read_date(row, key):"));
+
+            // Run against a 3-row CSV missing the 3rd column ("E-mail" / col 3).
+            let tmp = TempDir::new("opt_missing");
+            let csv_file = tmp.write_file(
+                "students_no_email.csv",
+                concat!(
+                    "Prénom;Nom\n",
+                    "Alice;Martin\n",
+                    "Bob;Durand\n",
+                    "Chloé;Bernard\n",
+                )
+                .as_bytes(),
+            );
+            let args = vec![csv_file.to_string_lossy().into_owned()];
+            let outcome = run_script(&script, &args, Data::new());
+            assert!(
+                outcome.result.is_ok(),
+                "mode={mode:?}: script should succeed with optional missing col: {:?}\nScript:\n{script}\nStdout:\n{}",
+                outcome.result,
+                outcome.stdout
+            );
+            assert_eq!(outcome.save_count, 1);
+
+            // Single warning emitted once (NOT 3 times for 3 rows).
+            let warn_lines: Vec<&str> = outcome
+                .stdout
+                .lines()
+                .filter(|l| l.contains("Avertissement"))
+                .collect();
+            assert_eq!(
+                warn_lines.len(),
+                1,
+                "mode={mode:?}: expected exactly 1 warning, got: {warn_lines:?}"
+            );
+            match mode {
+                ColumnRefMode::ByHeader => assert!(warn_lines[0].contains("« E-mail »")),
+                ColumnRefMode::ByIndex => assert!(warn_lines[0].contains("colonne n° 3")),
+            }
+
+            // All 3 students were created with email = None.
+            let data = outcome.data.get_inner_data();
+            let students: BTreeSet<(String, String, Option<String>)> = data
+                .params
+                .students
+                .student_map
+                .values()
+                .map(|s| {
+                    (
+                        s.desc.firstname.clone(),
+                        s.desc.surname.clone(),
+                        s.desc.email.as_ref().map(|e| e.to_string()),
+                    )
+                })
+                .collect();
+            assert_eq!(
+                students,
+                BTreeSet::from([
+                    ("Alice".into(), "Martin".into(), None),
+                    ("Bob".into(), "Durand".into(), None),
+                    ("Chloé".into(), "Bernard".into(), None),
+                ])
+            );
+        }
+    }
+
+    #[test]
+    fn e2e_required_missing_column_aborts_before_modifying_doc_by_header_and_by_index() {
+        let full_sheet = make_sheet(&[Some("Prénom"), Some("Nom")]);
+
+        for mode in [ColumnRefMode::ByHeader, ColumnRefMode::ByIndex] {
+            let mut plan = ImportPlan::new();
+            plan.column_ref_mode = mode;
+            plan.sync_columns(&full_sheet);
+
+            let p_first = plan.ensure_sheet_col(ColId::new(0));
+            let p_last = plan.ensure_sheet_col(ColId::new(1));
+
+            // Add a BeforeLoop mutation to prove required-column checks run BEFORE
+            // touching the document or starting the transaction.
+            let v_period = plan.alloc_var_id();
+            plan.push_step(
+                Section::BeforeLoop,
+                Step::Variable(VariableStep {
+                    id: v_period,
+                    name: None,
+                    base_type: BaseType::Entity(EntityType::Period),
+                    fallbacks: vec![FunctionCall::CreatePeriod {
+                        week_count: ValueInput::Constant(ConstantValue::Int(10)),
+                    }],
+                }),
+            );
+
+            let v_student = plan.alloc_var_id();
+            plan.push_step(
+                Section::PerRow,
+                Step::Variable(VariableStep {
+                    id: v_student,
+                    name: Some(String::from("eleve")),
+                    base_type: BaseType::Entity(EntityType::Student),
+                    fallbacks: vec![FunctionCall::CreateStudent {
+                        firstname: ValueInput::required_column(p_first),
+                        surname: ValueInput::required_column(p_last),
+                    }],
+                }),
+            );
+
+            let script = generate_script(&plan, &full_sheet, &csv_read_params(b';', true))
+                .expect("plan should generate");
+
+            // Comment names the requiring step, and no optional block / _read_text helper is emitted.
+            assert!(script.contains("# Exigée par : eleve"));
+            assert!(!script.contains("# Colonnes facultatives"));
+            assert!(!script.contains("def _read_text("));
+
+            // Run against a CSV missing the 2nd column ("Nom" / col 2).
+            let tmp = TempDir::new("req_missing");
+            let csv_file = tmp.write_file("only_first.csv", "Prénom\nAlice\n".as_bytes());
+            let args = vec![csv_file.to_string_lossy().into_owned()];
+            let outcome = run_script(&script, &args, Data::new());
+
+            let err = outcome
+                .result
+                .expect_err("missing required column must raise ValueError");
+            let err_msg = format!("{err:#}");
+            assert!(
+                err_msg.contains("ValueError"),
+                "mode={mode:?}: expected ValueError, got: {err_msg}"
+            );
+            match mode {
+                ColumnRefMode::ByHeader => assert!(
+                    err_msg.contains("« Nom »"),
+                    "expected missing header in error: {err_msg}"
+                ),
+                ColumnRefMode::ByIndex => assert!(
+                    err_msg.contains("colonne n° 2"),
+                    "expected missing col index in error: {err_msg}"
+                ),
+            }
+
+            // Document must remain completely untouched (save_count == 0, 0 periods, 0 students).
+            assert_eq!(outcome.save_count, 0);
+            let data = outcome.data.get_inner_data();
+            assert_eq!(data.params.periods.period_count(), 0);
+            assert!(data.params.students.student_map.is_empty());
+        }
+    }
+
+    #[test]
+    fn e2e_optional_unresolved_column_generates_and_runs_cleanly() {
+        let p_first = PlanColId::new(1);
+        let p_last = PlanColId::new(2);
+        let p_opt_hdr = PlanColId::new(3);
+        let p_opt_idx = PlanColId::new(4);
+
+        let mut plan = ImportPlan::new();
+        plan.column_ref_mode = ColumnRefMode::ByHeader;
+        let v_student = plan.alloc_var_id();
+        plan.push_step(
+            Section::PerRow,
+            Step::Variable(VariableStep {
+                id: v_student,
+                name: Some(String::from("eleve")),
+                base_type: BaseType::Entity(EntityType::Student),
+                fallbacks: vec![FunctionCall::CreateStudent {
+                    firstname: ValueInput::required_column(p_first),
+                    surname: ValueInput::required_column(p_last),
+                }],
+            }),
+        );
+        plan.push_step(
+            Section::PerRow,
+            Step::Action(ActionStep {
+                action: ActionCall::SetStudentEmail {
+                    student: ValueInput::Variable(v_student),
+                    email: ValueInput::column(p_opt_hdr),
+                },
+            }),
+        );
+        plan.push_step(
+            Section::PerRow,
+            Step::Action(ActionStep {
+                action: ActionCall::SetStudentTel {
+                    student: ValueInput::Variable(v_student),
+                    tel: ValueInput::column(p_opt_idx),
+                },
+            }),
+        );
+
+        // Bind onto a partial sheet lacking both "E-mail" and column index 3.
+        let partial_sheet = make_sheet(&[Some("Prénom"), Some("Nom")]);
+        plan.bind_serialized_columns(
+            BTreeMap::from([
+                (p_first, ColumnRef::ByHeader(String::from("Prénom"))),
+                (p_last, ColumnRef::ByHeader(String::from("Nom"))),
+                (p_opt_hdr, ColumnRef::ByHeader(String::from("E-mail"))),
+                (p_opt_idx, ColumnRef::ByIndex(3)),
+            ]),
+            &partial_sheet,
+        );
+
+        // Non-blocking warnings only; codegen must succeed and embed the preserved ColumnRefs.
+        let diags = plan.validate(&partial_sheet);
+        assert_eq!(diags.len(), 2);
+        assert!(
+            diags
+                .iter()
+                .all(|d| d.severity == DiagnosticSeverity::Warning)
+        );
+
+        let script = generate_script(&plan, &partial_sheet, &csv_read_params(b';', true))
+            .expect("optional unresolved columns must not block codegen");
+        assert!(script.contains("_read_text(row, \"E-mail\")"));
+        assert!(script.contains("_read_text(row, 3)"));
+
+        // Embedded plan round-trip preserves both unresolved ColumnRefs!
+        let persistence::EmbeddedPlanStatus::Valid(loaded) =
+            persistence::extract_embedded_plan(&script)
+        else {
+            panic!("expected valid embedded plan");
+        };
+        assert_eq!(
+            loaded.serialized.columns.get(&p_opt_hdr),
+            Some(&ColumnRef::ByHeader(String::from("E-mail")))
+        );
+        assert_eq!(
+            loaded.serialized.columns.get(&p_opt_idx),
+            Some(&ColumnRef::ByIndex(3))
+        );
+
+        // 1. Run against the partial CSV (both optional columns absent): 2 warnings, student created.
+        let tmp = TempDir::new("opt_unresolved");
+        let partial_csv = tmp.write_file("partial.csv", "Prénom;Nom\nAlice;Martin\n".as_bytes());
+        let run_partial = run_script(
+            &script,
+            &[partial_csv.to_string_lossy().into_owned()],
+            Data::new(),
+        );
+        assert!(
+            run_partial.result.is_ok(),
+            "partial run failed: {:?}\nScript:\n{script}\nStdout:\n{}",
+            run_partial.result,
+            run_partial.stdout
+        );
+        assert!(run_partial.stdout.contains("« E-mail »"));
+        assert!(run_partial.stdout.contains("colonne n° 4"));
+        assert_eq!(
+            run_partial
+                .data
+                .get_inner_data()
+                .params
+                .students
+                .student_map
+                .len(),
+            1
+        );
+
+        // 2. Run the exact same script against a full CSV that HAS both columns: 0 warnings, fields populated!
+        let full_csv = tmp.write_file(
+            "full.csv",
+            "Prénom;Nom;E-mail;Tel\nAlice;Martin;alice@example.org;0601020304\n".as_bytes(),
+        );
+        let run_full = run_script(
+            &script,
+            &[full_csv.to_string_lossy().into_owned()],
+            Data::new(),
+        );
+        assert!(
+            run_full.result.is_ok(),
+            "full run failed: {:?}\nStdout:\n{}",
+            run_full.result,
+            run_full.stdout
+        );
+        assert!(!run_full.stdout.contains("Avertissement"));
+        let student = run_full
+            .data
+            .get_inner_data()
+            .params
+            .students
+            .student_map
+            .values()
+            .next()
+            .expect("student created");
+        assert_eq!(
+            student.desc.email.as_ref().map(|e| e.to_string()),
+            Some(String::from("alice@example.org"))
+        );
+        assert_eq!(
+            student.desc.tel.as_ref().map(|t| t.to_string()),
+            Some(String::from("0601020304"))
+        );
+    }
+
+    #[test]
+    fn e2e_column_optional_in_step1_and_required_in_step2_is_statically_required() {
+        let sheet = make_sheet(&[Some("Nom complet")]);
+        let mut plan = ImportPlan::new();
+        plan.column_ref_mode = ColumnRefMode::ByHeader;
+        plan.sync_columns(&sheet);
+        let p_full = plan.ensure_sheet_col(ColId::new(0));
+
+        // Step 1 uses "Nom complet" as optional (required: false).
+        let v_prenom = plan.alloc_var_id();
+        plan.push_step(
+            Section::PerRow,
+            Step::Variable(VariableStep {
+                id: v_prenom,
+                name: Some(String::from("prenom")),
+                base_type: BaseType::Scalar(ScalarType::Text),
+                fallbacks: vec![FunctionCall::SplitFullName {
+                    input: ValueInput::column(p_full),
+                    part: NamePart::Firstname,
+                    mode: FullNameSplitMode::UppercasePrefixSurname,
+                    separator: String::from(","),
+                }],
+            }),
+        );
+
+        // Step 2 uses the same column as required (required: true).
+        let v_nom = plan.alloc_var_id();
+        plan.push_step(
+            Section::PerRow,
+            Step::Variable(VariableStep {
+                id: v_nom,
+                name: Some(String::from("nom")),
+                base_type: BaseType::Scalar(ScalarType::Text),
+                fallbacks: vec![FunctionCall::SplitFullName {
+                    input: ValueInput::required_column(p_full),
+                    part: NamePart::Surname,
+                    mode: FullNameSplitMode::UppercasePrefixSurname,
+                    separator: String::from(","),
+                }],
+            }),
+        );
+
+        let v_student = plan.alloc_var_id();
+        plan.push_step(
+            Section::PerRow,
+            Step::Variable(VariableStep {
+                id: v_student,
+                name: Some(String::from("eleve")),
+                base_type: BaseType::Entity(EntityType::Student),
+                fallbacks: vec![FunctionCall::CreateStudent {
+                    firstname: ValueInput::Variable(v_prenom),
+                    surname: ValueInput::Variable(v_nom),
+                }],
+            }),
+        );
+
+        let script = generate_script(&plan, &sheet, &csv_read_params(b';', true))
+            .expect("mixed optional+required plan should generate");
+
+        // Statically classified as required, naming ONLY step 2 (`nom`), with no optional block or `_read_text`.
+        assert!(script.contains("# Colonnes obligatoires"));
+        assert!(script.contains("# Exigée par : nom\n"));
+        assert!(!script.contains("# Exigée par : prenom"));
+        assert!(!script.contains("# Colonnes facultatives"));
+        assert!(!script.contains("def _read_text("));
+        assert!(script.contains("row[\"Nom complet\"].to_text()"));
+
+        // Running against a CSV missing "Nom complet" fails with ValueError.
+        let tmp = TempDir::new("mixed_req");
+        let missing_csv = tmp.write_file("missing.csv", "Autre\nfoo\n".as_bytes());
+        let bad_run = run_script(
+            &script,
+            &[missing_csv.to_string_lossy().into_owned()],
+            Data::new(),
+        );
+        assert!(bad_run.result.is_err());
+        assert_eq!(bad_run.save_count, 0);
+
+        // Running against a CSV with "Nom complet" succeeds cleanly.
+        let ok_csv = tmp.write_file("ok.csv", "Nom complet\nDUPONT Alice\n".as_bytes());
+        let ok_run = run_script(
+            &script,
+            &[ok_csv.to_string_lossy().into_owned()],
+            Data::new(),
+        );
+        assert!(ok_run.result.is_ok(), "ok run failed: {:?}", ok_run.result);
+        assert_eq!(
+            ok_run
+                .data
+                .get_inner_data()
+                .params
+                .students
+                .student_map
+                .len(),
+            1
         );
     }
 }

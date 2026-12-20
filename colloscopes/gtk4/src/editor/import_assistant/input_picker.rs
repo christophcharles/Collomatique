@@ -7,7 +7,9 @@ use chrono::{Datelike, NaiveDate, NaiveTime, Timelike};
 use collomatique_sheets::Sheet;
 use collomatique_time::Weekday;
 use gtk::pango;
-use gtk::prelude::{AdjustmentExt, BoxExt, ButtonExt, EditableExt, OrientableExt, WidgetExt};
+use gtk::prelude::{
+    AdjustmentExt, BoxExt, ButtonExt, CheckButtonExt, EditableExt, OrientableExt, WidgetExt,
+};
 use relm4::factory::FactoryView;
 use relm4::prelude::{
     Component, ComponentController, ComponentParts, ComponentSender, Controller, DynamicIndex,
@@ -95,7 +97,7 @@ impl SourceKind {
     pub fn from_input(input: &ValueInput) -> Option<Self> {
         match input {
             ValueInput::Unset => None,
-            ValueInput::Column(_) => Some(SourceKind::Column),
+            ValueInput::Column { .. } => Some(SourceKind::Column),
             ValueInput::Variable(_) => Some(SourceKind::Variable),
             ValueInput::Constant(_) => Some(SourceKind::Constant),
         }
@@ -674,6 +676,7 @@ pub struct InputPickerRow {
 
     column_entries: Vec<(PlanColId, String)>,
     column_selected: u32,
+    column_required: bool,
     column_model_dirty: bool,
 
     var_entries: Vec<(VarId, String)>,
@@ -688,6 +691,7 @@ pub enum InputPickerInput {
     Update(InputPickerData),
     SourceKindSelected(u32),
     ColumnSelected(u32),
+    ColumnRequiredToggled(bool),
     VariableSelected(u32),
     ConstantChanged(ConstantValue),
     RemoveClicked,
@@ -749,9 +753,9 @@ impl InputPickerRow {
                 // Prefer the currently selected PlanColId when it is bound to
                 // `col_id`, so we never duplicate a valid column entry.
                 let plan_col_id = match value {
-                    ValueInput::Column(selected_id)
-                        if columns.get(selected_id) == Some(&LiveColumn::Bound(col_id)) =>
-                    {
+                    ValueInput::Column {
+                        id: selected_id, ..
+                    } if columns.get(selected_id) == Some(&LiveColumn::Bound(col_id)) => {
                         Some(*selected_id)
                     }
                     _ => columns.iter().find_map(|(pid, live)| match live {
@@ -766,7 +770,9 @@ impl InputPickerRow {
             })
             .collect();
 
-        if let ValueInput::Column(plan_col_id) = value
+        if let ValueInput::Column {
+            id: plan_col_id, ..
+        } = value
             && !entries.iter().any(|(id, _)| id == plan_col_id)
         {
             entries.push((
@@ -776,7 +782,9 @@ impl InputPickerRow {
         }
 
         let selected = match value {
-            ValueInput::Column(plan_col_id) => entries
+            ValueInput::Column {
+                id: plan_col_id, ..
+            } => entries
                 .iter()
                 .position(|(id, _)| id == plan_col_id)
                 .map(|i| i as u32)
@@ -943,6 +951,7 @@ impl FactoryComponent for InputPickerRow {
 
             gtk::Box {
                 set_orientation: gtk::Orientation::Horizontal,
+                set_spacing: 6,
                 set_hexpand: true,
                 set_valign: gtk::Align::Center,
 
@@ -963,6 +972,23 @@ impl FactoryComponent for InputPickerRow {
                             sender.input(InputPickerInput::ColumnSelected(selected));
                         }
                     } @col_changed,
+                },
+
+                #[name(column_required_check)]
+                gtk::CheckButton {
+                    set_label: Some("Obligatoire"),
+                    set_valign: gtk::Align::Center,
+                    set_tooltip_text: Some(
+                        "Arrêter l'import avec une erreur si cette colonne manque dans le fichier ; sinon avertir et l'ignorer.",
+                    ),
+                    #[watch]
+                    set_visible: self.selected_kind == SourceKind::Column && !self.column_entries.is_empty(),
+                    #[track(self.column_required != column_required_check.is_active())]
+                    #[block_signal(col_required_toggled)]
+                    set_active: self.column_required,
+                    connect_toggled[sender] => move |cb| {
+                        sender.input(InputPickerInput::ColumnRequiredToggled(cb.is_active()));
+                    } @col_required_toggled,
                 },
 
                 gtk::Label {
@@ -1048,6 +1074,7 @@ impl FactoryComponent for InputPickerRow {
             SourceKind::default_for(data.base_type, data.section, !column_entries.is_empty())
         });
         let source_kinds = effective_source_kinds(data.base_type, data.section, selected_kind);
+        let column_required = data.value.is_required_column();
 
         Self {
             index: index.clone(),
@@ -1057,6 +1084,7 @@ impl FactoryComponent for InputPickerRow {
             source_model_dirty: true,
             column_entries,
             column_selected,
+            column_required,
             column_model_dirty: true,
             var_entries,
             var_selected,
@@ -1088,6 +1116,7 @@ impl FactoryComponent for InputPickerRow {
                     && new_data.base_type == self.data.base_type
                     && new_data.section == self.data.section;
                 self.data = new_data;
+                self.column_required = self.data.value.is_required_column();
                 self.rebuild_value_models();
                 self.selected_kind = match SourceKind::from_input(&self.data.value) {
                     Some(kind) => kind,
@@ -1118,11 +1147,12 @@ impl FactoryComponent for InputPickerRow {
                     return;
                 }
                 self.selected_kind = new_kind;
+                self.column_required = false;
                 let new_value = match new_kind {
                     SourceKind::Column => match self.column_entries.first() {
                         Some((col_id, _)) => {
                             self.column_selected = 0;
-                            ValueInput::Column(*col_id)
+                            ValueInput::column(*col_id)
                         }
                         None => ValueInput::Unset,
                     },
@@ -1159,7 +1189,10 @@ impl FactoryComponent for InputPickerRow {
                     return;
                 };
                 self.column_selected = idx;
-                let new_value = ValueInput::Column(*plan_col_id);
+                let new_value = ValueInput::Column {
+                    id: *plan_col_id,
+                    required: self.column_required,
+                };
                 if new_value != self.data.value {
                     self.data.value = new_value.clone();
                     let (new_cols, new_col_sel) = Self::build_column_entries(
@@ -1172,6 +1205,30 @@ impl FactoryComponent for InputPickerRow {
                         self.column_model_dirty = true;
                     }
                     self.column_selected = new_col_sel;
+                    sender
+                        .output_sender()
+                        .send(InputPickerOutput::Changed(
+                            self.index.current_index(),
+                            new_value,
+                        ))
+                        .unwrap();
+                }
+            }
+            InputPickerInput::ColumnRequiredToggled(required) => {
+                if self.selected_kind != SourceKind::Column {
+                    return;
+                }
+                self.column_required = required;
+                let Some((plan_col_id, _)) = self.column_entries.get(self.column_selected as usize)
+                else {
+                    return;
+                };
+                let new_value = ValueInput::Column {
+                    id: *plan_col_id,
+                    required,
+                };
+                if new_value != self.data.value {
+                    self.data.value = new_value.clone();
                     sender
                         .output_sender()
                         .send(InputPickerOutput::Changed(
@@ -1379,7 +1436,7 @@ mod tests {
         let (entries, sel) = InputPickerRow::build_column_entries(
             &sheet,
             &columns,
-            &ValueInput::Column(PlanColId::new(1)),
+            &ValueInput::column(PlanColId::new(1)),
         );
         assert_eq!(entries.len(), 3);
         assert_eq!(sel, 0);
@@ -1388,11 +1445,24 @@ mod tests {
             (PlanColId::new(1), String::from("Col. 1 — Élèves"))
         );
 
+        // Required bound column resolves identically in the dropdown.
+        assert_eq!(
+            SourceKind::from_input(&ValueInput::required_column(PlanColId::new(1))),
+            Some(SourceKind::Column)
+        );
+        let (entries, sel) = InputPickerRow::build_column_entries(
+            &sheet,
+            &columns,
+            &ValueInput::required_column(PlanColId::new(1)),
+        );
+        assert_eq!(entries.len(), 3);
+        assert_eq!(sel, 0);
+
         // Unresolved missing header: appended at end and kept selected (index 3, never 0).
         let (entries, sel) = InputPickerRow::build_column_entries(
             &sheet,
             &columns,
-            &ValueInput::Column(PlanColId::new(5)),
+            &ValueInput::column(PlanColId::new(5)),
         );
         assert_eq!(entries.len(), 4);
         assert_eq!(sel, 3);
@@ -1405,7 +1475,7 @@ mod tests {
         let (entries, sel) = InputPickerRow::build_column_entries(
             &sheet,
             &columns,
-            &ValueInput::Column(PlanColId::new(6)),
+            &ValueInput::column(PlanColId::new(6)),
         );
         assert_eq!(entries.len(), 4);
         assert_eq!(sel, 3);
@@ -1418,7 +1488,7 @@ mod tests {
         let (entries, sel) = InputPickerRow::build_column_entries(
             &sheet,
             &columns,
-            &ValueInput::Column(PlanColId::new(7)),
+            &ValueInput::column(PlanColId::new(7)),
         );
         assert_eq!(entries.len(), 4);
         assert_eq!(sel, 3);
@@ -1431,7 +1501,7 @@ mod tests {
         let (entries, sel) = InputPickerRow::build_column_entries(
             &sheet,
             &columns,
-            &ValueInput::Column(PlanColId::new(4)),
+            &ValueInput::column(PlanColId::new(4)),
         );
         assert_eq!(entries.len(), 4);
         assert_eq!(sel, 3);
@@ -1444,7 +1514,7 @@ mod tests {
         let (entries, sel) = InputPickerRow::build_column_entries(
             &sheet,
             &columns,
-            &ValueInput::Column(PlanColId::new(42)),
+            &ValueInput::column(PlanColId::new(42)),
         );
         assert_eq!(entries.len(), 4);
         assert_eq!(sel, 3);
@@ -1457,7 +1527,7 @@ mod tests {
         let (entries, sel) = InputPickerRow::build_column_entries(
             &sheet,
             &columns,
-            &ValueInput::Column(PlanColId::new(2)),
+            &ValueInput::column(PlanColId::new(2)),
         );
         assert_eq!(entries.len(), 3);
         assert_eq!(sel, 1);

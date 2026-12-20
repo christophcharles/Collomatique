@@ -314,22 +314,43 @@ impl ConstantValue {
 pub enum ValueInput {
     #[default]
     Unset,
-    Column(PlanColId),
+    Column {
+        id: PlanColId,
+        #[serde(default)]
+        required: bool,
+    },
     Variable(VarId),
     Constant(ConstantValue),
 }
 
 #[allow(dead_code)]
 impl ValueInput {
+    /// Creates an optional (tolerated-when-absent) column input (`required: false`).
+    pub fn column(id: PlanColId) -> Self {
+        ValueInput::Column {
+            id,
+            required: false,
+        }
+    }
+
+    /// Creates a required column input (`required: true`).
+    pub fn required_column(id: PlanColId) -> Self {
+        ValueInput::Column { id, required: true }
+    }
+
     pub fn is_unset(&self) -> bool {
         matches!(self, ValueInput::Unset)
     }
 
     pub fn as_column(&self) -> Option<PlanColId> {
         match self {
-            ValueInput::Column(col_id) => Some(*col_id),
+            ValueInput::Column { id, .. } => Some(*id),
             _ => None,
         }
+    }
+
+    pub fn is_required_column(&self) -> bool {
+        matches!(self, ValueInput::Column { required: true, .. })
     }
 
     pub fn as_variable(&self) -> Option<VarId> {
@@ -1609,7 +1630,9 @@ impl ImportPlan {
             }
             for (input, _) in step.inputs() {
                 match input {
-                    ValueInput::Column(plan_col_id) if plan_col_id.get() >= next_col => {
+                    ValueInput::Column {
+                        id: plan_col_id, ..
+                    } if plan_col_id.get() >= next_col => {
                         next_col = plan_col_id.get().saturating_add(1);
                     }
                     ValueInput::Variable(var_id) if var_id.get() >= next_var => {
@@ -1665,7 +1688,10 @@ impl ImportPlan {
         for section in [Section::BeforeLoop, Section::PerRow] {
             for step in self.section(section) {
                 for (input, _) in step.inputs() {
-                    if let ValueInput::Column(plan_col_id) = input {
+                    if let ValueInput::Column {
+                        id: plan_col_id, ..
+                    } = input
+                    {
                         ids.insert(*plan_col_id);
                     }
                 }
@@ -1675,6 +1701,7 @@ impl ImportPlan {
     }
 
     /// Resolves `plan_col_id` to a physical [`ColId`] currently present in `sheet`.
+    #[allow(dead_code)]
     pub fn resolve_col_for_sheet(&self, plan_col_id: PlanColId, sheet: &Sheet) -> Option<ColId> {
         match self.columns.get(&plan_col_id)? {
             LiveColumn::Bound(col_id) if sheet.column_position(*col_id).is_some() => Some(*col_id),
@@ -1682,29 +1709,56 @@ impl ImportPlan {
         }
     }
 
+    /// Resolves `plan_col_id` to a portable [`ColumnRef`] suitable for Python
+    /// code generation and embedded plan export.
+    ///
+    /// - [`LiveColumn::Bound`] translates using `self.column_ref_mode` against `sheet`.
+    /// - [`LiveColumn::Unresolved`] preserves its stored [`ColumnRef`] unless it is
+    ///   an ambiguous header in `sheet`.
+    pub fn resolve_col_ref_for_codegen(
+        &self,
+        plan_col_id: PlanColId,
+        sheet: &Sheet,
+    ) -> Option<ColumnRef> {
+        match self.columns.get(&plan_col_id)? {
+            LiveColumn::Bound(col_id) => {
+                let pos = sheet.column_position(*col_id)?;
+                match self.column_ref_mode {
+                    ColumnRefMode::ByHeader => {
+                        let header = sheet.header(*col_id)?;
+                        if sheet.column_with_header(header).ok()? != *col_id {
+                            return None;
+                        }
+                        Some(ColumnRef::ByHeader(header.to_owned()))
+                    }
+                    ColumnRefMode::ByIndex => Some(ColumnRef::ByIndex(pos)),
+                }
+            }
+            LiveColumn::Unresolved(col_ref) => {
+                if let ColumnRef::ByHeader(header) = col_ref
+                    && matches!(
+                        sheet.column_with_header(header),
+                        Err(HeaderLookupError::Ambiguous { .. })
+                    )
+                {
+                    return None;
+                }
+                Some(col_ref.clone())
+            }
+        }
+    }
+
     /// Exports portable [`ColumnRef`] entries for ONLY the [`PlanColId`]s
     /// actually referenced by this plan, using `sheet` and `self.column_ref_mode`.
     ///
-    /// Returns `None` if any referenced column is unbound, absent from `sheet`,
-    /// or (in [`ColumnRefMode::ByHeader`]) lacks a unique header. Guaranteed to
-    /// return `Some` for any validated plan.
+    /// Returns `None` if any referenced column is unknown, bound to a physical
+    /// column absent from `sheet`, lacks a header in [`ColumnRefMode::ByHeader`],
+    /// or has an ambiguous header. Guaranteed to return `Some` for any
+    /// validated plan (including plans with non-blocking optional missing columns).
     pub fn export_columns(&self, sheet: &Sheet) -> Option<BTreeMap<PlanColId, ColumnRef>> {
         let mut exported = BTreeMap::new();
         for plan_col_id in self.referenced_col_ids() {
-            let col_id = self.resolve_col_for_sheet(plan_col_id, sheet)?;
-            let col_ref = match self.column_ref_mode {
-                ColumnRefMode::ByHeader => {
-                    let header = sheet.header(col_id)?;
-                    if sheet.column_with_header(header).ok()? != col_id {
-                        return None;
-                    }
-                    ColumnRef::ByHeader(header.to_owned())
-                }
-                ColumnRefMode::ByIndex => {
-                    let pos = sheet.column_position(col_id)?;
-                    ColumnRef::ByIndex(pos)
-                }
-            };
+            let col_ref = self.resolve_col_ref_for_codegen(plan_col_id, sheet)?;
             exported.insert(plan_col_id, col_ref);
         }
         Some(exported)
@@ -1735,7 +1789,9 @@ impl ImportPlan {
             self.next_var_id = var.id.get() + 1;
         }
         for (input, _) in step.inputs() {
-            if let ValueInput::Column(plan_col_id) = input
+            if let ValueInput::Column {
+                id: plan_col_id, ..
+            } = input
                 && plan_col_id.get() >= self.next_col_id
             {
                 self.next_col_id = plan_col_id.get() + 1;
@@ -2077,7 +2133,10 @@ impl ImportPlan {
                     message: format!("Le champ « {label} » n'est pas renseigné."),
                 });
             }
-            ValueInput::Column(plan_col_id) => {
+            ValueInput::Column {
+                id: plan_col_id,
+                required,
+            } => {
                 if section == Section::BeforeLoop {
                     diagnostics.push(PlanDiagnostic {
                         location: loc,
@@ -2151,25 +2210,46 @@ impl ImportPlan {
                                 });
                             }
                             Err(HeaderLookupError::NotFound(_)) | Ok(_) => {
-                                diagnostics.push(PlanDiagnostic {
-                                    location: loc,
-                                    severity: DiagnosticSeverity::Error,
-                                    message: format!(
-                                        "La colonne « {header} » référencée par « {label} » est introuvable dans ce fichier."
-                                    ),
-                                });
+                                if *required {
+                                    diagnostics.push(PlanDiagnostic {
+                                        location: loc,
+                                        severity: DiagnosticSeverity::Error,
+                                        message: format!(
+                                            "La colonne obligatoire « {header} » référencée par « {label} » est introuvable dans ce fichier."
+                                        ),
+                                    });
+                                } else {
+                                    diagnostics.push(PlanDiagnostic {
+                                        location: loc,
+                                        severity: DiagnosticSeverity::Warning,
+                                        message: format!(
+                                            "La colonne « {header} » référencée par « {label} » est absente de ce fichier et sera ignorée."
+                                        ),
+                                    });
+                                }
                             }
                         }
                     }
                     Some(LiveColumn::Unresolved(ColumnRef::ByIndex(pos))) => {
-                        diagnostics.push(PlanDiagnostic {
-                            location: loc,
-                            severity: DiagnosticSeverity::Error,
-                            message: format!(
-                                "La colonne n° {} référencée par « {label} » est introuvable dans ce fichier.",
-                                pos + 1
-                            ),
-                        });
+                        if *required {
+                            diagnostics.push(PlanDiagnostic {
+                                location: loc,
+                                severity: DiagnosticSeverity::Error,
+                                message: format!(
+                                    "La colonne obligatoire n° {} référencée par « {label} » est introuvable dans ce fichier.",
+                                    pos + 1
+                                ),
+                            });
+                        } else {
+                            diagnostics.push(PlanDiagnostic {
+                                location: loc,
+                                severity: DiagnosticSeverity::Warning,
+                                message: format!(
+                                    "La colonne n° {} référencée par « {label} » est absente de ce fichier et sera ignorée.",
+                                    pos + 1
+                                ),
+                            });
+                        }
                     }
                     None => {
                         diagnostics.push(PlanDiagnostic {
@@ -2698,7 +2778,7 @@ pub(crate) mod tests {
                 name: Some(String::from("prenom")),
                 base_type: BaseType::Scalar(ScalarType::Text),
                 fallbacks: vec![FunctionCall::SplitFullName {
-                    input: ValueInput::Column(c0),
+                    input: ValueInput::column(c0),
                     part: NamePart::Firstname,
                     mode: FullNameSplitMode::UppercasePrefixSurname,
                     separator: String::from(","),
@@ -2714,7 +2794,7 @@ pub(crate) mod tests {
                 name: Some(String::from("nom")),
                 base_type: BaseType::Scalar(ScalarType::Text),
                 fallbacks: vec![FunctionCall::SplitFullName {
-                    input: ValueInput::Column(c0),
+                    input: ValueInput::column(c0),
                     part: NamePart::Surname,
                     mode: FullNameSplitMode::UppercasePrefixSurname,
                     separator: String::from(","),
@@ -2753,10 +2833,10 @@ pub(crate) mod tests {
                 fallbacks: vec![FunctionCall::CombineToList {
                     base_type: BaseType::Scalar(ScalarType::Text),
                     items: vec![
-                        ValueInput::Column(c1),
-                        ValueInput::Column(c2),
-                        ValueInput::Column(c3),
-                        ValueInput::Column(c4),
+                        ValueInput::column(c1),
+                        ValueInput::column(c2),
+                        ValueInput::column(c3),
+                        ValueInput::column(c4),
                     ],
                 }],
             }),
@@ -2903,7 +2983,7 @@ pub(crate) mod tests {
                 name: Some(String::from("a")),
                 base_type: BaseType::Scalar(ScalarType::Text),
                 fallbacks: vec![FunctionCall::SplitText {
-                    input: ValueInput::Column(c1),
+                    input: ValueInput::column(c1),
                     separator: String::from(","),
                     trim: true,
                 }],
@@ -2916,7 +2996,7 @@ pub(crate) mod tests {
             base_type: BaseType::Scalar(ScalarType::Text),
             fallbacks: vec![FunctionCall::CombineToList {
                 base_type: BaseType::Scalar(ScalarType::Text),
-                items: vec![ValueInput::Variable(list_a), ValueInput::Column(c2)],
+                items: vec![ValueInput::Variable(list_a), ValueInput::column(c2)],
             }],
         });
         plan.push_step(Section::PerRow, combined_step.clone());
@@ -2990,7 +3070,7 @@ pub(crate) mod tests {
                 base_type: BaseType::Scalar(ScalarType::Text),
                 fallbacks: vec![FunctionCall::Value {
                     base_type: BaseType::Scalar(ScalarType::Text),
-                    input: ValueInput::Column(c0),
+                    input: ValueInput::column(c0),
                 }],
             }),
         );
@@ -3003,7 +3083,7 @@ pub(crate) mod tests {
                 base_type: BaseType::Scalar(ScalarType::Text),
                 fallbacks: vec![FunctionCall::Value {
                     base_type: BaseType::Scalar(ScalarType::Text),
-                    input: ValueInput::Column(c2),
+                    input: ValueInput::column(c2),
                 }],
             }),
         );
@@ -3029,7 +3109,7 @@ pub(crate) mod tests {
                 base_type: BaseType::Scalar(ScalarType::Text),
                 fallbacks: vec![FunctionCall::Value {
                     base_type: BaseType::Scalar(ScalarType::Text),
-                    input: ValueInput::Column(c0),
+                    input: ValueInput::column(c0),
                 }],
             }),
         );
@@ -3202,7 +3282,7 @@ pub(crate) mod tests {
                 base_type: BaseType::Scalar(ScalarType::Int),
                 fallbacks: vec![FunctionCall::Translate {
                     output_type: ScalarType::Int,
-                    input: ValueInput::Column(c0),
+                    input: ValueInput::column(c0),
                     entries: vec![
                         (String::from("A"), ConstantValue::Int(1)),
                         (String::from("a"), ConstantValue::Text(String::from("bad"))),
@@ -3272,7 +3352,7 @@ pub(crate) mod tests {
                 base_type: BaseType::Entity(EntityType::Student),
                 fallbacks: vec![FunctionCall::Value {
                     base_type: BaseType::Entity(EntityType::Student),
-                    input: ValueInput::Column(c0),
+                    input: ValueInput::column(c0),
                 }],
             }),
         );
@@ -3566,7 +3646,7 @@ pub(crate) mod tests {
                 name: None,
                 base_type: BaseType::Entity(EntityType::Subject),
                 fallbacks: vec![FunctionCall::CreateSubject {
-                    name: ValueInput::Column(c1),
+                    name: ValueInput::column(c1),
                     with_interrogation: true,
                 }],
             }),
@@ -3703,7 +3783,7 @@ pub(crate) mod tests {
                 base_type: BaseType::Scalar(ScalarType::Text),
                 fallbacks: vec![FunctionCall::Value {
                     base_type: BaseType::Scalar(ScalarType::Text),
-                    input: ValueInput::Column(c0),
+                    input: ValueInput::column(c0),
                 }],
             }),
         );
@@ -3716,7 +3796,7 @@ pub(crate) mod tests {
                 base_type: BaseType::Scalar(ScalarType::Text),
                 fallbacks: vec![FunctionCall::Value {
                     base_type: BaseType::Scalar(ScalarType::Text),
-                    input: ValueInput::Column(c3),
+                    input: ValueInput::column(c3),
                 }],
             }),
         );
@@ -3766,7 +3846,7 @@ pub(crate) mod tests {
                     base_type: BaseType::Scalar(ScalarType::Text),
                     fallbacks: vec![FunctionCall::Value {
                         base_type: BaseType::Scalar(ScalarType::Text),
-                        input: ValueInput::Column(col),
+                        input: ValueInput::required_column(col),
                     }],
                 }),
             );
@@ -3897,7 +3977,7 @@ pub(crate) mod tests {
                 base_type: BaseType::Scalar(ScalarType::Text),
                 fallbacks: vec![FunctionCall::Value {
                     base_type: BaseType::Scalar(ScalarType::Text),
-                    input: ValueInput::Column(c1),
+                    input: ValueInput::column(c1),
                 }],
             }),
         );
@@ -3921,5 +4001,195 @@ pub(crate) mod tests {
         // Restoring the full sheet makes the plan valid again with zero user intervention!
         plan.sync_columns(&full_sheet);
         assert!(plan.validate(&full_sheet).is_empty());
+    }
+
+    #[test]
+    fn missing_column_required_vs_optional_validation_and_ambiguous_always_error() {
+        let p_missing_hdr = PlanColId::new(10);
+        let p_missing_idx = PlanColId::new(20);
+        let p_ambig_hdr = PlanColId::new(30);
+        let p_ok_hdr = PlanColId::new(40);
+
+        // Convenience helpers check.
+        assert_eq!(
+            ValueInput::column(p_missing_hdr).as_column(),
+            Some(p_missing_hdr)
+        );
+        assert!(!ValueInput::column(p_missing_hdr).is_required_column());
+        assert_eq!(
+            ValueInput::required_column(p_missing_hdr).as_column(),
+            Some(p_missing_hdr)
+        );
+        assert!(ValueInput::required_column(p_missing_hdr).is_required_column());
+        assert!(!ValueInput::Unset.is_required_column());
+
+        let sheet = Sheet::new(
+            vec![
+                (ColId::new(0), Some("Élèves".into())),
+                (ColId::new(1), Some("Option".into())),
+                (ColId::new(2), Some("Option".into())),
+            ],
+            Vec::new(),
+        )
+        .unwrap();
+
+        let serialized = BTreeMap::from([
+            (p_missing_hdr, ColumnRef::ByHeader(String::from("Option 3"))),
+            (p_missing_idx, ColumnRef::ByIndex(5)),
+            (p_ambig_hdr, ColumnRef::ByHeader(String::from("Option"))),
+            (p_ok_hdr, ColumnRef::ByHeader(String::from("Élèves"))),
+        ]);
+
+        // 1. Optional missing columns (ByHeader and ByIndex) -> non-blocking Warning!
+        let mut opt_plan = ImportPlan::new();
+        let v1 = opt_plan.alloc_var_id();
+        opt_plan.push_step(
+            Section::PerRow,
+            Step::Variable(VariableStep {
+                id: v1,
+                name: Some(String::from("opt_hdr")),
+                base_type: BaseType::Scalar(ScalarType::Text),
+                fallbacks: vec![FunctionCall::Value {
+                    base_type: BaseType::Scalar(ScalarType::Text),
+                    input: ValueInput::column(p_missing_hdr),
+                }],
+            }),
+        );
+        let v2 = opt_plan.alloc_var_id();
+        opt_plan.push_step(
+            Section::PerRow,
+            Step::Variable(VariableStep {
+                id: v2,
+                name: Some(String::from("opt_idx")),
+                base_type: BaseType::Scalar(ScalarType::Text),
+                fallbacks: vec![FunctionCall::Value {
+                    base_type: BaseType::Scalar(ScalarType::Text),
+                    input: ValueInput::column(p_missing_idx),
+                }],
+            }),
+        );
+        let v3 = opt_plan.alloc_var_id();
+        opt_plan.push_step(
+            Section::PerRow,
+            Step::Variable(VariableStep {
+                id: v3,
+                name: Some(String::from("ok")),
+                base_type: BaseType::Scalar(ScalarType::Text),
+                fallbacks: vec![FunctionCall::Value {
+                    base_type: BaseType::Scalar(ScalarType::Text),
+                    input: ValueInput::column(p_ok_hdr),
+                }],
+            }),
+        );
+        opt_plan.bind_serialized_columns(serialized.clone(), &sheet);
+
+        let diags = opt_plan.validate(&sheet);
+        assert_eq!(diags.len(), 2, "expected 2 warnings, got: {diags:#?}");
+        assert!(!opt_plan.has_errors(&sheet));
+        assert_eq!(diags[0].severity, DiagnosticSeverity::Warning);
+        assert!(diags[0].message.contains("« Option 3 »") && diags[0].message.contains("ignorée"));
+        assert_eq!(diags[1].severity, DiagnosticSeverity::Warning);
+        assert!(diags[1].message.contains("n° 6") && diags[1].message.contains("ignorée"));
+
+        // Codegen resolution & export succeed for non-blocking optional missing columns.
+        assert_eq!(
+            opt_plan.resolve_col_ref_for_codegen(p_missing_hdr, &sheet),
+            Some(ColumnRef::ByHeader(String::from("Option 3")))
+        );
+        assert_eq!(
+            opt_plan.resolve_col_ref_for_codegen(p_missing_idx, &sheet),
+            Some(ColumnRef::ByIndex(5))
+        );
+        assert_eq!(
+            opt_plan.resolve_col_ref_for_codegen(p_ok_hdr, &sheet),
+            Some(ColumnRef::ByHeader(String::from("Élèves")))
+        );
+        assert!(opt_plan.export_columns(&sheet).is_some());
+
+        // 2. Ambiguous header is ALWAYS an Error, even when required == false.
+        let mut ambig_plan = ImportPlan::new();
+        let va = ambig_plan.alloc_var_id();
+        ambig_plan.push_step(
+            Section::PerRow,
+            Step::Variable(VariableStep {
+                id: va,
+                name: Some(String::from("ambig")),
+                base_type: BaseType::Scalar(ScalarType::Text),
+                fallbacks: vec![FunctionCall::Value {
+                    base_type: BaseType::Scalar(ScalarType::Text),
+                    input: ValueInput::column(p_ambig_hdr),
+                }],
+            }),
+        );
+        ambig_plan.bind_serialized_columns(serialized.clone(), &sheet);
+
+        let diags = ambig_plan.validate(&sheet);
+        assert_eq!(diags.len(), 1);
+        assert_eq!(diags[0].severity, DiagnosticSeverity::Error);
+        assert!(diags[0].message.contains("« Option »") && diags[0].message.contains("ambigu"));
+        assert!(ambig_plan.has_errors(&sheet));
+        assert_eq!(
+            ambig_plan.resolve_col_ref_for_codegen(p_ambig_hdr, &sheet),
+            None
+        );
+        assert!(ambig_plan.export_columns(&sheet).is_none());
+
+        // 3. Same missing column required in step A and optional in step B -> Error on A, Warning on B.
+        let mut mixed_plan = ImportPlan::new();
+        let v_req = mixed_plan.alloc_var_id();
+        mixed_plan.push_step(
+            Section::PerRow,
+            Step::Variable(VariableStep {
+                id: v_req,
+                name: Some(String::from("step_a")),
+                base_type: BaseType::Scalar(ScalarType::Text),
+                fallbacks: vec![FunctionCall::Value {
+                    base_type: BaseType::Scalar(ScalarType::Text),
+                    input: ValueInput::required_column(p_missing_hdr),
+                }],
+            }),
+        );
+        let v_opt = mixed_plan.alloc_var_id();
+        mixed_plan.push_step(
+            Section::PerRow,
+            Step::Variable(VariableStep {
+                id: v_opt,
+                name: Some(String::from("step_b")),
+                base_type: BaseType::Scalar(ScalarType::Text),
+                fallbacks: vec![FunctionCall::Value {
+                    base_type: BaseType::Scalar(ScalarType::Text),
+                    input: ValueInput::column(p_missing_hdr),
+                }],
+            }),
+        );
+        mixed_plan.bind_serialized_columns(serialized, &sheet);
+
+        let diags = mixed_plan.validate(&sheet);
+        assert_eq!(
+            diags.len(),
+            2,
+            "expected 1 error + 1 warning, got: {diags:#?}"
+        );
+        assert!(mixed_plan.has_errors(&sheet));
+        assert_eq!(
+            diags[0].location,
+            DiagnosticLocation::Step {
+                section: Section::PerRow,
+                index: 0,
+            }
+        );
+        assert_eq!(diags[0].severity, DiagnosticSeverity::Error);
+        assert!(
+            diags[0].message.contains("obligatoire") && diags[0].message.contains("« Option 3 »")
+        );
+        assert_eq!(
+            diags[1].location,
+            DiagnosticLocation::Step {
+                section: Section::PerRow,
+                index: 1,
+            }
+        );
+        assert_eq!(diags[1].severity, DiagnosticSeverity::Warning);
+        assert!(diags[1].message.contains("« Option 3 »") && diags[1].message.contains("ignorée"));
     }
 }

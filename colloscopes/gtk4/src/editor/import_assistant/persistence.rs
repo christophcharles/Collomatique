@@ -433,7 +433,7 @@ mod tests {
                 name: Some(String::from("nom")),
                 base_type: BaseType::Scalar(ScalarType::Text),
                 fallbacks: vec![FunctionCall::SplitFullName {
-                    input: ValueInput::Column(p_fullname),
+                    input: ValueInput::required_column(p_fullname),
                     part: NamePart::Surname,
                     mode: FullNameSplitMode::UppercasePrefixSurname,
                     separator: String::from(","),
@@ -448,7 +448,7 @@ mod tests {
                 name: Some(String::from("prénom")),
                 base_type: BaseType::Scalar(ScalarType::Text),
                 fallbacks: vec![FunctionCall::SplitFullName {
-                    input: ValueInput::Column(p_fullname),
+                    input: ValueInput::required_column(p_fullname),
                     part: NamePart::Firstname,
                     mode: FullNameSplitMode::UppercasePrefixSurname,
                     separator: String::from(","),
@@ -480,7 +480,7 @@ mod tests {
             Step::Action(ActionStep {
                 action: ActionCall::SetStudentEmail {
                     student: ValueInput::Variable(v_student),
-                    email: ValueInput::Column(p_email),
+                    email: ValueInput::column(p_email),
                 },
             }),
         );
@@ -494,7 +494,7 @@ mod tests {
                 base_type: BaseType::Scalar(ScalarType::Text),
                 fallbacks: vec![FunctionCall::CombineToList {
                     base_type: BaseType::Scalar(ScalarType::Text),
-                    items: vec![ValueInput::Column(p_opt1), ValueInput::Column(p_opt2)],
+                    items: vec![ValueInput::column(p_opt1), ValueInput::column(p_opt2)],
                 }],
             }),
         );
@@ -653,7 +653,7 @@ mod tests {
                     base_type: BaseType::Scalar(ScalarType::Text),
                     fallbacks: vec![FunctionCall::Value {
                         base_type: BaseType::Scalar(ScalarType::Text),
-                        input: ValueInput::Column(col),
+                        input: ValueInput::column(col),
                     }],
                 }),
             );
@@ -702,7 +702,7 @@ mod tests {
                 base_type: BaseType::Scalar(ScalarType::Text),
                 fallbacks: vec![FunctionCall::Value {
                     base_type: BaseType::Scalar(ScalarType::Text),
-                    input: ValueInput::Column(col),
+                    input: ValueInput::column(col),
                 }],
             }),
         );
@@ -755,7 +755,7 @@ mod tests {
                 base_type: BaseType::Scalar(ScalarType::Text),
                 fallbacks: vec![FunctionCall::Value {
                     base_type: BaseType::Scalar(ScalarType::Text),
-                    input: ValueInput::Column(col),
+                    input: ValueInput::column(col),
                 }],
             }),
         );
@@ -799,7 +799,7 @@ mod tests {
                 base_type: BaseType::Scalar(ScalarType::Text),
                 fallbacks: vec![FunctionCall::Value {
                     base_type: BaseType::Scalar(ScalarType::Text),
-                    input: ValueInput::Column(col),
+                    input: ValueInput::column(col),
                 }],
             }),
         );
@@ -850,7 +850,7 @@ mod tests {
 
         // 6. Missing referenced column entry in `columns`
         let missing_col_entry = format!(
-            "print('ok')\n\n{PLAN_BLOCK_START}\n# sha256: {hash}\n# {{\"plan\":{{\"column_ref_mode\":\"ByHeader\",\"transaction_label\":\"X\",\"before_loop\":[],\"per_row\":[{{\"Variable\":{{\"id\":1,\"name\":\"x\",\"base_type\":{{\"Scalar\":\"Text\"}},\"fallbacks\":[{{\"Value\":{{\"base_type\":{{\"Scalar\":\"Text\"}},\"input\":{{\"Column\":1}}}}}}]}}}}],\"next_var_id\":2}},\"columns\":{{}}}}\n{PLAN_BLOCK_END}\n"
+            "print('ok')\n\n{PLAN_BLOCK_START}\n# sha256: {hash}\n# {{\"plan\":{{\"column_ref_mode\":\"ByHeader\",\"transaction_label\":\"X\",\"before_loop\":[],\"per_row\":[{{\"Variable\":{{\"id\":1,\"name\":\"x\",\"base_type\":{{\"Scalar\":\"Text\"}},\"fallbacks\":[{{\"Value\":{{\"base_type\":{{\"Scalar\":\"Text\"}},\"input\":{{\"Column\":{{\"id\":1,\"required\":false}}}}}}}}]}}}}],\"next_var_id\":2}},\"columns\":{{}}}}\n{PLAN_BLOCK_END}\n"
         );
         assert!(matches!(
             extract_embedded_plan(&missing_col_entry),
@@ -910,8 +910,8 @@ mod tests {
                 name: Some(String::from("eleve")),
                 base_type: BaseType::Entity(EntityType::Student),
                 fallbacks: vec![FunctionCall::CreateStudent {
-                    firstname: ValueInput::Column(p_first),
-                    surname: ValueInput::Column(p_last),
+                    firstname: ValueInput::required_column(p_first),
+                    surname: ValueInput::column(p_last),
                 }],
             }),
         );
@@ -924,7 +924,7 @@ mod tests {
                 base_type: BaseType::Scalar(ScalarType::Text),
                 fallbacks: vec![FunctionCall::Value {
                     base_type: BaseType::Scalar(ScalarType::Text),
-                    input: ValueInput::Column(p_opt),
+                    input: ValueInput::column(p_opt),
                 }],
             }),
         );
@@ -979,8 +979,8 @@ mod tests {
                 name: Some(String::from("s")),
                 base_type: BaseType::Entity(EntityType::Student),
                 fallbacks: vec![FunctionCall::CreateStudent {
-                    firstname: ValueInput::Column(i0),
-                    surname: ValueInput::Column(i2),
+                    firstname: ValueInput::column(i0),
+                    surname: ValueInput::column(i2),
                 }],
             }),
         );
@@ -1008,12 +1008,17 @@ mod tests {
         // next_col_id is skipped so serde defaults it to 1 and ensure_next_id_invariants bumps it.
         let hash = compute_python_sha256("pass\n");
         let script = format!(
-            "pass\n\n{PLAN_BLOCK_START}\n# sha256: {hash}\n# {{\"plan\":{{\"column_ref_mode\":\"ByIndex\",\"transaction_label\":\"T\",\"before_loop\":[],\"per_row\":[{{\"Variable\":{{\"id\":5,\"name\":\"v\",\"base_type\":{{\"Scalar\":\"Text\"}},\"fallbacks\":[{{\"Value\":{{\"base_type\":{{\"Scalar\":\"Text\"}},\"input\":{{\"Column\":7}}}}}}]}}}}],\"next_var_id\":0}},\"columns\":{{\"7\":{{\"ByIndex\":0}}}}}}\n{PLAN_BLOCK_END}\n"
+            "pass\n\n{PLAN_BLOCK_START}\n# sha256: {hash}\n# {{\"plan\":{{\"column_ref_mode\":\"ByIndex\",\"transaction_label\":\"T\",\"before_loop\":[],\"per_row\":[{{\"Variable\":{{\"id\":5,\"name\":\"v\",\"base_type\":{{\"Scalar\":\"Text\"}},\"fallbacks\":[{{\"Value\":{{\"base_type\":{{\"Scalar\":\"Text\"}},\"input\":{{\"Column\":{{\"id\":7}}}}}}}}]}}}}],\"next_var_id\":0}},\"columns\":{{\"7\":{{\"ByIndex\":0}}}}}}\n{PLAN_BLOCK_END}\n"
         );
         let EmbeddedPlanStatus::Valid(mut loaded) = extract_embedded_plan(&script) else {
             panic!("expected valid plan");
         };
         assert!(!loaded.python_diverged);
+        // Omitted `required` field defaults to `false` via `#[serde(default)]`.
+        assert_eq!(
+            loaded.serialized.plan.per_row[0].inputs()[0].0,
+            &ValueInput::column(PlanColId::new(7))
+        );
         assert_eq!(loaded.serialized.plan.alloc_var_id().get(), 6);
         assert_eq!(loaded.serialized.plan.alloc_col_id().get(), 8);
     }

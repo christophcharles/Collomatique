@@ -493,8 +493,13 @@ pub fn format_constant(constant: &ConstantValue) -> String {
 pub fn summarize_input(input: &ValueInput, plan: &ImportPlan, sheet: &Sheet) -> String {
     match input {
         ValueInput::Unset => String::from("(non défini)"),
-        ValueInput::Column(plan_col_id) => {
-            format_plan_column_short(sheet, plan.columns(), *plan_col_id)
+        ValueInput::Column { id, required } => {
+            let base = format_plan_column_short(sheet, plan.columns(), *id);
+            if *required {
+                format!("{base} (obligatoire)")
+            } else {
+                base
+            }
         }
         ValueInput::Variable(var_id) => match plan.find_variable(*var_id) {
             Some((_, _, var)) => match var.name.as_deref() {
@@ -838,7 +843,7 @@ pub fn default_input_for(
         }
         BaseType::Scalar(scalar) => match section {
             Section::PerRow => match first_sheet_plan_col_id(sheet, columns) {
-                Some(first_col) => ValueInput::Column(first_col),
+                Some(first_col) => ValueInput::column(first_col),
                 None => ValueInput::Constant(ConstantValue::default_for(scalar)),
             },
             Section::BeforeLoop => ValueInput::Constant(ConstantValue::default_for(scalar)),
@@ -1294,7 +1299,7 @@ mod tests {
                     &sheet,
                     &columns,
                 ),
-                ValueInput::Column(first_col)
+                ValueInput::column(first_col)
             );
             // Scalar in PerRow with empty sheet -> default constant.
             assert_eq!(
@@ -1389,7 +1394,7 @@ mod tests {
             ),
             ActionCall::SetStudentEmail {
                 student: ValueInput::Variable(VarId::new(3)),
-                email: ValueInput::Column(first_col),
+                email: ValueInput::column(first_col),
             }
         );
         assert_eq!(
@@ -1430,8 +1435,8 @@ mod tests {
             ),
             ActionCall::AddIncompatTimeSlot {
                 incompat: ValueInput::Unset,
-                weekday: ValueInput::Column(first_col),
-                start_time: ValueInput::Column(first_col),
+                weekday: ValueInput::column(first_col),
+                start_time: ValueInput::column(first_col),
                 duration: ValueInput::Constant(ConstantValue::Duration(60)),
             }
         );
@@ -1462,7 +1467,7 @@ mod tests {
                 &columns,
             ),
             FunctionCall::CreateGroupList {
-                name: ValueInput::Column(first_col),
+                name: ValueInput::column(first_col),
                 students_per_group_min: 2,
                 students_per_group_max: 3,
                 group_count: 16,
@@ -1563,7 +1568,7 @@ mod tests {
             subject: ValueInput::Unset,
             teacher: ValueInput::Unset,
             weekday: ValueInput::Unset,
-            start_time: ValueInput::Column(second_col),
+            start_time: ValueInput::column(second_col),
             default_extra_info: String::from("B12"),
             default_cost: 5,
         };
@@ -1573,8 +1578,8 @@ mod tests {
             FunctionCall::CreateSlot {
                 subject: ValueInput::Variable(VarId::new(10)),
                 teacher: ValueInput::Unset,
-                weekday: ValueInput::Column(first_col),
-                start_time: ValueInput::Column(second_col),
+                weekday: ValueInput::column(first_col),
+                start_time: ValueInput::column(second_col),
                 default_extra_info: String::from("B12"),
                 default_cost: 5,
             }
@@ -1807,6 +1812,16 @@ mod tests {
         assert_eq!(
             summarize_input(&ValueInput::Variable(anon_id), &plan, &sheet),
             "var#1 (sans nom)"
+        );
+
+        let c0 = plan.ensure_sheet_col(ColId::new(0));
+        assert_eq!(
+            summarize_input(&ValueInput::column(c0), &plan, &sheet),
+            "col « Élèves »"
+        );
+        assert_eq!(
+            summarize_input(&ValueInput::required_column(c0), &plan, &sheet),
+            "col « Élèves » (obligatoire)"
         );
     }
 }

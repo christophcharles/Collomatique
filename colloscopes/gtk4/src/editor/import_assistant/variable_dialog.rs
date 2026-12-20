@@ -2212,7 +2212,7 @@ mod tests {
             name: Some(String::from("tags")),
             base_type: BaseType::Scalar(ScalarType::Text),
             fallbacks: vec![FunctionCall::SplitText {
-                input: ValueInput::Column(PlanColId::new(1)),
+                input: ValueInput::column(PlanColId::new(1)),
                 separator: String::from(","),
                 trim: true,
             }],
