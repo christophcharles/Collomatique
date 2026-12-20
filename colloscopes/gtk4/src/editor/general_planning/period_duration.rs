@@ -60,7 +60,8 @@ impl SimpleComponent for Dialog {
                 #[wrap(Some)]
                 set_content = &gtk::Box {
                     set_hexpand: true,
-                    set_margin_all: 5,
+                    set_width_request: 340,
+                    set_margin_all: 12,
                     gtk::ListBox {
                         set_hexpand: true,
                         add_css_class: "boxed-list",

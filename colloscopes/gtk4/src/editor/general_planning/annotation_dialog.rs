@@ -62,13 +62,14 @@ impl SimpleComponent for Dialog {
                 #[wrap(Some)]
                 set_content = &gtk::Box {
                     set_hexpand: true,
-                    set_margin_all: 10,
-                    set_spacing: 15,
+                    set_width_request: 360,
+                    set_margin_all: 12,
+                    set_spacing: 12,
                     set_orientation: gtk::Orientation::Vertical,
                     gtk::Label {
                         set_hexpand: true,
                         set_halign: gtk::Align::Start,
-                        set_label: "Entrer votre annotation ci-dessous",
+                        set_label: "Entrez votre annotation ci-dessous :",
                     },
                     #[name(entry)]
                     gtk::Entry {
