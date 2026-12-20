@@ -1,7 +1,8 @@
 use adw::prelude::{ActionRowExt, PreferencesRowExt};
-use gtk::prelude::{BoxExt, ButtonExt, GtkWindowExt, WidgetExt};
-use relm4::gtk::prelude::OrientableExt;
-use relm4::{ComponentParts, ComponentSender, RelmWidgetExt, SimpleComponent};
+use gtk::prelude::{
+    AdjustmentExt, BoxExt, ButtonExt, GtkWindowExt, ListBoxRowExt, OrientableExt, WidgetExt,
+};
+use relm4::{ComponentParts, ComponentSender, SimpleComponent};
 use relm4::{adw, gtk};
 
 use collomatique_state_colloscopes::export_config;
@@ -66,11 +67,15 @@ impl SimpleComponent for Dialog {
             #[watch]
             set_visible: !model.hidden,
             set_title: Some("Configuration globale"),
-            set_default_size: (500, 235),
+            set_default_size: (500, 260),
             adw::ToolbarView {
                 add_top_bar = &adw::HeaderBar {
                     set_show_start_title_buttons: false,
                     set_show_end_title_buttons: false,
+                    #[wrap(Some)]
+                    set_title_widget = &adw::WindowTitle {
+                        set_title: "Configuration globale",
+                    },
                     pack_start = &gtk::Button {
                         set_label: "Annuler",
                         connect_clicked => DialogInput::Cancel,
@@ -81,23 +86,28 @@ impl SimpleComponent for Dialog {
                         connect_clicked => DialogInput::Accept,
                     },
                 },
+                #[name(scrolled_window)]
                 #[wrap(Some)]
                 set_content = &gtk::ScrolledWindow {
                     set_hexpand: true,
                     set_policy: (gtk::PolicyType::Never, gtk::PolicyType::Automatic),
                     gtk::Box {
                         set_hexpand: true,
-                        set_margin_all: 5,
-                        set_spacing: 10,
+                        set_margin_top: 16,
+                        set_margin_bottom: 20,
+                        set_margin_start: 16,
+                        set_margin_end: 16,
+                        set_spacing: 18,
                         set_orientation: gtk::Orientation::Vertical,
                         adw::PreferencesGroup {
-                            set_margin_all: 5,
                             set_hexpand: true,
 
                             adw::ActionRow {
+                                set_use_markup: false,
+                                set_activatable: false,
                                 set_title: "Couleur de fond (par défaut)",
                                 add_suffix = &gtk::ColorDialogButton {
-                                    set_margin_all: 5,
+                                    set_valign: gtk::Align::Center,
                                     #[watch]
                                     set_rgba: &Self::compute_gtk_color(&model.config.background_color),
                                     set_dialog = &gtk::ColorDialog {
@@ -115,6 +125,7 @@ impl SimpleComponent for Dialog {
 
                             #[name(stripes_switch)]
                             adw::SwitchRow {
+                                set_use_markup: false,
                                 set_title: "Activer le zébrage",
                                 #[track(model.config.stripes_color_enabled != stripes_switch.is_active())]
                                 set_active: model.config.stripes_color_enabled,
@@ -124,9 +135,11 @@ impl SimpleComponent for Dialog {
                             },
 
                             adw::ActionRow {
+                                set_use_markup: false,
+                                set_activatable: false,
                                 set_title: "Couleur de zébrage",
                                 add_suffix = &gtk::ColorDialogButton {
-                                    set_margin_all: 5,
+                                    set_valign: gtk::Align::Center,
                                     #[watch]
                                     set_rgba: &Self::compute_gtk_color(&model.config.stripes_color),
                                     set_dialog = &gtk::ColorDialog {
@@ -214,6 +227,10 @@ impl SimpleComponent for Dialog {
     fn post_view(&self, widgets: &mut Self::Widgets, _sender: ComponentSender<Self>) {
         if self.move_front {
             widgets.root_window.present();
+        }
+        if self.should_redraw {
+            let adj = widgets.scrolled_window.vadjustment();
+            adj.set_value(0.);
         }
     }
 }

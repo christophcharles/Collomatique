@@ -1,12 +1,13 @@
 use adw::prelude::{
     ActionRowExt, ComboRowExt, EditableExt, PreferencesGroupExt, PreferencesRowExt,
 };
-use gtk::prelude::{BoxExt, ButtonExt, GtkWindowExt, WidgetExt};
+use gtk::prelude::{
+    AdjustmentExt, BoxExt, ButtonExt, GtkWindowExt, ListBoxRowExt, OrientableExt, WidgetExt,
+};
 use relm4::FactorySender;
 use relm4::factory::FactoryView;
-use relm4::gtk::prelude::OrientableExt;
 use relm4::prelude::{DynamicIndex, FactoryComponent, FactoryVecDeque};
-use relm4::{ComponentParts, ComponentSender, RelmWidgetExt, SimpleComponent};
+use relm4::{ComponentParts, ComponentSender, SimpleComponent};
 use relm4::{adw, gtk};
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -147,7 +148,6 @@ impl FactoryComponent for SubjectOrientationGroup {
             #[local_ref]
             slot_group -> adw::PreferencesGroup {
                 set_title: &format!("Orientation des colles : {}", self.subject_name),
-                set_margin_all: 5,
                 set_hexpand: true,
             },
         },
@@ -267,6 +267,7 @@ impl FactoryComponent for ExtraColorEntry {
         #[root]
         adw::ActionRow {
             set_use_markup: false,
+            set_activatable: false,
             #[watch]
             set_title: &self.title(),
             #[watch]
@@ -284,7 +285,7 @@ impl FactoryComponent for ExtraColorEntry {
             },
 
             add_suffix = &gtk::ColorDialogButton {
-                set_margin_all: 5,
+                set_valign: gtk::Align::Center,
                 #[watch]
                 set_visible: !self.is_switch(),
                 #[track(self.should_redraw)]
@@ -483,6 +484,11 @@ impl SimpleComponent for Dialog {
                 add_top_bar = &adw::HeaderBar {
                     set_show_start_title_buttons: false,
                     set_show_end_title_buttons: false,
+                    #[wrap(Some)]
+                    set_title_widget = &adw::WindowTitle {
+                        set_title: "Configuration de la feuille",
+                        set_subtitle: "Colloscope",
+                    },
                     pack_start = &gtk::Button {
                         set_label: "Annuler",
                         connect_clicked => DialogInput::Cancel,
@@ -493,22 +499,26 @@ impl SimpleComponent for Dialog {
                         connect_clicked => DialogInput::Accept,
                     },
                 },
+                #[name(scrolled_window)]
                 #[wrap(Some)]
                 set_content = &gtk::ScrolledWindow {
                     set_hexpand: true,
                     set_policy: (gtk::PolicyType::Never, gtk::PolicyType::Automatic),
                     gtk::Box {
                         set_hexpand: true,
-                        set_margin_all: 5,
-                        set_spacing: 10,
+                        set_margin_top: 16,
+                        set_margin_bottom: 20,
+                        set_margin_start: 16,
+                        set_margin_end: 16,
+                        set_spacing: 18,
                         set_orientation: gtk::Orientation::Vertical,
                         adw::PreferencesGroup {
-                            set_margin_all: 5,
                             set_hexpand: true,
                             set_title: "Paramètres de la feuille",
 
                             #[name(sheet_name_entry)]
                             adw::EntryRow {
+                                set_use_markup: false,
                                 set_title: "Nom de la feuille",
                                 #[track(model.should_redraw)]
                                 set_text: &model.config.sheet_name,
@@ -520,6 +530,7 @@ impl SimpleComponent for Dialog {
 
                             #[name(orientation_combo)]
                             adw::ComboRow {
+                                set_use_markup: false,
                                 set_title: "Orientation de la page",
                                 set_model: Some(&Self::generate_per_group_list_orientation_model()),
                                 #[track(Self::mandatory_orientation_to_selected(&model.config.orientation) != orientation_combo.selected())]
@@ -534,12 +545,12 @@ impl SimpleComponent for Dialog {
                         },
 
                         adw::PreferencesGroup {
-                            set_margin_all: 5,
                             set_hexpand: true,
                             set_title: "Paramètres des colonnes",
 
                             #[name(extra_info_column_enabled_switch)]
                             adw::SwitchRow {
+                                set_use_markup: false,
                                 set_title: "Afficher la colonne d'info supplémentaire",
                                 #[track(model.config.extra_info_column_enabled != extra_info_column_enabled_switch.is_active())]
                                 set_active: model.config.extra_info_column_enabled,
@@ -550,6 +561,7 @@ impl SimpleComponent for Dialog {
 
                             #[name(extra_info_column_name_entry)]
                             adw::EntryRow {
+                                set_use_markup: false,
                                 set_title: "Nom de la colonne d'info supplémentaire",
                                 #[track(model.should_redraw)]
                                 set_text: &model.config.extra_info_column_name,
@@ -561,6 +573,7 @@ impl SimpleComponent for Dialog {
 
                             #[name(teacher_email_enabled_switch)]
                             adw::SwitchRow {
+                                set_use_markup: false,
                                 set_title: "Afficher l'email du colleur",
                                 #[track(model.config.teacher_email_enabled != teacher_email_enabled_switch.is_active())]
                                 set_active: model.config.teacher_email_enabled,
@@ -571,6 +584,7 @@ impl SimpleComponent for Dialog {
 
                             #[name(teacher_email_entry)]
                             adw::EntryRow {
+                                set_use_markup: false,
                                 set_title: "Nom de la colonne email",
                                 #[track(model.should_redraw)]
                                 set_text: &model.config.teacher_email,
@@ -582,6 +596,7 @@ impl SimpleComponent for Dialog {
 
                             #[name(teacher_tel_enabled_switch)]
                             adw::SwitchRow {
+                                set_use_markup: false,
                                 set_title: "Afficher le téléphone du colleur",
                                 #[track(model.config.teacher_tel_enabled != teacher_tel_enabled_switch.is_active())]
                                 set_active: model.config.teacher_tel_enabled,
@@ -592,6 +607,7 @@ impl SimpleComponent for Dialog {
 
                             #[name(teacher_tel_entry)]
                             adw::EntryRow {
+                                set_use_markup: false,
                                 set_title: "Nom de la colonne téléphone",
                                 #[track(model.should_redraw)]
                                 set_text: &model.config.teacher_tel,
@@ -603,12 +619,12 @@ impl SimpleComponent for Dialog {
                         },
 
                         adw::PreferencesGroup {
-                            set_margin_all: 5,
                             set_hexpand: true,
                             set_title: "Affichages supplémentaires",
 
                             #[name(display_week_dates_switch)]
                             adw::SwitchRow {
+                                set_use_markup: false,
                                 set_title: "Afficher les dates des semaines",
                                 #[track(model.config.display_week_dates != display_week_dates_switch.is_active())]
                                 set_active: model.config.display_week_dates,
@@ -619,6 +635,7 @@ impl SimpleComponent for Dialog {
 
                             #[name(display_annotations_switch)]
                             adw::SwitchRow {
+                                set_use_markup: false,
                                 set_title: "Afficher les annotations",
                                 #[track(model.config.display_annotations != display_annotations_switch.is_active())]
                                 set_active: model.config.display_annotations,
@@ -629,14 +646,15 @@ impl SimpleComponent for Dialog {
                         },
 
                         adw::PreferencesGroup {
-                            set_margin_all: 5,
                             set_hexpand: true,
                             set_title: "Couleurs",
 
                             adw::ActionRow {
+                                set_use_markup: false,
+                                set_activatable: false,
                                 set_title: "Couleur sans interrogation",
                                 add_suffix = &gtk::ColorDialogButton {
-                                    set_margin_all: 5,
+                                    set_valign: gtk::Align::Center,
                                     #[watch]
                                     set_rgba: &Self::compute_gtk_color(&model.config.no_interrogation_color),
                                     set_dialog = &gtk::ColorDialog {
@@ -654,6 +672,7 @@ impl SimpleComponent for Dialog {
 
                             #[name(annotation_color_enabled_switch)]
                             adw::SwitchRow {
+                                set_use_markup: false,
                                 set_title: "Activer la couleur d'annotation",
                                 #[track(model.config.annotation_color_enabled != annotation_color_enabled_switch.is_active())]
                                 set_active: model.config.annotation_color_enabled,
@@ -663,9 +682,11 @@ impl SimpleComponent for Dialog {
                             },
 
                             adw::ActionRow {
+                                set_use_markup: false,
+                                set_activatable: false,
                                 set_title: "Couleur d'annotation",
                                 add_suffix = &gtk::ColorDialogButton {
-                                    set_margin_all: 5,
+                                    set_valign: gtk::Align::Center,
                                     #[watch]
                                     set_rgba: &Self::compute_gtk_color(&model.config.annotation_color),
                                     set_dialog = &gtk::ColorDialog {
@@ -683,6 +704,7 @@ impl SimpleComponent for Dialog {
 
                             #[name(incompat_violation_color_enabled_switch)]
                             adw::SwitchRow {
+                                set_use_markup: false,
                                 set_title: "Activer la couleur d'incompatibilité",
                                 #[track(model.config.incompat_violation_color_enabled != incompat_violation_color_enabled_switch.is_active())]
                                 set_active: model.config.incompat_violation_color_enabled,
@@ -692,9 +714,11 @@ impl SimpleComponent for Dialog {
                             },
 
                             adw::ActionRow {
+                                set_use_markup: false,
+                                set_activatable: false,
                                 set_title: "Couleur d'incompatibilité",
                                 add_suffix = &gtk::ColorDialogButton {
-                                    set_margin_all: 5,
+                                    set_valign: gtk::Align::Center,
                                     #[watch]
                                     set_rgba: &Self::compute_gtk_color(&model.config.incompat_violation_color),
                                     set_dialog = &gtk::ColorDialog {
@@ -714,7 +738,6 @@ impl SimpleComponent for Dialog {
                         #[local_ref]
                         extra_color_entries_widget -> adw::PreferencesGroup {
                             set_title: "Couleurs des annotations",
-                            set_margin_all: 5,
                             set_hexpand: true,
                             #[watch]
                             set_visible: !model.extra_colors_state.is_empty(),
@@ -723,7 +746,9 @@ impl SimpleComponent for Dialog {
                         #[local_ref]
                         subject_groups_widget -> gtk::Box {
                             set_orientation: gtk::Orientation::Vertical,
-                            set_spacing: 10,
+                            set_spacing: 18,
+                            #[watch]
+                            set_visible: !model.subject_groups.is_empty(),
                         },
                     },
                 },
@@ -1041,6 +1066,10 @@ impl SimpleComponent for Dialog {
     fn post_view(&self, widgets: &mut Self::Widgets, _sender: ComponentSender<Self>) {
         if self.move_front {
             widgets.root_window.present();
+        }
+        if self.should_redraw {
+            let adj = widgets.scrolled_window.vadjustment();
+            adj.set_value(0.);
         }
     }
 }
