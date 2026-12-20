@@ -176,12 +176,14 @@ impl SimpleComponent for Dialog {
                     set_policy: (gtk::PolicyType::Never, gtk::PolicyType::Automatic),
                     gtk::Box {
                         set_hexpand: true,
-                        set_margin_all: 5,
-                        set_spacing: 10,
+                        set_margin_top: 16,
+                        set_margin_bottom: 20,
+                        set_margin_start: 16,
+                        set_margin_end: 16,
+                        set_spacing: 18,
                         set_orientation: gtk::Orientation::Vertical,
                         adw::PreferencesGroup {
                             set_title: "Paramètres généraux",
-                            set_margin_all: 5,
                             set_hexpand: true,
                             #[name(name_entry)]
                             adw::EntryRow {
@@ -221,7 +223,6 @@ impl SimpleComponent for Dialog {
                         },
                         adw::PreferencesGroup {
                             set_title: "Périodicité",
-                            set_margin_all: 5,
                             set_hexpand: true,
                             adw::ComboRow {
                                 set_title: "Modèle à utiliser",
@@ -237,7 +238,6 @@ impl SimpleComponent for Dialog {
                         },
                         adw::PreferencesGroup {
                             set_title: "Créneaux",
-                            set_margin_all: 5,
                             set_hexpand: true,
                             adw::SpinRow {
                                 set_hexpand: true,
@@ -263,11 +263,11 @@ impl SimpleComponent for Dialog {
                         #[local_ref]
                         slot_list -> gtk::Box {
                             set_orientation: gtk::Orientation::Vertical,
+                            set_spacing: 12,
                             #[watch]
                             set_visible: !model.slots_data.is_empty(),
                         },
                         adw::PreferencesGroup {
-                            set_margin_all: 5,
                             set_hexpand: true,
                             adw::ButtonRow {
                                 set_hexpand: true,
