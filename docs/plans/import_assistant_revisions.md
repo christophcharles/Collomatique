@@ -92,17 +92,41 @@ Document de travail listant les points structurels, ergonomiques et fonctionnels
 - Aujourd'hui, une fois le script Python généré, la configuration visuelle (`ImportPlan`) est perdue : on ne peut ni revenir modifier un script créé avec l'assistant, ni repartir d'un script existant comme point de départ.
 
 ### Direction retenue
-- **Sérialisation du plan (`ImportPlan`) :** sérialisation/désérialisation JSON directe (`serde_json`) du plan intermédiaire, sans aucun système de versionnage pour l'instant.
-  - **Politique de compatibilité :** tant que la fonctionnalité n'est pas stabilisée, la seule garantie est qu'une **même version de Collomatique** sait recharger ce qu'elle a produit. Si la désérialisation échoue, on indique simplement que le modèle embarqué n'est pas rechargeable (le script Python lui-même reste bien sûr exécutable).
-  - *Plus tard (une fois la fonctionnalité stabilisée) :* conception d'un vrai format versionné avec garantie de rétrocompatibilité (ouverture des anciens modèles dans les versions suivantes).
-- **Embarquement en commentaire dans le script `.py` généré :** inclure le JSON du plan dans un bloc de commentaires délimité au sein du script Python généré.
-  - Le fichier `.py` reste unique, autonome et exécutable tel quel.
-  - Depuis le panneau « Importer » (Chantier 1), tout script contenant un bloc de plan valide peut être rouvert dans l'assistant (« Modifier / dupliquer dans l'assistant »).
-  - **Modèles intégrés éditables :** les scripts fournis avec Collomatique (ex. Pronote Web) bénéficient automatiquement du même mécanisme et deviennent des modèles modifiables dans l'assistant.
+1. **Séparation entre identifiant interne de colonne (`PlanColId`) et référence portable (`ColumnRef`) :**
+   - Dans les règles (`ImportPlan`), `ValueInput::Column(PlanColId)` référence un identifiant interne (`PlanColId(u64)`) afin que les règles soient identiques en mémoire, à l'export et à l'import (zéro duplication de types).
+   - **En mémoire pendant l'édition :** `ImportPlan` maintient une table `PlanColId -> LiveColumn` où `LiveColumn` vaut :
+     - `Bound(ColId)` (colonne physique de la feuille ouverte — préserve intégralement les allers-retours Panneau 1 ↔ Panneau 2, la bascule `ByHeader` ↔ `ByIndex` et le futur masquage de colonnes) ;
+     - `Unresolved(ColumnRef)` (colonne attendue par un modèle rechargé mais introuvable ou ambiguë dans le nouveau tableur).
+     - Au passage Panneau 1 → Panneau 2, toute colonne de la feuille non encore présente reçoit un `PlanColId` à la volée, et les entrées `Unresolved` sont re-tentées contre la nouvelle feuille (pas de nettoyage d'orphelins pendant l'édition).
+   - **À l'export (JSON) :** on sérialise `{ "plan": ..., "columns": { ... } }` où `columns` ne contient **que les `PlanColId` effectivement référencés** par les règles, traduits selon `column_ref_mode` en `ColumnRef::ByHeader(String)` ou `ColumnRef::ByIndex(usize)`. Le JSON embarqué est ainsi **100 % autonome** (aucun `ColId`, aucune trace du fichier d'origine ni des colonnes non utilisées).
+   - **À l'import :**
+     - la désérialisation de `{ plan, columns }` fonctionne **sans tableur ouvert** (permettant au panneau « Importer » de déterminer l'état du modèle immédiatement) ;
+     - au passage Panneau 1 → Panneau 2 sur le nouveau tableur, chaque entrée de `columns` est associée au `ColId` correspondant (`Bound(col_id)`) ou marquée `Unresolved(col_ref)` (introuvable ou ambiguë).
+   - **Comportement en cas d'erreur de colonne dans les dialogues (`InputPickerRow`) :**
+     - jamais de remplacement silencieux par la 1re colonne ;
+     - une entrée en erreur est conservée sélectionnée en fin de menu déroulant avec un libellé explicite (*« « Élèves » (introuvable) »*, *« « Option » (ambiguë) »*, *« Col. 6 (introuvable) »*, *« Colonne absente (#3) »*) et disparaît dès que l'utilisateur choisit une colonne valide ;
+     - en Panneau 2, l'étape affiche le diagnostic d'erreur rouge correspondant et bloque « Suivant » jusqu'à correction.
 
-### Points à préciser avant implémentation
-- **Détection de divergence avec le Python :** si l'utilisateur a modifié le code Python à la main après coup sans toucher au bloc commentaire, il n'y a pas de risque d'écrasement (repartir du modèle dans l'assistant crée un **nouveau** script), mais une empreinte/hash du code généré permet de détecter la divergence et d'informer l'utilisateur au moment de repartir du modèle (« Le code Python de ce script a été modifié manuellement : le modèle embarqué ne reflète plus exactement son comportement actuel »).
-- **Lisibilité du `.py` :** placer le bloc JSON en fin de fichier (ou compacté/pliable) pour ne pas polluer le début du script que l'utilisateur lit en premier.
+2. **Sérialisation JSON directe sans versionnage (pour l'instant) :**
+   - Sérialisation/désérialisation JSON directe (`serde` + `serde_json`), sans aucun numéro de version du format tant que la fonctionnalité n'est pas stabilisée.
+   - **Politique de compatibilité :** seule une **même version de Collomatique** garantit le rechargement de ce qu'elle a produit. En cas d'échec de désérialisation, on signale que le modèle embarqué n'est pas compatible avec cette version (le script Python reste exécutable).
+   - *Plus tard (une fois la fonctionnalité stabilisée) :* conception d'un vrai format versionné avec garantie de rétrocompatibilité.
+
+3. **Embarquement en commentaire en fin de `.py` + empreinte SHA-256 :**
+   - Bloc de commentaires délimité en toute fin de fichier généré :
+     - `# === COLLOMATIQUE IMPORT PLAN ===`
+     - `# sha256: <hex>` (calculé via la crate standard `sha2` sur le code Python précédant le bloc, avec fins de lignes normalisées `\n` pour tolérer CRLF/LF)
+     - JSON compact découpé sur des lignes `# …` (~100 caractères) pour ne pas alourdir la fin du fichier ni créer une ligne kilométrique
+     - `# === END COLLOMATIQUE IMPORT PLAN ===`
+   - Si l'empreinte SHA-256 diffère à la réouverture (code Python modifié manuellement après coup), afficher un **bandeau d'avertissement non bloquant** dans l'assistant (*« Le code Python de ce script a été modifié manuellement : le modèle embarqué ne reflète plus exactement son comportement actuel »*).
+
+4. **Intégration dans le panneau « Importer » et l'assistant :**
+   - Sur chaque ligne du **recueil** (scripts locaux **et** scripts intégrés, pas sur les scripts extérieurs récents), ajouter un bouton *« Repartir de ce modèle dans l'assistant »* avec **3 états visuels** :
+     - **Modèle valide :** actif (`document-edit-symbolic`), tooltip *« Repartir de ce modèle dans l'assistant »* ;
+     - **Aucun modèle embarqué :** grisé (`document-edit-symbolic`), tooltip *« Ce script n'a pas été généré par l'assistant »* ;
+     - **Modèle présent mais illisible / incompatible :** grisé avec style d'avertissement (`warning` / `dialog-warning-symbolic`), tooltip *« Le modèle embarqué n'est pas compatible avec cette version de Collomatique »*.
+   - **Parcours à l'ouverture :** clic → sélection du fichier tableur → ouverture de l'assistant à l'étape 1 (détection auto des paramètres sur ce fichier) → étape 2 pré-remplie avec le `ImportPlan` rechargé (+ bandeau d'avertissement éventuel si le Python avait divergé) → étape 3 enregistrant toujours un **nouveau** script dans le recueil à l'exécution (aucun écrasement du script d'origine).
+   - **Modèles intégrés (`scripts/builtin/`) :** on attend le **Chantier 4** (macros) avant d'y ajouter le premier modèle Pronote Web afin qu'il embarque directement un plan propre avec macros.
 
 ---
 
