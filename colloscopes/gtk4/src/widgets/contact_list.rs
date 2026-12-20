@@ -1,9 +1,10 @@
-use gtk::prelude::{ButtonExt, OrientableExt, WidgetExt};
+use adw::prelude::{ActionRowExt, PreferencesRowExt};
+use gtk::pango;
+use gtk::prelude::{BoxExt, ButtonExt, ListBoxRowExt, OrientableExt, WidgetExt};
 use relm4::FactorySender;
 use relm4::factory::FactoryView;
 use relm4::prelude::{DynamicIndex, FactoryComponent, FactoryVecDeque};
-use relm4::{Component, gtk};
-use relm4::{ComponentParts, ComponentSender};
+use relm4::{Component, ComponentParts, ComponentSender, adw, gtk};
 
 pub trait Identifier:
     Clone + std::fmt::Debug + PartialEq + Eq + PartialOrd + Ord + Send + Sync + 'static
@@ -154,22 +155,27 @@ impl<Id: Identifier> Entry<Id> {
         )
     }
 
-    fn generate_telephone_text(&self) -> String {
-        match &self.data.contact.tel {
-            Some(t) => t.clone().into_inner(),
-            None => "<i>Non renseigné</i>".into(),
+    fn generate_contact_subtitle(&self) -> String {
+        match (&self.data.contact.tel, &self.data.contact.email) {
+            (Some(tel), Some(email)) => format!("{} · {}", tel.as_str(), email.as_str()),
+            (Some(tel), None) => tel.as_str().to_string(),
+            (None, Some(email)) => email.as_str().to_string(),
+            (None, None) => String::from("Aucune coordonnée"),
         }
     }
 
-    fn generate_telephone_tooltip(&self) -> Option<String> {
-        self.data.contact.tel.clone().map(|t| t.into_inner())
-    }
-
-    fn generate_email_text(&self) -> String {
-        match &self.data.contact.email {
-            Some(e) => e.clone().into_inner(),
-            None => "<i>Non renseigné</i>".into(),
+    fn generate_row_tooltip(&self) -> String {
+        let mut lines = vec![self.generate_name_text()];
+        if let Some(tel) = &self.data.contact.tel {
+            lines.push(format!("Téléphone : {}", tel.as_str()));
         }
+        if let Some(email) = &self.data.contact.email {
+            lines.push(format!("E-mail : {}", email.as_str()));
+        }
+        if !self.data.extra.is_empty() {
+            lines.push(self.data.extra.clone());
+        }
+        lines.join("\n")
     }
 }
 
@@ -183,90 +189,57 @@ impl<Id: Identifier> FactoryComponent for Entry<Id> {
 
     view! {
         #[root]
-        gtk::Box {
-            set_hexpand: true,
-            set_orientation: gtk::Orientation::Horizontal,
-            gtk::Button {
-                set_icon_name: "document-edit-symbolic",
-                add_css_class: "flat",
-                set_tooltip_text: Some("Modifier le contact"),
-                connect_clicked => EntryInput::EditClicked,
-            },
-            gtk::Separator {
-                set_orientation: gtk::Orientation::Vertical,
-            },
-            gtk::Label {
-                set_halign: gtk::Align::Start,
-                set_xalign: 0.,
-                set_margin_start: 5,
-                set_margin_end: 5,
-                set_ellipsize: gtk::pango::EllipsizeMode::End,
-                set_width_chars: 24,
-                set_max_width_chars: 24,
-                #[watch]
-                set_label: &self.generate_name_text(),
-                #[watch]
-                set_tooltip_text: Some(&self.generate_name_text()),
-            },
-            gtk::Separator {
-                set_orientation: gtk::Orientation::Vertical,
-            },
-            gtk::Image {
-                set_halign: gtk::Align::Start,
-                set_margin_start: 5,
-                set_margin_end: 5,
-                set_icon_name: Some("phone-symbolic"),
-            },
-            gtk::Label {
-                set_halign: gtk::Align::Start,
-                set_xalign: 0.,
-                set_margin_end: 5,
-                set_ellipsize: gtk::pango::EllipsizeMode::End,
-                set_width_chars: 16,
-                set_max_width_chars: 16,
-                #[watch]
-                set_label: &self.generate_telephone_text(),
-                #[watch]
-                set_use_markup: self.data.contact.tel.is_none(),
-                #[watch]
-                set_tooltip_text: self.generate_telephone_tooltip().as_deref(),
-            },
-            gtk::Separator {
-                set_orientation: gtk::Orientation::Vertical,
-            },
-            gtk::Image {
-                set_halign: gtk::Align::Start,
-                set_margin_start: 5,
-                set_margin_end: 5,
-                set_icon_name: Some("mail-unread-symbolic"),
-            },
-            gtk::Label {
-                set_halign: gtk::Align::Start,
-                set_xalign: 0.,
-                set_margin_end: 5,
-                #[watch]
-                set_label: &self.generate_email_text(),
-                #[watch]
-                set_use_markup: self.data.contact.email.is_none(),
-            },
-            gtk::Box {
-                set_hexpand: true,
-            },
-            gtk::Label {
-                set_halign: gtk::Align::End,
-                set_margin_end: 5,
-                #[watch]
-                set_label: &self.data.extra,
-                set_attributes: Some(&gtk::pango::AttrList::from_string("style italic, scale 0.8").unwrap()),
-            },
-            gtk::Separator {
-                set_orientation: gtk::Orientation::Vertical,
-            },
-            gtk::Button {
-                set_icon_name: "edit-delete-symbolic",
-                add_css_class: "flat",
-                connect_clicked => EntryInput::DeleteClicked,
-                set_tooltip_text: Some("Supprimer le contact"),
+        adw::ActionRow {
+            set_use_markup: false,
+            set_activatable: false,
+            set_title_lines: 1,
+            set_subtitle_lines: 1,
+            #[watch]
+            set_title: &self.generate_name_text(),
+            #[watch]
+            set_subtitle: &self.generate_contact_subtitle(),
+            #[watch]
+            set_tooltip_text: Some(&self.generate_row_tooltip()),
+
+            add_suffix = &gtk::Box {
+                set_orientation: gtk::Orientation::Horizontal,
+                set_spacing: 4,
+                set_valign: gtk::Align::Center,
+
+                gtk::Label {
+                    add_css_class: "dimmed",
+                    add_css_class: "caption",
+                    set_use_markup: false,
+                    set_halign: gtk::Align::End,
+                    set_valign: gtk::Align::Center,
+                    set_margin_end: 6,
+                    set_ellipsize: pango::EllipsizeMode::End,
+                    set_max_width_chars: 30,
+                    #[watch]
+                    set_visible: !self.data.extra.is_empty(),
+                    #[watch]
+                    set_label: &self.data.extra,
+                    #[watch]
+                    set_tooltip_text: Some(&self.data.extra),
+                },
+
+                gtk::Button {
+                    set_icon_name: "document-edit-symbolic",
+                    add_css_class: "flat",
+                    add_css_class: "circular",
+                    set_valign: gtk::Align::Center,
+                    set_tooltip_text: Some("Modifier le contact"),
+                    connect_clicked => EntryInput::EditClicked,
+                },
+
+                gtk::Button {
+                    set_icon_name: "user-trash-symbolic",
+                    add_css_class: "flat",
+                    add_css_class: "circular",
+                    set_valign: gtk::Align::Center,
+                    set_tooltip_text: Some("Supprimer le contact"),
+                    connect_clicked => EntryInput::DeleteClicked,
+                },
             },
         },
     }
