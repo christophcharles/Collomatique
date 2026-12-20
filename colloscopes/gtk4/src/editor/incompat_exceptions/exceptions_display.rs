@@ -1,11 +1,12 @@
 use std::collections::BTreeMap;
 
+use gtk::pango;
 use gtk::prelude::{BoxExt, ButtonExt, ObjectExt, OrientableExt, WidgetExt};
 use libadwaita::glib::SignalHandlerId;
 use relm4::FactorySender;
 use relm4::factory::{FactoryVecDeque, FactoryView};
-use relm4::gtk;
 use relm4::prelude::{DynamicIndex, FactoryComponent};
+use relm4::{adw, gtk};
 
 use crate::tools::dynamic_column_view::{DynamicColumnView, LabelColumn, RelmColumn};
 
@@ -130,16 +131,53 @@ pub enum PeriodEntryOutput {
 
 impl PeriodEntry {
     fn generate_title_text(&self) -> String {
-        format!("<b><big>Période {}</big></b>", self.data.title)
+        format!("Période {}", self.data.title)
     }
 
-    fn empty_state_markup(&self) -> &'static str {
+    fn generate_summary_text(&self) -> String {
+        if self.data.subjects.is_empty() {
+            return match self.data.empty_reason {
+                Some(PeriodEmptyReason::NoEnrolledStudents) => {
+                    String::from("Aucun élève inscrit dans les matières concernées")
+                }
+                Some(PeriodEmptyReason::NoSubjectsWithIncompats) | None => {
+                    String::from("Aucune matière concernée")
+                }
+            };
+        }
+
+        let subject_count = self.data.subjects.len();
+        let subject_part = if subject_count == 1 {
+            String::from("1 matière concernée")
+        } else {
+            format!("{subject_count} matières concernées")
+        };
+
+        let override_count: usize = self
+            .data
+            .subjects
+            .iter()
+            .flat_map(|subject| subject.students.iter())
+            .map(|student| student.overrides.len())
+            .sum();
+        let override_part = if override_count == 0 {
+            String::from("aucune exception personnalisée")
+        } else if override_count == 1 {
+            String::from("1 exception personnalisée")
+        } else {
+            format!("{override_count} exceptions personnalisées")
+        };
+
+        format!("{subject_part} · {override_part}")
+    }
+
+    fn empty_state_text(&self) -> &'static str {
         match self.data.empty_reason {
             Some(PeriodEmptyReason::NoEnrolledStudents) => {
-                "<i>Aucun élève inscrit dans les matières concernées sur cette période</i>"
+                "Aucun élève inscrit dans les matières concernées sur cette période."
             }
             Some(PeriodEmptyReason::NoSubjectsWithIncompats) | None => {
-                "<i>Aucune matière avec incompatibilité horaire sur cette période</i>"
+                "Aucune matière avec incompatibilité horaire sur cette période."
             }
         }
     }
@@ -158,11 +196,15 @@ impl FactoryComponent for PeriodEntry {
         gtk::Box {
             set_hexpand: true,
             set_orientation: gtk::Orientation::Vertical,
-            set_spacing: 10,
+            set_spacing: 8,
+
+            // Period header
             gtk::Box {
                 set_hexpand: true,
                 set_orientation: gtk::Orientation::Horizontal,
-                set_spacing: 5,
+                set_spacing: 8,
+                set_valign: gtk::Align::Center,
+
                 gtk::Button {
                     #[watch]
                     set_icon_name: if self.shown {
@@ -171,6 +213,8 @@ impl FactoryComponent for PeriodEntry {
                         "go-down-symbolic"
                     },
                     add_css_class: "flat",
+                    add_css_class: "circular",
+                    set_valign: gtk::Align::Center,
                     #[watch]
                     set_tooltip_text: Some(if self.shown {
                         "Masquer la période"
@@ -179,34 +223,79 @@ impl FactoryComponent for PeriodEntry {
                     }),
                     connect_clicked => PeriodEntryInput::ToggleShown,
                 },
-                gtk::Label {
-                    set_halign: gtk::Align::Start,
-                    #[watch]
-                    set_label: &self.generate_title_text(),
-                    set_use_markup: true,
+
+                gtk::Box {
+                    set_orientation: gtk::Orientation::Vertical,
+                    set_spacing: 2,
+                    set_hexpand: true,
+                    set_valign: gtk::Align::Center,
+
+                    gtk::Label {
+                        add_css_class: "heading",
+                        set_use_markup: false,
+                        set_halign: gtk::Align::Start,
+                        set_xalign: 0.0,
+                        set_ellipsize: pango::EllipsizeMode::End,
+                        #[watch]
+                        set_label: &self.generate_title_text(),
+                        #[watch]
+                        set_tooltip_text: Some(&self.generate_title_text()),
+                    },
+
+                    gtk::Label {
+                        add_css_class: "dimmed",
+                        add_css_class: "caption",
+                        set_use_markup: false,
+                        set_halign: gtk::Align::Start,
+                        set_xalign: 0.0,
+                        set_ellipsize: pango::EllipsizeMode::End,
+                        #[watch]
+                        set_label: &self.generate_summary_text(),
+                    },
                 },
+
                 gtk::Button {
-                    set_icon_name: "edit-copy-symbolic",
                     add_css_class: "flat",
+                    set_valign: gtk::Align::Center,
                     #[watch]
                     set_visible: self.data.period_index != 0,
-                    set_tooltip_text: Some("Copier les exceptions de la période précédente"),
+                    set_tooltip_text: Some("Dupliquer les exceptions de la période précédente"),
                     connect_clicked => PeriodEntryInput::CopyPreviousPeriod,
+                    adw::ButtonContent {
+                        set_icon_name: "edit-copy-symbolic",
+                        set_label: "Copier la précédente",
+                    },
                 },
             },
-            gtk::Label {
+
+            // Empty period card (no subjects with incompats or no enrolled students)
+            gtk::Box {
+                add_css_class: "card",
+                set_orientation: gtk::Orientation::Vertical,
+                set_halign: gtk::Align::Fill,
                 #[watch]
                 set_visible: self.shown && self.data.subjects.is_empty(),
-                set_halign: gtk::Align::Start,
-                #[watch]
-                set_label: self.empty_state_markup(),
-                set_use_markup: true,
+
+                gtk::Label {
+                    add_css_class: "dimmed",
+                    set_use_markup: false,
+                    set_halign: gtk::Align::Center,
+                    set_justify: gtk::Justification::Center,
+                    set_wrap: true,
+                    set_margin_top: 16,
+                    set_margin_bottom: 16,
+                    set_margin_start: 16,
+                    set_margin_end: 16,
+                    #[watch]
+                    set_label: self.empty_state_text(),
+                },
             },
+
             #[local_ref]
             subjects_widget -> gtk::Box {
                 set_hexpand: true,
                 set_orientation: gtk::Orientation::Vertical,
-                set_spacing: 15,
+                set_spacing: 16,
                 #[watch]
                 set_visible: self.shown && !self.data.subjects.is_empty(),
             },
@@ -326,21 +415,56 @@ impl FactoryComponent for SubjectSection {
         gtk::Box {
             set_hexpand: true,
             set_orientation: gtk::Orientation::Vertical,
-            set_spacing: 5,
-            gtk::Label {
-                set_halign: gtk::Align::Start,
-                #[watch]
-                set_label: &self.data.subject_name,
-                set_attributes: Some(&gtk::pango::AttrList::from_string("weight bold, scale 1.1").unwrap()),
+            set_spacing: 6,
+
+            // Subject sub-header
+            gtk::Box {
+                set_orientation: gtk::Orientation::Vertical,
+                set_spacing: 2,
+                set_margin_start: 4,
+
+                gtk::Label {
+                    add_css_class: "heading",
+                    set_use_markup: false,
+                    set_halign: gtk::Align::Start,
+                    set_xalign: 0.0,
+                    set_ellipsize: pango::EllipsizeMode::End,
+                    #[watch]
+                    set_label: &self.data.subject_name,
+                    #[watch]
+                    set_tooltip_text: Some(&self.data.subject_name),
+                },
+
+                gtk::Label {
+                    add_css_class: "dimmed",
+                    add_css_class: "caption",
+                    set_use_markup: false,
+                    set_halign: gtk::Align::Start,
+                    set_xalign: 0.0,
+                    set_ellipsize: pango::EllipsizeMode::End,
+                    #[watch]
+                    set_label: &self.generate_summary_text(),
+                },
             },
-            gtk::ScrolledWindow {
+
+            // Exceptions matrix card
+            gtk::Box {
+                add_css_class: "card",
+                set_overflow: gtk::Overflow::Hidden,
                 set_hexpand: true,
-                set_propagate_natural_height: true,
-                set_max_content_height: 450,
-                set_policy: (gtk::PolicyType::Automatic, gtk::PolicyType::Automatic),
-                #[local_ref]
-                column_view_widget -> gtk::ColumnView {
-                    add_css_class: "frame",
+                set_orientation: gtk::Orientation::Vertical,
+
+                gtk::ScrolledWindow {
+                    set_hexpand: true,
+                    set_propagate_natural_height: true,
+                    set_max_content_height: 540,
+                    set_policy: (gtk::PolicyType::Automatic, gtk::PolicyType::Automatic),
+                    #[local_ref]
+                    column_view_widget -> gtk::ColumnView {
+                        add_css_class: "data-table",
+                        set_show_column_separators: true,
+                        set_show_row_separators: true,
+                    },
                 },
             },
         },
@@ -434,6 +558,38 @@ impl FactoryComponent for SubjectSection {
 }
 
 impl SubjectSection {
+    fn generate_summary_text(&self) -> String {
+        let student_count = self.data.students.len();
+        let student_part = if student_count == 1 {
+            String::from("1 élève")
+        } else {
+            format!("{student_count} élèves")
+        };
+
+        let incompat_count = self.data.incompats.len();
+        let incompat_part = if incompat_count == 1 {
+            String::from("1 incompatibilité")
+        } else {
+            format!("{incompat_count} incompatibilités")
+        };
+
+        let override_count: usize = self
+            .data
+            .students
+            .iter()
+            .map(|student| student.overrides.len())
+            .sum();
+        let override_part = if override_count == 0 {
+            String::from("aucune exception")
+        } else if override_count == 1 {
+            String::from("1 exception")
+        } else {
+            format!("{override_count} exceptions")
+        };
+
+        format!("{student_part} · {incompat_part} · {override_part}")
+    }
+
     fn rebuild_columns(&mut self) {
         self.column_view.clear_columns();
         self.column_view.append_column(SurnameColumn {});
@@ -557,6 +713,7 @@ impl RelmColumn for IncompatColumn {
         ];
         let root = gtk::DropDown::from_strings(&refs);
         root.set_halign(gtk::Align::Start);
+        root.set_valign(gtk::Align::Center);
 
         (root, ())
     }
@@ -569,6 +726,10 @@ impl RelmColumn for IncompatColumn {
         let desired =
             override_to_dropdown_index(item.data.overrides.get(&self.incompat_id).copied());
         root.set_selected(desired);
+        root.set_tooltip_text(Some(&format!(
+            "{} {} · {}",
+            item.data.firstname, item.data.surname, self.column_title
+        )));
 
         let sender = item.sender.clone();
         let student_id = item.data.student_id;

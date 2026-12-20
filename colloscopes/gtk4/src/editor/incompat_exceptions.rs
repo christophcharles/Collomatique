@@ -2,8 +2,8 @@ use std::collections::BTreeMap;
 
 use gtk::prelude::{BoxExt, OrientableExt, WidgetExt};
 use relm4::factory::FactoryVecDeque;
-use relm4::gtk;
-use relm4::{Component, ComponentParts, ComponentSender, RelmWidgetExt};
+use relm4::{Component, ComponentParts, ComponentSender};
+use relm4::{adw, gtk};
 
 use collomatique_ops::IncompatibilitiesUpdateOp;
 
@@ -50,37 +50,93 @@ impl Component for IncompatExceptions {
         #[root]
         gtk::ScrolledWindow {
             set_hexpand: true,
-            set_margin_all: 5,
-            set_policy: (gtk::PolicyType::Never, gtk::PolicyType::Automatic),
-            gtk::Box {
-                set_hexpand: true,
-                set_orientation: gtk::Orientation::Vertical,
-                gtk::Label {
-                    set_margin_top: 10,
-                    #[watch]
-                    set_visible: model.periods.is_empty(),
-                    set_halign: gtk::Align::Start,
-                    set_label: "<big><b>Aucune période à afficher</b></big>",
-                    set_use_markup: true,
-                },
-                gtk::Label {
-                    set_margin_top: 10,
-                    #[watch]
-                    set_visible: !model.periods.is_empty() && model.incompats.incompat_map.is_empty(),
-                    set_halign: gtk::Align::Start,
-                    set_label: "<big><b>Aucune incompatibilité horaire définie</b></big>",
-                    set_use_markup: true,
-                },
-                #[local_ref]
-                periods_widget -> gtk::Box {
+            set_vexpand: true,
+            set_policy: (gtk::PolicyType::Automatic, gtk::PolicyType::Automatic),
+
+            // Wider clamp than text/row panels (840) so multi-column
+            // student x incompatibility matrices fit comfortably on large
+            // screens without premature horizontal scrolling, while staying
+            // centered.
+            adw::Clamp {
+                set_maximum_size: 1100,
+                set_tightening_threshold: 700,
+
+                #[wrap(Some)]
+                set_child = &gtk::Box {
                     set_hexpand: true,
                     set_orientation: gtk::Orientation::Vertical,
-                    set_margin_all: 5,
-                    set_spacing: 20,
-                    #[watch]
-                    set_visible: !model.periods.is_empty() && !model.incompats.incompat_map.is_empty(),
+                    set_margin_top: 24,
+                    set_margin_bottom: 32,
+                    set_margin_start: 18,
+                    set_margin_end: 18,
+                    set_spacing: 24,
+
+                    // Page header
+                    gtk::Box {
+                        set_orientation: gtk::Orientation::Vertical,
+                        set_spacing: 2,
+
+                        gtk::Label {
+                            add_css_class: "title-3",
+                            set_halign: gtk::Align::Start,
+                            set_label: "Exceptions aux incompatibilités",
+                        },
+
+                        gtk::Label {
+                            add_css_class: "dimmed",
+                            set_use_markup: false,
+                            set_halign: gtk::Align::Start,
+                            set_xalign: 0.0,
+                            set_wrap: true,
+                            #[watch]
+                            set_label: &model.section_subtitle(),
+                        },
+                    },
+
+                    #[local_ref]
+                    periods_widget -> gtk::Box {
+                        set_hexpand: true,
+                        set_orientation: gtk::Orientation::Vertical,
+                        set_spacing: 24,
+                        #[watch]
+                        set_visible: !model.periods.is_empty() && !model.incompats.incompat_map.is_empty(),
+                    },
+
+                    // Empty state (directly on background, no card, since items are period groups)
+                    gtk::Box {
+                        set_orientation: gtk::Orientation::Vertical,
+                        set_spacing: 8,
+                        set_halign: gtk::Align::Center,
+                        set_margin_top: 32,
+                        set_margin_bottom: 32,
+                        set_margin_start: 24,
+                        set_margin_end: 24,
+                        #[watch]
+                        set_visible: model.periods.is_empty() || model.incompats.incompat_map.is_empty(),
+
+                        gtk::Label {
+                            add_css_class: "title-4",
+                            add_css_class: "dimmed",
+                            set_use_markup: false,
+                            set_halign: gtk::Align::Center,
+                            set_justify: gtk::Justification::Center,
+                            set_wrap: true,
+                            #[watch]
+                            set_label: model.empty_state_title(),
+                        },
+
+                        gtk::Label {
+                            add_css_class: "dimmed",
+                            set_use_markup: false,
+                            set_halign: gtk::Align::Center,
+                            set_justify: gtk::Justification::Center,
+                            set_wrap: true,
+                            #[watch]
+                            set_label: model.empty_state_body(),
+                        },
+                    },
                 },
-            }
+            },
         }
     }
 
@@ -171,6 +227,53 @@ impl Component for IncompatExceptions {
 }
 
 impl IncompatExceptions {
+    fn section_subtitle(&self) -> String {
+        let period_count = self.periods.period_count();
+        let incompat_count = self.incompats.incompat_map.len();
+        if period_count == 0 || incompat_count == 0 {
+            return String::from(
+                "Personnalisez, par période et par élève, le niveau d'application de chaque incompatibilité horaire.",
+            );
+        }
+        let override_count = self.incompats.overrides.len();
+        let period_word = if period_count <= 1 {
+            "période"
+        } else {
+            "périodes"
+        };
+        let incompat_word = if incompat_count <= 1 {
+            "incompatibilité"
+        } else {
+            "incompatibilités"
+        };
+        let override_part = if override_count == 0 {
+            String::from("aucune exception personnalisée")
+        } else if override_count == 1 {
+            String::from("1 exception personnalisée")
+        } else {
+            format!("{override_count} exceptions personnalisées")
+        };
+        format!(
+            "{period_count} {period_word} · {incompat_count} {incompat_word} · {override_part}."
+        )
+    }
+
+    fn empty_state_title(&self) -> &'static str {
+        if self.periods.is_empty() {
+            "Aucune période configurée"
+        } else {
+            "Aucune incompatibilité horaire définie"
+        }
+    }
+
+    fn empty_state_body(&self) -> &'static str {
+        if self.periods.is_empty() {
+            "Ajoutez d'abord des périodes dans le panneau Planning général pour gérer les exceptions."
+        } else {
+            "Ajoutez d'abord des incompatibilités dans le panneau Incompatibilités horaires pour définir des exceptions par élève."
+        }
+    }
+
     fn update_period_factory(&mut self) {
         let new_data = if self.periods.is_empty() || self.incompats.incompat_map.is_empty() {
             Vec::new()
