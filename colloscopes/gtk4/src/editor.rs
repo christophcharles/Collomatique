@@ -1099,8 +1099,13 @@ impl Component for EditorPanel {
 
         let incompat_exceptions = incompat_exceptions::IncompatExceptions::builder()
             .launch(())
-            .forward(sender.input_sender(), |op| {
-                EditorInput::UpdateOp(collomatique_ops::UpdateOp::Incompatibilities(op))
+            .forward(sender.input_sender(), |msg| match msg {
+                incompat_exceptions::IncompatExceptionsOutput::UpdateOp(op) => {
+                    EditorInput::UpdateOp(collomatique_ops::UpdateOp::Incompatibilities(op))
+                }
+                incompat_exceptions::IncompatExceptionsOutput::PresentParent => {
+                    EditorInput::PresentParent
+                }
             });
 
         let group_lists =
