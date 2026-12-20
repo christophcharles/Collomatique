@@ -10,7 +10,7 @@ use std::path::PathBuf;
 use collomatique_settings::recent_files::{self, Entry};
 
 /// How wide the welcome screen is, buttons and list of recent files alike
-const WELCOME_WIDTH: i32 = 400;
+const WELCOME_WIDTH: i32 = 420;
 
 pub struct WelcomePanel {
     recents: FactoryVecDeque<RecentRow>,
@@ -66,82 +66,96 @@ impl SimpleComponent for WelcomePanel {
                 },
             },
             #[wrap(Some)]
-            set_content = &gtk::Box {
-                set_orientation: gtk::Orientation::Vertical,
-                set_margin_all: 5,
-                set_spacing: 5,
-                set_halign: gtk::Align::Center,
-                set_valign: gtk::Align::Center,
+            set_content = &gtk::ScrolledWindow {
                 set_hexpand: true,
                 set_vexpand: true,
-                // The column is this wide whatever is in it, so that the two
-                // buttons keep one size: without it they are as wide as their
-                // own labels on a first run and as wide as the list of files
-                // afterwards, and the welcome screen changes shape under the
-                // user as they use it. The clamp on the list below is the other
-                // half of the promise -- this is a floor, and a long file name
-                // would walk straight through it.
-                set_width_request: WELCOME_WIDTH,
-
-                gtk::Button::with_label("Commencer un nouveau colloscope") {
-                    set_margin_all: 5,
-                    add_css_class: "suggested-action",
-                    connect_clicked => WelcomeInput::OpenNewColloscope,
-                },
-                gtk::Button::with_label("Ouvrir un colloscope existant") {
-                    set_margin_all: 5,
-                    add_css_class: "suggested-action",
-                    connect_clicked => WelcomeInput::OpenExistingColloscope,
-                },
+                set_policy: (gtk::PolicyType::Never, gtk::PolicyType::Automatic),
 
                 gtk::Box {
                     set_orientation: gtk::Orientation::Vertical,
-                    set_margin_top: 30,
+                    set_margin_top: 24,
+                    set_margin_bottom: 32,
+                    set_margin_start: 24,
+                    set_margin_end: 24,
                     set_spacing: 10,
-                    // The margin the buttons above carry, so that the list ends
-                    // where they end.
-                    set_margin_start: 5,
-                    set_margin_end: 5,
-                    // Nothing opened yet, nothing to show: a first run gets the
-                    // two buttons alone, as before.
-                    #[watch]
-                    set_visible: !model.recents.is_empty(),
+                    set_halign: gtk::Align::Center,
+                    set_valign: gtk::Align::Center,
+                    set_hexpand: true,
+                    set_vexpand: true,
+                    // The column is this wide whatever is in it, so that the two
+                    // buttons keep one size: without it they are as wide as their
+                    // own labels on a first run and as wide as the list of files
+                    // afterwards, and the welcome screen changes shape under the
+                    // user as they use it. The clamp on the list below is the other
+                    // half of the promise -- this is a floor, and a long file name
+                    // would walk straight through it.
+                    set_width_request: WELCOME_WIDTH,
+
+                    gtk::Button {
+                        add_css_class: "suggested-action",
+                        adw::ButtonContent {
+                            set_icon_name: "document-new-symbolic",
+                            set_label: "Commencer un nouveau colloscope",
+                        },
+                        connect_clicked => WelcomeInput::OpenNewColloscope,
+                    },
+                    gtk::Button {
+                        adw::ButtonContent {
+                            set_icon_name: "document-open-symbolic",
+                            set_label: "Ouvrir un colloscope existant",
+                        },
+                        connect_clicked => WelcomeInput::OpenExistingColloscope,
+                    },
 
                     gtk::Box {
-                        set_orientation: gtk::Orientation::Horizontal,
+                        set_orientation: gtk::Orientation::Vertical,
+                        set_margin_top: 24,
+                        set_spacing: 8,
+                        // Nothing opened yet, nothing to show: a first run gets the
+                        // two buttons alone, as before.
+                        #[watch]
+                        set_visible: !model.recents.is_empty(),
 
-                        gtk::Label {
-                            // The heading takes the free space, which is what
-                            // puts the button below on the right edge of the
-                            // column rather than next to the text.
-                            set_hexpand: true,
-                            set_halign: gtk::Align::Start,
-                            set_label: "Fichiers récents",
-                            set_attributes: Some(&gtk::pango::AttrList::from_string("weight bold").unwrap()),
-                        },
-                        // No sensitivity to watch: the box holding all of this
-                        // is hidden when there is nothing to clear.
-                        gtk::Button {
-                            set_icon_name: "edit-delete-symbolic",
-                            add_css_class: "flat",
-                            set_tooltip_text: Some("Effacer la liste"),
-                            connect_clicked => WelcomeInput::ClearRecents,
-                        },
-                    },
-                    // A row asks for as much width as its text would like,
-                    // however long that is, and nothing above would refuse it:
-                    // the column sits centered in a window with room to spare.
-                    // The clamp is the refusal, and it is what keeps the width
-                    // of the welcome screen from following the length of a file
-                    // name -- the rows stay put and their text ellipsizes.
-                    adw::Clamp {
-                        set_maximum_size: WELCOME_WIDTH,
+                        gtk::Box {
+                            set_orientation: gtk::Orientation::Horizontal,
+                            set_valign: gtk::Align::Center,
 
-                        #[wrap(Some)]
-                        #[local_ref]
-                        set_child = recents_widget -> gtk::ListBox {
-                            add_css_class: "boxed-list",
-                            set_selection_mode: gtk::SelectionMode::None,
+                            gtk::Label {
+                                // The heading takes the free space, which is what
+                                // puts the button below on the right edge of the
+                                // column rather than next to the text.
+                                set_hexpand: true,
+                                set_halign: gtk::Align::Start,
+                                set_valign: gtk::Align::Center,
+                                add_css_class: "heading",
+                                set_label: "Fichiers récents",
+                            },
+                            // No sensitivity to watch: the box holding all of this
+                            // is hidden when there is nothing to clear.
+                            gtk::Button {
+                                set_icon_name: "edit-delete-symbolic",
+                                add_css_class: "flat",
+                                add_css_class: "circular",
+                                set_valign: gtk::Align::Center,
+                                set_tooltip_text: Some("Effacer la liste"),
+                                connect_clicked => WelcomeInput::ClearRecents,
+                            },
+                        },
+                        // A row asks for as much width as its text would like,
+                        // however long that is, and nothing above would refuse it:
+                        // the column sits centered in a window with room to spare.
+                        // The clamp is the refusal, and it is what keeps the width
+                        // of the welcome screen from following the length of a file
+                        // name -- the rows stay put and their text ellipsizes.
+                        adw::Clamp {
+                            set_maximum_size: WELCOME_WIDTH,
+
+                            #[wrap(Some)]
+                            #[local_ref]
+                            set_child = recents_widget -> gtk::ListBox {
+                                add_css_class: "boxed-list",
+                                set_selection_mode: gtk::SelectionMode::None,
+                            },
                         },
                     },
                 },
@@ -263,6 +277,11 @@ impl FactoryComponent for RecentRow {
             set_tooltip_text: Some(&self.entry.display.to_string_lossy()),
             set_activatable: self.available,
             set_sensitive: self.available,
+            add_suffix = &gtk::Image {
+                set_icon_name: Some("go-next-symbolic"),
+                add_css_class: "dimmed",
+                set_visible: self.available,
+            },
             connect_activated[sender, path = self.entry.access.clone()] => move |_| {
                 sender.output(RecentRowOutput::Open(path.clone())).unwrap();
             },
