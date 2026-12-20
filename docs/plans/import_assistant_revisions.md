@@ -1,6 +1,14 @@
 # Retouches et évolutions — Assistant d'importation
 
-Document de travail listant les points structurels, ergonomiques et fonctionnels à reprendre après la première implémentation de l'assistant d'importation (branche `import_assistant_impl`).
+Document de travail listant les points structurels, ergonomiques et fonctionnels à reprendre après la première implémentation de l'assistant d'importation (fusionnée sur `import_assistant`).
+
+## Ordre d'exécution retenu
+
+1. **Chantier 2** — Ergonomie du panneau 2 et des dialogues d'édition
+2. **Chantier 1** — Panneau dédié « Importer » et recueil local de scripts *(sans la réouverture d'un script existant dans l'assistant)*
+3. **Chantier 3** — Sauvegarde de l'état intermédiaire en commentaire dans le `.py` + intégration de *« Repartir du modèle dans l'assistant »* dans le panneau « Importer »
+4. **Chantier 4** — Macros et motifs récurrents *(avec mise à jour au fil de l'eau de la sérialisation)*
+5. **Chantier 5** — Diagnostics actionnables (corrections rapides, appuyées sur les macros)
 
 ---
 
@@ -39,25 +47,31 @@ Document de travail listant les points structurels, ergonomiques et fonctionnels
 
 ### 2.1. Masquer / replier « Avant la boucle » par défaut
 - La section « Avant la boucle » occupe trop de place à l'écran alors que la plupart des imports ne s'en servent pas (ou uniquement pour s'assurer qu'il existe une période).
-- **Direction :** la replier / masquer par défaut lorsqu'elle est vide (ex. `GtkExpander` replié ou bouton « Ajouter des étapes avant la boucle… »), et l'afficher automatiquement dès qu'elle contient au moins une étape.
+- **Direction retenue :** `gtk::Expander` replié par défaut lorsqu'elle est vide (titre discret avec compteur d'étapes), et déplié automatiquement dès qu'elle contient au moins une étape (avec icône de diagnostic sur le titre si l'utilisateur la replie alors qu'elle contient une erreur ou un avertissement).
 
-### 2.2. Diagnostics actionnables (corrections rapides)
-- Permettre d'associer une action de correction rapide à certains avertissements affichés dans le panneau 2.
-- **Cas d'usage prioritaire :** si une étape utilise une période alors que rien avant la boucle ne garantit l'existence d'une période, afficher un avertissement clair accompagné d'un bouton (ex. « S'assurer qu'une période existe ») qui ajoute directement l'étape correspondante avant la boucle.
+### 2.2. Boîte de dialogue « Variable » : type inféré, explication explicite, validation et résultat anonyme
+- **Pilule de type (`?T` / `[T]`) et mélange Liste / Option (Option B retenue) :**
+  - Conserver l'inférence automatique de cardinalité (`?T` vs `[T]`, qui gère naturellement le produit cartésien lorsqu'une variable liste est passée en entrée).
+  - Retirer la pilule de la barre du haut (`Nom` / `Type`) et la placer sur **une ligne dédiée juste en dessous**, accompagnée d'une explication claire et explicite de la sémantique active :
+    - `?T` : *les fonctions sont essayées dans l'ordre jusqu'à obtenir une valeur* ;
+    - `[T]` par produit cartésien : *la chaîne est appliquée à chaque élément de « … »* ;
+    - `[T]` par producteur de liste : *les fonctions sont essayées dans l'ordre jusqu'à obtenir une liste non vide* ;
+    - `[T]` avec mélange producteur de liste + fonction scalaire : indiquer **explicitement** que les fonctions renvoyant une valeur unique sont promues en liste à 1 élément.
+  - Afficher également un petit badge discret (`?T` / `[T]`) sur chaque carte de repli pour voir immédiatement quelle fonction renvoie une liste.
+- **Raison de désactivation du bouton « Valider » :** ajouter un tooltip explicite sur le bouton « Valider » lorsqu'il est désactivé (et un court rappel discret si le nom est vide ou déjà utilisé).
+- **Résultat non nommé (effets de bord uniquement) :**
+  - Introduire `FunctionCall::has_side_effect(&self) -> bool` (vrai uniquement pour les fonctions `Create*`) et rendre `VariableStep.name` optionnel (`Option<String>`).
+  - Proposer une case à cocher *« Ne pas stocker le résultat dans une variable (effets de bord uniquement) »*, décochée par défaut :
+    - **grisée** avec tooltip explicatif tant qu'aucune fonction de la chaîne n'a d'effet de bord ;
+    - décochée automatiquement si l'utilisateur retire la dernière fonction à effet de bord ;
+    - lorsque cochée, le champ Nom est désactivé et l'étape n'expose aucune variable en portée (émise avec une variable temporaire dans `codegen.rs`).
 
-### 2.3. Boîte de dialogue « Variable » : type, chaîne de replis et validation
-- **Pilule de type (`?T` / `[T]`) :** placée juste à côté du sélecteur `Type : Élève`, elle paraît redondante et peu compréhensible. Il faut clarifier son rôle (ex. la déplacer en résumé de sortie après la chaîne de replis ou l'accompagner d'un libellé explicite) — ou revoir le modèle de sélection du type.
-- **Mélange Liste / Option dans une chaîne de replis :** aujourd'hui, rien n'empêche d'enchaîner `Toutes les entités` (`[Élève]`) et `Rechercher un élève` (`?Élève`) dans la même variable ; le moteur promeut silencieusement le tout en `[Élève]`, ce qui est obscur pour l'utilisateur.
-  - *À trancher :* faut-il choisir explicitement la cardinalité (`?T` vs `[T]`) et filtrer les fonctions compatibles, interdire de mélanger fonctions « liste » et fonctions « scalaire » dans une même chaîne, ou conserver la promotion automatique mais l'expliquer clairement dans l'UI ?
-- **Raison de désactivation du bouton « Valider » :** indiquer explicitement ce qui manque (ex. « Saisissez un nom de variable ») au lieu de simplement griser le bouton sans explication.
-- **Résultat non nommé (optionnel) :** permettre d'exécuter une expression sans stocker sa valeur dans une variable (utile typiquement pour « S'assurer qu'il existe une période »), avec un peu de friction (ex. case explicite) pour éviter que cela arrive par erreur.
-
-### 2.4. Supprimer « — Non défini — » des sélecteurs d'entrée (`InputPickerRow`)
-- **Constat :** dans le modèle actuel, **tous** les paramètres de fonctions et d'actions sont obligatoires (`ValueInput::Unset` n'est jamais une valeur valide à l'exécution, uniquement un état initial non renseigné). Proposer `— Non défini —` comme choix dans le menu de type de source (`Colonne` / `Variable` / `Constante`) est donc déroutant — particulièrement sur les paramètres d'entité où seule `Variable` a un sens.
-- **Direction :**
+### 2.3. Supprimer « — Non défini — » des sélecteurs d'entrée (`InputPickerRow`)
+- **Constat :** dans le modèle actuel, **tous** les paramètres de fonctions et d'actions sont obligatoires (`ValueInput::Unset` n'est jamais une valeur valide à l'exécution). Proposer `— Non défini —` comme choix dans le menu de type de source (`Colonne` / `Variable` / `Constante`) est déroutant — particulièrement sur les paramètres d'entité où seule `Variable` a un sens.
+- **Direction retenue (simple, sans élément sentinelle) :**
   - Ne plus proposer `— Non défini —` comme nature de source.
-  - Pour un paramètre d'entité : afficher directement un unique sélecteur de variable (avec un texte d'invite tant qu'aucune variable n'est choisie, ou un message s'il n'existe pas encore de variable compatible en portée).
-  - Pour un paramètre scalaire : proposer uniquement les natures valides (`Colonne`, `Variable`, `Constante` dans la boucle ; `Variable`, `Constante` avant la boucle), en sélectionnant un mode par défaut raisonnable (`Colonne` dans la boucle, `Constante` avant la boucle) et un placeholder dans le sélecteur secondaire si rien n'est encore choisi.
+  - Pour un paramètre d'entité : supprimer le menu de nature de source et afficher directement le sélecteur de variable (pré-sélectionnant la variable compatible la plus récente s'il en existe une), ou le label grisé *« Aucune variable « … » disponible »* s'il n'en existe aucune.
+  - Pour un paramètre scalaire : proposer uniquement les natures valides (`Colonne`, `Variable`, `Constante` dans la boucle ; `Variable`, `Constante` avant la boucle) et **pré-sélectionner directement une valeur valide** (1re colonne disponible dans la boucle, constante par défaut avant la boucle ou si la feuille n'a aucune colonne, ou variable la plus récente quand on bascule sur `Variable`), en gardant le modèle strictement synchronisé avec la sélection affichée.
 
 ---
 
@@ -103,4 +117,16 @@ Certains motifs très fréquents demandent aujourd'hui trop d'étapes manuelles 
 ### Points à préciser avant implémentation
 - **Rattachement des diagnostics :** lors de la validation d'un plan développé, ramener les diagnostics des étapes issues d'une macro sur l'étape macro d'origine dans l'interface.
 - **Liste exacte des macros V1 :** à arbitrer (a priori : *S'assurer qu'il existe une période*, *Chercher ou créer une entité* — avec variante 1 colonne / 2 colonnes pour Élève et Colleur).
+
+---
+
+## Chantier 5 — Diagnostics actionnables (corrections rapides)
+
+*Reporté après le Chantier 4 afin que les corrections rapides puissent s'appuyer directement sur les macros.*
+
+### Direction retenue
+- Permettre d'associer une action de correction rapide déclarative (`QuickFix`) à certains diagnostics affichés dans le panneau 2.
+- **Cas d'usage prioritaire :** si une étape utilise une période alors que rien avant la boucle ne garantit l'existence d'une période, afficher un avertissement clair accompagné d'un bouton (ex. *« S'assurer qu'une période existe »*) qui insère directement la macro correspondante avant la boucle (et déplie la section « Avant la boucle »).
+- **Autres pistes naturelles :** bascule en un clic vers la référence par numéro de colonne en cas d'en-tête manquant ou ambigu.
+
 
