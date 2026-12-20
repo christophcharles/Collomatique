@@ -3,7 +3,7 @@ use gtk::prelude::{AdjustmentExt, BoxExt, ButtonExt, GtkWindowExt, OrientableExt
 use relm4::FactorySender;
 use relm4::factory::FactoryView;
 use relm4::prelude::{DynamicIndex, FactoryComponent, FactoryVecDeque};
-use relm4::{ComponentParts, ComponentSender, RelmWidgetExt, SimpleComponent};
+use relm4::{ComponentParts, ComponentSender, SimpleComponent};
 use relm4::{adw, gtk};
 
 pub struct Dialog {
@@ -53,10 +53,6 @@ impl Dialog {
             Some(group) => group + 1,
         }
     }
-
-    fn generate_list_name(&self) -> String {
-        format!("Liste concernée : {}", self.group_list.params().name)
-    }
 }
 
 #[relm4::component(pub)]
@@ -73,12 +69,18 @@ impl SimpleComponent for Dialog {
             set_resizable: true,
             #[watch]
             set_visible: !model.hidden,
-            set_title: Some("Édition de la liste de groupes"),
-            set_default_size: (500, 700),
+            set_title: Some("Répartition des groupes"),
+            set_default_size: (500, 620),
             adw::ToolbarView {
                 add_top_bar = &adw::HeaderBar {
                     set_show_start_title_buttons: false,
                     set_show_end_title_buttons: false,
+                    #[wrap(Some)]
+                    set_title_widget = &adw::WindowTitle {
+                        set_title: "Répartition des groupes",
+                        #[watch]
+                        set_subtitle: &model.group_list.params().name,
+                    },
                     pack_start = &gtk::Button {
                         set_label: "Annuler",
                         connect_clicked => DialogInput::Cancel,
@@ -89,30 +91,37 @@ impl SimpleComponent for Dialog {
                         connect_clicked => DialogInput::Accept,
                     },
                 },
+                #[name(scrolled_window)]
                 #[wrap(Some)]
-                set_content = &gtk::Box {
+                set_content = &gtk::ScrolledWindow {
                     set_hexpand: true,
                     set_vexpand: true,
-                    set_margin_all: 5,
-                    set_spacing: 10,
-                    set_orientation: gtk::Orientation::Vertical,
-                    #[name(scrolled_window)]
-                    gtk::ScrolledWindow {
+                    set_policy: (gtk::PolicyType::Never, gtk::PolicyType::Automatic),
+                    gtk::Box {
                         set_hexpand: true,
-                        set_vexpand: true,
-                        set_policy: (gtk::PolicyType::Never, gtk::PolicyType::Automatic),
+                        set_orientation: gtk::Orientation::Vertical,
+                        set_margin_top: 16,
+                        set_margin_bottom: 20,
+                        set_margin_start: 16,
+                        set_margin_end: 16,
+                        set_spacing: 12,
                         #[local_ref]
                         student_entries_widget -> adw::PreferencesGroup {
                             set_title: "Affectation des élèves dans les groupes",
-                            set_margin_all: 5,
                             set_hexpand: true,
+                            #[watch]
+                            set_visible: !model.students_to_display.is_empty(),
                         },
-                    },
-                    gtk::Label {
-                        set_margin_all: 5,
-                        #[watch]
-                        set_label: &model.generate_list_name(),
-                        set_attributes: Some(&gtk::pango::AttrList::from_string("weight bold").unwrap()),
+                        gtk::Label {
+                            add_css_class: "dimmed",
+                            set_use_markup: false,
+                            set_halign: gtk::Align::Center,
+                            set_wrap: true,
+                            set_margin_top: 24,
+                            set_label: "Aucun élève concerné par cette liste.",
+                            #[watch]
+                            set_visible: model.students_to_display.is_empty(),
+                        },
                     },
                 },
             }
@@ -304,6 +313,7 @@ impl FactoryComponent for StudentEntry {
     view! {
         #[root]
         root_widget = adw::ComboRow {
+            set_use_markup: false,
             #[watch]
             set_title: &self.data.student_name,
             #[track(self.should_redraw)]

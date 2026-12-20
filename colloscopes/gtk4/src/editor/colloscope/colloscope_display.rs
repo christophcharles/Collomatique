@@ -1,8 +1,8 @@
 use crate::tools::dynamic_column_view::{DynamicColumnView, LabelColumn, RelmColumn};
-use gtk::prelude::{ButtonExt, ObjectExt, OrientableExt, WidgetExt};
+use gtk::prelude::{BoxExt, ButtonExt, ObjectExt, OrientableExt, WidgetExt};
 use libadwaita::glib::SignalHandlerId;
-use relm4::gtk;
 use relm4::{Component, ComponentParts, ComponentSender};
+use relm4::{adw, gtk};
 
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -56,55 +56,76 @@ impl Component for Display {
     view! {
         #[root]
         gtk::Box {
-            set_orientation: gtk::Orientation::Horizontal,
-            gtk::ScrolledWindow {
+            set_orientation: gtk::Orientation::Vertical,
+            set_hexpand: true,
+            set_vexpand: true,
+
+            gtk::Box {
+                add_css_class: "card",
+                set_overflow: gtk::Overflow::Hidden,
                 set_hexpand: true,
                 set_vexpand: true,
-                set_policy: (gtk::PolicyType::Automatic, gtk::PolicyType::Automatic),
                 #[watch]
                 set_visible: model.issue.is_none(),
-                #[local_ref]
-                column_view_widget -> gtk::ColumnView {
-                    add_css_class: "frame",
-                },
-            },
-            gtk::Box {
-                set_hexpand: true,
-                set_vexpand: true,
-                set_orientation: gtk::Orientation::Vertical,
-                #[watch]
-                set_visible: model.issue.is_some(),
-                gtk::Label {
-                    set_halign: gtk::Align::Start,
-                    set_label: "<i>Aucune période à afficher</i>",
-                    set_use_markup: true,
-                    #[watch]
-                    set_visible: model.issue == Some(DisplayIssue::NoPeriods),
-                },
-                gtk::Label {
-                    set_halign: gtk::Align::Start,
-                    set_label: "<i>Aucune semaine de colle à afficher</i>",
-                    set_use_markup: true,
-                    #[watch]
-                    set_visible: model.issue == Some(DisplayIssue::NoWeeks),
-                },
-                gtk::Label {
-                    set_halign: gtk::Align::Start,
-                    set_label: "<i>Aucune matière à afficher</i>",
-                    set_use_markup: true,
-                    #[watch]
-                    set_visible: model.issue == Some(DisplayIssue::NoSubjects),
-                },
-                gtk::Label {
-                    set_halign: gtk::Align::Start,
-                    set_label: "<i>Aucun créneau de colles à afficher</i>",
-                    set_use_markup: true,
-                    #[watch]
-                    set_visible: model.issue == Some(DisplayIssue::NoSlots),
-                },
-                gtk::Box {
+                gtk::ScrolledWindow {
                     set_hexpand: true,
                     set_vexpand: true,
+                    set_policy: (gtk::PolicyType::Automatic, gtk::PolicyType::Automatic),
+                    #[local_ref]
+                    column_view_widget -> gtk::ColumnView {
+                        add_css_class: "data-table",
+                        set_show_column_separators: true,
+                        set_show_row_separators: true,
+                    },
+                },
+            },
+
+            adw::Clamp {
+                set_maximum_size: 560,
+                set_tightening_threshold: 420,
+                set_hexpand: true,
+                set_vexpand: true,
+                set_valign: gtk::Align::Center,
+                #[watch]
+                set_visible: model.issue.is_some(),
+
+                gtk::Box {
+                    add_css_class: "card",
+                    set_orientation: gtk::Orientation::Vertical,
+                    set_spacing: 6,
+                    set_margin_top: 24,
+                    set_margin_bottom: 24,
+                    set_margin_start: 16,
+                    set_margin_end: 16,
+
+                    gtk::Box {
+                        set_orientation: gtk::Orientation::Vertical,
+                        set_spacing: 6,
+                        set_margin_top: 28,
+                        set_margin_bottom: 28,
+                        set_margin_start: 24,
+                        set_margin_end: 24,
+
+                        gtk::Label {
+                            add_css_class: "title-4",
+                            set_use_markup: false,
+                            set_halign: gtk::Align::Center,
+                            set_justify: gtk::Justification::Center,
+                            set_wrap: true,
+                            #[watch]
+                            set_label: model.empty_state_title(),
+                        },
+
+                        gtk::Label {
+                            add_css_class: "dimmed",
+                            set_use_markup: false,
+                            set_halign: gtk::Align::Center,
+                            set_justify: gtk::Justification::Center,
+                            set_wrap: true,
+                            #[watch]
+                            set_label: model.empty_state_description(),
+                        },
+                    },
                 },
             },
         },
@@ -152,6 +173,32 @@ impl Component for Display {
 }
 
 impl Display {
+    fn empty_state_title(&self) -> &'static str {
+        match self.issue {
+            Some(DisplayIssue::NoPeriods) => "Aucune période configurée",
+            Some(DisplayIssue::NoWeeks) => "Aucune semaine de colle",
+            Some(DisplayIssue::NoSubjects) => "Aucune matière configurée",
+            Some(DisplayIssue::NoSlots) => "Aucun créneau de colle",
+            None => "",
+        }
+    }
+
+    fn empty_state_description(&self) -> &'static str {
+        match self.issue {
+            Some(DisplayIssue::NoPeriods) => {
+                "Ajoutez au moins une période dans « Planning général » pour afficher le colloscope."
+            }
+            Some(DisplayIssue::NoWeeks) => {
+                "Activez au moins une semaine avec colles dans « Planning général »."
+            }
+            Some(DisplayIssue::NoSubjects) => "Ajoutez au moins une matière dans « Matières ».",
+            Some(DisplayIssue::NoSlots) => {
+                "Définissez des créneaux dans « Créneaux de colles » pour construire le colloscope."
+            }
+            None => "",
+        }
+    }
+
     fn update_display_issue(&mut self) {
         self.issue = if self.params.periods.is_empty() {
             Some(DisplayIssue::NoPeriods)

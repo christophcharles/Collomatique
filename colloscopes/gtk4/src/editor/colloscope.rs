@@ -432,8 +432,8 @@ impl Colloscope {
             Some(ComputationArtifact::Built {
                 ilp_repr: Some(ilp_repr),
                 ..
-            }) if ilp_repr.warnings.is_err() => "<b>Erreur de vérification</b>",
-            _ => "<b>Erreur de base de données</b>",
+            }) if ilp_repr.warnings.is_err() => "Erreur de vérification",
+            _ => "Erreur de base de données",
         }
     }
 
@@ -446,8 +446,27 @@ impl Colloscope {
 
     fn generate_warning_text(&self) -> String {
         match self.settled_warnings() {
-            Some(warnings) => format!("<small><i>{}</i></small>", warnings.len()),
+            Some(warnings) => match warnings.len() {
+                1 => "1 problème".into(),
+                n => format!("{n} problèmes"),
+            },
             None => String::new(),
+        }
+    }
+
+    fn erase_colloscope_tooltip(&self) -> &'static str {
+        if self.colloscope.are_interrogations_empty() {
+            "Le colloscope est déjà vide"
+        } else {
+            "Effacer le colloscope"
+        }
+    }
+
+    fn erase_group_lists_tooltip(&self) -> &'static str {
+        if self.colloscope.are_group_lists_empty() {
+            "Aucune répartition de groupes à effacer"
+        } else {
+            "Effacer les listes de groupes"
         }
     }
 
@@ -491,27 +510,38 @@ impl Component for Colloscope {
         #[root]
         gtk::Paned {
             set_hexpand: true,
-            set_margin_all: 5,
+            set_vexpand: true,
             set_orientation: gtk::Orientation::Vertical,
             #[wrap(Some)]
             set_start_child = &gtk::Box {
                 set_hexpand: true,
+                set_vexpand: true,
                 set_orientation: gtk::Orientation::Vertical,
-                set_spacing: 10,
+                set_margin_top: 16,
+                set_margin_bottom: 12,
+                set_margin_start: 18,
+                set_margin_end: 18,
+                set_spacing: 12,
                 gtk::Box {
                     set_hexpand: true,
                     set_orientation: gtk::Orientation::Horizontal,
+                    set_spacing: 8,
+                    set_valign: gtk::Align::Center,
                     gtk::Label {
+                        add_css_class: "title-3",
                         set_halign: gtk::Align::Start,
+                        set_valign: gtk::Align::Center,
                         set_label: "Colloscope",
-                        set_attributes: Some(&gtk::pango::AttrList::from_string("weight bold, scale 1.2").unwrap()),
                     },
                     gtk::Button {
                         #[watch]
                         set_sensitive: !model.colloscope.are_interrogations_empty(),
                         set_icon_name: "edit-delete-symbolic",
                         add_css_class: "flat",
-                        set_tooltip_text: Some("Effacer le colloscope"),
+                        add_css_class: "circular",
+                        set_valign: gtk::Align::Center,
+                        #[watch]
+                        set_tooltip_text: Some(model.erase_colloscope_tooltip()),
                         connect_clicked => ColloscopeInput::EraseColloscopeClicked,
                     },
                     gtk::Box {
@@ -519,67 +549,78 @@ impl Component for Colloscope {
                         set_orientation: gtk::Orientation::Horizontal,
                     },
                     gtk::Button {
-                        set_margin_start: 5,
                         add_css_class: "flat",
-                        set_tooltip: "Afficher les erreurs du colloscope",
+                        set_valign: gtk::Align::Center,
+                        set_tooltip: "Afficher le détail de la vérification du colloscope",
                         connect_clicked => ColloscopeInput::ShowBlamedConstraints,
                         gtk::Box {
                             set_orientation: gtk::Orientation::Horizontal,
+                            set_valign: gtk::Align::Center,
                             gtk::Box {
                                 set_orientation: gtk::Orientation::Horizontal,
-                                set_spacing: 5,
+                                set_spacing: 6,
+                                set_valign: gtk::Align::Center,
                                 #[watch]
                                 set_visible: model.is_debouncing(),
                                 adw::Spinner {
-                                    set_halign: gtk::Align::Start,
+                                    set_valign: gtk::Align::Center,
                                 },
                                 gtk::Label {
-                                    set_label: "<i><small>En attente des données...</small></i>",
-                                    set_use_markup: true,
+                                    add_css_class: "caption",
+                                    add_css_class: "dimmed",
+                                    set_label: "En attente des données…",
                                 },
                             },
                             gtk::Box {
                                 set_orientation: gtk::Orientation::Horizontal,
-                                set_spacing: 5,
+                                set_spacing: 6,
+                                set_valign: gtk::Align::Center,
                                 #[watch]
                                 set_visible: model.is_constructing_constraints(),
                                 adw::Spinner {
-                                    set_halign: gtk::Align::Start,
+                                    set_valign: gtk::Align::Center,
                                 },
                                 gtk::Label {
-                                    set_label: "<i><small>Construction des contraintes...</small></i>",
-                                    set_use_markup: true,
+                                    add_css_class: "caption",
+                                    add_css_class: "dimmed",
+                                    set_label: "Construction des contraintes…",
                                 },
                             },
                             gtk::Box {
                                 set_orientation: gtk::Orientation::Horizontal,
-                                set_spacing: 5,
+                                set_spacing: 6,
+                                set_valign: gtk::Align::Center,
                                 #[watch]
                                 set_visible: model.is_rebuilding_warnings(),
                                 adw::Spinner {
-                                    set_halign: gtk::Align::Start,
+                                    set_valign: gtk::Align::Center,
                                 },
                                 gtk::Label {
-                                    set_label: "<i><small>Vérification du colloscope...</small></i>",
-                                    set_use_markup: true,
+                                    add_css_class: "caption",
+                                    add_css_class: "dimmed",
+                                    set_label: "Vérification du colloscope…",
                                 },
                             },
                             gtk::Box {
                                 set_orientation: gtk::Orientation::Horizontal,
-                                set_spacing: 5,
+                                set_spacing: 6,
+                                set_valign: gtk::Align::Center,
+                                add_css_class: "success",
                                 #[watch]
                                 set_visible: model.has_success(),
                                 gtk::Image {
                                     set_icon_name: Some("object-select-symbolic"),
                                 },
                                 gtk::Label {
-                                    set_label: "<i><small>Colloscope valide</small></i>",
-                                    set_use_markup: true,
+                                    add_css_class: "caption",
+                                    add_css_class: "heading",
+                                    set_label: "Colloscope valide",
                                 },
                             },
                             gtk::Box {
                                 set_orientation: gtk::Orientation::Horizontal,
-                                set_spacing: 5,
+                                set_spacing: 6,
+                                set_valign: gtk::Align::Center,
                                 add_css_class: "error",
                                 #[watch]
                                 set_visible: model.has_evaluation_error(),
@@ -587,14 +628,17 @@ impl Component for Colloscope {
                                     set_icon_name: Some("dialog-error-symbolic"),
                                 },
                                 gtk::Label {
+                                    add_css_class: "caption",
+                                    add_css_class: "heading",
+                                    set_use_markup: false,
                                     #[watch]
                                     set_label: model.evaluation_error_text(),
-                                    set_use_markup: true,
                                 },
                             },
                             gtk::Box {
                                 set_orientation: gtk::Orientation::Horizontal,
-                                set_spacing: 5,
+                                set_spacing: 6,
+                                set_valign: gtk::Align::Center,
                                 #[watch]
                                 remove_css_class: "error",
                                 #[watch]
@@ -608,20 +652,23 @@ impl Component for Colloscope {
                                     set_icon_name: Some(model.warning_icon_name()),
                                 },
                                 gtk::Label {
+                                    add_css_class: "caption",
+                                    add_css_class: "heading",
+                                    add_css_class: "numeric",
+                                    set_use_markup: false,
                                     #[watch]
                                     set_label: &model.generate_warning_text(),
-                                    set_use_markup: true,
                                 },
                             },
                         },
                     },
                     gtk::Button {
-                        add_css_class: "frame",
-                        add_css_class: "accent",
-                        set_margin_all: 5,
+                        add_css_class: "suggested-action",
+                        set_valign: gtk::Align::Center,
+                        set_tooltip_text: Some("Lancer le solveur pour générer automatiquement le colloscope"),
                         adw::ButtonContent {
                             set_icon_name: "system-run-symbolic",
-                            set_label: "Générer le colloscope automatiquement",
+                            set_label: "Générer automatiquement",
                         },
                         connect_clicked => ColloscopeInput::SolveColloscopeClicked,
                     },
@@ -636,7 +683,11 @@ impl Component for Colloscope {
             set_end_child = &gtk::Box {
                 set_hexpand: true,
                 set_orientation: gtk::Orientation::Vertical,
-                set_margin_all: 5,
+                set_margin_top: 12,
+                set_margin_bottom: 16,
+                set_margin_start: 18,
+                set_margin_end: 18,
+                set_spacing: 10,
                 #[watch]
                 set_visible: model
                     .params
@@ -646,43 +697,43 @@ impl Component for Colloscope {
                     .any(|(_id, group_list)| !group_list.is_prefilled()),
                 gtk::Box {
                     set_hexpand: true,
-                    set_orientation: gtk::Orientation::Vertical,
-                    set_spacing: 10,
-                    gtk::Box {
-                        set_margin_top: 10,
-                        set_hexpand: true,
-                        set_orientation: gtk::Orientation::Horizontal,
-                        gtk::Label {
-                            set_halign: gtk::Align::Start,
-                            set_label: "Groupes à répartir",
-                            set_attributes: Some(&gtk::pango::AttrList::from_string("weight bold, scale 1.2").unwrap()),
-                        },
-                        gtk::Button {
-                            #[watch]
-                            set_sensitive: !model.colloscope.are_group_lists_empty(),
-                            set_icon_name: "edit-delete-symbolic",
-                            add_css_class: "flat",
-                            set_tooltip_text: Some("Effacer les listes de groupes"),
-                            connect_clicked => ColloscopeInput::EraseGroupListsClicked,
-                        },
+                    set_orientation: gtk::Orientation::Horizontal,
+                    set_spacing: 8,
+                    set_valign: gtk::Align::Center,
+                    gtk::Label {
+                        add_css_class: "title-4",
+                        set_halign: gtk::Align::Start,
+                        set_valign: gtk::Align::Center,
+                        set_label: "Groupes à répartir",
                     },
-                    gtk::ScrolledWindow {
+                    gtk::Button {
+                        #[watch]
+                        set_sensitive: !model.colloscope.are_group_lists_empty(),
+                        set_icon_name: "edit-delete-symbolic",
+                        add_css_class: "flat",
+                        add_css_class: "circular",
+                        set_valign: gtk::Align::Center,
+                        #[watch]
+                        set_tooltip_text: Some(model.erase_group_lists_tooltip()),
+                        connect_clicked => ColloscopeInput::EraseGroupListsClicked,
+                    },
+                },
+                gtk::ScrolledWindow {
+                    set_hexpand: true,
+                    set_vexpand: true,
+                    set_policy: (gtk::PolicyType::Never, gtk::PolicyType::Automatic),
+                    gtk::Box {
                         set_hexpand: true,
-                        set_vexpand: true,
-                        set_policy: (gtk::PolicyType::Never, gtk::PolicyType::Automatic),
+                        set_orientation: gtk::Orientation::Vertical,
+                        #[local_ref]
+                        list_box -> gtk::ListBox {
+                            set_hexpand: true,
+                            add_css_class: "boxed-list",
+                            set_selection_mode: gtk::SelectionMode::None,
+                        },
                         gtk::Box {
                             set_hexpand: true,
-                            set_orientation: gtk::Orientation::Vertical,
-                            #[local_ref]
-                            list_box -> gtk::ListBox {
-                                set_hexpand: true,
-                                add_css_class: "boxed-list",
-                                set_selection_mode: gtk::SelectionMode::None,
-                            },
-                            gtk::Box {
-                                set_hexpand: true,
-                                set_vexpand: true,
-                            },
+                            set_vexpand: true,
                         },
                     },
                 },

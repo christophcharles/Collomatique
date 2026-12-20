@@ -3,7 +3,7 @@ use gtk::prelude::{AdjustmentExt, BoxExt, ButtonExt, GtkWindowExt, OrientableExt
 use relm4::FactorySender;
 use relm4::factory::FactoryView;
 use relm4::prelude::{DynamicIndex, FactoryComponent, FactoryVecDeque};
-use relm4::{ComponentParts, ComponentSender, RelmWidgetExt, SimpleComponent};
+use relm4::{ComponentParts, ComponentSender, SimpleComponent};
 use relm4::{adw, gtk};
 
 pub struct Dialog {
@@ -51,11 +51,15 @@ impl SimpleComponent for Dialog {
             #[watch]
             set_visible: !model.hidden,
             set_title: Some("Modifier la colle"),
-            set_default_size: (500, 700),
+            set_default_size: (460, 520),
             adw::ToolbarView {
                 add_top_bar = &adw::HeaderBar {
                     set_show_start_title_buttons: false,
                     set_show_end_title_buttons: false,
+                    #[wrap(Some)]
+                    set_title_widget = &adw::WindowTitle {
+                        set_title: "Modifier la colle",
+                    },
                     pack_start = &gtk::Button {
                         set_label: "Annuler",
                         connect_clicked => DialogInput::Cancel,
@@ -71,26 +75,32 @@ impl SimpleComponent for Dialog {
                 set_content = &gtk::ScrolledWindow {
                     set_hexpand: true,
                     set_vexpand: true,
-                    set_margin_all: 5,
                     set_policy: (gtk::PolicyType::Never, gtk::PolicyType::Automatic),
                     gtk::Box {
                         set_hexpand: true,
-                        set_margin_all: 5,
-                        set_spacing: 10,
+                        set_margin_top: 16,
+                        set_margin_bottom: 20,
+                        set_margin_start: 16,
+                        set_margin_end: 16,
+                        set_spacing: 12,
                         set_orientation: gtk::Orientation::Vertical,
                         #[local_ref]
                         group_entries_widget -> adw::PreferencesGroup {
-                            set_title: "",
-                            set_margin_all: 5,
+                            set_title: "Groupes convoqués",
                             set_hexpand: true,
                             #[watch]
                             set_visible: !model.group_titles.is_empty(),
                         },
                         gtk::Label {
-                            set_label: "Aucun groupe disponible pour cette colle",
+                            add_css_class: "dimmed",
+                            set_use_markup: false,
+                            set_halign: gtk::Align::Center,
+                            set_wrap: true,
+                            set_margin_top: 24,
+                            set_label: "Aucun groupe disponible pour cette colle.",
                             #[watch]
                             set_visible: model.group_titles.is_empty(),
-                        }
+                        },
                     },
                 },
             }
