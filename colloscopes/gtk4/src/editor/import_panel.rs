@@ -127,33 +127,45 @@ struct ReopenButtonState {
     tooltip: &'static str,
 }
 
-fn reopen_button_state(status: &EmbeddedPlanStatus) -> ReopenButtonState {
+#[derive(Clone, Debug, PartialEq)]
+enum ScriptPlanStatus {
+    Embedded(EmbeddedPlanStatus),
+    ReadError,
+}
+
+fn reopen_button_state(status: &ScriptPlanStatus) -> ReopenButtonState {
     match status {
-        EmbeddedPlanStatus::Valid(_) => ReopenButtonState {
+        ScriptPlanStatus::Embedded(EmbeddedPlanStatus::Valid(_)) => ReopenButtonState {
             sensitive: true,
-            icon_name: "document-edit-symbolic",
+            icon_name: "edit-copy-symbolic",
             warning_class: false,
             tooltip: "Repartir de ce modèle dans l'assistant",
         },
-        EmbeddedPlanStatus::None => ReopenButtonState {
+        ScriptPlanStatus::Embedded(EmbeddedPlanStatus::None) => ReopenButtonState {
             sensitive: false,
-            icon_name: "document-edit-symbolic",
+            icon_name: "edit-copy-symbolic",
             warning_class: false,
             tooltip: "Ce script n'a pas été généré par l'assistant",
         },
-        EmbeddedPlanStatus::Incompatible(_) => ReopenButtonState {
+        ScriptPlanStatus::Embedded(EmbeddedPlanStatus::Incompatible(_)) => ReopenButtonState {
             sensitive: false,
             icon_name: "dialog-warning-symbolic",
             warning_class: true,
             tooltip: "Le modèle embarqué n'est pas compatible avec cette version de Collomatique",
         },
+        ScriptPlanStatus::ReadError => ReopenButtonState {
+            sensitive: false,
+            icon_name: "dialog-warning-symbolic",
+            warning_class: true,
+            tooltip: "Impossible de lire ce script",
+        },
     }
 }
 
-fn inspect_embedded_plan(content_result: Result<String, String>) -> EmbeddedPlanStatus {
+fn inspect_embedded_plan(content_result: Result<String, String>) -> ScriptPlanStatus {
     match content_result {
-        Ok(content) => persistence::extract_embedded_plan(&content),
-        Err(_) => EmbeddedPlanStatus::None,
+        Ok(content) => ScriptPlanStatus::Embedded(persistence::extract_embedded_plan(&content)),
+        Err(_) => ScriptPlanStatus::ReadError,
     }
 }
 
@@ -164,7 +176,7 @@ fn inspect_embedded_plan(content_result: Result<String, String>) -> EmbeddedPlan
 pub struct ImportPanel {
     has_builtins: bool,
     all_scripts: Vec<ScriptEntry>,
-    plan_statuses: BTreeMap<ScriptId, EmbeddedPlanStatus>,
+    plan_statuses: BTreeMap<ScriptId, ScriptPlanStatus>,
     filter: ScriptFilter,
     sort: ScriptSort,
     scripts: FactoryVecDeque<ScriptRow>,
@@ -298,7 +310,7 @@ impl ImportPanel {
                 .plan_statuses
                 .get(&entry.id)
                 .cloned()
-                .unwrap_or(EmbeddedPlanStatus::None);
+                .unwrap_or(ScriptPlanStatus::Embedded(EmbeddedPlanStatus::None));
             guard.push_back(ScriptRowInit { entry, plan_status });
         }
     }
@@ -947,19 +959,22 @@ impl Component for ImportPanel {
 
 struct ScriptRowInit {
     entry: ScriptEntry,
-    plan_status: EmbeddedPlanStatus,
+    plan_status: ScriptPlanStatus,
 }
 
 struct ScriptRow {
     entry: ScriptEntry,
-    plan_status: EmbeddedPlanStatus,
+    plan_status: ScriptPlanStatus,
 }
 
 impl ScriptRow {
     fn loaded_plan(&self) -> Option<LoadedImportPlan> {
         match &self.plan_status {
-            EmbeddedPlanStatus::Valid(plan) => Some(plan.clone()),
-            EmbeddedPlanStatus::None | EmbeddedPlanStatus::Incompatible(_) => None,
+            ScriptPlanStatus::Embedded(EmbeddedPlanStatus::Valid(plan)) => Some(plan.clone()),
+            ScriptPlanStatus::Embedded(
+                EmbeddedPlanStatus::None | EmbeddedPlanStatus::Incompatible(_),
+            )
+            | ScriptPlanStatus::ReadError => None,
         }
     }
 }
@@ -1348,13 +1363,13 @@ mod tests {
         use crate::editor::import_assistant::persistence::SerializedImportPlan;
 
         let make_valid = |python_diverged: bool| {
-            EmbeddedPlanStatus::Valid(LoadedImportPlan {
+            ScriptPlanStatus::Embedded(EmbeddedPlanStatus::Valid(LoadedImportPlan {
                 serialized: SerializedImportPlan {
                     plan: ImportPlan::new(),
                     columns: BTreeMap::new(),
                 },
                 python_diverged,
-            })
+            }))
         };
 
         for diverged in [false, true] {
@@ -1363,26 +1378,27 @@ mod tests {
                 state,
                 ReopenButtonState {
                     sensitive: true,
-                    icon_name: "document-edit-symbolic",
+                    icon_name: "edit-copy-symbolic",
                     warning_class: false,
                     tooltip: "Repartir de ce modèle dans l'assistant",
                 }
             );
         }
 
-        let none_state = reopen_button_state(&EmbeddedPlanStatus::None);
+        let none_state = reopen_button_state(&ScriptPlanStatus::Embedded(EmbeddedPlanStatus::None));
         assert_eq!(
             none_state,
             ReopenButtonState {
                 sensitive: false,
-                icon_name: "document-edit-symbolic",
+                icon_name: "edit-copy-symbolic",
                 warning_class: false,
                 tooltip: "Ce script n'a pas été généré par l'assistant",
             }
         );
 
-        let incompat_state =
-            reopen_button_state(&EmbeddedPlanStatus::Incompatible(String::from("bad json")));
+        let incompat_state = reopen_button_state(&ScriptPlanStatus::Embedded(
+            EmbeddedPlanStatus::Incompatible(String::from("bad json")),
+        ));
         assert_eq!(
             incompat_state,
             ReopenButtonState {
@@ -1390,6 +1406,17 @@ mod tests {
                 icon_name: "dialog-warning-symbolic",
                 warning_class: true,
                 tooltip: "Le modèle embarqué n'est pas compatible avec cette version de Collomatique",
+            }
+        );
+
+        let read_err_state = reopen_button_state(&ScriptPlanStatus::ReadError);
+        assert_eq!(
+            read_err_state,
+            ReopenButtonState {
+                sensitive: false,
+                icon_name: "dialog-warning-symbolic",
+                warning_class: true,
+                tooltip: "Impossible de lire ce script",
             }
         );
     }
@@ -1400,12 +1427,12 @@ mod tests {
 
         assert_eq!(
             inspect_embedded_plan(Err(String::from("I/O error"))),
-            EmbeddedPlanStatus::None
+            ScriptPlanStatus::ReadError
         );
 
         assert_eq!(
             inspect_embedded_plan(Ok(String::from("print('hello')\n"))),
-            EmbeddedPlanStatus::None
+            ScriptPlanStatus::Embedded(EmbeddedPlanStatus::None)
         );
 
         let valid_script =
@@ -1413,13 +1440,13 @@ mod tests {
                 .unwrap();
         assert!(matches!(
             inspect_embedded_plan(Ok(valid_script)),
-            EmbeddedPlanStatus::Valid(_)
+            ScriptPlanStatus::Embedded(EmbeddedPlanStatus::Valid(_))
         ));
 
         let malformed = format!("print('ok')\n{}\n# broken\n", persistence::PLAN_BLOCK_START);
         assert!(matches!(
             inspect_embedded_plan(Ok(malformed)),
-            EmbeddedPlanStatus::Incompatible(_)
+            ScriptPlanStatus::Embedded(EmbeddedPlanStatus::Incompatible(_))
         ));
     }
 }

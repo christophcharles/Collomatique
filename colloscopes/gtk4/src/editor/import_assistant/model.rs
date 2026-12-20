@@ -1523,14 +1523,14 @@ impl ImportPlan {
     /// Allocates a fresh monotonically increasing [`VarId`] starting at 1.
     pub fn alloc_var_id(&mut self) -> VarId {
         let id = VarId(self.next_var_id);
-        self.next_var_id += 1;
+        self.next_var_id = self.next_var_id.saturating_add(1);
         id
     }
 
     /// Allocates a fresh monotonically increasing [`PlanColId`] starting at 1.
     pub fn alloc_col_id(&mut self) -> PlanColId {
         let id = PlanColId(self.next_col_id);
-        self.next_col_id += 1;
+        self.next_col_id = self.next_col_id.saturating_add(1);
         id
     }
 
@@ -1608,10 +1608,14 @@ impl ImportPlan {
                 next_var = var.id.get().saturating_add(1);
             }
             for (input, _) in step.inputs() {
-                if let ValueInput::Column(plan_col_id) = input
-                    && plan_col_id.get() >= next_col
-                {
-                    next_col = plan_col_id.get().saturating_add(1);
+                match input {
+                    ValueInput::Column(plan_col_id) if plan_col_id.get() >= next_col => {
+                        next_col = plan_col_id.get().saturating_add(1);
+                    }
+                    ValueInput::Variable(var_id) if var_id.get() >= next_var => {
+                        next_var = var_id.get().saturating_add(1);
+                    }
+                    _ => {}
                 }
             }
         }
@@ -1628,7 +1632,6 @@ impl ImportPlan {
     /// `(PlanColId, ColumnRef)` pair against `sheet` (`Bound` when uniquely
     /// matched, `Unresolved` otherwise), advancing `next_col_id` past all seen
     /// identifiers, and then syncing all remaining columns of `sheet`.
-    #[allow(dead_code)]
     pub fn bind_serialized_columns(
         &mut self,
         serialized: BTreeMap<PlanColId, ColumnRef>,

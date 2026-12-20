@@ -273,18 +273,23 @@ impl SimpleComponent for Window {
                 },
 
                 add_top_bar = &adw::Banner {
+                    set_use_markup: false,
                     #[watch]
                     set_revealed: model.codegen_error.is_some(),
                     #[watch]
                     set_title: model.codegen_error.as_deref().unwrap_or(""),
+                    #[watch]
+                    set_tooltip_text: model.codegen_error.as_deref(),
                     set_button_label: Some("Fermer"),
                     connect_button_clicked => WindowInput::DismissCodegenError,
                 },
 
                 add_top_bar = &adw::Banner {
+                    set_use_markup: false,
                     #[watch]
                     set_revealed: model.python_diverged_banner && model.page == AssistantPage::Config,
                     set_title: "Le code Python de ce script a été modifié manuellement : le modèle embarqué ne reflète plus exactement son comportement actuel.",
+                    set_tooltip_text: Some("Le code Python de ce script a été modifié manuellement : le modèle embarqué ne reflète plus exactement son comportement actuel."),
                     set_button_label: Some("Fermer"),
                     connect_button_clicked => WindowInput::DismissPythonDivergedBanner,
                 },

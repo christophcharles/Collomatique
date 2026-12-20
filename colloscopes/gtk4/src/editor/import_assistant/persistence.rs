@@ -106,24 +106,46 @@ pub fn compute_python_sha256(python_code: &str) -> String {
 }
 
 fn write_wrapped_json_comments(out: &mut String, json: &str) {
-    let mut chunk_start = 0usize;
-    let mut chars_in_chunk = 0usize;
+    let mut rest = json;
+    while !rest.is_empty() {
+        let mut chars_seen = 0usize;
+        let mut limit_byte = rest.len();
+        let mut last_non_ws_end = 0usize;
 
-    for (byte_idx, _) in json.char_indices() {
-        if chars_in_chunk == JSON_CHUNK_CHARS {
-            out.push_str(PAYLOAD_LINE_PREFIX);
-            out.push_str(&json[chunk_start..byte_idx]);
-            out.push('\n');
-            chunk_start = byte_idx;
-            chars_in_chunk = 0;
+        for (byte_idx, ch) in rest.char_indices() {
+            if chars_seen == JSON_CHUNK_CHARS {
+                limit_byte = byte_idx;
+                break;
+            }
+            chars_seen += 1;
+            if !ch.is_whitespace() {
+                last_non_ws_end = byte_idx + ch.len_utf8();
+            }
         }
-        chars_in_chunk += 1;
-    }
 
-    if chunk_start < json.len() {
+        // Never end a `# ...` line on trailing whitespace (external editors
+        // often trim trailing spaces on save, which would silently drop spaces
+        // inside JSON string literals). Break at the last non-whitespace char
+        // within `JSON_CHUNK_CHARS`; only if the entire chunk is whitespace,
+        // extend forward until the first non-whitespace char (compact JSON
+        // always ends with a non-whitespace token like `}`).
+        let split_at = if limit_byte == rest.len() {
+            rest.len()
+        } else if last_non_ws_end > 0 {
+            last_non_ws_end
+        } else {
+            rest[limit_byte..]
+                .char_indices()
+                .find_map(|(rel_idx, ch)| {
+                    (!ch.is_whitespace()).then_some(limit_byte + rel_idx + ch.len_utf8())
+                })
+                .unwrap_or(rest.len())
+        };
+
         out.push_str(PAYLOAD_LINE_PREFIX);
-        out.push_str(&json[chunk_start..]);
+        out.push_str(&rest[..split_at]);
         out.push('\n');
+        rest = &rest[split_at..];
     }
 }
 
@@ -994,5 +1016,44 @@ mod tests {
         assert!(!loaded.python_diverged);
         assert_eq!(loaded.serialized.plan.alloc_var_id().get(), 6);
         assert_eq!(loaded.serialized.plan.alloc_col_id().get(), 8);
+    }
+
+    #[test]
+    fn wrapped_json_lines_have_no_trailing_whitespace_and_survive_trimming() {
+        // Construct a plan with spaces landing across the 100-char wrap
+        // boundary so a naive split would leave trailing spaces on `# ...` lines.
+        let mut plan = ImportPlan::new();
+        plan.transaction_label = "A ".repeat(140);
+        let script = append_embedded_plan("pass\n", &plan, BTreeMap::new()).unwrap();
+
+        let mut in_block = false;
+        for line in script.lines() {
+            if line == PLAN_BLOCK_START {
+                in_block = true;
+                continue;
+            }
+            if line == PLAN_BLOCK_END {
+                break;
+            }
+            if in_block {
+                assert!(
+                    !line.ends_with(char::is_whitespace),
+                    "comment line must not end with trailing whitespace: {line:?}"
+                );
+            }
+        }
+
+        // Simulate an external editor that strips trailing whitespace from every line.
+        let stripped: String = script
+            .lines()
+            .map(|l| l.trim_end())
+            .collect::<Vec<_>>()
+            .join("\n")
+            + "\n";
+        let EmbeddedPlanStatus::Valid(loaded) = extract_embedded_plan(&stripped) else {
+            panic!("expected valid plan after trimming trailing whitespace");
+        };
+        assert!(!loaded.python_diverged);
+        assert_eq!(loaded.serialized.plan.transaction_label, "A ".repeat(140));
     }
 }
