@@ -53,7 +53,6 @@ fn sanitize_filename_stem(raw: &str) -> String {
 }
 
 /// Suggests a clean `.py` filename when exporting a script named `name`.
-#[allow(dead_code)]
 pub fn suggested_export_filename(name: &str) -> String {
     let trimmed = name.trim();
     let stem = if trimmed.len() >= 3

@@ -30,6 +30,7 @@ pub enum DialogOutput {
         text: String,
         args: Vec<String>,
     },
+    Cancel,
     /// The dialog just closed: whoever owns the window underneath should bring
     /// it back to the front, because Windows will not do it on its own.
     PresentParent,
@@ -51,6 +52,20 @@ impl SimpleComponent for Dialog {
             #[watch]
             set_visible: !model.hidden,
             set_title: Some("Exécuter un script Python"),
+            connect_close_request[sender] => move |_| {
+                sender.input(DialogInput::Cancel);
+                gtk::glib::Propagation::Stop
+            },
+            add_controller = gtk::EventControllerKey {
+                connect_key_pressed[sender] => move |_, key, _, _| {
+                    if key == gtk::gdk::Key::Escape {
+                        sender.input(DialogInput::Cancel);
+                        gtk::glib::Propagation::Stop
+                    } else {
+                        gtk::glib::Propagation::Proceed
+                    }
+                }
+            },
 
             adw::ToolbarView {
                 add_top_bar = &adw::HeaderBar {
@@ -145,6 +160,7 @@ impl SimpleComponent for Dialog {
                 if !self.hidden {
                     self.hidden = true;
                     sender.output(DialogOutput::PresentParent).unwrap();
+                    sender.output(DialogOutput::Cancel).unwrap();
                 }
             }
             DialogInput::Run => {

@@ -39,6 +39,7 @@ pub enum DialogOutput {
         path: PathBuf,
         params: SheetReadParams,
     },
+    Cancel,
     /// The dialog just closed: whoever owns the window underneath should bring
     /// it back to the front, because Windows will not do it on its own.
     PresentParent,
@@ -162,6 +163,7 @@ impl SimpleComponent for Dialog {
                 if !self.hidden {
                     self.hidden = true;
                     sender.output(DialogOutput::PresentParent).unwrap();
+                    sender.output(DialogOutput::Cancel).unwrap();
                 }
             }
             DialogInput::Accept => {
