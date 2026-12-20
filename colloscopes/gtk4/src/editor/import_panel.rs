@@ -1083,8 +1083,12 @@ impl FactoryComponent for ScriptRow {
                 gtk::Button {
                     set_icon_name: "document-edit-symbolic",
                     add_css_class: "flat",
-                    set_tooltip_text: Some("Renommer ce script"),
-                    set_visible: !self.entry.is_builtin(),
+                    set_sensitive: !self.entry.is_builtin(),
+                    set_tooltip_text: Some(if self.entry.is_builtin() {
+                        "Impossible de renommer un script intégré"
+                    } else {
+                        "Renommer ce script"
+                    }),
                     connect_clicked[sender, id = self.entry.id.clone(), name = self.entry.name.clone()] => move |_| {
                         if let ScriptId::Local(local_id) = &id {
                             sender
@@ -1100,8 +1104,12 @@ impl FactoryComponent for ScriptRow {
                 gtk::Button {
                     set_icon_name: "user-trash-symbolic",
                     add_css_class: "flat",
-                    set_tooltip_text: Some("Supprimer ce script"),
-                    set_visible: !self.entry.is_builtin(),
+                    set_sensitive: !self.entry.is_builtin(),
+                    set_tooltip_text: Some(if self.entry.is_builtin() {
+                        "Impossible de supprimer un script intégré"
+                    } else {
+                        "Supprimer ce script"
+                    }),
                     connect_clicked[sender, id = self.entry.id.clone(), name = self.entry.name.clone()] => move |_| {
                         if let ScriptId::Local(local_id) = &id {
                             sender
