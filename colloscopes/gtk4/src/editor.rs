@@ -1683,14 +1683,6 @@ impl Component for EditorPanel {
             }
             EditorInput::SetShowAdvancedPanels(show) => {
                 self.show_advanced_panels = show;
-                if !show {
-                    let params = &self.data.get_data().get_inner_data().params;
-                    if self.active_panel.is_advanced()
-                        && !self.active_panel.has_non_default_data(params)
-                    {
-                        self.set_active_panel(PanelNumbers::GeneralPlanning, true);
-                    }
-                }
             }
             EditorInput::NewFile { file_name, data } => {
                 self.file_name = file_name;
