@@ -11,13 +11,14 @@
 
 use collomatique_state::{AppState, traits::Manager};
 use collomatique_state_colloscopes::{
-    AssignmentOp, BalancingOp, ColloscopeOp, Data, ExportConfigOp, GroupListOp, GroupListRefSite,
-    IncompatLevel, IncompatOp, IncompatRefSite, NewId, NonEmptyRangeInclusive, Op, PairingOp,
-    PeriodOp, PeriodRefSite, RefVisitor, Reference, SettingsOp, SlotOp, SlotPairingOp, SlotRefSite,
-    StudentOp, StudentRefSite, Subject, SubjectInterrogationParameters, SubjectOp,
-    SubjectParameters, SubjectPeriodicity, SubjectRefSite, TeacherOp, TeacherRefSite,
+    AssignmentOp, BalancingOp, ColloscopeOp, Data, DisplayConfigOp, ExportConfigOp, GroupListOp,
+    GroupListRefSite, IncompatLevel, IncompatOp, IncompatRefSite, NewId, NonEmptyRangeInclusive,
+    Op, PairingOp, PeriodOp, PeriodRefSite, RefVisitor, Reference, SettingsOp, SlotOp,
+    SlotPairingOp, SlotRefSite, StudentOp, StudentRefSite, Subject, SubjectInterrogationParameters,
+    SubjectOp, SubjectParameters, SubjectPeriodicity, SubjectRefSite, TeacherOp, TeacherRefSite,
     TextOrientation, WeekOp, WeekPatternOp, WeekPatternRefSite, WeekRefSite,
     balancing::BalancingOptions,
+    display_config::Color,
     group_lists::{GroupList, GroupListFilling, GroupListParameters, PrefilledGroup},
     ids::{
         GroupListId, IncompatId, PeriodId, SlotId, StudentId, SubjectId, TeacherId, WeekId,
@@ -371,6 +372,26 @@ fn walk_covers_every_site_in_order() {
         "force slot2 export orientation"
     );
 
+    // Forced display week color for w0 and display slot orientation for slot2.
+    apply_none!(
+        Op::DisplayConfig(DisplayConfigOp::SetWeekColor(
+            w0,
+            Some(Color {
+                red: 200,
+                green: 220,
+                blue: 255,
+            })
+        )),
+        "force w0 display color"
+    );
+    apply_none!(
+        Op::DisplayConfig(DisplayConfigOp::SetSlotOrientation(
+            slot2,
+            Some(TextOrientation::Vertical)
+        )),
+        "force slot2 display orientation"
+    );
+
     // --- Mirror and colloscope content ---
 
     // Assign st2 to Math on p0 → the (p0, Math) assignment row appears. Under
@@ -478,13 +499,15 @@ fn walk_covers_every_site_in_order() {
         ],
     );
 
-    // Weeks are referenced by week-pattern exclusions (step 12: wp excludes w1)
-    // and by colloscope interrogation rows (step 14: the (slot1, w0) row).
+    // Weeks are referenced by week-pattern exclusions (step 12: wp excludes w1),
+    // by colloscope interrogation rows (step 14: the (slot1, w0) row), and by
+    // display_config.week_colors (step 15: w0).
     assert_eq!(
         c.week,
         vec![
             (w1, WeekRefSite::WeekPatternExcludedWeek(wp)),
             (w0, collo_int_week_site),
+            (w0, WeekRefSite::DisplayWeekColorKey),
         ],
     );
 
@@ -558,6 +581,8 @@ fn walk_covers_every_site_in_order() {
             (slot2, SlotRefSite::ExportOrientationKey),
             // colloscope: only slot1 carries an interrogation row; slot2 is empty.
             (slot1, collo_int_slot_site),
+            // display_config: slot2 forces an orientation.
+            (slot2, SlotRefSite::DisplaySlotOrientationKey),
         ],
     );
 
@@ -596,8 +621,12 @@ fn walk_covers_every_site_in_order() {
         ],
     );
 
-    // Weeks are now ref targets: w0 carries the interrogation row, w1 none.
-    assert_eq!(inner.references_to_week(w0), vec![collo_int_week_site]);
+    // Weeks are now ref targets: w0 carries the interrogation row and a week
+    // color override, w1 only the week-pattern exclusion.
+    assert_eq!(
+        inner.references_to_week(w0),
+        vec![collo_int_week_site, WeekRefSite::DisplayWeekColorKey],
+    );
     assert_eq!(
         inner.references_to_week(w1),
         vec![WeekRefSite::WeekPatternExcludedWeek(wp)],
@@ -670,6 +699,7 @@ fn walk_covers_every_site_in_order() {
         vec![
             SlotRefSite::SlotPairingRuleConsequent(slot_pairing),
             SlotRefSite::ExportOrientationKey,
+            SlotRefSite::DisplaySlotOrientationKey,
         ],
     );
 

@@ -28,12 +28,12 @@ pub use ids::{
     SubjectId, TeacherId, WeekId, WeekPatternId,
 };
 pub mod ops;
-pub use export_orientations::TextOrientation;
+pub use display_config::TextOrientation;
 pub use incompats::{IncompatLevel, IncompatViolation};
 pub use ops::{
-    AnnotatedOp, AssignmentOp, BalancingOp, ColloscopeOp, ExportConfigOp, GroupListOp, IncompatOp,
-    Op, PairingOp, PeriodOp, SettingsOp, SlotOp, SlotPairingOp, StudentOp, SubjectOp, TeacherOp,
-    WeekOp, WeekPatternOp,
+    AnnotatedOp, AssignmentOp, BalancingOp, ColloscopeOp, DisplayConfigOp, ExportConfigOp,
+    GroupListOp, IncompatOp, Op, PairingOp, PeriodOp, SettingsOp, SlotOp, SlotPairingOp, StudentOp,
+    SubjectOp, TeacherOp, WeekOp, WeekPatternOp,
 };
 pub use subjects::{
     Subject, SubjectInterrogationParameters, SubjectParameters, SubjectPeriodicity,
@@ -44,6 +44,7 @@ pub mod balancing;
 pub mod colloscope_params;
 pub mod colloscopes;
 pub mod compact;
+pub mod display_config;
 pub mod export_config;
 pub mod export_orientations;
 pub mod group_lists;
@@ -82,6 +83,7 @@ pub use resolution::Fix;
 pub use assignments::AssignmentPrecheckError;
 pub use balancing::BalancingPrecheckError;
 pub use colloscopes::ColloscopePrecheckError;
+pub use display_config::DisplayConfigPrecheckError;
 pub use export_config::ExportConfigPrecheckError;
 pub use group_lists::GroupListPrecheckError;
 pub use incompats::IncompatPrecheckError;
@@ -165,6 +167,7 @@ pub struct PersonWithContact {
 pub struct InnerData {
     pub params: colloscope_params::Parameters,
     pub colloscope: colloscopes::Colloscope,
+    pub display_config: display_config::DisplayConfig,
     pub export_config: export_config::ExportConfig,
 }
 
@@ -246,6 +249,8 @@ pub enum PrecheckError {
     Balancing(#[from] BalancingPrecheckError),
     #[error(transparent)]
     Colloscope(#[from] ColloscopePrecheckError),
+    #[error(transparent)]
+    DisplayConfig(#[from] DisplayConfigPrecheckError),
     #[error(transparent)]
     ExportConfig(#[from] ExportConfigPrecheckError),
 }
@@ -419,6 +424,9 @@ impl Data {
             AnnotatedOp::Settings(o) => AnnotatedOp::Settings(self.force_apply_settings(o)?),
             AnnotatedOp::Balancing(o) => AnnotatedOp::Balancing(self.force_apply_balancing(o)?),
             AnnotatedOp::Colloscope(o) => AnnotatedOp::Colloscope(self.force_apply_colloscope(o)?),
+            AnnotatedOp::DisplayConfig(o) => {
+                AnnotatedOp::DisplayConfig(self.force_apply_display_config(o)?)
+            }
             AnnotatedOp::ExportConfig(o) => {
                 AnnotatedOp::ExportConfig(self.force_apply_export_config(o)?)
             }

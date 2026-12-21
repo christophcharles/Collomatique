@@ -51,6 +51,7 @@
 //!     key site then a week key site, in `(slot, week)` key order — then
 //!     `group_lists` rows (group-list key site, then that list's placed
 //!     students → student)
+//! 15. `display_config`: `week_colors` keys, then `slot_orientations` keys
 //!
 //! ## Documented exclusions
 //!
@@ -80,6 +81,7 @@ use collomatique_state::References;
 use crate::InnerData;
 use crate::colloscope_params::Parameters;
 use crate::colloscopes::Colloscope;
+use crate::display_config::DisplayConfig;
 use crate::group_lists::GroupListFilling;
 use crate::ids::{
     GroupListId, IncompatId, NewId, PairingRuleId, PeriodId, SlotId, SlotPairingRuleId, StudentId,
@@ -127,6 +129,8 @@ pub enum WeekRefSite {
     /// row exists iff it holds an assigned group), so a walked row is always
     /// non-trivial.
     ColloscopeInterrogation { slot: SlotId },
+    /// The key of a `display_config.week_colors` row → a week
+    DisplayWeekColorKey,
 }
 
 /// One place a reference to a *subject* lives.
@@ -205,6 +209,8 @@ pub enum SlotRefSite {
     ColloscopeInterrogation { week: WeekId },
     /// The key of an `export_orientations.slots` row → a slot
     ExportOrientationKey,
+    /// The key of a `display_config.slot_orientations` row → a slot
+    DisplaySlotOrientationKey,
 }
 
 /// One place a reference to a *group list* lives.
@@ -577,16 +583,29 @@ fn walk_colloscope(colloscope: &Colloscope, v: &mut impl RefVisitor) {
     }
 }
 
+/// Walks `display_config` (step 15): per-week color override keys, then
+/// per-slot text orientation override keys.
+fn walk_display_config(display_config: &DisplayConfig, v: &mut impl RefVisitor) {
+    for week_id in display_config.week_colors.keys() {
+        v.week_ref(week_id, WeekRefSite::DisplayWeekColorKey);
+    }
+    for slot_id in display_config.slot_orientations.keys() {
+        v.slot_ref(slot_id, SlotRefSite::DisplaySlotOrientationKey);
+    }
+}
+
 impl InnerData {
     /// Walks every reference in the document, in the documented fixed order (see
     /// the module docs): first the [Parameters] entity families (steps 1–12),
-    /// then the sparse mirrors (step 13), then the colloscope (step 14).
+    /// then the sparse mirrors (step 13), then the colloscope (step 14), then
+    /// the display configuration (step 15).
     pub fn walk_refs(&self, v: &mut impl RefVisitor) {
         walk_params_refs(&self.params, v);
         walk_assignments(&self.params, v);
         walk_associations(&self.params, v);
         walk_incompat_overrides(&self.params, v);
         walk_colloscope(&self.colloscope, v);
+        walk_display_config(&self.display_config, v);
     }
 
     /// Walks every reference as a full [Reference] edge, in the same fixed order

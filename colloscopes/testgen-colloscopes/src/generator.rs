@@ -12,9 +12,9 @@ use rand_chacha::ChaCha8Rng;
 use std::collections::{BTreeMap, BTreeSet};
 
 use collomatique_state_colloscopes::{
-    AssignmentOp, BalancingOp, ColloscopeOp, ExportConfigOp, GroupListOp, IncompatOp, InnerData,
-    Op, PairingOp, PeriodOp, SettingsOp, SlotOp, SlotPairingOp, StudentOp, SubjectOp, TeacherOp,
-    WeekOp, WeekPatternOp,
+    AssignmentOp, BalancingOp, ColloscopeOp, DisplayConfigOp, ExportConfigOp, GroupListOp,
+    IncompatOp, InnerData, Op, PairingOp, PeriodOp, SettingsOp, SlotOp, SlotPairingOp, StudentOp,
+    SubjectOp, TeacherOp, WeekOp, WeekPatternOp,
     group_lists::{GroupList, GroupListFilling, PrefilledGroup},
     ids::{
         GroupListId, Id, IncompatId, PairingRuleId, PeriodId, SlotId, SlotPairingRuleId, StudentId,
@@ -28,7 +28,7 @@ use crate::synth;
 use crate::synth::pick;
 
 /// All op categories, used for coverage tracking
-pub const CATEGORIES: [&str; 17] = [
+pub const CATEGORIES: [&str; 18] = [
     "student",
     "period",
     "week",
@@ -44,6 +44,7 @@ pub const CATEGORIES: [&str; 17] = [
     "slot_pairing",
     "balancing",
     "colloscope",
+    "display_config",
     "export_config",
     "global_update",
 ];
@@ -253,6 +254,7 @@ pub fn gen_op(
         ("slot_pairing", 3),
         ("balancing", 3),
         ("colloscope", 6),
+        ("display_config", 3),
         ("export_config", 3),
         ("global_update", 2),
     ]
@@ -301,6 +303,7 @@ pub fn gen_op(
         "slot_pairing" => gen_slot_pairing(rng, &pools, invalid),
         "balancing" => gen_balancing(rng, &pools, invalid),
         "colloscope" => gen_colloscope(rng, inner, &pools, snapshots, invalid),
+        "display_config" => gen_display_config(rng, &pools, invalid),
         "export_config" => gen_export_config(rng, &pools, invalid),
         "global_update" => gen_global_update(rng, inner, &pools, snapshots, invalid),
         _ => unreachable!(),
@@ -1259,6 +1262,47 @@ fn gen_colloscope_row(
         .week_id_at(*period_id, week_in_period)
         .expect("position within the period is valid");
     ColloscopeOp::SetInterrogation(*slot_id, week_id, assigned_groups)
+}
+
+fn gen_display_config(rng: &mut ChaCha8Rng, pools: &Pools, invalid: bool) -> Op {
+    if invalid {
+        let op = if rng.random_bool(0.5) {
+            DisplayConfigOp::SetWeekColor(
+                unsafe { WeekId::new(dangling(rng)) },
+                Some(synth::color(rng)),
+            )
+        } else {
+            DisplayConfigOp::SetSlotOrientation(
+                unsafe { SlotId::new(dangling(rng)) },
+                Some(synth::text_orientation(rng)),
+            )
+        };
+        return Op::DisplayConfig(op);
+    }
+    let week_w = if pools.week_ids.is_empty() { 0 } else { 3 };
+    let slot_w = if pools.slot_ids.is_empty() { 0 } else { 3 };
+    let op = match weighted(rng, &[2, week_w, slot_w]) {
+        0 => DisplayConfigOp::UpdatePalette(synth::display_palette(rng)),
+        1 => {
+            let week_id = pick(rng, &pools.week_ids);
+            let new_color = if rng.random_bool(0.75) {
+                Some(synth::color(rng))
+            } else {
+                None
+            };
+            DisplayConfigOp::SetWeekColor(week_id, new_color)
+        }
+        _ => {
+            let slot_id = pick(rng, &pools.slot_ids);
+            let new_orientation = if rng.random_bool(0.75) {
+                Some(synth::text_orientation(rng))
+            } else {
+                None
+            };
+            DisplayConfigOp::SetSlotOrientation(slot_id, new_orientation)
+        }
+    };
+    Op::DisplayConfig(op)
 }
 
 fn gen_export_config(rng: &mut ChaCha8Rng, pools: &Pools, invalid: bool) -> Op {

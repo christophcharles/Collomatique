@@ -46,6 +46,8 @@ pub enum Op {
     Balancing(BalancingOp),
     /// Operation on colloscopes
     Colloscope(ColloscopeOp),
+    /// Operation on display configuration
+    DisplayConfig(DisplayConfigOp),
     /// Operation on export configuration
     ExportConfig(ExportConfigOp),
     /// Global update of all data at once
@@ -303,6 +305,22 @@ pub enum ColloscopeOp {
     SetAll(colloscopes::Colloscope),
 }
 
+/// Display configuration operation enumeration
+///
+/// This is the list of all possible operations related to the
+/// display configuration we can do on a [Data]
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum DisplayConfigOp {
+    /// Replace the whole color palette at once
+    UpdatePalette(display_config::DisplayPalette),
+    /// Force the background color of a week, or clear it (`None`) so the week
+    /// follows the default rules
+    SetWeekColor(WeekId, Option<display_config::Color>),
+    /// Force the text orientation of a slot's cells, or clear it (`None`) so
+    /// the slot follows its subject's default
+    SetSlotOrientation(SlotId, Option<display_config::TextOrientation>),
+}
+
 /// Export configuration operation enumeration
 ///
 /// This is the list of all possible operations related to the
@@ -355,6 +373,8 @@ pub enum AnnotatedOp {
     Balancing(AnnotatedBalancingOp),
     /// Operation on colloscopes
     Colloscope(AnnotatedColloscopeOp),
+    /// Operation on display configuration
+    DisplayConfig(AnnotatedDisplayConfigOp),
     /// Operation on export configuration
     ExportConfig(AnnotatedExportConfigOp),
     /// Global update of all data at once
@@ -448,6 +468,12 @@ impl From<AnnotatedBalancingOp> for AnnotatedOp {
 impl From<AnnotatedColloscopeOp> for AnnotatedOp {
     fn from(value: AnnotatedColloscopeOp) -> Self {
         AnnotatedOp::Colloscope(value)
+    }
+}
+
+impl From<AnnotatedDisplayConfigOp> for AnnotatedOp {
+    fn from(value: AnnotatedDisplayConfigOp) -> Self {
+        AnnotatedOp::DisplayConfig(value)
     }
 }
 
@@ -753,6 +779,23 @@ pub enum AnnotatedColloscopeOp {
     SetAll(colloscopes::Colloscope),
 }
 
+/// Display configuration annotated operation enumeration
+///
+/// Compared to [DisplayConfigOp], this is a annotated operation,
+/// meaning the operation has been annotated to contain
+/// all the necessary data to make it *reproducible*.
+///
+/// See [collomatique_state::history] for a complete discussion of the problem.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum AnnotatedDisplayConfigOp {
+    /// Replace the whole color palette at once
+    UpdatePalette(display_config::DisplayPalette),
+    /// Force or clear the background color of a week
+    SetWeekColor(WeekId, Option<display_config::Color>),
+    /// Force or clear the text orientation of a slot
+    SetSlotOrientation(SlotId, Option<display_config::TextOrientation>),
+}
+
 /// Export configuration annotated operation enumeration
 ///
 /// Compared to [ExportConfigOp], this is a annotated operation,
@@ -840,6 +883,10 @@ impl AnnotatedOp {
             }
             Op::Colloscope(colloscope_op) => {
                 let op = AnnotatedColloscopeOp::annotate(colloscope_op);
+                (op.into(), None)
+            }
+            Op::DisplayConfig(display_config_op) => {
+                let op = AnnotatedDisplayConfigOp::annotate(display_config_op);
                 (op.into(), None)
             }
             Op::ExportConfig(export_config_op) => {
@@ -1180,6 +1227,25 @@ impl AnnotatedColloscopeOp {
                 AnnotatedColloscopeOp::SetInterrogation(slot_id, week_id, assigned_groups)
             }
             ColloscopeOp::SetAll(colloscope) => AnnotatedColloscopeOp::SetAll(colloscope),
+        }
+    }
+}
+
+impl AnnotatedDisplayConfigOp {
+    /// Used internally
+    ///
+    /// Annotates the subcategory of operations [DisplayConfigOp].
+    fn annotate(display_config_op: DisplayConfigOp) -> AnnotatedDisplayConfigOp {
+        match display_config_op {
+            DisplayConfigOp::UpdatePalette(palette) => {
+                AnnotatedDisplayConfigOp::UpdatePalette(palette)
+            }
+            DisplayConfigOp::SetWeekColor(week_id, color) => {
+                AnnotatedDisplayConfigOp::SetWeekColor(week_id, color)
+            }
+            DisplayConfigOp::SetSlotOrientation(slot_id, orientation) => {
+                AnnotatedDisplayConfigOp::SetSlotOrientation(slot_id, orientation)
+            }
         }
     }
 }

@@ -3,39 +3,12 @@
 //! Per-slot text orientation of the interrogation cells in the colloscope
 //! sheet export.
 
-use serde::{Deserialize, Serialize};
-
 use crate::Table;
 use crate::ids::SlotId;
 use crate::subjects::Subject;
 use collomatique_state::ContentOrd;
 
-/// How the text of a slot's interrogation cells is laid out in the
-/// colloscope sheet export
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
-pub enum TextOrientation {
-    Horizontal,
-    Vertical,
-}
-
-collomatique_state::impl_content_ord_atom!(TextOrientation);
-
-impl TextOrientation {
-    /// The default for every slot of a subject: vertical when the subject
-    /// allows several groups per interrogation, horizontal otherwise.
-    pub fn default_for_subject(subject: &Subject) -> TextOrientation {
-        let several_groups = subject
-            .parameters
-            .interrogation_parameters
-            .as_ref()
-            .is_some_and(|params| params.groups_per_interrogation.end().get() > 1);
-        if several_groups {
-            TextOrientation::Vertical
-        } else {
-            TextOrientation::Horizontal
-        }
-    }
-}
+pub use crate::display_config::TextOrientation;
 
 /// The slots forcing a text orientation in the export
 ///

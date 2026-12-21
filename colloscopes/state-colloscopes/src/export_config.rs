@@ -6,12 +6,7 @@ use thiserror::Error;
 use crate::ids::SlotId;
 use crate::ops::AnnotatedExportConfigOp;
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct Color {
-    pub red: u8,
-    pub green: u8,
-    pub blue: u8,
-}
+pub use crate::display_config::Color;
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub enum PageOrientation {
@@ -19,11 +14,33 @@ pub enum PageOrientation {
     Landscape,
 }
 
+/// How teacher names are formatted in exported sheets
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub enum TeacherNameFormat {
+    #[default]
+    SurnameOnly,
+    FirstnameOnly,
+    SurnameFirstname,
+    FirstnameSurname,
+    InitialSurname,
+}
+
+/// How student names are laid out in exported sheets
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub enum StudentNameFormat {
+    #[default]
+    SurnameAndFirstname,
+    SurnameOnly,
+    FirstnameOnly,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct GlobalConfig {
     pub background_color: Color,
     pub stripes_color_enabled: bool,
     pub stripes_color: Color,
+    pub teacher_name_format: TeacherNameFormat,
+    pub student_name_format: StudentNameFormat,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -36,6 +53,7 @@ pub struct ColloscopeConfig {
     pub teacher_tel_enabled: bool,
     pub teacher_tel: String,
     pub orientation: PageOrientation,
+    pub display_periods: bool,
     pub display_week_dates: bool,
     pub display_annotations: bool,
     pub no_interrogation_color: Color,
@@ -98,6 +116,8 @@ impl Default for GlobalConfig {
                 green: 220,
                 blue: 230,
             },
+            teacher_name_format: TeacherNameFormat::default(),
+            student_name_format: StudentNameFormat::default(),
         }
     }
 }
@@ -113,6 +133,7 @@ impl Default for ColloscopeConfig {
             teacher_tel_enabled: false,
             teacher_tel: String::new(),
             orientation: PageOrientation::Landscape,
+            display_periods: true,
             display_week_dates: true,
             display_annotations: true,
             no_interrogation_color: Color {
@@ -261,6 +282,8 @@ mod tests {
                     green: 5,
                     blue: 6,
                 },
+                teacher_name_format: TeacherNameFormat::InitialSurname,
+                student_name_format: StudentNameFormat::SurnameOnly,
             },
             colloscope_enabled: false,
             all_groups_enabled: false,
@@ -276,6 +299,7 @@ mod tests {
                 teacher_tel_enabled: true,
                 teacher_tel: "tel".into(),
                 orientation: PageOrientation::Portrait,
+                display_periods: false,
                 display_week_dates: false,
                 display_annotations: false,
                 no_interrogation_color: Color {

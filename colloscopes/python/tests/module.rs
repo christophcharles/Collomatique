@@ -2589,6 +2589,8 @@ fn the_export_configuration_is_rewritten_section_by_section() {
                 green: 20,
                 blue: 21,
             },
+            teacher_name_format: Default::default(),
+            student_name_format: Default::default(),
         },
         colloscope_enabled: true,
         all_groups_enabled: true,
@@ -2604,6 +2606,7 @@ fn the_export_configuration_is_rewritten_section_by_section() {
             teacher_tel_enabled: false,
             teacher_tel: "Téléphone".into(),
             orientation: PageOrientation::Landscape,
+            display_periods: true,
             display_week_dates: true,
             display_annotations: true,
             no_interrogation_color: Color {
@@ -12460,6 +12463,8 @@ fn export_config_document(path: &Path) {
                     green: 5,
                     blue: 6,
                 },
+                teacher_name_format: Default::default(),
+                student_name_format: Default::default(),
             },
             colloscope_enabled: false,
             all_groups_enabled: false,
@@ -12475,6 +12480,7 @@ fn export_config_document(path: &Path) {
                 teacher_tel_enabled: true,
                 teacher_tel: "tel".into(),
                 orientation: PageOrientation::Portrait,
+                display_periods: true,
                 display_week_dates: false,
                 display_annotations: false,
                 no_interrogation_color: Color {
@@ -13608,6 +13614,9 @@ fn what_points_at_an_entity() {
                         "ColloscopeInterrogation",
                         vec![position(&slot_ids, slot), position(&week_ids, &id)],
                     ),
+                    WeekRefSite::DisplayWeekColorKey => {
+                        ("WeekColorOverride", vec![position(&week_ids, &id)])
+                    }
                 })
                 .map(|(class, coords)| (class.to_owned(), coords))
                 .collect()
@@ -13758,6 +13767,9 @@ fn what_points_at_an_entity() {
                     ),
                     SlotRefSite::ExportOrientationKey => {
                         ("ExportOrientationOverride", vec![position(&slot_ids, &id)])
+                    }
+                    SlotRefSite::DisplaySlotOrientationKey => {
+                        ("SlotOrientationOverride", vec![position(&slot_ids, &id)])
                     }
                 })
                 .map(|(class, coords)| (class.to_owned(), coords))
@@ -14470,6 +14482,8 @@ fn snapshot_document(path: &Path) {
                 green: 220,
                 blue: 230,
             },
+            teacher_name_format: Default::default(),
+            student_name_format: Default::default(),
         },
         colloscope_enabled: true,
         all_groups_enabled: true,
@@ -14485,6 +14499,7 @@ fn snapshot_document(path: &Path) {
             teacher_tel_enabled: true,
             teacher_tel: "0601020304".to_owned(),
             orientation: PageOrientation::Landscape,
+            display_periods: true,
             display_week_dates: true,
             display_annotations: false,
             no_interrogation_color: Color {

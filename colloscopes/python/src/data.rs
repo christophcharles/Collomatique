@@ -1919,6 +1919,8 @@ fn global_config(site: Site<'_>, obj: &Bound<'_, PyAny>) -> PyResult<RawGlobalCo
         background_color: color(site, "background_color", obj)?,
         stripes_color_enabled: flag(site, "stripes_color_enabled", obj)?,
         stripes_color: color(site, "stripes_color", obj)?,
+        teacher_name_format: Default::default(),
+        student_name_format: Default::default(),
     })
 }
 
@@ -2036,6 +2038,7 @@ fn colloscope_config(
         teacher_tel_enabled: flag(site, "teacher_tel_enabled", obj)?,
         teacher_tel: plain_text(site, "teacher_tel", obj)?,
         orientation: orientation(site, "orientation", obj)?,
+        display_periods: true,
         display_week_dates: flag(site, "display_week_dates", obj)?,
         display_annotations: flag(site, "display_annotations", obj)?,
         no_interrogation_color: color(site, "no_interrogation_color", obj)?,
@@ -3025,6 +3028,7 @@ impl Value for DocumentData {
                 },
             },
             colloscope,
+            display_config: Default::default(),
             export_config,
         })
     }

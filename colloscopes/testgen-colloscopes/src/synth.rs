@@ -14,8 +14,7 @@ use collomatique_state_colloscopes::{
     NonEmptyRangeInclusive, PersonWithContact, Subject, SubjectInterrogationParameters,
     SubjectParameters, SubjectPeriodicity,
     balancing::BalancingOptions,
-    export_config,
-    export_orientations::TextOrientation,
+    display_config, export_config,
     group_lists::{GroupListFilling, GroupListParameters, PrefilledGroup},
     ids::{PeriodId, SlotId, StudentId, SubjectId, TeacherId, WeekId, WeekPatternId},
     incompats::{IncompatLevel, Incompatibility},
@@ -451,11 +450,42 @@ pub fn week_start(rng: &mut ChaCha8Rng) -> WeekStart {
     WeekStart::round_from(date)
 }
 
-fn color(rng: &mut ChaCha8Rng) -> export_config::Color {
-    export_config::Color {
+pub fn color(rng: &mut ChaCha8Rng) -> display_config::Color {
+    display_config::Color {
         red: rng.random_range(0..=255),
         green: rng.random_range(0..=255),
         blue: rng.random_range(0..=255),
+    }
+}
+
+pub fn display_palette(rng: &mut ChaCha8Rng) -> display_config::DisplayPalette {
+    display_config::DisplayPalette {
+        background_color: color(rng),
+        stripes_color_enabled: rng.random_bool(0.5),
+        stripes_color: color(rng),
+        no_interrogation_color: color(rng),
+        annotation_color_enabled: rng.random_bool(0.5),
+        annotation_color: color(rng),
+        incompat_violation_color_enabled: rng.random_bool(0.5),
+        incompat_violation_color: color(rng),
+    }
+}
+
+pub fn teacher_name_format(rng: &mut ChaCha8Rng) -> export_config::TeacherNameFormat {
+    match rng.random_range(0..5) {
+        0 => export_config::TeacherNameFormat::SurnameOnly,
+        1 => export_config::TeacherNameFormat::FirstnameOnly,
+        2 => export_config::TeacherNameFormat::SurnameFirstname,
+        3 => export_config::TeacherNameFormat::FirstnameSurname,
+        _ => export_config::TeacherNameFormat::InitialSurname,
+    }
+}
+
+pub fn student_name_format(rng: &mut ChaCha8Rng) -> export_config::StudentNameFormat {
+    match rng.random_range(0..3) {
+        0 => export_config::StudentNameFormat::SurnameAndFirstname,
+        1 => export_config::StudentNameFormat::SurnameOnly,
+        _ => export_config::StudentNameFormat::FirstnameOnly,
     }
 }
 
@@ -467,11 +497,11 @@ fn orientation(rng: &mut ChaCha8Rng) -> export_config::PageOrientation {
     }
 }
 
-pub fn text_orientation(rng: &mut ChaCha8Rng) -> TextOrientation {
+pub fn text_orientation(rng: &mut ChaCha8Rng) -> display_config::TextOrientation {
     if rng.random_bool(0.5) {
-        TextOrientation::Horizontal
+        display_config::TextOrientation::Horizontal
     } else {
-        TextOrientation::Vertical
+        display_config::TextOrientation::Vertical
     }
 }
 
@@ -480,6 +510,8 @@ pub fn global_config(rng: &mut ChaCha8Rng) -> export_config::GlobalConfig {
         background_color: color(rng),
         stripes_color_enabled: rng.random_bool(0.5),
         stripes_color: color(rng),
+        teacher_name_format: teacher_name_format(rng),
+        student_name_format: student_name_format(rng),
     }
 }
 
@@ -493,6 +525,7 @@ pub fn colloscope_config(rng: &mut ChaCha8Rng) -> export_config::ColloscopeConfi
         teacher_tel_enabled: rng.random_bool(0.5),
         teacher_tel: String::new(),
         orientation: orientation(rng),
+        display_periods: rng.random_bool(0.5),
         display_week_dates: rng.random_bool(0.5),
         display_annotations: rng.random_bool(0.5),
         no_interrogation_color: color(rng),

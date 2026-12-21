@@ -1,4 +1,4 @@
-//! Property fuzz over the sixteen user-facing [`UpdateOp`] families, driven
+//! Property fuzz over the seventeen user-facing [`UpdateOp`] families, driven
 //! through the new cascade path.
 //!
 //! `colloscopes/ops/` had no fuzz at all until this file: every user-facing op was pinned
@@ -30,10 +30,10 @@
 //! **Two deliberate deviations from `colloscopes/state-colloscopes/tests/property_cascade.rs`**,
 //! whose shape this file otherwise follows. First, the seed loop is written out
 //! here instead of calling [`harness::for_each_seed`]: that helper's cross-seed
-//! guard asserts every entry of `generator::CATEGORIES` — the seventeen
+//! guard asserts every entry of `generator::CATEGORIES` — the eighteen
 //! *elementary* op categories — was attempted, and its `OpLog::push` is typed to
 //! the elementary [`collomatique_state_colloscopes::Op`]. Both are the wrong
-//! vocabulary here; the sixteen families get their own coverage guard below.
+//! vocabulary here; the seventeen families get their own coverage guard below.
 //! Second, `start_points::open` builds an `AppState<Data, String>`, so the
 //! document it opens is re-homed onto this crate's `Desc`.
 //!
@@ -63,10 +63,10 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use collomatique_ops::{
     AnonymizeUpdateOp, AssignmentsUpdateOp, BalancingUpdateOp, ColloscopeContents,
-    ColloscopeUpdateOp, Desc, ExportConfigUpdateOp, GeneralPlanningUpdateOp, GroupListsUpdateOp,
-    IncompatibilitiesUpdateOp, PairingsUpdateOp, SettingsUpdateOp, SlotPairingsUpdateOp,
-    SlotsUpdateOp, StudentsUpdateOp, SubjectsUpdateOp, TeachersUpdateOp, UpdateOp,
-    WeekPatternsUpdateOp,
+    ColloscopeUpdateOp, Desc, DisplayConfigContents, DisplayConfigUpdateOp, ExportConfigUpdateOp,
+    GeneralPlanningUpdateOp, GroupListsUpdateOp, IncompatibilitiesUpdateOp, PairingsUpdateOp,
+    SettingsUpdateOp, SlotPairingsUpdateOp, SlotsUpdateOp, StudentsUpdateOp, SubjectsUpdateOp,
+    TeachersUpdateOp, UpdateOp, WeekPatternsUpdateOp,
 };
 use collomatique_state::{AppState, traits::Manager};
 use collomatique_state_colloscopes::{
@@ -104,9 +104,9 @@ const CONFIG: RunConfig = RunConfig {
     invalid_fraction: 0.15,
 };
 
-/// The sixteen families, for the coverage guard. Same names, same order as
+/// The seventeen families, for the coverage guard. Same names, same order as
 /// [`UpdateOp`]'s own variants.
-const FAMILIES: [&str; 16] = [
+const FAMILIES: [&str; 17] = [
     "general_planning",
     "subjects",
     "teachers",
@@ -121,6 +121,7 @@ const FAMILIES: [&str; 16] = [
     "settings",
     "balancing",
     "colloscope",
+    "display_config",
     "export_config",
     "anonymize",
 ];
@@ -131,7 +132,7 @@ const FAMILIES: [&str; 16] = [
 /// variant the walk renders that is on neither this list nor
 /// [`OPS_UNREACHABLE_FIX_VARIANTS`] fails it too (the vocabulary grew and this
 /// guard has to be told). Names as [`Fix`]'s own `Debug` prints them.
-const FIX_VARIANTS: [&str; 27] = [
+const FIX_VARIANTS: [&str; 29] = [
     "RemoveSubjectPeriodExclusion",
     "RemoveStudentPeriodExclusion",
     "RemovePairingRulePeriodExclusion",
@@ -147,6 +148,8 @@ const FIX_VARIANTS: [&str; 27] = [
     "DeletePairingRule",
     "ClearSubjectBalancing",
     "ClearSlotExportOrientation",
+    "ClearWeekColor",
+    "ClearSlotOrientation",
     "RemoveStudentFromGroupListPrefill",
     "RemoveStudentGroupListExclusion",
     "ClearStudentSettings",
@@ -359,7 +362,7 @@ fn gen_update_op(
     let pools = Pools::extract(inner);
     let invalid = rng.random_bool(invalid_fraction);
 
-    let weights: [u32; 16] = [
+    let weights: [u32; 17] = [
         6, // general_planning
         7, // subjects
         6, // teachers
@@ -374,6 +377,7 @@ fn gen_update_op(
         3, // settings
         3, // balancing
         6, // colloscope
+        3, // display_config
         2, // export_config
         // One op that rewrites every student and every teacher: it is the most
         // expensive draw in the table and the one with the least to say, so it
@@ -402,6 +406,9 @@ fn gen_update_op(
         "settings" => UpdateOp::Settings(gen_settings(rng, &pools, invalid)),
         "balancing" => UpdateOp::Balancing(gen_balancing(rng, &pools, invalid)),
         "colloscope" => UpdateOp::Colloscope(gen_colloscope(rng, inner, &pools, invalid)),
+        "display_config" => {
+            UpdateOp::DisplayConfig(gen_display_config(rng, inner, &pools, invalid))
+        }
         "export_config" => UpdateOp::ExportConfig(gen_export_config(rng, &pools)),
         "anonymize" => UpdateOp::Anonymize(gen_anonymize(rng)),
         _ => unreachable!(),
@@ -1307,6 +1314,91 @@ fn gen_install_colloscope(
     }
 
     contents
+}
+
+fn gen_display_config(
+    rng: &mut ChaCha8Rng,
+    inner: &InnerData,
+    pools: &Pools,
+    invalid: bool,
+) -> DisplayConfigUpdateOp {
+    if invalid {
+        return match rng.random_range(0..4u32) {
+            0 => DisplayConfigUpdateOp::SetWeekColor(
+                unsafe { WeekId::new(dangling(rng)) },
+                Some(synth::color(rng)),
+            ),
+            1 => DisplayConfigUpdateOp::SetSlotOrientation(
+                unsafe { SlotId::new(dangling(rng)) },
+                Some(synth::text_orientation(rng)),
+            ),
+            2 => DisplayConfigUpdateOp::UpdateDisplayConfig(DisplayConfigContents {
+                palette: synth::display_palette(rng),
+                week_colors: BTreeMap::from([(
+                    unsafe { WeekId::new(dangling(rng)) },
+                    synth::color(rng),
+                )]),
+                slot_orientations: BTreeMap::new(),
+            }),
+            _ => DisplayConfigUpdateOp::UpdateDisplayConfig(DisplayConfigContents {
+                palette: synth::display_palette(rng),
+                week_colors: BTreeMap::new(),
+                slot_orientations: BTreeMap::from([(
+                    unsafe { SlotId::new(dangling(rng)) },
+                    synth::text_orientation(rng),
+                )]),
+            }),
+        };
+    }
+
+    let week_w = if pools.week_ids.is_empty() { 0 } else { 4 };
+    let slot_w = if pools.slot_ids.is_empty() { 0 } else { 4 };
+    match weighted(rng, &[2, week_w, slot_w, 3]) {
+        0 => DisplayConfigUpdateOp::UpdatePalette(synth::display_palette(rng)),
+        1 => {
+            let week_id = pick(rng, &pools.week_ids);
+            let color = if rng.random_bool(0.8) {
+                Some(synth::color(rng))
+            } else {
+                None
+            };
+            DisplayConfigUpdateOp::SetWeekColor(week_id, color)
+        }
+        2 => {
+            let slot_id = pick(rng, &pools.slot_ids);
+            let orientation = if rng.random_bool(0.8) {
+                Some(synth::text_orientation(rng))
+            } else {
+                None
+            };
+            DisplayConfigUpdateOp::SetSlotOrientation(slot_id, orientation)
+        }
+        _ => {
+            let mut contents = DisplayConfigContents::from(&inner.display_config);
+            if rng.random_bool(0.5) {
+                contents.palette = synth::display_palette(rng);
+            }
+            contents.week_colors.retain(|_, _| rng.random_bool(0.7));
+            contents
+                .slot_orientations
+                .retain(|_, _| rng.random_bool(0.7));
+            if !pools.week_ids.is_empty() {
+                for _ in 0..rng.random_range(0..=3u32) {
+                    contents
+                        .week_colors
+                        .insert(pick(rng, &pools.week_ids), synth::color(rng));
+                }
+            }
+            if !pools.slot_ids.is_empty() {
+                for _ in 0..rng.random_range(0..=3u32) {
+                    contents
+                        .slot_orientations
+                        .insert(pick(rng, &pools.slot_ids), synth::text_orientation(rng));
+                }
+            }
+            DisplayConfigUpdateOp::UpdateDisplayConfig(contents)
+        }
+    }
 }
 
 fn gen_export_config(rng: &mut ChaCha8Rng, pools: &Pools) -> ExportConfigUpdateOp {

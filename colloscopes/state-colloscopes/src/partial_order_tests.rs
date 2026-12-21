@@ -26,6 +26,7 @@ use collomatique_state::{ContentOrd, InMemoryData};
 use crate::assignments::Assignments;
 use crate::balancing::BalancingOptions;
 use crate::colloscopes::Colloscope;
+use crate::display_config::{Color, DisplayConfig, DisplayPalette, TextOrientation};
 use crate::export_config::ExportConfig;
 use crate::group_lists::{
     GroupList, GroupListFilling, GroupListParameters, GroupLists, PrefilledGroup,
@@ -704,6 +705,50 @@ fn config_values_are_atoms() {
     other_export.colloscope_enabled = !export.colloscope_enabled;
     assert_eq!(export.content_cmp(&export.clone()), Some(Ordering::Equal));
     assert_eq!(export.content_cmp(&other_export), None);
+
+    let palette = DisplayPalette::default();
+    let mut other_palette = DisplayPalette::default();
+    other_palette.stripes_color_enabled = !palette.stripes_color_enabled;
+    assert_eq!(palette.content_cmp(&palette.clone()), Some(Ordering::Equal));
+    assert_eq!(palette.content_cmp(&other_palette), None);
+}
+
+#[test]
+fn display_config_override_row_removal_is_strictly_below() {
+    let mut with_week_color = DisplayConfig::default();
+    with_week_color.week_colors.insert(
+        week(1),
+        Color {
+            red: 10,
+            green: 20,
+            blue: 30,
+        },
+    );
+    let mut other_week_color = DisplayConfig::default();
+    other_week_color.week_colors.insert(
+        week(1),
+        Color {
+            red: 40,
+            green: 50,
+            blue: 60,
+        },
+    );
+    let empty = DisplayConfig::default();
+
+    assert_eq!(empty.content_cmp(&with_week_color), Some(Ordering::Less));
+    assert_eq!(with_week_color.content_cmp(&other_week_color), None);
+
+    let mut with_orientation = DisplayConfig::default();
+    with_orientation
+        .slot_orientations
+        .insert(slot_id(1), TextOrientation::Vertical);
+    let mut other_orientation = DisplayConfig::default();
+    other_orientation
+        .slot_orientations
+        .insert(slot_id(1), TextOrientation::Horizontal);
+
+    assert_eq!(empty.content_cmp(&with_orientation), Some(Ordering::Less));
+    assert_eq!(with_orientation.content_cmp(&other_orientation), None);
 }
 
 #[test]

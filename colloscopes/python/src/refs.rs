@@ -621,6 +621,22 @@ single_site! {
 }
 
 single_site! {
+    /// A forced week background color override entry
+    ///
+    /// The key of a `display_config.week_colors` row: the week the color
+    /// applies to.
+    WeekColorOverride, one week: Week;
+}
+
+single_site! {
+    /// A forced slot display text orientation override entry
+    ///
+    /// The key of a `display_config.slot_orientations` row: the slot the
+    /// orientation applies to.
+    SlotOrientationOverride, one slot: Slot;
+}
+
+single_site! {
     /// A week a week pattern's exception set names
     ///
     /// The `pattern.excluded_weeks` reads of the document are the same edges
@@ -769,6 +785,14 @@ pub(crate) fn week_sites(
                 ColloscopeInterrogation {
                     slot: (doc(), *slot),
                     week: (doc(), target),
+                }
+                .init(),
+            ),
+            WeekRefSite::DisplayWeekColorKey => build(
+                py,
+                WeekColorOverride {
+                    doc: doc(),
+                    week: target,
                 }
                 .init(),
             ),
@@ -1016,6 +1040,14 @@ pub(crate) fn slot_sites(
                 }
                 .init(),
             ),
+            SlotRefSite::DisplaySlotOrientationKey => build(
+                py,
+                SlotOrientationOverride {
+                    doc: doc.clone_ref(py),
+                    slot: target,
+                }
+                .init(),
+            ),
         })
         .collect()
 }
@@ -1187,6 +1219,8 @@ pub fn register(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_class::<SettingsOverride>()?;
     m.add_class::<BalancingOverride>()?;
     m.add_class::<ExportOrientationOverride>()?;
+    m.add_class::<WeekColorOverride>()?;
+    m.add_class::<SlotOrientationOverride>()?;
     m.add_class::<WeekPatternExcludedWeek>()?;
     m.add_class::<GroupListPrefilledStudent>()?;
     m.add_class::<GroupListExcludedStudent>()?;

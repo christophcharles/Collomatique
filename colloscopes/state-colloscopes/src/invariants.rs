@@ -3106,6 +3106,43 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn dangling_week_in_display_config_week_colors_is_reported() {
+        let mut data = InnerData::default();
+        let week = unsafe { WeekId::new(1) };
+        data.display_config.week_colors.insert(
+            week,
+            crate::display_config::Color {
+                red: 200,
+                green: 210,
+                blue: 220,
+            },
+        );
+        assert_single_dangling_fk(
+            &data,
+            Reference::Week {
+                target: week,
+                site: WeekRefSite::DisplayWeekColorKey,
+            },
+        );
+    }
+
+    #[test]
+    fn dangling_slot_in_display_config_slot_orientations_is_reported() {
+        let mut data = InnerData::default();
+        let slot = unsafe { SlotId::new(1) };
+        data.display_config
+            .slot_orientations
+            .insert(slot, crate::display_config::TextOrientation::Vertical);
+        assert_single_dangling_fk(
+            &data,
+            Reference::Slot {
+                target: slot,
+                site: SlotRefSite::DisplaySlotOrientationKey,
+            },
+        );
+    }
+
+    #[test]
     fn dangling_subject_in_association_is_reported() {
         let mut data = InnerData::default();
         let period = unsafe { PeriodId::new(1) };

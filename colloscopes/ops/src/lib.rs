@@ -59,6 +59,8 @@ pub mod balancing;
 pub use balancing::*;
 pub mod colloscope;
 pub use colloscope::*;
+pub mod display_config;
+pub use display_config::*;
 pub mod export_config;
 pub use export_config::*;
 pub mod anonymize;
@@ -84,6 +86,7 @@ pub enum OpCategory {
     Settings,
     Balancing,
     Colloscope,
+    DisplayConfig,
     ExportConfig,
     Anonymize,
 }
@@ -104,6 +107,7 @@ pub enum UpdateOp {
     Settings(SettingsUpdateOp),
     Balancing(BalancingUpdateOp),
     Colloscope(ColloscopeUpdateOp),
+    DisplayConfig(DisplayConfigUpdateOp),
     ExportConfig(ExportConfigUpdateOp),
     Anonymize(AnonymizeUpdateOp),
 }
@@ -139,13 +143,15 @@ pub enum UpdateError {
     #[error(transparent)]
     Colloscope(#[from] ColloscopeUpdateError),
     #[error(transparent)]
+    DisplayConfig(#[from] DisplayConfigUpdateError),
+    #[error(transparent)]
     ExportConfig(#[from] ExportConfigUpdateError),
     #[error(transparent)]
     Anonymize(#[from] AnonymizeUpdateError),
 }
 
 impl UpdateOp {
-    /// Applies the op to `session`: the sixteen families all know how to write
+    /// Applies the op to `session`: the seventeen families all know how to write
     /// themselves as elementary ops on a [CascadeSession], and this is the
     /// dispatch that reaches the right one.
     ///
@@ -213,6 +219,10 @@ impl UpdateOp {
                 colloscope_op.apply_to_session(session)?;
                 Ok(None)
             }
+            UpdateOp::DisplayConfig(display_config_op) => {
+                display_config_op.apply_to_session(session)?;
+                Ok(None)
+            }
             UpdateOp::ExportConfig(export_config_op) => {
                 export_config_op.apply_to_session(session)?;
                 Ok(None)
@@ -242,6 +252,7 @@ impl UpdateOp {
             UpdateOp::Settings(settings_op) => settings_op.get_desc(),
             UpdateOp::Balancing(balancing_op) => balancing_op.get_desc(),
             UpdateOp::Colloscope(colloscope_op) => colloscope_op.get_desc(),
+            UpdateOp::DisplayConfig(display_config_op) => display_config_op.get_desc(),
             UpdateOp::ExportConfig(export_config_op) => export_config_op.get_desc(),
             UpdateOp::Anonymize(anonymize_op) => anonymize_op.get_desc(),
         }

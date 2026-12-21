@@ -395,6 +395,7 @@ fn reconstruct(blocks: Blocks) -> Result<InnerData, DecodeError> {
     Ok(InnerData {
         params,
         colloscope,
+        display_config: Default::default(),
         export_config,
     })
 }
@@ -1564,6 +1565,8 @@ fn reconstruct_export_config(
             background_color: color(block.global.background_color),
             stripes_color_enabled: block.global.stripes_color_enabled,
             stripes_color: color(block.global.stripes_color),
+            teacher_name_format: Default::default(),
+            student_name_format: Default::default(),
         },
         colloscope_enabled: block.colloscope_enabled,
         all_groups_enabled: block.all_groups_enabled,
@@ -1579,6 +1582,7 @@ fn reconstruct_export_config(
             teacher_tel_enabled: block.colloscope_config.teacher_tel_enabled,
             teacher_tel: block.colloscope_config.teacher_tel,
             orientation: orientation(block.colloscope_config.orientation),
+            display_periods: true,
             display_week_dates: block.colloscope_config.display_week_dates,
             display_annotations: block.colloscope_config.display_annotations,
             no_interrogation_color: color(block.colloscope_config.no_interrogation_color),

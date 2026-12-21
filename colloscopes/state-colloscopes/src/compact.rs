@@ -70,6 +70,7 @@ impl InnerData {
         self.params.balancing.collect_ids(ids);
         self.params.export_orientations.collect_ids(ids);
         self.colloscope.collect_ids(ids);
+        self.display_config.collect_ids(ids);
         // `export_config` holds no ids.
     }
 
@@ -78,6 +79,7 @@ impl InnerData {
         let InnerData {
             params,
             colloscope,
+            display_config,
             export_config,
         } = self;
         InnerData {
@@ -99,6 +101,7 @@ impl InnerData {
                 export_orientations: params.export_orientations.remap_ids(map),
             },
             colloscope: colloscope.remap_ids(map),
+            display_config: display_config.remap_ids(map),
             export_config,
         }
     }
@@ -494,6 +497,23 @@ mod tests {
             BTreeMap::from([(student_a, 0), (student_b, 1)]),
         );
 
+        let display_config = crate::display_config::DisplayConfig {
+            palette: crate::display_config::DisplayPalette::default(),
+            week_colors: [(
+                week_a,
+                crate::display_config::Color {
+                    red: 180,
+                    green: 210,
+                    blue: 255,
+                },
+            )]
+            .into_iter()
+            .collect(),
+            slot_orientations: [(slot_b, TextOrientation::Horizontal)]
+                .into_iter()
+                .collect(),
+        };
+
         InnerData {
             params: Parameters {
                 periods,
@@ -513,6 +533,7 @@ mod tests {
                 export_orientations,
             },
             colloscope,
+            display_config,
             export_config: crate::export_config::ExportConfig::default(),
         }
     }

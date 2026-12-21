@@ -830,6 +830,8 @@ pub fn build_rich_data() -> Data {
                     green: 200,
                     blue: 200,
                 },
+                teacher_name_format: Default::default(),
+                student_name_format: Default::default(),
             },
             colloscope_enabled: false,
             all_groups_enabled: true,
@@ -845,6 +847,7 @@ pub fn build_rich_data() -> Data {
                 teacher_tel_enabled: false,
                 teacher_tel: String::new(),
                 orientation: export_config::PageOrientation::Landscape,
+                display_periods: true,
                 display_week_dates: true,
                 display_annotations: true,
                 no_interrogation_color: export_config::Color {

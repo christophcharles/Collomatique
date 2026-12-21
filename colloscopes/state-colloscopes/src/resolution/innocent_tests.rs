@@ -49,7 +49,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use collomatique_state::{ApplyError, Fixable, InMemoryData, apply_cascade};
 
 use crate::balancing::BalancingOptions;
-use crate::export_orientations::TextOrientation;
+use crate::display_config::{Color, TextOrientation};
 use crate::group_lists::{GroupList, GroupListFilling, GroupListParameters, PrefilledGroup};
 use crate::ids::{
     GroupListId, IncompatId, NewId, PairingRuleId, PeriodId, SlotId, SlotPairingRuleId, StudentId,
@@ -58,9 +58,9 @@ use crate::ids::{
 use crate::incompats::{IncompatLevel, Incompatibility};
 use crate::invariants::{Convergence, FixableInvariant};
 use crate::ops::{
-    AnnotatedOp, AssignmentOp, BalancingOp, ColloscopeOp, ExportConfigOp, GroupListOp, IncompatOp,
-    Op, PairingOp, PeriodOp, SettingsOp, SlotOp, SlotPairingOp, StudentOp, SubjectOp, TeacherOp,
-    WeekOp, WeekPatternOp,
+    AnnotatedOp, AssignmentOp, BalancingOp, ColloscopeOp, DisplayConfigOp, ExportConfigOp,
+    GroupListOp, IncompatOp, Op, PairingOp, PeriodOp, SettingsOp, SlotOp, SlotPairingOp, StudentOp,
+    SubjectOp, TeacherOp, WeekOp, WeekPatternOp,
 };
 use crate::pairings::{PairingRule, RulePart};
 use crate::refs::{
@@ -816,6 +816,26 @@ pub(super) fn build_valid_document() -> (Data, ValidDocument) {
             Some(TextOrientation::Vertical),
         )),
         "forcing the export orientation of the slot",
+    );
+    apply(
+        &mut data,
+        Op::DisplayConfig(DisplayConfigOp::SetWeekColor(
+            week,
+            Some(Color {
+                red: 200,
+                green: 220,
+                blue: 255,
+            }),
+        )),
+        "forcing the display color of the week",
+    );
+    apply(
+        &mut data,
+        Op::DisplayConfig(DisplayConfigOp::SetSlotOrientation(
+            slot,
+            Some(TextOrientation::Vertical),
+        )),
+        "forcing the display orientation of the slot",
     );
     apply(
         &mut data,
@@ -1659,6 +1679,56 @@ fn export_orientation_key_arm_spares_an_override_on_a_live_slot() {
             site: SlotRefSite::ExportOrientationKey,
         }),
         "the only live forced orientation is on a live slot, so the arm has no row to drop",
+    );
+}
+
+/// `WeekRefSite::DisplayWeekColorKey` — a pure key site, the week twin of
+/// `BalancingSubjectKey`.
+#[test]
+fn display_week_color_key_arm_spares_an_override_on_a_live_week() {
+    let (valid, doc) = build_valid_document();
+
+    let mut corrupt = valid.get_inner_data().clone();
+    corrupt.display_config.week_colors.insert(
+        doc.dead_week,
+        Color {
+            red: 100,
+            green: 150,
+            blue: 200,
+        },
+    );
+
+    assert_arm_finds_nothing(
+        &valid,
+        &corrupt,
+        FixableInvariant::DanglingFk(Reference::Week {
+            target: doc.dead_week,
+            site: WeekRefSite::DisplayWeekColorKey,
+        }),
+        "the only live forced week color is on a live week, so the arm has no row to drop",
+    );
+}
+
+/// `SlotRefSite::DisplaySlotOrientationKey` — a pure key site, the display-config
+/// twin of `ExportOrientationKey`.
+#[test]
+fn display_slot_orientation_key_arm_spares_an_override_on_a_live_slot() {
+    let (valid, doc) = build_valid_document();
+
+    let mut corrupt = valid.get_inner_data().clone();
+    corrupt
+        .display_config
+        .slot_orientations
+        .insert(doc.dead_slot, TextOrientation::Horizontal);
+
+    assert_arm_finds_nothing(
+        &valid,
+        &corrupt,
+        FixableInvariant::DanglingFk(Reference::Slot {
+            target: doc.dead_slot,
+            site: SlotRefSite::DisplaySlotOrientationKey,
+        }),
+        "the only live forced display orientation is on a live slot, so the arm has no row to drop",
     );
 }
 

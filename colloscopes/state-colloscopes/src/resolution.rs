@@ -117,10 +117,11 @@ use crate::ids::{
 use crate::incompats::Incompatibility;
 use crate::invariants::{Convergence, FixableInvariant};
 use crate::ops::{
-    AnnotatedAssignmentOp, AnnotatedBalancingOp, AnnotatedColloscopeOp, AnnotatedExportConfigOp,
-    AnnotatedGroupListOp, AnnotatedIncompatOp, AnnotatedOp, AnnotatedPairingOp,
-    AnnotatedSettingsOp, AnnotatedSlotOp, AnnotatedSlotPairingOp, AnnotatedStudentOp,
-    AnnotatedSubjectOp, AnnotatedTeacherOp, AnnotatedWeekOp, AnnotatedWeekPatternOp,
+    AnnotatedAssignmentOp, AnnotatedBalancingOp, AnnotatedColloscopeOp, AnnotatedDisplayConfigOp,
+    AnnotatedExportConfigOp, AnnotatedGroupListOp, AnnotatedIncompatOp, AnnotatedOp,
+    AnnotatedPairingOp, AnnotatedSettingsOp, AnnotatedSlotOp, AnnotatedSlotPairingOp,
+    AnnotatedStudentOp, AnnotatedSubjectOp, AnnotatedTeacherOp, AnnotatedWeekOp,
+    AnnotatedWeekPatternOp,
 };
 use crate::pairings::PairingRule;
 use crate::refs::{
@@ -233,6 +234,12 @@ pub enum Fix {
     /// A slot loses its forced export text orientation and falls back to its
     /// subject's default.
     ClearSlotExportOrientation { slot: SlotId },
+    /// A week loses its forced background color and falls back to the default
+    /// rules.
+    ClearWeekColor { week: WeekId },
+    /// A slot loses its forced display text orientation and falls back to its
+    /// subject's default.
+    ClearSlotOrientation { slot: SlotId },
     /// A student leaves the prefilled groups of a group list.
     RemoveStudentFromGroupListPrefill {
         group_list: GroupListId,
@@ -342,6 +349,12 @@ impl FixOp for Fix {
             }
             Fix::ClearSlotExportOrientation { slot } => {
                 AnnotatedExportConfigOp::SetSlotOrientation(*slot, None).into()
+            }
+            Fix::ClearWeekColor { week } => {
+                AnnotatedDisplayConfigOp::SetWeekColor(*week, None).into()
+            }
+            Fix::ClearSlotOrientation { slot } => {
+                AnnotatedDisplayConfigOp::SetSlotOrientation(*slot, None).into()
             }
             Fix::RemoveStudentFromGroupListPrefill {
                 group_list,
@@ -580,6 +593,12 @@ impl Data {
                     return None;
                 }
                 Some(Fix::ClearInterrogationCell { slot, week })
+            }
+            WeekRefSite::DisplayWeekColorKey => {
+                if !self.inner_data.display_config.week_colors.contains(&week) {
+                    return None;
+                }
+                Some(Fix::ClearWeekColor { week })
             }
         }
     }
@@ -865,6 +884,18 @@ impl Data {
                 }
                 // The slot falls back to its subject's default orientation.
                 Some(Fix::ClearSlotExportOrientation { slot })
+            }
+            SlotRefSite::DisplaySlotOrientationKey => {
+                if !self
+                    .inner_data
+                    .display_config
+                    .slot_orientations
+                    .contains(&slot)
+                {
+                    return None;
+                }
+                // The slot falls back to its subject's default orientation.
+                Some(Fix::ClearSlotOrientation { slot })
             }
         }
     }
