@@ -483,6 +483,15 @@ impl Colloscope {
         }
     }
 
+    /// Whether the colloscope grid can be displayed (mirrors
+    /// `colloscope_display::Display::update_display_issue`).
+    fn has_colloscope_grid(&self) -> bool {
+        !self.params.periods.is_empty()
+            && self.params.count_weeks() > 0
+            && !self.params.subjects.ordered_subject_list.is_empty()
+            && self.params.slots.all_slots().next().is_some()
+    }
+
     fn warning_css_class(&self) -> &'static str {
         use collomatique_constraints_colloscopes::SeverityLevel;
         match self.worst_severity_level() {
@@ -522,6 +531,8 @@ impl Component for Colloscope {
                     set_orientation: gtk::Orientation::Horizontal,
                     set_spacing: 8,
                     set_valign: gtk::Align::Center,
+                    #[watch]
+                    set_visible: model.has_colloscope_grid(),
                     gtk::Label {
                         add_css_class: "title-3",
                         set_halign: gtk::Align::Start,
@@ -695,6 +706,8 @@ impl Component for Colloscope {
                     set_orientation: gtk::Orientation::Horizontal,
                     set_spacing: 8,
                     set_valign: gtk::Align::Center,
+                    #[watch]
+                    set_visible: model.has_colloscope_grid(),
                     gtk::Label {
                         add_css_class: "title-4",
                         set_halign: gtk::Align::Start,
