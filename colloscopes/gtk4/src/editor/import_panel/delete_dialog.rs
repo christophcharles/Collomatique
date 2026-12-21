@@ -66,14 +66,12 @@ impl SimpleComponent for Dialog {
                 set_margin_all: 25,
 
                 gtk::Label {
+                    add_css_class: "title-2",
                     set_use_markup: false,
                     set_wrap: true,
                     set_max_width_chars: 45,
                     set_halign: gtk::Align::Center,
                     set_justify: gtk::Justification::Center,
-                    set_attributes: Some(
-                        &gtk::pango::AttrList::from_string("weight bold, scale 1.2").unwrap(),
-                    ),
                     #[watch]
                     set_label: &format!("Supprimer le script « {} » ?", model.script_name),
                 },

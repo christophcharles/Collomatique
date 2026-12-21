@@ -73,8 +73,8 @@ impl SimpleComponent for Dialog {
                 set_margin_all: 25,
 
                 gtk::Label {
-                    set_label: "<big><b>Attention !</b></big>",
-                    set_use_markup: true,
+                    add_css_class: "title-2",
+                    set_label: "Attention !",
                     set_halign: gtk::Align::Center,
                 },
 
@@ -101,6 +101,7 @@ impl SimpleComponent for Dialog {
                     set_spacing: 10,
                     set_halign: gtk::Align::Center,
 
+                    #[name(cancel_button)]
                     gtk::Button {
                         set_size_request: (200, 40),
                         set_label: "Annuler",
@@ -171,6 +172,7 @@ impl SimpleComponent for Dialog {
     fn post_view(&self, widgets: &mut Self::Widgets, _sender: ComponentSender<Self>) {
         if self.move_front {
             widgets.dialog.present();
+            widgets.cancel_button.grab_focus();
         }
     }
 }
@@ -189,9 +191,9 @@ impl RelmListItem for WarningLine {
     fn setup(_list_item: &gtk::ListItem) -> (Self::Root, Self::Widgets) {
         let root = gtk::Box::builder()
             .orientation(gtk::Orientation::Horizontal)
-            .margin_end(5)
-            .margin_top(5)
-            .margin_bottom(5)
+            .margin_end(10)
+            .margin_top(8)
+            .margin_bottom(8)
             .build();
 
         // The bullet lives in its own label rather than at the head of the
@@ -223,7 +225,7 @@ impl RelmListItem for WarningLine {
         // bind, not only when non-zero. The wrapped continuation of a long
         // sentence keeps this margin too — the old flat-text rendering
         // could not do that.
-        root.set_margin_start(5 + 24 * self.depth as i32);
+        root.set_margin_start(10 + 24 * self.depth as i32);
         widgets.label.set_label(&self.text);
     }
 }

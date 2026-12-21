@@ -79,16 +79,27 @@ impl SimpleComponent for Dialog {
                 set_margin_all: 25,
 
                 gtk::Label {
-                    set_label: "<big><b>Attention !</b></big>",
-                    set_use_markup: true,
+                    add_css_class: "title-2",
+                    set_label: "Attention !",
                     set_halign: gtk::Align::Center,
                 },
 
-                gtk::Label {
-                    #[watch]
-                    set_label: &model.generate_secondary_text(),
-                    set_wrap: true,
-                    set_halign: gtk::Align::Center,
+                gtk::ScrolledWindow {
+                    set_hscrollbar_policy: gtk::PolicyType::Never,
+                    set_propagate_natural_height: true,
+                    set_max_content_height: 400,
+
+                    gtk::Label {
+                        #[watch]
+                        set_label: &model.generate_secondary_text(),
+                        set_use_markup: false,
+                        set_wrap: true,
+                        set_wrap_mode: gtk::pango::WrapMode::WordChar,
+                        set_max_width_chars: 60,
+                        set_selectable: true,
+                        set_halign: gtk::Align::Start,
+                        set_xalign: 0.0,
+                    },
                 },
 
                 gtk::Box {
