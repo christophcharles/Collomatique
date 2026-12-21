@@ -35,7 +35,7 @@ pub struct DefaultSwatch {
     pub color: Color,
     pub short_label: &'static str,
     pub tooltip: String,
-    /// True for the rightmost swatch representing this column's automatic default.
+    /// True for the leftmost swatch representing this column's automatic default.
     /// Clicking it resets the week to `None`.
     pub is_column_default: bool,
 }
@@ -211,7 +211,7 @@ impl Component for Popover {
                     gtk::Box {
                         set_orientation: gtk::Orientation::Horizontal,
                         set_spacing: 4,
-                        set_halign: gtk::Align::End,
+                        set_halign: gtk::Align::Start,
                         set_valign: gtk::Align::Start,
                         set_hexpand: true,
                     },
@@ -651,9 +651,8 @@ fn format_hex(color: Color) -> String {
     format!("#{:02X}{:02X}{:02X}", color.red, color.green, color.blue)
 }
 
-/// Builds the fixed right-hand swatches for all active palette defaults,
-/// deduplicating identical RGB values and always placing this column's own
-/// automatic default rightmost.
+/// Builds the swatches for all active palette defaults, deduplicating identical
+/// RGB values and always placing this column's own automatic default leftmost.
 pub(super) fn build_default_swatches(
     palette: &DisplayPalette,
     has_interrogations: bool,
@@ -698,7 +697,15 @@ pub(super) fn build_default_swatches(
         candidates.push(DefaultSwatchKind::Annotation);
     }
 
-    let mut swatches = Vec::new();
+    let mut swatches = vec![DefaultSwatch {
+        color: column_color,
+        short_label: "Défaut",
+        tooltip: format!(
+            "Couleur par défaut de cette semaine : {col_desc} ({})",
+            format_hex(column_color)
+        ),
+        is_column_default: true,
+    }];
     let mut seen_colors = vec![column_color];
 
     for kind in candidates {
@@ -717,16 +724,6 @@ pub(super) fn build_default_swatches(
             is_column_default: false,
         });
     }
-
-    swatches.push(DefaultSwatch {
-        color: column_color,
-        short_label: "Défaut",
-        tooltip: format!(
-            "Couleur par défaut de cette semaine : {col_desc} ({})",
-            format_hex(column_color)
-        ),
-        is_column_default: true,
-    });
 
     swatches
 }
@@ -852,37 +849,37 @@ mod tests {
     }
 
     #[test]
-    fn build_default_swatches_places_column_default_rightmost() {
+    fn build_default_swatches_places_column_default_leftmost() {
         let palette = DisplayPalette::default();
 
-        // Plain week: [Sans colle, Annotée, Défaut (Fond)]
+        // Plain week: [Défaut (Fond), Sans colle, Annotée]
         let plain = build_default_swatches(&palette, true, false);
         assert_eq!(plain.len(), 3);
-        assert_eq!(plain[0].short_label, "Sans colle");
-        assert!(!plain[0].is_column_default);
-        assert_eq!(plain[1].short_label, "Annotée");
+        assert_eq!(plain[0].short_label, "Défaut");
+        assert!(plain[0].is_column_default);
+        assert_eq!(plain[0].color, palette.background_color);
+        assert_eq!(plain[1].short_label, "Sans colle");
         assert!(!plain[1].is_column_default);
-        assert_eq!(plain[2].short_label, "Défaut");
-        assert!(plain[2].is_column_default);
-        assert_eq!(plain[2].color, palette.background_color);
+        assert_eq!(plain[2].short_label, "Annotée");
+        assert!(!plain[2].is_column_default);
 
-        // No-interrogation annotated week: [Fond, Annotée, Défaut (Sans colle)]
+        // No-interrogation annotated week: [Défaut (Sans colle), Fond, Annotée]
         let no_interrog = build_default_swatches(&palette, false, true);
         assert_eq!(no_interrog.len(), 3);
-        assert_eq!(no_interrog[0].short_label, "Fond");
-        assert_eq!(no_interrog[1].short_label, "Annotée");
-        assert_eq!(no_interrog[2].short_label, "Défaut");
-        assert!(no_interrog[2].is_column_default);
-        assert_eq!(no_interrog[2].color, palette.no_interrogation_color);
+        assert_eq!(no_interrog[0].short_label, "Défaut");
+        assert!(no_interrog[0].is_column_default);
+        assert_eq!(no_interrog[0].color, palette.no_interrogation_color);
+        assert_eq!(no_interrog[1].short_label, "Fond");
+        assert_eq!(no_interrog[2].short_label, "Annotée");
 
-        // Annotated week: [Fond, Sans colle, Défaut (Annotée)]
+        // Annotated week: [Défaut (Annotée), Fond, Sans colle]
         let annotated = build_default_swatches(&palette, true, true);
         assert_eq!(annotated.len(), 3);
-        assert_eq!(annotated[0].short_label, "Fond");
-        assert_eq!(annotated[1].short_label, "Sans colle");
-        assert_eq!(annotated[2].short_label, "Défaut");
-        assert!(annotated[2].is_column_default);
-        assert_eq!(annotated[2].color, palette.annotation_color);
+        assert_eq!(annotated[0].short_label, "Défaut");
+        assert!(annotated[0].is_column_default);
+        assert_eq!(annotated[0].color, palette.annotation_color);
+        assert_eq!(annotated[1].short_label, "Fond");
+        assert_eq!(annotated[2].short_label, "Sans colle");
     }
 
     #[test]
@@ -893,9 +890,10 @@ mod tests {
         };
         let swatches = build_default_swatches(&palette, true, true);
         assert_eq!(swatches.len(), 2);
-        assert_eq!(swatches[0].short_label, "Sans colle");
-        assert_eq!(swatches[1].short_label, "Défaut");
-        assert_eq!(swatches[1].color, palette.background_color);
+        assert_eq!(swatches[0].short_label, "Défaut");
+        assert!(swatches[0].is_column_default);
+        assert_eq!(swatches[0].color, palette.background_color);
+        assert_eq!(swatches[1].short_label, "Sans colle");
 
         // Duplicate RGB between annotation and background is collapsed into column default.
         let default_bg = DisplayPalette::default().background_color;
@@ -905,8 +903,9 @@ mod tests {
         };
         let dup_swatches = build_default_swatches(&dup_palette, true, false);
         assert_eq!(dup_swatches.len(), 2);
-        assert_eq!(dup_swatches[0].short_label, "Sans colle");
-        assert_eq!(dup_swatches[1].short_label, "Défaut");
+        assert_eq!(dup_swatches[0].short_label, "Défaut");
+        assert!(dup_swatches[0].is_column_default);
+        assert_eq!(dup_swatches[1].short_label, "Sans colle");
     }
 
     #[test]
