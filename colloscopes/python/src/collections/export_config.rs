@@ -7,27 +7,24 @@
 //! sections they gate, not inside them: a flag is the interface's memory of
 //! what was chosen before a section was switched off.
 //!
-//! Everything reads as [Color] and [Orientation] values, and nothing
-//! here can go stale: the whole configuration is one atom, replaced wholesale
-//! — there is nothing to remove from under a view — so every view below is
-//! bound to the document alone and reads the current state on every access.
+//! Everything reads as plain values ([Orientation], [TeacherNameFormat],
+//! [StudentNameFormat]), and nothing here can go stale: the whole
+//! configuration is one atom, replaced wholesale — there is nothing to remove
+//! from under a view — so every view below is bound to the document alone and
+//! reads the current state on every access.
 //!
 //! Written through the eleven setters of [ExportConfig] — `set_global`, the
 //! five `set_*_enabled` toggles and the five `set_*_config` section writes.
 //! Each of them replaces one field of the configuration whole, since the
 //! sections themselves are wholes; none of them creates anything. The
-//! configuration is pure presentation data, so there is nothing here for the
-//! cascade to repair. The one exception is the colloscope sheet: it names
-//! slots through its forced text orientations, read as [TextOrientation]
-//! values. A slot key follows the argument convention, so a dead one raises
-//! `StaleHandleError` before any op is built, and `orientation_for` resolves
-//! one slot the way the export does.
-//! Everything else a value carries is the value boundary's business, as ever.
+//! configuration is pure export data, so there is nothing here for the cascade
+//! to repair. Everything else a value carries is the value boundary's business,
+//! as ever.
 
 use std::collections::BTreeMap;
 
 use pyo3::prelude::*;
-use pyo3::types::{PyAny, PyDict};
+use pyo3::types::PyAny;
 
 use collomatique_ops::{ExportConfigUpdateOp, UpdateOp};
 use collomatique_state_colloscopes::InnerData;
@@ -38,15 +35,13 @@ use collomatique_state_colloscopes::export_config::{
 };
 
 use crate::Document;
-use crate::collections::Slot;
 use crate::data::Value as _;
 use crate::data::{
     ExportColloscopeConfigData, ExportConfigData, ExportGlobalConfigData,
-    ExportGroupListConfigData, ExportStudentGroupsConfigData, forced_orientations,
+    ExportGroupListConfigData, ExportStudentGroupsConfigData,
 };
-use crate::handles::argument;
 use crate::results::OpResult;
-use crate::values::{Color, Orientation, TextOrientation};
+use crate::values::{Orientation, StudentNameFormat, TeacherNameFormat};
 
 /// The export configuration of one document
 ///
@@ -153,46 +148,9 @@ impl ExportConfig {
         // Copied out of the borrow before anything python-facing happens:
         // building the value calls into python, and doing that under the
         // document's borrow is how a nested borrow becomes a `PanicException`.
-        let config = self.with_data(py, |data| {
-            (
-                data.export_config.clone(),
-                forced_orientations(&data.params.export_orientations),
-            )
-        });
+        let config = self.with_data(py, |data| data.export_config.clone());
 
         ExportConfigData::to_py(py, &config)
-    }
-
-    /// The text orientation of one slot's cells in the colloscope sheet
-    ///
-    /// The resolved value: the orientation forced for the slot when there is
-    /// one, the default of its subject otherwise — vertical when the subject
-    /// allows several groups per colle, horizontal when it does not.
-    ///
-    /// Takes a [Slot] handle or a [SlotId]; one this document does not hold
-    /// raises `StaleHandleError`.
-    ///
-    /// [Slot]: crate::collections::Slot
-    /// [SlotId]: crate::ids::SlotId
-    fn orientation_for(
-        &self,
-        py: Python<'_>,
-        slot: &Bound<'_, PyAny>,
-    ) -> PyResult<TextOrientation> {
-        let slot = argument::<Slot>(&self.doc, slot)?;
-        Ok(self.with_data(py, |data| {
-            let (subject_id, _) = data
-                .params
-                .slots
-                .find_slot_with_subject(slot)
-                .expect("a live slot should be found");
-            let subject = data
-                .params
-                .subjects
-                .find_subject(subject_id)
-                .expect("a live slot's subject should be found");
-            TextOrientation::from_model(data.params.export_orientations.resolved(slot, subject))
-        }))
     }
 
     /// Rewrites the settings shared by every sheet of the export
@@ -204,7 +162,7 @@ impl ExportConfig {
     ///
     /// ```python
     /// doc.export_config.set_global(collomatique.ExportGlobalConfigData(
-    ///     stripes_color_enabled=False))
+    ///     teacher_name_format=collomatique.TeacherNameFormat.INITIAL_SURNAME))
     /// ```
     ///
     /// `doc.export_config.global_config.to_data()` is how a script gets the
@@ -285,27 +243,25 @@ impl ExportConfig {
 
     /// Rewrites the settings of the colloscope sheet
     ///
-    /// Takes an `ExportColloscopeConfigData` and installs it whole, the
-    /// `extra_colors` and `slot_orientations` maps included: what the value
-    /// holds is the whole of the section afterwards, so a value whose
-    /// `extra_colors` is empty leaves the sheet with no extra colors at all,
-    /// and a slot missing from `slot_orientations` goes back to its default.
+    /// Takes an `ExportColloscopeConfigData` and installs it whole.
     ///
     /// ```python
     /// config = doc.export_config.colloscope_config.to_data()
-    /// config.extra_colors["Vacances"] = collomatique.Color(255, 240, 200)
-    /// config.slot_orientations[slot] = collomatique.TextOrientation.VERTICAL
+    /// config.display_periods = False
     /// doc.export_config.set_colloscope_config(config)
     /// ```
     ///
     /// The sheet is written or not according to `set_colloscope_enabled`,
     /// which this never touches: the flag is beside the section, not in it.
     fn set_colloscope_config(&self, py: Python<'_>, data: &Bound<'_, PyAny>) -> PyResult<OpResult> {
-        let (config, forced) = ExportColloscopeConfigData::from_py(&self.doc, data)?;
+        let config = ExportColloscopeConfigData::from_py(&self.doc, data)?;
 
         self.write(
             py,
-            UpdateOp::ExportConfig(ExportConfigUpdateOp::UpdateColloscopeConfig(config, forced)),
+            UpdateOp::ExportConfig(ExportConfigUpdateOp::UpdateColloscopeConfig(
+                config,
+                BTreeMap::new(),
+            )),
         )
     }
 
@@ -441,22 +397,20 @@ impl ExportGlobalConfig {
 
 #[pymethods]
 impl ExportGlobalConfig {
-    /// The background color of the sheets
+    /// How teacher names are formatted in exported sheets
     #[getter]
-    fn background_color(&self, py: Python<'_>) -> Color {
-        self.read(py, |config| Color::from_model(&config.background_color))
+    fn teacher_name_format(&self, py: Python<'_>) -> TeacherNameFormat {
+        self.read(py, |config| {
+            TeacherNameFormat::from_model(config.teacher_name_format)
+        })
     }
 
-    /// Whether the alternating stripes are drawn
+    /// How student names are laid out in exported sheets
     #[getter]
-    fn stripes_color_enabled(&self, py: Python<'_>) -> bool {
-        self.read(py, |config| config.stripes_color_enabled)
-    }
-
-    /// The color of the alternating stripes
-    #[getter]
-    fn stripes_color(&self, py: Python<'_>) -> Color {
-        self.read(py, |config| Color::from_model(&config.stripes_color))
+    fn student_name_format(&self, py: Python<'_>) -> StudentNameFormat {
+        self.read(py, |config| {
+            StudentNameFormat::from_model(config.student_name_format)
+        })
     }
 
     /// This section, detached — an `ExportGlobalConfigData` holding what the
@@ -572,6 +526,12 @@ impl ExportColloscopeConfig {
         self.read(py, |config| Orientation::from_model(&config.orientation))
     }
 
+    /// Whether the top period titles row is written
+    #[getter]
+    fn display_periods(&self, py: Python<'_>) -> bool {
+        self.read(py, |config| config.display_periods)
+    }
+
     /// Whether the week dates are written
     #[getter]
     fn display_week_dates(&self, py: Python<'_>) -> bool {
@@ -584,51 +544,6 @@ impl ExportColloscopeConfig {
         self.read(py, |config| config.display_annotations)
     }
 
-    /// The color of a cell that holds no interrogation
-    #[getter]
-    fn no_interrogation_color(&self, py: Python<'_>) -> Color {
-        self.read(py, |config| {
-            Color::from_model(&config.no_interrogation_color)
-        })
-    }
-
-    /// Whether the annotation cells are tinted
-    #[getter]
-    fn annotation_color_enabled(&self, py: Python<'_>) -> bool {
-        self.read(py, |config| config.annotation_color_enabled)
-    }
-
-    /// The tint of the annotation cells
-    #[getter]
-    fn annotation_color(&self, py: Python<'_>) -> Color {
-        self.read(py, |config| Color::from_model(&config.annotation_color))
-    }
-
-    /// Whether cells violating an incompatibility are highlighted
-    #[getter]
-    fn incompat_violation_color_enabled(&self, py: Python<'_>) -> bool {
-        self.read(py, |config| config.incompat_violation_color_enabled)
-    }
-
-    /// The highlight color of cells violating an incompatibility
-    #[getter]
-    fn incompat_violation_color(&self, py: Python<'_>) -> Color {
-        self.read(py, |config| {
-            Color::from_model(&config.incompat_violation_color)
-        })
-    }
-
-    /// The extra cell colors, by the label that names them
-    ///
-    /// A read-only mapping — a `types.MappingProxyType` over a fresh dict,
-    /// like the colloscope placements: reading it is reading the document,
-    /// mutating it is `TypeError`.
-    #[getter]
-    fn extra_colors<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyAny>> {
-        let colors = self.read(py, |config| config.extra_colors.clone());
-        extra_colors_mapping(py, colors)
-    }
-
     /// This section, detached — an `ExportColloscopeConfigData` holding what
     /// the view shows
     ///
@@ -639,14 +554,7 @@ impl ExportColloscopeConfig {
         // Copied out of the borrow before anything python-facing happens:
         // building the value calls into python, and doing that under the
         // document's borrow is how a nested borrow becomes a `PanicException`.
-        let config = {
-            let doc = self.doc.borrow(py);
-            let data = doc.data().get_inner_data();
-            (
-                data.export_config.colloscope_config.clone(),
-                forced_orientations(&data.params.export_orientations),
-            )
-        };
+        let config = self.read(py, |config| config.clone());
 
         ExportColloscopeConfigData::to_py(py, &config)
     }
@@ -670,26 +578,6 @@ impl ExportColloscopeConfig {
     fn __repr__(&self) -> String {
         "<collomatique.ExportColloscopeConfig>".to_owned()
     }
-}
-
-/// The extra colors of a colloscope sheet, as a read-only mapping of [Color]
-/// values
-///
-/// A fresh dict keyed by the labels the model stores, wrapped in
-/// `types.MappingProxyType` — a read-only mapping: the proxy cannot be written
-/// through, and the
-/// dict under it is unreachable, so there is nothing to mutate by accident.
-fn extra_colors_mapping<'py>(
-    py: Python<'py>,
-    colors: BTreeMap<String, collomatique_state_colloscopes::export_config::Color>,
-) -> PyResult<Bound<'py, PyAny>> {
-    let dict = PyDict::new(py);
-    for (name, color) in colors {
-        dict.set_item(name, Color::from_model(&color))?;
-    }
-    py.import("types")?
-        .getattr("MappingProxyType")?
-        .call1((dict,))
 }
 
 /// Which per-student-groups sheet a view reads

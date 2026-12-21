@@ -230,24 +230,18 @@ assert cell_fill_rgb(default_xlsx, "F4") == "FFFFFF00"
 assert cell_fill_rgb(default_xlsx, "G5") == "FFDCDCE6"
 
 # 2. Disabled violation color: F3 falls back to annotation yellow, G3 to stripe.
-disabled_cfg = collomatique.ExportConfigData(
-    all_groups_enabled=False,
-    per_group_list_enabled=False,
-)
-disabled_cfg.colloscope_config.incompat_violation_color_enabled = False
+disabled_display = collomatique.DisplayConfigData()
+disabled_display.palette.incompat_violation_color_enabled = False
 disabled_xlsx = f"{xlsx_dir}/disabled.xlsx"
-doc.export_xlsx(disabled_xlsx, disabled_cfg)
+doc.export_xlsx(disabled_xlsx, default_cfg, disabled_display)
 assert cell_fill_rgb(disabled_xlsx, "F3") == "FFFFFF00"
 assert cell_fill_rgb(disabled_xlsx, "G3") == "FFDCDCE6"
 
 # 3. Custom violation color: violated cells use the configured color.
-custom_cfg = collomatique.ExportConfigData(
-    all_groups_enabled=False,
-    per_group_list_enabled=False,
-)
-custom_cfg.colloscope_config.incompat_violation_color = collomatique.Color(0x12, 0x34, 0x56)
+custom_display = collomatique.DisplayConfigData()
+custom_display.palette.incompat_violation_color = collomatique.Color(0x12, 0x34, 0x56)
 custom_xlsx = f"{xlsx_dir}/custom.xlsx"
-doc.export_xlsx(custom_xlsx, custom_cfg)
+doc.export_xlsx(custom_xlsx, default_cfg, custom_display)
 assert cell_fill_rgb(custom_xlsx, "F3") == "FF123456"
 assert cell_fill_rgb(custom_xlsx, "G4") == "FF123456"
 assert cell_fill_rgb(custom_xlsx, "F2") == "FFFFFF00"

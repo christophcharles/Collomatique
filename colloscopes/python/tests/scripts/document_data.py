@@ -17,6 +17,8 @@ tree = doc.snapshot()
 # in every section.
 assert isinstance(tree, collomatique.DocumentData)
 assert isinstance(tree.colloscope, collomatique.ColloscopeData)
+assert isinstance(tree.display_config, collomatique.DisplayConfigData)
+assert isinstance(tree.display_config.palette, collomatique.DisplayPaletteData)
 assert isinstance(tree.export_config, collomatique.ExportConfigData)
 assert isinstance(tree.global_limits, collomatique.LimitsData)
 assert isinstance(tree.global_balancing, collomatique.BalancingData)
@@ -119,11 +121,16 @@ assert len(tree.student_limits) >= 1
 assert len(tree.subject_balancing) >= 1
 assert len(tree.colloscope.interrogations) >= 3
 assert len(tree.colloscope.group_lists) >= 1
-assert len(tree.export_config.colloscope_config.slot_orientations) >= 1
+assert len(tree.display_config.week_colors) >= 1
+assert all(
+    isinstance(key, collomatique.WeekId) and isinstance(value, collomatique.Color)
+    for key, value in tree.display_config.week_colors.items()
+)
+assert len(tree.display_config.slot_orientations) >= 1
 assert all(
     isinstance(key, collomatique.SlotId)
     and isinstance(value, collomatique.TextOrientation)
-    for key, value in tree.export_config.colloscope_config.slot_orientations.items()
+    for key, value in tree.display_config.slot_orientations.items()
 )
 
 # And both shapes of the optional fields that name another entity: a subject
@@ -183,6 +190,7 @@ assert [f.name for f in dataclasses.fields(collomatique.DocumentData)] == [
     "global_balancing",
     "subject_balancing",
     "colloscope",
+    "display_config",
     "export_config",
 ]
 

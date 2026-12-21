@@ -28,7 +28,11 @@ use pyo3::types::{PyFrozenSet, PyTuple};
 
 use crate::handles::shown;
 
-use collomatique_state_colloscopes::export_config::{Color as RawColor, PageOrientation};
+use collomatique_state_colloscopes::display_config::Color as RawColor;
+use collomatique_state_colloscopes::export_config::{
+    PageOrientation, StudentNameFormat as RawStudentNameFormat,
+    TeacherNameFormat as RawTeacherNameFormat,
+};
 use collomatique_state_colloscopes::settings::SoftParam;
 use collomatique_state_colloscopes::{
     IncompatLevel as RawIncompatLevel, NonEmptyRangeInclusive, SubjectPeriodicity,
@@ -1033,6 +1037,133 @@ impl TextOrientation {
     }
 }
 
+/// How teacher names are formatted in exported sheets
+///
+/// Five class attributes — `clm.TeacherNameFormat.SURNAME_ONLY`, and so on —
+/// one object per member. `repr` echoes the member's identifier and `str` is
+/// the french label the application shows in its export settings dropdown.
+#[pyclass(module = "collomatique", frozen, eq, hash, from_py_object)]
+#[derive(Clone, Copy, PartialEq, Eq, Hash)]
+pub enum TeacherNameFormat {
+    #[pyo3(name = "SURNAME_ONLY")]
+    SurnameOnly,
+    #[pyo3(name = "FIRSTNAME_ONLY")]
+    FirstnameOnly,
+    #[pyo3(name = "SURNAME_FIRSTNAME")]
+    SurnameFirstname,
+    #[pyo3(name = "FIRSTNAME_SURNAME")]
+    FirstnameSurname,
+    #[pyo3(name = "INITIAL_SURNAME")]
+    InitialSurname,
+}
+
+#[pymethods]
+impl TeacherNameFormat {
+    fn __repr__(&self) -> &'static str {
+        match self {
+            TeacherNameFormat::SurnameOnly => "TeacherNameFormat.SURNAME_ONLY",
+            TeacherNameFormat::FirstnameOnly => "TeacherNameFormat.FIRSTNAME_ONLY",
+            TeacherNameFormat::SurnameFirstname => "TeacherNameFormat.SURNAME_FIRSTNAME",
+            TeacherNameFormat::FirstnameSurname => "TeacherNameFormat.FIRSTNAME_SURNAME",
+            TeacherNameFormat::InitialSurname => "TeacherNameFormat.INITIAL_SURNAME",
+        }
+    }
+
+    /// The french label the application shows for this teacher name format
+    fn __str__(&self) -> &'static str {
+        match self {
+            TeacherNameFormat::SurnameOnly => "Nom",
+            TeacherNameFormat::FirstnameOnly => "Prénom",
+            TeacherNameFormat::SurnameFirstname => "Nom Prénom",
+            TeacherNameFormat::FirstnameSurname => "Prénom Nom",
+            TeacherNameFormat::InitialSurname => "P. Nom",
+        }
+    }
+}
+
+impl TeacherNameFormat {
+    /// The python format for one model format, written as a match so that a new
+    /// variant over there is a compile error here
+    pub(crate) fn from_model(format: RawTeacherNameFormat) -> TeacherNameFormat {
+        match format {
+            RawTeacherNameFormat::SurnameOnly => TeacherNameFormat::SurnameOnly,
+            RawTeacherNameFormat::FirstnameOnly => TeacherNameFormat::FirstnameOnly,
+            RawTeacherNameFormat::SurnameFirstname => TeacherNameFormat::SurnameFirstname,
+            RawTeacherNameFormat::FirstnameSurname => TeacherNameFormat::FirstnameSurname,
+            RawTeacherNameFormat::InitialSurname => TeacherNameFormat::InitialSurname,
+        }
+    }
+
+    /// The model format for one python format
+    pub(crate) fn to_model(self) -> RawTeacherNameFormat {
+        match self {
+            TeacherNameFormat::SurnameOnly => RawTeacherNameFormat::SurnameOnly,
+            TeacherNameFormat::FirstnameOnly => RawTeacherNameFormat::FirstnameOnly,
+            TeacherNameFormat::SurnameFirstname => RawTeacherNameFormat::SurnameFirstname,
+            TeacherNameFormat::FirstnameSurname => RawTeacherNameFormat::FirstnameSurname,
+            TeacherNameFormat::InitialSurname => RawTeacherNameFormat::InitialSurname,
+        }
+    }
+}
+
+/// How student names are laid out in exported sheets
+///
+/// Three class attributes — `clm.StudentNameFormat.SURNAME_AND_FIRSTNAME`, and
+/// so on — one object per member. `repr` echoes the member's identifier and
+/// `str` is the french label the application shows in its export settings
+/// dropdown.
+#[pyclass(module = "collomatique", frozen, eq, hash, from_py_object)]
+#[derive(Clone, Copy, PartialEq, Eq, Hash)]
+pub enum StudentNameFormat {
+    #[pyo3(name = "SURNAME_AND_FIRSTNAME")]
+    SurnameAndFirstname,
+    #[pyo3(name = "SURNAME_ONLY")]
+    SurnameOnly,
+    #[pyo3(name = "FIRSTNAME_ONLY")]
+    FirstnameOnly,
+}
+
+#[pymethods]
+impl StudentNameFormat {
+    fn __repr__(&self) -> &'static str {
+        match self {
+            StudentNameFormat::SurnameAndFirstname => "StudentNameFormat.SURNAME_AND_FIRSTNAME",
+            StudentNameFormat::SurnameOnly => "StudentNameFormat.SURNAME_ONLY",
+            StudentNameFormat::FirstnameOnly => "StudentNameFormat.FIRSTNAME_ONLY",
+        }
+    }
+
+    /// The french label the application shows for this student name format
+    fn __str__(&self) -> &'static str {
+        match self {
+            StudentNameFormat::SurnameAndFirstname => "Nom et prénom",
+            StudentNameFormat::SurnameOnly => "Nom uniquement",
+            StudentNameFormat::FirstnameOnly => "Prénom uniquement",
+        }
+    }
+}
+
+impl StudentNameFormat {
+    /// The python format for one model format, written as a match so that a new
+    /// variant over there is a compile error here
+    pub(crate) fn from_model(format: RawStudentNameFormat) -> StudentNameFormat {
+        match format {
+            RawStudentNameFormat::SurnameAndFirstname => StudentNameFormat::SurnameAndFirstname,
+            RawStudentNameFormat::SurnameOnly => StudentNameFormat::SurnameOnly,
+            RawStudentNameFormat::FirstnameOnly => StudentNameFormat::FirstnameOnly,
+        }
+    }
+
+    /// The model format for one python format
+    pub(crate) fn to_model(self) -> RawStudentNameFormat {
+        match self {
+            StudentNameFormat::SurnameAndFirstname => RawStudentNameFormat::SurnameAndFirstname,
+            StudentNameFormat::SurnameOnly => RawStudentNameFormat::SurnameOnly,
+            StudentNameFormat::FirstnameOnly => RawStudentNameFormat::FirstnameOnly,
+        }
+    }
+}
+
 /// A color, as its red, green and blue channels
 ///
 /// A plain value a script builds and compares — the background of a sheet, the
@@ -1344,7 +1475,10 @@ init_as_filling!(AutomaticGroups, PrefilledGroups);
 
 #[cfg(test)]
 mod tests {
-    use super::{IncompatLevel, RawIncompatLevel, Weekday};
+    use super::{
+        IncompatLevel, RawIncompatLevel, RawStudentNameFormat, RawTeacherNameFormat,
+        StudentNameFormat, TeacherNameFormat, Weekday,
+    };
 
     /// Every day converts to its own member, and to no other
     ///
@@ -1435,6 +1569,86 @@ mod tests {
             assert_eq!(py_level.__str__(), label);
         }
     }
+
+    /// Every teacher name format converts to its own member and back, with
+    /// the expected `repr` and French `str` label.
+    #[test]
+    fn every_teacher_name_format_round_trips() {
+        let formats = [
+            (
+                RawTeacherNameFormat::SurnameOnly,
+                TeacherNameFormat::SurnameOnly,
+                "TeacherNameFormat.SURNAME_ONLY",
+                "Nom",
+            ),
+            (
+                RawTeacherNameFormat::FirstnameOnly,
+                TeacherNameFormat::FirstnameOnly,
+                "TeacherNameFormat.FIRSTNAME_ONLY",
+                "Prénom",
+            ),
+            (
+                RawTeacherNameFormat::SurnameFirstname,
+                TeacherNameFormat::SurnameFirstname,
+                "TeacherNameFormat.SURNAME_FIRSTNAME",
+                "Nom Prénom",
+            ),
+            (
+                RawTeacherNameFormat::FirstnameSurname,
+                TeacherNameFormat::FirstnameSurname,
+                "TeacherNameFormat.FIRSTNAME_SURNAME",
+                "Prénom Nom",
+            ),
+            (
+                RawTeacherNameFormat::InitialSurname,
+                TeacherNameFormat::InitialSurname,
+                "TeacherNameFormat.INITIAL_SURNAME",
+                "P. Nom",
+            ),
+        ];
+
+        for (model, expected, repr, label) in formats {
+            let py_format = TeacherNameFormat::from_model(model);
+            assert!(py_format == expected);
+            assert_eq!(py_format.to_model(), model);
+            assert_eq!(py_format.__repr__(), repr);
+            assert_eq!(py_format.__str__(), label);
+        }
+    }
+
+    /// Every student name format converts to its own member and back, with
+    /// the expected `repr` and French `str` label.
+    #[test]
+    fn every_student_name_format_round_trips() {
+        let formats = [
+            (
+                RawStudentNameFormat::SurnameAndFirstname,
+                StudentNameFormat::SurnameAndFirstname,
+                "StudentNameFormat.SURNAME_AND_FIRSTNAME",
+                "Nom et prénom",
+            ),
+            (
+                RawStudentNameFormat::SurnameOnly,
+                StudentNameFormat::SurnameOnly,
+                "StudentNameFormat.SURNAME_ONLY",
+                "Nom uniquement",
+            ),
+            (
+                RawStudentNameFormat::FirstnameOnly,
+                StudentNameFormat::FirstnameOnly,
+                "StudentNameFormat.FIRSTNAME_ONLY",
+                "Prénom uniquement",
+            ),
+        ];
+
+        for (model, expected, repr, label) in formats {
+            let py_format = StudentNameFormat::from_model(model);
+            assert!(py_format == expected);
+            assert_eq!(py_format.to_model(), model);
+            assert_eq!(py_format.__repr__(), repr);
+            assert_eq!(py_format.__str__(), label);
+        }
+    }
 }
 
 /// Adds the leaf value classes to the module
@@ -1453,6 +1667,8 @@ pub fn register(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_class::<Color>()?;
     m.add_class::<Orientation>()?;
     m.add_class::<TextOrientation>()?;
+    m.add_class::<TeacherNameFormat>()?;
+    m.add_class::<StudentNameFormat>()?;
     m.add_class::<Filling>()?;
     m.add_class::<AutomaticGroups>()?;
     m.add_class::<PrefilledGroups>()?;

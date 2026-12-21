@@ -155,7 +155,7 @@ create_exception!(
     "The application would not replace the document it holds with this one."
 );
 
-/// Declares the sixteen per-family write errors, and the table that finds one
+/// Declares the seventeen per-family write errors, and the table that finds one
 ///
 /// The names on the left are `collomatique_ops::UpdateError`'s own variants,
 /// spelled as serde writes them — the walk reads one off the error and this is
@@ -208,11 +208,10 @@ family_errors! {
     Settings => SettingsError, "the settings";
     Balancing => BalancingError, "the balancing options";
     Colloscope => ColloscopeError, "the colloscope";
-    // One variant today, `InvalidSlotId`, and python never reaches it: a stale
-    // slot key in `slot_orientations` raises `StaleHandleError` first.
+    DisplayConfig => DisplayConfigError, "the display configuration";
     ExportConfig => ExportConfigError, "the export configuration";
     // Declared although `AnonymizeUpdateError` has no variants at all: the
-    // family is one of the sixteen the write surface mirrors, and a rename is
+    // family is one of the seventeen the write surface mirrors, and a rename is
     // invisible to every invariant, so nothing can refuse one.
     Anonymize => AnonymizeError, "the anonymization";
 }
@@ -237,7 +236,7 @@ pub(crate) fn refused(py: Python<'_>, error: &collomatique_ops::UpdateError) -> 
 /// The exception one walked-over error becomes
 ///
 /// Three levels, and each one may be the last: the walk keeps whatever it
-/// reached rather than insisting on the shape the sixteen families have today.
+/// reached rather than insisting on the shape the seventeen families have today.
 fn from_data(py: Python<'_>, message: String, data: &Bound<'_, PyAny>) -> PyErr {
     let mut class = None;
     let mut op = None;

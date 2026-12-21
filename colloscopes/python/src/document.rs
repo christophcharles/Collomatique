@@ -14,9 +14,9 @@ use collomatique_state_colloscopes::{Data, NewId, Op};
 use collomatique_storage::Caveat;
 
 use crate::collections::{
-    Assignments, Balancing, Colloscope, ExportConfig, GroupLists, IncompatViolation, Incompats,
-    Pairings, Periods, Settings, Slot, SlotPairings, Slots, Students, Subjects, Teachers, Week,
-    WeekPattern, WeekPatterns, Weeks,
+    Assignments, Balancing, Colloscope, DisplayConfig, ExportConfig, GroupLists, IncompatViolation,
+    Incompats, Pairings, Periods, Settings, Slot, SlotPairings, Slots, Students, Subjects,
+    Teachers, Week, WeekPattern, WeekPatterns, Weeks,
 };
 use crate::dialogs::FileRequest;
 use crate::errors::{
@@ -602,6 +602,16 @@ impl Document {
         Colloscope::new(slf)
     }
 
+    /// The visual display configuration of the colloscope
+    ///
+    /// Reached as `doc.display_config`: the shared color palette, forced
+    /// per-week background colors, and forced per-slot text orientations used
+    /// by both the colloscope grid and the XLSX export.
+    #[getter]
+    fn display_config(slf: Py<Self>) -> DisplayConfig {
+        DisplayConfig::new(slf)
+    }
+
     /// The presentation preferences of the xlsx export
     ///
     /// Reached as `doc.export_config`:
@@ -615,11 +625,7 @@ impl Document {
     /// section, four per-sheet sections, and the enabled flag that gates each
     /// of them — the flags sit beside the sections, not inside them, because a
     /// flag is the interface's memory of what was chosen before a section was
-    /// switched off. Everything reads as [Color] and [Orientation] values, the
-    /// whole tree is read-only, and nothing in it can go stale.
-    ///
-    /// [Color]: crate::values::Color
-    /// [Orientation]: crate::values::Orientation
+    /// switched off. Nothing in it can go stale.
     #[getter]
     fn export_config(slf: Py<Self>) -> ExportConfig {
         ExportConfig::new(slf)
@@ -1105,98 +1111,69 @@ impl Document {
     ///
     /// config = doc.export_config.to_data()
     /// config.per_group_list_enabled = False
-    /// doc.export_xlsx("colles.xlsx", config)
+    /// display = doc.display_config.to_data()
+    /// display.palette.stripes_color_enabled = False
+    /// doc.export_xlsx("colles.xlsx", config, display)
     /// ```
     ///
     /// The same workbook the application's own export produces, built by the
-    /// same writer: which sheets it holds, how they are coloured and how they
-    /// are laid out on the page all come from an export configuration. With no
-    /// `config`, the document's own is used — the one `doc.export_config`
-    /// reads and its mutators write. With one, that one is used *for this call
-    /// only*: nothing is stored, and the document is not written to at all, so
-    /// an export takes no undo slot.
-    ///
-    /// `config` is an `ExportConfigData`, the tree `doc.export_config.to_data()`
-    /// hands out, so the usual way to build one is to take that tree and change
-    /// what should differ. Its `colloscope_config.slot_orientations` is used
-    /// for this call too, in place of the document's forced orientations.
+    /// same writer: which sheets it holds, how names are formatted and how they
+    /// are laid out come from `config` (`ExportConfigData`), and colors,
+    /// per-week highlights and per-slot text orientations come from
+    /// `display_config` (`DisplayConfigData`). When either argument is `None`,
+    /// the document's own configuration is used. Any argument passed is used
+    /// *for this call only*: nothing is stored, and the document is not written
+    /// to at all, so an export takes no undo slot.
     ///
     /// This is not `save()`: it writes a spreadsheet for people to read, and
     /// nothing reads one back. A document is saved with `save()`.
     ///
     /// A path that cannot be written, and a workbook that cannot be built,
     /// both raise `ExportError`.
-    #[pyo3(signature = (path, config=None))]
+    #[pyo3(signature = (path, config=None, display_config=None))]
     fn export_xlsx(
         slf: Py<Self>,
         py: Python<'_>,
         path: PathBuf,
         config: Option<&Bound<'_, PyAny>>,
+        display_config: Option<&Bound<'_, PyAny>>,
     ) -> PyResult<()> {
         use crate::data::Value as _;
 
         // Extracted before the borrow below and never inside it: reading a
         // python object calls back into python, and doing that under the
         // document's borrow is how a nested borrow becomes a `PanicException`.
-        let given = match config {
+        let given_export = match config {
             Some(config) => Some(crate::data::ExportConfigData::from_py(&slf, config)?),
             None => None,
         };
-
-        // Copied out of the borrow, both of them: the write below runs with the
-        // GIL released, and it must not hold the document while another thread
-        // could be handed it. The forced text orientations of a given config
-        // go into the copy's parameters, where the writer reads them.
-        let (inner, raw_config) = {
-            let doc = slf.borrow(py);
-            let mut inner = doc.data().get_inner_data().clone();
-            let raw_config = match given {
-                Some((raw_config, orientations)) => {
-                    // Temporary Étape 3 bridge (removed in Étape 4 when Python
-                    // exposes `doc.display_config`): mirror palette, forced
-                    // orientations, and legacy `extra_colors` from the caller's
-                    // `ExportConfigData` onto the temporary `DisplayConfig` copy
-                    // so existing Python scripts and tests keep working.
-                    inner.display_config.palette =
-                        collomatique_state_colloscopes::display_config::DisplayPalette {
-                            background_color: raw_config.global.background_color,
-                            stripes_color_enabled: raw_config.global.stripes_color_enabled,
-                            stripes_color: raw_config.global.stripes_color,
-                            no_interrogation_color: raw_config
-                                .colloscope_config
-                                .no_interrogation_color,
-                            annotation_color_enabled: raw_config
-                                .colloscope_config
-                                .annotation_color_enabled,
-                            annotation_color: raw_config.colloscope_config.annotation_color,
-                            incompat_violation_color_enabled: raw_config
-                                .colloscope_config
-                                .incompat_violation_color_enabled,
-                            incompat_violation_color: raw_config
-                                .colloscope_config
-                                .incompat_violation_color,
-                        };
-                    inner.display_config.slot_orientations = orientations.into_iter().collect();
-                    inner.display_config.week_colors = inner
-                        .params
-                        .walk_weeks()
-                        .filter_map(|(_period_id, week_id, week)| {
-                            let annotation = week.annotation.as_ref()?;
-                            let &color = raw_config
-                                .colloscope_config
-                                .extra_colors
-                                .get(annotation.as_str())?;
-                            Some((week_id, color))
-                        })
-                        .collect();
-                    raw_config
-                }
-                None => inner.export_config.clone(),
-            };
-            (inner, raw_config)
+        let given_display = match display_config {
+            Some(display_config) => Some(crate::data::DisplayConfigData::from_py(
+                &slf,
+                display_config,
+            )?),
+            None => None,
         };
 
-        let xlsx_config = collomatique_xlsx::Config::from((&inner.display_config, &raw_config));
+        // Copied out of the borrow: the write below runs with the GIL released,
+        // and it must not hold the document while another thread could be
+        // handed it.
+        let (inner, raw_export) = {
+            let doc = slf.borrow(py);
+            let mut inner = doc.data().get_inner_data().clone();
+            if let Some(contents) = given_display {
+                inner.display_config =
+                    collomatique_state_colloscopes::display_config::DisplayConfig {
+                        palette: contents.palette,
+                        week_colors: contents.week_colors.into_iter().collect(),
+                        slot_orientations: contents.slot_orientations.into_iter().collect(),
+                    };
+            }
+            let raw_export = given_export.unwrap_or_else(|| inner.export_config.clone());
+            (inner, raw_export)
+        };
+
+        let xlsx_config = collomatique_xlsx::Config::from((&inner.display_config, &raw_export));
 
         // Released for the duration: building a workbook out of a whole
         // colloscope and writing it is long enough to be worth not blocking

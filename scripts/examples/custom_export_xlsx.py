@@ -9,10 +9,11 @@ in one call; this script exists so that you can change it.
 
 The places worth changing:
 
-  * `main()` reads the document's settings into `config` and hands them on.
-    Override a field there — `config.colloscope_config.sheet_name`,
-    `config.per_group_list_enabled` — and this script writes a different
-    workbook without touching the document.
+  * `main()` reads the document's settings into `config` and `display_config`
+    and hands them on. Override a field there —
+    `config.colloscope_config.sheet_name`, `config.per_group_list_enabled`,
+    `display_config.palette.stripes_color_enabled` — and this script writes a
+    different workbook without touching the document.
   * `write_xlsx` decides which sheets are written, and in what order.
   * the three `build_*_sheet` functions are one sheet each; the `fmt_*`
     helpers above them are every colour and border they use.
@@ -63,6 +64,39 @@ def format_slot_start(slot):
     """Render a slot's day and time the way the application does."""
     return "{} {}".format(WEEKDAY_NAMES[slot.weekday],
                           slot.start_time.strftime("%Hh%M"))
+
+
+def format_teacher_name(teacher, name_format):
+    """Format a teacher's name according to the configured export format."""
+    surname = teacher.surname.strip()
+    firstname = teacher.firstname.strip()
+    if name_format == clm.TeacherNameFormat.SURNAME_ONLY:
+        return surname
+    if name_format == clm.TeacherNameFormat.FIRSTNAME_ONLY:
+        return firstname
+    if name_format == clm.TeacherNameFormat.SURNAME_FIRSTNAME:
+        if surname and firstname:
+            return "{} {}".format(surname, firstname)
+        return surname or firstname
+    if name_format == clm.TeacherNameFormat.FIRSTNAME_SURNAME:
+        if firstname and surname:
+            return "{} {}".format(firstname, surname)
+        return firstname or surname
+    if name_format == clm.TeacherNameFormat.INITIAL_SURNAME:
+        if firstname:
+            initial = firstname[0].upper()
+            if surname:
+                return "{}. {}".format(initial, surname)
+            return "{}.".format(initial)
+        return surname
+    return surname
+
+
+def student_sort_key(student, name_format):
+    """Sort key matching the built-in XLSX export for the chosen student name format."""
+    if name_format == clm.StudentNameFormat.FIRSTNAME_ONLY:
+        return (student.firstname, student.surname)
+    return (student.surname, student.firstname)
 
 
 # ----------------------------------------------------- colours and formats
@@ -174,6 +208,8 @@ def fmt_empty_row(formats, left, right, background):
 class GlobalSettings:
     background_color: str
     stripes_color: str
+    teacher_name_format: object
+    student_name_format: object
 
 
 @dataclasses.dataclass
@@ -183,12 +219,13 @@ class ColloscopeSettings:
     teacher_email: str | None
     teacher_tel: str | None
     orientation: object
+    display_periods: bool
     display_week_dates: bool
     display_annotations: bool
     no_interrogation_color: str
     annotation_color: str | None
     incompat_violation_color: str | None
-    extra_colors: dict
+    week_colors: dict               # WeekId -> hex colour, forced only
     slot_orientations: dict         # SlotId -> TextOrientation, forced only
 
 
@@ -223,7 +260,8 @@ def optional(enabled, value):
     return value if enabled else None
 
 
-def colloscope_settings(config):
+def colloscope_settings(config, display_config):
+    palette = display_config.palette
     return ColloscopeSettings(
         sheet_name=config.sheet_name,
         extra_info_column_name=optional(config.extra_info_column_enabled,
@@ -232,21 +270,23 @@ def colloscope_settings(config):
                                config.teacher_email),
         teacher_tel=optional(config.teacher_tel_enabled, config.teacher_tel),
         orientation=config.orientation,
+        display_periods=config.display_periods,
         display_week_dates=config.display_week_dates,
         display_annotations=config.display_annotations,
-        no_interrogation_color=color_hex(config.no_interrogation_color),
+        no_interrogation_color=color_hex(palette.no_interrogation_color),
         annotation_color=optional(
-            config.annotation_color_enabled,
-            color_hex(config.annotation_color)),
+            palette.annotation_color_enabled,
+            color_hex(palette.annotation_color)),
         incompat_violation_color=optional(
-            config.incompat_violation_color_enabled,
-            color_hex(config.incompat_violation_color)),
-        extra_colors={text: color_hex(color)
-                      for text, color in config.extra_colors.items()},
+            palette.incompat_violation_color_enabled,
+            color_hex(palette.incompat_violation_color)),
         # The keys may be handles or ids; the builder looks them up by id.
+        week_colors={
+            (week.id if isinstance(week, clm.Week) else week): color_hex(color)
+            for week, color in display_config.week_colors.items()},
         slot_orientations={
             (slot.id if isinstance(slot, clm.Slot) else slot): orientation
-            for slot, orientation in config.slot_orientations.items()},
+            for slot, orientation in display_config.slot_orientations.items()},
     )
 
 
@@ -268,21 +308,24 @@ def group_list_settings(config):
     )
 
 
-def resolve(config):
-    """The document's export settings, with the disabled halves cut away."""
+def resolve(config, display_config):
+    """The document's export and display settings, with disabled halves cut away."""
     global_config = config.global_config
-    background = color_hex(global_config.background_color)
+    palette = display_config.palette
+    background = color_hex(palette.background_color)
 
     return Settings(
         globals=GlobalSettings(
             background_color=background,
             # Stripes that are switched off are stripes painted in the colour
             # the sheet already is: they simply disappear.
-            stripes_color=(color_hex(global_config.stripes_color)
-                           if global_config.stripes_color_enabled
+            stripes_color=(color_hex(palette.stripes_color)
+                           if palette.stripes_color_enabled
                            else background),
+            teacher_name_format=global_config.teacher_name_format,
+            student_name_format=global_config.student_name_format,
         ),
-        colloscope=(colloscope_settings(config.colloscope_config)
+        colloscope=(colloscope_settings(config.colloscope_config, display_config)
                     if config.colloscope_enabled else None),
         all_groups=(student_groups_settings(config.all_groups_config)
                     if config.all_groups_enabled else None),
@@ -551,19 +594,17 @@ def period_layout(doc, first_col):
 def week_background(settings, week, default_background):
     """The colour a week's column is painted, in the export's own order.
 
-    1. an annotation that names one of the extra colours wins outright;
+    1. an explicit per-week colour (`display_config.week_colors`) wins outright;
     2. then a week that holds no interrogation at all;
     3. then any annotation, when the annotation colour is on;
     4. otherwise whatever the row was already painted.
     """
-    annotation = week.annotation
-    if annotation is not None:
-        extra = settings.extra_colors.get(annotation)
-        if extra is not None:
-            return extra
+    forced = settings.week_colors.get(week.id)
+    if forced is not None:
+        return forced
     if not week.interrogations:
         return settings.no_interrogation_color
-    if annotation is not None and settings.annotation_color is not None:
+    if week.annotation is not None and settings.annotation_color is not None:
         return settings.annotation_color
     return default_background
 
@@ -579,17 +620,21 @@ def build_colloscope_sheet(worksheet, formats, doc, global_settings, settings):
 
     first_week = doc.periods.first_week
     show_week_dates = settings.display_week_dates and first_week is not None
-    header_row_offset = 1 if show_week_dates else 0
 
-    # -- Row 0: one title per period, over its weeks --
-    for entry in layout:
-        label = generate_period_title(first_week, entry.period_index,
-                                      entry.first_week_num, len(entry.weeks))
-        write_or_merge(worksheet, 0, entry.col_start,
-                       0, entry.col_start + len(entry.weeks) - 1,
-                       label, fmt_header(formats, background))
+    next_row = 0
 
-    # -- Row 1, when asked for: each week's date range, written sideways --
+    # -- Optional period labels row --
+    if settings.display_periods:
+        for entry in layout:
+            label = generate_period_title(first_week, entry.period_index,
+                                          entry.first_week_num,
+                                          len(entry.weeks))
+            write_or_merge(worksheet, next_row, entry.col_start,
+                           next_row, entry.col_start + len(entry.weeks) - 1,
+                           label, fmt_header(formats, background))
+        next_row += 1
+
+    # -- Optional week date ranges row, written sideways --
     if show_week_dates:
         for entry in layout:
             for index, week in enumerate(entry.weeks):
@@ -597,11 +642,13 @@ def build_colloscope_sheet(worksheet, formats, doc, global_settings, settings):
                 fmt = fmt_week_dates(formats, left, right,
                                      week_background(settings, week,
                                                      background))
-                worksheet.write(1, entry.col_start + index,
+                worksheet.write(next_row, entry.col_start + index,
                                 generate_week_dates_title(week.monday), fmt)
+        next_row += 1
 
     # -- The heading row: the fixed columns, then S1, S2, … --
-    header_row = 1 + header_row_offset
+    header_row = next_row
+    next_row += 1
     header_fmt = fmt_header(formats, background)
     worksheet.write(header_row, cols.subject, "Matière", header_fmt)
     worksheet.write(header_row, cols.teacher, "Colleur", header_fmt)
@@ -628,7 +675,7 @@ def build_colloscope_sheet(worksheet, formats, doc, global_settings, settings):
             week_number += 1
 
     # -- The body --
-    row = 2 + header_row_offset
+    row = next_row
     first_subject = True
     stripe_index = 0
 
@@ -665,7 +712,12 @@ def build_colloscope_sheet(worksheet, formats, doc, global_settings, settings):
             vertical = (text_orientation(settings, slot)
                         == clm.TextOrientation.VERTICAL)
 
-            worksheet.write(row, cols.teacher, teacher.surname, data_fmt)
+            worksheet.write(
+                row,
+                cols.teacher,
+                format_teacher_name(teacher, global_settings.teacher_name_format),
+                data_fmt,
+            )
             if cols.email is not None:
                 write_mailto(worksheet, row, cols.email, teacher.email,
                              data_fmt)
@@ -760,12 +812,22 @@ def build_per_student_groups_sheet(worksheet, formats, doc, global_settings,
     """One row per student, one column per group list."""
     background = global_settings.background_color
     stripe = global_settings.stripes_color
+    name_format = global_settings.student_name_format
 
-    # The two name columns read as one band: medium outside, thin between.
     header_fmt = fmt_header(formats, background)
-    worksheet.write(0, 0, "Nom", fmt_header_cell(formats, 2, 1, background))
-    worksheet.write(0, 1, "Prénom", fmt_header_cell(formats, 1, 2, background))
-    col = 2
+    if name_format == clm.StudentNameFormat.SURNAME_AND_FIRSTNAME:
+        # The two name columns read as one band: medium outside, thin between.
+        worksheet.write(0, 0, "Nom", fmt_header_cell(formats, 2, 1, background))
+        worksheet.write(0, 1, "Prénom",
+                        fmt_header_cell(formats, 1, 2, background))
+        col = 2
+    elif name_format == clm.StudentNameFormat.SURNAME_ONLY:
+        worksheet.write(0, 0, "Nom", header_fmt)
+        col = 1
+    else:
+        worksheet.write(0, 0, "Prénom", header_fmt)
+        col = 1
+
     if show_emails:
         worksheet.write(0, col, "Courriel", header_fmt)
         col += 1
@@ -779,22 +841,32 @@ def build_per_student_groups_sheet(worksheet, formats, doc, global_settings,
         worksheet.write(0, first_list_col + index, group_list.name,
                         fmt_header_cell(formats, left, right, background))
 
-    students = sorted(doc.students,
-                      key=lambda student: (student.surname, student.firstname))
+    students = sorted(
+        doc.students,
+        key=lambda student: student_sort_key(student, name_format),
+    )
 
     for row_index, student in enumerate(students):
         row = row_index + 1
         top, bottom = vertical_borders(row_index, len(students))
         row_background = stripe if row_index % 2 == 0 else background
-
-        worksheet.write(row, 0, student.surname,
-                        fmt_data_cell(formats, top, bottom, 2, 1,
-                                      row_background))
-        worksheet.write(row, 1, student.firstname,
-                        fmt_data_cell(formats, top, bottom, 1, 2,
-                                      row_background))
         contact_fmt = fmt_data_cell(formats, top, bottom, 2, 2, row_background)
-        col = 2
+
+        if name_format == clm.StudentNameFormat.SURNAME_AND_FIRSTNAME:
+            worksheet.write(row, 0, student.surname,
+                            fmt_data_cell(formats, top, bottom, 2, 1,
+                                          row_background))
+            worksheet.write(row, 1, student.firstname,
+                            fmt_data_cell(formats, top, bottom, 1, 2,
+                                          row_background))
+            col = 2
+        elif name_format == clm.StudentNameFormat.SURNAME_ONLY:
+            worksheet.write(row, 0, student.surname, contact_fmt)
+            col = 1
+        else:
+            worksheet.write(row, 0, student.firstname, contact_fmt)
+            col = 1
+
         if show_emails:
             write_mailto(worksheet, row, col, student.email, contact_fmt)
             col += 1
@@ -811,9 +883,17 @@ def build_per_student_groups_sheet(worksheet, formats, doc, global_settings,
                     else get_group_name(group_list.group_names, group_number))
             worksheet.write(row, first_list_col + index, text, fmt)
 
-    worksheet.set_column(0, 0, 16)
-    worksheet.set_column(1, 1, 14)
-    col = 2
+    if name_format == clm.StudentNameFormat.SURNAME_AND_FIRSTNAME:
+        worksheet.set_column(0, 0, 16)
+        worksheet.set_column(1, 1, 14)
+        col = 2
+    elif name_format == clm.StudentNameFormat.SURNAME_ONLY:
+        worksheet.set_column(0, 0, 16)
+        col = 1
+    else:
+        worksheet.set_column(0, 0, 14)
+        col = 1
+
     if show_emails:
         worksheet.set_column(col, col, 24)
         col += 1
@@ -829,6 +909,7 @@ def build_per_group_list_sheet(worksheet, formats, doc, global_settings,
     """One group list: its groups, and who is in each."""
     background = global_settings.background_color
     stripe = global_settings.stripes_color
+    name_format = global_settings.student_name_format
     show_emails = settings.show_emails
     show_tel = settings.show_tel
 
@@ -844,9 +925,14 @@ def build_per_group_list_sheet(worksheet, formats, doc, global_settings,
         for student in group:
             groups.setdefault(group_number, []).append(student)
     for members in groups.values():
-        members.sort(key=lambda student: (student.surname, student.firstname))
+        members.sort(key=lambda student: student_sort_key(student, name_format))
 
-    headings = ["Groupe", "Nom", "Prénom"]
+    if name_format == clm.StudentNameFormat.SURNAME_AND_FIRSTNAME:
+        headings = ["Groupe", "Nom", "Prénom"]
+    elif name_format == clm.StudentNameFormat.SURNAME_ONLY:
+        headings = ["Groupe", "Nom"]
+    else:
+        headings = ["Groupe", "Prénom"]
     if show_emails:
         headings.append("Courriel")
     if show_tel:
@@ -856,9 +942,9 @@ def build_per_group_list_sheet(worksheet, formats, doc, global_settings,
     write_or_merge(worksheet, 0, 0, 0, len(headings) - 1, group_list.name,
                    header_fmt)
     for col, name in enumerate(headings):
-        if col == 1:
+        if name_format == clm.StudentNameFormat.SURNAME_AND_FIRSTNAME and col == 1:
             fmt = fmt_header_cell(formats, 2, 1, background)
-        elif col == 2:
+        elif name_format == clm.StudentNameFormat.SURNAME_AND_FIRSTNAME and col == 2:
             fmt = fmt_header_cell(formats, 1, 2, background)
         else:
             fmt = header_fmt
@@ -877,15 +963,23 @@ def build_per_group_list_sheet(worksheet, formats, doc, global_settings,
         for member_index, student in enumerate(members):
             # Medium at the edges of a group, thin between its students.
             top, bottom = vertical_borders(member_index, len(members))
-            worksheet.write(row, 1, student.surname,
-                            fmt_data_cell(formats, top, bottom, 2, 1,
-                                          row_background))
-            worksheet.write(row, 2, student.firstname,
-                            fmt_data_cell(formats, top, bottom, 1, 2,
-                                          row_background))
             contact_fmt = fmt_data_cell(formats, top, bottom, 2, 2,
                                         row_background)
-            col = 3
+            if name_format == clm.StudentNameFormat.SURNAME_AND_FIRSTNAME:
+                worksheet.write(row, 1, student.surname,
+                                fmt_data_cell(formats, top, bottom, 2, 1,
+                                              row_background))
+                worksheet.write(row, 2, student.firstname,
+                                fmt_data_cell(formats, top, bottom, 1, 2,
+                                              row_background))
+                col = 3
+            elif name_format == clm.StudentNameFormat.SURNAME_ONLY:
+                worksheet.write(row, 1, student.surname, contact_fmt)
+                col = 2
+            else:
+                worksheet.write(row, 1, student.firstname, contact_fmt)
+                col = 2
+
             if show_emails:
                 write_mailto(worksheet, row, col, student.email, contact_fmt)
                 col += 1
@@ -895,9 +989,17 @@ def build_per_group_list_sheet(worksheet, formats, doc, global_settings,
             row += 1
 
     worksheet.set_column(0, 0, 14)
-    worksheet.set_column(1, 1, 16)
-    worksheet.set_column(2, 2, 14)
-    col = 3
+    if name_format == clm.StudentNameFormat.SURNAME_AND_FIRSTNAME:
+        worksheet.set_column(1, 1, 16)
+        worksheet.set_column(2, 2, 14)
+        col = 3
+    elif name_format == clm.StudentNameFormat.SURNAME_ONLY:
+        worksheet.set_column(1, 1, 16)
+        col = 2
+    else:
+        worksheet.set_column(1, 1, 14)
+        col = 2
+
     if show_emails:
         worksheet.set_column(col, col, 24)
         col += 1
@@ -944,9 +1046,11 @@ def add_student_groups_sheet(workbook, formats, doc, global_settings, settings,
                      auto_orientation(settings.orientation, len(group_lists)))
 
 
-def write_xlsx(doc, path, config):
+def write_xlsx(doc, path, config, display_config=None):
     """Writes the whole workbook the settings describe."""
-    settings = resolve(config)
+    if display_config is None:
+        display_config = doc.display_config.to_data()
+    settings = resolve(config, display_config)
     workbook = xlsxwriter.Workbook(str(path))
     formats = Formats(workbook)
 
@@ -990,11 +1094,12 @@ def write_xlsx(doc, path, config):
 def main():
     doc = clm.default_document(sys.argv[1] if len(sys.argv) > 1 else None)
 
-    # The document's own export settings — the ones the export panel writes,
-    # and the ones `doc.export_xlsx(path)` would use. Nothing here writes them
-    # back: change a field and this run writes a different workbook, the
-    # document keeps what it had.
+    # The document's own export and display settings — the ones the export
+    # and colloscope panels write, and the ones `doc.export_xlsx(path)` would
+    # use. Nothing here writes them back: change a field and this run writes a
+    # different workbook, the document keeps what it had.
     config = doc.export_config.to_data()
+    display_config = doc.display_config.to_data()
 
     path = clm.dialogs.save_file(
         title="Exporter en XLSX",
@@ -1006,7 +1111,7 @@ def main():
 
     # Nothing here writes to the document, so there is no transaction and no
     # save: this reads a colloscope and builds a workbook of its own.
-    write_xlsx(doc, path, config)
+    write_xlsx(doc, path, config, display_config)
     print("Export XLSX terminé : {}".format(path))
 
 

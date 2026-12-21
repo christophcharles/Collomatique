@@ -22,20 +22,26 @@ use pyo3::types::{PyDict, PyFrozenSet, PyList, PySet, PyTuple};
 use collomatique_constraints_colloscopes::{
     GroupListRecompute, GroupListSolveData, PeriodSolveData, SolveConfig,
 };
-use collomatique_ops::ColloscopeContents;
+use collomatique_ops::{ColloscopeContents, DisplayConfigContents};
 use collomatique_state::{OrderedTable, Table};
+use collomatique_state_colloscopes::display_config::{
+    Color as RawColor, DisplayConfig as RawDisplayConfig, DisplayPalette as RawDisplayPalette,
+};
 use collomatique_state_colloscopes::export_config::{
-    ColloscopeConfig as RawColloscopeConfig, Color as RawColor, ExportConfig as RawExportConfig,
+    ColloscopeConfig as RawColloscopeConfig, ExportConfig as RawExportConfig,
     GlobalConfig as RawGlobalConfig, PageOrientation, PerGroupListConfig as RawPerGroupListConfig,
-    PerStudentGroupsConfig as RawPerStudentGroupsConfig,
+    PerStudentGroupsConfig as RawPerStudentGroupsConfig, StudentNameFormat as RawStudentNameFormat,
+    TeacherNameFormat as RawTeacherNameFormat,
 };
 use collomatique_state_colloscopes::{
     InnerData, NonEmptyRangeInclusive, PersonWithContact, SubjectInterrogationParameters,
-    SubjectPeriodicity, assignments, balancing, colloscope_params, colloscopes,
-    export_orientations, group_lists, incompats, pairings, periods, settings, slot_pairings, slots,
-    students, subjects, teachers, week_patterns, weeks,
+    SubjectPeriodicity, assignments, balancing, colloscope_params, colloscopes, group_lists,
+    incompats, pairings, periods, settings, slot_pairings, slots, students, subjects, teachers,
+    week_patterns, weeks,
 };
-use collomatique_state_colloscopes::{SlotId as RawSlotId, TextOrientation as RawTextOrientation};
+use collomatique_state_colloscopes::{
+    SlotId as RawSlotId, TextOrientation as RawTextOrientation, WeekId as RawWeekId,
+};
 use collomatique_strategies::{
     ConductorStrategy as RawConductorStrategy, DefaultConfig as RawDefaultConfig,
     FuzzyConfig as RawFuzzyConfig, IncrementalConfig as RawIncrementalConfig,
@@ -692,39 +698,40 @@ fn optional_orientation(
     Ok(Some(orientation.to_model()))
 }
 
-/// A field holding the extra cell colors, by the label that names them
-///
-/// Anything mapping-like is accepted — a dict, whatever has an `items()` —
-/// and every pair must be a name and a [values::Color]. The leaf was born
-/// whole, so nothing else can be refused here.
-fn color_map(
+/// A field holding a [values::TeacherNameFormat]
+fn teacher_name_format(
     site: Site<'_>,
     name: &str,
     obj: &Bound<'_, PyAny>,
-) -> PyResult<BTreeMap<String, RawColor>> {
+) -> PyResult<RawTeacherNameFormat> {
     let value = field(site, name, obj)?;
-    let items = value.call_method0("items").map_err(|_| {
+    let format: values::TeacherNameFormat = value.extract().map_err(|_| {
         PyTypeError::new_err(format!(
-            "{} is a mapping of names to colors, and {} is not one",
+            "{} is a TeacherNameFormat, and {} is not one",
             site.field(name),
             shown(&value, "that value"),
         ))
     })?;
 
-    let mut colors = BTreeMap::new();
-    for item in items.try_iter()? {
-        let item = item?;
-        let (label, color): (String, values::Color) = item.extract().map_err(|_| {
-            PyTypeError::new_err(format!(
-                "{} holds pairs of a name and a Color, and {} is not one",
-                site.field(name),
-                shown(&item, "that pair"),
-            ))
-        })?;
-        colors.insert(label, color.to_model());
-    }
+    Ok(format.to_model())
+}
 
-    Ok(colors)
+/// A field holding a [values::StudentNameFormat]
+fn student_name_format(
+    site: Site<'_>,
+    name: &str,
+    obj: &Bound<'_, PyAny>,
+) -> PyResult<RawStudentNameFormat> {
+    let value = field(site, name, obj)?;
+    let format: values::StudentNameFormat = value.extract().map_err(|_| {
+        PyTypeError::new_err(format!(
+            "{} is a StudentNameFormat, and {} is not one",
+            site.field(name),
+            shown(&value, "that value"),
+        ))
+    })?;
+
+    Ok(format.to_model())
 }
 
 /// A field naming one entity
@@ -1907,65 +1914,95 @@ impl Value for BalancingData {
     }
 }
 
-/// The settings shared by every sheet of the export, read at the site the
-/// script wrote them
-///
-/// Split out of [ExportGlobalConfigData::from_py] because an `ExportConfigData`
-/// holds one of these and reads it at a site of its own: what a script wrote
-/// there is an `ExportConfigData`, so that is the class a refusal names — « an
-/// ExportConfigData's global_config.background_color ».
-fn global_config(site: Site<'_>, obj: &Bound<'_, PyAny>) -> PyResult<RawGlobalConfig> {
-    Ok(RawGlobalConfig {
+/// The shared color palette, read at the site the script wrote it
+fn display_palette(site: Site<'_>, obj: &Bound<'_, PyAny>) -> PyResult<RawDisplayPalette> {
+    Ok(RawDisplayPalette {
         background_color: color(site, "background_color", obj)?,
         stripes_color_enabled: flag(site, "stripes_color_enabled", obj)?,
         stripes_color: color(site, "stripes_color", obj)?,
-        teacher_name_format: Default::default(),
-        student_name_format: Default::default(),
+        no_interrogation_color: color(site, "no_interrogation_color", obj)?,
+        annotation_color_enabled: flag(site, "annotation_color_enabled", obj)?,
+        annotation_color: color(site, "annotation_color", obj)?,
+        incompat_violation_color_enabled: flag(site, "incompat_violation_color_enabled", obj)?,
+        incompat_violation_color: color(site, "incompat_violation_color", obj)?,
     })
 }
 
-/// The settings shared by every sheet of the export
-///
-/// One of the five export configuration classes, and one of the
-/// two of them that no entity lies behind at all: the whole configuration is
-/// pure value data, so nothing here resolves against the document, and the
-/// extraction cannot go stale — the views' `to_data()` is the only source of
-/// one of these.
-pub struct ExportGlobalConfigData;
+/// The color palette shared by the colloscope grid and the XLSX export
+pub struct DisplayPaletteData;
 
-impl Value for ExportGlobalConfigData {
-    type Model = RawGlobalConfig;
+impl Value for DisplayPaletteData {
+    type Model = RawDisplayPalette;
 
-    const CLASS: &'static str = "ExportGlobalConfigData";
+    const CLASS: &'static str = "DisplayPaletteData";
 
-    /// Names no entity, so the document goes unused here — the one asymmetry
-    /// accepted here, since two shapes for one boundary would be worse than
-    /// one shape carrying an argument it sometimes ignores.
-    fn from_py(_doc: &Py<Document>, obj: &Bound<'_, PyAny>) -> PyResult<RawGlobalConfig> {
-        global_config(Site::whole(Self::CLASS), obj)
+    fn from_py(_doc: &Py<Document>, obj: &Bound<'_, PyAny>) -> PyResult<RawDisplayPalette> {
+        display_palette(Site::whole(Self::CLASS), obj)
     }
 
-    fn to_py<'py>(py: Python<'py>, config: &RawGlobalConfig) -> PyResult<Bound<'py, PyAny>> {
+    fn to_py<'py>(py: Python<'py>, palette: &RawDisplayPalette) -> PyResult<Bound<'py, PyAny>> {
         let kwargs = PyDict::new(py);
         kwargs.set_item(
             "background_color",
-            values::Color::from_model(&config.background_color),
+            values::Color::from_model(&palette.background_color),
         )?;
-        kwargs.set_item("stripes_color_enabled", config.stripes_color_enabled)?;
+        kwargs.set_item("stripes_color_enabled", palette.stripes_color_enabled)?;
         kwargs.set_item(
             "stripes_color",
-            values::Color::from_model(&config.stripes_color),
+            values::Color::from_model(&palette.stripes_color),
+        )?;
+        kwargs.set_item(
+            "no_interrogation_color",
+            values::Color::from_model(&palette.no_interrogation_color),
+        )?;
+        kwargs.set_item("annotation_color_enabled", palette.annotation_color_enabled)?;
+        kwargs.set_item(
+            "annotation_color",
+            values::Color::from_model(&palette.annotation_color),
+        )?;
+        kwargs.set_item(
+            "incompat_violation_color_enabled",
+            palette.incompat_violation_color_enabled,
+        )?;
+        kwargs.set_item(
+            "incompat_violation_color",
+            values::Color::from_model(&palette.incompat_violation_color),
         )?;
 
         class(py, Self::CLASS)?.call((), Some(&kwargs))
     }
 }
 
-/// The forced text orientations of the colloscope sheet, by slot
-///
-/// Not a field of the model's configuration: the document holds them in
-/// `params.export_orientations`, and the values carry them beside the
-/// configuration, the way the op does.
+/// The forced per-week background colors, keyed by week
+pub type WeekColors = BTreeMap<RawWeekId, RawColor>;
+
+/// A field holding the forced per-week background colors, keyed by week
+fn week_colors(doc: &Py<Document>, site: Site<'_>, obj: &Bound<'_, PyAny>) -> PyResult<WeekColors> {
+    let name = "week_colors";
+    let entries = entity_dict_with::<Week, _>(doc, site, name, obj, |entry| {
+        let color: values::Color = entry.extract().map_err(|_| {
+            PyTypeError::new_err(format!(
+                "{} holds Color values, and {} is not one",
+                site.field(name),
+                shown(entry, "that value"),
+            ))
+        })?;
+        Ok(color.to_model())
+    })?;
+
+    Ok(entries.into_iter().collect())
+}
+
+/// The python dict of forced per-week background colors, keyed by week id
+fn week_colors_to_py<'py>(py: Python<'py>, colors: &WeekColors) -> PyResult<Bound<'py, PyDict>> {
+    let dict = PyDict::new(py);
+    for (week_id, color) in colors {
+        dict.set_item(WeekId::wrap(*week_id), values::Color::from_model(color))?;
+    }
+    Ok(dict)
+}
+
+/// The forced text orientations of the colloscope, by slot
 pub type SlotOrientations = BTreeMap<RawSlotId, RawTextOrientation>;
 
 /// A field holding the forced text orientations, keyed by slot
@@ -1992,17 +2029,6 @@ fn slot_orientations(
     Ok(entries.into_iter().collect())
 }
 
-/// The forced text orientations a document holds, copied out of its table
-pub(crate) fn forced_orientations(
-    orientations: &export_orientations::ExportOrientations,
-) -> SlotOrientations {
-    orientations
-        .slots
-        .iter()
-        .map(|(slot_id, orientation)| (slot_id, *orientation))
-        .collect()
-}
-
 /// The python dict of forced text orientations, keyed by slot id
 fn slot_orientations_to_py<'py>(
     py: Python<'py>,
@@ -2018,18 +2044,98 @@ fn slot_orientations_to_py<'py>(
     Ok(dict)
 }
 
+/// The whole visual display configuration — palette, forced week colors, and
+/// forced slot orientations
+pub struct DisplayConfigData;
+
+impl Value for DisplayConfigData {
+    type Model = DisplayConfigContents;
+
+    const CLASS: &'static str = "DisplayConfigData";
+
+    fn from_py(doc: &Py<Document>, obj: &Bound<'_, PyAny>) -> PyResult<DisplayConfigContents> {
+        let site = Site::whole(Self::CLASS);
+        let palette_obj = field(site, "palette", obj)?;
+
+        Ok(DisplayConfigContents {
+            palette: display_palette(site.inside("palette"), &palette_obj)?,
+            week_colors: week_colors(doc, site, obj)?,
+            slot_orientations: slot_orientations(doc, site, obj)?,
+        })
+    }
+
+    fn to_py<'py>(
+        py: Python<'py>,
+        contents: &DisplayConfigContents,
+    ) -> PyResult<Bound<'py, PyAny>> {
+        let kwargs = PyDict::new(py);
+        kwargs.set_item("palette", DisplayPaletteData::to_py(py, &contents.palette)?)?;
+        kwargs.set_item("week_colors", week_colors_to_py(py, &contents.week_colors)?)?;
+        kwargs.set_item(
+            "slot_orientations",
+            slot_orientations_to_py(py, &contents.slot_orientations)?,
+        )?;
+
+        class(py, Self::CLASS)?.call((), Some(&kwargs))
+    }
+}
+
+/// The settings shared by every sheet of the export, read at the site the
+/// script wrote them
+///
+/// Split out of [ExportGlobalConfigData::from_py] because an `ExportConfigData`
+/// holds one of these and reads it at a site of its own: what a script wrote
+/// there is an `ExportConfigData`, so that is the class a refusal names — « an
+/// ExportConfigData's global_config.teacher_name_format ».
+fn global_config(site: Site<'_>, obj: &Bound<'_, PyAny>) -> PyResult<RawGlobalConfig> {
+    Ok(RawGlobalConfig {
+        teacher_name_format: teacher_name_format(site, "teacher_name_format", obj)?,
+        student_name_format: student_name_format(site, "student_name_format", obj)?,
+        ..Default::default()
+    })
+}
+
+/// The settings shared by every sheet of the export
+///
+/// Pure value data: nothing here resolves against the document, and the
+/// extraction cannot go stale.
+pub struct ExportGlobalConfigData;
+
+impl Value for ExportGlobalConfigData {
+    type Model = RawGlobalConfig;
+
+    const CLASS: &'static str = "ExportGlobalConfigData";
+
+    /// Names no entity, so the document goes unused here — the one asymmetry
+    /// accepted here, since two shapes for one boundary would be worse than
+    /// one shape carrying an argument it sometimes ignores.
+    fn from_py(_doc: &Py<Document>, obj: &Bound<'_, PyAny>) -> PyResult<RawGlobalConfig> {
+        global_config(Site::whole(Self::CLASS), obj)
+    }
+
+    fn to_py<'py>(py: Python<'py>, config: &RawGlobalConfig) -> PyResult<Bound<'py, PyAny>> {
+        let kwargs = PyDict::new(py);
+        kwargs.set_item(
+            "teacher_name_format",
+            values::TeacherNameFormat::from_model(config.teacher_name_format),
+        )?;
+        kwargs.set_item(
+            "student_name_format",
+            values::StudentNameFormat::from_model(config.student_name_format),
+        )?;
+
+        class(py, Self::CLASS)?.call((), Some(&kwargs))
+    }
+}
+
 /// The settings of the colloscope sheet, read at the site the script wrote
 /// them
 ///
 /// Split out of [ExportColloscopeConfigData::from_py] for the same reason
 /// [global_config] is: an `ExportConfigData` holds one of these and reads it
 /// at a site of its own.
-fn colloscope_config(
-    doc: &Py<Document>,
-    site: Site<'_>,
-    obj: &Bound<'_, PyAny>,
-) -> PyResult<(RawColloscopeConfig, SlotOrientations)> {
-    let config = RawColloscopeConfig {
+fn colloscope_config(site: Site<'_>, obj: &Bound<'_, PyAny>) -> PyResult<RawColloscopeConfig> {
+    Ok(RawColloscopeConfig {
         sheet_name: plain_text(site, "sheet_name", obj)?,
         extra_info_column_enabled: flag(site, "extra_info_column_enabled", obj)?,
         extra_info_column_name: plain_text(site, "extra_info_column_name", obj)?,
@@ -2038,48 +2144,26 @@ fn colloscope_config(
         teacher_tel_enabled: flag(site, "teacher_tel_enabled", obj)?,
         teacher_tel: plain_text(site, "teacher_tel", obj)?,
         orientation: orientation(site, "orientation", obj)?,
-        display_periods: true,
+        display_periods: flag(site, "display_periods", obj)?,
         display_week_dates: flag(site, "display_week_dates", obj)?,
         display_annotations: flag(site, "display_annotations", obj)?,
-        no_interrogation_color: color(site, "no_interrogation_color", obj)?,
-        annotation_color_enabled: flag(site, "annotation_color_enabled", obj)?,
-        annotation_color: color(site, "annotation_color", obj)?,
-        incompat_violation_color_enabled: flag(site, "incompat_violation_color_enabled", obj)?,
-        incompat_violation_color: color(site, "incompat_violation_color", obj)?,
-        extra_colors: color_map(site, "extra_colors", obj)?,
-    };
-    let orientations = slot_orientations(doc, site, obj)?;
-
-    Ok((config, orientations))
+        ..Default::default()
+    })
 }
 
 /// The settings of the colloscope sheet
-///
-/// The one export class with container fields: the extra cell colors and the
-/// forced text orientations, read out as plain dicts — a value is written as
-/// well as read, and the read surface's `mappingproxy` has no place in a
-/// builder.
-///
-/// The model is a pair, the op payload's own shape: the orientations live in
-/// the document's parameters, not in its export configuration.
 pub struct ExportColloscopeConfigData;
 
 impl Value for ExportColloscopeConfigData {
-    type Model = (RawColloscopeConfig, SlotOrientations);
+    type Model = RawColloscopeConfig;
 
     const CLASS: &'static str = "ExportColloscopeConfigData";
 
-    fn from_py(
-        doc: &Py<Document>,
-        obj: &Bound<'_, PyAny>,
-    ) -> PyResult<(RawColloscopeConfig, SlotOrientations)> {
-        colloscope_config(doc, Site::whole(Self::CLASS), obj)
+    fn from_py(_doc: &Py<Document>, obj: &Bound<'_, PyAny>) -> PyResult<RawColloscopeConfig> {
+        colloscope_config(Site::whole(Self::CLASS), obj)
     }
 
-    fn to_py<'py>(
-        py: Python<'py>,
-        (config, orientations): &(RawColloscopeConfig, SlotOrientations),
-    ) -> PyResult<Bound<'py, PyAny>> {
+    fn to_py<'py>(py: Python<'py>, config: &RawColloscopeConfig) -> PyResult<Bound<'py, PyAny>> {
         let kwargs = PyDict::new(py);
         kwargs.set_item("sheet_name", &config.sheet_name)?;
         kwargs.set_item(
@@ -2095,35 +2179,9 @@ impl Value for ExportColloscopeConfigData {
             "orientation",
             values::Orientation::from_model(&config.orientation),
         )?;
+        kwargs.set_item("display_periods", config.display_periods)?;
         kwargs.set_item("display_week_dates", config.display_week_dates)?;
         kwargs.set_item("display_annotations", config.display_annotations)?;
-        kwargs.set_item(
-            "no_interrogation_color",
-            values::Color::from_model(&config.no_interrogation_color),
-        )?;
-        kwargs.set_item("annotation_color_enabled", config.annotation_color_enabled)?;
-        kwargs.set_item(
-            "annotation_color",
-            values::Color::from_model(&config.annotation_color),
-        )?;
-        kwargs.set_item(
-            "incompat_violation_color_enabled",
-            config.incompat_violation_color_enabled,
-        )?;
-        kwargs.set_item(
-            "incompat_violation_color",
-            values::Color::from_model(&config.incompat_violation_color),
-        )?;
-
-        let extra_colors = PyDict::new(py);
-        for (name, color) in &config.extra_colors {
-            extra_colors.set_item(name, values::Color::from_model(color))?;
-        }
-        kwargs.set_item("extra_colors", extra_colors)?;
-        kwargs.set_item(
-            "slot_orientations",
-            slot_orientations_to_py(py, orientations)?,
-        )?;
 
         class(py, Self::CLASS)?.call((), Some(&kwargs))
     }
@@ -2243,26 +2301,20 @@ impl Value for ExportGroupListConfigData {
 /// consumes a whole one: it rides into `replace_all` inside [DocumentData].
 /// `doc.export_xlsx` takes one too, and stores nothing — there it says how to
 /// write one workbook, for that call only.
-///
-/// The model is a pair, like [ExportColloscopeConfigData]'s: the forced text
-/// orientations of `colloscope_config` ride beside the configuration.
 pub struct ExportConfigData;
 
 impl Value for ExportConfigData {
-    type Model = (RawExportConfig, SlotOrientations);
+    type Model = RawExportConfig;
 
     const CLASS: &'static str = "ExportConfigData";
 
-    fn from_py(
-        doc: &Py<Document>,
-        obj: &Bound<'_, PyAny>,
-    ) -> PyResult<(RawExportConfig, SlotOrientations)> {
+    fn from_py(_doc: &Py<Document>, obj: &Bound<'_, PyAny>) -> PyResult<RawExportConfig> {
         let site = Site::whole(Self::CLASS);
 
         // The fields are read in the order they are declared in the dataclass,
-        // so the first bad one is the one a refusal names. The four nested
-        // configs are fetched first and read at sites of their own, so a
-        // refusal names the class a script wrote down: « an ExportConfigData's
+        // so the first bad one is the one a refusal names. The nested configs
+        // are fetched first and read at sites of their own, so a refusal names
+        // the class a script wrote down: « an ExportConfigData's
         // colloscope_config.teacher_email ».
         let global = field(site, "global_config", obj)?;
         let colloscope = field(site, "colloscope_config", obj)?;
@@ -2271,20 +2323,14 @@ impl Value for ExportConfigData {
         let prefilled = field(site, "prefilled_groups_config", obj)?;
         let per_group_list = field(site, "per_group_list_config", obj)?;
 
-        let orientations;
-        let config = RawExportConfig {
+        Ok(RawExportConfig {
             global: global_config(site.inside("global_config"), &global)?,
             colloscope_enabled: flag(site, "colloscope_enabled", obj)?,
             all_groups_enabled: flag(site, "all_groups_enabled", obj)?,
             automatic_groups_enabled: flag(site, "automatic_groups_enabled", obj)?,
             prefilled_groups_enabled: flag(site, "prefilled_groups_enabled", obj)?,
             per_group_list_enabled: flag(site, "per_group_list_enabled", obj)?,
-            colloscope_config: {
-                let (config, forced) =
-                    colloscope_config(doc, site.inside("colloscope_config"), &colloscope)?;
-                orientations = forced;
-                config
-            },
+            colloscope_config: colloscope_config(site.inside("colloscope_config"), &colloscope)?,
             all_groups_config: student_groups_config(
                 site.inside("all_groups_config"),
                 &all_groups,
@@ -2301,15 +2347,10 @@ impl Value for ExportConfigData {
                 site.inside("per_group_list_config"),
                 &per_group_list,
             )?,
-        };
-
-        Ok((config, orientations))
+        })
     }
 
-    fn to_py<'py>(
-        py: Python<'py>,
-        (config, orientations): &(RawExportConfig, SlotOrientations),
-    ) -> PyResult<Bound<'py, PyAny>> {
+    fn to_py<'py>(py: Python<'py>, config: &RawExportConfig) -> PyResult<Bound<'py, PyAny>> {
         let kwargs = PyDict::new(py);
         kwargs.set_item(
             "global_config",
@@ -2322,10 +2363,7 @@ impl Value for ExportConfigData {
         kwargs.set_item("per_group_list_enabled", config.per_group_list_enabled)?;
         kwargs.set_item(
             "colloscope_config",
-            ExportColloscopeConfigData::to_py(
-                py,
-                &(config.colloscope_config.clone(), orientations.clone()),
-            )?,
+            ExportColloscopeConfigData::to_py(py, &config.colloscope_config)?,
         )?;
         kwargs.set_item(
             "all_groups_config",
@@ -2985,8 +3023,15 @@ impl Value for DocumentData {
             colloscope.set_group_list(*group_list, placements.clone());
         }
 
-        let (export_config, slot_orientations) =
-            ExportConfigData::from_py(doc, &field(site, "export_config", obj)?)?;
+        let display_contents =
+            DisplayConfigData::from_py(doc, &field(site, "display_config", obj)?)?;
+        let display_config = RawDisplayConfig {
+            palette: display_contents.palette,
+            week_colors: display_contents.week_colors.into_iter().collect(),
+            slot_orientations: display_contents.slot_orientations.into_iter().collect(),
+        };
+
+        let export_config = ExportConfigData::from_py(doc, &field(site, "export_config", obj)?)?;
 
         Ok(InnerData {
             params: colloscope_params::Parameters {
@@ -3023,12 +3068,10 @@ impl Value for DocumentData {
                     global: global_balancing,
                     subjects: subject_balancing,
                 },
-                export_orientations: export_orientations::ExportOrientations {
-                    slots: slot_orientations.into_iter().collect(),
-                },
+                export_orientations: Default::default(),
             },
             colloscope,
-            display_config: Default::default(),
+            display_config,
             export_config,
         })
     }
@@ -3197,14 +3240,12 @@ impl Value for DocumentData {
             ColloscopeData::to_py(py, &ColloscopeContents::from(&inner.colloscope))?,
         )?;
         kwargs.set_item(
+            "display_config",
+            DisplayConfigData::to_py(py, &DisplayConfigContents::from(&inner.display_config))?,
+        )?;
+        kwargs.set_item(
             "export_config",
-            ExportConfigData::to_py(
-                py,
-                &(
-                    inner.export_config.clone(),
-                    forced_orientations(&params.export_orientations),
-                ),
-            )?,
+            ExportConfigData::to_py(py, &inner.export_config)?,
         )?;
 
         class(py, Self::CLASS)?.call((), Some(&kwargs))

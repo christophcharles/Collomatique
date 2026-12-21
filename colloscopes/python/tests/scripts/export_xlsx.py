@@ -3,8 +3,8 @@ import pathlib
 import collomatique
 
 # `source` is a throwaway copy of a real colloscope; `own_target`,
-# `full_target` and `bad_target` are where the script writes, handed in by the
-# rust side so rust can read the files back.
+# `full_target`, `display_target` and `bad_target` are where the script writes,
+# handed in by the rust side so rust can read the files back.
 doc = collomatique.load(source)
 
 assert issubclass(collomatique.ExportError, collomatique.Error)
@@ -54,6 +54,30 @@ own_size = pathlib.Path(own_target).stat().st_size
 full_size = pathlib.Path(full_target).stat().st_size
 assert own_size < full_size
 
+# Overriding both `config` (with the new options) and `display_config` for a
+# single call: neither is stored on the document, and no undo slot is taken.
+before_display = doc.display_config.to_data()
+first_week = next(iter(doc.weeks))
+first_slot = next(iter(doc.slots))
+custom_config = doc.export_config.to_data()
+custom_config.global_config.teacher_name_format = (
+    collomatique.TeacherNameFormat.INITIAL_SURNAME
+)
+custom_config.global_config.student_name_format = (
+    collomatique.StudentNameFormat.SURNAME_ONLY
+)
+custom_config.colloscope_config.display_periods = False
+custom_display = doc.display_config.to_data()
+custom_display.palette.stripes_color_enabled = False
+custom_display.week_colors[first_week] = collomatique.Color(200, 230, 255)
+custom_display.slot_orientations[first_slot] = collomatique.TextOrientation.VERTICAL
+
+doc.export_xlsx(display_target, custom_config, display_config=custom_display)
+assert pathlib.Path(display_target).exists()
+assert doc.display_config.to_data() == before_display
+assert doc.export_config.colloscope_config.display_periods is True
+assert doc.undo_name == "Cut the export down"
+
 # ------------------------------------------------------------- what is refused
 
 # A configuration that is not one, refused where every other value is — at the
@@ -64,6 +88,33 @@ except TypeError:
     pass
 else:
     raise AssertionError("export_xlsx takes an ExportConfigData")
+
+assert not pathlib.Path(bad_target).exists()
+
+# An invalid display_config is likewise refused before any file is created.
+try:
+    doc.export_xlsx(bad_target, None, 3)
+except TypeError:
+    pass
+else:
+    raise AssertionError("export_xlsx takes a DisplayConfigData")
+
+assert not pathlib.Path(bad_target).exists()
+
+# A stale handle inside `display_config` is refused before any file is created.
+other = collomatique.load(source)
+foreign_week = next(iter(other.weeks))
+try:
+    doc.export_xlsx(
+        bad_target,
+        display_config=collomatique.DisplayConfigData(
+            week_colors={foreign_week: collomatique.Color(1, 2, 3)}
+        ),
+    )
+except collomatique.StaleHandleError:
+    pass
+else:
+    raise AssertionError("export_xlsx must refuse foreign handles in display_config")
 
 assert not pathlib.Path(bad_target).exists()
 

@@ -53,10 +53,12 @@ if TYPE_CHECKING:
         SlotPairingRuleId,
         Student,
         StudentId,
+        StudentNameFormat,
         Subject,
         SubjectId,
         Teacher,
         TeacherId,
+        TeacherNameFormat,
         TextOrientation,
         TimeSlot,
         Week,
@@ -81,6 +83,8 @@ __all__ = [
     "SlotPairingRuleData",
     "LimitsData",
     "BalancingData",
+    "DisplayPaletteData",
+    "DisplayConfigData",
     "ExportGlobalConfigData",
     "ExportColloscopeConfigData",
     "ExportStudentGroupsConfigData",
@@ -732,7 +736,7 @@ class BalancingData:
 
 
 def _white() -> Color:
-    """The background color a new `ExportGlobalConfigData` comes with.
+    """The background color a new `DisplayPaletteData` comes with.
 
     A function rather than a value, because there is no value to write here:
     `Color` is one of the rust classes, and this file is compiled while
@@ -747,7 +751,7 @@ def _white() -> Color:
 
 
 def _stripes_color() -> Color:
-    """The stripes color a new `ExportGlobalConfigData` comes with.
+    """The stripes color a new `DisplayPaletteData` comes with.
 
     The same shape as `_white`, for the same reason: `Color` is one of the
     rust classes, and this file is compiled while `collomatique` is still
@@ -759,6 +763,104 @@ def _stripes_color() -> Color:
     return collomatique.Color(220, 220, 230)
 
 
+def _no_interrogation_color() -> Color:
+    """The empty-cell color a new `DisplayPaletteData` comes with.
+
+    The same shape as `_white`, for the same reason: `Color` is one of the
+    rust classes, and this file is compiled while `collomatique` is still
+    initializing.
+    """
+
+    import collomatique
+
+    return collomatique.Color(140, 140, 140)
+
+
+def _annotation_color() -> Color:
+    """The annotation tint a new `DisplayPaletteData` comes with.
+
+    The same shape as `_white`, for the same reason: `Color` is one of the
+    rust classes, and this file is compiled while `collomatique` is still
+    initializing.
+    """
+
+    import collomatique
+
+    return collomatique.Color(255, 255, 0)
+
+
+def _incompat_violation_color() -> Color:
+    """The incompatibility-violation highlight color a new
+    `DisplayPaletteData` comes with.
+
+    The same shape as `_white`, for the same reason: `Color` is one of the
+    rust classes, and this file is compiled while `collomatique` is still
+    initializing.
+    """
+
+    import collomatique
+
+    return collomatique.Color(255, 140, 105)
+
+
+@dataclass
+class DisplayPaletteData:
+    """The shared color palette of the colloscope grid and XLSX export, detached.
+
+    `doc.display_config.palette.to_data()` hands one back, and
+    `doc.display_config.set_palette` takes one:
+
+        clm.DisplayPaletteData(stripes_color=clm.Color(240, 240, 245))
+
+    Every field takes the model's own default, so `clm.DisplayPaletteData()` is
+    exactly what a document holds when nothing was ever changed.
+    """
+
+    background_color: Color = field(default_factory=_white)
+    stripes_color_enabled: bool = True
+    stripes_color: Color = field(default_factory=_stripes_color)
+    no_interrogation_color: Color = field(default_factory=_no_interrogation_color)
+    annotation_color_enabled: bool = True
+    annotation_color: Color = field(default_factory=_annotation_color)
+    incompat_violation_color_enabled: bool = True
+    incompat_violation_color: Color = field(default_factory=_incompat_violation_color)
+
+
+@dataclass
+class DisplayConfigData:
+    """The visual display configuration of the colloscope, detached.
+
+    `doc.display_config.to_data()` hands one back, and `doc.display_config.set`
+    and `doc.export_xlsx(path, config, display_config)` take one.
+
+    `palette` holds the shared colors and toggles. `week_colors` maps weeks
+    whose background color is explicitly forced (`Week` handles or `WeekId`s;
+    `to_data()` fills it with `WeekId`s). `slot_orientations` maps slots whose
+    cell text orientation is explicitly forced (`Slot` handles or `SlotId`s;
+    `to_data()` fills it with `SlotId`s).
+    """
+
+    palette: DisplayPaletteData = field(default_factory=DisplayPaletteData)
+    week_colors: dict[Week | WeekId, Color] = field(default_factory=dict)
+    slot_orientations: dict[Slot | SlotId, TextOrientation] = field(default_factory=dict)
+
+
+def _surname_only() -> TeacherNameFormat:
+    """The teacher name format a new `ExportGlobalConfigData` comes with."""
+
+    import collomatique
+
+    return collomatique.TeacherNameFormat.SURNAME_ONLY
+
+
+def _surname_and_firstname() -> StudentNameFormat:
+    """The student name format a new `ExportGlobalConfigData` comes with."""
+
+    import collomatique
+
+    return collomatique.StudentNameFormat.SURNAME_AND_FIRSTNAME
+
+
 @dataclass
 class ExportGlobalConfigData:
     """The settings shared by every sheet of the export, detached.
@@ -766,18 +868,17 @@ class ExportGlobalConfigData:
     `doc.export_config.global_config.to_data()` hands one back, and
     `doc.export_config.set_global` takes one:
 
-        clm.ExportGlobalConfigData(stripes_color=clm.Color(240, 240, 245))
+        clm.ExportGlobalConfigData(
+            teacher_name_format=clm.TeacherNameFormat.INITIAL_SURNAME,
+            student_name_format=clm.StudentNameFormat.SURNAME_ONLY)
 
-    `background_color` is the color every sheet is painted over, and
-    `stripes_color` the tint of the alternating stripes the rows are drawn
-    with; `stripes_color_enabled` says whether the stripes are drawn at all.
-    The three take the model's own defaults, so `clm.ExportGlobalConfigData()`
-    is exactly what a document holds when nothing was ever changed.
+    Both fields take the model's own defaults, so
+    `clm.ExportGlobalConfigData()` is exactly what a document holds when
+    nothing was ever changed.
     """
 
-    background_color: Color = field(default_factory=_white)
-    stripes_color_enabled: bool = True
-    stripes_color: Color = field(default_factory=_stripes_color)
+    teacher_name_format: TeacherNameFormat = field(default_factory=_surname_only)
+    student_name_format: StudentNameFormat = field(default_factory=_surname_and_firstname)
 
 
 def _landscape() -> Orientation:
@@ -795,46 +896,6 @@ def _landscape() -> Orientation:
     return collomatique.Orientation.LANDSCAPE
 
 
-def _no_interrogation_color() -> Color:
-    """The empty-cell color a new `ExportColloscopeConfigData` comes with.
-
-    The same shape as `_white`, for the same reason: `Color` is one of the
-    rust classes, and this file is compiled while `collomatique` is still
-    initializing.
-    """
-
-    import collomatique
-
-    return collomatique.Color(140, 140, 140)
-
-
-def _annotation_color() -> Color:
-    """The annotation tint a new `ExportColloscopeConfigData` comes with.
-
-    The same shape as `_white`, for the same reason: `Color` is one of the
-    rust classes, and this file is compiled while `collomatique` is still
-    initializing.
-    """
-
-    import collomatique
-
-    return collomatique.Color(255, 255, 0)
-
-
-def _incompat_violation_color() -> Color:
-    """The incompatibility-violation highlight color a new
-    `ExportColloscopeConfigData` comes with.
-
-    The same shape as `_white`, for the same reason: `Color` is one of the
-    rust classes, and this file is compiled while `collomatique` is still
-    initializing.
-    """
-
-    import collomatique
-
-    return collomatique.Color(255, 140, 105)
-
-
 @dataclass
 class ExportColloscopeConfigData:
     """The settings of the colloscope sheet, detached.
@@ -843,7 +904,7 @@ class ExportColloscopeConfigData:
     `doc.export_config.set_colloscope_config` takes one:
 
         clm.ExportColloscopeConfigData(
-            sheet_name="Colles", no_interrogation_color=clm.Color(200, 200, 200))
+            sheet_name="Colles", display_periods=False)
 
     Every field takes the model's own default, so
     `clm.ExportColloscopeConfigData()` is exactly what a document holds when
@@ -856,24 +917,9 @@ class ExportColloscopeConfigData:
     the column's heading — the empty string is a heading a script chose, so it
     is allowed, the way the model stores it.
 
-    `display_week_dates` and `display_annotations` say whether the week dates
-    and the weeks' annotations are written. `no_interrogation_color` is the
-    paint of a cell that holds no interrogation, `annotation_color_enabled`
-    and `annotation_color` the tint of the annotation cells, and
-    `incompat_violation_color_enabled` and `incompat_violation_color` the
-    highlight of cells that violate an incompatibility.
-
-    `extra_colors` is the map of extra cell colors, keyed by the label that
-    names them — a plain dict, because a value is written as well as read:
-    `d.extra_colors["Vacances"] = clm.Color(255, 240, 200)` is a real
-    mutation of a detached builder, where the read surface's `mappingproxy`
-    refuses it.
-
-    `slot_orientations` holds the slots whose cells are forced horizontal or
-    vertical in the sheet. A slot absent from the dict follows its subject's
-    default: vertical when the subject allows several groups per colle,
-    horizontal otherwise. Keys take handles and ids interchangeably, and
-    `to_data()` fills them with ids, like every entity-keyed dict here.
+    `display_periods`, `display_week_dates` and `display_annotations` say
+    whether the top period titles row, the week dates row and the weeks'
+    annotations row are written.
     """
 
     sheet_name: str = "Colloscope"
@@ -884,15 +930,9 @@ class ExportColloscopeConfigData:
     teacher_tel_enabled: bool = False
     teacher_tel: str = ""
     orientation: Orientation = field(default_factory=_landscape)
+    display_periods: bool = True
     display_week_dates: bool = True
     display_annotations: bool = True
-    no_interrogation_color: Color = field(default_factory=_no_interrogation_color)
-    annotation_color_enabled: bool = True
-    annotation_color: Color = field(default_factory=_annotation_color)
-    incompat_violation_color_enabled: bool = True
-    incompat_violation_color: Color = field(default_factory=_incompat_violation_color)
-    extra_colors: dict[str, Color] = field(default_factory=dict)
-    slot_orientations: dict[Slot | SlotId, TextOrientation] = field(default_factory=dict)
 
 
 @dataclass
@@ -1119,7 +1159,8 @@ class DocumentData:
         tree = doc.snapshot()   # DocumentData
 
     The tree mirrors the document section by section: `params` in the first
-    nineteen fields, then the colloscope and the export configuration. The
+    nineteen fields, then the colloscope, the display configuration, and the
+    export configuration. The
     entity sections are dicts keyed by id, so the order of a section is the
     order of its dict — python has preserved insertion order since 3.7, and
     that is what carries the document's user orders: `subjects` in the order
@@ -1176,6 +1217,7 @@ class DocumentData:
     global_balancing: BalancingData = field(default_factory=BalancingData)
     subject_balancing: dict[SubjectId, BalancingData] = field(default_factory=dict)
     colloscope: ColloscopeData = field(default_factory=ColloscopeData)
+    display_config: DisplayConfigData = field(default_factory=DisplayConfigData)
     export_config: ExportConfigData = field(default_factory=ExportConfigData)
 
 

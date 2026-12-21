@@ -1,8 +1,8 @@
 import collomatique
 
 # `source` is a document written by the test: an export configuration away
-# from the default on every field — the shapes the example file never shows, a
-# switched-off colloscope sheet, extra colors, an auto-detected orientation.
+# from the default on every field — switched-off sheets, non-default name
+# formats, hidden periods, an auto-detected orientation.
 doc = collomatique.load(source)
 
 config = doc.export_config
@@ -24,19 +24,47 @@ global_config = config.global_config
 assert isinstance(global_config, collomatique.ExportGlobalConfig)
 assert repr(global_config) == "<collomatique.ExportGlobalConfig>"
 assert global_config == config.global_config
+assert hash(global_config) == hash(config.global_config)
 global_reading = (
-    (
-        global_config.background_color.red,
-        global_config.background_color.green,
-        global_config.background_color.blue,
-    ),
-    global_config.stripes_color_enabled,
-    (
-        global_config.stripes_color.red,
-        global_config.stripes_color.green,
-        global_config.stripes_color.blue,
-    ),
+    repr(global_config.teacher_name_format),
+    repr(global_config.student_name_format),
 )
+assert global_config.teacher_name_format == collomatique.TeacherNameFormat.INITIAL_SURNAME
+assert global_config.student_name_format == collomatique.StudentNameFormat.SURNAME_ONLY
+
+# TeacherNameFormat & StudentNameFormat enums: repr echoes identifier, str is French label.
+assert repr(collomatique.TeacherNameFormat.SURNAME_ONLY) == "TeacherNameFormat.SURNAME_ONLY"
+assert str(collomatique.TeacherNameFormat.SURNAME_ONLY) == "Nom"
+assert repr(collomatique.TeacherNameFormat.FIRSTNAME_ONLY) == "TeacherNameFormat.FIRSTNAME_ONLY"
+assert str(collomatique.TeacherNameFormat.FIRSTNAME_ONLY) == "Prénom"
+assert (
+    repr(collomatique.TeacherNameFormat.SURNAME_FIRSTNAME)
+    == "TeacherNameFormat.SURNAME_FIRSTNAME"
+)
+assert str(collomatique.TeacherNameFormat.SURNAME_FIRSTNAME) == "Nom Prénom"
+assert (
+    repr(collomatique.TeacherNameFormat.FIRSTNAME_SURNAME)
+    == "TeacherNameFormat.FIRSTNAME_SURNAME"
+)
+assert str(collomatique.TeacherNameFormat.FIRSTNAME_SURNAME) == "Prénom Nom"
+assert (
+    repr(collomatique.TeacherNameFormat.INITIAL_SURNAME)
+    == "TeacherNameFormat.INITIAL_SURNAME"
+)
+assert str(collomatique.TeacherNameFormat.INITIAL_SURNAME) == "P. Nom"
+
+assert (
+    repr(collomatique.StudentNameFormat.SURNAME_AND_FIRSTNAME)
+    == "StudentNameFormat.SURNAME_AND_FIRSTNAME"
+)
+assert str(collomatique.StudentNameFormat.SURNAME_AND_FIRSTNAME) == "Nom et prénom"
+assert repr(collomatique.StudentNameFormat.SURNAME_ONLY) == "StudentNameFormat.SURNAME_ONLY"
+assert str(collomatique.StudentNameFormat.SURNAME_ONLY) == "Nom uniquement"
+assert (
+    repr(collomatique.StudentNameFormat.FIRSTNAME_ONLY)
+    == "StudentNameFormat.FIRSTNAME_ONLY"
+)
+assert str(collomatique.StudentNameFormat.FIRSTNAME_ONLY) == "Prénom uniquement"
 
 # The colloscope section, field by field. The orientations compare as the
 # class attributes themselves, and spell their repr like the other enums.
@@ -58,64 +86,13 @@ colloscope_reading = (
     ),
     (
         repr(colloscope_config.orientation),
+        colloscope_config.display_periods,
         colloscope_config.display_week_dates,
         colloscope_config.display_annotations,
-    ),
-    (
-        colloscope_config.no_interrogation_color.red,
-        colloscope_config.no_interrogation_color.green,
-        colloscope_config.no_interrogation_color.blue,
-    ),
-    (
-        colloscope_config.annotation_color_enabled,
-        colloscope_config.annotation_color.red,
-        colloscope_config.annotation_color.green,
-        colloscope_config.annotation_color.blue,
-    ),
-    (
-        colloscope_config.incompat_violation_color_enabled,
-        colloscope_config.incompat_violation_color.red,
-        colloscope_config.incompat_violation_color.green,
-        colloscope_config.incompat_violation_color.blue,
     ),
 )
 assert colloscope_config.orientation == collomatique.Orientation.PORTRAIT
 assert colloscope_config.orientation is not collomatique.Orientation.LANDSCAPE
-
-# The extra colors, as a read-only mapping of labels to Color values — a
-# `types.MappingProxyType` over a fresh dict, like the colloscope placements.
-extra_colors = colloscope_config.extra_colors
-assert type(extra_colors).__name__ == "mappingproxy"
-assert all(isinstance(color, collomatique.Color) for color in extra_colors.values())
-extra_colors_items = tuple(
-    (name, (color.red, color.green, color.blue))
-    for name, color in sorted(extra_colors.items())
-)
-try:
-    extra_colors["Vacances"] = collomatique.Color(1, 2, 3)
-except TypeError:
-    pass
-else:
-    raise AssertionError("the extra colors mapping refuses assignment")
-try:
-    del extra_colors["Vacances"]
-except TypeError:
-    pass
-else:
-    raise AssertionError("the extra colors mapping refuses deletion")
-
-# A color reads back equal to the one a script builds, and refuses nonsense:
-# each channel is 0-255.
-vacances = extra_colors["Vacances"]
-assert vacances == collomatique.Color(13, 14, 15)
-assert repr(vacances) == "Color(red=13, green=14, blue=15)"
-for bad in (256, -1):
-    try:
-        collomatique.Color(bad, 0, 0)
-    except ValueError:
-        pass
-    else:
-        raise AssertionError("a channel of a Color is 0-255")
 
 # The orientation is an enum of its own: `repr` echoes the member's
 # identifier, `str` is the gui's own french word.
