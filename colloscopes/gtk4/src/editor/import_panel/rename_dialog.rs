@@ -1,10 +1,8 @@
 //! Modal dialog to rename a local managed import script.
 
-use gtk::prelude::{
-    BoxExt, ButtonExt, EditableExt, EntryBufferExt, EntryBufferExtManual, EntryExt, GtkWindowExt,
-    OrientableExt, WidgetExt,
-};
-use relm4::{ComponentParts, ComponentSender, RelmWidgetExt, SimpleComponent, adw, gtk};
+use adw::prelude::{EditableExt, EntryRowExt, PreferencesRowExt};
+use gtk::prelude::{BoxExt, ButtonExt, GtkWindowExt, OrientableExt, WidgetExt};
+use relm4::{ComponentParts, ComponentSender, SimpleComponent, adw, gtk};
 
 pub struct Dialog {
     hidden: bool,
@@ -44,10 +42,12 @@ impl SimpleComponent for Dialog {
         root_window = adw::Window {
             set_modal: true,
             set_resizable: false,
-            set_size_request: (-1, -1),
             #[watch]
             set_visible: !model.hidden,
             set_title: Some("Renommer le script"),
+            // Reset AdwWindow's built-in 360x200 minimum size so this compact
+            // dialog hugs its single row vertically.
+            set_size_request: (-1, -1),
             connect_close_request[sender] => move |_| {
                 sender.input(DialogInput::Cancel);
                 gtk::glib::Propagation::Stop
@@ -67,6 +67,10 @@ impl SimpleComponent for Dialog {
                 add_top_bar = &adw::HeaderBar {
                     set_show_start_title_buttons: false,
                     set_show_end_title_buttons: false,
+                    #[wrap(Some)]
+                    set_title_widget = &adw::WindowTitle {
+                        set_title: "Renommer le script",
+                    },
                     pack_start = &gtk::Button {
                         set_label: "Annuler",
                         connect_clicked => DialogInput::Cancel,
@@ -84,33 +88,33 @@ impl SimpleComponent for Dialog {
                     set_orientation: gtk::Orientation::Vertical,
                     set_hexpand: true,
                     set_valign: gtk::Align::Start,
-                    set_width_request: 360,
-                    set_margin_all: 10,
-                    set_spacing: 15,
+                    set_width_request: 400,
+                    set_margin_top: 16,
+                    set_margin_bottom: 20,
+                    set_margin_start: 16,
+                    set_margin_end: 16,
+                    set_spacing: 12,
 
-                    gtk::Label {
+                    adw::PreferencesGroup {
                         set_hexpand: true,
-                        set_halign: gtk::Align::Start,
-                        set_label: "Nouveau nom du script :",
-                    },
-
-                    #[name(entry)]
-                    gtk::Entry {
-                        set_hexpand: true,
-                        set_placeholder_text: Some("Nom du script"),
-                        set_buffer = &gtk::EntryBuffer {
+                        #[name(entry)]
+                        adw::EntryRow {
+                            set_use_markup: false,
+                            set_title: "Nouveau nom du script",
                             #[track(model.reset_entry)]
                             set_text: &model.name,
-                            connect_text_notify[sender] => move |buf| {
-                                let text: String = buf.text().into();
+                            connect_text_notify[sender] => move |widget| {
+                                let text: String = widget.text().into();
                                 sender.input(DialogInput::UpdateName(text));
                             },
+                            connect_entry_activated => DialogInput::Accept,
                         },
-                        connect_activate => DialogInput::Accept,
                     },
 
                     gtk::Label {
                         add_css_class: "error",
+                        add_css_class: "caption",
+                        set_use_markup: false,
                         set_halign: gtk::Align::Start,
                         set_xalign: 0.0,
                         set_wrap: true,

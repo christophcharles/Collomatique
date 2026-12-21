@@ -3,11 +3,9 @@ mod global_config_dialog;
 mod per_group_list_config_dialog;
 mod per_student_groups_config_dialog;
 
-use gtk::prelude::{BoxExt, ButtonExt, WidgetExt};
-use relm4::gtk::prelude::OrientableExt;
-use relm4::{
-    Component, ComponentController, ComponentParts, ComponentSender, Controller, RelmWidgetExt,
-};
+use adw::prelude::{ActionRowExt, PreferencesRowExt};
+use gtk::prelude::{BoxExt, ButtonExt, ListBoxRowExt, OrientableExt, WidgetExt};
+use relm4::{Component, ComponentController, ComponentParts, ComponentSender, Controller};
 use relm4::{adw, gtk};
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::PathBuf;
@@ -109,425 +107,520 @@ impl Component for ExportPanel {
         gtk::ScrolledWindow {
             set_hexpand: true,
             set_vexpand: true,
-            gtk::Box {
-                set_margin_top: 30,
-                set_orientation: gtk::Orientation::Vertical,
-                set_hexpand: true,
-                set_spacing: 15,
-                // Section: Configuration globale
-                gtk::Box {
-                    set_orientation: gtk::Orientation::Vertical,
-                    set_margin_all: 5,
-                    gtk::Box {
-                        set_orientation: gtk::Orientation::Horizontal,
-                        set_spacing: 5,
-                        gtk::Label {
-                            set_label: "Configuration globale",
-                            set_attributes: Some(&gtk::pango::AttrList::from_string("weight bold, scale 1.2").unwrap()),
-                            set_margin_all: 5,
-                        },
-                        gtk::Label {
-                            set_label: "<i>Configuration s'appliquant à toutes les feuilles</i>",
-                            set_use_markup: true,
-                            set_attributes: Some(&gtk::pango::AttrList::from_string("scale 0.85").unwrap()),
-                            set_valign: gtk::Align::Center,
-                        },
-                        gtk::Box {
-                            set_hexpand: true,
-                        },
-                        gtk::Label {
-                            add_css_class: "dimmed",
-                            set_label: "<i>(modifié)</i>",
-                            set_margin_end: 10,
-                            set_use_markup: true,
-                            set_attributes: Some(&gtk::pango::AttrList::from_string("scale 0.85").unwrap()),
-                            set_valign: gtk::Align::Center,
-                            #[watch]
-                            set_visible: model.export_config.global != collomatique_state_colloscopes::export_config::GlobalConfig::default(),
-                        },
-                        gtk::Button {
-                            set_icon_name: "document-edit-symbolic",
-                            add_css_class: "flat",
-                            set_tooltip_text: Some("Configurer les paramètres généraux"),
-                            connect_clicked => ExportPanelInput::EditGlobalConfigClicked,
-                        },
-                        gtk::Button {
-                            set_icon_name: "edit-delete-symbolic",
-                            add_css_class: "flat",
-                            set_tooltip_text: Some("Restaurer les valeurs par défaut"),
-                            #[watch]
-                            set_sensitive: model.export_config.global != collomatique_state_colloscopes::export_config::GlobalConfig::default(),
-                            connect_clicked => ExportPanelInput::RestoreDefaultGeneralConfigClicked,
-                        },
-                    },
-                },
-                gtk::Box {
+            set_policy: (gtk::PolicyType::Automatic, gtk::PolicyType::Automatic),
+
+            adw::Clamp {
+                set_maximum_size: 840,
+                set_tightening_threshold: 600,
+
+                #[wrap(Some)]
+                set_child = &gtk::Box {
                     set_hexpand: true,
-                    set_spacing: 5,
-                    set_orientation: gtk::Orientation::Horizontal,
-                    gtk::Label {
-                        set_label: "<b><i><big>Feuilles à inclure</big></i></b>",
-                        set_use_markup: true,
-                        set_margin_all: 5,
-                        set_hexpand: true,
-                    },
-                },
-                // Section: Colloscope
-                #[name(colloscope_box)]
-                gtk::Box {
                     set_orientation: gtk::Orientation::Vertical,
-                    set_margin_all: 5,
+                    set_margin_top: 24,
+                    set_margin_bottom: 32,
+                    set_margin_start: 18,
+                    set_margin_end: 18,
+                    set_spacing: 28,
+
+                    // Main page header + primary export action
                     gtk::Box {
                         set_orientation: gtk::Orientation::Horizontal,
-                        set_spacing: 5,
-                        #[name(colloscope_switch)]
-                        gtk::Switch {
-                            set_margin_start: 10,
-                            set_valign: gtk::Align::Center,
-                            #[watch]
-                            set_tooltip: if model.export_config.colloscope_enabled {
-                                "Exclure la section de l'export"
-                            } else {
-                                "Inclure la section dans l'export"
-                            },
-                            #[track(model.export_config.colloscope_enabled != colloscope_switch.is_active())]
-                            set_active: model.export_config.colloscope_enabled,
-                            connect_state_set[sender] => move |_widget,state| {
-                                sender.input(ExportPanelInput::UpdateColloscopeEnabled(state));
-                                gtk::glib::Propagation::Proceed
-                            },
-                        },
-                        gtk::Label {
-                            set_halign: gtk::Align::Start,
-                            set_label: "Colloscope",
-                            set_attributes: Some(&gtk::pango::AttrList::from_string("weight bold, scale 1.2").unwrap()),
-                            set_margin_all: 5,
-                        },
-                        gtk::Label {
-                            set_label: "<i>affectation des groupes dans les créneaux de colles</i>",
-                            set_use_markup: true,
-                            set_attributes: Some(&gtk::pango::AttrList::from_string("scale 0.85").unwrap()),
-                            set_valign: gtk::Align::Center,
-                        },
+                        set_spacing: 12,
+                        set_valign: gtk::Align::Center,
+
                         gtk::Box {
+                            set_orientation: gtk::Orientation::Vertical,
                             set_hexpand: true,
-                        },
-                        gtk::Label {
-                            add_css_class: "dimmed",
-                            set_label: "<i>(modifié)</i>",
-                            set_margin_end: 10,
-                            set_use_markup: true,
-                            set_attributes: Some(&gtk::pango::AttrList::from_string("scale 0.85").unwrap()),
+                            set_spacing: 2,
                             set_valign: gtk::Align::Center,
-                            #[watch]
-                            set_visible: model.export_config.colloscope_enabled && (model.export_config.colloscope_config != collomatique_state_colloscopes::export_config::ColloscopeConfig::default() || !model.export_orientations.slots.is_empty()),
+
+                            gtk::Label {
+                                add_css_class: "title-3",
+                                set_halign: gtk::Align::Start,
+                                set_label: "Export du colloscope",
+                            },
+
+                            gtk::Label {
+                                add_css_class: "dimmed",
+                                set_use_markup: false,
+                                set_halign: gtk::Align::Start,
+                                set_xalign: 0.0,
+                                set_wrap: true,
+                                #[watch]
+                                set_label: &model.export_summary_subtitle(),
+                            },
                         },
+
                         gtk::Button {
-                            set_icon_name: "document-edit-symbolic",
-                            add_css_class: "flat",
-                            set_tooltip_text: Some("Configurer la feuille"),
-                            #[watch]
-                            set_sensitive: model.export_config.colloscope_enabled,
-                            connect_clicked => ExportPanelInput::EditColloscopeConfigClicked,
-                        },
-                        gtk::Button {
-                            set_icon_name: "edit-delete-symbolic",
-                            add_css_class: "flat",
-                            set_tooltip_text: Some("Restaurer les valeurs par défaut"),
-                            #[watch]
-                            set_sensitive: model.export_config.colloscope_enabled && (model.export_config.colloscope_config != collomatique_state_colloscopes::export_config::ColloscopeConfig::default() || !model.export_orientations.slots.is_empty()),
-                            connect_clicked => ExportPanelInput::RestoreDefaultColloscopeConfigClicked,
+                            add_css_class: "suggested-action",
+                            set_valign: gtk::Align::Center,
+                            set_tooltip_text: Some("Exporter le colloscope au format Excel (.xlsx)"),
+                            adw::ButtonContent {
+                                set_icon_name: "document-send-symbolic",
+                                set_label: "Exporter (.xlsx)",
+                            },
+                            connect_clicked => ExportPanelInput::ExportClicked,
                         },
                     },
-                },
-                // Section: Tous les groupes
-                #[name(all_groups_box)]
-                gtk::Box {
-                    set_orientation: gtk::Orientation::Vertical,
-                    set_margin_all: 5,
+
+                    // Section 1: Configuration globale
                     gtk::Box {
-                        set_orientation: gtk::Orientation::Horizontal,
-                        set_spacing: 5,
-                        #[name(all_groups_switch)]
-                        gtk::Switch {
-                            set_margin_start: 10,
-                            set_valign: gtk::Align::Center,
-                            #[watch]
-                            set_tooltip: if model.export_config.all_groups_enabled {
-                                "Exclure la section de l'export"
-                            } else {
-                                "Inclure la section dans l'export"
-                            },
-                            #[track(model.export_config.all_groups_enabled != all_groups_switch.is_active())]
-                            set_active: model.export_config.all_groups_enabled,
-                            connect_state_set[sender] => move |_widget,state| {
-                                sender.input(ExportPanelInput::UpdateAllGroupsEnabled(state));
-                                gtk::glib::Propagation::Proceed
-                            },
-                        },
-                        gtk::Label {
-                            set_halign: gtk::Align::Start,
-                            set_label: "Tous les groupes",
-                            set_attributes: Some(&gtk::pango::AttrList::from_string("weight bold, scale 1.2").unwrap()),
-                            set_margin_all: 5,
-                        },
-                        gtk::Label {
-                            set_label: "<i>groupes de colles (une ligne par élève)</i>",
-                            set_use_markup: true,
-                            set_attributes: Some(&gtk::pango::AttrList::from_string("scale 0.85").unwrap()),
-                            set_valign: gtk::Align::Center,
-                        },
+                        set_orientation: gtk::Orientation::Vertical,
+                        set_spacing: 12,
+
                         gtk::Box {
+                            set_orientation: gtk::Orientation::Vertical,
+                            set_spacing: 2,
+
+                            gtk::Label {
+                                add_css_class: "title-4",
+                                set_halign: gtk::Align::Start,
+                                set_label: "Configuration globale",
+                            },
+
+                            gtk::Label {
+                                add_css_class: "dimmed",
+                                set_use_markup: false,
+                                set_halign: gtk::Align::Start,
+                                set_xalign: 0.0,
+                                set_wrap: true,
+                                set_label: "Paramètres communs appliqués à toutes les feuilles exportées.",
+                            },
+                        },
+
+                        gtk::ListBox {
                             set_hexpand: true,
-                        },
-                        gtk::Label {
-                            add_css_class: "dimmed",
-                            set_label: "<i>(modifié)</i>",
-                            set_margin_end: 10,
-                            set_use_markup: true,
-                            set_attributes: Some(&gtk::pango::AttrList::from_string("scale 0.85").unwrap()),
-                            set_valign: gtk::Align::Center,
-                            #[watch]
-                            set_visible: model.export_config.all_groups_enabled && model.export_config.all_groups_config != collomatique_state_colloscopes::export_config::PerStudentGroupsConfig::default_all_groups(),
-                        },
-                        gtk::Button {
-                            set_icon_name: "document-edit-symbolic",
-                            add_css_class: "flat",
-                            set_tooltip_text: Some("Configurer la feuille"),
-                            #[watch]
-                            set_sensitive: model.export_config.all_groups_enabled,
-                            connect_clicked => ExportPanelInput::EditAllGroupsConfigClicked,
-                        },
-                        gtk::Button {
-                            set_icon_name: "edit-delete-symbolic",
-                            add_css_class: "flat",
-                            set_tooltip_text: Some("Restaurer les valeurs par défaut"),
-                            #[watch]
-                            set_sensitive: model.export_config.all_groups_enabled && model.export_config.all_groups_config != collomatique_state_colloscopes::export_config::PerStudentGroupsConfig::default_all_groups(),
-                            connect_clicked => ExportPanelInput::RestoreDefaultAllGroupsConfigClicked,
+                            add_css_class: "boxed-list",
+                            set_selection_mode: gtk::SelectionMode::None,
+
+                            adw::ActionRow {
+                                set_use_markup: false,
+                                set_activatable: false,
+                                set_title: "Mise en forme générale",
+                                set_subtitle: "Configuration s'appliquant à toutes les feuilles",
+
+                                add_suffix = &gtk::Box {
+                                    set_orientation: gtk::Orientation::Horizontal,
+                                    set_spacing: 4,
+                                    set_valign: gtk::Align::Center,
+
+                                    gtk::Label {
+                                        add_css_class: "accent",
+                                        add_css_class: "caption-heading",
+                                        set_use_markup: false,
+                                        set_valign: gtk::Align::Center,
+                                        set_margin_end: 6,
+                                        set_label: "Personnalisé",
+                                        #[watch]
+                                        set_visible: model.is_global_modified(),
+                                    },
+
+                                    gtk::Button {
+                                        set_icon_name: "document-edit-symbolic",
+                                        add_css_class: "flat",
+                                        add_css_class: "circular",
+                                        set_valign: gtk::Align::Center,
+                                        set_tooltip_text: Some("Configurer les paramètres généraux"),
+                                        connect_clicked => ExportPanelInput::EditGlobalConfigClicked,
+                                    },
+
+                                    gtk::Button {
+                                        set_icon_name: "edit-delete-symbolic",
+                                        add_css_class: "flat",
+                                        add_css_class: "circular",
+                                        set_valign: gtk::Align::Center,
+                                        #[watch]
+                                        set_sensitive: model.is_global_modified(),
+                                        #[watch]
+                                        set_tooltip_text: Some(if model.is_global_modified() {
+                                            "Restaurer les valeurs par défaut"
+                                        } else {
+                                            "Les paramètres généraux utilisent déjà les valeurs par défaut"
+                                        }),
+                                        connect_clicked => ExportPanelInput::RestoreDefaultGeneralConfigClicked,
+                                    },
+                                },
+                            },
                         },
                     },
-                },
-                // Section: Groupes préremplis
-                #[name(prefilled_box)]
-                gtk::Box {
-                    set_orientation: gtk::Orientation::Vertical,
-                    set_margin_all: 5,
+
+                    // Section 2: Feuilles à inclure
                     gtk::Box {
-                        set_orientation: gtk::Orientation::Horizontal,
-                        set_spacing: 5,
-                        #[name(prefilled_switch)]
-                        gtk::Switch {
-                            set_margin_start: 10,
-                            set_valign: gtk::Align::Center,
-                            #[watch]
-                            set_tooltip: if model.export_config.prefilled_groups_enabled {
-                                "Exclure la section de l'export"
-                            } else {
-                                "Inclure la section dans l'export"
-                            },
-                            #[track(model.export_config.prefilled_groups_enabled != prefilled_switch.is_active())]
-                            set_active: model.export_config.prefilled_groups_enabled,
-                            connect_state_set[sender] => move |_widget,state| {
-                                sender.input(ExportPanelInput::UpdatePrefilledEnabled(state));
-                                gtk::glib::Propagation::Proceed
-                            },
-                        },
-                        gtk::Label {
-                            set_halign: gtk::Align::Start,
-                            set_label: "Groupes préremplis",
-                            set_attributes: Some(&gtk::pango::AttrList::from_string("weight bold, scale 1.2").unwrap()),
-                            set_margin_all: 5,
-                        },
-                        gtk::Label {
-                            set_label: "<i>groupes de colles (une ligne par élève - groupes préremplis uniquement)</i>",
-                            set_use_markup: true,
-                            set_attributes: Some(&gtk::pango::AttrList::from_string("scale 0.85").unwrap()),
-                            set_valign: gtk::Align::Center,
-                        },
+                        set_orientation: gtk::Orientation::Vertical,
+                        set_spacing: 12,
+
                         gtk::Box {
+                            set_orientation: gtk::Orientation::Vertical,
+                            set_spacing: 2,
+
+                            gtk::Label {
+                                add_css_class: "title-4",
+                                set_halign: gtk::Align::Start,
+                                set_label: "Feuilles à inclure",
+                            },
+
+                            gtk::Label {
+                                add_css_class: "dimmed",
+                                set_use_markup: false,
+                                set_halign: gtk::Align::Start,
+                                set_xalign: 0.0,
+                                set_wrap: true,
+                                #[watch]
+                                set_label: &model.sheets_section_subtitle(),
+                            },
+                        },
+
+                        gtk::ListBox {
                             set_hexpand: true,
-                        },
-                        gtk::Label {
-                            add_css_class: "dimmed",
-                            set_label: "<i>(modifié)</i>",
-                            set_margin_end: 10,
-                            set_use_markup: true,
-                            set_attributes: Some(&gtk::pango::AttrList::from_string("scale 0.85").unwrap()),
-                            set_valign: gtk::Align::Center,
-                            #[watch]
-                            set_visible: model.export_config.prefilled_groups_enabled && model.export_config.prefilled_groups_config != collomatique_state_colloscopes::export_config::PerStudentGroupsConfig::default_prefilled_groups(),
-                        },
-                        gtk::Button {
-                            set_icon_name: "document-edit-symbolic",
-                            add_css_class: "flat",
-                            set_tooltip_text: Some("Configurer la feuille"),
-                            #[watch]
-                            set_sensitive: model.export_config.prefilled_groups_enabled,
-                            connect_clicked => ExportPanelInput::EditPrefilledConfigClicked,
-                        },
-                        gtk::Button {
-                            set_icon_name: "edit-delete-symbolic",
-                            add_css_class: "flat",
-                            set_tooltip_text: Some("Restaurer les valeurs par défaut"),
-                            #[watch]
-                            set_sensitive: model.export_config.prefilled_groups_enabled && model.export_config.prefilled_groups_config != collomatique_state_colloscopes::export_config::PerStudentGroupsConfig::default_prefilled_groups(),
-                            connect_clicked => ExportPanelInput::RestoreDefaultPrefilledConfigClicked,
-                        },
-                    },
-                },
-                // Section: Groupes automatiques
-                #[name(automatic_box)]
-                gtk::Box {
-                    set_orientation: gtk::Orientation::Vertical,
-                    set_margin_all: 5,
-                    gtk::Box {
-                        set_orientation: gtk::Orientation::Horizontal,
-                        set_spacing: 5,
-                        #[name(automatic_switch)]
-                        gtk::Switch {
-                            set_margin_start: 10,
-                            set_valign: gtk::Align::Center,
-                            #[watch]
-                            set_tooltip: if model.export_config.automatic_groups_enabled {
-                                "Exclure la section de l'export"
-                            } else {
-                                "Inclure la section dans l'export"
+                            add_css_class: "boxed-list",
+                            set_selection_mode: gtk::SelectionMode::None,
+
+                            // 1. Colloscope
+                            adw::ActionRow {
+                                set_use_markup: false,
+                                set_activatable: false,
+                                set_title: "Colloscope",
+                                set_subtitle: "Affectation des groupes dans les créneaux de colles",
+
+                                #[name(colloscope_switch)]
+                                add_prefix = &gtk::Switch {
+                                    set_valign: gtk::Align::Center,
+                                    #[watch]
+                                    set_tooltip_text: Some(if model.export_config.colloscope_enabled {
+                                        "Exclure la section de l'export"
+                                    } else {
+                                        "Inclure la section dans l'export"
+                                    }),
+                                    #[track(model.export_config.colloscope_enabled != colloscope_switch.is_active())]
+                                    set_active: model.export_config.colloscope_enabled,
+                                    connect_state_set[sender] => move |_widget, state| {
+                                        sender.input(ExportPanelInput::UpdateColloscopeEnabled(state));
+                                        gtk::glib::Propagation::Proceed
+                                    },
+                                },
+
+                                add_suffix = &gtk::Box {
+                                    set_orientation: gtk::Orientation::Horizontal,
+                                    set_spacing: 4,
+                                    set_valign: gtk::Align::Center,
+
+                                    gtk::Label {
+                                        add_css_class: "accent",
+                                        add_css_class: "caption-heading",
+                                        set_use_markup: false,
+                                        set_valign: gtk::Align::Center,
+                                        set_margin_end: 6,
+                                        set_label: "Personnalisé",
+                                        #[watch]
+                                        set_visible: model.export_config.colloscope_enabled && model.is_colloscope_modified(),
+                                    },
+
+                                    gtk::Button {
+                                        set_icon_name: "document-edit-symbolic",
+                                        add_css_class: "flat",
+                                        add_css_class: "circular",
+                                        set_valign: gtk::Align::Center,
+                                        #[watch]
+                                        set_sensitive: model.export_config.colloscope_enabled,
+                                        #[watch]
+                                        set_tooltip_text: Some(Self::sheet_edit_tooltip(model.export_config.colloscope_enabled)),
+                                        connect_clicked => ExportPanelInput::EditColloscopeConfigClicked,
+                                    },
+
+                                    gtk::Button {
+                                        set_icon_name: "edit-delete-symbolic",
+                                        add_css_class: "flat",
+                                        add_css_class: "circular",
+                                        set_valign: gtk::Align::Center,
+                                        #[watch]
+                                        set_sensitive: model.export_config.colloscope_enabled && model.is_colloscope_modified(),
+                                        #[watch]
+                                        set_tooltip_text: Some(Self::sheet_reset_tooltip(
+                                            model.export_config.colloscope_enabled,
+                                            model.is_colloscope_modified(),
+                                        )),
+                                        connect_clicked => ExportPanelInput::RestoreDefaultColloscopeConfigClicked,
+                                    },
+                                },
                             },
-                            #[track(model.export_config.automatic_groups_enabled != automatic_switch.is_active())]
-                            set_active: model.export_config.automatic_groups_enabled,
-                            connect_state_set[sender] => move |_widget,state| {
-                                sender.input(ExportPanelInput::UpdateAutomaticEnabled(state));
-                                gtk::glib::Propagation::Proceed
+
+                            // 2. Tous les groupes
+                            adw::ActionRow {
+                                set_use_markup: false,
+                                set_activatable: false,
+                                set_title: "Tous les groupes",
+                                set_subtitle: "Groupes de colles (une ligne par élève)",
+
+                                #[name(all_groups_switch)]
+                                add_prefix = &gtk::Switch {
+                                    set_valign: gtk::Align::Center,
+                                    #[watch]
+                                    set_tooltip_text: Some(if model.export_config.all_groups_enabled {
+                                        "Exclure la section de l'export"
+                                    } else {
+                                        "Inclure la section dans l'export"
+                                    }),
+                                    #[track(model.export_config.all_groups_enabled != all_groups_switch.is_active())]
+                                    set_active: model.export_config.all_groups_enabled,
+                                    connect_state_set[sender] => move |_widget, state| {
+                                        sender.input(ExportPanelInput::UpdateAllGroupsEnabled(state));
+                                        gtk::glib::Propagation::Proceed
+                                    },
+                                },
+
+                                add_suffix = &gtk::Box {
+                                    set_orientation: gtk::Orientation::Horizontal,
+                                    set_spacing: 4,
+                                    set_valign: gtk::Align::Center,
+
+                                    gtk::Label {
+                                        add_css_class: "accent",
+                                        add_css_class: "caption-heading",
+                                        set_use_markup: false,
+                                        set_valign: gtk::Align::Center,
+                                        set_margin_end: 6,
+                                        set_label: "Personnalisé",
+                                        #[watch]
+                                        set_visible: model.export_config.all_groups_enabled && model.is_all_groups_modified(),
+                                    },
+
+                                    gtk::Button {
+                                        set_icon_name: "document-edit-symbolic",
+                                        add_css_class: "flat",
+                                        add_css_class: "circular",
+                                        set_valign: gtk::Align::Center,
+                                        #[watch]
+                                        set_sensitive: model.export_config.all_groups_enabled,
+                                        #[watch]
+                                        set_tooltip_text: Some(Self::sheet_edit_tooltip(model.export_config.all_groups_enabled)),
+                                        connect_clicked => ExportPanelInput::EditAllGroupsConfigClicked,
+                                    },
+
+                                    gtk::Button {
+                                        set_icon_name: "edit-delete-symbolic",
+                                        add_css_class: "flat",
+                                        add_css_class: "circular",
+                                        set_valign: gtk::Align::Center,
+                                        #[watch]
+                                        set_sensitive: model.export_config.all_groups_enabled && model.is_all_groups_modified(),
+                                        #[watch]
+                                        set_tooltip_text: Some(Self::sheet_reset_tooltip(
+                                            model.export_config.all_groups_enabled,
+                                            model.is_all_groups_modified(),
+                                        )),
+                                        connect_clicked => ExportPanelInput::RestoreDefaultAllGroupsConfigClicked,
+                                    },
+                                },
+                            },
+
+                            // 3. Groupes préremplis
+                            adw::ActionRow {
+                                set_use_markup: false,
+                                set_activatable: false,
+                                set_title: "Groupes préremplis",
+                                set_subtitle: "Groupes de colles préremplis uniquement (une ligne par élève)",
+
+                                #[name(prefilled_switch)]
+                                add_prefix = &gtk::Switch {
+                                    set_valign: gtk::Align::Center,
+                                    #[watch]
+                                    set_tooltip_text: Some(if model.export_config.prefilled_groups_enabled {
+                                        "Exclure la section de l'export"
+                                    } else {
+                                        "Inclure la section dans l'export"
+                                    }),
+                                    #[track(model.export_config.prefilled_groups_enabled != prefilled_switch.is_active())]
+                                    set_active: model.export_config.prefilled_groups_enabled,
+                                    connect_state_set[sender] => move |_widget, state| {
+                                        sender.input(ExportPanelInput::UpdatePrefilledEnabled(state));
+                                        gtk::glib::Propagation::Proceed
+                                    },
+                                },
+
+                                add_suffix = &gtk::Box {
+                                    set_orientation: gtk::Orientation::Horizontal,
+                                    set_spacing: 4,
+                                    set_valign: gtk::Align::Center,
+
+                                    gtk::Label {
+                                        add_css_class: "accent",
+                                        add_css_class: "caption-heading",
+                                        set_use_markup: false,
+                                        set_valign: gtk::Align::Center,
+                                        set_margin_end: 6,
+                                        set_label: "Personnalisé",
+                                        #[watch]
+                                        set_visible: model.export_config.prefilled_groups_enabled && model.is_prefilled_modified(),
+                                    },
+
+                                    gtk::Button {
+                                        set_icon_name: "document-edit-symbolic",
+                                        add_css_class: "flat",
+                                        add_css_class: "circular",
+                                        set_valign: gtk::Align::Center,
+                                        #[watch]
+                                        set_sensitive: model.export_config.prefilled_groups_enabled,
+                                        #[watch]
+                                        set_tooltip_text: Some(Self::sheet_edit_tooltip(model.export_config.prefilled_groups_enabled)),
+                                        connect_clicked => ExportPanelInput::EditPrefilledConfigClicked,
+                                    },
+
+                                    gtk::Button {
+                                        set_icon_name: "edit-delete-symbolic",
+                                        add_css_class: "flat",
+                                        add_css_class: "circular",
+                                        set_valign: gtk::Align::Center,
+                                        #[watch]
+                                        set_sensitive: model.export_config.prefilled_groups_enabled && model.is_prefilled_modified(),
+                                        #[watch]
+                                        set_tooltip_text: Some(Self::sheet_reset_tooltip(
+                                            model.export_config.prefilled_groups_enabled,
+                                            model.is_prefilled_modified(),
+                                        )),
+                                        connect_clicked => ExportPanelInput::RestoreDefaultPrefilledConfigClicked,
+                                    },
+                                },
+                            },
+
+                            // 4. Groupes automatiques
+                            adw::ActionRow {
+                                set_use_markup: false,
+                                set_activatable: false,
+                                set_title: "Groupes automatiques",
+                                set_subtitle: "Groupes de colles automatiques uniquement (une ligne par élève)",
+
+                                #[name(automatic_switch)]
+                                add_prefix = &gtk::Switch {
+                                    set_valign: gtk::Align::Center,
+                                    #[watch]
+                                    set_tooltip_text: Some(if model.export_config.automatic_groups_enabled {
+                                        "Exclure la section de l'export"
+                                    } else {
+                                        "Inclure la section dans l'export"
+                                    }),
+                                    #[track(model.export_config.automatic_groups_enabled != automatic_switch.is_active())]
+                                    set_active: model.export_config.automatic_groups_enabled,
+                                    connect_state_set[sender] => move |_widget, state| {
+                                        sender.input(ExportPanelInput::UpdateAutomaticEnabled(state));
+                                        gtk::glib::Propagation::Proceed
+                                    },
+                                },
+
+                                add_suffix = &gtk::Box {
+                                    set_orientation: gtk::Orientation::Horizontal,
+                                    set_spacing: 4,
+                                    set_valign: gtk::Align::Center,
+
+                                    gtk::Label {
+                                        add_css_class: "accent",
+                                        add_css_class: "caption-heading",
+                                        set_use_markup: false,
+                                        set_valign: gtk::Align::Center,
+                                        set_margin_end: 6,
+                                        set_label: "Personnalisé",
+                                        #[watch]
+                                        set_visible: model.export_config.automatic_groups_enabled && model.is_automatic_modified(),
+                                    },
+
+                                    gtk::Button {
+                                        set_icon_name: "document-edit-symbolic",
+                                        add_css_class: "flat",
+                                        add_css_class: "circular",
+                                        set_valign: gtk::Align::Center,
+                                        #[watch]
+                                        set_sensitive: model.export_config.automatic_groups_enabled,
+                                        #[watch]
+                                        set_tooltip_text: Some(Self::sheet_edit_tooltip(model.export_config.automatic_groups_enabled)),
+                                        connect_clicked => ExportPanelInput::EditAutomaticConfigClicked,
+                                    },
+
+                                    gtk::Button {
+                                        set_icon_name: "edit-delete-symbolic",
+                                        add_css_class: "flat",
+                                        add_css_class: "circular",
+                                        set_valign: gtk::Align::Center,
+                                        #[watch]
+                                        set_sensitive: model.export_config.automatic_groups_enabled && model.is_automatic_modified(),
+                                        #[watch]
+                                        set_tooltip_text: Some(Self::sheet_reset_tooltip(
+                                            model.export_config.automatic_groups_enabled,
+                                            model.is_automatic_modified(),
+                                        )),
+                                        connect_clicked => ExportPanelInput::RestoreDefaultAutomaticConfigClicked,
+                                    },
+                                },
+                            },
+
+                            // 5. Par liste de groupes
+                            adw::ActionRow {
+                                set_use_markup: false,
+                                set_activatable: false,
+                                set_title: "Par liste de groupes",
+                                set_subtitle: "Une feuille par liste de groupes",
+
+                                #[name(per_group_list_switch)]
+                                add_prefix = &gtk::Switch {
+                                    set_valign: gtk::Align::Center,
+                                    #[watch]
+                                    set_tooltip_text: Some(if model.export_config.per_group_list_enabled {
+                                        "Exclure la section de l'export"
+                                    } else {
+                                        "Inclure la section dans l'export"
+                                    }),
+                                    #[track(model.export_config.per_group_list_enabled != per_group_list_switch.is_active())]
+                                    set_active: model.export_config.per_group_list_enabled,
+                                    connect_state_set[sender] => move |_widget, state| {
+                                        sender.input(ExportPanelInput::UpdatePerGroupListEnabled(state));
+                                        gtk::glib::Propagation::Proceed
+                                    },
+                                },
+
+                                add_suffix = &gtk::Box {
+                                    set_orientation: gtk::Orientation::Horizontal,
+                                    set_spacing: 4,
+                                    set_valign: gtk::Align::Center,
+
+                                    gtk::Label {
+                                        add_css_class: "accent",
+                                        add_css_class: "caption-heading",
+                                        set_use_markup: false,
+                                        set_valign: gtk::Align::Center,
+                                        set_margin_end: 6,
+                                        set_label: "Personnalisé",
+                                        #[watch]
+                                        set_visible: model.export_config.per_group_list_enabled && model.is_per_group_list_modified(),
+                                    },
+
+                                    gtk::Button {
+                                        set_icon_name: "document-edit-symbolic",
+                                        add_css_class: "flat",
+                                        add_css_class: "circular",
+                                        set_valign: gtk::Align::Center,
+                                        #[watch]
+                                        set_sensitive: model.export_config.per_group_list_enabled,
+                                        #[watch]
+                                        set_tooltip_text: Some(Self::sheet_edit_tooltip(model.export_config.per_group_list_enabled)),
+                                        connect_clicked => ExportPanelInput::EditPerGroupListConfigClicked,
+                                    },
+
+                                    gtk::Button {
+                                        set_icon_name: "edit-delete-symbolic",
+                                        add_css_class: "flat",
+                                        add_css_class: "circular",
+                                        set_valign: gtk::Align::Center,
+                                        #[watch]
+                                        set_sensitive: model.export_config.per_group_list_enabled && model.is_per_group_list_modified(),
+                                        #[watch]
+                                        set_tooltip_text: Some(Self::sheet_reset_tooltip(
+                                            model.export_config.per_group_list_enabled,
+                                            model.is_per_group_list_modified(),
+                                        )),
+                                        connect_clicked => ExportPanelInput::RestoreDefaultPerGroupListConfigClicked,
+                                    },
+                                },
                             },
                         },
-                        gtk::Label {
-                            set_halign: gtk::Align::Start,
-                            set_label: "Groupes automatiques",
-                            set_attributes: Some(&gtk::pango::AttrList::from_string("weight bold, scale 1.2").unwrap()),
-                            set_margin_all: 5,
-                        },
-                        gtk::Label {
-                            set_label: "<i>groupes de colles (une ligne par élève - groupes automatiques uniquement)</i>",
-                            set_use_markup: true,
-                            set_attributes: Some(&gtk::pango::AttrList::from_string("scale 0.85").unwrap()),
-                            set_valign: gtk::Align::Center,
-                        },
-                        gtk::Box {
-                            set_hexpand: true,
-                        },
-                        gtk::Label {
-                            add_css_class: "dimmed",
-                            set_label: "<i>(modifié)</i>",
-                            set_margin_end: 10,
-                            set_use_markup: true,
-                            set_attributes: Some(&gtk::pango::AttrList::from_string("scale 0.85").unwrap()),
-                            set_valign: gtk::Align::Center,
-                            #[watch]
-                            set_visible: model.export_config.automatic_groups_enabled && model.export_config.automatic_groups_config != collomatique_state_colloscopes::export_config::PerStudentGroupsConfig::default_automatic_groups(),
-                        },
-                        gtk::Button {
-                            set_icon_name: "document-edit-symbolic",
-                            add_css_class: "flat",
-                            set_tooltip_text: Some("Configurer la feuille"),
-                            #[watch]
-                            set_sensitive: model.export_config.automatic_groups_enabled,
-                            connect_clicked => ExportPanelInput::EditAutomaticConfigClicked,
-                        },
-                        gtk::Button {
-                            set_icon_name: "edit-delete-symbolic",
-                            add_css_class: "flat",
-                            set_tooltip_text: Some("Restaurer les valeurs par défaut"),
-                            #[watch]
-                            set_sensitive: model.export_config.automatic_groups_enabled && model.export_config.automatic_groups_config != collomatique_state_colloscopes::export_config::PerStudentGroupsConfig::default_automatic_groups(),
-                            connect_clicked => ExportPanelInput::RestoreDefaultAutomaticConfigClicked,
-                        },
-                    },
-                },
-                // Section: Par liste de groupes
-                #[name(per_group_list_box)]
-                gtk::Box {
-                    set_orientation: gtk::Orientation::Vertical,
-                    set_margin_all: 5,
-                    gtk::Box {
-                        set_orientation: gtk::Orientation::Horizontal,
-                        set_spacing: 5,
-                        #[name(per_group_list_switch)]
-                        gtk::Switch {
-                            set_margin_start: 10,
-                            set_valign: gtk::Align::Center,
-                            #[watch]
-                            set_tooltip: if model.export_config.per_group_list_enabled {
-                                "Exclure la section de l'export"
-                            } else {
-                                "Inclure la section dans l'export"
-                            },
-                            #[track(model.export_config.per_group_list_enabled != per_group_list_switch.is_active())]
-                            set_active: model.export_config.per_group_list_enabled,
-                            connect_state_set[sender] => move |_widget,state| {
-                                sender.input(ExportPanelInput::UpdatePerGroupListEnabled(state));
-                                gtk::glib::Propagation::Proceed
-                            },
-                        },
-                        gtk::Label {
-                            set_halign: gtk::Align::Start,
-                            set_label: "Par liste de groupes",
-                            set_attributes: Some(&gtk::pango::AttrList::from_string("weight bold, scale 1.2").unwrap()),
-                            set_margin_all: 5,
-                        },
-                        gtk::Label {
-                            set_label: "<i>groupes de colles (une feuille par liste de groupes)</i>",
-                            set_use_markup: true,
-                            set_attributes: Some(&gtk::pango::AttrList::from_string("scale 0.85").unwrap()),
-                            set_valign: gtk::Align::Center,
-                        },
-                        gtk::Box {
-                            set_hexpand: true,
-                        },
-                        gtk::Label {
-                            add_css_class: "dimmed",
-                            set_label: "<i>(modifié)</i>",
-                            set_margin_end: 10,
-                            set_use_markup: true,
-                            set_attributes: Some(&gtk::pango::AttrList::from_string("scale 0.85").unwrap()),
-                            set_valign: gtk::Align::Center,
-                            #[watch]
-                            set_visible: model.export_config.per_group_list_enabled && model.export_config.per_group_list_config != collomatique_state_colloscopes::export_config::PerGroupListConfig::default(),
-                        },
-                        gtk::Button {
-                            set_icon_name: "document-edit-symbolic",
-                            add_css_class: "flat",
-                            set_tooltip_text: Some("Configurer la feuille"),
-                            #[watch]
-                            set_sensitive: model.export_config.per_group_list_enabled,
-                            connect_clicked => ExportPanelInput::EditPerGroupListConfigClicked,
-                        },
-                        gtk::Button {
-                            set_icon_name: "edit-delete-symbolic",
-                            add_css_class: "flat",
-                            set_tooltip_text: Some("Restaurer les valeurs par défaut"),
-                            #[watch]
-                            set_sensitive: model.export_config.per_group_list_enabled && model.export_config.per_group_list_config != collomatique_state_colloscopes::export_config::PerGroupListConfig::default(),
-                            connect_clicked => ExportPanelInput::RestoreDefaultPerGroupListConfigClicked,
-                        },
-                    },
-                },
-                gtk::Box {
-                    set_hexpand: true,
-                    set_spacing: 10,
-                    set_margin_top: 15,
-                    set_orientation: gtk::Orientation::Vertical,
-                    gtk::Button {
-                        add_css_class: "frame",
-                        add_css_class: "accent",
-                        set_hexpand: true,
-                        set_margin_start: 10,
-                        set_margin_end: 10,
-                        adw::ButtonContent {
-                            set_icon_name: "document-send-symbolic",
-                            set_label: "Exporter le colloscope (xlsx)",
-                        },
-                        connect_clicked => ExportPanelInput::ExportClicked,
                     },
                 },
             },
@@ -553,7 +646,7 @@ impl Component for ExportPanel {
 
         let all_groups_config_dialog = per_student_groups_config_dialog::Dialog::builder()
             .transient_for(&root)
-            .launch("tous les groupes".to_string())
+            .launch("Tous les groupes".to_string())
             .forward(sender.input_sender(), |msg| match msg {
                 per_student_groups_config_dialog::DialogOutput::Accepted(config) => {
                     ExportPanelInput::AllGroupsConfigAccepted(config)
@@ -565,7 +658,7 @@ impl Component for ExportPanel {
 
         let prefilled_config_dialog = per_student_groups_config_dialog::Dialog::builder()
             .transient_for(&root)
-            .launch("groupes préremplis".to_string())
+            .launch("Groupes préremplis".to_string())
             .forward(sender.input_sender(), |msg| match msg {
                 per_student_groups_config_dialog::DialogOutput::Accepted(config) => {
                     ExportPanelInput::PrefilledConfigAccepted(config)
@@ -577,7 +670,7 @@ impl Component for ExportPanel {
 
         let automatic_config_dialog = per_student_groups_config_dialog::Dialog::builder()
             .transient_for(&root)
-            .launch("groupes automatiques".to_string())
+            .launch("Groupes automatiques".to_string())
             .forward(sender.input_sender(), |msg| match msg {
                 per_student_groups_config_dialog::DialogOutput::Accepted(config) => {
                     ExportPanelInput::AutomaticConfigAccepted(config)
@@ -628,22 +721,6 @@ impl Component for ExportPanel {
         };
         let widgets = view_output!();
 
-        if !model.export_config.colloscope_enabled {
-            widgets.colloscope_box.add_css_class("dimmed");
-        }
-        if !model.export_config.all_groups_enabled {
-            widgets.all_groups_box.add_css_class("dimmed");
-        }
-        if !model.export_config.prefilled_groups_enabled {
-            widgets.prefilled_box.add_css_class("dimmed");
-        }
-        if !model.export_config.automatic_groups_enabled {
-            widgets.automatic_box.add_css_class("dimmed");
-        }
-        if !model.export_config.per_group_list_enabled {
-            widgets.per_group_list_box.add_css_class("dimmed");
-        }
-
         ComponentParts { model, widgets }
     }
 
@@ -673,9 +750,10 @@ impl Component for ExportPanel {
                         xlsx_path.set_extension("xlsx");
                         tools::open_save::DefaultSaveFile::ExistingFile(xlsx_path)
                     }
-                    None => tools::open_save::DefaultSaveFile::SuggestedName(
-                        format!("{}.xlsx", super::DEFAULT_FILE_STEM).into(),
-                    ),
+                    None => tools::open_save::DefaultSaveFile::SuggestedName(format!(
+                        "{}.xlsx",
+                        super::DEFAULT_FILE_STEM
+                    )),
                 };
                 let parent = tools::open_save::ParentWindowHandle::from_widget(root);
                 sender.oneshot_command(async move {
@@ -916,32 +994,98 @@ impl Component for ExportPanel {
             }
         }
     }
+}
 
-    fn post_view(&self, widgets: &mut Self::Widgets, _sender: ComponentSender<Self>) {
-        if self.export_config.colloscope_enabled {
-            widgets.colloscope_box.remove_css_class("dimmed");
-        } else {
-            widgets.colloscope_box.add_css_class("dimmed");
+impl ExportPanel {
+    fn enabled_sheet_count(&self) -> usize {
+        [
+            self.export_config.colloscope_enabled,
+            self.export_config.all_groups_enabled,
+            self.export_config.prefilled_groups_enabled,
+            self.export_config.automatic_groups_enabled,
+            self.export_config.per_group_list_enabled,
+        ]
+        .into_iter()
+        .filter(|enabled| *enabled)
+        .count()
+    }
+
+    fn export_summary_subtitle(&self) -> String {
+        match self.enabled_sheet_count() {
+            0 => String::from("Aucune feuille sélectionnée."),
+            1 => String::from("1 feuille incluse dans l'export Excel (.xlsx)."),
+            n => format!("{n} feuilles incluses dans l'export Excel (.xlsx)."),
         }
-        if self.export_config.all_groups_enabled {
-            widgets.all_groups_box.remove_css_class("dimmed");
-        } else {
-            widgets.all_groups_box.add_css_class("dimmed");
+    }
+
+    fn is_global_modified(&self) -> bool {
+        self.export_config.global != export_config::GlobalConfig::default()
+    }
+
+    fn is_colloscope_modified(&self) -> bool {
+        self.export_config.colloscope_config != export_config::ColloscopeConfig::default()
+            || !self.export_orientations.slots.is_empty()
+    }
+
+    fn is_all_groups_modified(&self) -> bool {
+        self.export_config.all_groups_config
+            != export_config::PerStudentGroupsConfig::default_all_groups()
+    }
+
+    fn is_prefilled_modified(&self) -> bool {
+        self.export_config.prefilled_groups_config
+            != export_config::PerStudentGroupsConfig::default_prefilled_groups()
+    }
+
+    fn is_automatic_modified(&self) -> bool {
+        self.export_config.automatic_groups_config
+            != export_config::PerStudentGroupsConfig::default_automatic_groups()
+    }
+
+    fn is_per_group_list_modified(&self) -> bool {
+        self.export_config.per_group_list_config != export_config::PerGroupListConfig::default()
+    }
+
+    fn sheets_section_subtitle(&self) -> String {
+        let custom_count = [
+            self.export_config.colloscope_enabled && self.is_colloscope_modified(),
+            self.export_config.all_groups_enabled && self.is_all_groups_modified(),
+            self.export_config.prefilled_groups_enabled && self.is_prefilled_modified(),
+            self.export_config.automatic_groups_enabled && self.is_automatic_modified(),
+            self.export_config.per_group_list_enabled && self.is_per_group_list_modified(),
+        ]
+        .into_iter()
+        .filter(|modified| *modified)
+        .count();
+
+        match custom_count {
+            0 => {
+                String::from("Activez les feuilles à générer et personnalisez leur mise en forme.")
+            }
+            1 => String::from(
+                "Activez les feuilles à générer et personnalisez leur mise en forme (1 feuille personnalisée).",
+            ),
+            n => format!(
+                "Activez les feuilles à générer et personnalisez leur mise en forme ({n} feuilles personnalisées)."
+            ),
         }
-        if self.export_config.prefilled_groups_enabled {
-            widgets.prefilled_box.remove_css_class("dimmed");
+    }
+
+    fn sheet_edit_tooltip(enabled: bool) -> &'static str {
+        if enabled {
+            "Configurer la feuille"
         } else {
-            widgets.prefilled_box.add_css_class("dimmed");
+            "Activez cette feuille pour la configurer"
         }
-        if self.export_config.automatic_groups_enabled {
-            widgets.automatic_box.remove_css_class("dimmed");
+    }
+
+    fn sheet_reset_tooltip(enabled: bool, modified: bool) -> &'static str {
+        if !enabled {
+            "Activez cette feuille pour restaurer ses valeurs par défaut"
+        } else if modified {
+            "Restaurer les valeurs par défaut"
         } else {
-            widgets.automatic_box.add_css_class("dimmed");
-        }
-        if self.export_config.per_group_list_enabled {
-            widgets.per_group_list_box.remove_css_class("dimmed");
-        } else {
-            widgets.per_group_list_box.add_css_class("dimmed");
+            "Cette feuille utilise déjà les valeurs par défaut"
         }
     }
 }

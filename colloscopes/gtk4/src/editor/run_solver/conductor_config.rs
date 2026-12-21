@@ -2,7 +2,7 @@ use adw::prelude::{ActionRowExt, PreferencesGroupExt, PreferencesRowExt};
 use gtk::prelude::{AdjustmentExt, BoxExt, ButtonExt, GtkWindowExt, OrientableExt, WidgetExt};
 use relm4::factory::FactoryVecDeque;
 use relm4::prelude::{DynamicIndex, FactoryComponent};
-use relm4::{ComponentParts, ComponentSender, FactorySender, RelmWidgetExt, SimpleComponent};
+use relm4::{ComponentParts, ComponentSender, FactorySender, SimpleComponent};
 use relm4::{adw, gtk};
 
 use std::num::NonZeroU32;
@@ -117,10 +117,28 @@ impl SimpleComponent for Dialog {
             set_visible: !model.hidden,
             set_title: Some("Configuration du solveur"),
             set_default_size: (500, 500),
+            connect_close_request[sender] => move |_| {
+                sender.input(DialogInput::Cancel);
+                gtk::glib::Propagation::Stop
+            },
+            add_controller = gtk::EventControllerKey {
+                connect_key_pressed[sender] => move |_, key, _, _| {
+                    if key == gtk::gdk::Key::Escape {
+                        sender.input(DialogInput::Cancel);
+                        gtk::glib::Propagation::Stop
+                    } else {
+                        gtk::glib::Propagation::Proceed
+                    }
+                }
+            },
             adw::ToolbarView {
                 add_top_bar = &adw::HeaderBar {
                     set_show_start_title_buttons: false,
                     set_show_end_title_buttons: false,
+                    #[wrap(Some)]
+                    set_title_widget = &adw::WindowTitle {
+                        set_title: "Configuration du solveur",
+                    },
                     pack_start = &gtk::Button {
                         set_label: "Annuler",
                         connect_clicked => DialogInput::Cancel,
@@ -135,8 +153,7 @@ impl SimpleComponent for Dialog {
                 set_content = &gtk::Box {
                     set_hexpand: true,
                     set_vexpand: true,
-                    set_margin_all: 5,
-                    set_spacing: 10,
+                    set_spacing: 0,
                     set_orientation: gtk::Orientation::Vertical,
                     #[name(scrolled_window)]
                     gtk::ScrolledWindow {
@@ -145,52 +162,39 @@ impl SimpleComponent for Dialog {
                         set_policy: (gtk::PolicyType::Never, gtk::PolicyType::Automatic),
                         gtk::Box {
                             set_hexpand: true,
-                            set_margin_all: 5,
-                            set_spacing: 10,
+                            set_margin_top: 16,
+                            set_margin_bottom: 20,
+                            set_margin_start: 16,
+                            set_margin_end: 16,
+                            set_spacing: 18,
                             set_orientation: gtk::Orientation::Vertical,
-                            gtk::Box {
+                            adw::PreferencesGroup {
+                                set_title: "Parallélisme",
+                                set_description: Some(&Self::worker_count_recommendation()),
                                 set_hexpand: true,
-                                set_margin_all: 0,
-                                set_spacing: 0,
-                                set_orientation: gtk::Orientation::Vertical,
-                                adw::PreferencesGroup {
-                                    set_title: "Parallélisme",
-                                    set_margin_all: 5,
+                                adw::SpinRow {
                                     set_hexpand: true,
-                                    adw::SpinRow {
-                                        set_hexpand: true,
-                                        set_title: "Tâches en parallèle",
-                                        #[wrap(Some)]
-                                        set_adjustment = &gtk::Adjustment {
-                                            set_lower: 1.,
-                                            set_upper: u32::MAX as f64,
-                                            set_step_increment: 1.,
-                                            set_page_increment: 4.,
-                                        },
-                                        set_wrap: false,
-                                        set_snap_to_ticks: true,
-                                        set_numeric: true,
-                                        #[track(self.should_redraw)]
-                                        set_value: model.worker_count as f64,
-                                        connect_value_notify[sender] => move |widget| {
-                                            let value = widget.value() as u32;
-                                            sender.input(DialogInput::UpdateWorkerCount(value));
-                                        },
+                                    set_title: "Tâches en parallèle",
+                                    #[wrap(Some)]
+                                    set_adjustment = &gtk::Adjustment {
+                                        set_lower: 1.,
+                                        set_upper: u32::MAX as f64,
+                                        set_step_increment: 1.,
+                                        set_page_increment: 4.,
                                     },
-                                },
-                                gtk::Label {
-                                    set_label: &Self::worker_count_recommendation(),
-                                    add_css_class: "dim-label",
-                                    set_wrap: true,
-                                    set_xalign: 0.0,
-                                    set_margin_start: 12,
-                                    set_margin_end: 12,
-                                    set_margin_top: 6,
+                                    set_wrap: false,
+                                    set_snap_to_ticks: true,
+                                    set_numeric: true,
+                                    #[track(self.should_redraw)]
+                                    set_value: model.worker_count as f64,
+                                    connect_value_notify[sender] => move |widget| {
+                                        let value = widget.value() as u32;
+                                        sender.input(DialogInput::UpdateWorkerCount(value));
+                                    },
                                 },
                             },
                             adw::PreferencesGroup {
                                 set_title: "Stratégies",
-                                set_margin_all: 5,
                                 set_hexpand: true,
                                 adw::SwitchRow {
                                     set_hexpand: true,
@@ -251,7 +255,6 @@ impl SimpleComponent for Dialog {
                             },
                             adw::PreferencesGroup {
                                 set_title: "Démarrage à chaud",
-                                set_margin_all: 5,
                                 set_hexpand: true,
                                 #[watch]
                                 set_visible: model.enable_warm_start,
@@ -292,7 +295,6 @@ impl SimpleComponent for Dialog {
                             },
                             adw::PreferencesGroup {
                                 set_title: "Stratégie par défaut",
-                                set_margin_all: 5,
                                 set_hexpand: true,
                                 #[watch]
                                 set_visible: model.enable_default,
@@ -367,7 +369,6 @@ impl SimpleComponent for Dialog {
                             },
                             adw::PreferencesGroup {
                                 set_title: "Résolution incrémentale",
-                                set_margin_all: 5,
                                 set_hexpand: true,
                                 #[watch]
                                 set_visible: model.enable_incremental,
@@ -482,7 +483,6 @@ impl SimpleComponent for Dialog {
                             },
                             adw::PreferencesGroup {
                                 set_title: "Exploration aléatoire",
-                                set_margin_all: 5,
                                 set_hexpand: true,
                                 #[watch]
                                 set_visible: model.enable_fuzzy,
@@ -597,31 +597,40 @@ impl SimpleComponent for Dialog {
                             },
                         },
                     },
+                    gtk::Separator {
+                        set_orientation: gtk::Orientation::Horizontal,
+                        #[watch]
+                        set_visible: model.has_warnings(),
+                    },
                     gtk::Box {
-                            set_orientation: gtk::Orientation::Vertical,
-                            set_hexpand: true,
-                            set_spacing: 5,
-                            set_margin_all: 5,
-                            #[watch]
-                            set_visible: model.has_warnings(),
-                            gtk::Label {
-                                set_halign: gtk::Align::Start,
-                                set_label: "Avertissements",
-                                set_attributes: Some(&gtk::pango::AttrList::from_string("weight bold").unwrap()),
-                            },
-                            gtk::ScrolledWindow {
-                                set_propagate_natural_height: true,
-                                set_vexpand: false,
-                                set_hscrollbar_policy: gtk::PolicyType::Never,
-                                set_vscrollbar_policy: gtk::PolicyType::Automatic,
-                                #[local_ref]
-                                warnings_listbox -> gtk::ListBox {
-                                    set_hexpand: true,
-                                    add_css_class: "boxed-list",
-                                    set_selection_mode: gtk::SelectionMode::None,
-                                },
+                        set_orientation: gtk::Orientation::Vertical,
+                        set_hexpand: true,
+                        set_spacing: 8,
+                        set_margin_top: 12,
+                        set_margin_bottom: 12,
+                        set_margin_start: 16,
+                        set_margin_end: 16,
+                        #[watch]
+                        set_visible: model.has_warnings(),
+                        gtk::Label {
+                            set_halign: gtk::Align::Start,
+                            set_label: "Avertissements",
+                            add_css_class: "heading",
+                        },
+                        gtk::ScrolledWindow {
+                            set_propagate_natural_height: true,
+                            set_max_content_height: 150,
+                            set_vexpand: false,
+                            set_hscrollbar_policy: gtk::PolicyType::Never,
+                            set_vscrollbar_policy: gtk::PolicyType::Automatic,
+                            #[local_ref]
+                            warnings_listbox -> gtk::ListBox {
+                                set_hexpand: true,
+                                add_css_class: "boxed-list",
+                                set_selection_mode: gtk::SelectionMode::None,
                             },
                         },
+                    },
                 },
             }
         }
@@ -1085,16 +1094,23 @@ impl FactoryComponent for WarningItem {
     view! {
         #[root]
         gtk::Box {
-            set_margin_all: 5,
+            set_margin_top: 8,
+            set_margin_bottom: 8,
+            set_margin_start: 12,
+            set_margin_end: 12,
+            set_spacing: 8,
             set_orientation: gtk::Orientation::Horizontal,
             add_css_class: "warning",
             gtk::Image {
-                set_margin_end: 5,
                 set_icon_name: Some("dialog-warning-symbolic"),
+                set_valign: gtk::Align::Start,
+                set_margin_top: 2,
             },
             gtk::Label {
                 set_halign: gtk::Align::Start,
+                set_xalign: 0.0,
                 set_wrap: true,
+                set_use_markup: false,
                 set_label: &self.message,
             },
         },

@@ -4,11 +4,11 @@ mod spec_row;
 use std::collections::BTreeSet;
 
 use adw::prelude::PreferencesGroupExt;
-use gtk::prelude::{BoxExt, ButtonExt, GtkWindowExt, OrientableExt, ToggleButtonExt, WidgetExt};
-use relm4::factory::FactoryVecDeque;
-use relm4::{
-    Component, ComponentController, ComponentParts, ComponentSender, Controller, RelmWidgetExt,
+use gtk::prelude::{
+    AdjustmentExt, BoxExt, ButtonExt, GtkWindowExt, OrientableExt, ToggleButtonExt, WidgetExt,
 };
+use relm4::factory::FactoryVecDeque;
+use relm4::{Component, ComponentController, ComponentParts, ComponentSender, Controller};
 use relm4::{adw, gtk};
 
 use collomatique_greedy_groups::{
@@ -182,7 +182,7 @@ fn result_data(
 
             let students = list.filling().iter_students().count();
             let subtitle = format!(
-                "{} groupe{}, {} élève{}",
+                "{} groupe{} · {} élève{}",
                 groups.len(),
                 if groups.len() > 1 { "s" } else { "" },
                 students,
@@ -239,6 +239,10 @@ impl Component for Dialog {
                 add_top_bar = &adw::HeaderBar {
                     set_show_start_title_buttons: false,
                     set_show_end_title_buttons: false,
+                    #[wrap(Some)]
+                    set_title_widget = &adw::WindowTitle {
+                        set_title: "Nommer les nouvelles listes de groupes",
+                    },
                     pack_start = &gtk::Button {
                         set_label: "Annuler",
                         connect_clicked => DialogInput::Cancel,
@@ -255,7 +259,7 @@ impl Component for Dialog {
                     // Packed after "Valider", so it lands to its left.
                     #[name(terminal_toggle)]
                     pack_end = &gtk::ToggleButton {
-                        set_tooltip: "Afficher/Cacher la sortie de débogage",
+                        set_tooltip_text: Some("Afficher ou masquer la sortie de débogage"),
                         // Block the `toggled` handler while we set `active` programmatically:
                         // otherwise the setter re-emits `toggled`, which re-sends `ToggleDebug`,
                         // which sets `active` again — an infinite loop under rapid clicking.
@@ -284,19 +288,24 @@ impl Component for Dialog {
                     set_hexpand: true,
                     set_vexpand: true,
                     set_orientation: gtk::Orientation::Vertical,
-                    set_margin_all: 10,
-                    set_spacing: 10,
+                    set_spacing: 0,
                     gtk::Box {
                         set_hexpand: true,
                         set_orientation: gtk::Orientation::Horizontal,
                         set_spacing: 8,
+                        set_margin_top: 12,
+                        set_margin_bottom: 4,
+                        set_margin_start: 16,
+                        set_margin_end: 16,
                         #[watch]
                         set_visible: !model.skipped_text.is_empty(),
                         gtk::Image::from_icon_name("dialog-warning-symbolic") {
+                            add_css_class: "warning",
                             set_valign: gtk::Align::Start,
                         },
                         gtk::Label {
                             add_css_class: "warning",
+                            set_use_markup: false,
                             set_hexpand: true,
                             set_wrap: true,
                             set_xalign: 0.,
@@ -304,6 +313,7 @@ impl Component for Dialog {
                             set_label: &model.skipped_text,
                         },
                     },
+                    #[name(scrolled_window)]
                     gtk::ScrolledWindow {
                         set_hexpand: true,
                         set_vexpand: true,
@@ -313,16 +323,22 @@ impl Component for Dialog {
                         gtk::Box {
                             set_hexpand: true,
                             set_orientation: gtk::Orientation::Vertical,
-                            set_spacing: 10,
+                            set_margin_top: 16,
+                            set_margin_bottom: 20,
+                            set_margin_start: 16,
+                            set_margin_end: 16,
+                            set_spacing: 18,
                             #[local_ref]
                             rows_box -> adw::PreferencesGroup {
                                 set_hexpand: true,
-                                set_margin_all: 5,
                                 set_title: "Noms des listes générées",
+                                #[watch]
+                                set_visible: !model.rows_data.is_empty(),
                             },
                             adw::Spinner {
                                 set_halign: gtk::Align::Center,
-                                set_margin_all: 15,
+                                set_margin_top: 16,
+                                set_margin_bottom: 16,
                                 set_size_request: (48, 48),
                                 #[watch]
                                 set_visible: !model.done,
@@ -330,7 +346,6 @@ impl Component for Dialog {
                             #[local_ref]
                             results_box -> adw::PreferencesGroup {
                                 set_hexpand: true,
-                                set_margin_all: 5,
                                 set_title: "Répartition proposée",
                                 #[watch]
                                 set_visible: model.has_result(),
@@ -343,6 +358,10 @@ impl Component for Dialog {
                     gtk::Box {
                         set_hexpand: true,
                         set_vexpand: true,
+                        set_margin_top: 12,
+                        set_margin_bottom: 12,
+                        set_margin_start: 12,
+                        set_margin_end: 12,
                         #[watch]
                         set_visible: model.show_debug,
                         append: model.debug_view.widget(),
@@ -523,6 +542,7 @@ impl Component for Dialog {
 
     fn post_view(&self, widgets: &mut Self::Widgets, _sender: ComponentSender<Self>) {
         if self.move_front {
+            widgets.scrolled_window.vadjustment().set_value(0.0);
             widgets.root_window.present();
         }
     }

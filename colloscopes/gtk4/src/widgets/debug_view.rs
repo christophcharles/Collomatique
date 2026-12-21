@@ -1,5 +1,5 @@
 use gtk::prelude::{TextBufferExt, TextViewExt, WidgetExt};
-use relm4::{Component, ComponentParts, ComponentSender, RelmWidgetExt, gtk};
+use relm4::{Component, ComponentParts, ComponentSender, gtk};
 
 #[derive(Debug)]
 pub enum DebugViewInput {
@@ -34,7 +34,6 @@ impl Component for DebugView {
             set_hexpand: true,
             set_vexpand: true,
             set_policy: (gtk::PolicyType::Never, gtk::PolicyType::Automatic),
-            set_margin_all: 5,
             #[name(text_view)]
             gtk::TextView {
                 add_css_class: "frame",
@@ -42,6 +41,10 @@ impl Component for DebugView {
                 set_wrap_mode: gtk::WrapMode::Char,
                 set_editable: false,
                 set_monospace: true,
+                set_top_margin: 8,
+                set_bottom_margin: 8,
+                set_left_margin: 8,
+                set_right_margin: 8,
                 #[name(text_buffer)]
                 #[wrap(Some)]
                 set_buffer = &gtk::TextBuffer {

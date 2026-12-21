@@ -1,9 +1,10 @@
 use std::collections::BTreeMap;
 use std::num::NonZeroU32;
 
-use gtk::prelude::{BoxExt, ButtonExt, OrientableExt, WidgetExt};
+use adw::prelude::{ActionRowExt, PreferencesRowExt};
+use gtk::pango;
+use gtk::prelude::{BoxExt, ButtonExt, ListBoxRowExt, OrientableExt, WidgetExt};
 use relm4::FactorySender;
-use relm4::RelmWidgetExt;
 use relm4::factory::FactoryView;
 use relm4::prelude::{DynamicIndex, FactoryComponent, FactoryVecDeque};
 use relm4::{adw, gtk};
@@ -70,6 +71,23 @@ impl Entry {
             level: incompat.level,
         }
     }
+    fn generate_summary_text(&self) -> String {
+        let count = self.subject_incompats.len();
+        if count == 0 {
+            String::from("Aucune incompatibilité")
+        } else if count == 1 {
+            String::from("1 incompatibilité")
+        } else {
+            format!("{count} incompatibilités")
+        }
+    }
+
+    fn generate_add_tooltip(&self) -> String {
+        format!(
+            "Ajouter une incompatibilité en « {} »",
+            self.subject_params.name
+        )
+    }
 }
 
 #[relm4::factory(pub)]
@@ -85,20 +103,56 @@ impl FactoryComponent for Entry {
         gtk::Box {
             set_hexpand: true,
             set_orientation: gtk::Orientation::Vertical,
-            set_spacing: 10,
-            gtk::Label {
-                set_halign: gtk::Align::Start,
-                #[watch]
-                set_label: &self.subject_params.name,
-                set_attributes: Some(&gtk::pango::AttrList::from_string("weight bold, scale 1.2").unwrap()),
+            set_spacing: 8,
+
+            gtk::Box {
+                set_hexpand: true,
+                set_orientation: gtk::Orientation::Horizontal,
+                set_spacing: 12,
+                set_valign: gtk::Align::Center,
+
+                gtk::Box {
+                    set_orientation: gtk::Orientation::Vertical,
+                    set_spacing: 2,
+                    set_hexpand: true,
+                    set_valign: gtk::Align::Center,
+
+                    gtk::Label {
+                        add_css_class: "heading",
+                        set_use_markup: false,
+                        set_halign: gtk::Align::Start,
+                        set_xalign: 0.0,
+                        set_ellipsize: pango::EllipsizeMode::End,
+                        #[watch]
+                        set_label: &self.subject_params.name,
+                        #[watch]
+                        set_tooltip_text: Some(&self.subject_params.name),
+                    },
+
+                    gtk::Label {
+                        add_css_class: "dimmed",
+                        add_css_class: "caption",
+                        set_use_markup: false,
+                        set_halign: gtk::Align::Start,
+                        set_xalign: 0.0,
+                        set_ellipsize: pango::EllipsizeMode::End,
+                        #[watch]
+                        set_label: &self.generate_summary_text(),
+                    },
+                },
+
+                gtk::Button {
+                    set_valign: gtk::Align::Center,
+                    #[watch]
+                    set_tooltip_text: Some(&self.generate_add_tooltip()),
+                    adw::ButtonContent {
+                        set_icon_name: "list-add-symbolic",
+                        set_label: "Ajouter une incompatibilité",
+                    },
+                    connect_clicked => EntryInput::AddIncompatClicked,
+                },
             },
-            gtk::Label {
-                set_halign: gtk::Align::Start,
-                set_label: "<i>Aucune incompatibilité à afficher</i>",
-                set_use_markup: true,
-                #[watch]
-                set_visible: self.incompats.is_empty(),
-            },
+
             #[local_ref]
             incompats_list -> gtk::ListBox {
                 set_hexpand: true,
@@ -107,14 +161,27 @@ impl FactoryComponent for Entry {
                 #[watch]
                 set_visible: !self.incompats.is_empty(),
             },
-            gtk::Button {
-                set_margin_top: 10,
-                adw::ButtonContent {
-                    set_icon_name: "list-add-symbolic",
-                    set_label: "Ajouter une incompatibilité",
+
+            // Empty incompats card
+            gtk::Box {
+                add_css_class: "card",
+                set_orientation: gtk::Orientation::Vertical,
+                set_halign: gtk::Align::Fill,
+                #[watch]
+                set_visible: self.incompats.is_empty(),
+
+                gtk::Label {
+                    add_css_class: "dimmed",
+                    set_halign: gtk::Align::Center,
+                    set_justify: gtk::Justification::Center,
+                    set_wrap: true,
+                    set_margin_top: 16,
+                    set_margin_bottom: 16,
+                    set_margin_start: 16,
+                    set_margin_end: 16,
+                    set_label: "Aucune incompatibilité configurée pour cette matière",
                 },
-                connect_clicked => EntryInput::AddIncompatClicked,
-            }
+            },
         },
     }
 
@@ -239,6 +306,15 @@ fn format_extra(
 }
 
 impl Incompat {
+    fn generate_title(&self) -> String {
+        let trimmed = self.data.incompat_name.trim();
+        if trimmed.is_empty() {
+            String::from("Incompatibilité sans nom")
+        } else {
+            self.data.incompat_name.clone()
+        }
+    }
+
     fn generate_extra(&self) -> String {
         format_extra(self.data.minimum_free_slots, self.data.level)
     }
@@ -259,6 +335,24 @@ impl Incompat {
             .collect();
         slots.join(", ")
     }
+
+    fn generate_subtitle(&self) -> String {
+        let slots = self.generate_slots();
+        if slots.is_empty() {
+            format!("Aucun créneau · {}", self.data.week_pattern_name)
+        } else {
+            format!("{} · {}", slots, self.data.week_pattern_name)
+        }
+    }
+
+    fn generate_tooltip(&self) -> String {
+        format!(
+            "{}\n{}\n{}",
+            self.generate_title(),
+            self.generate_subtitle(),
+            self.generate_extra(),
+        )
+    }
 }
 
 #[relm4::factory(pub)]
@@ -271,78 +365,50 @@ impl FactoryComponent for Incompat {
 
     view! {
         #[root]
-        root_widget = gtk::Box {
-            set_hexpand: true,
-            set_margin_all: 5,
-            set_orientation: gtk::Orientation::Horizontal,
-            set_spacing: 5,
-            gtk::Button {
-                set_icon_name: "document-edit-symbolic",
-                add_css_class: "flat",
-                connect_clicked => IncompatInput::EditIncompatClicked,
-                set_tooltip_text: Some("Modifier l'incompatibilité"),
-            },
-            gtk::Separator {
-                set_orientation: gtk::Orientation::Vertical,
-            },
-            gtk::Label {
-                set_halign: gtk::Align::Start,
-                set_xalign: 0.,
-                set_margin_start: 5,
-                set_margin_end: 5,
-                set_ellipsize: gtk::pango::EllipsizeMode::End,
-                set_width_chars: 20,
-                set_max_width_chars: 20,
-                #[watch]
-                set_label: &self.data.incompat_name,
-                #[watch]
-                set_tooltip_text: Some(&self.data.incompat_name),
-            },
-            gtk::Separator {
-                set_orientation: gtk::Orientation::Vertical,
-            },
-            gtk::Label {
-                set_halign: gtk::Align::Start,
-                set_xalign: 0.,
-                set_margin_start: 5,
-                set_margin_end: 5,
-                set_ellipsize: gtk::pango::EllipsizeMode::End,
-                set_width_chars: 20,
-                set_max_width_chars: 20,
-                #[watch]
-                set_label: &self.data.week_pattern_name,
-                #[watch]
-                set_tooltip_text: Some(&self.data.week_pattern_name),
-            },
-            gtk::Separator {
-                set_orientation: gtk::Orientation::Vertical,
-            },
-            gtk::Label {
-                set_halign: gtk::Align::Start,
-                set_xalign: 0.,
-                set_margin_start: 5,
-                set_margin_end: 5,
-                #[watch]
-                set_label: &self.generate_slots(),
-            },
-            gtk::Box {
-                set_hexpand: true,
-            },
-            gtk::Label {
-                set_halign: gtk::Align::End,
-                set_margin_end: 5,
-                #[watch]
-                set_label: &self.generate_extra(),
-                set_attributes: Some(&gtk::pango::AttrList::from_string("style italic, scale 0.8").unwrap()),
-            },
-            gtk::Separator {
-                set_orientation: gtk::Orientation::Vertical,
-            },
-            gtk::Button {
-                set_icon_name: "edit-delete-symbolic",
-                add_css_class: "flat",
-                connect_clicked => IncompatInput::DeleteClicked,
-                set_tooltip_text: Some("Supprimer l'incompatibilité"),
+        root_widget = adw::ActionRow {
+            set_use_markup: false,
+            set_activatable: false,
+            set_title_lines: 1,
+            set_subtitle_lines: 2,
+            #[watch]
+            set_title: &self.generate_title(),
+            #[watch]
+            set_subtitle: &self.generate_subtitle(),
+            #[watch]
+            set_tooltip_text: Some(&self.generate_tooltip()),
+
+            add_suffix = &gtk::Box {
+                set_orientation: gtk::Orientation::Horizontal,
+                set_spacing: 2,
+                set_valign: gtk::Align::Center,
+
+                gtk::Label {
+                    add_css_class: "dimmed",
+                    add_css_class: "caption",
+                    set_use_markup: false,
+                    set_valign: gtk::Align::Center,
+                    set_margin_end: 8,
+                    #[watch]
+                    set_label: &self.generate_extra(),
+                },
+
+                gtk::Button {
+                    set_icon_name: "document-edit-symbolic",
+                    add_css_class: "flat",
+                    add_css_class: "circular",
+                    set_valign: gtk::Align::Center,
+                    connect_clicked => IncompatInput::EditIncompatClicked,
+                    set_tooltip_text: Some("Modifier l'incompatibilité"),
+                },
+
+                gtk::Button {
+                    set_icon_name: "user-trash-symbolic",
+                    add_css_class: "flat",
+                    add_css_class: "circular",
+                    set_valign: gtk::Align::Center,
+                    connect_clicked => IncompatInput::DeleteClicked,
+                    set_tooltip_text: Some("Supprimer l'incompatibilité"),
+                },
             },
         }
     }

@@ -412,6 +412,17 @@ impl StepList {
             Section::PerRow => "Exécuté une fois pour chaque ligne importée du tableau.",
         }
     }
+
+    fn empty_state_hint(&self) -> &'static str {
+        match self.section {
+            Section::BeforeLoop => {
+                "Utilisez les boutons ci-dessous pour ajouter une étape préalable (par exemple, s'assurer qu'il existe des périodes)."
+            }
+            Section::PerRow => {
+                "Utilisez les boutons ci-dessous pour rechercher ou créer des entités, extraire des valeurs ou ajouter des actions."
+            }
+        }
+    }
 }
 
 #[relm4::component(pub)]
@@ -447,14 +458,39 @@ impl Component for StepList {
                 },
             },
 
-            gtk::Label {
-                add_css_class: "dimmed",
-                set_halign: gtk::Align::Start,
-                set_margin_top: 4,
-                set_margin_bottom: 4,
-                set_label: "Aucune étape dans cette section.",
+            // Empty state card
+            gtk::Box {
+                add_css_class: "card",
+                set_orientation: gtk::Orientation::Vertical,
+                set_halign: gtk::Align::Fill,
                 #[watch]
                 set_visible: model.is_empty,
+
+                gtk::Box {
+                    set_orientation: gtk::Orientation::Vertical,
+                    set_spacing: 4,
+                    set_margin_top: 18,
+                    set_margin_bottom: 18,
+                    set_margin_start: 16,
+                    set_margin_end: 16,
+
+                    gtk::Label {
+                        add_css_class: "heading",
+                        set_halign: gtk::Align::Center,
+                        set_justify: gtk::Justification::Center,
+                        set_wrap: true,
+                        set_label: "Aucune étape dans cette section",
+                    },
+
+                    gtk::Label {
+                        add_css_class: "dimmed",
+                        add_css_class: "caption",
+                        set_halign: gtk::Align::Center,
+                        set_justify: gtk::Justification::Center,
+                        set_wrap: true,
+                        set_label: model.empty_state_hint(),
+                    },
+                },
             },
 
             #[local_ref]

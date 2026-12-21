@@ -83,115 +83,126 @@ impl FactoryComponent for StrategyFrame {
             gtk::Box {
                 set_hexpand: true,
                 set_vexpand: true,
+                set_margin_all: 6,
                 #[watch]
                 set_visible: self.show_debug,
                 append = self.debug_view.widget(),
             },
-            gtk::Frame {
-                set_margin_all: 5,
+            gtk::Box {
                 set_hexpand: true,
                 set_vexpand: true,
+                set_orientation: gtk::Orientation::Vertical,
                 #[watch]
                 set_visible: !self.show_debug,
                 gtk::Box {
-                    set_margin_all: 0,
+                    set_orientation: gtk::Orientation::Horizontal,
                     set_hexpand: true,
                     set_vexpand: true,
-                    set_orientation: gtk::Orientation::Vertical,
+                    set_margin_top: 20,
+                    set_margin_bottom: 12,
+                    set_margin_start: 24,
+                    set_margin_end: 24,
+                    set_spacing: 24,
                     gtk::Box {
-                        set_orientation: gtk::Orientation::Horizontal,
-                        set_hexpand: true,
-                        set_vexpand: true,
-                        set_margin_all: 0,
-                        gtk::Box {
-                            set_orientation: gtk::Orientation::Vertical,
-                            set_halign: gtk::Align::Center,
-                            set_valign: gtk::Align::Center,
-                            set_spacing: 5,
-                            set_size_request: (350,-1),
-                            #[watch]
-                            set_visible: !self.idle,
-                            adw::Spinner {
-                                set_size_request: (60, 60),
-                            },
-                            gtk::Label {
-                                set_margin_top: 15,
-                                set_justify: gtk::Justification::Center,
-                                #[watch]
-                                set_label: &format!("Tâche {} : {}", self.worker_num+1, self.strategy_kind.as_ref().map(
-                                    |strat| {
-                                        use collomatique_strategies::Strategy;
-                                        strat.ui_name()
-                                    }
-                                ).unwrap_or("non-attribuée")),
-                                set_attributes: Some(&gtk::pango::AttrList::from_string("weight bold, scale 1.2").unwrap()),
-                            },
-                            gtk::Label {
-                                set_label: "En cours d'exécution",
-                            },
-                            gtk::Label {
-                                add_css_class: "monospace",
-                                set_margin_top: 10,
-                                #[watch]
-                                set_label: &self.elapsed(),
-                            },
+                        set_orientation: gtk::Orientation::Vertical,
+                        set_halign: gtk::Align::Center,
+                        set_valign: gtk::Align::Center,
+                        set_spacing: 6,
+                        set_size_request: (280, -1),
+                        #[watch]
+                        set_visible: !self.idle,
+                        adw::Spinner {
+                            set_size_request: (56, 56),
                         },
-                        gtk::Box {
-                            set_orientation: gtk::Orientation::Vertical,
-                            set_halign: gtk::Align::Center,
-                            set_valign: gtk::Align::Center,
-                            set_spacing: 5,
-                            set_size_request: (350,-1),
+                        gtk::Label {
+                            set_margin_top: 8,
+                            set_justify: gtk::Justification::Center,
+                            set_wrap: true,
+                            add_css_class: "title-3",
                             #[watch]
-                            set_visible: self.idle,
-                            gtk::Image::from_icon_name("media-playback-pause-symbolic") {
-                                set_size_request: (60, 60),
-                                set_pixel_size: 60,
-                            },
-                            gtk::Label {
-                                set_margin_top: 15,
-                                set_justify: gtk::Justification::Center,
-                                #[watch]
-                                set_label: &format!("Tâche {} : {}", self.worker_num+1, self.strategy_kind.as_ref().map(
-                                    |strat| {
-                                        use collomatique_strategies::Strategy;
-                                        strat.ui_name()
-                                    }
-                                ).unwrap_or("non-attribuée")),
-                                set_attributes: Some(&gtk::pango::AttrList::from_string("weight bold, scale 1.2").unwrap()),
-                            },
-                            gtk::Label {
-                                set_label: "À l'arrêt",
-                            },
-                            gtk::Label {
-                                add_css_class: "monospace",
-                                set_margin_top: 10,
-                                #[watch]
-                                set_label: &self.elapsed(),
-                            },
+                            set_label: &format!("Tâche {} : {}", self.worker_num+1, self.strategy_kind.as_ref().map(
+                                |strat| {
+                                    use collomatique_strategies::Strategy;
+                                    strat.ui_name()
+                                }
+                            ).unwrap_or("non-attribuée")),
                         },
-                        append = self.default_panel.widget(),
-                        append = self.no_objective_panel.widget(),
-                        append = self.find_closest_panel.widget(),
-                        append = self.fuzzy_panel.widget(),
-                        append = self.incremental_panel.widget(),
-                        append = self.no_objective_starter_panel.widget(),
-                        append = self.conductor_panel.widget(),
-                        gtk::Box {
-                            set_hexpand: true,
+                        gtk::Label {
+                            set_label: "En cours d'exécution",
+                            add_css_class: "dimmed",
+                        },
+                        gtk::Label {
+                            add_css_class: "monospace",
+                            add_css_class: "dimmed",
+                            set_margin_top: 4,
+                            #[watch]
+                            set_label: &self.elapsed(),
                         },
                     },
                     gtk::Box {
-                        set_hexpand: true,
-                        gtk::Label {
-                            set_hexpand: true,
-                            set_justify: gtk::Justification::Center,
-                            set_margin_all: 5,
+                        set_orientation: gtk::Orientation::Vertical,
+                        set_halign: gtk::Align::Center,
+                        set_valign: gtk::Align::Center,
+                        set_spacing: 6,
+                        set_size_request: (280, -1),
+                        #[watch]
+                        set_visible: self.idle,
+                        gtk::Image::from_icon_name("media-playback-pause-symbolic") {
+                            set_pixel_size: 56,
                             add_css_class: "dimmed",
-                            add_css_class: "monospace",
-                            #[watch]
-                            set_label: &self.last_line,
                         },
+                        gtk::Label {
+                            set_margin_top: 8,
+                            set_justify: gtk::Justification::Center,
+                            set_wrap: true,
+                            add_css_class: "title-3",
+                            #[watch]
+                            set_label: &format!("Tâche {} : {}", self.worker_num+1, self.strategy_kind.as_ref().map(
+                                |strat| {
+                                    use collomatique_strategies::Strategy;
+                                    strat.ui_name()
+                                }
+                            ).unwrap_or("non-attribuée")),
+                        },
+                        gtk::Label {
+                            set_label: "À l'arrêt",
+                            add_css_class: "dimmed",
+                        },
+                        gtk::Label {
+                            add_css_class: "monospace",
+                            add_css_class: "dimmed",
+                            set_margin_top: 4,
+                            #[watch]
+                            set_label: &self.elapsed(),
+                        },
+                    },
+                    gtk::Separator {
+                        set_orientation: gtk::Orientation::Vertical,
+                        set_margin_top: 12,
+                        set_margin_bottom: 12,
+                    },
+                    append = self.default_panel.widget(),
+                    append = self.no_objective_panel.widget(),
+                    append = self.find_closest_panel.widget(),
+                    append = self.fuzzy_panel.widget(),
+                    append = self.incremental_panel.widget(),
+                    append = self.no_objective_starter_panel.widget(),
+                    append = self.conductor_panel.widget(),
+                },
+                gtk::Box {
+                    set_hexpand: true,
+                    gtk::Label {
+                        set_hexpand: true,
+                        set_justify: gtk::Justification::Center,
+                        set_margin_start: 16,
+                        set_margin_end: 16,
+                        set_margin_bottom: 10,
+                        set_use_markup: false,
+                        add_css_class: "caption",
+                        add_css_class: "dimmed",
+                        add_css_class: "monospace",
+                        #[watch]
+                        set_label: &self.last_line,
                     },
                 },
             },

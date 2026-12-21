@@ -1,7 +1,7 @@
-use gtk::prelude::{OrientableExt, WidgetExt};
+use gtk::prelude::{BoxExt, OrientableExt, WidgetExt};
+use relm4::FactorySender;
 use relm4::gtk;
 use relm4::prelude::{DynamicIndex, FactoryComponent};
-use relm4::{FactorySender, RelmWidgetExt};
 
 /// How loud a message is: an error blocks validation, a warning flags a choice
 /// that works but costs, an info is a plain nudge.
@@ -49,16 +49,23 @@ impl FactoryComponent for MessageRow {
     view! {
         #[root]
         gtk::Box {
-            set_margin_all: 5,
+            set_margin_top: 8,
+            set_margin_bottom: 8,
+            set_margin_start: 12,
+            set_margin_end: 12,
+            set_spacing: 8,
             set_orientation: gtk::Orientation::Horizontal,
             add_css_class: self.severity.css_class(),
             gtk::Image {
-                set_margin_end: 5,
                 set_icon_name: Some(self.severity.icon_name()),
+                set_valign: gtk::Align::Start,
+                set_margin_top: 2,
             },
             gtk::Label {
                 set_halign: gtk::Align::Start,
+                set_xalign: 0.0,
                 set_wrap: true,
+                set_use_markup: false,
                 set_label: &self.message,
             },
         },

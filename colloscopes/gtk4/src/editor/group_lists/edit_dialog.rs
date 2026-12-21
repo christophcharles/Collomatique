@@ -3,7 +3,7 @@ use gtk::prelude::{AdjustmentExt, BoxExt, ButtonExt, GtkWindowExt, OrientableExt
 use relm4::FactorySender;
 use relm4::factory::FactoryView;
 use relm4::prelude::{DynamicIndex, FactoryComponent, FactoryVecDeque};
-use relm4::{ComponentParts, ComponentSender, RelmWidgetExt, SimpleComponent};
+use relm4::{ComponentParts, ComponentSender, SimpleComponent};
 use relm4::{adw, gtk};
 
 use collomatique_state_colloscopes::NonEmptyRangeInclusive;
@@ -145,12 +145,14 @@ impl SimpleComponent for Dialog {
                         set_policy: (gtk::PolicyType::Never, gtk::PolicyType::Automatic),
                         gtk::Box {
                             set_hexpand: true,
-                            set_margin_all: 5,
-                            set_spacing: 10,
+                            set_margin_top: 16,
+                            set_margin_bottom: 20,
+                            set_margin_start: 16,
+                            set_margin_end: 16,
+                            set_spacing: 18,
                             set_orientation: gtk::Orientation::Vertical,
                             adw::PreferencesGroup {
                                 set_title: "Paramètres généraux",
-                                set_margin_all: 5,
                                 set_hexpand: true,
                                 #[name(name_entry)]
                                 adw::EntryRow {
@@ -166,8 +168,7 @@ impl SimpleComponent for Dialog {
                             },
                             adw::PreferencesGroup {
                                 set_title: "Élèves par groupe",
-                                set_description: Some("Nombre d'élève dans chaque groupe"),
-                                set_margin_all: 5,
+                                set_description: Some("Nombre d'élèves dans chaque groupe"),
                                 set_hexpand: true,
                                 adw::SpinRow {
                                     set_hexpand: true,
@@ -215,11 +216,10 @@ impl SimpleComponent for Dialog {
                             adw::PreferencesGroup {
                                 set_title: "Groupes de colles",
                                 set_description: Some("Nombre et noms des groupes"),
-                                set_margin_all: 5,
                                 set_hexpand: true,
                                 adw::SpinRow {
                                     set_hexpand: true,
-                                    set_title: "Nombre de groupe",
+                                    set_title: "Nombre de groupes",
                                     #[wrap(Some)]
                                     set_adjustment = &gtk::Adjustment {
                                         set_lower: 0.,
@@ -240,7 +240,6 @@ impl SimpleComponent for Dialog {
                             },
                             #[local_ref]
                             group_name_entries_widget -> adw::PreferencesGroup {
-                                set_margin_all: 5,
                                 set_hexpand: true,
                                 #[watch]
                                 set_visible: model.selected_max_group_count > 0,
@@ -256,12 +255,14 @@ impl SimpleComponent for Dialog {
                         gtk::Box {
                             set_hexpand: true,
                             set_vexpand: true,
-                            set_margin_all: 5,
-                            set_spacing: 10,
+                            set_margin_top: 16,
+                            set_margin_bottom: 20,
+                            set_margin_start: 16,
+                            set_margin_end: 16,
+                            set_spacing: 18,
                             set_orientation: gtk::Orientation::Vertical,
                             adw::PreferencesGroup {
-                                set_title: "",
-                                set_margin_all: 5,
+                                set_title: "Remplissage",
                                 set_hexpand: true,
                                 adw::ComboRow {
                                     set_title: "Mode de remplissage",
@@ -281,7 +282,6 @@ impl SimpleComponent for Dialog {
                             student_exclusion_entries_widget -> adw::PreferencesGroup {
                                 set_title: "Élèves dans la liste",
                                 set_description: Some("Désactivez les élèves à exclure"),
-                                set_margin_all: 5,
                                 set_hexpand: true,
                                 #[watch]
                                 set_visible: model.prefill_mode == PrefillMode::Automatic && !model.ordered_students.is_empty(),
@@ -289,16 +289,14 @@ impl SimpleComponent for Dialog {
                             // Prefilled groups UI
                             gtk::Box {
                                 set_hexpand: true,
-                                set_margin_all: 0,
-                                set_spacing: 10,
+                                set_spacing: 18,
                                 set_orientation: gtk::Orientation::Vertical,
                                 #[watch]
                                 set_visible: model.prefill_mode == PrefillMode::Prefilled,
                                 #[local_ref]
                                 entries_widget -> gtk::Box {
                                     set_hexpand: true,
-                                    set_margin_all: 0,
-                                    set_spacing: 10,
+                                    set_spacing: 18,
                                     set_orientation: gtk::Orientation::Vertical,
                                 },
                             },
@@ -556,13 +554,9 @@ impl Dialog {
                     .collect();
                 self.available_students = self
                     .filtered_students
-                    .iter()
-                    .filter_map(|(id, _student)| {
-                        if selected_students.contains(id) {
-                            return None;
-                        }
-                        Some(*id)
-                    })
+                    .keys()
+                    .filter(|id| !selected_students.contains(*id))
+                    .copied()
                     .collect();
                 // Use data from prefilled groups (should match group_names.len())
                 self.group_data = groups
@@ -633,13 +627,9 @@ impl Dialog {
             .collect();
         self.available_students = self
             .filtered_students
-            .iter()
-            .filter_map(|(id, _student)| {
-                if selected_students.contains(id) {
-                    return None;
-                }
-                Some(*id)
-            })
+            .keys()
+            .filter(|id| !selected_students.contains(*id))
+            .copied()
             .collect();
 
         let mut students_so_far = BTreeSet::new();
@@ -777,6 +767,7 @@ impl FactoryComponent for GroupNameEntry {
         #[root]
         adw::EntryRow {
             set_hexpand: true,
+            set_use_markup: false,
             #[watch]
             set_title: &format!("Nom du groupe {}", self.data.group_num + 1),
             #[track(self.should_redraw)]
@@ -976,13 +967,11 @@ impl FactoryComponent for GroupEntry {
         #[root]
         root_widget = gtk::Box {
             set_hexpand: true,
-            set_margin_all: 0,
-            set_spacing: 10,
+            set_spacing: 12,
             set_orientation: gtk::Orientation::Vertical,
             adw::PreferencesGroup {
                 #[watch]
                 set_title: &self.generate_group_title(),
-                set_margin_all: 5,
                 set_hexpand: true,
                 adw::SpinRow {
                     set_hexpand: true,
@@ -1007,8 +996,9 @@ impl FactoryComponent for GroupEntry {
             },
             #[local_ref]
             entries_widget -> adw::PreferencesGroup {
-                set_margin_all: 5,
                 set_hexpand: true,
+                #[watch]
+                set_visible: self.data.selected_student_count > 0,
             },
         },
     }
@@ -1213,6 +1203,8 @@ impl FactoryComponent for StudentEntry {
     view! {
         #[root]
         root_widget = adw::ComboRow {
+            set_use_markup: false,
+            #[watch]
             set_title: &self.generate_entry_title(),
             #[track(self.should_update_list_model)]
             set_model: Some(&self.generate_students_model()),

@@ -2,7 +2,9 @@ mod advanced_dialog;
 mod group_list_group;
 mod period_group;
 
-use gtk::prelude::{BoxExt, ButtonExt, Cast, GtkWindowExt, OrientableExt, WidgetExt};
+use gtk::prelude::{
+    AdjustmentExt, BoxExt, ButtonExt, Cast, GtkWindowExt, OrientableExt, WidgetExt,
+};
 use relm4::factory::FactoryVecDeque;
 use relm4::{
     Component, ComponentController, ComponentParts, ComponentSender, Controller, RelmWidgetExt,
@@ -20,6 +22,7 @@ use crate::editor::build_model::{ConfigExtension, ExtensionOutput};
 pub struct Dialog<E: ConfigExtension> {
     hidden: bool,
     move_front: bool,
+    reset_scroll: bool,
     /// The parameters the assembled [`SolveConfig`] will build its model from, set on `Show`.
     params: Parameters,
     /// The consumer-specific part of the configuration, shown at the bottom of the window.
@@ -243,10 +246,28 @@ where
             set_visible: !model.hidden,
             set_title: Some(E::WINDOW_TITLE),
             set_default_size: (1024, 576),
+            connect_close_request[sender] => move |_| {
+                sender.input(DialogInput::Cancel);
+                gtk::glib::Propagation::Stop
+            },
+            add_controller = gtk::EventControllerKey {
+                connect_key_pressed[sender] => move |_, key, _, _| {
+                    if key == gtk::gdk::Key::Escape {
+                        sender.input(DialogInput::Cancel);
+                        gtk::glib::Propagation::Stop
+                    } else {
+                        gtk::glib::Propagation::Proceed
+                    }
+                }
+            },
             adw::ToolbarView {
                 add_top_bar = &adw::HeaderBar {
                     set_show_start_title_buttons: false,
                     set_show_end_title_buttons: false,
+                    #[wrap(Some)]
+                    set_title_widget = &adw::WindowTitle {
+                        set_title: E::WINDOW_TITLE,
+                    },
                     pack_start = &gtk::Button {
                         set_label: "Annuler",
                         connect_clicked => DialogInput::Cancel,
@@ -267,111 +288,125 @@ where
                 set_content = &gtk::Box {
                     set_hexpand: true,
                     set_vexpand: true,
-                    set_margin_all: 0,
                     set_spacing: 0,
                     set_orientation: gtk::Orientation::Vertical,
-                    gtk::Frame {
+                    gtk::Paned {
                         set_hexpand: true,
                         set_vexpand: true,
-                        set_margin_all: 5,
-                        gtk::Paned {
+                        set_orientation: gtk::Orientation::Horizontal,
+                        set_position: 510,
+                        #[wrap(Some)]
+                        set_start_child = &gtk::Box {
                             set_hexpand: true,
                             set_vexpand: true,
-                            set_margin_all: 0,
-                            set_orientation: gtk::Orientation::Horizontal,
-                            set_position: 510,
-                            #[wrap(Some)]
-                            set_start_child = &gtk::Box {
+                            set_orientation: gtk::Orientation::Vertical,
+                            gtk::Label {
+                                set_halign: gtk::Align::Start,
+                                set_margin_top: 16,
+                                set_margin_bottom: 8,
+                                set_margin_start: 16,
+                                set_margin_end: 16,
+                                add_css_class: "title-4",
+                                set_label: "Périodes",
+                                #[watch]
+                                set_visible: model.has_periods(),
+                            },
+                            #[name(periods_scrolled)]
+                            gtk::ScrolledWindow {
                                 set_hexpand: true,
                                 set_vexpand: true,
-                                set_margin_all: 0,
-                                set_orientation: gtk::Orientation::Vertical,
-                                set_spacing: 5,
-                                gtk::Label {
-                                    set_halign: gtk::Align::Center,
-                                    set_margin_all: 10,
-                                    set_label: "<b><big>Périodes</big></b>",
-                                    set_use_markup: true,
-                                    #[watch]
-                                    set_visible: model.has_periods(),
-                                },
-                                gtk::ScrolledWindow {
+                                set_policy: (gtk::PolicyType::Never, gtk::PolicyType::Automatic),
+                                #[watch]
+                                set_visible: model.has_periods(),
+                                #[local_ref]
+                                periods_box -> gtk::Box {
                                     set_hexpand: true,
-                                    set_vexpand: true,
-                                    set_policy: (gtk::PolicyType::Never, gtk::PolicyType::Automatic),
-                                    #[watch]
-                                    set_visible: model.has_periods(),
-                                    #[local_ref]
-                                    periods_box -> gtk::Box {
-                                        set_hexpand: true,
-                                        set_orientation: gtk::Orientation::Vertical,
-                                        set_margin_all: 5,
-                                        set_spacing: 10,
-                                    },
-                                },
-                                gtk::Label {
-                                    set_valign: gtk::Align::Center,
-                                    set_vexpand: true,
-                                    set_hexpand: true,
-                                    set_justify: gtk::Justification::Center,
-                                    set_label: "<b><big>Aucune période</big></b>",
-                                    set_use_markup: true,
-                                    #[watch]
-                                    set_visible: !model.has_periods(),
+                                    set_orientation: gtk::Orientation::Vertical,
+                                    set_margin_top: 8,
+                                    set_margin_bottom: 20,
+                                    set_margin_start: 16,
+                                    set_margin_end: 16,
+                                    set_spacing: 16,
                                 },
                             },
-                            #[wrap(Some)]
-                            set_end_child = &gtk::Box {
+                            gtk::Label {
+                                set_valign: gtk::Align::Center,
+                                set_vexpand: true,
+                                set_hexpand: true,
+                                set_justify: gtk::Justification::Center,
+                                add_css_class: "title-4",
+                                add_css_class: "dimmed",
+                                set_label: "Aucune période",
+                                #[watch]
+                                set_visible: !model.has_periods(),
+                            },
+                        },
+                        #[wrap(Some)]
+                        set_end_child = &gtk::Box {
+                            set_hexpand: true,
+                            set_vexpand: true,
+                            set_orientation: gtk::Orientation::Vertical,
+                            gtk::Label {
+                                set_halign: gtk::Align::Start,
+                                set_margin_top: 16,
+                                set_margin_bottom: 8,
+                                set_margin_start: 16,
+                                set_margin_end: 16,
+                                add_css_class: "title-4",
+                                set_label: "Listes automatiques",
+                                #[watch]
+                                set_visible: model.has_automatic_groups(),
+                            },
+                            #[name(group_lists_scrolled)]
+                            gtk::ScrolledWindow {
                                 set_hexpand: true,
                                 set_vexpand: true,
-                                set_margin_all: 0,
-                                set_orientation: gtk::Orientation::Vertical,
-                                set_spacing: 5,
-                                gtk::Label {
-                                    set_halign: gtk::Align::Center,
-                                    set_margin_all: 10,
-                                    set_label: "<b><big>Listes automatiques</big></b>",
-                                    set_use_markup: true,
-                                    #[watch]
-                                    set_visible: model.has_automatic_groups(),
-                                },
-                                gtk::ScrolledWindow {
+                                set_policy: (gtk::PolicyType::Never, gtk::PolicyType::Automatic),
+                                #[watch]
+                                set_visible: model.has_automatic_groups(),
+                                #[local_ref]
+                                group_lists_box -> gtk::Box {
                                     set_hexpand: true,
-                                    set_vexpand: true,
-                                    set_policy: (gtk::PolicyType::Never, gtk::PolicyType::Automatic),
-                                    #[watch]
-                                    set_visible: model.has_automatic_groups(),
-                                    #[local_ref]
-                                    group_lists_box -> gtk::Box {
-                                        set_hexpand: true,
-                                        set_orientation: gtk::Orientation::Vertical,
-                                        set_margin_all: 5,
-                                        set_spacing: 10,
-                                    },
+                                    set_orientation: gtk::Orientation::Vertical,
+                                    set_margin_top: 8,
+                                    set_margin_bottom: 20,
+                                    set_margin_start: 16,
+                                    set_margin_end: 16,
+                                    set_spacing: 16,
                                 },
-                                gtk::Label {
-                                    set_valign: gtk::Align::Center,
-                                    set_vexpand: true,
-                                    set_hexpand: true,
-                                    set_justify: gtk::Justification::Center,
-                                    set_label: "<b><big>Aucune liste automatique</big></b>",
-                                    set_use_markup: true,
-                                    #[watch]
-                                    set_visible: !model.has_automatic_groups(),
-                                },
+                            },
+                            gtk::Label {
+                                set_valign: gtk::Align::Center,
+                                set_vexpand: true,
+                                set_hexpand: true,
+                                set_justify: gtk::Justification::Center,
+                                add_css_class: "title-4",
+                                add_css_class: "dimmed",
+                                set_label: "Aucune liste automatique",
+                                #[watch]
+                                set_visible: !model.has_automatic_groups(),
                             },
                         },
                     },
+                    gtk::Separator {
+                        set_orientation: gtk::Orientation::Horizontal,
+                    },
                     gtk::Box {
-                        set_margin_all: 0,
                         set_orientation: gtk::Orientation::Horizontal,
                         set_hexpand: true,
+                        set_spacing: 12,
+                        set_margin_top: 10,
+                        set_margin_bottom: 10,
+                        set_margin_start: 16,
+                        set_margin_end: 16,
                         #[local_ref]
                         extension_widget -> gtk::Widget {},
+                        gtk::Separator {
+                            set_orientation: gtk::Orientation::Vertical,
+                        },
                         gtk::Button {
-                            add_css_class: "frame",
                             add_css_class: "warning",
-                            set_margin_all: 5,
+                            set_valign: gtk::Align::Center,
                             adw::ButtonContent {
                                 set_icon_name: "emblem-system-symbolic",
                                 set_label: "Paramètres avancés",
@@ -432,6 +467,7 @@ where
         let model = Dialog {
             hidden: true,
             move_front: false,
+            reset_scroll: false,
             params: Parameters::default(),
             extension,
             extension_value: None,
@@ -455,10 +491,12 @@ where
 
     fn update(&mut self, msg: Self::Input, sender: ComponentSender<Self>) {
         self.move_front = false;
+        self.reset_scroll = false;
         match msg {
             DialogInput::Show(config, extension_value, params) => {
                 self.hidden = false;
                 self.move_front = true;
+                self.reset_scroll = true;
                 self.params = params;
                 self.extension_value = Some(extension_value.clone());
                 self.extension.emit(E::set_value_msg(extension_value));
@@ -556,6 +594,10 @@ where
     }
 
     fn post_view(&self, widgets: &mut Self::Widgets, _sender: ComponentSender<Self>) {
+        if self.reset_scroll {
+            widgets.periods_scrolled.vadjustment().set_value(0.0);
+            widgets.group_lists_scrolled.vadjustment().set_value(0.0);
+        }
         if self.move_front {
             widgets.root_window.present();
         }

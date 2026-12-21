@@ -1,11 +1,10 @@
-use gtk::prelude::{BoxExt, ButtonExt, OrientableExt, WidgetExt};
+use adw::prelude::{ActionRowExt, PreferencesRowExt};
+use gtk::prelude::{BoxExt, ButtonExt, ListBoxRowExt, OrientableExt, WidgetExt};
 use relm4::FactorySender;
 use relm4::factory::FactoryView;
-use relm4::gtk;
 use relm4::prelude::{DynamicIndex, FactoryComponent, FactoryVecDeque};
-use relm4::{
-    Component, ComponentController, ComponentParts, ComponentSender, Controller, RelmWidgetExt,
-};
+use relm4::{Component, ComponentController, ComponentParts, ComponentSender, Controller};
+use relm4::{adw, gtk};
 
 mod limits_dialog;
 
@@ -55,83 +54,143 @@ impl Component for Settings {
         #[root]
         gtk::ScrolledWindow {
             set_hexpand: true,
-            set_margin_all: 5,
+            set_vexpand: true,
             set_policy: (gtk::PolicyType::Automatic, gtk::PolicyType::Automatic),
-            gtk::Box {
-                set_hexpand: true,
-                set_orientation: gtk::Orientation::Vertical,
-                set_margin_all: 5,
-                set_spacing: 10,
-                gtk::Label {
-                    set_halign: gtk::Align::Start,
-                    set_label: "Paramètres globaux",
-                    set_attributes: Some(&gtk::pango::AttrList::from_string("weight bold, scale 1.2").unwrap()),
-                },
-                gtk::ListBox {
+
+            adw::Clamp {
+                set_maximum_size: 840,
+                set_tightening_threshold: 600,
+
+                #[wrap(Some)]
+                set_child = &gtk::Box {
                     set_hexpand: true,
-                    add_css_class: "boxed-list",
-                    set_selection_mode: gtk::SelectionMode::None,
-                    append = &gtk::Box {
-                        set_hexpand: true,
-                        set_orientation: gtk::Orientation::Horizontal,
-                        set_margin_all: 5,
-                        set_spacing: 5,
-                        gtk::Button {
-                            set_icon_name: "document-edit-symbolic",
-                            add_css_class: "flat",
-                            set_tooltip_text: Some("Modifier les paramètres globaux"),
-                            connect_clicked => SettingsInput::EditGlobalLimits,
-                        },
-                        gtk::Separator {
+                    set_orientation: gtk::Orientation::Vertical,
+                    set_margin_top: 24,
+                    set_margin_bottom: 32,
+                    set_margin_start: 18,
+                    set_margin_end: 18,
+                    set_spacing: 30,
+
+                    // Section 1: Global settings
+                    gtk::Box {
+                        set_orientation: gtk::Orientation::Vertical,
+                        set_spacing: 16,
+
+                        gtk::Box {
                             set_orientation: gtk::Orientation::Vertical,
+                            set_spacing: 2,
+
+                            gtk::Label {
+                                add_css_class: "title-4",
+                                set_halign: gtk::Align::Start,
+                                set_label: "Paramètres globaux",
+                            },
+
+                            gtk::Label {
+                                add_css_class: "dimmed",
+                                set_use_markup: false,
+                                set_halign: gtk::Align::Start,
+                                set_xalign: 0.0,
+                                set_wrap: true,
+                                set_label: "Limites appliquées par défaut à tous les élèves qui n'ont pas de paramètres individuels.",
+                            },
                         },
-                        gtk::Label {
-                            set_halign: gtk::Align::Start,
-                            set_xalign: 0.,
-                            set_margin_start: 5,
-                            set_margin_end: 5,
-                            set_ellipsize: gtk::pango::EllipsizeMode::End,
-                            set_width_chars: 24,
-                            set_max_width_chars: 24,
-                            set_label: "Paramètres globaux",
+
+                        gtk::ListBox {
+                            set_hexpand: true,
+                            add_css_class: "boxed-list",
+                            set_selection_mode: gtk::SelectionMode::None,
+
+                            adw::ActionRow {
+                                set_use_markup: false,
+                                set_activatable: false,
+                                set_title: "Limites par défaut",
+                                #[watch]
+                                set_subtitle: &limits_to_string(&model.settings.global),
+
+                                add_suffix = &gtk::Button {
+                                    set_icon_name: "document-edit-symbolic",
+                                    add_css_class: "flat",
+                                    add_css_class: "circular",
+                                    set_valign: gtk::Align::Center,
+                                    set_tooltip_text: Some("Modifier les paramètres globaux"),
+                                    connect_clicked => SettingsInput::EditGlobalLimits,
+                                },
+                            },
                         },
-                        gtk::Separator {
+                    },
+
+                    // Section 2: Per-student settings
+                    gtk::Box {
+                        set_orientation: gtk::Orientation::Vertical,
+                        set_spacing: 16,
+
+                        gtk::Box {
                             set_orientation: gtk::Orientation::Vertical,
+                            set_spacing: 2,
+
+                            gtk::Label {
+                                add_css_class: "title-4",
+                                set_halign: gtk::Align::Start,
+                                set_label: "Paramètres par élève",
+                            },
+
+                            gtk::Label {
+                                add_css_class: "dimmed",
+                                set_use_markup: false,
+                                set_halign: gtk::Align::Start,
+                                set_xalign: 0.0,
+                                set_wrap: true,
+                                #[watch]
+                                set_label: &model.students_section_subtitle(),
+                            },
                         },
-                        gtk::Label {
-                            set_halign: gtk::Align::Start,
-                            set_xalign: 0.,
-                            set_margin_start: 5,
-                            set_margin_end: 5,
+
+                        #[local_ref]
+                        students_widget -> gtk::ListBox {
+                            set_hexpand: true,
+                            add_css_class: "boxed-list",
+                            set_selection_mode: gtk::SelectionMode::None,
                             #[watch]
-                            set_label: &limits_to_string(&model.settings.global),
-                            set_attributes: Some(&gtk::pango::AttrList::from_string("style italic, scale 0.8").unwrap()),
+                            set_visible: !model.students.student_map.is_empty(),
+                        },
+
+                        // Empty state card
+                        gtk::Box {
+                            add_css_class: "card",
+                            set_orientation: gtk::Orientation::Vertical,
+                            set_halign: gtk::Align::Fill,
+                            #[watch]
+                            set_visible: model.students.student_map.is_empty(),
+
+                            gtk::Box {
+                                set_orientation: gtk::Orientation::Vertical,
+                                set_spacing: 8,
+                                set_margin_top: 28,
+                                set_margin_bottom: 28,
+                                set_margin_start: 24,
+                                set_margin_end: 24,
+
+                                gtk::Label {
+                                    add_css_class: "title-4",
+                                    set_halign: gtk::Align::Center,
+                                    set_justify: gtk::Justification::Center,
+                                    set_wrap: true,
+                                    set_label: "Aucun élève enregistré",
+                                },
+
+                                gtk::Label {
+                                    add_css_class: "dimmed",
+                                    set_halign: gtk::Align::Center,
+                                    set_justify: gtk::Justification::Center,
+                                    set_wrap: true,
+                                    set_label: "Ajoutez des élèves depuis le panneau Élèves pour définir des limites individuelles.",
+                                },
+                            },
                         },
                     },
                 },
-                gtk::Label {
-                    set_margin_top: 30,
-                    set_halign: gtk::Align::Start,
-                    set_label: "Paramètres par élève",
-                    set_attributes: Some(&gtk::pango::AttrList::from_string("weight bold, scale 1.2").unwrap()),
-                },
-                gtk::Label {
-                    set_margin_top: 10,
-                    #[watch]
-                    set_visible: model.students.student_map.is_empty(),
-                    set_halign: gtk::Align::Start,
-                    set_label: "<i>Aucun élève à afficher</i>",
-                    set_use_markup: true,
-                },
-                #[local_ref]
-                students_widget -> gtk::ListBox {
-                    set_hexpand: true,
-                    add_css_class: "boxed-list",
-                    set_selection_mode: gtk::SelectionMode::None,
-                    #[watch]
-                    set_visible: !model.students.student_map.is_empty(),
-                },
-            }
+            },
         }
     }
 
@@ -240,6 +299,32 @@ impl Component for Settings {
 }
 
 impl Settings {
+    fn students_section_subtitle(&self) -> String {
+        let total = self.students.student_map.len();
+        if total == 0 {
+            return String::from(
+                "Définissez des limites individuelles pour déroger aux paramètres globaux pour certains élèves.",
+            );
+        }
+        let custom_count = self
+            .students
+            .student_map
+            .iter()
+            .filter(|(id, _)| self.settings.students.get(id).is_some())
+            .count();
+        if custom_count == 0 {
+            let word = if total <= 1 { "élève" } else { "élèves" };
+            format!("Aucun paramètre individuel ({total} {word} avec les paramètres globaux).")
+        } else {
+            let word = if custom_count <= 1 {
+                "élève avec des paramètres personnalisés"
+            } else {
+                "élèves avec des paramètres personnalisés"
+            };
+            format!("{custom_count} {word} sur {total}.")
+        }
+    }
+
     fn update_student_entries(&mut self) {
         let mut students: Vec<_> = self
             .students
@@ -315,9 +400,9 @@ fn limits_to_string(limits: &collomatique_state_colloscopes::settings::Limits) -
     }
 
     if parts.is_empty() {
-        String::from("aucune contrainte")
+        String::from("Aucune contrainte")
     } else {
-        parts.join("    ―    ")
+        parts.join(" · ")
     }
 }
 
@@ -348,14 +433,18 @@ pub enum StudentEntryOutput {
 
 impl StudentEntry {
     fn generate_edit_tooltip_text(&self) -> String {
-        format!("Modifier les paramètres de {}", self.data.student_name,)
+        format!("Modifier les paramètres de {}", self.data.student_name)
     }
 
     fn generate_delete_tooltip_text(&self) -> String {
-        format!(
-            "Supprimer les paramètres spécifiques à {}",
-            self.data.student_name,
-        )
+        if self.data.limits.is_some() {
+            format!(
+                "Réinitialiser les paramètres de {} aux paramètres globaux",
+                self.data.student_name,
+            )
+        } else {
+            String::from("Cet élève utilise déjà les paramètres globaux")
+        }
     }
 
     fn generate_limits_text(&self) -> String {
@@ -363,6 +452,14 @@ impl StudentEntry {
             Some(limits) => limits_to_string(limits),
             None => "Paramètres globaux appliqués".into(),
         }
+    }
+
+    fn generate_row_tooltip(&self) -> String {
+        format!(
+            "{}\n{}",
+            self.data.student_name,
+            self.generate_limits_text()
+        )
     }
 }
 
@@ -376,62 +473,54 @@ impl FactoryComponent for StudentEntry {
 
     view! {
         #[root]
-        gtk::Box {
-            set_hexpand: true,
-            set_margin_all: 5,
-            set_orientation: gtk::Orientation::Horizontal,
-            set_spacing: 5,
-            gtk::Button {
-                set_icon_name: "document-edit-symbolic",
-                add_css_class: "flat",
-                connect_clicked => StudentEntryInput::EditClicked,
-                #[watch]
-                set_tooltip_text: Some(&self.generate_edit_tooltip_text()),
-            },
-            gtk::Separator {
-                set_orientation: gtk::Orientation::Vertical,
-            },
-            gtk::Label {
-                set_halign: gtk::Align::Start,
-                set_xalign: 0.,
-                set_margin_start: 5,
-                set_margin_end: 5,
-                set_ellipsize: gtk::pango::EllipsizeMode::End,
-                set_width_chars: 24,
-                set_max_width_chars: 24,
-                #[watch]
-                set_label: &self.data.student_name,
-                #[watch]
-                set_tooltip_text: Some(&self.data.student_name),
-            },
-            gtk::Separator {
-                set_orientation: gtk::Orientation::Vertical,
-            },
-            gtk::Label {
-                set_halign: gtk::Align::Start,
-                set_xalign: 0.,
-                set_margin_start: 5,
-                set_margin_end: 5,
-                #[watch]
-                set_label: &self.generate_limits_text(),
-                set_attributes: Some(&gtk::pango::AttrList::from_string("style italic, scale 0.8").unwrap()),
-            },
-            gtk::Box {
-                set_hexpand: true,
-            },
-            gtk::Separator {
-                set_orientation: gtk::Orientation::Vertical,
-                #[watch]
-                set_visible: self.data.limits.is_some(),
-            },
-            gtk::Button {
-                set_icon_name: "edit-delete-symbolic",
-                add_css_class: "flat",
-                connect_clicked => StudentEntryInput::DeleteClicked,
-                #[watch]
-                set_tooltip_text: Some(&self.generate_delete_tooltip_text()),
-                #[watch]
-                set_visible: self.data.limits.is_some(),
+        adw::ActionRow {
+            set_use_markup: false,
+            set_activatable: false,
+            set_title_lines: 1,
+            #[watch]
+            set_title: &self.data.student_name,
+            #[watch]
+            set_subtitle: &self.generate_limits_text(),
+            #[watch]
+            set_tooltip_text: Some(&self.generate_row_tooltip()),
+
+            add_suffix = &gtk::Box {
+                set_orientation: gtk::Orientation::Horizontal,
+                set_spacing: 4,
+                set_valign: gtk::Align::Center,
+
+                gtk::Label {
+                    add_css_class: "accent",
+                    add_css_class: "caption-heading",
+                    set_use_markup: false,
+                    set_valign: gtk::Align::Center,
+                    set_margin_end: 6,
+                    set_label: "Personnalisé",
+                    #[watch]
+                    set_visible: self.data.limits.is_some(),
+                },
+
+                gtk::Button {
+                    set_icon_name: "document-edit-symbolic",
+                    add_css_class: "flat",
+                    add_css_class: "circular",
+                    set_valign: gtk::Align::Center,
+                    connect_clicked => StudentEntryInput::EditClicked,
+                    #[watch]
+                    set_tooltip_text: Some(&self.generate_edit_tooltip_text()),
+                },
+
+                gtk::Button {
+                    set_icon_name: "edit-delete-symbolic",
+                    add_css_class: "flat",
+                    add_css_class: "circular",
+                    set_valign: gtk::Align::Center,
+                    connect_clicked => StudentEntryInput::DeleteClicked,
+                    #[watch]
+                    set_sensitive: self.data.limits.is_some(),
+                    #[watch]
+                    set_tooltip_text: Some(&self.generate_delete_tooltip_text()),
+                },
             },
         }
     }

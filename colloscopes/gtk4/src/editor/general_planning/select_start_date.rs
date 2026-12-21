@@ -55,7 +55,7 @@ impl Dialog {
 
     fn generate_selected_date_text(&self) -> String {
         format!(
-            "Date sélectionnée: {}",
+            "Date sélectionnée : {}",
             self.start_date.monday().format("%d/%m/%Y")
         )
     }
@@ -95,8 +95,8 @@ impl SimpleComponent for Dialog {
                 set_content = &gtk::Box {
                     set_hexpand: true,
                     set_orientation: gtk::Orientation::Vertical,
-                    set_spacing: 5,
-                    set_margin_all: 5,
+                    set_spacing: 10,
+                    set_margin_all: 12,
                     #[name(calendar)]
                     gtk::Calendar {
                         #[track(model.update_date)]
@@ -133,6 +133,7 @@ impl SimpleComponent for Dialog {
                         },
                     },
                     gtk::Label {
+                        add_css_class: "heading",
                         #[watch]
                         set_label: &model.generate_selected_date_text(),
                     },
@@ -150,10 +151,10 @@ impl SimpleComponent for Dialog {
             hidden: true,
             move_front: false,
             start_date: collomatique_time::WeekStart::new(
-                chrono::NaiveDate::from_ymd_opt(2025, 09, 01).unwrap(),
+                chrono::NaiveDate::from_ymd_opt(2025, 9, 1).unwrap(),
             )
             .unwrap(),
-            current_selected_date: chrono::NaiveDate::from_ymd_opt(2025, 09, 01).unwrap(),
+            current_selected_date: chrono::NaiveDate::from_ymd_opt(2025, 9, 1).unwrap(),
             update_date: false,
         };
 

@@ -1,7 +1,6 @@
 use adw::prelude::{ComboRowExt, EditableExt, PreferencesRowExt};
-use gtk::prelude::{BoxExt, ButtonExt, GtkWindowExt, WidgetExt};
-use relm4::gtk::prelude::OrientableExt;
-use relm4::{ComponentParts, ComponentSender, RelmWidgetExt, SimpleComponent};
+use gtk::prelude::{AdjustmentExt, BoxExt, ButtonExt, GtkWindowExt, OrientableExt, WidgetExt};
+use relm4::{ComponentParts, ComponentSender, SimpleComponent};
 use relm4::{adw, gtk};
 
 use collomatique_state_colloscopes::export_config;
@@ -73,11 +72,17 @@ impl SimpleComponent for Dialog {
             set_visible: !model.hidden,
             #[watch]
             set_title: Some(&format!("Configuration : {}", model.sheet_display_name)),
-            set_default_size: (500, 285),
+            set_default_size: (500, 320),
             adw::ToolbarView {
                 add_top_bar = &adw::HeaderBar {
                     set_show_start_title_buttons: false,
                     set_show_end_title_buttons: false,
+                    #[wrap(Some)]
+                    set_title_widget = &adw::WindowTitle {
+                        set_title: "Configuration de la feuille",
+                        #[watch]
+                        set_subtitle: &model.sheet_display_name,
+                    },
                     pack_start = &gtk::Button {
                         set_label: "Annuler",
                         connect_clicked => DialogInput::Cancel,
@@ -88,21 +93,25 @@ impl SimpleComponent for Dialog {
                         connect_clicked => DialogInput::Accept,
                     },
                 },
+                #[name(scrolled_window)]
                 #[wrap(Some)]
                 set_content = &gtk::ScrolledWindow {
                     set_hexpand: true,
                     set_policy: (gtk::PolicyType::Never, gtk::PolicyType::Automatic),
                     gtk::Box {
                         set_hexpand: true,
-                        set_margin_all: 5,
-                        set_spacing: 10,
+                        set_margin_top: 16,
+                        set_margin_bottom: 20,
+                        set_margin_start: 16,
+                        set_margin_end: 16,
+                        set_spacing: 18,
                         set_orientation: gtk::Orientation::Vertical,
                         adw::PreferencesGroup {
-                            set_margin_all: 5,
                             set_hexpand: true,
 
                             #[name(sheet_name_entry)]
                             adw::EntryRow {
+                                set_use_markup: false,
                                 set_title: "Nom de la feuille",
                                 #[track(model.should_redraw)]
                                 set_text: &model.config.sheet_name,
@@ -114,6 +123,7 @@ impl SimpleComponent for Dialog {
 
                             #[name(orientation_combo)]
                             adw::ComboRow {
+                                set_use_markup: false,
                                 set_title: "Orientation de la page",
                                 set_model: Some(&Self::generate_orientation_model()),
                                 #[track(Self::orientation_to_selected(model.config.orientation.as_ref()) != orientation_combo.selected())]
@@ -128,6 +138,7 @@ impl SimpleComponent for Dialog {
 
                             #[name(show_emails_switch)]
                             adw::SwitchRow {
+                                set_use_markup: false,
                                 set_title: "Afficher les emails",
                                 #[track(model.config.show_emails != show_emails_switch.is_active())]
                                 set_active: model.config.show_emails,
@@ -138,6 +149,7 @@ impl SimpleComponent for Dialog {
 
                             #[name(show_tel_switch)]
                             adw::SwitchRow {
+                                set_use_markup: false,
                                 set_title: "Afficher les téléphones",
                                 #[track(model.config.show_tel != show_tel_switch.is_active())]
                                 set_active: model.config.show_tel,
@@ -225,6 +237,10 @@ impl SimpleComponent for Dialog {
     fn post_view(&self, widgets: &mut Self::Widgets, _sender: ComponentSender<Self>) {
         if self.move_front {
             widgets.root_window.present();
+        }
+        if self.should_redraw {
+            let adj = widgets.scrolled_window.vadjustment();
+            adj.set_value(0.);
         }
     }
 }

@@ -47,6 +47,7 @@ impl FactoryComponent for SpecRow {
         #[root]
         adw::EntryRow {
             set_hexpand: true,
+            set_use_markup: false,
             #[watch]
             set_title: &self.data.title,
             #[track(self.should_redraw)]

@@ -268,211 +268,227 @@ where
                         set_vexpand: true,
                         set_halign: gtk::Align::Center,
                         set_valign: gtk::Align::Center,
-                        set_spacing: 5,
+                        set_spacing: 12,
                         #[watch]
                         set_visible: model.initializing,
                         adw::Spinner {
-                            set_size_request: (64, 64),
+                            set_size_request: (48, 48),
                         },
                         gtk::Label {
-                            set_margin_top: 15,
-                            set_label: "Initialisation...",
-                            set_attributes: Some(&gtk::pango::AttrList::from_string("weight bold, scale 1.2").unwrap()),
+                            set_label: "Initialisation…",
+                            add_css_class: "title-3",
                         },
                     },
                     gtk::Box {
                         set_hexpand: true,
                         set_vexpand: true,
-                        set_margin_all: 0,
+                        set_orientation: gtk::Orientation::Vertical,
                         #[watch]
                         set_visible: !model.initializing && model.displayed_worker.is_none() && !model.show_debug,
-                        gtk::Frame {
-                            set_margin_all: 5,
+                        gtk::Box {
                             set_hexpand: true,
                             set_vexpand: true,
+                            set_orientation: gtk::Orientation::Horizontal,
+                            set_margin_top: 20,
+                            set_margin_bottom: 12,
+                            set_margin_start: 24,
+                            set_margin_end: 24,
+                            set_spacing: 24,
                             gtk::Box {
-                                set_margin_all: 0,
-                                set_hexpand: true,
-                                set_vexpand: true,
                                 set_orientation: gtk::Orientation::Vertical,
+                                set_halign: gtk::Align::Center,
+                                set_valign: gtk::Align::Center,
+                                set_spacing: 6,
+                                set_size_request: (280, -1),
+                                #[watch]
+                                set_visible: model.is_running,
+                                adw::Spinner {
+                                    set_size_request: (56, 56),
+                                },
+                                gtk::Label {
+                                    set_justify: gtk::Justification::Center,
+                                    set_wrap: true,
+                                    set_margin_top: 8,
+                                    set_label: "Exécution en cours…",
+                                    add_css_class: "title-3",
+                                },
+                                gtk::Label {
+                                    add_css_class: "monospace",
+                                    add_css_class: "dimmed",
+                                    set_margin_top: 4,
+                                    #[watch]
+                                    set_label: &model.global_elapsed(),
+                                },
+                            },
+                            gtk::Box {
+                                set_orientation: gtk::Orientation::Vertical,
+                                set_halign: gtk::Align::Center,
+                                set_valign: gtk::Align::Center,
+                                set_spacing: 6,
+                                set_size_request: (280, -1),
+                                #[watch]
+                                set_visible: !model.is_running && !model.end_with_error,
+                                gtk::Image::from_icon_name("object-select-symbolic") {
+                                    set_pixel_size: 56,
+                                    add_css_class: "success",
+                                },
+                                gtk::Label {
+                                    set_justify: gtk::Justification::Center,
+                                    set_wrap: true,
+                                    set_margin_top: 8,
+                                    set_label: "Exécution terminée",
+                                    add_css_class: "title-3",
+                                },
+                                gtk::Label {
+                                    add_css_class: "monospace",
+                                    add_css_class: "dimmed",
+                                    set_margin_top: 4,
+                                    #[watch]
+                                    set_label: &model.global_elapsed(),
+                                },
+                            },
+                            gtk::Box {
+                                set_orientation: gtk::Orientation::Vertical,
+                                set_halign: gtk::Align::Center,
+                                set_valign: gtk::Align::Center,
+                                set_spacing: 6,
+                                set_size_request: (280, -1),
+                                #[watch]
+                                set_visible: !model.is_running && model.end_with_error,
+                                gtk::Image::from_icon_name("dialog-error-symbolic") {
+                                    set_pixel_size: 56,
+                                    add_css_class: "error",
+                                },
+                                gtk::Label {
+                                    set_justify: gtk::Justification::Center,
+                                    set_wrap: true,
+                                    set_margin_top: 8,
+                                    set_label: "Erreur pendant l'exécution",
+                                    add_css_class: "title-3",
+                                    add_css_class: "error",
+                                },
+                                gtk::Label {
+                                    add_css_class: "monospace",
+                                    add_css_class: "dimmed",
+                                    set_margin_top: 4,
+                                    #[watch]
+                                    set_label: &model.global_elapsed(),
+                                },
+                            },
+                            gtk::Separator {
+                                set_orientation: gtk::Orientation::Vertical,
+                                set_margin_top: 12,
+                                set_margin_bottom: 12,
+                            },
+                            gtk::Box {
+                                set_orientation: gtk::Orientation::Vertical,
+                                set_hexpand: true,
+                                set_halign: gtk::Align::Start,
+                                set_valign: gtk::Align::Center,
+                                set_spacing: 8,
                                 gtk::Box {
-                                    set_margin_all: 0,
-                                    set_hexpand: true,
-                                    set_vexpand: true,
                                     set_orientation: gtk::Orientation::Horizontal,
-                                    gtk::Box {
-                                        set_orientation: gtk::Orientation::Vertical,
-                                        set_halign: gtk::Align::Center,
-                                        set_valign: gtk::Align::Center,
-                                        set_spacing: 5,
-                                        set_size_request: (350,-1),
+                                    set_spacing: 6,
+                                    gtk::Label {
+                                        set_label: "Meilleur objectif trouvé :",
+                                        add_css_class: "heading",
+                                    },
+                                    gtk::Label {
+                                        add_css_class: "numeric",
                                         #[watch]
-                                        set_visible: model.is_running,
-                                        adw::Spinner {
-                                            set_size_request: (60, 60),
-                                        },
-                                        gtk::Label {
-                                            set_justify: gtk::Justification::Center,
-                                            set_margin_top: 15,
-                                            set_label: "Exécution en cours",
-                                            set_attributes: Some(&gtk::pango::AttrList::from_string("weight bold, scale 1.2").unwrap()),
-                                        },
-                                        gtk::Label {
-                                            add_css_class: "monospace",
-                                            set_margin_top: 10,
-                                            #[watch]
-                                            set_label: &model.global_elapsed(),
-                                        },
-                                    },
-                                    gtk::Box {
-                                        set_orientation: gtk::Orientation::Vertical,
-                                        set_halign: gtk::Align::Center,
-                                        set_valign: gtk::Align::Center,
-                                        set_spacing: 5,
-                                        set_size_request: (350,-1),
-                                        #[watch]
-                                        set_visible: !model.is_running && !model.end_with_error,
-                                        gtk::Image::from_icon_name("object-select-symbolic") {
-                                            set_size_request: (60, 60),
-                                            set_pixel_size: 60,
-                                        },
-                                        gtk::Label {
-                                            set_justify: gtk::Justification::Center,
-                                            set_margin_top: 15,
-                                            set_label: "Exécution terminée",
-                                            set_attributes: Some(&gtk::pango::AttrList::from_string("weight bold, scale 1.2").unwrap()),
-                                        },
-                                        gtk::Label {
-                                            add_css_class: "monospace",
-                                            set_margin_top: 10,
-                                            #[watch]
-                                            set_label: &model.global_elapsed(),
-                                        },
-                                    },
-                                    gtk::Box {
-                                        set_orientation: gtk::Orientation::Vertical,
-                                        set_halign: gtk::Align::Center,
-                                        set_valign: gtk::Align::Center,
-                                        set_spacing: 5,
-                                        set_size_request: (350,-1),
-                                        #[watch]
-                                        set_visible: !model.is_running && model.end_with_error,
-                                        gtk::Image::from_icon_name("dialog-error-symbolic") {
-                                            set_size_request: (60, 60),
-                                            set_pixel_size: 60,
-                                        },
-                                        gtk::Label {
-                                            set_justify: gtk::Justification::Center,
-                                            set_margin_top: 15,
-                                            set_label: "Erreur pendant l'exécution",
-                                            set_attributes: Some(&gtk::pango::AttrList::from_string("weight bold, scale 1.2").unwrap()),
-                                        },
-                                        gtk::Label {
-                                            add_css_class: "monospace",
-                                            set_margin_top: 10,
-                                            #[watch]
-                                            set_label: &model.global_elapsed(),
-                                        },
-                                    },
-                                    gtk::Box {
-                                        set_orientation: gtk::Orientation::Vertical,
-                                        set_halign: gtk::Align::Start,
-                                        set_valign: gtk::Align::Center,
-                                        set_spacing: 5,
-                                        gtk::Box {
-                                            set_orientation: gtk::Orientation::Horizontal,
-                                            gtk::Label {
-                                                set_label: "Meilleur objectif trouvé : ",
-                                                set_attributes: Some(&gtk::pango::AttrList::from_string("weight bold").unwrap()),
-                                            },
-                                            gtk::Label {
-                                                #[watch]
-                                                set_label: &model.best_found_cost(),
-                                            },
-                                        },
-                                        gtk::Box {
-                                            set_orientation: gtk::Orientation::Horizontal,
-                                            gtk::Label {
-                                                set_label: "Meilleur objectif possible : ",
-                                                set_attributes: Some(&gtk::pango::AttrList::from_string("weight bold").unwrap()),
-                                            },
-                                            gtk::Label {
-                                                #[watch]
-                                                set_label: &model.best_possible_cost(),
-                                            },
-                                        },
-                                        gtk::Box {
-                                            set_orientation: gtk::Orientation::Horizontal,
-                                            gtk::Label {
-                                                set_label: "Sens de l'objectif : ",
-                                                set_attributes: Some(&gtk::pango::AttrList::from_string("weight bold").unwrap()),
-                                            },
-                                            gtk::Label {
-                                                #[watch]
-                                                set_label: &model.objective_sense(),
-                                            },
-                                        },
-                                        gtk::Box {
-                                            set_orientation: gtk::Orientation::Horizontal,
-                                            gtk::Label {
-                                                set_label: "Meilleure solution depuis : ",
-                                                set_attributes: Some(&gtk::pango::AttrList::from_string("weight bold").unwrap()),
-                                            },
-                                            gtk::Label {
-                                                add_css_class: "monospace",
-                                                #[watch]
-                                                set_label: &model.best_solution_elapsed(),
-                                            },
-                                        },
-                                        gtk::Box {
-                                            set_orientation: gtk::Orientation::Horizontal,
-                                            gtk::Label {
-                                                set_label: "Tâches actives : ",
-                                                set_attributes: Some(&gtk::pango::AttrList::from_string("weight bold").unwrap()),
-                                            },
-                                            gtk::Label {
-                                                #[watch]
-                                                set_label: &format!(
-                                                    "{}/{}",
-                                                    model.worker_strategies.iter().filter(|x| x.is_some()).count(),
-                                                    model.worker_strategies.len(),
-                                                ),
-                                            },
-                                        },
-                                        // One label for the three sentences that were three labels:
-                                        // only ever one of them could be visible at a time.
-                                        gtk::Label {
-                                            set_margin_top: 15,
-                                            set_attributes: Some(&gtk::pango::AttrList::from_string("weight bold, scale 1.2").unwrap()),
-                                            #[watch]
-                                            set_label: model.verdict.map_or("", collomatique_ui_text::solver::solve_verdict_text),
-                                            #[watch]
-                                            set_visible: !model.is_running && model.verdict.is_some(),
-                                        },
-                                    },
-                                    gtk::Box {
-                                        set_hexpand: true,
+                                        set_label: &model.best_found_cost(),
                                     },
                                 },
                                 gtk::Box {
-                                    set_hexpand: true,
+                                    set_orientation: gtk::Orientation::Horizontal,
+                                    set_spacing: 6,
                                     gtk::Label {
-                                        set_hexpand: true,
-                                        set_justify: gtk::Justification::Center,
-                                        set_margin_all: 5,
-                                        add_css_class: "dimmed",
+                                        set_label: "Meilleur objectif possible :",
+                                        add_css_class: "heading",
+                                    },
+                                    gtk::Label {
+                                        add_css_class: "numeric",
+                                        #[watch]
+                                        set_label: &model.best_possible_cost(),
+                                    },
+                                },
+                                gtk::Box {
+                                    set_orientation: gtk::Orientation::Horizontal,
+                                    set_spacing: 6,
+                                    gtk::Label {
+                                        set_label: "Sens de l'objectif :",
+                                        add_css_class: "heading",
+                                    },
+                                    gtk::Label {
+                                        #[watch]
+                                        set_label: &model.objective_sense(),
+                                    },
+                                },
+                                gtk::Box {
+                                    set_orientation: gtk::Orientation::Horizontal,
+                                    set_spacing: 6,
+                                    gtk::Label {
+                                        set_label: "Meilleure solution depuis :",
+                                        add_css_class: "heading",
+                                    },
+                                    gtk::Label {
                                         add_css_class: "monospace",
                                         #[watch]
-                                        set_label: &model.last_line,
+                                        set_label: &model.best_solution_elapsed(),
                                     },
                                 },
+                                gtk::Box {
+                                    set_orientation: gtk::Orientation::Horizontal,
+                                    set_spacing: 6,
+                                    gtk::Label {
+                                        set_label: "Tâches actives :",
+                                        add_css_class: "heading",
+                                    },
+                                    gtk::Label {
+                                        add_css_class: "numeric",
+                                        #[watch]
+                                        set_label: &format!(
+                                            "{}/{}",
+                                            model.worker_strategies.iter().filter(|x| x.is_some()).count(),
+                                            model.worker_strategies.len(),
+                                        ),
+                                    },
+                                },
+                                // One label for the verdict sentences: only ever one is shown at a time.
+                                gtk::Label {
+                                    set_margin_top: 12,
+                                    set_xalign: 0.0,
+                                    set_wrap: true,
+                                    #[watch]
+                                    set_css_classes: model.verdict_css_classes(),
+                                    #[watch]
+                                    set_label: model.verdict.map_or("", collomatique_ui_text::solver::solve_verdict_text),
+                                    #[watch]
+                                    set_visible: !model.is_running && model.verdict.is_some(),
+                                },
+                            },
+                        },
+                        gtk::Box {
+                            set_hexpand: true,
+                            gtk::Label {
+                                set_hexpand: true,
+                                set_justify: gtk::Justification::Center,
+                                set_margin_start: 16,
+                                set_margin_end: 16,
+                                set_margin_bottom: 10,
+                                set_use_markup: false,
+                                add_css_class: "caption",
+                                add_css_class: "dimmed",
+                                add_css_class: "monospace",
+                                #[watch]
+                                set_label: &model.last_line,
                             },
                         },
                     },
                     gtk::Box {
                         set_hexpand: true,
                         set_vexpand: true,
-                        set_margin_all: 0,
+                        set_margin_all: 6,
                         #[watch]
                         set_visible: !model.initializing && model.displayed_worker.is_none() && model.show_debug,
                         append: model.global_debug_view.widget(),
@@ -484,10 +500,15 @@ where
                         #[watch]
                         set_visible: !model.initializing && model.displayed_worker.is_some(),
                     },
+                    gtk::Separator {
+                        set_orientation: gtk::Orientation::Horizontal,
+                        #[watch]
+                        set_visible: !model.initializing,
+                    },
                     gtk::Box {
                         set_orientation: gtk::Orientation::Horizontal,
                         set_hexpand: true,
-                        set_margin_all: 5,
+                        set_margin_all: 6,
                         set_spacing: 10,
                         #[watch]
                         set_visible: !model.initializing,
@@ -496,7 +517,7 @@ where
                         report_errors_box -> gtk::Box {
                             set_orientation: gtk::Orientation::Horizontal,
                             set_valign: gtk::Align::Center,
-                            set_spacing: 5,
+                            set_spacing: 6,
                         },
                         gtk::Box {
                             set_hexpand: true,
@@ -504,22 +525,23 @@ where
                         gtk::Box {
                             set_orientation: gtk::Orientation::Horizontal,
                             set_valign: gtk::Align::Center,
-                            set_spacing: 5,
+                            set_spacing: 6,
                             #[watch]
                             set_visible: model.is_running,
                             adw::Spinner {},
                             gtk::Label {
-                                set_label: "Exécution en cours",
+                                set_label: "Exécution en cours…",
                             },
                         },
                         gtk::Box {
                             set_orientation: gtk::Orientation::Horizontal,
                             set_valign: gtk::Align::Center,
+                            set_spacing: 6,
                             #[watch]
                             set_visible: !model.is_running && !model.end_with_error,
                             gtk::Image::from_icon_name("object-select-symbolic") {
-                                set_size_request: (30, 30),
-                                set_icon_size: gtk::IconSize::Normal,
+                                set_pixel_size: 16,
+                                add_css_class: "success",
                             },
                             gtk::Label {
                                 set_label: "Exécution terminée",
@@ -528,11 +550,12 @@ where
                         gtk::Box {
                             set_orientation: gtk::Orientation::Horizontal,
                             set_valign: gtk::Align::Center,
+                            set_spacing: 6,
                             #[watch]
                             set_visible: !model.is_running && model.end_with_error,
                             gtk::Image::from_icon_name("dialog-error-symbolic") {
-                                set_size_request: (30, 30),
-                                set_icon_size: gtk::IconSize::Normal,
+                                set_pixel_size: 16,
+                                add_css_class: "error",
                             },
                             gtk::Label {
                                 set_label: "Erreur pendant l'exécution",
@@ -1110,6 +1133,15 @@ impl<B: UsableData + 'static, E: UsableData + 'static, C: UsableData + 'static> 
             (Some(s), Some(e)) => format_elapsed(e.saturating_duration_since(s)),
             (Some(s), None) => format_elapsed(s.elapsed()),
             _ => "-".to_string(),
+        }
+    }
+
+    fn verdict_css_classes(&self) -> &'static [&'static str] {
+        match self.verdict {
+            Some(SolveVerdict::Optimal | SolveVerdict::Feasible) => &["title-4", "success"],
+            Some(SolveVerdict::NoSolution) => &["title-4", "warning"],
+            Some(SolveVerdict::Error) => &["title-4", "error"],
+            None => &["title-4"],
         }
     }
 }

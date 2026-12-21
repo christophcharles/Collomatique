@@ -1,9 +1,9 @@
-use gtk::prelude::{BoxExt, ButtonExt, OrientableExt, WidgetExt};
+use adw::prelude::{ActionRowExt, PreferencesRowExt};
+use gtk::prelude::{ButtonExt, ListBoxRowExt, WidgetExt};
 use relm4::FactorySender;
-use relm4::RelmWidgetExt;
 use relm4::factory::FactoryView;
-use relm4::gtk;
 use relm4::prelude::{DynamicIndex, FactoryComponent};
+use relm4::{adw, gtk};
 
 #[derive(Debug)]
 pub struct EntryData {
@@ -38,7 +38,7 @@ impl Entry {
 
     fn generate_remaining_student_text(&self) -> String {
         match self.remaining_student_count {
-            0 => "liste complète".into(),
+            0 => "Liste complète".into(),
             1 => "1 élève sans groupe".into(),
             _ => format!("{} élèves sans groupe", self.remaining_student_count),
         }
@@ -55,45 +55,24 @@ impl FactoryComponent for Entry {
 
     view! {
         #[root]
-        gtk::Box {
-            set_hexpand: true,
-            set_margin_all: 5,
-            set_orientation: gtk::Orientation::Horizontal,
-            set_spacing: 5,
-            gtk::Button {
+        adw::ActionRow {
+            set_activatable: false,
+            set_use_markup: false,
+            set_title_lines: 1,
+            #[watch]
+            set_title: &self.generate_list_name(),
+            #[watch]
+            set_tooltip_text: Some(&self.generate_list_name()),
+            #[watch]
+            set_subtitle: &self.generate_remaining_student_text(),
+
+            add_suffix = &gtk::Button {
                 set_icon_name: "document-edit-symbolic",
                 add_css_class: "flat",
+                add_css_class: "circular",
+                set_valign: gtk::Align::Center,
+                set_tooltip_text: Some("Modifier la répartition des groupes"),
                 connect_clicked => EntryInput::EditClicked,
-                set_tooltip_text: Some("Modifier les paramètres"),
-            },
-            gtk::Separator {
-                set_orientation: gtk::Orientation::Vertical,
-            },
-            gtk::Label {
-                set_halign: gtk::Align::Start,
-                set_xalign: 0.,
-                set_margin_start: 5,
-                set_margin_end: 5,
-                set_ellipsize: gtk::pango::EllipsizeMode::End,
-                set_width_chars: 20,
-                set_max_width_chars: 20,
-                #[watch]
-                set_label: &self.generate_list_name(),
-                #[watch]
-                set_tooltip_text: Some(&self.generate_list_name()),
-            },
-            gtk::Separator {
-                set_orientation: gtk::Orientation::Vertical,
-            },
-            gtk::Label {
-                set_halign: gtk::Align::Start,
-                set_margin_start: 5,
-                #[watch]
-                set_label: &self.generate_remaining_student_text(),
-                set_attributes: Some(&gtk::pango::AttrList::from_string("style italic, scale 0.8").unwrap()),
-            },
-            gtk::Box {
-                set_hexpand: true,
             },
         }
     }

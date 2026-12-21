@@ -1,12 +1,14 @@
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 use gtk::prelude::{BoxExt, OrientableExt, WidgetExt};
-use relm4::factory::FactoryVecDeque;
-use relm4::gtk;
-use relm4::{Component, ComponentParts, ComponentSender, RelmWidgetExt};
+use relm4::{Component, ComponentController, ComponentParts, ComponentSender, Controller};
+use relm4::{adw, gtk};
 
 use collomatique_ops::IncompatibilitiesUpdateOp;
 
+use crate::widgets::period_selector;
+
+mod edit_dialog;
 mod exceptions_display;
 
 #[derive(Debug)]
@@ -19,13 +21,37 @@ pub enum IncompatExceptionsInput {
         collomatique_state_colloscopes::assignments::Assignments,
         collomatique_state_colloscopes::incompats::Incompats,
     ),
-    SetStudentLevel(
+    SelectPeriod(collomatique_state_colloscopes::PeriodId),
+    EditStudent(
+        collomatique_state_colloscopes::PeriodId,
+        usize,
+        exceptions_display::StudentPeriodRowData,
+    ),
+    ResetStudent(
         collomatique_state_colloscopes::PeriodId,
         collomatique_state_colloscopes::StudentId,
-        collomatique_state_colloscopes::IncompatId,
-        Option<collomatique_state_colloscopes::IncompatLevel>,
+        Vec<collomatique_state_colloscopes::IncompatId>,
     ),
+    ApplyStudentChanges {
+        period_id: collomatique_state_colloscopes::PeriodId,
+        student_id: collomatique_state_colloscopes::StudentId,
+        changes: Vec<(
+            collomatique_state_colloscopes::IncompatId,
+            Option<collomatique_state_colloscopes::IncompatLevel>,
+        )>,
+    },
     CopyPreviousPeriod(collomatique_state_colloscopes::PeriodId),
+    /// A dialog of this panel just closed. The panel hosts no window of its
+    /// own, so it passes the request up to the editor.
+    PresentParent,
+}
+
+#[derive(Debug)]
+pub enum IncompatExceptionsOutput {
+    UpdateOp(IncompatibilitiesUpdateOp),
+    /// A dialog of this panel just closed: the window underneath should be
+    /// brought back to the front, because Windows will not do it on its own.
+    PresentParent,
 }
 
 pub struct IncompatExceptions {
@@ -36,13 +62,16 @@ pub struct IncompatExceptions {
     assignments: collomatique_state_colloscopes::assignments::Assignments,
     incompats: collomatique_state_colloscopes::incompats::Incompats,
 
-    period_factory: FactoryVecDeque<exceptions_display::PeriodEntry>,
+    selected_period: Option<collomatique_state_colloscopes::PeriodId>,
+    period_selector: Controller<period_selector::Widget>,
+    period_display: Controller<exceptions_display::PeriodDisplay>,
+    edit_dialog: Controller<edit_dialog::Dialog>,
 }
 
 #[relm4::component(pub)]
 impl Component for IncompatExceptions {
     type Input = IncompatExceptionsInput;
-    type Output = IncompatibilitiesUpdateOp;
+    type Output = IncompatExceptionsOutput;
     type Init = ();
     type CommandOutput = ();
 
@@ -50,37 +79,105 @@ impl Component for IncompatExceptions {
         #[root]
         gtk::ScrolledWindow {
             set_hexpand: true,
-            set_margin_all: 5,
-            set_policy: (gtk::PolicyType::Never, gtk::PolicyType::Automatic),
-            gtk::Box {
-                set_hexpand: true,
-                set_orientation: gtk::Orientation::Vertical,
-                gtk::Label {
-                    set_margin_top: 10,
-                    #[watch]
-                    set_visible: model.periods.is_empty(),
-                    set_halign: gtk::Align::Start,
-                    set_label: "<big><b>Aucune période à afficher</b></big>",
-                    set_use_markup: true,
-                },
-                gtk::Label {
-                    set_margin_top: 10,
-                    #[watch]
-                    set_visible: !model.periods.is_empty() && model.incompats.incompat_map.is_empty(),
-                    set_halign: gtk::Align::Start,
-                    set_label: "<big><b>Aucune incompatibilité horaire définie</b></big>",
-                    set_use_markup: true,
-                },
-                #[local_ref]
-                periods_widget -> gtk::Box {
+            set_vexpand: true,
+            set_policy: (gtk::PolicyType::Automatic, gtk::PolicyType::Automatic),
+
+            adw::Clamp {
+                set_maximum_size: 840,
+                set_tightening_threshold: 600,
+
+                #[wrap(Some)]
+                set_child = &gtk::Box {
                     set_hexpand: true,
                     set_orientation: gtk::Orientation::Vertical,
-                    set_margin_all: 5,
-                    set_spacing: 20,
-                    #[watch]
-                    set_visible: !model.periods.is_empty() && !model.incompats.incompat_map.is_empty(),
+                    set_margin_top: 24,
+                    set_margin_bottom: 32,
+                    set_margin_start: 18,
+                    set_margin_end: 18,
+                    set_spacing: 24,
+
+                    // Page header (title + subtitle on the left, period selector on the right)
+                    gtk::Box {
+                        set_hexpand: true,
+                        set_orientation: gtk::Orientation::Horizontal,
+                        set_spacing: 12,
+                        set_valign: gtk::Align::Center,
+
+                        gtk::Box {
+                            set_orientation: gtk::Orientation::Vertical,
+                            set_spacing: 2,
+                            set_hexpand: true,
+                            set_valign: gtk::Align::Center,
+
+                            gtk::Label {
+                                add_css_class: "title-3",
+                                set_halign: gtk::Align::Start,
+                                set_label: "Exceptions aux incompatibilités",
+                            },
+
+                            gtk::Label {
+                                add_css_class: "dimmed",
+                                set_use_markup: false,
+                                set_halign: gtk::Align::Start,
+                                set_xalign: 0.0,
+                                set_wrap: true,
+                                #[watch]
+                                set_label: &model.section_subtitle(),
+                            },
+                        },
+
+                        gtk::Box {
+                            set_valign: gtk::Align::Center,
+                            #[watch]
+                            set_visible: !model.incompats.incompat_map.is_empty(),
+                            append: model.period_selector.widget(),
+                        },
+                    },
+
+                    // Active period display
+                    gtk::Box {
+                        set_hexpand: true,
+                        set_orientation: gtk::Orientation::Vertical,
+                        #[watch]
+                        set_visible: !model.periods.is_empty() && !model.incompats.incompat_map.is_empty(),
+                        append: model.period_display.widget(),
+                    },
+
+                    // Empty state (directly on background, no card, since items are period groups)
+                    gtk::Box {
+                        set_orientation: gtk::Orientation::Vertical,
+                        set_spacing: 8,
+                        set_halign: gtk::Align::Center,
+                        set_margin_top: 32,
+                        set_margin_bottom: 32,
+                        set_margin_start: 24,
+                        set_margin_end: 24,
+                        #[watch]
+                        set_visible: model.periods.is_empty() || model.incompats.incompat_map.is_empty(),
+
+                        gtk::Label {
+                            add_css_class: "title-4",
+                            add_css_class: "dimmed",
+                            set_use_markup: false,
+                            set_halign: gtk::Align::Center,
+                            set_justify: gtk::Justification::Center,
+                            set_wrap: true,
+                            #[watch]
+                            set_label: model.empty_state_title(),
+                        },
+
+                        gtk::Label {
+                            add_css_class: "dimmed",
+                            set_use_markup: false,
+                            set_halign: gtk::Align::Center,
+                            set_justify: gtk::Justification::Center,
+                            set_wrap: true,
+                            #[watch]
+                            set_label: model.empty_state_body(),
+                        },
+                    },
                 },
-            }
+            },
         }
     }
 
@@ -89,23 +186,47 @@ impl Component for IncompatExceptions {
         root: Self::Root,
         sender: ComponentSender<Self>,
     ) -> ComponentParts<Self> {
-        let period_factory = FactoryVecDeque::builder()
-            .launch(gtk::Box::default())
+        let period_selector =
+            period_selector::Widget::builder()
+                .launch(())
+                .forward(sender.input_sender(), |msg| match msg {
+                    period_selector::WidgetOutput::Selected(period_id) => {
+                        IncompatExceptionsInput::SelectPeriod(period_id)
+                    }
+                });
+
+        let period_display = exceptions_display::PeriodDisplay::builder()
+            .launch(())
             .forward(sender.input_sender(), |msg| match msg {
-                exceptions_display::PeriodEntryOutput::SetStudentLevel(
+                exceptions_display::PeriodDisplayOutput::EditStudent(
+                    period_id,
+                    period_number,
+                    student,
+                ) => IncompatExceptionsInput::EditStudent(period_id, period_number, student),
+                exceptions_display::PeriodDisplayOutput::ResetStudent(
                     period_id,
                     student_id,
-                    incompat_id,
-                    new_level,
-                ) => IncompatExceptionsInput::SetStudentLevel(
-                    period_id,
-                    student_id,
-                    incompat_id,
-                    new_level,
-                ),
-                exceptions_display::PeriodEntryOutput::CopyPreviousPeriod(period_id) => {
+                    incompat_ids,
+                ) => IncompatExceptionsInput::ResetStudent(period_id, student_id, incompat_ids),
+                exceptions_display::PeriodDisplayOutput::CopyPreviousPeriod(period_id) => {
                     IncompatExceptionsInput::CopyPreviousPeriod(period_id)
                 }
+            });
+
+        let edit_dialog = edit_dialog::Dialog::builder()
+            .transient_for(&root)
+            .launch(())
+            .forward(sender.input_sender(), |msg| match msg {
+                edit_dialog::DialogOutput::Accepted {
+                    period_id,
+                    student_id,
+                    changes,
+                } => IncompatExceptionsInput::ApplyStudentChanges {
+                    period_id,
+                    student_id,
+                    changes,
+                },
+                edit_dialog::DialogOutput::PresentParent => IncompatExceptionsInput::PresentParent,
             });
 
         let model = IncompatExceptions {
@@ -115,10 +236,11 @@ impl Component for IncompatExceptions {
             students: collomatique_state_colloscopes::students::Students::default(),
             assignments: collomatique_state_colloscopes::assignments::Assignments::default(),
             incompats: collomatique_state_colloscopes::incompats::Incompats::default(),
-            period_factory,
+            selected_period: None,
+            period_selector,
+            period_display,
+            edit_dialog,
         };
-
-        let periods_widget = model.period_factory.widget();
 
         let widgets = view_output!();
 
@@ -142,28 +264,78 @@ impl Component for IncompatExceptions {
                 self.assignments = new_assignments;
                 self.incompats = new_incompats;
 
-                self.update_period_factory();
+                period_selector::reconcile_selected_period(
+                    &self.periods,
+                    &mut self.selected_period,
+                );
+                self.update_period_selector();
+                self.update_period_display();
             }
-            IncompatExceptionsInput::SetStudentLevel(
-                period_id,
-                student_id,
-                incompat_id,
-                new_level,
-            ) => {
-                sender
-                    .output(IncompatibilitiesUpdateOp::SetStudentLevel(
-                        period_id,
-                        student_id,
-                        incompat_id,
-                        new_level,
+            IncompatExceptionsInput::SelectPeriod(period_id) => {
+                if self.selected_period == Some(period_id) {
+                    return;
+                }
+                if !self.periods.period_ids().any(|id| id == period_id) {
+                    return;
+                }
+                self.selected_period = Some(period_id);
+                self.update_period_selector();
+                self.update_period_display();
+            }
+            IncompatExceptionsInput::EditStudent(period_id, period_number, student) => {
+                self.edit_dialog
+                    .sender()
+                    .send(edit_dialog::DialogInput::Show(
+                        edit_dialog::DialogShowData {
+                            period_id,
+                            period_number,
+                            student,
+                        },
                     ))
                     .unwrap();
             }
+            IncompatExceptionsInput::ResetStudent(period_id, student_id, incompat_ids) => {
+                for incompat_id in incompat_ids {
+                    sender
+                        .output(IncompatExceptionsOutput::UpdateOp(
+                            IncompatibilitiesUpdateOp::SetStudentLevel(
+                                period_id,
+                                student_id,
+                                incompat_id,
+                                None,
+                            ),
+                        ))
+                        .unwrap();
+                }
+            }
+            IncompatExceptionsInput::ApplyStudentChanges {
+                period_id,
+                student_id,
+                changes,
+            } => {
+                for (incompat_id, new_level) in changes {
+                    sender
+                        .output(IncompatExceptionsOutput::UpdateOp(
+                            IncompatibilitiesUpdateOp::SetStudentLevel(
+                                period_id,
+                                student_id,
+                                incompat_id,
+                                new_level,
+                            ),
+                        ))
+                        .unwrap();
+                }
+            }
             IncompatExceptionsInput::CopyPreviousPeriod(period_id) => {
                 sender
-                    .output(IncompatibilitiesUpdateOp::DuplicatePreviousPeriodOverrides(
-                        period_id,
+                    .output(IncompatExceptionsOutput::UpdateOp(
+                        IncompatibilitiesUpdateOp::DuplicatePreviousPeriodOverrides(period_id),
                     ))
+                    .unwrap();
+            }
+            IncompatExceptionsInput::PresentParent => {
+                sender
+                    .output(IncompatExceptionsOutput::PresentParent)
                     .unwrap();
             }
         }
@@ -171,10 +343,69 @@ impl Component for IncompatExceptions {
 }
 
 impl IncompatExceptions {
-    fn update_period_factory(&mut self) {
-        let new_data = if self.periods.is_empty() || self.incompats.incompat_map.is_empty() {
-            Vec::new()
+    fn section_subtitle(&self) -> String {
+        let period_count = self.periods.period_count();
+        let incompat_count = self.incompats.incompat_map.len();
+        if period_count == 0 || incompat_count == 0 {
+            return String::from(
+                "Définissez des exceptions individuelles aux incompatibilités horaires par période et par élève.",
+            );
+        }
+        let override_count = self.incompats.overrides.len();
+        let period_word = if period_count <= 1 {
+            "période"
         } else {
+            "périodes"
+        };
+        let incompat_word = if incompat_count <= 1 {
+            "incompatibilité"
+        } else {
+            "incompatibilités"
+        };
+        let override_part = if override_count == 0 {
+            String::from("aucune exception")
+        } else if override_count == 1 {
+            String::from("1 exception")
+        } else {
+            format!("{override_count} exceptions")
+        };
+        format!(
+            "{period_count} {period_word} · {incompat_count} {incompat_word} · {override_part}."
+        )
+    }
+
+    fn empty_state_title(&self) -> &'static str {
+        if self.periods.is_empty() {
+            "Aucune période configurée"
+        } else {
+            "Aucune incompatibilité horaire définie"
+        }
+    }
+
+    fn empty_state_body(&self) -> &'static str {
+        if self.periods.is_empty() {
+            "Ajoutez d'abord des périodes dans le panneau Planning général pour gérer les exceptions."
+        } else {
+            "Définissez d'abord des incompatibilités dans le panneau Incompatibilités horaires pour y ajouter des exceptions."
+        }
+    }
+
+    fn update_period_selector(&self) {
+        self.period_selector
+            .sender()
+            .send(period_selector::WidgetInput::Update {
+                periods: self.periods.clone(),
+                weeks: self.weeks.clone(),
+                selected_period: self.selected_period,
+            })
+            .unwrap();
+    }
+
+    fn update_period_display(&mut self) {
+        let data = if self.periods.is_empty() || self.incompats.incompat_map.is_empty() {
+            None
+        } else {
+            let selected = self.selected_period;
             build_period_entries(
                 &self.periods,
                 &self.weeks,
@@ -183,13 +414,25 @@ impl IncompatExceptions {
                 &self.assignments,
                 &self.incompats,
             )
+            .into_iter()
+            .find(|entry| Some(entry.period_id) == selected)
         };
 
-        crate::tools::factories::update_vec_deque(
-            &mut self.period_factory,
-            new_data.into_iter(),
-            exceptions_display::PeriodEntryInput::UpdateData,
-        );
+        let copy_previous_tooltip = self.selected_period.and_then(|sel| {
+            let prev_title =
+                period_selector::previous_period_title(&self.periods, &self.weeks, sel)?;
+            Some(format!(
+                "Dupliquer les exceptions de la période {prev_title}"
+            ))
+        });
+
+        self.period_display
+            .sender()
+            .send(exceptions_display::PeriodDisplayInput::UpdateData {
+                data,
+                copy_previous_tooltip,
+            })
+            .unwrap();
     }
 }
 
@@ -203,18 +446,18 @@ pub(crate) fn build_period_entries(
 ) -> Vec<exceptions_display::PeriodEntryData> {
     let mut incompats_by_subject: BTreeMap<
         collomatique_state_colloscopes::SubjectId,
-        Vec<exceptions_display::IncompatColumnMeta>,
+        Vec<(
+            collomatique_state_colloscopes::IncompatId,
+            String,
+            collomatique_state_colloscopes::IncompatLevel,
+        )>,
     > = BTreeMap::new();
 
     for (incompat_id, incompat) in incompats.incompat_map.iter() {
         incompats_by_subject
             .entry(incompat.subject_id)
             .or_default()
-            .push(exceptions_display::IncompatColumnMeta {
-                incompat_id,
-                name: incompat.name.clone(),
-                default_level: incompat.level,
-            });
+            .push((incompat_id, incompat.name.clone(), incompat.level));
     }
 
     periods
@@ -224,8 +467,8 @@ pub(crate) fn build_period_entries(
             let title = collomatique_ui_text::rendering::render_period(periods, weeks, period_id)
                 .expect("the period comes from the document being displayed");
 
-            let mut has_running_subject_with_incompats = false;
-            let mut subject_sections = Vec::new();
+            let mut running_subjects = Vec::new();
+            let mut enrolled_student_ids = BTreeSet::new();
 
             for (subject_id, subject) in subjects.ordered_subject_list.iter() {
                 if subject.excluded_periods.contains(&period_id) {
@@ -239,67 +482,91 @@ pub(crate) fn build_period_entries(
                     continue;
                 }
 
-                has_running_subject_with_incompats = true;
-
-                let Some(assigned_set) = assignments.students(period_id, subject_id) else {
-                    continue;
-                };
-
-                let mut assigned_students: Vec<_> = assigned_set
-                    .iter()
-                    .filter_map(|student_id| {
-                        students
-                            .student_map
-                            .get(student_id)
-                            .map(|student| (*student_id, student))
-                    })
-                    .collect();
-
-                if assigned_students.is_empty() {
-                    continue;
+                let assigned_set = assignments.students(period_id, subject_id);
+                if let Some(set) = assigned_set {
+                    for student_id in set {
+                        if students.student_map.contains(student_id) {
+                            enrolled_student_ids.insert(*student_id);
+                        }
+                    }
                 }
 
-                assigned_students.sort_by(|(id_a, a), (id_b, b)| {
-                    a.desc
-                        .surname
-                        .cmp(&b.desc.surname)
-                        .then_with(|| a.desc.firstname.cmp(&b.desc.firstname))
-                        .then_with(|| id_a.cmp(id_b))
-                });
-
-                let student_rows = assigned_students
-                    .into_iter()
-                    .map(|(student_id, student)| {
-                        let overrides = subject_incompats
-                            .iter()
-                            .filter_map(|col| {
-                                incompats
-                                    .overrides
-                                    .get(&(period_id, student_id, col.incompat_id))
-                                    .copied()
-                                    .map(|level| (col.incompat_id, level))
-                            })
-                            .collect();
-
-                        exceptions_display::StudentRowData {
-                            student_id,
-                            surname: student.desc.surname.clone(),
-                            firstname: student.desc.firstname.clone(),
-                            overrides,
-                        }
-                    })
-                    .collect();
-
-                subject_sections.push(exceptions_display::SubjectSectionData {
-                    period_id,
+                running_subjects.push((
                     subject_id,
-                    subject_name: subject.parameters.name.clone(),
-                    incompats: subject_incompats.clone(),
-                    students: student_rows,
-                });
+                    subject.parameters.name.clone(),
+                    subject_incompats,
+                    assigned_set,
+                ));
             }
 
-            let empty_reason = if !subject_sections.is_empty() {
+            let has_running_subject_with_incompats = !running_subjects.is_empty();
+
+            let mut student_list: Vec<_> = enrolled_student_ids
+                .into_iter()
+                .filter_map(|student_id| {
+                    students
+                        .student_map
+                        .get(&student_id)
+                        .map(|student| (student_id, student))
+                })
+                .collect();
+
+            student_list.sort_by(|(id_a, a), (id_b, b)| {
+                a.desc
+                    .surname
+                    .cmp(&b.desc.surname)
+                    .then_with(|| a.desc.firstname.cmp(&b.desc.firstname))
+                    .then_with(|| id_a.cmp(id_b))
+            });
+
+            let student_rows: Vec<_> = student_list
+                .into_iter()
+                .map(|(student_id, student)| {
+                    let student_subjects: Vec<_> = running_subjects
+                        .iter()
+                        .filter_map(
+                            |(subject_id, subject_name, subject_incompats, assigned_set)| {
+                                let assigned =
+                                    assigned_set.is_some_and(|set| set.contains(&student_id));
+                                if !assigned {
+                                    return None;
+                                }
+
+                                let items = subject_incompats
+                                    .iter()
+                                    .map(|(incompat_id, name, default_level)| {
+                                        let override_level = incompats
+                                            .overrides
+                                            .get(&(period_id, student_id, *incompat_id))
+                                            .copied();
+                                        exceptions_display::StudentIncompatItem {
+                                            incompat_id: *incompat_id,
+                                            name: name.clone(),
+                                            default_level: *default_level,
+                                            override_level,
+                                        }
+                                    })
+                                    .collect();
+
+                                Some(exceptions_display::StudentSubjectIncompats {
+                                    subject_id: *subject_id,
+                                    subject_name: subject_name.clone(),
+                                    incompats: items,
+                                })
+                            },
+                        )
+                        .collect();
+
+                    exceptions_display::StudentPeriodRowData {
+                        student_id,
+                        surname: student.desc.surname.clone(),
+                        firstname: student.desc.firstname.clone(),
+                        subjects: student_subjects,
+                    }
+                })
+                .collect();
+
+            let empty_reason = if !student_rows.is_empty() {
                 None
             } else if has_running_subject_with_incompats {
                 Some(exceptions_display::PeriodEmptyReason::NoEnrolledStudents)
@@ -311,7 +578,7 @@ pub(crate) fn build_period_entries(
                 period_id,
                 period_index,
                 title,
-                subjects: subject_sections,
+                students: student_rows,
                 empty_reason,
             }
         })
@@ -320,7 +587,7 @@ pub(crate) fn build_period_entries(
 
 #[cfg(test)]
 mod tests {
-    use std::collections::{BTreeMap, BTreeSet};
+    use std::collections::BTreeSet;
     use std::num::NonZeroU32;
 
     use collomatique_ops::{Desc, OpCategory};
@@ -501,7 +768,7 @@ mod tests {
 
         assert_eq!(entries[0].period_id, p1);
         assert_eq!(entries[0].period_index, 0);
-        assert!(entries[0].subjects.is_empty());
+        assert!(entries[0].students.is_empty());
         assert_eq!(
             entries[0].empty_reason,
             Some(PeriodEmptyReason::NoSubjectsWithIncompats)
@@ -509,7 +776,7 @@ mod tests {
 
         assert_eq!(entries[1].period_id, p2);
         assert_eq!(entries[1].period_index, 1);
-        assert!(entries[1].subjects.is_empty());
+        assert!(entries[1].students.is_empty());
         assert_eq!(
             entries[1].empty_reason,
             Some(PeriodEmptyReason::NoEnrolledStudents)
@@ -517,8 +784,13 @@ mod tests {
 
         assert_eq!(entries[2].period_id, p3);
         assert_eq!(entries[2].period_index, 2);
-        assert_eq!(entries[2].subjects.len(), 1);
-        assert_eq!(entries[2].subjects[0].subject_id, s_with_incompat);
+        assert_eq!(entries[2].students.len(), 1);
+        assert_eq!(entries[2].students[0].student_id, alice);
+        assert_eq!(entries[2].students[0].subjects.len(), 1);
+        assert_eq!(
+            entries[2].students[0].subjects[0].subject_id,
+            s_with_incompat
+        );
         assert_eq!(entries[2].empty_reason, None);
     }
 
@@ -557,31 +829,34 @@ mod tests {
         let entry = &entries[0];
         assert_eq!(entry.empty_reason, None);
 
-        // s_empty is skipped (0 students); remaining subjects follow document order.
-        let subject_ids: Vec<_> = entry.subjects.iter().map(|s| s.subject_id).collect();
-        assert_eq!(subject_ids, vec![s_second, s_first]);
+        // Students sorted by (surname, firstname, student_id).
+        let student_ids: Vec<_> = entry.students.iter().map(|row| row.student_id).collect();
+        assert_eq!(
+            student_ids,
+            vec![st_bernard, st_martin_a, st_martin_b_1, st_martin_b_2]
+        );
 
-        // Columns follow ascending IncompatId order (inc_b before inc_a even
+        // Bernard is enrolled in both s_second and s_first; document order is preserved.
+        let bernard_subjects: Vec<_> = entry.students[0]
+            .subjects
+            .iter()
+            .map(|s| s.subject_id)
+            .collect();
+        assert_eq!(bernard_subjects, vec![s_second, s_first]);
+
+        // Incompats follow ascending IncompatId order (inc_b before inc_a even
         // though "Mardi" > "Lundi").
-        let col_ids: Vec<_> = entry.subjects[0]
+        let col_ids: Vec<_> = entry.students[0].subjects[0]
             .incompats
             .iter()
             .map(|c| c.incompat_id)
             .collect();
         assert_eq!(col_ids, vec![inc_b, inc_a]);
 
-        assert_eq!(entry.subjects[1].incompats.len(), 1);
-        assert_eq!(entry.subjects[1].incompats[0].incompat_id, inc_first);
-
-        // Students sorted by (surname, firstname, student_id).
-        let student_ids: Vec<_> = entry.subjects[0]
-            .students
-            .iter()
-            .map(|row| row.student_id)
-            .collect();
+        assert_eq!(entry.students[0].subjects[1].incompats.len(), 1);
         assert_eq!(
-            student_ids,
-            vec![st_bernard, st_martin_a, st_martin_b_1, st_martin_b_2]
+            entry.students[0].subjects[1].incompats[0].incompat_id,
+            inc_first
         );
     }
 
@@ -619,25 +894,35 @@ mod tests {
         assert_eq!(entries.len(), 2);
 
         // Period 1
-        let p1_students = &entries[0].subjects[0].students;
+        let p1_students = &entries[0].students;
         assert_eq!(p1_students.len(), 2);
         assert_eq!(p1_students[0].student_id, alice);
+        let alice_p1_overrides: BTreeMap<_, _> = p1_students[0].subjects[0]
+            .incompats
+            .iter()
+            .filter_map(|item| item.override_level.map(|lvl| (item.incompat_id, lvl)))
+            .collect();
         assert_eq!(
-            p1_students[0].overrides,
+            alice_p1_overrides,
             BTreeMap::from([
                 (inc_hard, IncompatLevel::Hard),
                 (inc_soft, IncompatLevel::NotEnforced),
             ])
         );
         assert_eq!(p1_students[1].student_id, bob);
-        assert!(p1_students[1].overrides.is_empty());
+        assert_eq!(p1_students[1].override_count(), 0);
 
         // Period 2: only Alice is assigned, and p1's overrides do not leak.
-        let p2_students = &entries[1].subjects[0].students;
+        let p2_students = &entries[1].students;
         assert_eq!(p2_students.len(), 1);
         assert_eq!(p2_students[0].student_id, alice);
+        let alice_p2_overrides: BTreeMap<_, _> = p2_students[0].subjects[0]
+            .incompats
+            .iter()
+            .filter_map(|item| item.override_level.map(|lvl| (item.incompat_id, lvl)))
+            .collect();
         assert_eq!(
-            p2_students[0].overrides,
+            alice_p2_overrides,
             BTreeMap::from([(inc_hard, IncompatLevel::Soft)])
         );
     }

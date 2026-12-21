@@ -6,7 +6,7 @@ use gtk::prelude::{
 use relm4::FactorySender;
 use relm4::factory::FactoryView;
 use relm4::prelude::{DynamicIndex, FactoryComponent, FactoryVecDeque};
-use relm4::{ComponentParts, ComponentSender, RelmWidgetExt, SimpleComponent};
+use relm4::{ComponentParts, ComponentSender, SimpleComponent};
 use relm4::{adw, gtk};
 
 pub struct Dialog {
@@ -21,16 +21,20 @@ pub struct Dialog {
     /// `true` = active (not excluded). Converted to/from the sparse core
     /// `WeekPattern` (its `excluded_weeks` set) at the `Show`/`Accept` boundary.
     weeks: Vec<bool>,
+    /// Optional reminder displayed when the edited pattern is shared with other
+    /// slots, subjects, or incompatibilities.
+    usage_warning: Option<String>,
     period_entries: FactoryVecDeque<PeriodEntry>,
 }
 
 #[derive(Debug)]
 pub enum DialogInput {
-    Show(
-        collomatique_state_colloscopes::periods::Periods,
-        collomatique_state_colloscopes::weeks::Weeks,
-        collomatique_state_colloscopes::week_patterns::WeekPattern,
-    ),
+    Show {
+        periods: collomatique_state_colloscopes::periods::Periods,
+        weeks: collomatique_state_colloscopes::weeks::Weeks,
+        week_pattern: collomatique_state_colloscopes::week_patterns::WeekPattern,
+        usage_warning: Option<String>,
+    },
     Cancel,
     Accept,
     UpdateName(String),
@@ -88,12 +92,43 @@ impl SimpleComponent for Dialog {
                     set_policy: (gtk::PolicyType::Never, gtk::PolicyType::Automatic),
                     gtk::Box {
                         set_hexpand: true,
-                        set_margin_all: 5,
-                        set_spacing: 10,
+                        set_margin_top: 16,
+                        set_margin_bottom: 20,
+                        set_margin_start: 16,
+                        set_margin_end: 16,
+                        set_spacing: 18,
                         set_orientation: gtk::Orientation::Vertical,
+                        gtk::Box {
+                            add_css_class: "card",
+                            set_orientation: gtk::Orientation::Horizontal,
+                            set_spacing: 10,
+                            #[watch]
+                            set_visible: model.usage_warning.is_some(),
+                            gtk::Box {
+                                set_orientation: gtk::Orientation::Horizontal,
+                                set_spacing: 10,
+                                set_margin_top: 10,
+                                set_margin_bottom: 10,
+                                set_margin_start: 12,
+                                set_margin_end: 12,
+                                gtk::Image {
+                                    set_icon_name: Some("dialog-warning-symbolic"),
+                                    add_css_class: "warning",
+                                    set_valign: gtk::Align::Center,
+                                },
+                                gtk::Label {
+                                    add_css_class: "caption",
+                                    set_use_markup: false,
+                                    set_halign: gtk::Align::Start,
+                                    set_xalign: 0.0,
+                                    set_wrap: true,
+                                    set_hexpand: true,
+                                    #[watch]
+                                    set_label: model.usage_warning.as_deref().unwrap_or(""),
+                                },
+                            },
+                        },
                         adw::PreferencesGroup {
-                            set_title: "",
-                            set_margin_all: 5,
                             set_hexpand: true,
                             #[name(name_entry)]
                             adw::EntryRow {
@@ -107,24 +142,27 @@ impl SimpleComponent for Dialog {
                                 },
                             },
                         },
-                        gtk::Label {
-                            set_label: "<b>Options de préremplissage</b>",
-                            set_use_markup: true,
-                            set_halign: gtk::Align::Start,
-                        },
-                        #[name(btn_grid)]
-                        gtk::Grid {
-                            set_hexpand: true,
-                            set_column_homogeneous: true,
-                            set_row_homogeneous: true,
-                            set_column_spacing: 5,
-                            set_row_spacing: 5,
+                        gtk::Box {
+                            set_orientation: gtk::Orientation::Vertical,
+                            set_spacing: 8,
+                            gtk::Label {
+                                add_css_class: "heading",
+                                set_label: "Options de préremplissage",
+                                set_halign: gtk::Align::Start,
+                            },
+                            #[name(btn_grid)]
+                            gtk::Grid {
+                                set_hexpand: true,
+                                set_column_homogeneous: true,
+                                set_row_homogeneous: true,
+                                set_column_spacing: 8,
+                                set_row_spacing: 8,
+                            },
                         },
                         #[local_ref]
                         period_entries_widget -> gtk::Box {
                             set_hexpand: true,
-                            set_margin_all: 0,
-                            set_spacing: 10,
+                            set_spacing: 16,
                             set_orientation: gtk::Orientation::Vertical,
                         },
                     },
@@ -191,6 +229,7 @@ impl SimpleComponent for Dialog {
             weeks_state,
             name: "Placeholder".into(),
             weeks: vec![],
+            usage_warning: None,
             period_entries,
         };
 
@@ -219,7 +258,12 @@ impl SimpleComponent for Dialog {
         self.should_redraw = false;
         self.move_front = false;
         match msg {
-            DialogInput::Show(periods, weeks_state, week_pattern) => {
+            DialogInput::Show {
+                periods,
+                weeks: weeks_state,
+                week_pattern,
+                usage_warning,
+            } => {
                 self.hidden = false;
                 self.move_front = true;
                 self.should_redraw = true;
@@ -234,6 +278,7 @@ impl SimpleComponent for Dialog {
                 self.name = week_pattern.name;
                 self.periods = periods;
                 self.weeks_state = weeks_state;
+                self.usage_warning = usage_warning;
 
                 self.update_factory();
             }
@@ -276,15 +321,11 @@ impl SimpleComponent for Dialog {
                 self.weeks[week_num] = new_status;
             }
             DialogInput::AllWeeksClicked => {
-                for status in &mut self.weeks {
-                    *status = true;
-                }
+                self.weeks.fill(true);
                 self.update_factory();
             }
             DialogInput::NoWeeksClicked => {
-                for status in &mut self.weeks {
-                    *status = false;
-                }
+                self.weeks.fill(false);
                 self.update_factory();
             }
             DialogInput::EvenCalendarWeeksClicked => {
@@ -474,7 +515,6 @@ impl FactoryComponent for PeriodEntry {
             week_entries_widget -> adw::PreferencesGroup {
                 #[watch]
                 set_title: &self.generate_period_title(),
-                set_margin_all: 5,
                 set_hexpand: true,
             },
         },

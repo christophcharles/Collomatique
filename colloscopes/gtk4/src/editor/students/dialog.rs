@@ -3,7 +3,7 @@ use gtk::prelude::{AdjustmentExt, BoxExt, ButtonExt, GtkWindowExt, OrientableExt
 use relm4::FactorySender;
 use relm4::factory::FactoryView;
 use relm4::prelude::{DynamicIndex, FactoryComponent, FactoryVecDeque};
-use relm4::{ComponentParts, ComponentSender, RelmWidgetExt, SimpleComponent};
+use relm4::{ComponentParts, ComponentSender, SimpleComponent};
 use relm4::{adw, gtk};
 
 pub struct Dialog {
@@ -72,7 +72,7 @@ impl SimpleComponent for Dialog {
             #[watch]
             set_visible: !model.hidden,
             set_title: Some("Configuration de l'élève"),
-            set_default_size: (500, 300),
+            set_default_size: (500, 520),
             adw::ToolbarView {
                 add_top_bar = &adw::HeaderBar {
                     set_show_start_title_buttons: false,
@@ -94,12 +94,14 @@ impl SimpleComponent for Dialog {
                     set_policy: (gtk::PolicyType::Never, gtk::PolicyType::Automatic),
                     gtk::Box {
                         set_hexpand: true,
-                        set_margin_all: 5,
-                        set_spacing: 10,
+                        set_margin_top: 16,
+                        set_margin_bottom: 20,
+                        set_margin_start: 16,
+                        set_margin_end: 16,
+                        set_spacing: 18,
                         set_orientation: gtk::Orientation::Vertical,
                         adw::PreferencesGroup {
                             set_title: "Nom de l'élève",
-                            set_margin_all: 5,
                             set_hexpand: true,
                             #[name(firstname_entry)]
                             adw::EntryRow {
@@ -126,7 +128,6 @@ impl SimpleComponent for Dialog {
                         },
                         adw::PreferencesGroup {
                             set_title: "Contact",
-                            set_margin_all: 5,
                             set_hexpand: true,
                             #[name(tel_entry)]
                             adw::EntryRow {
@@ -154,7 +155,6 @@ impl SimpleComponent for Dialog {
                         #[local_ref]
                         period_entries_widget -> adw::PreferencesGroup {
                             set_title: "Périodes concernées",
-                            set_margin_all: 5,
                             set_hexpand: true,
                             #[watch]
                             set_visible: !model.periods.is_empty(),

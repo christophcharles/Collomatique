@@ -56,24 +56,22 @@ pub enum DialogInput {
 
 impl Dialog {
     fn is_debouncing(&self) -> bool {
-        match &self.warnings {
-            ComputationState::Debouncing => true,
-            _ => false,
-        }
+        matches!(&self.warnings, ComputationState::Debouncing)
     }
 
     fn is_constructing_constraints(&self) -> bool {
-        match &self.warnings {
-            ComputationState::ComputingConstraints => true,
-            _ => false,
-        }
+        matches!(&self.warnings, ComputationState::ComputingConstraints)
     }
 
     fn is_rebuilding_warnings(&self) -> bool {
-        match &self.warnings {
-            ComputationState::RecomputingWarnings => true,
-            _ => false,
-        }
+        matches!(&self.warnings, ComputationState::RecomputingWarnings)
+    }
+
+    fn has_warnings(&self) -> bool {
+        matches!(
+            &self.warnings,
+            ComputationState::ResultAvailable(Ok(w)) if !w.is_empty()
+        )
     }
 }
 
@@ -99,13 +97,18 @@ impl SimpleComponent for Dialog {
             set_resizable: true,
             #[watch]
             set_visible: !model.hidden,
-            set_title: Some("Erreurs dans le colloscope"),
-            set_size_request: (500, 400),
+            set_title: Some("Vérification du colloscope"),
+            set_default_size: (560, 440),
+            set_size_request: (440, 340),
 
             adw::ToolbarView {
                 add_top_bar = &adw::HeaderBar {
                     set_show_start_title_buttons: false,
                     set_show_end_title_buttons: false,
+                    #[wrap(Some)]
+                    set_title_widget = &adw::WindowTitle {
+                        set_title: "Vérification du colloscope",
+                    },
                     #[name(terminal_toggle)]
                     pack_start = &gtk::ToggleButton {
                         set_icon_name: "utilities-terminal-symbolic",
@@ -135,6 +138,10 @@ impl SimpleComponent for Dialog {
                     gtk::Box {
                         set_hexpand: true,
                         set_vexpand: true,
+                        set_margin_top: 16,
+                        set_margin_bottom: 20,
+                        set_margin_start: 16,
+                        set_margin_end: 16,
                         #[watch]
                         set_visible: model.show_debug,
                         append: model.debug_view.widget(),
@@ -142,132 +149,129 @@ impl SimpleComponent for Dialog {
                     gtk::ScrolledWindow {
                         set_hexpand: true,
                         set_vexpand: true,
-                        set_margin_all: 5,
+                        set_policy: (gtk::PolicyType::Never, gtk::PolicyType::Automatic),
                         #[watch]
-                        set_visible: !model.show_debug,
+                        set_visible: !model.show_debug && !model.has_warnings(),
                         gtk::Box {
                             set_orientation: gtk::Orientation::Vertical,
                             set_hexpand: true,
+                            set_vexpand: true,
+                            set_margin_top: 16,
+                            set_margin_bottom: 20,
+                            set_margin_start: 16,
+                            set_margin_end: 16,
                             gtk::Box {
                                 set_hexpand: true,
                                 set_vexpand: true,
+                                set_halign: gtk::Align::Center,
+                                set_valign: gtk::Align::Center,
                                 set_orientation: gtk::Orientation::Horizontal,
                                 set_spacing: 10,
                                 #[watch]
                                 set_visible: model.is_debouncing(),
-                                gtk::Box {
-                                    set_hexpand: true,
-                                },
                                 adw::Spinner {
-                                    set_size_request: (30,30),
+                                    set_size_request: (24, 24),
                                 },
                                 gtk::Label {
-                                    set_label: "En attente des données...",
-                                    set_attributes: Some(&gtk::pango::AttrList::from_string("weight bold").unwrap()),
-                                },
-                                gtk::Box {
-                                    set_hexpand: true,
+                                    add_css_class: "heading",
+                                    set_label: "En attente des données…",
                                 },
                             },
                             gtk::Box {
                                 set_hexpand: true,
                                 set_vexpand: true,
+                                set_halign: gtk::Align::Center,
+                                set_valign: gtk::Align::Center,
                                 set_orientation: gtk::Orientation::Horizontal,
                                 set_spacing: 10,
                                 #[watch]
                                 set_visible: model.is_constructing_constraints(),
-                                gtk::Box {
-                                    set_hexpand: true,
-                                },
                                 adw::Spinner {
-                                    set_size_request: (30,30),
+                                    set_size_request: (24, 24),
                                 },
                                 gtk::Label {
-                                    set_label: "Contraintes en cours de construction...",
-                                    set_attributes: Some(&gtk::pango::AttrList::from_string("weight bold").unwrap()),
-                                },
-                                gtk::Box {
-                                    set_hexpand: true,
+                                    add_css_class: "heading",
+                                    set_label: "Contraintes en cours de construction…",
                                 },
                             },
                             gtk::Box {
                                 set_hexpand: true,
                                 set_vexpand: true,
+                                set_halign: gtk::Align::Center,
+                                set_valign: gtk::Align::Center,
                                 set_orientation: gtk::Orientation::Horizontal,
                                 set_spacing: 10,
                                 #[watch]
                                 set_visible: model.is_rebuilding_warnings(),
-                                gtk::Box {
-                                    set_hexpand: true,
-                                },
                                 adw::Spinner {
-                                    set_size_request: (30,30),
+                                    set_size_request: (24, 24),
                                 },
                                 gtk::Label {
-                                    set_label: "Vérification du colloscope en cours...",
-                                    set_attributes: Some(&gtk::pango::AttrList::from_string("weight bold").unwrap()),
-                                },
-                                gtk::Box {
-                                    set_hexpand: true,
+                                    add_css_class: "heading",
+                                    set_label: "Vérification du colloscope en cours…",
                                 },
                             },
                             gtk::Box {
                                 set_hexpand: true,
                                 set_vexpand: true,
+                                set_halign: gtk::Align::Center,
+                                set_valign: gtk::Align::Center,
                                 set_orientation: gtk::Orientation::Horizontal,
                                 set_spacing: 10,
-                                gtk::Box {
-                                    set_hexpand: true,
-                                },
+                                add_css_class: "success",
                                 #[watch]
                                 set_visible: matches!(&model.warnings, ComputationState::ResultAvailable(Ok(w)) if w.is_empty()),
                                 gtk::Image {
-                                    set_pixel_size: 30,
+                                    set_pixel_size: 24,
                                     set_icon_name: Some("object-select-symbolic"),
                                 },
                                 gtk::Label {
+                                    add_css_class: "heading",
                                     set_label: "Toutes les contraintes sont satisfaites",
-                                    set_attributes: Some(&gtk::pango::AttrList::from_string("weight bold").unwrap()),
-                                },
-                                gtk::Box {
-                                    set_hexpand: true,
                                 },
                             },
                             gtk::Box {
                                 set_hexpand: true,
                                 set_vexpand: true,
+                                set_halign: gtk::Align::Center,
+                                set_valign: gtk::Align::Center,
                                 set_orientation: gtk::Orientation::Horizontal,
                                 set_spacing: 10,
                                 add_css_class: "error",
-                                gtk::Box {
-                                    set_hexpand: true,
-                                },
                                 #[watch]
                                 set_visible: matches!(&model.warnings, ComputationState::ResultAvailable(Err(_))),
                                 gtk::Image {
-                                    set_pixel_size: 30,
+                                    set_pixel_size: 24,
                                     set_icon_name: Some("dialog-error-symbolic"),
                                 },
                                 gtk::Label {
+                                    add_css_class: "heading",
+                                    set_use_markup: false,
+                                    set_wrap: true,
                                     #[watch]
                                     set_label: &model.warnings.as_ref()
                                         .and_then(|r| r.as_ref().err())
                                         .map(|e| e.to_string())
                                         .unwrap_or_default(),
-                                    set_attributes: Some(&gtk::pango::AttrList::from_string("weight bold").unwrap()),
-                                },
-                                gtk::Box {
-                                    set_hexpand: true,
                                 },
                             },
-                            #[local_ref]
-                            messages_listview -> gtk::ListView {
-                                set_hexpand: true,
-                                set_vexpand: true,
-                                add_css_class: "boxed-list",
-                                #[watch]
-                                set_visible: matches!(&model.warnings, ComputationState::ResultAvailable(Ok(w)) if !w.is_empty()),
-                            }
+                        },
+                    },
+                    gtk::ScrolledWindow {
+                        set_hexpand: true,
+                        set_vexpand: true,
+                        set_margin_top: 16,
+                        set_margin_bottom: 20,
+                        set_margin_start: 16,
+                        set_margin_end: 16,
+                        set_policy: (gtk::PolicyType::Never, gtk::PolicyType::Automatic),
+                        #[watch]
+                        set_visible: !model.show_debug && model.has_warnings(),
+                        #[local_ref]
+                        messages_listview -> gtk::ListView {
+                            set_hexpand: true,
+                            set_vexpand: true,
+                            add_css_class: "boxed-list",
                         },
                     },
                 },
@@ -385,14 +389,21 @@ impl RelmListItem for BlameEntry {
     fn setup(_list_item: &gtk::ListItem) -> (Self::Root, Self::Widgets) {
         let root = gtk::Box::builder()
             .orientation(gtk::Orientation::Horizontal)
-            .margin_start(5)
-            .margin_end(5)
-            .margin_top(5)
-            .margin_bottom(5)
+            .spacing(10)
+            .margin_start(12)
+            .margin_end(12)
+            .margin_top(10)
+            .margin_bottom(10)
             .build();
 
-        let icon = gtk::Image::builder().margin_end(5).build();
-        let label = gtk::Label::builder().halign(gtk::Align::Start).build();
+        let icon = gtk::Image::builder().valign(gtk::Align::Center).build();
+        let label = gtk::Label::builder()
+            .halign(gtk::Align::Start)
+            .xalign(0.0)
+            .wrap(true)
+            .use_markup(false)
+            .hexpand(true)
+            .build();
 
         root.append(&icon);
         root.append(&label);

@@ -1,17 +1,18 @@
 use std::collections::BTreeMap;
 
-use adw::prelude::{ComboRowExt, PreferencesRowExt};
-use gtk::prelude::{BoxExt, ButtonExt, OrientableExt, WidgetExt};
-use relm4::FactorySender;
-use relm4::RelmWidgetExt;
+use adw::prelude::{ActionRowExt, PreferencesRowExt};
+use gtk::prelude::{BoxExt, ButtonExt, ListBoxRowExt, OrientableExt, WidgetExt};
 use relm4::factory::FactoryView;
 use relm4::prelude::{DynamicIndex, FactoryComponent, FactoryVecDeque};
+use relm4::{Component, ComponentParts, ComponentSender, FactorySender};
 use relm4::{adw, gtk};
 
-#[derive(Debug)]
-pub struct PeriodEntryData {
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PeriodDisplayData {
     pub period_id: collomatique_state_colloscopes::PeriodId,
     pub period_text: String,
+    pub has_previous_period: bool,
+    pub copy_previous_tooltip: Option<String>,
     pub subjects: Vec<(
         collomatique_state_colloscopes::SubjectId,
         collomatique_state_colloscopes::Subject,
@@ -26,15 +27,14 @@ pub struct PeriodEntryData {
     >,
 }
 
-pub struct PeriodEntry {
-    index: DynamicIndex,
-    data: PeriodEntryData,
+pub struct PeriodDisplay {
+    data: Option<PeriodDisplayData>,
     subject_entries: FactoryVecDeque<SubjectEntry>,
 }
 
 #[derive(Debug)]
-pub enum PeriodEntryInput {
-    UpdateData(PeriodEntryData),
+pub enum PeriodDisplayInput {
+    UpdateData(Option<PeriodDisplayData>),
 
     UpdateGroupListForSubject(
         collomatique_state_colloscopes::SubjectId,
@@ -46,7 +46,7 @@ pub enum PeriodEntryInput {
 }
 
 #[derive(Debug)]
-pub enum PeriodEntryOutput {
+pub enum PeriodDisplayOutput {
     UpdateGroupListForSubjectOnPeriod(
         collomatique_state_colloscopes::PeriodId,
         collomatique_state_colloscopes::SubjectId,
@@ -56,137 +56,273 @@ pub enum PeriodEntryOutput {
     ClearAssociations(collomatique_state_colloscopes::PeriodId),
 }
 
-#[relm4::factory(pub)]
-impl FactoryComponent for PeriodEntry {
-    type Init = PeriodEntryData;
-    type Input = PeriodEntryInput;
-    type Output = PeriodEntryOutput;
+impl PeriodDisplay {
+    fn period_text(&self) -> &str {
+        self.data
+            .as_ref()
+            .map(|d| d.period_text.as_str())
+            .unwrap_or("")
+    }
+
+    fn has_previous_period(&self) -> bool {
+        self.data.as_ref().is_some_and(|d| d.has_previous_period)
+    }
+
+    fn copy_previous_tooltip(&self) -> String {
+        self.data
+            .as_ref()
+            .and_then(|d| d.copy_previous_tooltip.clone())
+            .unwrap_or_else(|| String::from("Dupliquer les associations de la période précédente"))
+    }
+
+    fn has_associations(&self) -> bool {
+        self.data
+            .as_ref()
+            .is_some_and(|d| !d.group_list_associations.is_empty())
+    }
+
+    fn has_subjects(&self) -> bool {
+        self.data.as_ref().is_some_and(|d| !d.subjects.is_empty())
+    }
+
+    fn generate_summary_text(&self) -> String {
+        let Some(data) = &self.data else {
+            return String::new();
+        };
+        let total = data.subjects.len();
+        if total == 0 {
+            return String::from("Aucune matière avec colles sur cette période");
+        }
+        let associated = data
+            .subjects
+            .iter()
+            .filter(|(id, _)| data.group_list_associations.contains_key(id))
+            .count();
+        let subject_word = if total <= 1 { "matière" } else { "matières" };
+        if associated == 0 {
+            format!("Aucune matière associée ({total} {subject_word})")
+        } else if associated == total {
+            if total == 1 {
+                String::from("1 matière associée")
+            } else {
+                format!("{total} matières associées")
+            }
+        } else {
+            let word = if associated <= 1 {
+                "matière associée"
+            } else {
+                "matières associées"
+            };
+            format!("{associated} {word} sur {total}")
+        }
+    }
+
+    fn clear_tooltip(&self) -> &'static str {
+        if !self.has_associations() {
+            "Aucune association à effacer sur cette période"
+        } else {
+            "Effacer les associations de la période"
+        }
+    }
+}
+
+#[relm4::component(pub)]
+impl Component for PeriodDisplay {
+    type Init = ();
+    type Input = PeriodDisplayInput;
+    type Output = PeriodDisplayOutput;
     type CommandOutput = ();
-    type ParentWidget = gtk::Box;
 
     view! {
         #[root]
         gtk::Box {
             set_hexpand: true,
             set_orientation: gtk::Orientation::Vertical,
-            set_spacing: 10,
+            set_spacing: 8,
+            #[watch]
+            set_visible: model.data.is_some(),
+
             gtk::Box {
                 set_hexpand: true,
                 set_orientation: gtk::Orientation::Horizontal,
-                set_spacing: 5,
-                gtk::Label {
-                    set_halign: gtk::Align::Start,
-                    #[watch]
-                    set_label: &self.data.period_text,
-                    set_attributes: Some(&gtk::pango::AttrList::from_string("weight bold, scale 1.2").unwrap()),
-                },
-                gtk::Button {
-                    set_icon_name: "edit-delete-symbolic",
-                    add_css_class: "flat",
-                    #[watch]
-                    set_sensitive: !self.data.group_list_associations.is_empty(),
-                    set_tooltip_text: Some("Effacer les associations de la période"),
-                    connect_clicked => PeriodEntryInput::ClearAssociations,
-                },
-                // The copy button sits at the far right of the line: it is the one that
-                // comes and goes with the period's rank, and a button that appears next to
-                // the title would push the delete one sideways every time.
+                set_spacing: 8,
+                set_valign: gtk::Align::Center,
+
                 gtk::Box {
+                    set_orientation: gtk::Orientation::Vertical,
+                    set_spacing: 2,
                     set_hexpand: true,
+                    set_valign: gtk::Align::Center,
+
+                    gtk::Label {
+                        add_css_class: "heading",
+                        set_use_markup: false,
+                        set_halign: gtk::Align::Start,
+                        set_xalign: 0.0,
+                        set_ellipsize: gtk::pango::EllipsizeMode::End,
+                        #[watch]
+                        set_label: model.period_text(),
+                        #[watch]
+                        set_tooltip_text: Some(model.period_text()),
+                    },
+
+                    gtk::Label {
+                        add_css_class: "dimmed",
+                        add_css_class: "caption",
+                        set_use_markup: false,
+                        set_halign: gtk::Align::Start,
+                        set_xalign: 0.0,
+                        set_ellipsize: gtk::pango::EllipsizeMode::End,
+                        #[watch]
+                        set_label: &model.generate_summary_text(),
+                    },
                 },
-                gtk::Button {
-                    set_icon_name: "edit-copy-symbolic",
-                    add_css_class: "flat",
-                    #[watch]
-                    set_visible: self.index.current_index() != 0,
-                    set_tooltip_text: Some("Dupliquer les associations de la période précédente"),
-                    connect_clicked => PeriodEntryInput::CopyPreviousPeriod,
+
+                gtk::Box {
+                    set_orientation: gtk::Orientation::Horizontal,
+                    set_spacing: 4,
+                    set_valign: gtk::Align::Center,
+
+                    gtk::Button {
+                        add_css_class: "flat",
+                        set_valign: gtk::Align::Center,
+                        #[watch]
+                        set_visible: model.has_previous_period(),
+                        #[watch]
+                        set_tooltip_text: Some(&model.copy_previous_tooltip()),
+                        connect_clicked => PeriodDisplayInput::CopyPreviousPeriod,
+                        adw::ButtonContent {
+                            set_icon_name: "edit-copy-symbolic",
+                            set_label: "Copier la période précédente",
+                        },
+                    },
+
+                    gtk::Button {
+                        set_icon_name: "edit-delete-symbolic",
+                        add_css_class: "flat",
+                        add_css_class: "circular",
+                        set_valign: gtk::Align::Center,
+                        #[watch]
+                        set_sensitive: model.has_associations(),
+                        #[watch]
+                        set_tooltip_text: Some(model.clear_tooltip()),
+                        connect_clicked => PeriodDisplayInput::ClearAssociations,
+                    },
                 },
             },
+
             #[local_ref]
-            subject_group -> adw::PreferencesGroup {
-                set_margin_all: 5,
+            subject_list -> gtk::ListBox {
                 set_hexpand: true,
+                add_css_class: "boxed-list",
+                set_selection_mode: gtk::SelectionMode::None,
+                #[watch]
+                set_visible: model.has_subjects(),
+            },
+
+            // Compact empty state card when no subject with interrogations is active on this period
+            gtk::Box {
+                add_css_class: "card",
+                set_orientation: gtk::Orientation::Vertical,
+                set_halign: gtk::Align::Fill,
+                #[watch]
+                set_visible: model.data.is_some() && !model.has_subjects(),
+
+                gtk::Label {
+                    add_css_class: "dimmed",
+                    set_halign: gtk::Align::Center,
+                    set_justify: gtk::Justification::Center,
+                    set_wrap: true,
+                    set_margin_top: 16,
+                    set_margin_bottom: 16,
+                    set_margin_start: 16,
+                    set_margin_end: 16,
+                    set_label: "Aucune matière avec colles sur cette période",
+                },
             },
         },
     }
 
-    fn init_model(data: Self::Init, index: &DynamicIndex, sender: FactorySender<Self>) -> Self {
+    fn init(
+        _params: Self::Init,
+        root: Self::Root,
+        sender: ComponentSender<Self>,
+    ) -> ComponentParts<Self> {
         let subject_entries = FactoryVecDeque::builder()
-            .launch(adw::PreferencesGroup::default())
+            .launch(gtk::ListBox::default())
             .forward(sender.input_sender(), |msg| match msg {
                 SubjectEntryOutput::UpdateGroupListForSubject(subject_id, group_list_id) => {
-                    PeriodEntryInput::UpdateGroupListForSubject(subject_id, group_list_id)
+                    PeriodDisplayInput::UpdateGroupListForSubject(subject_id, group_list_id)
                 }
             });
 
-        let mut model = Self {
-            index: index.clone(),
-            data,
+        let model = Self {
+            data: None,
             subject_entries,
         };
 
-        model.update_subject_entries();
-
-        model
-    }
-
-    fn init_widgets(
-        &mut self,
-        _index: &DynamicIndex,
-        root: Self::Root,
-        _returned_widget: &<Self::ParentWidget as FactoryView>::ReturnedWidget,
-        sender: FactorySender<Self>,
-    ) -> Self::Widgets {
-        let subject_group = self.subject_entries.widget();
+        let subject_list = model.subject_entries.widget();
         let widgets = view_output!();
 
-        widgets
+        ComponentParts { model, widgets }
     }
 
-    fn update(&mut self, msg: Self::Input, sender: FactorySender<Self>) {
+    fn update(&mut self, msg: Self::Input, sender: ComponentSender<Self>, _root: &Self::Root) {
         match msg {
-            PeriodEntryInput::UpdateData(new_data) => {
+            PeriodDisplayInput::UpdateData(new_data) => {
+                if self.data == new_data {
+                    return;
+                }
                 self.data = new_data;
-
                 self.update_subject_entries();
             }
-            PeriodEntryInput::UpdateGroupListForSubject(subject_id, group_list_id) => {
-                sender
-                    .output(PeriodEntryOutput::UpdateGroupListForSubjectOnPeriod(
-                        self.data.period_id,
-                        subject_id,
-                        group_list_id,
-                    ))
-                    .unwrap();
+            PeriodDisplayInput::UpdateGroupListForSubject(subject_id, group_list_id) => {
+                if let Some(data) = &self.data {
+                    sender
+                        .output(PeriodDisplayOutput::UpdateGroupListForSubjectOnPeriod(
+                            data.period_id,
+                            subject_id,
+                            group_list_id,
+                        ))
+                        .unwrap();
+                }
             }
-            PeriodEntryInput::CopyPreviousPeriod => {
-                sender
-                    .output(PeriodEntryOutput::CopyPreviousPeriod(self.data.period_id))
-                    .unwrap();
+            PeriodDisplayInput::CopyPreviousPeriod => {
+                if let Some(data) = &self.data {
+                    sender
+                        .output(PeriodDisplayOutput::CopyPreviousPeriod(data.period_id))
+                        .unwrap();
+                }
             }
-            PeriodEntryInput::ClearAssociations => {
-                sender
-                    .output(PeriodEntryOutput::ClearAssociations(self.data.period_id))
-                    .unwrap();
+            PeriodDisplayInput::ClearAssociations => {
+                if let Some(data) = &self.data {
+                    sender
+                        .output(PeriodDisplayOutput::ClearAssociations(data.period_id))
+                        .unwrap();
+                }
             }
         }
     }
 }
 
-impl PeriodEntry {
+impl PeriodDisplay {
     fn update_subject_entries(&mut self) {
-        crate::tools::factories::update_vec_deque(
-            &mut self.subject_entries,
-            self.data
+        let items: Vec<SubjectEntryData> = match &self.data {
+            Some(data) => data
                 .subjects
                 .iter()
                 .map(|(id, subject)| SubjectEntryData {
                     subject_id: *id,
-                    group_list_id: self.data.group_list_associations.get(id).cloned(),
+                    group_list_id: data.group_list_associations.get(id).cloned(),
                     subject: subject.clone(),
-                    group_lists: self.data.group_lists.clone(),
-                }),
+                    group_lists: data.group_lists.clone(),
+                })
+                .collect(),
+            None => Vec::new(),
+        };
+        crate::tools::factories::update_vec_deque(
+            &mut self.subject_entries,
+            items.into_iter(),
             SubjectEntryInput::UpdateData,
         );
     }
@@ -282,20 +418,40 @@ impl FactoryComponent for SubjectEntry {
     type Input = SubjectEntryInput;
     type Output = SubjectEntryOutput;
     type CommandOutput = ();
-    type ParentWidget = adw::PreferencesGroup;
+    type ParentWidget = gtk::ListBox;
 
     view! {
         #[root]
-        adw::ComboRow {
+        adw::ActionRow {
+            set_use_markup: false,
+            set_activatable: false,
+            set_title_lines: 1,
             #[watch]
             set_title: &self.data.subject.parameters.name,
-            #[track(self.should_redraw)]
-            set_model: Some(&self.generate_group_lists_model()),
-            #[track(self.should_redraw)]
-            set_selected: self.group_list_selected,
-            connect_selected_notify[sender] => move |widget| {
-                let selected = widget.selected();
-                sender.input(SubjectEntryInput::UpdateSelectedGroupList(selected));
+            #[watch]
+            set_tooltip_text: Some(&self.data.subject.parameters.name),
+
+            #[name(group_list_dropdown)]
+            add_suffix = &gtk::DropDown {
+                set_valign: gtk::Align::Center,
+                #[watch]
+                set_sensitive: !self.ordered_group_lists.is_empty(),
+                #[watch]
+                set_tooltip_text: Some(if self.ordered_group_lists.is_empty() {
+                    "Créez d'abord une liste de groupes ci-dessus"
+                } else {
+                    "Liste de groupes associée à cette matière"
+                }),
+                #[track(self.should_redraw)]
+                #[block_signal(selected_handler)]
+                set_model: Some(&self.generate_group_lists_model()),
+                #[track(self.should_redraw)]
+                #[block_signal(selected_handler)]
+                set_selected: self.group_list_selected,
+                connect_selected_notify[sender] => move |widget| {
+                    let selected = widget.selected();
+                    sender.input(SubjectEntryInput::UpdateSelectedGroupList(selected));
+                } @selected_handler,
             },
         },
     }
@@ -327,11 +483,7 @@ impl FactoryComponent for SubjectEntry {
     }
 
     fn update(&mut self, msg: Self::Input, sender: FactorySender<Self>) {
-        // Redrawing generates messages that we should ignore
-        if self.should_redraw {
-            self.should_redraw = false;
-            return;
-        }
+        self.should_redraw = false;
         match msg {
             SubjectEntryInput::UpdateData(new_data) => {
                 if self.data == new_data {
@@ -345,7 +497,10 @@ impl FactoryComponent for SubjectEntry {
                 self.group_list_selected = self.group_list_id_to_selected(self.data.group_list_id);
             }
             SubjectEntryInput::UpdateSelectedGroupList(selected_group_list) => {
-                if self.group_list_selected == selected_group_list {
+                if selected_group_list == gtk::INVALID_LIST_POSITION
+                    || (selected_group_list as usize) > self.ordered_group_lists.len()
+                    || self.group_list_selected == selected_group_list
+                {
                     return;
                 }
                 self.group_list_selected = selected_group_list;

@@ -1,8 +1,9 @@
 use std::collections::BTreeMap;
 
-use gtk::prelude::{BoxExt, ButtonExt, OrientableExt, WidgetExt};
+use adw::prelude::{ActionRowExt, PreferencesRowExt};
+use gtk::pango;
+use gtk::prelude::{BoxExt, ButtonExt, ListBoxRowExt, OrientableExt, WidgetExt};
 use relm4::FactorySender;
-use relm4::RelmWidgetExt;
 use relm4::factory::FactoryView;
 use relm4::prelude::{DynamicIndex, FactoryComponent, FactoryVecDeque};
 use relm4::{adw, gtk};
@@ -63,19 +64,40 @@ impl Entry {
         }
     }
 
-    /// Why the add button is insensitive, or `None` while it is usable
-    ///
-    /// A rule pairs two distinct slots of the subject, so one with fewer than
-    /// two has nothing to pair.
-    fn generate_tooltip_text(&self) -> Option<String> {
+    fn generate_summary_text(&self) -> String {
+        let slot_count = self.slot_descriptions.len();
+        if slot_count < 2 {
+            return String::from("Moins de 2 créneaux dans cette matière");
+        }
+        let rule_count = self.rules.len();
+        let rule_word = if rule_count <= 1 {
+            "appariement"
+        } else {
+            "appariements"
+        };
+        format!("{rule_count} {rule_word} · {slot_count} créneaux")
+    }
+
+    fn generate_tooltip_text(&self) -> String {
         if self.slot_descriptions.len() >= 2 {
-            return None;
+            return format!(
+                "Ajouter un appariement de créneaux en « {} »",
+                self.subject_name
+            );
         }
 
-        Some(format!(
-            "Ajouter au moins deux créneaux en \"{}\" pour créer un appariement",
+        format!(
+            "Ajoutez au moins deux créneaux en « {} » pour créer un appariement",
             self.subject_name,
-        ))
+        )
+    }
+
+    fn empty_state_text(&self) -> &'static str {
+        if self.slot_descriptions.len() < 2 {
+            "Au moins deux créneaux sont nécessaires dans cette matière pour créer un appariement."
+        } else {
+            "Aucun appariement configuré pour cette matière"
+        }
     }
 }
 
@@ -92,20 +114,58 @@ impl FactoryComponent for Entry {
         gtk::Box {
             set_hexpand: true,
             set_orientation: gtk::Orientation::Vertical,
-            set_spacing: 10,
-            gtk::Label {
-                set_halign: gtk::Align::Start,
-                #[watch]
-                set_label: &self.subject_name,
-                set_attributes: Some(&gtk::pango::AttrList::from_string("weight bold, scale 1.2").unwrap()),
+            set_spacing: 8,
+
+            gtk::Box {
+                set_hexpand: true,
+                set_orientation: gtk::Orientation::Horizontal,
+                set_spacing: 12,
+                set_valign: gtk::Align::Center,
+
+                gtk::Box {
+                    set_orientation: gtk::Orientation::Vertical,
+                    set_spacing: 2,
+                    set_hexpand: true,
+                    set_valign: gtk::Align::Center,
+
+                    gtk::Label {
+                        add_css_class: "heading",
+                        set_use_markup: false,
+                        set_halign: gtk::Align::Start,
+                        set_xalign: 0.0,
+                        set_ellipsize: pango::EllipsizeMode::End,
+                        #[watch]
+                        set_label: &self.subject_name,
+                        #[watch]
+                        set_tooltip_text: Some(&self.subject_name),
+                    },
+
+                    gtk::Label {
+                        add_css_class: "dimmed",
+                        add_css_class: "caption",
+                        set_use_markup: false,
+                        set_halign: gtk::Align::Start,
+                        set_xalign: 0.0,
+                        set_ellipsize: pango::EllipsizeMode::End,
+                        #[watch]
+                        set_label: &self.generate_summary_text(),
+                    },
+                },
+
+                gtk::Button {
+                    set_valign: gtk::Align::Center,
+                    adw::ButtonContent {
+                        set_icon_name: "list-add-symbolic",
+                        set_label: "Ajouter un appariement",
+                    },
+                    #[watch]
+                    set_sensitive: self.slot_descriptions.len() >= 2,
+                    #[watch]
+                    set_tooltip_text: Some(&self.generate_tooltip_text()),
+                    connect_clicked => EntryInput::AddSlotPairingClicked,
+                },
             },
-            gtk::Label {
-                set_halign: gtk::Align::Start,
-                set_label: "<i>Aucun appariement de créneaux à afficher</i>",
-                set_use_markup: true,
-                #[watch]
-                set_visible: self.rules.is_empty(),
-            },
+
             #[local_ref]
             rules_list -> gtk::ListBox {
                 set_hexpand: true,
@@ -114,18 +174,28 @@ impl FactoryComponent for Entry {
                 #[watch]
                 set_visible: !self.rules.is_empty(),
             },
-            gtk::Button {
-                set_margin_top: 10,
-                adw::ButtonContent {
-                    set_icon_name: "list-add-symbolic",
-                    set_label: "Ajouter un appariement de créneaux",
+
+            // Empty rules card
+            gtk::Box {
+                add_css_class: "card",
+                set_orientation: gtk::Orientation::Vertical,
+                set_halign: gtk::Align::Fill,
+                #[watch]
+                set_visible: self.rules.is_empty(),
+
+                gtk::Label {
+                    add_css_class: "dimmed",
+                    set_halign: gtk::Align::Center,
+                    set_justify: gtk::Justification::Center,
+                    set_wrap: true,
+                    set_margin_top: 16,
+                    set_margin_bottom: 16,
+                    set_margin_start: 16,
+                    set_margin_end: 16,
+                    #[watch]
+                    set_label: self.empty_state_text(),
                 },
-                #[watch]
-                set_sensitive: self.slot_descriptions.len() >= 2,
-                #[watch]
-                set_tooltip_text: self.generate_tooltip_text().as_deref(),
-                connect_clicked => EntryInput::AddSlotPairingClicked,
-            }
+            },
         },
     }
 
@@ -215,6 +285,8 @@ pub struct Rule {
 #[derive(Debug, Clone)]
 pub enum RuleInput {
     UpdateData(RuleData),
+    EditClicked,
+    DeleteClicked,
 }
 
 #[derive(Debug)]
@@ -237,14 +309,9 @@ impl Rule {
         } else {
             "non utilisé"
         };
-        let soft_text = if self.data.rule.soft() {
-            " (souple)"
-        } else {
-            ""
-        };
         format!(
-            "[{}] {} \u{27F9} [{}] {}{}",
-            ant_cond, ant_desc, con_cond, con_desc, soft_text
+            "[{}] {} \u{27F9} [{}] {}",
+            ant_cond, ant_desc, con_cond, con_desc
         )
     }
 
@@ -254,6 +321,18 @@ impl Rule {
             .get(slot_id)
             .cloned()
             .expect("the rule's slots are slots of the subject this row was built from")
+    }
+
+    fn generate_subtitle(&self) -> String {
+        let mut parts = Vec::new();
+        if self.data.rule.soft() {
+            parts.push(String::from("Contrainte souple"));
+        }
+        let excluded = self.generate_excluded_periods_info();
+        if !excluded.is_empty() {
+            parts.push(excluded);
+        }
+        parts.join(" · ")
     }
 
     fn generate_excluded_periods_info(&self) -> String {
@@ -314,62 +393,48 @@ impl FactoryComponent for Rule {
 
     view! {
         #[root]
-        root_widget = gtk::Box {
-            set_hexpand: true,
-            set_margin_all: 5,
-            set_orientation: gtk::Orientation::Horizontal,
-            set_spacing: 5,
-            gtk::Button {
-                set_icon_name: "document-edit-symbolic",
-                add_css_class: "flat",
-                connect_clicked[sender, rule_id = self.data.rule_id] => move |_| {
-                    sender
-                        .output(RuleOutput::EditSlotPairing(rule_id))
-                        .unwrap();
-                },
-                set_tooltip_text: Some("Modifier l'appariement de créneaux"),
-            },
-            gtk::Separator {
-                set_orientation: gtk::Orientation::Vertical,
-            },
-            gtk::Label {
-                set_halign: gtk::Align::Start,
-                set_xalign: 0.,
-                set_margin_start: 5,
-                set_margin_end: 5,
-                #[watch]
-                set_label: &self.generate_summary(),
-            },
-            gtk::Box {
-                set_hexpand: true,
-            },
-            gtk::Label {
-                set_halign: gtk::Align::End,
-                set_margin_end: 5,
-                #[watch]
-                set_label: &self.generate_excluded_periods_info(),
-                set_attributes: Some(&gtk::pango::AttrList::from_string("style italic, scale 0.8").unwrap()),
-                #[watch]
-                set_visible: !self.data.rule.excluded_periods().is_empty(),
-            },
-            #[local_ref]
-            messages_box -> gtk::Box {
+        root_widget = adw::ActionRow {
+            set_use_markup: false,
+            set_activatable: false,
+            set_title_lines: 2,
+            set_subtitle_lines: 1,
+            #[watch]
+            set_title: &self.generate_summary(),
+            #[watch]
+            set_subtitle: &self.generate_subtitle(),
+            #[watch]
+            set_tooltip_text: Some(&self.generate_summary()),
+
+            add_suffix = &gtk::Box {
                 set_orientation: gtk::Orientation::Horizontal,
-                set_spacing: 5,
-                set_margin_end: 5,
-            },
-            gtk::Separator {
-                set_orientation: gtk::Orientation::Vertical,
-            },
-            gtk::Button {
-                set_icon_name: "edit-delete-symbolic",
-                add_css_class: "flat",
-                connect_clicked[sender, rule_id = self.data.rule_id] => move |_| {
-                    sender
-                        .output(RuleOutput::DeleteSlotPairing(rule_id))
-                        .unwrap();
+                set_spacing: 4,
+                set_valign: gtk::Align::Center,
+
+                #[local_ref]
+                messages_box -> gtk::Box {
+                    set_orientation: gtk::Orientation::Horizontal,
+                    set_spacing: 4,
+                    set_valign: gtk::Align::Center,
+                    set_margin_end: 4,
                 },
-                set_tooltip_text: Some("Supprimer l'appariement de créneaux"),
+
+                gtk::Button {
+                    set_icon_name: "document-edit-symbolic",
+                    add_css_class: "flat",
+                    add_css_class: "circular",
+                    set_valign: gtk::Align::Center,
+                    set_tooltip_text: Some("Modifier l'appariement de créneaux"),
+                    connect_clicked => RuleInput::EditClicked,
+                },
+
+                gtk::Button {
+                    set_icon_name: "user-trash-symbolic",
+                    add_css_class: "flat",
+                    add_css_class: "circular",
+                    set_valign: gtk::Align::Center,
+                    set_tooltip_text: Some("Supprimer l'appariement de créneaux"),
+                    connect_clicked => RuleInput::DeleteClicked,
+                },
             },
         }
     }
@@ -399,11 +464,21 @@ impl FactoryComponent for Rule {
         widgets
     }
 
-    fn update(&mut self, msg: Self::Input, _sender: FactorySender<Self>) {
+    fn update(&mut self, msg: Self::Input, sender: FactorySender<Self>) {
         match msg {
             RuleInput::UpdateData(new_data) => {
                 self.data = new_data;
                 self.update_messages();
+            }
+            RuleInput::EditClicked => {
+                sender
+                    .output(RuleOutput::EditSlotPairing(self.data.rule_id))
+                    .unwrap();
+            }
+            RuleInput::DeleteClicked => {
+                sender
+                    .output(RuleOutput::DeleteSlotPairing(self.data.rule_id))
+                    .unwrap();
             }
         }
     }

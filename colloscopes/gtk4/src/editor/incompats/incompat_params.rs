@@ -7,22 +7,27 @@ use gtk::prelude::{AdjustmentExt, BoxExt, ButtonExt, GtkWindowExt, OrientableExt
 use relm4::FactorySender;
 use relm4::factory::FactoryView;
 use relm4::prelude::{DynamicIndex, FactoryComponent, FactoryVecDeque};
-use relm4::{ComponentParts, ComponentSender, RelmWidgetExt, SimpleComponent};
+use relm4::{
+    Component, ComponentController, ComponentParts, ComponentSender, Controller, SimpleComponent,
+};
 use relm4::{adw, gtk};
+
+use collomatique_ops::WeekPatternsUpdateOp;
+
+use crate::editor::week_patterns::{WeekPatternContext, WeekPatternOwner, picker};
 
 pub struct Dialog {
     hidden: bool,
     move_front: bool,
     should_redraw: bool,
     subjects: collomatique_state_colloscopes::subjects::Subjects,
-    week_patterns: collomatique_state_colloscopes::week_patterns::WeekPatterns,
     ordered_subjects: Vec<(collomatique_state_colloscopes::SubjectId, String)>,
-    ordered_week_patterns: Vec<(collomatique_state_colloscopes::WeekPatternId, String)>,
 
     incompat_name: String,
     subject_selected: u32,
     minimum_free_slots: u32,
-    week_pattern_selected: u32,
+    week_pattern: Option<collomatique_state_colloscopes::WeekPatternId>,
+    week_pattern_picker: Controller<picker::Picker>,
     level: collomatique_state_colloscopes::IncompatLevel,
     slots_data: Vec<collomatique_time::SlotWithDuration>,
     slots: FactoryVecDeque<Slot>,
@@ -32,16 +37,20 @@ pub struct Dialog {
 pub enum DialogInput {
     Show(
         collomatique_state_colloscopes::subjects::Subjects,
-        collomatique_state_colloscopes::week_patterns::WeekPatterns,
+        WeekPatternContext,
+        Option<collomatique_state_colloscopes::IncompatId>,
         collomatique_state_colloscopes::incompats::Incompatibility,
     ),
+    RefreshWeekPatterns(WeekPatternContext),
     Cancel,
     Accept,
+    PresentSelf,
 
     UpdateIncompatName(String),
     UpdateSelectedSubject(u32),
     UpdateLevel(collomatique_state_colloscopes::IncompatLevel),
-    UpdateSelectedWeekPattern(u32),
+    UpdateSelectedWeekPattern(Option<collomatique_state_colloscopes::WeekPatternId>),
+    WeekPatternOp(WeekPatternsUpdateOp),
     UpdateSelectedMinimumFreeSlots(u32),
     AddSlot,
     DeleteSlot(usize),
@@ -51,6 +60,7 @@ pub enum DialogInput {
 #[derive(Debug)]
 pub enum DialogOutput {
     Accepted(collomatique_state_colloscopes::incompats::Incompatibility),
+    WeekPatternOp(WeekPatternsUpdateOp),
     /// The dialog just closed: whoever owns the window underneath should bring
     /// it back to the front, because Windows will not do it on its own.
     PresentParent,
@@ -99,43 +109,6 @@ impl Dialog {
             _ => panic!("Invalid selection for incompatibility level"),
         }
     }
-
-    fn generate_week_patterns_model(&self) -> gtk::StringList {
-        let week_pattern_names_list: Vec<_> = ["Aucun (toutes les semaines)"]
-            .into_iter()
-            .chain(
-                self.ordered_week_patterns
-                    .iter()
-                    .map(|(_id, name)| name.as_str()),
-            )
-            .collect();
-        gtk::StringList::new(&week_pattern_names_list[..])
-    }
-
-    fn week_pattern_id_to_selected(
-        &self,
-        week_pattern_id_opt: Option<collomatique_state_colloscopes::WeekPatternId>,
-    ) -> u32 {
-        let Some(week_pattern_id) = week_pattern_id_opt else {
-            return 0;
-        };
-        for (i, (id, _)) in self.ordered_week_patterns.iter().enumerate() {
-            if *id == week_pattern_id {
-                return (i as u32) + 1;
-            }
-        }
-        panic!("Week pattern ID should be in list");
-    }
-
-    fn week_pattern_selected_to_id(
-        &self,
-        selected: u32,
-    ) -> Option<collomatique_state_colloscopes::WeekPatternId> {
-        if selected == 0 {
-            return None;
-        }
-        Some(self.ordered_week_patterns[(selected - 1) as usize].0)
-    }
 }
 
 #[relm4::component(pub)]
@@ -176,12 +149,14 @@ impl SimpleComponent for Dialog {
                     set_policy: (gtk::PolicyType::Never, gtk::PolicyType::Automatic),
                     gtk::Box {
                         set_hexpand: true,
-                        set_margin_all: 5,
-                        set_spacing: 10,
+                        set_margin_top: 16,
+                        set_margin_bottom: 20,
+                        set_margin_start: 16,
+                        set_margin_end: 16,
+                        set_spacing: 18,
                         set_orientation: gtk::Orientation::Vertical,
                         adw::PreferencesGroup {
                             set_title: "Paramètres généraux",
-                            set_margin_all: 5,
                             set_hexpand: true,
                             #[name(name_entry)]
                             adw::EntryRow {
@@ -219,25 +194,9 @@ impl SimpleComponent for Dialog {
                                 },
                             },
                         },
-                        adw::PreferencesGroup {
-                            set_title: "Périodicité",
-                            set_margin_all: 5,
-                            set_hexpand: true,
-                            adw::ComboRow {
-                                set_title: "Modèle à utiliser",
-                                #[track(model.should_redraw)]
-                                set_model: Some(&model.generate_week_patterns_model()),
-                                #[track(model.should_redraw)]
-                                set_selected: model.week_pattern_selected,
-                                connect_selected_notify[sender] => move |widget| {
-                                    let selected = widget.selected();
-                                    sender.input(DialogInput::UpdateSelectedWeekPattern(selected));
-                                },
-                            },
-                        },
+                        append: model.week_pattern_picker.widget(),
                         adw::PreferencesGroup {
                             set_title: "Créneaux",
-                            set_margin_all: 5,
                             set_hexpand: true,
                             adw::SpinRow {
                                 set_hexpand: true,
@@ -263,11 +222,11 @@ impl SimpleComponent for Dialog {
                         #[local_ref]
                         slot_list -> gtk::Box {
                             set_orientation: gtk::Orientation::Vertical,
+                            set_spacing: 12,
                             #[watch]
                             set_visible: !model.slots_data.is_empty(),
                         },
                         adw::PreferencesGroup {
-                            set_margin_all: 5,
                             set_hexpand: true,
                             adw::ButtonRow {
                                 set_hexpand: true,
@@ -296,16 +255,29 @@ impl SimpleComponent for Dialog {
                 SlotOutput::UpdateSlot(slot_num, slot) => DialogInput::UpdateSlot(slot_num, slot),
             });
 
+        let week_pattern_picker = picker::Picker::builder()
+            .launch(picker::PickerInit {
+                group_title: "Périodicité",
+                group_description: None,
+                parent_window: root.clone(),
+            })
+            .forward(sender.input_sender(), |msg| match msg {
+                picker::PickerOutput::SelectionChanged(wp) => {
+                    DialogInput::UpdateSelectedWeekPattern(wp)
+                }
+                picker::PickerOutput::WeekPatternOp(op) => DialogInput::WeekPatternOp(op),
+                picker::PickerOutput::PresentParent => DialogInput::PresentSelf,
+            });
+
         let model = Dialog {
             hidden: true,
             move_front: false,
             should_redraw: false,
             subjects: collomatique_state_colloscopes::subjects::Subjects::default(),
-            week_patterns: collomatique_state_colloscopes::week_patterns::WeekPatterns::default(),
             ordered_subjects: Vec::new(),
-            ordered_week_patterns: Vec::new(),
             subject_selected: gtk::INVALID_LIST_POSITION,
-            week_pattern_selected: 0,
+            week_pattern: None,
+            week_pattern_picker,
             level: collomatique_state_colloscopes::IncompatLevel::Hard,
             incompat_name: String::new(),
             minimum_free_slots: 1,
@@ -323,16 +295,35 @@ impl SimpleComponent for Dialog {
         self.should_redraw = false;
         self.move_front = false;
         match msg {
-            DialogInput::Show(subjects, week_patterns, params) => {
+            DialogInput::Show(subjects, week_pattern_ctx, incompat_id, params) => {
                 self.hidden = false;
                 self.move_front = true;
                 self.should_redraw = true;
                 self.subjects = subjects;
-                self.week_patterns = week_patterns;
                 self.build_ordered_subjects();
-                self.build_ordered_week_patterns();
                 self.update_data_from_params(&params);
+                self.week_pattern_picker
+                    .sender()
+                    .send(picker::PickerInput::Reset {
+                        ctx: week_pattern_ctx,
+                        selected: params.week_pattern_id,
+                        owner: incompat_id.map(WeekPatternOwner::Incompat),
+                    })
+                    .unwrap();
                 self.rebuild_slots();
+            }
+            DialogInput::RefreshWeekPatterns(week_pattern_ctx) => {
+                if !self.hidden {
+                    self.week_pattern_picker
+                        .sender()
+                        .send(picker::PickerInput::RefreshContext(week_pattern_ctx))
+                        .unwrap();
+                }
+            }
+            DialogInput::PresentSelf => {
+                if !self.hidden {
+                    self.move_front = true;
+                }
             }
             DialogInput::Cancel => {
                 if !self.hidden {
@@ -358,8 +349,11 @@ impl SimpleComponent for Dialog {
                 }
                 self.level = level;
             }
-            DialogInput::UpdateSelectedWeekPattern(week_pattern_selected) => {
-                self.week_pattern_selected = week_pattern_selected;
+            DialogInput::UpdateSelectedWeekPattern(week_pattern) => {
+                self.week_pattern = week_pattern;
+            }
+            DialogInput::WeekPatternOp(op) => {
+                sender.output(DialogOutput::WeekPatternOp(op)).unwrap();
             }
             DialogInput::UpdateIncompatName(incompat_name) => {
                 self.incompat_name = incompat_name;
@@ -419,7 +413,7 @@ impl Dialog {
         params: &collomatique_state_colloscopes::incompats::Incompatibility,
     ) {
         self.subject_selected = self.subject_id_to_selected(params.subject_id);
-        self.week_pattern_selected = self.week_pattern_id_to_selected(params.week_pattern_id);
+        self.week_pattern = params.week_pattern_id;
         self.incompat_name = params.name.clone();
         self.minimum_free_slots = params.minimum_free_slots.get();
         self.level = params.level;
@@ -437,17 +431,6 @@ impl Dialog {
         self.ordered_subjects = subjects;
     }
 
-    fn build_ordered_week_patterns(&mut self) {
-        let mut week_patterns: Vec<_> = self
-            .week_patterns
-            .week_pattern_map
-            .iter()
-            .map(|(week_pattern_id, week_pattern)| (week_pattern_id, week_pattern.name.clone()))
-            .collect();
-        week_patterns.sort_by_key(|(id, name)| (name.clone(), *id));
-        self.ordered_week_patterns = week_patterns;
-    }
-
     fn build_params_from_data(&self) -> collomatique_state_colloscopes::incompats::Incompatibility {
         collomatique_state_colloscopes::incompats::Incompatibility {
             name: self.incompat_name.clone(),
@@ -455,7 +438,7 @@ impl Dialog {
             slots: self.slots_data.clone(),
             minimum_free_slots: NonZeroU32::new(self.minimum_free_slots)
                 .expect("Minimum free slots should be in allowed range"),
-            week_pattern_id: self.week_pattern_selected_to_id(self.week_pattern_selected),
+            week_pattern_id: self.week_pattern,
             level: self.level,
         }
     }
@@ -512,15 +495,18 @@ impl FactoryComponent for Slot {
     view! {
         #[root]
         root_widget = adw::PreferencesGroup {
-            set_margin_all: 5,
             set_hexpand: true,
             adw::ActionRow {
                 set_hexpand: true,
+                set_use_markup: false,
                 #[watch]
                 set_title: &self.generate_title_text(),
                 add_suffix = &gtk::Button {
                     add_css_class: "flat",
+                    add_css_class: "circular",
+                    set_valign: gtk::Align::Center,
                     set_icon_name: "edit-delete-symbolic",
+                    set_tooltip_text: Some("Supprimer ce créneau"),
                     connect_clicked[sender] => move |_widget| {
                         sender.input(SlotInput::DeleteSlot);
                     }

@@ -5,11 +5,16 @@ use gtk::prelude::{AdjustmentExt, BoxExt, ButtonExt, GtkWindowExt, OrientableExt
 use relm4::FactorySender;
 use relm4::factory::FactoryView;
 use relm4::prelude::{DynamicIndex, FactoryComponent, FactoryVecDeque};
-use relm4::{ComponentParts, ComponentSender, RelmWidgetExt, SimpleComponent};
+use relm4::{
+    Component, ComponentController, ComponentParts, ComponentSender, Controller, SimpleComponent,
+};
 use relm4::{adw, gtk};
 
+use collomatique_ops::WeekPatternsUpdateOp;
 use collomatique_state_colloscopes::NonEmptyRangeInclusive;
 use std::num::NonZeroU32;
+
+use crate::editor::week_patterns::{WeekPatternContext, WeekPatternOwner, picker};
 
 pub struct Dialog {
     hidden: bool,
@@ -19,11 +24,8 @@ pub struct Dialog {
     has_interrogations: bool,
     interrogation_params: collomatique_state_colloscopes::SubjectInterrogationParameters,
     global_first_week: Option<collomatique_time::WeekStart>,
-    week_patterns: collomatique_state_colloscopes::week_patterns::WeekPatterns,
-    /// The week patterns as the combo offers them: by name, then by id to break
-    /// ties.
-    ordered_week_patterns: Vec<(collomatique_state_colloscopes::WeekPatternId, String)>,
-    week_pattern_selected: u32,
+    week_pattern: Option<collomatique_state_colloscopes::WeekPatternId>,
+    week_pattern_picker: Controller<picker::Picker>,
     periodicity_panel: PeriodicityPanel,
     exactly_periodic_params: NonZeroU32,
     once_for_every_block_of_weeks_params: OnceForEveryBlockOfWeeksParams,
@@ -59,15 +61,19 @@ pub enum PeriodicityPanel {
 pub enum DialogInput {
     Show(
         Option<collomatique_time::WeekStart>,
-        collomatique_state_colloscopes::week_patterns::WeekPatterns,
+        WeekPatternContext,
+        Option<collomatique_state_colloscopes::SubjectId>,
         collomatique_state_colloscopes::SubjectParameters,
         Option<collomatique_state_colloscopes::WeekPatternId>,
     ),
+    RefreshWeekPatterns(WeekPatternContext),
     Cancel,
     Accept,
+    PresentSelf,
 
     UpdateName(String),
-    UpdateSelectedWeekPattern(u32),
+    UpdateSelectedWeekPattern(Option<collomatique_state_colloscopes::WeekPatternId>),
+    WeekPatternOp(WeekPatternsUpdateOp),
     UpdateDuration(collomatique_time::NonZeroMinutes),
     UpdateDurationTakenIntoAccount(bool),
     UpdateHasInterrogations(bool),
@@ -97,60 +103,13 @@ pub enum DialogOutput {
         collomatique_state_colloscopes::SubjectParameters,
         Option<collomatique_state_colloscopes::WeekPatternId>,
     ),
+    WeekPatternOp(WeekPatternsUpdateOp),
     /// The dialog just closed: whoever owns the window underneath should bring
     /// it back to the front, because Windows will not do it on its own.
     PresentParent,
 }
 
 impl Dialog {
-    fn build_ordered_week_patterns(&mut self) {
-        let mut week_patterns: Vec<_> = self
-            .week_patterns
-            .week_pattern_map
-            .iter()
-            .map(|(week_pattern_id, week_pattern)| (week_pattern_id, week_pattern.name.clone()))
-            .collect();
-        week_patterns.sort_by_key(|(id, name)| (name.clone(), *id));
-        self.ordered_week_patterns = week_patterns;
-    }
-
-    fn generate_week_patterns_model(&self) -> gtk::StringList {
-        let week_pattern_names_list: Vec<_> = ["Aucun (toutes les semaines)"]
-            .into_iter()
-            .chain(
-                self.ordered_week_patterns
-                    .iter()
-                    .map(|(_id, name)| name.as_str()),
-            )
-            .collect();
-        gtk::StringList::new(&week_pattern_names_list[..])
-    }
-
-    fn week_pattern_id_to_selected(
-        &self,
-        week_pattern_id_opt: Option<collomatique_state_colloscopes::WeekPatternId>,
-    ) -> u32 {
-        let Some(week_pattern_id) = week_pattern_id_opt else {
-            return 0;
-        };
-        for (i, (id, _)) in self.ordered_week_patterns.iter().enumerate() {
-            if *id == week_pattern_id {
-                return (i as u32) + 1;
-            }
-        }
-        panic!("Week pattern ID should be in list");
-    }
-
-    fn week_pattern_selected_to_id(
-        &self,
-        selected: u32,
-    ) -> Option<collomatique_state_colloscopes::WeekPatternId> {
-        if selected == 0 {
-            return None;
-        }
-        Some(self.ordered_week_patterns[(selected - 1) as usize].0)
-    }
-
     fn generate_periodicity_type_model() -> gtk::StringList {
         gtk::StringList::new(&[
             "Programme glissant",
@@ -378,12 +337,14 @@ impl SimpleComponent for Dialog {
                     set_policy: (gtk::PolicyType::Never, gtk::PolicyType::Automatic),
                     gtk::Box {
                         set_hexpand: true,
-                        set_margin_all: 5,
-                        set_spacing: 10,
+                        set_margin_top: 16,
+                        set_margin_bottom: 20,
+                        set_margin_start: 16,
+                        set_margin_end: 16,
+                        set_spacing: 18,
                         set_orientation: gtk::Orientation::Vertical,
                         adw::PreferencesGroup {
                             set_title: "Paramètres généraux",
-                            set_margin_all: 5,
                             set_hexpand: true,
                             #[name(name_entry)]
                             adw::EntryRow {
@@ -410,27 +371,7 @@ impl SimpleComponent for Dialog {
                             },
                         },
                         adw::PreferencesGroup {
-                            set_title: "Semaines de colles",
-                            set_description: Some("Le modèle de périodicité retire des semaines à cette matière, en plus de celles de ses créneaux"),
-                            set_margin_all: 5,
-                            set_hexpand: true,
-                            #[watch]
-                            set_visible: model.has_interrogations,
-                            adw::ComboRow {
-                                set_title: "Modèle à utiliser",
-                                #[track(model.should_redraw)]
-                                set_model: Some(&model.generate_week_patterns_model()),
-                                #[track(model.should_redraw)]
-                                set_selected: model.week_pattern_selected,
-                                connect_selected_notify[sender] => move |widget| {
-                                    let selected = widget.selected();
-                                    sender.input(DialogInput::UpdateSelectedWeekPattern(selected));
-                                },
-                            },
-                        },
-                        adw::PreferencesGroup {
                             set_title: "Durée des colles",
-                            set_margin_all: 5,
                             set_hexpand: true,
                             #[watch]
                             set_visible: model.has_interrogations,
@@ -458,7 +399,7 @@ impl SimpleComponent for Dialog {
                             adw::SwitchRow {
                                 set_hexpand: true,
                                 set_use_markup: false,
-                                set_title: "Durée compatibilisée",
+                                set_title: "Durée comptabilisée",
                                 set_subtitle: "Pour équilibrer le nombre d'heures par semaine",
                                 #[track(model.should_redraw)]
                                 set_active: model.interrogation_params.take_duration_into_account,
@@ -471,7 +412,6 @@ impl SimpleComponent for Dialog {
                         adw::PreferencesGroup {
                             set_title: "Élèves par groupe",
                             set_description: Some("Nombre d'élèves minimum et maximum dans les groupes"),
-                            set_margin_all: 5,
                             set_hexpand: true,
                             #[watch]
                             set_visible: model.has_interrogations,
@@ -523,7 +463,6 @@ impl SimpleComponent for Dialog {
                         adw::PreferencesGroup {
                             set_title: "Groupes par colle",
                             set_description: Some("Nombre de groupes à coller simultanément"),
-                            set_margin_all: 5,
                             set_hexpand: true,
                             #[watch]
                             set_visible: model.has_interrogations,
@@ -575,7 +514,6 @@ impl SimpleComponent for Dialog {
                         adw::PreferencesGroup {
                             set_title: "Périodicité",
                             set_description: Some("Périodicité des colles de la matière"),
-                            set_margin_all: 5,
                             set_hexpand: true,
                             #[watch]
                             set_visible: model.has_interrogations,
@@ -592,7 +530,6 @@ impl SimpleComponent for Dialog {
                             },
                         },
                         adw::PreferencesGroup {
-                            set_margin_all: 5,
                             set_hexpand: true,
                             #[watch]
                             set_visible: (model.periodicity_panel == PeriodicityPanel::ExactlyPeriodic) && model.has_interrogations,
@@ -619,7 +556,6 @@ impl SimpleComponent for Dialog {
                             },
                         },
                         adw::PreferencesGroup {
-                            set_margin_all: 5,
                             set_hexpand: true,
                             #[watch]
                             set_visible: (model.periodicity_panel == PeriodicityPanel::OnceForEveryBlockOfWeeks) && model.has_interrogations,
@@ -667,7 +603,6 @@ impl SimpleComponent for Dialog {
                             },
                         },
                         adw::PreferencesGroup {
-                            set_margin_all: 5,
                             set_hexpand: true,
                             #[watch]
                             set_visible: (model.periodicity_panel == PeriodicityPanel::AmountInYear) && model.has_interrogations,
@@ -735,7 +670,6 @@ impl SimpleComponent for Dialog {
                             },
                         },
                         adw::PreferencesGroup {
-                            set_margin_all: 5,
                             set_hexpand: true,
                             #[watch]
                             set_visible: (model.periodicity_panel == PeriodicityPanel::AmountForEveryArbitraryBlock) && model.has_interrogations,
@@ -763,13 +697,13 @@ impl SimpleComponent for Dialog {
                         #[local_ref]
                         block_list -> gtk::Box {
                             set_orientation: gtk::Orientation::Vertical,
+                            set_spacing: 12,
                             #[watch]
                             set_visible: (model.periodicity_panel == PeriodicityPanel::AmountForEveryArbitraryBlock) &&
                                 (!model.amount_for_every_arbitrary_block_params.blocks.is_empty()) &&
                                 model.has_interrogations,
                         },
                         adw::PreferencesGroup {
-                            set_margin_all: 5,
                             set_hexpand: true,
                             #[watch]
                             set_visible: (model.periodicity_panel == PeriodicityPanel::AmountForEveryArbitraryBlock) &&
@@ -782,6 +716,13 @@ impl SimpleComponent for Dialog {
                                     sender.input(DialogInput::AddArbitraryBlock);
                                 },
                             },
+                        },
+                        gtk::Box {
+                            set_hexpand: true,
+                            set_orientation: gtk::Orientation::Vertical,
+                            #[watch]
+                            set_visible: model.has_interrogations,
+                            append: model.week_pattern_picker.widget(),
                         },
                     },
                 },
@@ -814,6 +755,22 @@ impl SimpleComponent for Dialog {
                 }
             });
 
+        let week_pattern_picker = picker::Picker::builder()
+            .launch(picker::PickerInit {
+                group_title: "Semaines de colles (optionnel)",
+                group_description: Some(
+                    "Le modèle de périodicité retire des semaines à cette matière, en plus de celles de ses créneaux.",
+                ),
+                parent_window: root.clone(),
+            })
+            .forward(sender.input_sender(), |msg| match msg {
+                picker::PickerOutput::SelectionChanged(wp) => {
+                    DialogInput::UpdateSelectedWeekPattern(wp)
+                }
+                picker::PickerOutput::WeekPatternOp(op) => DialogInput::WeekPatternOp(op),
+                picker::PickerOutput::PresentParent => DialogInput::PresentSelf,
+            });
+
         let mut model = Dialog {
             hidden: true,
             move_front: false,
@@ -822,9 +779,8 @@ impl SimpleComponent for Dialog {
             interrogation_params: Self::interrogation_params_from_params(&params),
             has_interrogations: Self::has_interrogations_from_params(&params),
             global_first_week: None,
-            week_patterns: collomatique_state_colloscopes::week_patterns::WeekPatterns::default(),
-            ordered_week_patterns: Vec::new(),
-            week_pattern_selected: 0,
+            week_pattern: None,
+            week_pattern_picker,
             periodicity_panel: Self::periodicity_panel_from_params(&params),
             exactly_periodic_params: Self::periodicity_from_params(&params),
             once_for_every_block_of_weeks_params:
@@ -847,13 +803,25 @@ impl SimpleComponent for Dialog {
         self.should_redraw = false;
         self.move_front = false;
         match msg {
-            DialogInput::Show(global_first_week, week_patterns, params, week_pattern) => {
+            DialogInput::Show(
+                global_first_week,
+                week_pattern_ctx,
+                subject_id,
+                params,
+                week_pattern,
+            ) => {
                 self.hidden = false;
                 self.move_front = true;
                 self.should_redraw = true;
-                self.week_patterns = week_patterns;
-                self.build_ordered_week_patterns();
-                self.week_pattern_selected = self.week_pattern_id_to_selected(week_pattern);
+                self.week_pattern = week_pattern;
+                self.week_pattern_picker
+                    .sender()
+                    .send(picker::PickerInput::Reset {
+                        ctx: week_pattern_ctx,
+                        selected: week_pattern,
+                        owner: subject_id.map(WeekPatternOwner::Subject),
+                    })
+                    .unwrap();
                 self.periodicity_panel = Self::periodicity_panel_from_params(&params);
                 self.exactly_periodic_params = Self::periodicity_from_params(&params);
                 self.once_for_every_block_of_weeks_params =
@@ -866,6 +834,19 @@ impl SimpleComponent for Dialog {
                 self.params = params;
                 self.global_first_week = global_first_week;
                 self.synchronize_block_factory();
+            }
+            DialogInput::RefreshWeekPatterns(week_pattern_ctx) => {
+                if !self.hidden {
+                    self.week_pattern_picker
+                        .sender()
+                        .send(picker::PickerInput::RefreshContext(week_pattern_ctx))
+                        .unwrap();
+                }
+            }
+            DialogInput::PresentSelf => {
+                if !self.hidden {
+                    self.move_front = true;
+                }
             }
             DialogInput::Cancel => {
                 if !self.hidden {
@@ -910,7 +891,7 @@ impl SimpleComponent for Dialog {
                     sender
                         .output(DialogOutput::Accepted(
                             self.params.clone(),
-                            self.week_pattern_selected_to_id(self.week_pattern_selected),
+                            self.week_pattern,
                         ))
                         .unwrap();
                 }
@@ -921,8 +902,11 @@ impl SimpleComponent for Dialog {
                 }
                 self.params.name = new_name;
             }
-            DialogInput::UpdateSelectedWeekPattern(week_pattern_selected) => {
-                self.week_pattern_selected = week_pattern_selected;
+            DialogInput::UpdateSelectedWeekPattern(week_pattern) => {
+                self.week_pattern = week_pattern;
+            }
+            DialogInput::WeekPatternOp(op) => {
+                sender.output(DialogOutput::WeekPatternOp(op)).unwrap();
             }
             DialogInput::UpdateDuration(new_duration) => {
                 if self.interrogation_params.duration == new_duration {
@@ -1174,15 +1158,18 @@ impl FactoryComponent for Block {
     view! {
         #[root]
         root_widget = adw::PreferencesGroup {
-            set_margin_all: 5,
             set_hexpand: true,
             adw::ActionRow {
                 set_hexpand: true,
+                set_use_markup: false,
                 #[watch]
                 set_title: &self.generate_title_text(),
                 add_suffix = &gtk::Button {
                     add_css_class: "flat",
+                    add_css_class: "circular",
+                    set_valign: gtk::Align::Center,
                     set_icon_name: "edit-delete-symbolic",
+                    set_tooltip_text: Some("Supprimer ce bloc"),
                     connect_clicked[sender] => move |_widget| {
                         sender.input(BlockInput::DeleteBlock);
                     }

@@ -1,11 +1,10 @@
-use gtk::prelude::{BoxExt, ButtonExt, OrientableExt, WidgetExt};
+use adw::prelude::{ActionRowExt, PreferencesRowExt};
+use gtk::prelude::{BoxExt, ButtonExt, ListBoxRowExt, OrientableExt, WidgetExt};
 use relm4::FactorySender;
 use relm4::factory::FactoryView;
-use relm4::gtk;
 use relm4::prelude::{DynamicIndex, FactoryComponent, FactoryVecDeque};
-use relm4::{
-    Component, ComponentController, ComponentParts, ComponentSender, Controller, RelmWidgetExt,
-};
+use relm4::{Component, ComponentController, ComponentParts, ComponentSender, Controller};
+use relm4::{adw, gtk};
 
 mod options_dialog;
 
@@ -57,83 +56,144 @@ impl Component for Balancing {
         #[root]
         gtk::ScrolledWindow {
             set_hexpand: true,
-            set_margin_all: 5,
+            set_vexpand: true,
             set_policy: (gtk::PolicyType::Automatic, gtk::PolicyType::Automatic),
-            gtk::Box {
-                set_hexpand: true,
-                set_orientation: gtk::Orientation::Vertical,
-                set_margin_all: 5,
-                set_spacing: 10,
-                gtk::Label {
-                    set_halign: gtk::Align::Start,
-                    set_label: "Paramètres globaux",
-                    set_attributes: Some(&gtk::pango::AttrList::from_string("weight bold, scale 1.2").unwrap()),
-                },
-                gtk::ListBox {
+
+            adw::Clamp {
+                set_maximum_size: 840,
+                set_tightening_threshold: 600,
+
+                #[wrap(Some)]
+                set_child = &gtk::Box {
                     set_hexpand: true,
-                    add_css_class: "boxed-list",
-                    set_selection_mode: gtk::SelectionMode::None,
-                    append = &gtk::Box {
-                        set_hexpand: true,
-                        set_orientation: gtk::Orientation::Horizontal,
-                        set_margin_all: 5,
-                        set_spacing: 5,
-                        gtk::Button {
-                            set_icon_name: "document-edit-symbolic",
-                            add_css_class: "flat",
-                            set_tooltip_text: Some("Modifier les paramètres globaux d'équilibrage"),
-                            connect_clicked => BalancingInput::EditGlobalOptions,
-                        },
-                        gtk::Separator {
+                    set_orientation: gtk::Orientation::Vertical,
+                    set_margin_top: 24,
+                    set_margin_bottom: 32,
+                    set_margin_start: 18,
+                    set_margin_end: 18,
+                    set_spacing: 30,
+
+                    // Section 1: Global balancing options
+                    gtk::Box {
+                        set_orientation: gtk::Orientation::Vertical,
+                        set_spacing: 16,
+
+                        gtk::Box {
                             set_orientation: gtk::Orientation::Vertical,
+                            set_spacing: 2,
+
+                            gtk::Label {
+                                add_css_class: "title-4",
+                                set_halign: gtk::Align::Start,
+                                set_label: "Paramètres globaux",
+                            },
+
+                            gtk::Label {
+                                add_css_class: "dimmed",
+                                set_use_markup: false,
+                                set_halign: gtk::Align::Start,
+                                set_xalign: 0.0,
+                                set_wrap: true,
+                                set_label: "Options d'équilibrage appliquées par défaut à toutes les matières qui n'ont pas de paramètres spécifiques.",
+                            },
                         },
-                        gtk::Label {
-                            set_halign: gtk::Align::Start,
-                            set_xalign: 0.,
-                            set_margin_start: 5,
-                            set_margin_end: 5,
-                            set_ellipsize: gtk::pango::EllipsizeMode::End,
-                            set_width_chars: 20,
-                            set_max_width_chars: 20,
-                            set_label: "Paramètres globaux",
+
+                        gtk::ListBox {
+                            set_hexpand: true,
+                            add_css_class: "boxed-list",
+                            set_selection_mode: gtk::SelectionMode::None,
+
+                            adw::ActionRow {
+                                set_use_markup: false,
+                                set_activatable: false,
+                                set_subtitle_lines: 0,
+                                set_title: "Options par défaut",
+                                #[watch]
+                                set_subtitle: &options_to_string(&model.balancing.global),
+
+                                add_suffix = &gtk::Button {
+                                    set_icon_name: "document-edit-symbolic",
+                                    add_css_class: "flat",
+                                    add_css_class: "circular",
+                                    set_valign: gtk::Align::Center,
+                                    set_tooltip_text: Some("Modifier les paramètres globaux d'équilibrage"),
+                                    connect_clicked => BalancingInput::EditGlobalOptions,
+                                },
+                            },
                         },
-                        gtk::Separator {
+                    },
+
+                    // Section 2: Per-subject balancing options
+                    gtk::Box {
+                        set_orientation: gtk::Orientation::Vertical,
+                        set_spacing: 16,
+
+                        gtk::Box {
                             set_orientation: gtk::Orientation::Vertical,
+                            set_spacing: 2,
+
+                            gtk::Label {
+                                add_css_class: "title-4",
+                                set_halign: gtk::Align::Start,
+                                set_label: "Paramètres par matière",
+                            },
+
+                            gtk::Label {
+                                add_css_class: "dimmed",
+                                set_use_markup: false,
+                                set_halign: gtk::Align::Start,
+                                set_xalign: 0.0,
+                                set_wrap: true,
+                                #[watch]
+                                set_label: &model.subjects_section_subtitle(),
+                            },
                         },
-                        gtk::Label {
-                            set_halign: gtk::Align::Start,
-                            set_xalign: 0.,
-                            set_margin_start: 5,
-                            set_margin_end: 5,
+
+                        #[local_ref]
+                        subjects_widget -> gtk::ListBox {
+                            set_hexpand: true,
+                            add_css_class: "boxed-list",
+                            set_selection_mode: gtk::SelectionMode::None,
                             #[watch]
-                            set_label: &options_to_string(&model.balancing.global),
-                            set_attributes: Some(&gtk::pango::AttrList::from_string("style italic, scale 0.8").unwrap()),
+                            set_visible: model.has_subjects_with_interrogations(),
+                        },
+
+                        // Empty state card
+                        gtk::Box {
+                            add_css_class: "card",
+                            set_orientation: gtk::Orientation::Vertical,
+                            set_halign: gtk::Align::Fill,
+                            #[watch]
+                            set_visible: !model.has_subjects_with_interrogations(),
+
+                            gtk::Box {
+                                set_orientation: gtk::Orientation::Vertical,
+                                set_spacing: 8,
+                                set_margin_top: 28,
+                                set_margin_bottom: 28,
+                                set_margin_start: 24,
+                                set_margin_end: 24,
+
+                                gtk::Label {
+                                    add_css_class: "title-4",
+                                    set_halign: gtk::Align::Center,
+                                    set_justify: gtk::Justification::Center,
+                                    set_wrap: true,
+                                    set_label: "Aucune matière avec des colles",
+                                },
+
+                                gtk::Label {
+                                    add_css_class: "dimmed",
+                                    set_halign: gtk::Align::Center,
+                                    set_justify: gtk::Justification::Center,
+                                    set_wrap: true,
+                                    set_label: "Configurez des colles dans le panneau Matières pour définir des paramètres d'équilibrage spécifiques.",
+                                },
+                            },
                         },
                     },
                 },
-                gtk::Label {
-                    set_margin_top: 30,
-                    set_halign: gtk::Align::Start,
-                    set_label: "Paramètres par matière",
-                    set_attributes: Some(&gtk::pango::AttrList::from_string("weight bold, scale 1.2").unwrap()),
-                },
-                gtk::Label {
-                    set_margin_top: 10,
-                    #[watch]
-                    set_visible: !model.has_subjects_with_interrogations(),
-                    set_halign: gtk::Align::Start,
-                    set_label: "<i>Aucune matière avec des colles à afficher</i>",
-                    set_use_markup: true,
-                },
-                #[local_ref]
-                subjects_widget -> gtk::ListBox {
-                    set_hexpand: true,
-                    add_css_class: "boxed-list",
-                    set_selection_mode: gtk::SelectionMode::None,
-                    #[watch]
-                    set_visible: model.has_subjects_with_interrogations(),
-                },
-            }
+            },
         }
     }
 
@@ -247,6 +307,40 @@ impl Balancing {
             .any(|(_, subject)| subject.parameters.interrogation_parameters.is_some())
     }
 
+    fn subjects_section_subtitle(&self) -> String {
+        let total = self
+            .subjects
+            .ordered_subject_list
+            .iter()
+            .filter(|(_, subject)| subject.parameters.interrogation_parameters.is_some())
+            .count();
+        if total == 0 {
+            return String::from(
+                "Définissez des options d'équilibrage spécifiques pour déroger aux paramètres globaux pour certaines matières.",
+            );
+        }
+        let custom_count = self
+            .subjects
+            .ordered_subject_list
+            .iter()
+            .filter(|(id, subject)| {
+                subject.parameters.interrogation_parameters.is_some()
+                    && self.balancing.subjects.get(id).is_some()
+            })
+            .count();
+        if custom_count == 0 {
+            let word = if total <= 1 { "matière" } else { "matières" };
+            format!("Aucun paramètre spécifique ({total} {word} avec les paramètres globaux).")
+        } else {
+            let word = if custom_count <= 1 {
+                "matière avec des paramètres personnalisés"
+            } else {
+                "matières avec des paramètres personnalisés"
+            };
+            format!("{custom_count} {word} sur {total}.")
+        }
+    }
+
     fn update_subject_entries(&mut self) {
         let mut subjects: Vec<_> = self
             .subjects
@@ -312,9 +406,9 @@ fn options_to_string(options: &BalancingOptions) -> String {
     }
 
     if parts.is_empty() {
-        String::from("aucune contrainte")
+        String::from("Aucune contrainte")
     } else {
-        parts.join("    ―    ")
+        parts.join(" · ")
     }
 }
 
@@ -346,16 +440,20 @@ pub enum SubjectEntryOutput {
 impl SubjectEntry {
     fn generate_edit_tooltip_text(&self) -> String {
         format!(
-            "Modifier les paramètres d'équilibrage strict de {}",
+            "Modifier les paramètres d'équilibrage de {}",
             self.data.subject_name,
         )
     }
 
     fn generate_delete_tooltip_text(&self) -> String {
-        format!(
-            "Supprimer les paramètres spécifiques à {}",
-            self.data.subject_name,
-        )
+        if self.data.options.is_some() {
+            format!(
+                "Réinitialiser les paramètres de {} aux paramètres globaux",
+                self.data.subject_name,
+            )
+        } else {
+            String::from("Cette matière utilise déjà les paramètres globaux")
+        }
     }
 
     fn generate_options_text(&self) -> String {
@@ -363,6 +461,14 @@ impl SubjectEntry {
             Some(options) => options_to_string(options),
             None => "Paramètres globaux appliqués".into(),
         }
+    }
+
+    fn generate_row_tooltip(&self) -> String {
+        format!(
+            "{}\n{}",
+            self.data.subject_name,
+            self.generate_options_text()
+        )
     }
 }
 
@@ -376,62 +482,55 @@ impl FactoryComponent for SubjectEntry {
 
     view! {
         #[root]
-        gtk::Box {
-            set_hexpand: true,
-            set_margin_all: 5,
-            set_orientation: gtk::Orientation::Horizontal,
-            set_spacing: 5,
-            gtk::Button {
-                set_icon_name: "document-edit-symbolic",
-                add_css_class: "flat",
-                connect_clicked => SubjectEntryInput::EditClicked,
-                #[watch]
-                set_tooltip_text: Some(&self.generate_edit_tooltip_text()),
-            },
-            gtk::Separator {
-                set_orientation: gtk::Orientation::Vertical,
-            },
-            gtk::Label {
-                set_halign: gtk::Align::Start,
-                set_xalign: 0.,
-                set_margin_start: 5,
-                set_margin_end: 5,
-                set_ellipsize: gtk::pango::EllipsizeMode::End,
-                set_width_chars: 20,
-                set_max_width_chars: 20,
-                #[watch]
-                set_label: &self.data.subject_name,
-                #[watch]
-                set_tooltip_text: Some(&self.data.subject_name),
-            },
-            gtk::Separator {
-                set_orientation: gtk::Orientation::Vertical,
-            },
-            gtk::Label {
-                set_halign: gtk::Align::Start,
-                set_xalign: 0.,
-                set_margin_start: 5,
-                set_margin_end: 5,
-                #[watch]
-                set_label: &self.generate_options_text(),
-                set_attributes: Some(&gtk::pango::AttrList::from_string("style italic, scale 0.8").unwrap()),
-            },
-            gtk::Box {
-                set_hexpand: true,
-            },
-            gtk::Separator {
-                set_orientation: gtk::Orientation::Vertical,
-                #[watch]
-                set_visible: self.data.options.is_some(),
-            },
-            gtk::Button {
-                set_icon_name: "edit-delete-symbolic",
-                add_css_class: "flat",
-                connect_clicked => SubjectEntryInput::DeleteClicked,
-                #[watch]
-                set_tooltip_text: Some(&self.generate_delete_tooltip_text()),
-                #[watch]
-                set_visible: self.data.options.is_some(),
+        adw::ActionRow {
+            set_use_markup: false,
+            set_activatable: false,
+            set_title_lines: 1,
+            set_subtitle_lines: 0,
+            #[watch]
+            set_title: &self.data.subject_name,
+            #[watch]
+            set_subtitle: &self.generate_options_text(),
+            #[watch]
+            set_tooltip_text: Some(&self.generate_row_tooltip()),
+
+            add_suffix = &gtk::Box {
+                set_orientation: gtk::Orientation::Horizontal,
+                set_spacing: 4,
+                set_valign: gtk::Align::Center,
+
+                gtk::Label {
+                    add_css_class: "accent",
+                    add_css_class: "caption-heading",
+                    set_use_markup: false,
+                    set_valign: gtk::Align::Center,
+                    set_margin_end: 6,
+                    set_label: "Personnalisé",
+                    #[watch]
+                    set_visible: self.data.options.is_some(),
+                },
+
+                gtk::Button {
+                    set_icon_name: "document-edit-symbolic",
+                    add_css_class: "flat",
+                    add_css_class: "circular",
+                    set_valign: gtk::Align::Center,
+                    connect_clicked => SubjectEntryInput::EditClicked,
+                    #[watch]
+                    set_tooltip_text: Some(&self.generate_edit_tooltip_text()),
+                },
+
+                gtk::Button {
+                    set_icon_name: "edit-delete-symbolic",
+                    add_css_class: "flat",
+                    add_css_class: "circular",
+                    set_valign: gtk::Align::Center,
+                    connect_clicked => SubjectEntryInput::DeleteClicked,
+                    #[watch]
+                    set_sensitive: self.data.options.is_some(),
+                    #[watch]
+                    set_tooltip_text: Some(&self.generate_delete_tooltip_text()),
+                },
             },
         }
     }

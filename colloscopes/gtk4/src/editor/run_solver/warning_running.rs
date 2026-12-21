@@ -61,15 +61,20 @@ impl SimpleComponent for Dialog {
                 set_margin_all: 25,
 
                 gtk::Label {
-                    set_label: "<big><b>Êtes-vous sûr de vouloir fermer ?</b></big>",
-                    set_use_markup: true,
+                    add_css_class: "title-2",
+                    set_label: "Êtes-vous sûr de vouloir fermer ?",
                     set_halign: gtk::Align::Center,
+                    set_wrap: true,
+                    set_justify: gtk::Justification::Center,
                 },
 
                 gtk::Label {
                     set_label: model.message.as_str(),
+                    set_use_markup: false,
                     set_wrap: true,
+                    set_max_width_chars: 60,
                     set_halign: gtk::Align::Center,
+                    set_justify: gtk::Justification::Center,
                 },
 
                 gtk::Box {
@@ -77,6 +82,7 @@ impl SimpleComponent for Dialog {
                     set_spacing: 10,
                     set_halign: gtk::Align::Center,
 
+                    #[name(cancel_button)]
                     gtk::Button {
                         set_size_request: (200, 40),
                         set_label: "Annuler",
@@ -139,6 +145,7 @@ impl SimpleComponent for Dialog {
     fn post_view(&self, widgets: &mut Self::Widgets, _sender: ComponentSender<Self>) {
         if self.move_front {
             widgets.dialog.present();
+            widgets.cancel_button.grab_focus();
         }
     }
 }

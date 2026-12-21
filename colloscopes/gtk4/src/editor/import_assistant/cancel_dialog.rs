@@ -60,8 +60,8 @@ impl SimpleComponent for CancelDialog {
                 set_margin_all: 25,
 
                 gtk::Label {
-                    set_label: "<big><b>Abandonner l'importation en cours ?</b></big>",
-                    set_use_markup: true,
+                    add_css_class: "title-2",
+                    set_label: "Abandonner l'importation en cours ?",
                     set_halign: gtk::Align::Center,
                 },
 
@@ -69,6 +69,7 @@ impl SimpleComponent for CancelDialog {
                     set_label: "Les étapes configurées dans l'assistant seront perdues.",
                     set_wrap: true,
                     set_halign: gtk::Align::Center,
+                    set_justify: gtk::Justification::Center,
                 },
 
                 gtk::Box {
