@@ -1,11 +1,12 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use gtk::prelude::{BoxExt, OrientableExt, WidgetExt};
-use relm4::factory::FactoryVecDeque;
 use relm4::{Component, ComponentController, ComponentParts, ComponentSender, Controller};
 use relm4::{adw, gtk};
 
 use collomatique_ops::IncompatibilitiesUpdateOp;
+
+use crate::widgets::period_selector;
 
 mod edit_dialog;
 mod exceptions_display;
@@ -20,6 +21,7 @@ pub enum IncompatExceptionsInput {
         collomatique_state_colloscopes::assignments::Assignments,
         collomatique_state_colloscopes::incompats::Incompats,
     ),
+    SelectPeriod(collomatique_state_colloscopes::PeriodId),
     EditStudent(
         collomatique_state_colloscopes::PeriodId,
         usize,
@@ -60,7 +62,9 @@ pub struct IncompatExceptions {
     assignments: collomatique_state_colloscopes::assignments::Assignments,
     incompats: collomatique_state_colloscopes::incompats::Incompats,
 
-    period_factory: FactoryVecDeque<exceptions_display::PeriodEntry>,
+    selected_period: Option<collomatique_state_colloscopes::PeriodId>,
+    period_selector: Controller<period_selector::Widget>,
+    period_display: Controller<exceptions_display::PeriodDisplay>,
     edit_dialog: Controller<edit_dialog::Dialog>,
 }
 
@@ -92,35 +96,51 @@ impl Component for IncompatExceptions {
                     set_margin_end: 18,
                     set_spacing: 24,
 
-                    // Page header
+                    // Page header (title + subtitle on the left, period selector on the right)
                     gtk::Box {
-                        set_orientation: gtk::Orientation::Vertical,
-                        set_spacing: 2,
+                        set_hexpand: true,
+                        set_orientation: gtk::Orientation::Horizontal,
+                        set_spacing: 12,
+                        set_valign: gtk::Align::Center,
 
-                        gtk::Label {
-                            add_css_class: "title-3",
-                            set_halign: gtk::Align::Start,
-                            set_label: "Exceptions aux incompatibilités",
+                        gtk::Box {
+                            set_orientation: gtk::Orientation::Vertical,
+                            set_spacing: 2,
+                            set_hexpand: true,
+                            set_valign: gtk::Align::Center,
+
+                            gtk::Label {
+                                add_css_class: "title-3",
+                                set_halign: gtk::Align::Start,
+                                set_label: "Exceptions aux incompatibilités",
+                            },
+
+                            gtk::Label {
+                                add_css_class: "dimmed",
+                                set_use_markup: false,
+                                set_halign: gtk::Align::Start,
+                                set_xalign: 0.0,
+                                set_wrap: true,
+                                #[watch]
+                                set_label: &model.section_subtitle(),
+                            },
                         },
 
-                        gtk::Label {
-                            add_css_class: "dimmed",
-                            set_use_markup: false,
-                            set_halign: gtk::Align::Start,
-                            set_xalign: 0.0,
-                            set_wrap: true,
+                        gtk::Box {
+                            set_valign: gtk::Align::Center,
                             #[watch]
-                            set_label: &model.section_subtitle(),
+                            set_visible: !model.incompats.incompat_map.is_empty(),
+                            append: model.period_selector.widget(),
                         },
                     },
 
-                    #[local_ref]
-                    periods_widget -> gtk::Box {
+                    // Active period display
+                    gtk::Box {
                         set_hexpand: true,
                         set_orientation: gtk::Orientation::Vertical,
-                        set_spacing: 24,
                         #[watch]
                         set_visible: !model.periods.is_empty() && !model.incompats.incompat_map.is_empty(),
+                        append: model.period_display.widget(),
                     },
 
                     // Empty state (directly on background, no card, since items are period groups)
@@ -166,20 +186,29 @@ impl Component for IncompatExceptions {
         root: Self::Root,
         sender: ComponentSender<Self>,
     ) -> ComponentParts<Self> {
-        let period_factory = FactoryVecDeque::builder()
-            .launch(gtk::Box::default())
+        let period_selector =
+            period_selector::Widget::builder()
+                .launch(())
+                .forward(sender.input_sender(), |msg| match msg {
+                    period_selector::WidgetOutput::Selected(period_id) => {
+                        IncompatExceptionsInput::SelectPeriod(period_id)
+                    }
+                });
+
+        let period_display = exceptions_display::PeriodDisplay::builder()
+            .launch(())
             .forward(sender.input_sender(), |msg| match msg {
-                exceptions_display::PeriodEntryOutput::EditStudent(
+                exceptions_display::PeriodDisplayOutput::EditStudent(
                     period_id,
                     period_number,
                     student,
                 ) => IncompatExceptionsInput::EditStudent(period_id, period_number, student),
-                exceptions_display::PeriodEntryOutput::ResetStudent(
+                exceptions_display::PeriodDisplayOutput::ResetStudent(
                     period_id,
                     student_id,
                     incompat_ids,
                 ) => IncompatExceptionsInput::ResetStudent(period_id, student_id, incompat_ids),
-                exceptions_display::PeriodEntryOutput::CopyPreviousPeriod(period_id) => {
+                exceptions_display::PeriodDisplayOutput::CopyPreviousPeriod(period_id) => {
                     IncompatExceptionsInput::CopyPreviousPeriod(period_id)
                 }
             });
@@ -207,11 +236,11 @@ impl Component for IncompatExceptions {
             students: collomatique_state_colloscopes::students::Students::default(),
             assignments: collomatique_state_colloscopes::assignments::Assignments::default(),
             incompats: collomatique_state_colloscopes::incompats::Incompats::default(),
-            period_factory,
+            selected_period: None,
+            period_selector,
+            period_display,
             edit_dialog,
         };
-
-        let periods_widget = model.period_factory.widget();
 
         let widgets = view_output!();
 
@@ -235,7 +264,23 @@ impl Component for IncompatExceptions {
                 self.assignments = new_assignments;
                 self.incompats = new_incompats;
 
-                self.update_period_factory();
+                period_selector::reconcile_selected_period(
+                    &self.periods,
+                    &mut self.selected_period,
+                );
+                self.update_period_selector();
+                self.update_period_display();
+            }
+            IncompatExceptionsInput::SelectPeriod(period_id) => {
+                if self.selected_period == Some(period_id) {
+                    return;
+                }
+                if !self.periods.period_ids().any(|id| id == period_id) {
+                    return;
+                }
+                self.selected_period = Some(period_id);
+                self.update_period_selector();
+                self.update_period_display();
             }
             IncompatExceptionsInput::EditStudent(period_id, period_number, student) => {
                 self.edit_dialog
@@ -345,10 +390,22 @@ impl IncompatExceptions {
         }
     }
 
-    fn update_period_factory(&mut self) {
-        let new_data = if self.periods.is_empty() || self.incompats.incompat_map.is_empty() {
-            Vec::new()
+    fn update_period_selector(&self) {
+        self.period_selector
+            .sender()
+            .send(period_selector::WidgetInput::Update {
+                periods: self.periods.clone(),
+                weeks: self.weeks.clone(),
+                selected_period: self.selected_period,
+            })
+            .unwrap();
+    }
+
+    fn update_period_display(&mut self) {
+        let data = if self.periods.is_empty() || self.incompats.incompat_map.is_empty() {
+            None
         } else {
+            let selected = self.selected_period;
             build_period_entries(
                 &self.periods,
                 &self.weeks,
@@ -357,13 +414,25 @@ impl IncompatExceptions {
                 &self.assignments,
                 &self.incompats,
             )
+            .into_iter()
+            .find(|entry| Some(entry.period_id) == selected)
         };
 
-        crate::tools::factories::update_vec_deque(
-            &mut self.period_factory,
-            new_data.into_iter(),
-            exceptions_display::PeriodEntryInput::UpdateData,
-        );
+        let copy_previous_tooltip = self.selected_period.and_then(|sel| {
+            let prev_title =
+                period_selector::previous_period_title(&self.periods, &self.weeks, sel)?;
+            Some(format!(
+                "Dupliquer les exceptions de la période {prev_title}"
+            ))
+        });
+
+        self.period_display
+            .sender()
+            .send(exceptions_display::PeriodDisplayInput::UpdateData {
+                data,
+                copy_previous_tooltip,
+            })
+            .unwrap();
     }
 }
 

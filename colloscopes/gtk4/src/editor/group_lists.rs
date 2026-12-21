@@ -5,6 +5,8 @@ use relm4::{adw, gtk};
 
 use collomatique_ops::GroupListsUpdateOp;
 
+use crate::widgets::period_selector;
+
 /// One generated list: the sealed group list and the `(period, subject)` pairs it must be
 /// associated to — the payload `GroupListsUpdateOp::AddGeneratedGroupLists` takes.
 type GeneratedList = (
@@ -24,6 +26,7 @@ mod naming_dialog;
 #[derive(Debug)]
 pub enum GroupListsInput {
     Update(collomatique_state_colloscopes::colloscope_params::Parameters),
+    SelectPeriod(collomatique_state_colloscopes::PeriodId),
 
     EditGroupList(collomatique_state_colloscopes::GroupListId),
     DuplicateGroupList(collomatique_state_colloscopes::GroupListId),
@@ -69,7 +72,9 @@ pub struct GroupLists {
     params: collomatique_state_colloscopes::colloscope_params::Parameters,
 
     group_list_entries: FactoryVecDeque<group_lists_display::Entry>,
-    period_entries: FactoryVecDeque<associations_display::PeriodEntry>,
+    selected_period: Option<collomatique_state_colloscopes::PeriodId>,
+    period_selector: Controller<period_selector::Widget>,
+    period_display: Controller<associations_display::PeriodDisplay>,
     edit_dialog: Controller<edit_dialog::Dialog>,
     generate_dialog: Controller<generate_dialog::Dialog>,
     naming_dialog: Controller<naming_dialog::Dialog>,
@@ -231,40 +236,50 @@ impl Component for GroupLists {
                         },
                     },
 
-                    // Section 2: Associations by period (grouped section)
+                    // Section 2: Associations by period
                     gtk::Box {
                         set_hexpand: true,
                         set_orientation: gtk::Orientation::Vertical,
-                        set_spacing: 20,
+                        set_spacing: 16,
 
                         gtk::Box {
-                            set_orientation: gtk::Orientation::Vertical,
-                            set_spacing: 2,
+                            set_hexpand: true,
+                            set_orientation: gtk::Orientation::Horizontal,
+                            set_spacing: 12,
+                            set_valign: gtk::Align::Center,
 
-                            gtk::Label {
-                                add_css_class: "title-3",
-                                set_halign: gtk::Align::Start,
-                                set_label: "Associations par période",
+                            gtk::Box {
+                                set_orientation: gtk::Orientation::Vertical,
+                                set_spacing: 2,
+                                set_hexpand: true,
+                                set_valign: gtk::Align::Center,
+
+                                gtk::Label {
+                                    add_css_class: "title-3",
+                                    set_halign: gtk::Align::Start,
+                                    set_label: "Associations par période",
+                                },
+
+                                gtk::Label {
+                                    add_css_class: "dimmed",
+                                    set_use_markup: false,
+                                    set_halign: gtk::Align::Start,
+                                    set_xalign: 0.0,
+                                    set_wrap: true,
+                                    #[watch]
+                                    set_label: &model.associations_subtitle(),
+                                },
                             },
 
-                            gtk::Label {
-                                add_css_class: "dimmed",
-                                set_use_markup: false,
-                                set_halign: gtk::Align::Start,
-                                set_xalign: 0.0,
-                                set_wrap: true,
-                                #[watch]
-                                set_label: &model.associations_subtitle(),
-                            },
+                            append: model.period_selector.widget(),
                         },
 
-                        #[local_ref]
-                        period_box -> gtk::Box {
+                        gtk::Box {
                             set_hexpand: true,
                             set_orientation: gtk::Orientation::Vertical,
-                            set_spacing: 26,
                             #[watch]
                             set_visible: model.has_periods(),
+                            append: model.period_display.widget(),
                         },
 
                         // Empty state (directly on background, no card, since items are period groups)
@@ -321,10 +336,19 @@ impl Component for GroupLists {
                 }
             });
 
-        let period_entries = FactoryVecDeque::builder()
-            .launch(gtk::Box::default())
+        let period_selector =
+            period_selector::Widget::builder()
+                .launch(())
+                .forward(sender.input_sender(), |msg| match msg {
+                    period_selector::WidgetOutput::Selected(period_id) => {
+                        GroupListsInput::SelectPeriod(period_id)
+                    }
+                });
+
+        let period_display = associations_display::PeriodDisplay::builder()
+            .launch(())
             .forward(sender.output_sender(), |msg| match msg {
-                associations_display::PeriodEntryOutput::UpdateGroupListForSubjectOnPeriod(
+                associations_display::PeriodDisplayOutput::UpdateGroupListForSubjectOnPeriod(
                     period_id,
                     subject_id,
                     group_list_id,
@@ -333,12 +357,12 @@ impl Component for GroupLists {
                     subject_id,
                     group_list_id,
                 )),
-                associations_display::PeriodEntryOutput::CopyPreviousPeriod(period_id) => {
+                associations_display::PeriodDisplayOutput::CopyPreviousPeriod(period_id) => {
                     GroupListsOutput::UpdateOp(GroupListsUpdateOp::DuplicatePreviousPeriod(
                         period_id,
                     ))
                 }
-                associations_display::PeriodEntryOutput::ClearAssociations(period_id) => {
+                associations_display::PeriodDisplayOutput::ClearAssociations(period_id) => {
                     GroupListsOutput::UpdateOp(GroupListsUpdateOp::ClearPeriodAssociations(
                         period_id,
                     ))
@@ -384,7 +408,9 @@ impl Component for GroupLists {
         let model = GroupLists {
             params: collomatique_state_colloscopes::colloscope_params::Parameters::default(),
             group_list_entries,
-            period_entries,
+            selected_period: None,
+            period_selector,
+            period_display,
             edit_dialog,
             generate_dialog,
             naming_dialog,
@@ -392,7 +418,6 @@ impl Component for GroupLists {
         };
 
         let list_box = model.group_list_entries.widget();
-        let period_box = model.period_entries.widget();
         let widgets = view_output!();
 
         ComponentParts { model, widgets }
@@ -403,8 +428,24 @@ impl Component for GroupLists {
             GroupListsInput::Update(params) => {
                 self.params = params;
 
+                period_selector::reconcile_selected_period(
+                    &self.params.periods,
+                    &mut self.selected_period,
+                );
                 self.update_group_list_entries();
-                self.update_period_entries();
+                self.update_period_selector();
+                self.update_period_display();
+            }
+            GroupListsInput::SelectPeriod(period_id) => {
+                if self.selected_period == Some(period_id) {
+                    return;
+                }
+                if !self.params.periods.period_ids().any(|id| id == period_id) {
+                    return;
+                }
+                self.selected_period = Some(period_id);
+                self.update_period_selector();
+                self.update_period_display();
             }
             GroupListsInput::GenerateClicked => {
                 // The dialog is modal, so the parameters it is configured against stay valid until
@@ -613,59 +654,79 @@ impl GroupLists {
         );
     }
 
-    fn update_period_entries(&mut self) {
-        let periods_vec: Vec<_> = self
-            .params
-            .periods
-            .period_ids()
-            .map(|id| {
-                let id = &id;
-                let period = collomatique_ui_text::rendering::render_period(
-                    &self.params.periods,
-                    &self.params.weeks,
-                    *id,
-                )
-                .expect("the period comes from the document being displayed");
-                associations_display::PeriodEntryData {
-                    period_id: *id,
-                    period_text: format!("Période {}", period),
-                    subjects: self
-                        .params
-                        .subjects
-                        .ordered_subject_list
-                        .iter()
-                        .filter_map(|(subject_id, subject)| {
-                            if subject.excluded_periods.contains(id) {
-                                return None;
-                            }
-                            subject.parameters.interrogation_parameters.as_ref()?;
-
-                            Some((subject_id, subject.clone()))
-                        })
-                        .collect(),
-                    group_list_associations: self
-                        .params
-                        .group_lists
-                        .subjects_associations
-                        .iter()
-                        .filter_map(|((period, subject), group_list)| {
-                            (period == *id).then_some((subject, *group_list))
-                        })
-                        .collect(),
-                    group_lists: self
-                        .params
-                        .group_lists
-                        .group_list_map
-                        .iter()
-                        .map(|(id, gl)| (id, gl.clone()))
-                        .collect(),
-                }
+    fn update_period_selector(&self) {
+        self.period_selector
+            .sender()
+            .send(period_selector::WidgetInput::Update {
+                periods: self.params.periods.clone(),
+                weeks: self.params.weeks.clone(),
+                selected_period: self.selected_period,
             })
-            .collect();
-        crate::tools::factories::update_vec_deque(
-            &mut self.period_entries,
-            periods_vec.into_iter(),
-            associations_display::PeriodEntryInput::UpdateData,
-        );
+            .unwrap();
+    }
+
+    fn update_period_display(&mut self) {
+        let data = self.selected_period.map(|id| {
+            let period = collomatique_ui_text::rendering::render_period(
+                &self.params.periods,
+                &self.params.weeks,
+                id,
+            )
+            .expect("the period comes from the document being displayed");
+            let period_index = self
+                .params
+                .periods
+                .period_ids()
+                .position(|pid| pid == id)
+                .unwrap_or(0);
+            let copy_previous_tooltip = period_selector::previous_period_title(
+                &self.params.periods,
+                &self.params.weeks,
+                id,
+            )
+            .map(|prev_title| format!("Dupliquer les associations de la période {prev_title}"));
+
+            associations_display::PeriodDisplayData {
+                period_id: id,
+                period_text: format!("Période {}", period),
+                has_previous_period: period_index > 0,
+                copy_previous_tooltip,
+                subjects: self
+                    .params
+                    .subjects
+                    .ordered_subject_list
+                    .iter()
+                    .filter_map(|(subject_id, subject)| {
+                        if subject.excluded_periods.contains(&id) {
+                            return None;
+                        }
+                        subject.parameters.interrogation_parameters.as_ref()?;
+
+                        Some((subject_id, subject.clone()))
+                    })
+                    .collect(),
+                group_list_associations: self
+                    .params
+                    .group_lists
+                    .subjects_associations
+                    .iter()
+                    .filter_map(|((period, subject), group_list)| {
+                        (period == id).then_some((subject, *group_list))
+                    })
+                    .collect(),
+                group_lists: self
+                    .params
+                    .group_lists
+                    .group_list_map
+                    .iter()
+                    .map(|(id, gl)| (id, gl.clone()))
+                    .collect(),
+            }
+        });
+
+        self.period_display
+            .sender()
+            .send(associations_display::PeriodDisplayInput::UpdateData(data))
+            .unwrap();
     }
 }

@@ -1,9 +1,9 @@
 use adw::prelude::{ActionRowExt, PreferencesRowExt};
 use gtk::pango;
 use gtk::prelude::{BoxExt, ButtonExt, ListBoxRowExt, OrientableExt, WidgetExt};
-use relm4::FactorySender;
 use relm4::factory::{FactoryVecDeque, FactoryView};
 use relm4::prelude::{DynamicIndex, FactoryComponent};
+use relm4::{Component, ComponentParts, ComponentSender, FactorySender};
 use relm4::{adw, gtk};
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -136,23 +136,25 @@ pub(crate) fn format_student_overrides(student: &StudentPeriodRowData) -> String
     }
 }
 
-pub struct PeriodEntry {
-    data: PeriodEntryData,
+pub struct PeriodDisplay {
+    data: Option<PeriodEntryData>,
+    copy_previous_tooltip: Option<String>,
     student_entries: FactoryVecDeque<StudentEntry>,
-    shown: bool,
 }
 
 #[derive(Debug, Clone)]
-pub enum PeriodEntryInput {
-    UpdateData(PeriodEntryData),
+pub enum PeriodDisplayInput {
+    UpdateData {
+        data: Option<PeriodEntryData>,
+        copy_previous_tooltip: Option<String>,
+    },
     EditStudent(collomatique_state_colloscopes::StudentId),
     ResetStudent(collomatique_state_colloscopes::StudentId),
     CopyPreviousPeriod,
-    ToggleShown,
 }
 
 #[derive(Debug, Clone)]
-pub enum PeriodEntryOutput {
+pub enum PeriodDisplayOutput {
     EditStudent(
         collomatique_state_colloscopes::PeriodId,
         usize,
@@ -166,13 +168,30 @@ pub enum PeriodEntryOutput {
     CopyPreviousPeriod(collomatique_state_colloscopes::PeriodId),
 }
 
-impl PeriodEntry {
+impl PeriodDisplay {
     fn generate_title_text(&self) -> String {
-        format!("Période {}", self.data.title)
+        match &self.data {
+            Some(data) => format!("Période {}", data.title),
+            None => String::new(),
+        }
+    }
+
+    fn has_previous_period(&self) -> bool {
+        self.data.as_ref().is_some_and(|d| d.period_index != 0)
+    }
+
+    fn copy_previous_tooltip(&self) -> String {
+        self.copy_previous_tooltip
+            .clone()
+            .unwrap_or_else(|| String::from("Dupliquer les exceptions de la période précédente"))
     }
 
     fn generate_summary_text(&self) -> String {
-        if let Some(reason) = self.data.empty_reason {
+        let Some(data) = &self.data else {
+            return String::new();
+        };
+
+        if let Some(reason) = data.empty_reason {
             return match reason {
                 PeriodEmptyReason::NoSubjectsWithIncompats => {
                     String::from("Aucune matière avec incompatibilités")
@@ -181,22 +200,20 @@ impl PeriodEntry {
             };
         }
 
-        let student_count = self.data.students.len();
+        let student_count = data.students.len();
         let student_part = if student_count <= 1 {
             format!("{student_count} élève")
         } else {
             format!("{student_count} élèves")
         };
 
-        let custom_students = self
-            .data
+        let custom_students = data
             .students
             .iter()
             .filter(|s| s.override_count() > 0)
             .count();
 
-        let override_count: usize = self
-            .data
+        let override_count: usize = data
             .students
             .iter()
             .map(StudentPeriodRowData::override_count)
@@ -220,7 +237,7 @@ impl PeriodEntry {
     }
 
     fn empty_state_text(&self) -> &'static str {
-        match self.data.empty_reason {
+        match self.data.as_ref().and_then(|d| d.empty_reason) {
             Some(PeriodEmptyReason::NoSubjectsWithIncompats) => {
                 "Aucune matière active sur cette période n'a d'incompatibilité horaire."
             }
@@ -232,21 +249,25 @@ impl PeriodEntry {
     }
 
     fn update_student_entries(&mut self) {
+        let students = self
+            .data
+            .as_ref()
+            .map(|d| d.students.clone())
+            .unwrap_or_default();
         crate::tools::factories::update_vec_deque(
             &mut self.student_entries,
-            self.data.students.clone().into_iter(),
+            students.into_iter(),
             StudentEntryInput::UpdateData,
         );
     }
 }
 
-#[relm4::factory(pub)]
-impl FactoryComponent for PeriodEntry {
-    type Init = PeriodEntryData;
-    type Input = PeriodEntryInput;
-    type Output = PeriodEntryOutput;
+#[relm4::component(pub)]
+impl Component for PeriodDisplay {
+    type Init = ();
+    type Input = PeriodDisplayInput;
+    type Output = PeriodDisplayOutput;
     type CommandOutput = ();
-    type ParentWidget = gtk::Box;
 
     view! {
         #[root]
@@ -254,6 +275,8 @@ impl FactoryComponent for PeriodEntry {
             set_hexpand: true,
             set_orientation: gtk::Orientation::Vertical,
             set_spacing: 8,
+            #[watch]
+            set_visible: model.data.is_some(),
 
             // Period header
             gtk::Box {
@@ -261,25 +284,6 @@ impl FactoryComponent for PeriodEntry {
                 set_orientation: gtk::Orientation::Horizontal,
                 set_spacing: 8,
                 set_valign: gtk::Align::Center,
-
-                gtk::Button {
-                    #[watch]
-                    set_icon_name: if self.shown {
-                        "go-up-symbolic"
-                    } else {
-                        "go-down-symbolic"
-                    },
-                    add_css_class: "flat",
-                    add_css_class: "circular",
-                    set_valign: gtk::Align::Center,
-                    #[watch]
-                    set_tooltip_text: Some(if self.shown {
-                        "Masquer la période"
-                    } else {
-                        "Afficher la période"
-                    }),
-                    connect_clicked => PeriodEntryInput::ToggleShown,
-                },
 
                 gtk::Box {
                     set_orientation: gtk::Orientation::Vertical,
@@ -294,9 +298,9 @@ impl FactoryComponent for PeriodEntry {
                         set_xalign: 0.0,
                         set_ellipsize: pango::EllipsizeMode::End,
                         #[watch]
-                        set_label: &self.generate_title_text(),
+                        set_label: &model.generate_title_text(),
                         #[watch]
-                        set_tooltip_text: Some(&self.generate_title_text()),
+                        set_tooltip_text: Some(&model.generate_title_text()),
                     },
 
                     gtk::Label {
@@ -307,7 +311,7 @@ impl FactoryComponent for PeriodEntry {
                         set_xalign: 0.0,
                         set_ellipsize: pango::EllipsizeMode::End,
                         #[watch]
-                        set_label: &self.generate_summary_text(),
+                        set_label: &model.generate_summary_text(),
                     },
                 },
 
@@ -315,9 +319,10 @@ impl FactoryComponent for PeriodEntry {
                     add_css_class: "flat",
                     set_valign: gtk::Align::Center,
                     #[watch]
-                    set_visible: self.data.period_index != 0,
-                    set_tooltip_text: Some("Dupliquer les exceptions de la période précédente"),
-                    connect_clicked => PeriodEntryInput::CopyPreviousPeriod,
+                    set_visible: model.has_previous_period(),
+                    #[watch]
+                    set_tooltip_text: Some(&model.copy_previous_tooltip()),
+                    connect_clicked => PeriodDisplayInput::CopyPreviousPeriod,
                     adw::ButtonContent {
                         set_icon_name: "edit-copy-symbolic",
                         set_label: "Copier la période précédente",
@@ -331,7 +336,7 @@ impl FactoryComponent for PeriodEntry {
                 set_orientation: gtk::Orientation::Vertical,
                 set_halign: gtk::Align::Fill,
                 #[watch]
-                set_visible: self.shown && self.data.empty_reason.is_some(),
+                set_visible: model.data.as_ref().is_some_and(|d| d.empty_reason.is_some()),
 
                 gtk::Label {
                     add_css_class: "dimmed",
@@ -344,7 +349,7 @@ impl FactoryComponent for PeriodEntry {
                     set_margin_start: 16,
                     set_margin_end: 16,
                     #[watch]
-                    set_label: self.empty_state_text(),
+                    set_label: model.empty_state_text(),
                 },
             },
 
@@ -355,82 +360,80 @@ impl FactoryComponent for PeriodEntry {
                 add_css_class: "boxed-list",
                 set_selection_mode: gtk::SelectionMode::None,
                 #[watch]
-                set_visible: self.shown && self.data.empty_reason.is_none(),
+                set_visible: model.data.as_ref().is_some_and(|d| d.empty_reason.is_none()),
             },
         },
     }
 
-    fn init_model(data: Self::Init, index: &DynamicIndex, sender: FactorySender<Self>) -> Self {
+    fn init(
+        _params: Self::Init,
+        root: Self::Root,
+        sender: ComponentSender<Self>,
+    ) -> ComponentParts<Self> {
         let student_entries = FactoryVecDeque::builder()
             .launch(gtk::ListBox::default())
             .forward(sender.input_sender(), |msg| match msg {
                 StudentEntryOutput::EditClicked(student_id) => {
-                    PeriodEntryInput::EditStudent(student_id)
+                    PeriodDisplayInput::EditStudent(student_id)
                 }
                 StudentEntryOutput::ResetClicked(student_id) => {
-                    PeriodEntryInput::ResetStudent(student_id)
+                    PeriodDisplayInput::ResetStudent(student_id)
                 }
             });
 
-        let mut model = Self {
-            data,
+        let model = Self {
+            data: None,
+            copy_previous_tooltip: None,
             student_entries,
-            shown: index.current_index() == 0,
         };
-        model.update_student_entries();
-        model
-    }
-
-    fn init_widgets(
-        &mut self,
-        _index: &DynamicIndex,
-        root: Self::Root,
-        _returned_widget: &<Self::ParentWidget as FactoryView>::ReturnedWidget,
-        sender: FactorySender<Self>,
-    ) -> Self::Widgets {
-        let students_widget = self.student_entries.widget();
+        let students_widget = model.student_entries.widget();
         let widgets = view_output!();
-        widgets
+
+        ComponentParts { model, widgets }
     }
 
-    fn update(&mut self, msg: Self::Input, sender: FactorySender<Self>) {
+    fn update(&mut self, msg: Self::Input, sender: ComponentSender<Self>, _root: &Self::Root) {
         match msg {
-            PeriodEntryInput::UpdateData(new_data) => {
-                if self.data == new_data {
+            PeriodDisplayInput::UpdateData {
+                data,
+                copy_previous_tooltip,
+            } => {
+                if self.data == data && self.copy_previous_tooltip == copy_previous_tooltip {
                     return;
                 }
-                self.data = new_data;
+                self.data = data;
+                self.copy_previous_tooltip = copy_previous_tooltip;
                 self.update_student_entries();
             }
-            PeriodEntryInput::EditStudent(student_id) => {
-                if let Some(student) = self
-                    .data
+            PeriodDisplayInput::EditStudent(student_id) => {
+                let Some(data) = &self.data else {
+                    return;
+                };
+                if let Some(student) = data
                     .students
                     .iter()
                     .find(|s| s.student_id == student_id)
                     .cloned()
                 {
                     sender
-                        .output(PeriodEntryOutput::EditStudent(
-                            self.data.period_id,
-                            self.data.period_index + 1,
+                        .output(PeriodDisplayOutput::EditStudent(
+                            data.period_id,
+                            data.period_index + 1,
                             student,
                         ))
                         .unwrap();
                 }
             }
-            PeriodEntryInput::ResetStudent(student_id) => {
-                if let Some(student) = self
-                    .data
-                    .students
-                    .iter()
-                    .find(|s| s.student_id == student_id)
-                {
+            PeriodDisplayInput::ResetStudent(student_id) => {
+                let Some(data) = &self.data else {
+                    return;
+                };
+                if let Some(student) = data.students.iter().find(|s| s.student_id == student_id) {
                     let incompat_ids = student.active_override_ids();
                     if !incompat_ids.is_empty() {
                         sender
-                            .output(PeriodEntryOutput::ResetStudent(
-                                self.data.period_id,
+                            .output(PeriodDisplayOutput::ResetStudent(
+                                data.period_id,
                                 student_id,
                                 incompat_ids,
                             ))
@@ -438,13 +441,12 @@ impl FactoryComponent for PeriodEntry {
                     }
                 }
             }
-            PeriodEntryInput::CopyPreviousPeriod => {
-                sender
-                    .output(PeriodEntryOutput::CopyPreviousPeriod(self.data.period_id))
-                    .unwrap();
-            }
-            PeriodEntryInput::ToggleShown => {
-                self.shown = !self.shown;
+            PeriodDisplayInput::CopyPreviousPeriod => {
+                if let Some(data) = &self.data {
+                    sender
+                        .output(PeriodDisplayOutput::CopyPreviousPeriod(data.period_id))
+                        .unwrap();
+                }
             }
         }
     }
