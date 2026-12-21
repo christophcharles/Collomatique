@@ -1000,7 +1000,7 @@ impl EditorPanel {
 impl Component for EditorPanel {
     type Input = EditorInput;
     type Output = EditorOutput;
-    type Init = ();
+    type Init = super::recent_menu::RecentMenu;
     type CommandOutput = EditorCommandOutput;
 
     view! {
@@ -1124,6 +1124,7 @@ impl Component for EditorPanel {
                                 connect_clicked => EditorInput::RedoClicked,
                             },
                         },
+                        #[name(menu_button)]
                         pack_end = &gtk::MenuButton {
                             set_icon_name: "open-menu-symbolic",
                             set_tooltip_text: Some("Menu principal"),
@@ -1167,10 +1168,6 @@ impl Component for EditorPanel {
     menu! {
         main_menu: {
             section! {
-                "Nouveau" => super::NewAction,
-                "Ouvrir" => super::OpenAction,
-            },
-            section! {
                 "Annuler" => super::UndoAction,
                 "Rétablir" => super::RedoAction,
             },
@@ -1188,7 +1185,7 @@ impl Component for EditorPanel {
     }
 
     fn init(
-        _params: Self::Init,
+        recent_menu: Self::Init,
         root: Self::Root,
         sender: ComponentSender<Self>,
     ) -> ComponentParts<Self> {
@@ -1599,6 +1596,7 @@ impl Component for EditorPanel {
             warning_compact_ids_dialog,
         };
         let widgets = view_output!();
+        recent_menu.attach_to_menu_button(&widgets.menu_button);
 
         // Automatically collapse the sidebar into an overlay drawer on narrow widths.
         let breakpoint = adw::Breakpoint::new(adw::BreakpointCondition::new_length(

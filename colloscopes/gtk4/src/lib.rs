@@ -1,6 +1,7 @@
 use adw::prelude::AdwDialogExt;
 // `WidgetExtManual` is the one carrying `add_tick_callback`.
-use gtk::prelude::{ApplicationExt, GtkWindowExt, WidgetExt, WidgetExtManual};
+use gtk::glib::prelude::StaticVariantType;
+use gtk::prelude::{ActionMapExt, ApplicationExt, GtkWindowExt, WidgetExt, WidgetExtManual};
 use relm4::actions::{AccelsPlus, RelmAction, RelmActionGroup};
 use relm4::prelude::ComponentController;
 use relm4::{Component, ComponentParts, ComponentSender, Controller};
@@ -17,6 +18,7 @@ mod widgets;
 mod editor;
 pub mod icon;
 mod loading;
+mod recent_menu;
 mod welcome;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -61,6 +63,7 @@ pub struct AppActions {
 pub struct AppModel {
     controllers: AppControllers,
     actions: AppActions,
+    recent_menu: recent_menu::RecentMenu,
     state: GlobalState,
     next_warn_msg: Option<AppInput>,
     update_about: Option<()>,
@@ -127,6 +130,8 @@ pub enum AppInput {
     ImportLoadingFailed(PathBuf, String),
     RequestOpenExistingColloscopeWithDialog,
     OpenExistingColloscopeWithDialog,
+    RequestOpenRecentColloscope(PathBuf),
+    ClearRecents,
     RequestQuit,
     Quit,
     RequestCloseFile,
@@ -151,6 +156,12 @@ relm4::new_action_group!(AppActionGroup, "app");
 
 relm4::new_stateless_action!(NewAction, AppActionGroup, "new");
 relm4::new_stateless_action!(OpenAction, AppActionGroup, "open");
+relm4::new_stateless_action!(ClearRecentsAction, AppActionGroup, "clear_recents");
+relm4::new_stateless_action!(
+    RecentUnavailableAction,
+    AppActionGroup,
+    "recent_unavailable"
+);
 relm4::new_stateless_action!(SaveAction, AppActionGroup, "save");
 relm4::new_stateless_action!(SaveAsAction, AppActionGroup, "save_as");
 relm4::new_stateless_action!(UndoAction, AppActionGroup, "undo");
@@ -210,9 +221,11 @@ impl Component for AppModel {
         // for it (the about dialog does when it is presented).
         icon::register().expect("failed to register the application icon");
 
-        let editor = editor::EditorPanel::builder().launch(()).forward(
-            sender.input_sender(),
-            |msg| match msg {
+        let recent_menu = recent_menu::RecentMenu::new();
+
+        let editor = editor::EditorPanel::builder()
+            .launch(recent_menu.clone())
+            .forward(sender.input_sender(), |msg| match msg {
                 editor::EditorOutput::UpdateActions => AppInput::UpdateActions,
                 editor::EditorOutput::SaveError(path, error) => {
                     AppInput::ColloscopeSavingFailed(path, error)
@@ -229,38 +242,35 @@ impl Component for AppModel {
                 editor::EditorOutput::StartOpenSaveDialog => AppInput::StartOpenSaveDialog,
                 editor::EditorOutput::EndOpenSaveDialog => AppInput::EndOpenSaveDialog,
                 editor::EditorOutput::PresentParent => AppInput::Present,
-            },
-        );
+            });
 
-        let loading =
-            loading::LoadingPanel::builder()
-                .launch(())
-                .forward(sender.input_sender(), |msg| match msg {
-                    loading::LoadingOutput::Loaded(path, data, caveats) => {
-                        AppInput::ColloscopeLoaded(path, data, caveats)
-                    }
-                    loading::LoadingOutput::Failed(path, error) => {
-                        AppInput::ColloscopeLoadingFailed(path, error)
-                    }
-                });
+        let loading = loading::LoadingPanel::builder()
+            .launch(recent_menu.clone())
+            .forward(sender.input_sender(), |msg| match msg {
+                loading::LoadingOutput::Loaded(path, data, caveats) => {
+                    AppInput::ColloscopeLoaded(path, data, caveats)
+                }
+                loading::LoadingOutput::Failed(path, error) => {
+                    AppInput::ColloscopeLoadingFailed(path, error)
+                }
+            });
 
-        let welcome =
-            welcome::WelcomePanel::builder()
-                .launch(())
-                .forward(sender.input_sender(), |msg| match msg {
-                    welcome::WelcomeMessage::OpenNewColloscope => AppInput::NewColloscope(None),
-                    welcome::WelcomeMessage::OpenExistingColloscope => {
-                        AppInput::OpenExistingColloscopeWithDialog
-                    }
-                    // No dirty check: the welcome screen is shown precisely
-                    // when there is no document open, which is why its other
-                    // two buttons do without one too. A recent file that no
-                    // longer opens takes the ordinary error dialog, and stays
-                    // in the list.
-                    welcome::WelcomeMessage::OpenRecentColloscope(path) => {
-                        AppInput::LoadColloscope(path)
-                    }
-                });
+        let welcome = welcome::WelcomePanel::builder()
+            .launch(recent_menu.clone())
+            .forward(sender.input_sender(), |msg| match msg {
+                welcome::WelcomeMessage::OpenNewColloscope => AppInput::NewColloscope(None),
+                welcome::WelcomeMessage::OpenExistingColloscope => {
+                    AppInput::OpenExistingColloscopeWithDialog
+                }
+                // No dirty check: the welcome screen is shown precisely
+                // when there is no document open, which is why its other
+                // two buttons do without one too. A recent file that no
+                // longer opens takes the ordinary error dialog, and stays
+                // in the list.
+                welcome::WelcomeMessage::OpenRecentColloscope(path) => {
+                    AppInput::LoadColloscope(path)
+                }
+            });
 
         let file_error = dialogs::file_error::Dialog::builder()
             .transient_for(&root)
@@ -401,10 +411,38 @@ impl Component for AppModel {
                 sender.input(AppInput::RequestAbout);
             })
         };
+        let clear_recents_action: RelmAction<ClearRecentsAction> = {
+            let sender = sender.clone();
+            RelmAction::new_stateless(move |_| {
+                sender.input(AppInput::ClearRecents);
+            })
+        };
+        let recent_unavailable_action: RelmAction<RecentUnavailableAction> =
+            RelmAction::new_stateless(|_| {});
+        recent_unavailable_action.set_enabled(false);
+
+        let open_recent_action = gtk::gio::SimpleAction::new(
+            recent_menu::OPEN_RECENT_ACTION_NAME,
+            Some(&u32::static_variant_type()),
+        );
+        {
+            let sender = sender.clone();
+            let recent_menu = recent_menu.clone();
+            open_recent_action.connect_activate(move |_, param| {
+                if let Some(index) = param.and_then(|v| v.get::<u32>())
+                    && let Some(path) = recent_menu.path_at(index)
+                {
+                    sender.input(AppInput::RequestOpenRecentColloscope(path));
+                }
+            });
+        }
+        app.add_action(&open_recent_action);
 
         let mut group = RelmActionGroup::<AppActionGroup>::new();
         group.add_action(new_action);
         group.add_action(open_action);
+        group.add_action(clear_recents_action);
+        group.add_action(recent_unavailable_action);
         group.add_action(save_action.clone());
         group.add_action(save_as_action);
         group.add_action(undo_action.clone());
@@ -428,6 +466,7 @@ impl Component for AppModel {
             state,
             next_warn_msg: None,
             actions,
+            recent_menu,
             update_about: None,
             present_window: None,
             development_warning_due,
@@ -523,6 +562,14 @@ impl Component for AppModel {
                         None => AppCommandOutput::OpenFileNotSelected,
                     }
                 });
+            }
+            AppInput::RequestOpenRecentColloscope(path) => {
+                self.send_but_check_dirty(sender, AppInput::LoadColloscope(path));
+            }
+            AppInput::ClearRecents => {
+                collomatique_settings::recent_files::clear();
+                self.recent_menu.refresh();
+                self.refresh_recent_files();
             }
             AppInput::ColloscopeLoaded(path, data, caveats) => {
                 if self.state != GlobalState::LoadingScreen {

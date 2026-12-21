@@ -70,15 +70,17 @@ impl LoadingPanel {
 impl Component for LoadingPanel {
     type Input = LoadingInput;
     type Output = LoadingOutput;
-    type Init = ();
+    type Init = super::recent_menu::RecentMenu;
     type CommandOutput = LoadingCmdOutput;
 
     view! {
         #[root]
         adw::ToolbarView {
             add_top_bar = &adw::HeaderBar {
+                #[name(menu_button)]
                 pack_end = &gtk::MenuButton {
                     set_icon_name: "open-menu-symbolic",
+                    set_tooltip_text: Some("Menu principal"),
                     set_menu_model: Some(&main_menu),
                 },
                 pack_end = &gtk::Image {
@@ -147,10 +149,6 @@ impl Component for LoadingPanel {
     menu! {
         main_menu: {
             section! {
-                "Nouveau" => super::NewAction,
-                "Ouvrir" => super::OpenAction,
-            },
-            section! {
                 "Fermer" => super::CloseAction
             },
             section! {
@@ -160,7 +158,7 @@ impl Component for LoadingPanel {
     }
 
     fn init(
-        _params: Self::Init,
+        recent_menu: Self::Init,
         root: Self::Root,
         _sender: ComponentSender<Self>,
     ) -> ComponentParts<Self> {
@@ -169,6 +167,7 @@ impl Component for LoadingPanel {
             worker: None,
         };
         let widgets = view_output!();
+        recent_menu.attach_to_menu_button(&widgets.menu_button);
 
         ComponentParts { model, widgets }
     }

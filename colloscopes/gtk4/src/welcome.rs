@@ -49,14 +49,16 @@ relm4::new_stateless_action!(AboutAction, WelcomeActionGroup, "about");
 impl SimpleComponent for WelcomePanel {
     type Input = WelcomeInput;
     type Output = WelcomeMessage;
-    type Init = ();
+    type Init = super::recent_menu::RecentMenu;
 
     view! {
         #[root]
         adw::ToolbarView {
             add_top_bar = &adw::HeaderBar {
+                #[name(menu_button)]
                 pack_end = &gtk::MenuButton {
                     set_icon_name: "open-menu-symbolic",
+                    set_tooltip_text: Some("Menu principal"),
                     set_menu_model: Some(&main_menu),
                 },
                 pack_end = &gtk::Image {
@@ -170,17 +172,13 @@ impl SimpleComponent for WelcomePanel {
     menu! {
         main_menu: {
             section! {
-                "Nouveau" => super::NewAction,
-                "Ouvrir" => super::OpenAction,
-            },
-            section! {
                 "À propos" => super::AboutAction
             }
         }
     }
 
     fn init(
-        _params: Self::Init,
+        recent_menu: Self::Init,
         root: Self::Root,
         sender: ComponentSender<Self>,
     ) -> ComponentParts<Self> {
@@ -193,6 +191,7 @@ impl SimpleComponent for WelcomePanel {
         let model = WelcomePanel { recents };
         let recents_widget = model.recents.widget();
         let widgets = view_output!();
+        recent_menu.attach_to_menu_button(&widgets.menu_button);
 
         // The list is read from disk rather than passed in: nothing above this
         // component knows or should know where it is kept.
