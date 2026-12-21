@@ -7,7 +7,7 @@
 
 use rand::Rng;
 use rand_chacha::ChaCha8Rng;
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeSet;
 use std::num::NonZeroU32;
 
 use collomatique_state_colloscopes::{
@@ -507,9 +507,6 @@ pub fn text_orientation(rng: &mut ChaCha8Rng) -> display_config::TextOrientation
 
 pub fn global_config(rng: &mut ChaCha8Rng) -> export_config::GlobalConfig {
     export_config::GlobalConfig {
-        background_color: color(rng),
-        stripes_color_enabled: rng.random_bool(0.5),
-        stripes_color: color(rng),
         teacher_name_format: teacher_name_format(rng),
         student_name_format: student_name_format(rng),
     }
@@ -528,12 +525,6 @@ pub fn colloscope_config(rng: &mut ChaCha8Rng) -> export_config::ColloscopeConfi
         display_periods: rng.random_bool(0.5),
         display_week_dates: rng.random_bool(0.5),
         display_annotations: rng.random_bool(0.5),
-        no_interrogation_color: color(rng),
-        annotation_color_enabled: rng.random_bool(0.5),
-        annotation_color: color(rng),
-        incompat_violation_color_enabled: rng.random_bool(0.5),
-        incompat_violation_color: color(rng),
-        extra_colors: BTreeMap::new(),
     }
 }
 

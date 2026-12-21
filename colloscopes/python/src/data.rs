@@ -2091,7 +2091,6 @@ fn global_config(site: Site<'_>, obj: &Bound<'_, PyAny>) -> PyResult<RawGlobalCo
     Ok(RawGlobalConfig {
         teacher_name_format: teacher_name_format(site, "teacher_name_format", obj)?,
         student_name_format: student_name_format(site, "student_name_format", obj)?,
-        ..Default::default()
     })
 }
 
@@ -2147,7 +2146,6 @@ fn colloscope_config(site: Site<'_>, obj: &Bound<'_, PyAny>) -> PyResult<RawColl
         display_periods: flag(site, "display_periods", obj)?,
         display_week_dates: flag(site, "display_week_dates", obj)?,
         display_annotations: flag(site, "display_annotations", obj)?,
-        ..Default::default()
     })
 }
 
@@ -3068,7 +3066,6 @@ impl Value for DocumentData {
                     global: global_balancing,
                     subjects: subject_balancing,
                 },
-                export_orientations: Default::default(),
             },
             colloscope,
             display_config,

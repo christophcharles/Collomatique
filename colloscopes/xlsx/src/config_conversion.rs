@@ -219,7 +219,7 @@ mod tests {
     }
 
     #[test]
-    fn full_palette_comes_from_display_config_and_ignores_legacy_export_colors() {
+    fn full_palette_comes_from_display_config() {
         let mut dc = display_config::DisplayConfig::default();
         dc.palette = display_config::DisplayPalette {
             background_color: display_config::Color {
@@ -252,21 +252,7 @@ mod tests {
             },
         };
 
-        let mut ec = export_config::ExportConfig::default();
-        // Legacy colors on ExportConfig should not override DisplayConfig.
-        ec.global.background_color = display_config::Color {
-            red: 1,
-            green: 1,
-            blue: 1,
-        };
-        ec.global.stripes_color_enabled = false;
-        ec.colloscope_config.no_interrogation_color = display_config::Color {
-            red: 2,
-            green: 2,
-            blue: 2,
-        };
-        ec.colloscope_config.annotation_color_enabled = false;
-        ec.colloscope_config.incompat_violation_color_enabled = false;
+        let ec = export_config::ExportConfig::default();
 
         let config = crate::Config::from((&dc, &ec));
         assert_eq!(

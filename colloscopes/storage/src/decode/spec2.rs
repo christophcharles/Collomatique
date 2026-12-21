@@ -392,7 +392,6 @@ fn reconstruct(blocks: Blocks) -> Result<InnerData, DecodeError> {
         pairings,
         slot_pairings,
         balancing,
-        export_orientations: Default::default(),
     };
 
     let colloscope = reconstruct_colloscope(blocks.colloscope.unwrap_or_default(), &params)?;
@@ -1641,13 +1640,10 @@ fn student_name_format(
 fn reconstruct_export_settings(
     block: format::export_settings::ExportSettings,
 ) -> mem::export_config::ExportConfig {
-    let default_global = mem::export_config::GlobalConfig::default();
-    let default_colloscope = mem::export_config::ColloscopeConfig::default();
     mem::export_config::ExportConfig {
         global: mem::export_config::GlobalConfig {
             teacher_name_format: teacher_name_format(block.global.teacher_name_format),
             student_name_format: student_name_format(block.global.student_name_format),
-            ..default_global
         },
         colloscope_enabled: block.colloscope_enabled,
         all_groups_enabled: block.all_groups_enabled,
@@ -1666,7 +1662,6 @@ fn reconstruct_export_settings(
             display_periods: block.colloscope_config.display_periods,
             display_week_dates: block.colloscope_config.display_week_dates,
             display_annotations: block.colloscope_config.display_annotations,
-            ..default_colloscope
         },
         all_groups_config: per_student_groups_config(block.all_groups_config),
         automatic_groups_config: per_student_groups_config(block.automatic_groups_config),
@@ -1722,13 +1717,10 @@ fn migrate_legacy_export_config(
         slot_orientations: Default::default(),
     };
 
-    let default_global = mem::export_config::GlobalConfig::default();
-    let default_colloscope = mem::export_config::ColloscopeConfig::default();
     let export_config = mem::export_config::ExportConfig {
         global: mem::export_config::GlobalConfig {
             teacher_name_format: mem::export_config::TeacherNameFormat::SurnameOnly,
             student_name_format: mem::export_config::StudentNameFormat::SurnameAndFirstname,
-            ..default_global
         },
         colloscope_enabled: legacy.colloscope_enabled,
         all_groups_enabled: legacy.all_groups_enabled,
@@ -1747,7 +1739,6 @@ fn migrate_legacy_export_config(
             display_periods: true,
             display_week_dates: legacy.colloscope_config.display_week_dates,
             display_annotations: legacy.colloscope_config.display_annotations,
-            ..default_colloscope
         },
         all_groups_config: per_student_groups_config(legacy.all_groups_config),
         automatic_groups_config: per_student_groups_config(legacy.automatic_groups_config),

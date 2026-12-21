@@ -367,6 +367,34 @@ mod tests {
     }
 
     #[test]
+    fn default_is_vertical_only_when_several_groups_are_allowed() {
+        assert_eq!(
+            TextOrientation::default_for_subject(&subject_with_groups(1, 1)),
+            TextOrientation::Horizontal
+        );
+        assert_eq!(
+            TextOrientation::default_for_subject(&subject_with_groups(1, 2)),
+            TextOrientation::Vertical
+        );
+        assert_eq!(
+            TextOrientation::default_for_subject(&subject_with_groups(2, 3)),
+            TextOrientation::Vertical
+        );
+
+        let no_interrogations = Subject {
+            parameters: SubjectParameters {
+                name: "Sport".into(),
+                interrogation_parameters: None,
+            },
+            ..Default::default()
+        };
+        assert_eq!(
+            TextOrientation::default_for_subject(&no_interrogations),
+            TextOrientation::Horizontal
+        );
+    }
+
+    #[test]
     fn resolved_slot_orientation_prefers_forced_value() {
         let several = subject_with_groups(1, 3);
         let single = subject_with_groups(1, 1);

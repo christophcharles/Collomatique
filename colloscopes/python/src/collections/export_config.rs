@@ -21,8 +21,6 @@
 //! to repair. Everything else a value carries is the value boundary's business,
 //! as ever.
 
-use std::collections::BTreeMap;
-
 use pyo3::prelude::*;
 use pyo3::types::PyAny;
 
@@ -258,10 +256,7 @@ impl ExportConfig {
 
         self.write(
             py,
-            UpdateOp::ExportConfig(ExportConfigUpdateOp::UpdateColloscopeConfig(
-                config,
-                BTreeMap::new(),
-            )),
+            UpdateOp::ExportConfig(ExportConfigUpdateOp::UpdateColloscopeConfig(config)),
         )
     }
 

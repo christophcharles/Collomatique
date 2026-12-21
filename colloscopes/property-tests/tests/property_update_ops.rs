@@ -70,7 +70,7 @@ use collomatique_ops::{
 };
 use collomatique_state::{AppState, traits::Manager};
 use collomatique_state_colloscopes::{
-    Data, Fix, InnerData, TextOrientation,
+    Data, Fix, InnerData,
     group_lists::{GroupList, GroupListFilling},
     ids::{
         GroupListId, Id, IncompatId, PairingRuleId, PeriodId, SlotId, SlotPairingRuleId, StudentId,
@@ -132,7 +132,7 @@ const FAMILIES: [&str; 17] = [
 /// variant the walk renders that is on neither this list nor
 /// [`OPS_UNREACHABLE_FIX_VARIANTS`] fails it too (the vocabulary grew and this
 /// guard has to be told). Names as [`Fix`]'s own `Debug` prints them.
-const FIX_VARIANTS: [&str; 29] = [
+const FIX_VARIANTS: [&str; 28] = [
     "RemoveSubjectPeriodExclusion",
     "RemoveStudentPeriodExclusion",
     "RemovePairingRulePeriodExclusion",
@@ -147,7 +147,6 @@ const FIX_VARIANTS: [&str; 29] = [
     "DeleteIncompat",
     "DeletePairingRule",
     "ClearSubjectBalancing",
-    "ClearSlotExportOrientation",
     "ClearWeekColor",
     "ClearSlotOrientation",
     "RemoveStudentFromGroupListPrefill",
@@ -409,7 +408,7 @@ fn gen_update_op(
         "display_config" => {
             UpdateOp::DisplayConfig(gen_display_config(rng, inner, &pools, invalid))
         }
-        "export_config" => UpdateOp::ExportConfig(gen_export_config(rng, &pools)),
+        "export_config" => UpdateOp::ExportConfig(gen_export_config(rng)),
         "anonymize" => UpdateOp::Anonymize(gen_anonymize(rng)),
         _ => unreachable!(),
     };
@@ -1401,7 +1400,7 @@ fn gen_display_config(
     }
 }
 
-fn gen_export_config(rng: &mut ChaCha8Rng, pools: &Pools) -> ExportConfigUpdateOp {
+fn gen_export_config(rng: &mut ChaCha8Rng) -> ExportConfigUpdateOp {
     match rng.random_range(0..11) {
         0 => ExportConfigUpdateOp::UpdateGlobalConfig(synth::global_config(rng)),
         1 => ExportConfigUpdateOp::UpdateColloscopeEnabled(rng.random_bool(0.5)),
@@ -1409,20 +1408,7 @@ fn gen_export_config(rng: &mut ChaCha8Rng, pools: &Pools) -> ExportConfigUpdateO
         3 => ExportConfigUpdateOp::UpdatePrefilledGroupsEnabled(rng.random_bool(0.5)),
         4 => ExportConfigUpdateOp::UpdateAutomaticGroupsEnabled(rng.random_bool(0.5)),
         5 => ExportConfigUpdateOp::UpdatePerGroupListEnabled(rng.random_bool(0.5)),
-        6 => {
-            let mut forced = BTreeMap::new();
-            if !pools.slot_ids.is_empty() {
-                for _ in 0..rng.random_range(0..=3u32) {
-                    let orientation = if rng.random_bool(0.5) {
-                        TextOrientation::Horizontal
-                    } else {
-                        TextOrientation::Vertical
-                    };
-                    forced.insert(pick(rng, &pools.slot_ids), orientation);
-                }
-            }
-            ExportConfigUpdateOp::UpdateColloscopeConfig(synth::colloscope_config(rng), forced)
-        }
+        6 => ExportConfigUpdateOp::UpdateColloscopeConfig(synth::colloscope_config(rng)),
         7 => ExportConfigUpdateOp::UpdateAllGroupsConfig(synth::per_student_groups_config(rng)),
         8 => {
             ExportConfigUpdateOp::UpdatePrefilledGroupsConfig(synth::per_student_groups_config(rng))

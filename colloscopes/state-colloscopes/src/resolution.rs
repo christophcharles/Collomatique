@@ -118,10 +118,9 @@ use crate::incompats::Incompatibility;
 use crate::invariants::{Convergence, FixableInvariant};
 use crate::ops::{
     AnnotatedAssignmentOp, AnnotatedBalancingOp, AnnotatedColloscopeOp, AnnotatedDisplayConfigOp,
-    AnnotatedExportConfigOp, AnnotatedGroupListOp, AnnotatedIncompatOp, AnnotatedOp,
-    AnnotatedPairingOp, AnnotatedSettingsOp, AnnotatedSlotOp, AnnotatedSlotPairingOp,
-    AnnotatedStudentOp, AnnotatedSubjectOp, AnnotatedTeacherOp, AnnotatedWeekOp,
-    AnnotatedWeekPatternOp,
+    AnnotatedGroupListOp, AnnotatedIncompatOp, AnnotatedOp, AnnotatedPairingOp,
+    AnnotatedSettingsOp, AnnotatedSlotOp, AnnotatedSlotPairingOp, AnnotatedStudentOp,
+    AnnotatedSubjectOp, AnnotatedTeacherOp, AnnotatedWeekOp, AnnotatedWeekPatternOp,
 };
 use crate::pairings::PairingRule;
 use crate::refs::{
@@ -231,9 +230,6 @@ pub enum Fix {
     /// A subject loses its own balancing options and falls back to the global
     /// ones.
     ClearSubjectBalancing { subject: SubjectId },
-    /// A slot loses its forced export text orientation and falls back to its
-    /// subject's default.
-    ClearSlotExportOrientation { slot: SlotId },
     /// A week loses its forced background color and falls back to the default
     /// rules.
     ClearWeekColor { week: WeekId },
@@ -346,9 +342,6 @@ impl FixOp for Fix {
             Fix::DeletePairingRule { rule } => AnnotatedPairingOp::Remove(*rule).into(),
             Fix::ClearSubjectBalancing { subject } => {
                 AnnotatedBalancingOp::SetSubject(*subject, None).into()
-            }
-            Fix::ClearSlotExportOrientation { slot } => {
-                AnnotatedExportConfigOp::SetSlotOrientation(*slot, None).into()
             }
             Fix::ClearWeekColor { week } => {
                 AnnotatedDisplayConfigOp::SetWeekColor(*week, None).into()
@@ -877,13 +870,6 @@ impl Data {
                     return None;
                 }
                 Some(Fix::ClearInterrogationCell { slot, week })
-            }
-            SlotRefSite::ExportOrientationKey => {
-                if !params.export_orientations.slots.contains(&slot) {
-                    return None;
-                }
-                // The slot falls back to its subject's default orientation.
-                Some(Fix::ClearSlotExportOrientation { slot })
             }
             SlotRefSite::DisplaySlotOrientationKey => {
                 if !self

@@ -46,7 +46,6 @@ pub mod colloscopes;
 pub mod compact;
 pub mod display_config;
 pub mod export_config;
-pub mod export_orientations;
 pub mod group_lists;
 pub mod incompats;
 pub mod invariants;
@@ -215,8 +214,8 @@ impl Eq for Data {}
 ///
 /// The forced `GlobalUpdate` drops the pre-gate and is infallible, so this enum
 /// has no `GlobalUpdate` arm. Each arm wraps a per-domain `*PrecheckError` (the
-/// carve-out subset of op preconditions); the three value-only domains carry
-/// empty enums.
+/// carve-out subset of op preconditions); the value-only domain carries an
+/// empty enum.
 #[derive(Clone, Debug, PartialEq, Eq, Error)]
 pub enum PrecheckError {
     #[error(transparent)]

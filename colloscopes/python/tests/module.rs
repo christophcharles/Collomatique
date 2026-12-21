@@ -2543,7 +2543,6 @@ fn the_export_configuration_is_rewritten_section_by_section() {
         label(ExportConfigUpdateOp::UpdatePerGroupListEnabled(true)),
         label(ExportConfigUpdateOp::UpdateColloscopeConfig(
             ColloscopeConfig::default(),
-            BTreeMap::new(),
         )),
         label(ExportConfigUpdateOp::UpdateAllGroupsConfig(
             PerStudentGroupsConfig::default_all_groups(),
@@ -2581,7 +2580,6 @@ fn the_export_configuration_is_rewritten_section_by_section() {
         global: GlobalConfig {
             teacher_name_format: TeacherNameFormat::FirstnameSurname,
             student_name_format: StudentNameFormat::FirstnameOnly,
-            ..Default::default()
         },
         colloscope_enabled: true,
         all_groups_enabled: true,
@@ -2600,7 +2598,6 @@ fn the_export_configuration_is_rewritten_section_by_section() {
             display_periods: true,
             display_week_dates: true,
             display_annotations: true,
-            ..Default::default()
         },
         all_groups_config: PerStudentGroupsConfig {
             sheet_name: "Groupes".into(),
@@ -12409,7 +12406,6 @@ fn export_config_document(path: &Path) {
             global: GlobalConfig {
                 teacher_name_format: TeacherNameFormat::InitialSurname,
                 student_name_format: StudentNameFormat::SurnameOnly,
-                ..Default::default()
             },
             colloscope_enabled: false,
             all_groups_enabled: false,
@@ -12428,7 +12424,6 @@ fn export_config_document(path: &Path) {
                 display_periods: false,
                 display_week_dates: false,
                 display_annotations: false,
-                ..Default::default()
             },
             // The all-groups sheet reads as `orientation=None` — the
             // auto-detect case, the shape the script must see as `None` and
@@ -13645,9 +13640,6 @@ fn what_points_at_an_entity() {
                         "ColloscopeInterrogation",
                         vec![position(&slot_ids, &id), position(&week_ids, week)],
                     ),
-                    SlotRefSite::ExportOrientationKey => {
-                        ("ExportOrientationOverride", vec![position(&slot_ids, &id)])
-                    }
                     SlotRefSite::DisplaySlotOrientationKey => {
                         ("SlotOrientationOverride", vec![position(&slot_ids, &id)])
                     }
@@ -13838,9 +13830,9 @@ fn a_removed_entity_makes_its_referenced_by_raise() {
 fn snapshot_document(path: &Path) {
     use collomatique_state_colloscopes::assignments::Assignments;
     use collomatique_state_colloscopes::balancing::{Balancing, BalancingOptions};
-    use collomatique_state_colloscopes::display_config::TextOrientation;
+    use collomatique_state_colloscopes::display_config::{Color, TextOrientation};
     use collomatique_state_colloscopes::export_config::{
-        ColloscopeConfig, Color, ExportConfig, GlobalConfig, PageOrientation, PerGroupListConfig,
+        ColloscopeConfig, ExportConfig, GlobalConfig, PageOrientation, PerGroupListConfig,
         PerStudentGroupsConfig,
     };
     use collomatique_state_colloscopes::group_lists::{
@@ -14393,7 +14385,6 @@ fn snapshot_document(path: &Path) {
                 collomatique_state_colloscopes::export_config::TeacherNameFormat::InitialSurname,
             student_name_format:
                 collomatique_state_colloscopes::export_config::StudentNameFormat::SurnameOnly,
-            ..Default::default()
         },
         colloscope_enabled: true,
         all_groups_enabled: true,
@@ -14412,7 +14403,6 @@ fn snapshot_document(path: &Path) {
             display_periods: false,
             display_week_dates: true,
             display_annotations: false,
-            ..Default::default()
         },
         all_groups_config: PerStudentGroupsConfig::default_all_groups(),
         automatic_groups_config: {

@@ -579,8 +579,8 @@ mod tests {
     use collomatique_state_colloscopes::incompats::{IncompatLevel, Incompatibility};
     use collomatique_state_colloscopes::weeks::WeekDesc;
     use collomatique_state_colloscopes::{
-        AssignmentOp, ColloscopeOp, Data, DisplayConfigOp, ExportConfigOp, GroupListOp, IncompatOp,
-        Op, PeriodOp, SlotOp, StudentOp, SubjectOp, TeacherOp, WeekOp,
+        AssignmentOp, ColloscopeOp, Data, DisplayConfigOp, GroupListOp, IncompatOp, Op, PeriodOp,
+        SlotOp, StudentOp, SubjectOp, TeacherOp, WeekOp,
     };
     use collomatique_time::WeekStart;
     use non_empty_string::NonEmptyString;
@@ -1069,7 +1069,7 @@ mod tests {
     }
 
     #[test]
-    fn slot_orientations_read_from_display_config_and_ignore_legacy_export_orientations() {
+    fn slot_orientations_read_from_display_config() {
         let mut data = Data::new();
         let p1 = unwrap_period(apply(&mut data, Op::Period(PeriodOp::AddFront)));
         apply(
@@ -1143,36 +1143,6 @@ mod tests {
             Op::DisplayConfig(DisplayConfigOp::SetSlotOrientation(
                 sl_multi_forced_h,
                 Some(StateTextOrientation::Horizontal),
-            )),
-        );
-
-        // Put opposite overrides in legacy `params.export_orientations` to prove they are ignored
-        apply(
-            &mut data,
-            Op::ExportConfig(ExportConfigOp::SetSlotOrientation(
-                sl_single_default,
-                Some(StateTextOrientation::Vertical),
-            )),
-        );
-        apply(
-            &mut data,
-            Op::ExportConfig(ExportConfigOp::SetSlotOrientation(
-                sl_single_forced_v,
-                Some(StateTextOrientation::Horizontal),
-            )),
-        );
-        apply(
-            &mut data,
-            Op::ExportConfig(ExportConfigOp::SetSlotOrientation(
-                sl_multi_default,
-                Some(StateTextOrientation::Horizontal),
-            )),
-        );
-        apply(
-            &mut data,
-            Op::ExportConfig(ExportConfigOp::SetSlotOrientation(
-                sl_multi_forced_h,
-                Some(StateTextOrientation::Vertical),
             )),
         );
 

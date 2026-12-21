@@ -38,7 +38,7 @@
 //!    (antecedent and consequent yield distinct sites)
 //! 9. group lists (id order) — filling students
 //! 10. `settings.students` keys
-//! 11. `balancing.subjects` keys, then `export_orientations.slots` keys
+//! 11. `balancing.subjects` keys
 //! 12. week patterns (id order) — `excluded_weeks` → weeks (set order)
 //! 13. sparse mirrors, in this order:
 //!     a. `assignments.map` (per entry: key site to period then subject, then the
@@ -207,8 +207,6 @@ pub enum SlotRefSite {
     /// plus `week` form the full `(slot, week)` key. Rows are canonical-absent,
     /// so a walked row is always non-trivial.
     ColloscopeInterrogation { week: WeekId },
-    /// The key of an `export_orientations.slots` row → a slot
-    ExportOrientationKey,
     /// The key of a `display_config.slot_orientations` row → a slot
     DisplaySlotOrientationKey,
 }
@@ -335,7 +333,6 @@ pub(crate) fn walk_params_refs(params: &Parameters, v: &mut impl RefVisitor) {
     walk_group_lists(params, v);
     walk_settings_keys(params, v);
     walk_balancing_keys(params, v);
-    walk_export_orientation_keys(params, v);
     walk_week_patterns(params, v);
 }
 
@@ -489,12 +486,6 @@ fn walk_settings_keys(params: &Parameters, v: &mut impl RefVisitor) {
 fn walk_balancing_keys(params: &Parameters, v: &mut impl RefVisitor) {
     for subject_id in params.balancing.subjects.keys() {
         v.subject_ref(subject_id, SubjectRefSite::BalancingSubjectKey);
-    }
-}
-
-fn walk_export_orientation_keys(params: &Parameters, v: &mut impl RefVisitor) {
-    for slot_id in params.export_orientations.slots.keys() {
-        v.slot_ref(slot_id, SlotRefSite::ExportOrientationKey);
     }
 }
 

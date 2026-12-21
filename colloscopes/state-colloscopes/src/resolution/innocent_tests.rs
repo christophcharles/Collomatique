@@ -58,9 +58,9 @@ use crate::ids::{
 use crate::incompats::{IncompatLevel, Incompatibility};
 use crate::invariants::{Convergence, FixableInvariant};
 use crate::ops::{
-    AnnotatedOp, AssignmentOp, BalancingOp, ColloscopeOp, DisplayConfigOp, ExportConfigOp,
-    GroupListOp, IncompatOp, Op, PairingOp, PeriodOp, SettingsOp, SlotOp, SlotPairingOp, StudentOp,
-    SubjectOp, TeacherOp, WeekOp, WeekPatternOp,
+    AnnotatedOp, AssignmentOp, BalancingOp, ColloscopeOp, DisplayConfigOp, GroupListOp, IncompatOp,
+    Op, PairingOp, PeriodOp, SettingsOp, SlotOp, SlotPairingOp, StudentOp, SubjectOp, TeacherOp,
+    WeekOp, WeekPatternOp,
 };
 use crate::pairings::{PairingRule, RulePart};
 use crate::refs::{
@@ -808,14 +808,6 @@ pub(super) fn build_valid_document() -> (Data, ValidDocument) {
             }),
         )),
         "setting the per-subject balancing override",
-    );
-    apply(
-        &mut data,
-        Op::ExportConfig(ExportConfigOp::SetSlotOrientation(
-            slot,
-            Some(TextOrientation::Vertical),
-        )),
-        "forcing the export orientation of the slot",
     );
     apply(
         &mut data,
@@ -1650,38 +1642,6 @@ fn balancing_subject_key_arm_spares_an_override_on_a_live_subject() {
     );
 }
 
-/// `SlotRefSite::ExportOrientationKey` — a pure key site, the slot twin of
-/// `BalancingSubjectKey`.
-///
-/// The corruption adds a forced orientation for the dead slot beside the
-/// fixture's live one. An arm that asked "are there any forced orientations at
-/// all" would find one and emit `SetSlotOrientation(dead_slot, None)`, a
-/// perfect no-op — and the engine answers a no-op fix with a panic.
-///
-/// **Exactly one break**: no `Convergence` predicate mentions
-/// `export_orientations`.
-#[test]
-fn export_orientation_key_arm_spares_an_override_on_a_live_slot() {
-    let (valid, doc) = build_valid_document();
-
-    let mut corrupt = valid.get_inner_data().clone();
-    corrupt
-        .params
-        .export_orientations
-        .slots
-        .insert(doc.dead_slot, TextOrientation::Horizontal);
-
-    assert_arm_finds_nothing(
-        &valid,
-        &corrupt,
-        FixableInvariant::DanglingFk(Reference::Slot {
-            target: doc.dead_slot,
-            site: SlotRefSite::ExportOrientationKey,
-        }),
-        "the only live forced orientation is on a live slot, so the arm has no row to drop",
-    );
-}
-
 /// `WeekRefSite::DisplayWeekColorKey` — a pure key site, the week twin of
 /// `BalancingSubjectKey`.
 #[test]
@@ -1709,8 +1669,8 @@ fn display_week_color_key_arm_spares_an_override_on_a_live_week() {
     );
 }
 
-/// `SlotRefSite::DisplaySlotOrientationKey` — a pure key site, the display-config
-/// twin of `ExportOrientationKey`.
+/// `SlotRefSite::DisplaySlotOrientationKey` — a pure key site, the slot twin of
+/// `BalancingSubjectKey`.
 #[test]
 fn display_slot_orientation_key_arm_spares_an_override_on_a_live_slot() {
     let (valid, doc) = build_valid_document();

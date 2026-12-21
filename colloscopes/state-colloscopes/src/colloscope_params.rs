@@ -37,7 +37,6 @@ pub struct Parameters {
     pub pairings: pairings::Pairings,
     pub slot_pairings: slot_pairings::SlotPairings,
     pub balancing: balancing::Balancing,
-    pub export_orientations: export_orientations::ExportOrientations,
 }
 
 /// One interrogated slot paired with its owning subject and time window.

@@ -613,14 +613,6 @@ single_site! {
 }
 
 single_site! {
-    /// A forced export text orientation entry
-    ///
-    /// The key of a forced orientation row of the colloscope sheet export: the
-    /// slot the orientation applies to.
-    ExportOrientationOverride, one slot: Slot;
-}
-
-single_site! {
     /// A forced week background color override entry
     ///
     /// The key of a `display_config.week_colors` row: the week the color
@@ -1032,14 +1024,6 @@ pub(crate) fn slot_sites(
                 }
                 .init(),
             ),
-            SlotRefSite::ExportOrientationKey => build(
-                py,
-                ExportOrientationOverride {
-                    doc: doc.clone_ref(py),
-                    slot: target,
-                }
-                .init(),
-            ),
             SlotRefSite::DisplaySlotOrientationKey => build(
                 py,
                 SlotOrientationOverride {
@@ -1218,7 +1202,6 @@ pub fn register(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_class::<SlotPairingRuleConsequent>()?;
     m.add_class::<SettingsOverride>()?;
     m.add_class::<BalancingOverride>()?;
-    m.add_class::<ExportOrientationOverride>()?;
     m.add_class::<WeekColorOverride>()?;
     m.add_class::<SlotOrientationOverride>()?;
     m.add_class::<WeekPatternExcludedWeek>()?;

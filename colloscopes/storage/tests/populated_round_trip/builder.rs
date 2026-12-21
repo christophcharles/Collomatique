@@ -873,16 +873,12 @@ pub fn build_rich_data() -> Data {
     );
 
     // Export settings: one whole-struct op, values away from defaults.
-    // The transitional legacy color / `extra_colors` fields (removed in
-    // Step 8) stay at `Default` so the spec-3 round trip is an identity on
-    // `InnerData`.
     apply(
         &mut state,
         Op::ExportConfig(ExportConfigOp::Update(export_config::ExportConfig {
             global: export_config::GlobalConfig {
                 teacher_name_format: export_config::TeacherNameFormat::InitialSurname,
                 student_name_format: export_config::StudentNameFormat::SurnameOnly,
-                ..export_config::GlobalConfig::default()
             },
             colloscope_enabled: false,
             all_groups_enabled: true,
@@ -901,7 +897,6 @@ pub fn build_rich_data() -> Data {
                 display_periods: false,
                 display_week_dates: true,
                 display_annotations: true,
-                ..export_config::ColloscopeConfig::default()
             },
             all_groups_config: export_config::PerStudentGroupsConfig {
                 sheet_name: "Groupes".to_string(),

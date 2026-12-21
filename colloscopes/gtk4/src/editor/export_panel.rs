@@ -7,7 +7,6 @@ use adw::prelude::{ActionRowExt, PreferencesRowExt};
 use gtk::prelude::{BoxExt, ButtonExt, ListBoxRowExt, OrientableExt, WidgetExt};
 use relm4::{Component, ComponentController, ComponentParts, ComponentSender, Controller};
 use relm4::{adw, gtk};
-use std::collections::BTreeMap;
 use std::path::PathBuf;
 
 use collomatique_state_colloscopes::{display_config, export_config};
@@ -797,9 +796,13 @@ impl Component for ExportPanel {
                     .unwrap();
             }
             ExportPanelInput::RestoreDefaultColloscopeConfigClicked => {
-                sender.output(ExportPanelOutput::UpdateExportConfig(
-                    collomatique_ops::ExportConfigUpdateOp::UpdateColloscopeConfig(collomatique_state_colloscopes::export_config::ColloscopeConfig::default(), BTreeMap::new())
-                )).unwrap();
+                sender
+                    .output(ExportPanelOutput::UpdateExportConfig(
+                        collomatique_ops::ExportConfigUpdateOp::UpdateColloscopeConfig(
+                            collomatique_state_colloscopes::export_config::ColloscopeConfig::default(),
+                        ),
+                    ))
+                    .unwrap();
             }
             ExportPanelInput::RestoreDefaultAllGroupsConfigClicked => {
                 sender.output(ExportPanelOutput::UpdateExportConfig(
@@ -853,10 +856,7 @@ impl Component for ExportPanel {
                 }
                 sender
                     .output(ExportPanelOutput::UpdateExportConfig(
-                        collomatique_ops::ExportConfigUpdateOp::UpdateColloscopeConfig(
-                            config,
-                            BTreeMap::new(),
-                        ),
+                        collomatique_ops::ExportConfigUpdateOp::UpdateColloscopeConfig(config),
                     ))
                     .unwrap();
             }

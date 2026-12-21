@@ -11,11 +11,11 @@
 
 use collomatique_state::{AppState, traits::Manager};
 use collomatique_state_colloscopes::{
-    AssignmentOp, BalancingOp, ColloscopeOp, Data, DisplayConfigOp, ExportConfigOp, GroupListOp,
-    GroupListRefSite, IncompatLevel, IncompatOp, IncompatRefSite, NewId, NonEmptyRangeInclusive,
-    Op, PairingOp, PeriodOp, PeriodRefSite, RefVisitor, Reference, SettingsOp, SlotOp,
-    SlotPairingOp, SlotRefSite, StudentOp, StudentRefSite, Subject, SubjectInterrogationParameters,
-    SubjectOp, SubjectParameters, SubjectPeriodicity, SubjectRefSite, TeacherOp, TeacherRefSite,
+    AssignmentOp, BalancingOp, ColloscopeOp, Data, DisplayConfigOp, GroupListOp, GroupListRefSite,
+    IncompatLevel, IncompatOp, IncompatRefSite, NewId, NonEmptyRangeInclusive, Op, PairingOp,
+    PeriodOp, PeriodRefSite, RefVisitor, Reference, SettingsOp, SlotOp, SlotPairingOp, SlotRefSite,
+    StudentOp, StudentRefSite, Subject, SubjectInterrogationParameters, SubjectOp,
+    SubjectParameters, SubjectPeriodicity, SubjectRefSite, TeacherOp, TeacherRefSite,
     TextOrientation, WeekOp, WeekPatternOp, WeekPatternRefSite, WeekRefSite,
     balancing::BalancingOptions,
     display_config::Color,
@@ -363,15 +363,6 @@ fn walk_covers_every_site_in_order() {
         "add per-subject balancing"
     );
 
-    // Forced export text orientation for slot2.
-    apply_none!(
-        Op::ExportConfig(ExportConfigOp::SetSlotOrientation(
-            slot2,
-            Some(TextOrientation::Vertical)
-        )),
-        "force slot2 export orientation"
-    );
-
     // Forced display week color for w0 and display slot orientation for slot2.
     apply_none!(
         Op::DisplayConfig(DisplayConfigOp::SetWeekColor(
@@ -578,7 +569,6 @@ fn walk_covers_every_site_in_order() {
             // families: slot1 is the antecedent, slot2 the consequent (distinct sites)
             (slot1, SlotRefSite::SlotPairingRuleAntecedent(slot_pairing)),
             (slot2, SlotRefSite::SlotPairingRuleConsequent(slot_pairing)),
-            (slot2, SlotRefSite::ExportOrientationKey),
             // colloscope: only slot1 carries an interrogation row; slot2 is empty.
             (slot1, collo_int_slot_site),
             // display_config: slot2 forces an orientation.
@@ -698,7 +688,6 @@ fn walk_covers_every_site_in_order() {
         inner.references_to_slot(slot2),
         vec![
             SlotRefSite::SlotPairingRuleConsequent(slot_pairing),
-            SlotRefSite::ExportOrientationKey,
             SlotRefSite::DisplaySlotOrientationKey,
         ],
     );

@@ -329,9 +329,6 @@ pub enum DisplayConfigOp {
 pub enum ExportConfigOp {
     /// Replace the whole export configuration at once
     Update(export_config::ExportConfig),
-    /// Force the text orientation of a slot's cells in the colloscope sheet
-    /// export, or clear it (`None`) so the slot follows its subject's default
-    SetSlotOrientation(SlotId, Option<export_orientations::TextOrientation>),
 }
 
 /// Annotated operation
@@ -807,8 +804,6 @@ pub enum AnnotatedDisplayConfigOp {
 pub enum AnnotatedExportConfigOp {
     /// Replace the whole export configuration at once
     Update(export_config::ExportConfig),
-    /// Force or clear the export text orientation of a slot
-    SetSlotOrientation(SlotId, Option<export_orientations::TextOrientation>),
 }
 
 impl Operation for AnnotatedOp {}
@@ -1257,9 +1252,6 @@ impl AnnotatedExportConfigOp {
     fn annotate(export_config_op: ExportConfigOp) -> AnnotatedExportConfigOp {
         match export_config_op {
             ExportConfigOp::Update(v) => AnnotatedExportConfigOp::Update(v),
-            ExportConfigOp::SetSlotOrientation(slot_id, orientation) => {
-                AnnotatedExportConfigOp::SetSlotOrientation(slot_id, orientation)
-            }
         }
     }
 }
