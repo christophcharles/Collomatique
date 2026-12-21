@@ -1,6 +1,6 @@
 use adw::prelude::NavigationPageExt;
 use collomatique_state::traits::Manager;
-use gtk::prelude::{ButtonExt, ObjectExt, OrientableExt, WidgetExt};
+use gtk::prelude::{BoxExt, ButtonExt, ListBoxRowExt, OrientableExt, WidgetExt};
 use libadwaita::prelude::Cast;
 use relm4::RelmWidgetExt;
 use relm4::prelude::ComponentController;
@@ -112,9 +112,8 @@ struct PendingImportScript {
 
 #[derive(Debug)]
 pub enum EditorInput {
-    VisiblePanelChanged {
-        is_import: bool,
-    },
+    SelectPanel(PanelNumbers),
+    SetShowAdvancedPanels(bool),
     NewFile {
         file_name: FileName,
         data: collomatique_state_colloscopes::Data,
@@ -280,34 +279,48 @@ enum ToastInfo {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-#[repr(usize)]
-enum PanelNumbers {
-    GeneralPlanning = 0,
-    WeekPatterns = 1,
-    Subjects = 2,
-    Teachers = 3,
-    Slots = 4,
-    SlotPairings = 5,
-    Pairings = 6,
-    Incompats = 7,
-    Students = 8,
-    Assignments = 9,
-    GroupLists = 10,
-    ExtraSettings = 11,
-    IncompatExceptions = 12,
-    Balancing = 13,
-    Colloscope = 14,
-    Import = 15,
-    Export = 16,
-    AdvancedTools = 17,
+enum SidebarSection {
+    Organization,
+    StudentsAndGroups,
+    Constraints,
+    ColloscopeAndTools,
+}
+
+impl SidebarSection {
+    fn title(&self) -> &'static str {
+        match self {
+            SidebarSection::Organization => "Organisation",
+            SidebarSection::StudentsAndGroups => "Élèves et groupes",
+            SidebarSection::Constraints => "Contraintes",
+            SidebarSection::ColloscopeAndTools => "Colloscope et outils",
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub enum PanelNumbers {
+    GeneralPlanning,
+    WeekPatterns,
+    Subjects,
+    Teachers,
+    Slots,
+    Students,
+    Assignments,
+    GroupLists,
+    Incompats,
+    IncompatExceptions,
+    Balancing,
+    ExtraSettings,
+    SlotPairings,
+    Pairings,
+    Colloscope,
+    Import,
+    Export,
+    AdvancedTools,
 }
 
 impl PanelNumbers {
-    /// The panels in display order.
-    ///
-    /// A variant's discriminant is its index here: [`Self::panel_name`] is read
-    /// back through `pages_names[panel as usize]`, so the two orders must move
-    /// together.
+    /// The panels in display order, respecting data dependencies between panels.
     fn iter() -> impl Iterator<Item = PanelNumbers> {
         [
             PanelNumbers::GeneralPlanning,
@@ -315,21 +328,48 @@ impl PanelNumbers {
             PanelNumbers::Subjects,
             PanelNumbers::Teachers,
             PanelNumbers::Slots,
-            PanelNumbers::SlotPairings,
-            PanelNumbers::Pairings,
-            PanelNumbers::Incompats,
             PanelNumbers::Students,
             PanelNumbers::Assignments,
             PanelNumbers::GroupLists,
-            PanelNumbers::ExtraSettings,
+            PanelNumbers::Incompats,
             PanelNumbers::IncompatExceptions,
             PanelNumbers::Balancing,
+            PanelNumbers::ExtraSettings,
+            PanelNumbers::SlotPairings,
+            PanelNumbers::Pairings,
             PanelNumbers::Colloscope,
             PanelNumbers::Import,
             PanelNumbers::Export,
             PanelNumbers::AdvancedTools,
         ]
         .into_iter()
+    }
+
+    fn from_name(name: &str) -> Option<PanelNumbers> {
+        Self::iter().find(|p| p.panel_name() == name)
+    }
+
+    fn section(&self) -> SidebarSection {
+        match self {
+            PanelNumbers::GeneralPlanning
+            | PanelNumbers::WeekPatterns
+            | PanelNumbers::Subjects
+            | PanelNumbers::Teachers
+            | PanelNumbers::Slots => SidebarSection::Organization,
+            PanelNumbers::Students | PanelNumbers::Assignments | PanelNumbers::GroupLists => {
+                SidebarSection::StudentsAndGroups
+            }
+            PanelNumbers::Incompats
+            | PanelNumbers::IncompatExceptions
+            | PanelNumbers::Balancing
+            | PanelNumbers::ExtraSettings
+            | PanelNumbers::SlotPairings
+            | PanelNumbers::Pairings => SidebarSection::Constraints,
+            PanelNumbers::Colloscope
+            | PanelNumbers::Import
+            | PanelNumbers::Export
+            | PanelNumbers::AdvancedTools => SidebarSection::ColloscopeAndTools,
+        }
     }
 
     fn panel_name(&self) -> &'static str {
@@ -377,6 +417,58 @@ impl PanelNumbers {
             PanelNumbers::AdvancedTools => "Outils avancés",
         }
     }
+
+    fn icon_name(&self) -> &'static str {
+        match self {
+            PanelNumbers::GeneralPlanning => "x-office-calendar-symbolic",
+            PanelNumbers::WeekPatterns => "media-playlist-repeat-symbolic",
+            PanelNumbers::Subjects => "accessories-dictionary-symbolic",
+            PanelNumbers::Teachers => "avatar-default-symbolic",
+            PanelNumbers::Slots => "preferences-system-time-symbolic",
+            PanelNumbers::Students => "system-users-symbolic",
+            PanelNumbers::Assignments => "checkbox-checked-symbolic",
+            PanelNumbers::GroupLists => "view-grid-symbolic",
+            PanelNumbers::Incompats => "action-unavailable-symbolic",
+            PanelNumbers::IncompatExceptions => "emblem-important-symbolic",
+            PanelNumbers::Balancing => "media-playlist-shuffle-symbolic",
+            PanelNumbers::ExtraSettings => "preferences-system-symbolic",
+            PanelNumbers::SlotPairings => "insert-link-symbolic",
+            PanelNumbers::Pairings => "view-dual-symbolic",
+            PanelNumbers::Colloscope => "x-office-spreadsheet-symbolic",
+            PanelNumbers::Import => "document-open-symbolic",
+            PanelNumbers::Export => "document-send-symbolic",
+            PanelNumbers::AdvancedTools => "applications-engineering-symbolic",
+        }
+    }
+
+    /// Whether this panel is hidden in simplified view unless it holds non-default data.
+    fn is_advanced(&self) -> bool {
+        matches!(
+            self,
+            PanelNumbers::IncompatExceptions
+                | PanelNumbers::ExtraSettings
+                | PanelNumbers::SlotPairings
+                | PanelNumbers::Pairings
+                | PanelNumbers::AdvancedTools
+        )
+    }
+
+    /// Whether this panel currently contains non-default data in the document
+    /// (causing it to be shown automatically even in simplified view).
+    fn has_non_default_data(
+        &self,
+        params: &collomatique_state_colloscopes::colloscope_params::Parameters,
+    ) -> bool {
+        match self {
+            PanelNumbers::IncompatExceptions => !params.incompats.overrides.is_empty(),
+            PanelNumbers::ExtraSettings => {
+                params.settings != collomatique_state_colloscopes::settings::Settings::default()
+            }
+            PanelNumbers::SlotPairings => !params.slot_pairings.slot_pairing_rule_map.is_empty(),
+            PanelNumbers::Pairings => !params.pairings.pairing_rule_map.is_empty(),
+            _ => false,
+        }
+    }
 }
 
 pub struct EditorPanel {
@@ -384,8 +476,9 @@ pub struct EditorPanel {
     data: AppState<Data, Desc>,
     dirty: bool,
     toast_info: Option<ToastInfo>,
-    pages_names: Vec<&'static str>,
-    pages_titles_map: BTreeMap<&'static str, &'static str>,
+    active_panel: PanelNumbers,
+    show_advanced_panels: bool,
+    sidebar_rows: BTreeMap<PanelNumbers, gtk::ListBoxRow>,
     state_to_commit: Option<
         collomatique_state::AppState<collomatique_state_colloscopes::Data, collomatique_ops::Desc>,
     >,
@@ -408,8 +501,6 @@ pub struct EditorPanel {
     /// Origin of the import script currently shown in `check_script_dialog`,
     /// recorded only when the user confirms execution.
     pending_script_usage: Option<PendingImportScriptSource>,
-
-    show_particular_panel: Option<PanelNumbers>,
 
     error_dialog: Controller<error_dialog::Dialog>,
 
@@ -849,6 +940,54 @@ impl EditorPanel {
             None => "Rien à rétablir".into(),
         }
     }
+
+    fn should_show_panel(
+        &self,
+        panel: PanelNumbers,
+        params: &collomatique_state_colloscopes::colloscope_params::Parameters,
+    ) -> bool {
+        self.show_advanced_panels
+            || !panel.is_advanced()
+            || panel.has_non_default_data(params)
+            || panel == self.active_panel
+    }
+
+    fn set_active_panel(&mut self, panel: PanelNumbers) {
+        let changed = self.active_panel != panel;
+        self.active_panel = panel;
+        if changed && panel == PanelNumbers::Import {
+            self.import_panel
+                .emit(import_panel::ImportPanelInput::Refresh);
+        }
+    }
+
+    fn sync_sidebar(&self, sidebar_list: &gtk::ListBox) {
+        let params = &self.data.get_data().get_inner_data().params;
+        for (&panel, row) in &self.sidebar_rows {
+            let visible = self.should_show_panel(panel, params);
+            if row.is_visible() != visible {
+                row.set_visible(visible);
+            }
+            let tooltip = if !self.show_advanced_panels
+                && panel.is_advanced()
+                && panel.has_non_default_data(params)
+            {
+                Some("Panneau avancé affiché car des données sont configurées dans ce fichier")
+            } else {
+                None
+            };
+            row.set_tooltip_text(tooltip);
+        }
+
+        if let Some(target_row) = self.sidebar_rows.get(&self.active_panel) {
+            let already_selected = sidebar_list
+                .selected_row()
+                .is_some_and(|r| r == *target_row);
+            if !already_selected {
+                sidebar_list.select_row(Some(target_row));
+            }
+        }
+    }
 }
 
 #[relm4::component(pub)]
@@ -863,6 +1002,8 @@ impl Component for EditorPanel {
         nav_view = adw::NavigationSplitView {
             set_hexpand: true,
             set_vexpand: true,
+            set_min_sidebar_width: 240.0,
+            set_max_sidebar_width: 300.0,
             #[wrap(Some)]
             set_sidebar = &adw::NavigationPage {
                 set_title: "Collomatique",
@@ -883,14 +1024,62 @@ impl Component for EditorPanel {
                         },
                     },
                     #[wrap(Some)]
-                    set_content = &gtk::Box {
+                    set_content = &gtk::ScrolledWindow {
                         set_vexpand: true,
                         set_hexpand: true,
+                        set_hscrollbar_policy: gtk::PolicyType::Never,
+                        set_vscrollbar_policy: gtk::PolicyType::Automatic,
+                        #[name(sidebar_list)]
+                        gtk::ListBox {
+                            add_css_class: "navigation-sidebar",
+                            set_selection_mode: gtk::SelectionMode::Single,
+                            set_margin_top: 4,
+                            set_margin_bottom: 8,
+                            connect_row_selected[sender] => move |_, row| {
+                                if let Some(row) = row
+                                    && let Some(panel) =
+                                        PanelNumbers::from_name(row.widget_name().as_str())
+                                {
+                                    sender.input(EditorInput::SelectPanel(panel));
+                                }
+                            },
+                            connect_row_activated[nav_view] => move |_, _| {
+                                nav_view.set_show_content(true);
+                            },
+                        },
+                    },
+                    add_bottom_bar = &gtk::Box {
                         set_orientation: gtk::Orientation::Vertical,
-                        gtk::StackSidebar {
-                            set_vexpand: true,
-                            set_size_request: (200, -1),
-                            set_stack: &main_stack,
+                        gtk::Separator {
+                            set_orientation: gtk::Orientation::Horizontal,
+                        },
+                        gtk::Box {
+                            set_orientation: gtk::Orientation::Horizontal,
+                            set_spacing: 8,
+                            set_margin_top: 8,
+                            set_margin_bottom: 8,
+                            set_margin_start: 14,
+                            set_margin_end: 14,
+                            set_valign: gtk::Align::Center,
+                            set_tooltip_text: Some(
+                                "Afficher tous les panneaux avancés dans la barre latérale",
+                            ),
+                            gtk::Label {
+                                set_label: "Options avancées",
+                                set_halign: gtk::Align::Start,
+                                set_hexpand: true,
+                                set_use_markup: false,
+                            },
+                            gtk::Switch {
+                                set_valign: gtk::Align::Center,
+                                #[watch]
+                                #[block_signal(advanced_switch_handler)]
+                                set_active: model.show_advanced_panels,
+                                connect_state_set[sender] => move |_, state| {
+                                    sender.input(EditorInput::SetShowAdvancedPanels(state));
+                                    gtk::glib::Propagation::Proceed
+                                } @advanced_switch_handler,
+                            },
                         },
                     },
                 },
@@ -898,10 +1087,7 @@ impl Component for EditorPanel {
             #[wrap(Some)]
             set_content = &adw::NavigationPage {
                 #[watch]
-                set_title: match main_stack.visible_child_name() {
-                    Some(n) => model.pages_titles_map.get(n.as_str()).unwrap(),
-                    None => "Editor Panel",
-                },
+                set_title: model.active_panel.panel_title(),
                 #[wrap(Some)]
                 set_child = &adw::ToolbarView {
                     add_top_bar = &adw::HeaderBar {
@@ -960,22 +1146,6 @@ impl Component for EditorPanel {
                         gtk::Stack {
                             set_hexpand: true,
                             set_transition_type: gtk::StackTransitionType::SlideUpDown,
-                            // Force update_view when visible-child is changed
-                            // This maintains the title up top and refreshes the
-                            // Import panel when it comes into view.
-                            connect_notify: (
-                                Some("visible-child"),
-                                {
-                                    let sender = sender.clone();
-                                    move |stack, _| {
-                                        let is_import = stack.visible_child_name().as_deref()
-                                            == Some(PanelNumbers::Import.panel_name());
-                                        sender.input(EditorInput::VisiblePanelChanged {
-                                            is_import,
-                                        });
-                                    }
-                                }
-                            ),
                         },
                     },
                 },
@@ -1363,18 +1533,14 @@ impl Component for EditorPanel {
                 warning_compact_ids::DialogOutput::PresentParent => EditorInput::PresentParent,
             });
 
-        let pages_names = PanelNumbers::iter().map(|x| x.panel_name()).collect();
-        let pages_titles_map =
-            BTreeMap::from_iter(PanelNumbers::iter().map(|x| (x.panel_name(), x.panel_title())));
-
-        let model = EditorPanel {
+        let mut model = EditorPanel {
             file_name: FileName::NewFile,
             data: AppState::new(Data::new()),
             dirty: false,
             toast_info: None,
-            pages_names,
-            pages_titles_map,
-            show_particular_panel: None,
+            active_panel: PanelNumbers::GeneralPlanning,
+            show_advanced_panels: false,
+            sidebar_rows: BTreeMap::new(),
             state_to_commit: None,
             save_pending_compaction: None,
             repl_replace_pending: None,
@@ -1412,7 +1578,54 @@ impl Component for EditorPanel {
         };
         let widgets = view_output!();
 
+        let mut current_section: Option<SidebarSection> = None;
         for panel in PanelNumbers::iter() {
+            let section = panel.section();
+            if current_section != Some(section) {
+                let is_first = current_section.is_none();
+                current_section = Some(section);
+
+                let header_label = gtk::Label::new(Some(section.title()));
+                header_label.add_css_class("caption-heading");
+                header_label.add_css_class("dimmed");
+                header_label.set_halign(gtk::Align::Start);
+                header_label.set_xalign(0.0);
+                header_label.set_valign(gtk::Align::End);
+                header_label.set_margin_top(if is_first { 4 } else { 10 });
+                header_label.set_margin_bottom(4);
+
+                let header_row = gtk::ListBoxRow::new();
+                header_row.set_selectable(false);
+                header_row.set_activatable(false);
+                header_row.set_focusable(false);
+                header_row.set_child(Some(&header_label));
+                widgets.sidebar_list.append(&header_row);
+            }
+
+            let row_box = gtk::Box::new(gtk::Orientation::Horizontal, 10);
+            row_box.set_margin_top(2);
+            row_box.set_margin_bottom(2);
+            if panel.is_advanced() {
+                row_box.add_css_class("warning");
+            }
+
+            let icon = gtk::Image::from_icon_name(panel.icon_name());
+            icon.set_pixel_size(16);
+            row_box.append(&icon);
+
+            let label = gtk::Label::new(Some(panel.panel_title()));
+            label.set_halign(gtk::Align::Start);
+            label.set_xalign(0.0);
+            label.set_hexpand(true);
+            label.set_ellipsize(gtk::pango::EllipsizeMode::End);
+            row_box.append(&label);
+
+            let row = gtk::ListBoxRow::new();
+            row.set_widget_name(panel.panel_name());
+            row.set_child(Some(&row_box));
+            widgets.sidebar_list.append(&row);
+            model.sidebar_rows.insert(panel, row);
+
             let widget: gtk::Widget = match panel {
                 PanelNumbers::GeneralPlanning => model.general_planning.widget().clone().upcast(),
                 PanelNumbers::WeekPatterns => model.week_patterns.widget().clone().upcast(),
@@ -1440,23 +1653,35 @@ impl Component for EditorPanel {
                 .add_titled(&widget, Some(panel.panel_name()), panel.panel_title());
         }
 
+        widgets
+            .main_stack
+            .set_visible_child_name(model.active_panel.panel_name());
+        model.sync_sidebar(&widgets.sidebar_list);
+
         ComponentParts { model, widgets }
     }
 
     fn update(&mut self, message: Self::Input, sender: ComponentSender<Self>, root: &Self::Root) {
-        self.show_particular_panel = None;
         match message {
-            EditorInput::VisiblePanelChanged { is_import } => {
-                if is_import {
-                    self.import_panel
-                        .emit(import_panel::ImportPanelInput::Refresh);
+            EditorInput::SelectPanel(panel) => {
+                self.set_active_panel(panel);
+            }
+            EditorInput::SetShowAdvancedPanels(show) => {
+                self.show_advanced_panels = show;
+                if !show {
+                    let params = &self.data.get_data().get_inner_data().params;
+                    if self.active_panel.is_advanced()
+                        && !self.active_panel.has_non_default_data(params)
+                    {
+                        self.set_active_panel(PanelNumbers::GeneralPlanning);
+                    }
                 }
             }
             EditorInput::NewFile { file_name, data } => {
                 self.file_name = file_name;
                 self.dirty = false;
                 self.bump_import_flow();
-                self.show_particular_panel = Some(PanelNumbers::GeneralPlanning);
+                self.set_active_panel(PanelNumbers::GeneralPlanning);
                 self.update_data(DataUpdate::Replace(AppState::new(data)));
                 self.colloscope
                     .sender()
@@ -1588,8 +1813,11 @@ impl Component for EditorPanel {
             EditorInput::UndoClicked => {
                 if self.data.can_undo() {
                     let (cat, _) = self.data.get_undo_name().expect("Should be able to undo");
-                    self.show_particular_panel = Self::op_cat_to_panel_number(cat);
+                    let target_panel = Self::op_cat_to_panel_number(cat);
                     self.update_data(DataUpdate::Undo);
+                    if let Some(panel) = target_panel {
+                        self.set_active_panel(panel);
+                    }
                     self.dirty = true;
                     self.send_msg_for_interface_update(sender);
                 }
@@ -1597,8 +1825,11 @@ impl Component for EditorPanel {
             EditorInput::RedoClicked => {
                 if self.data.can_redo() {
                     let (cat, _) = self.data.get_redo_name().expect("Should be able to redo");
-                    self.show_particular_panel = Self::op_cat_to_panel_number(cat);
+                    let target_panel = Self::op_cat_to_panel_number(cat);
                     self.update_data(DataUpdate::Redo);
+                    if let Some(panel) = target_panel {
+                        self.set_active_panel(panel);
+                    }
                     self.dirty = true;
                     self.send_msg_for_interface_update(sender);
                 }
@@ -1912,8 +2143,10 @@ impl Component for EditorPanel {
             }
             EditorInput::NewStateFromSecondInstance(new_data) => {
                 self.update_data(DataUpdate::Replace(new_data));
-                if let Some((cat, _desc)) = self.data.get_undo_name() {
-                    self.show_particular_panel = Self::op_cat_to_panel_number(cat);
+                if let Some((cat, _desc)) = self.data.get_undo_name()
+                    && let Some(panel) = Self::op_cat_to_panel_number(cat)
+                {
+                    self.set_active_panel(panel);
                 }
                 self.dirty = true;
                 self.send_msg_for_interface_update(sender);
@@ -2267,11 +2500,11 @@ impl Component for EditorPanel {
     }
 
     fn post_view(&self, widgets: &mut Self::Widgets, _sender: ComponentSender<Self>) {
-        if let Some(panel_number) = &model.show_particular_panel {
-            widgets
-                .main_stack
-                .set_visible_child_name(self.pages_names[*panel_number as usize])
+        let target_name = self.active_panel.panel_name();
+        if widgets.main_stack.visible_child_name().as_deref() != Some(target_name) {
+            widgets.main_stack.set_visible_child_name(target_name);
         }
+        self.sync_sidebar(&widgets.sidebar_list);
     }
 }
 
