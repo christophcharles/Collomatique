@@ -18,19 +18,13 @@ Le colloscope : une ligne par créneau, une colonne par semaine. Il peut être m
 
 ![Colloscope](screenshots/colloscope.png?raw=true "Le colloscope")
 
-Le planning général : découpage de l'année en périodes et en semaines.
+Les créneaux de colles, regroupés par matière avec leurs colleurs, horaires et périodicités.
 
-![Planning général](screenshots/general_planning.png?raw=true "Planning général")
-
-Les matières, avec la taille des groupes et la périodicité de chacune.
-
-![Matières](screenshots/subjects.png?raw=true "Édition des matières")
+![Créneaux de colles](screenshots/slots.png?raw=true "Créneaux de colles")
 
 La résolution en cours.
 
-![Résolution en cours](screenshots/solver_running.png?raw=true "Résolution du colloscope en cours")
-
-**[Voir toutes les copies d'écran](screenshots/README.md)** — tous les panneaux de l'application.
+![Résolution en cours](screenshots/solver.png?raw=true "Résolution du colloscope en cours")
 
 ## Installation
 
