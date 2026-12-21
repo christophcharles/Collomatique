@@ -21,16 +21,20 @@ pub struct Dialog {
     /// `true` = active (not excluded). Converted to/from the sparse core
     /// `WeekPattern` (its `excluded_weeks` set) at the `Show`/`Accept` boundary.
     weeks: Vec<bool>,
+    /// Optional reminder displayed when the edited pattern is shared with other
+    /// slots, subjects, or incompatibilities.
+    usage_warning: Option<String>,
     period_entries: FactoryVecDeque<PeriodEntry>,
 }
 
 #[derive(Debug)]
 pub enum DialogInput {
-    Show(
-        collomatique_state_colloscopes::periods::Periods,
-        collomatique_state_colloscopes::weeks::Weeks,
-        collomatique_state_colloscopes::week_patterns::WeekPattern,
-    ),
+    Show {
+        periods: collomatique_state_colloscopes::periods::Periods,
+        weeks: collomatique_state_colloscopes::weeks::Weeks,
+        week_pattern: collomatique_state_colloscopes::week_patterns::WeekPattern,
+        usage_warning: Option<String>,
+    },
     Cancel,
     Accept,
     UpdateName(String),
@@ -94,6 +98,36 @@ impl SimpleComponent for Dialog {
                         set_margin_end: 16,
                         set_spacing: 18,
                         set_orientation: gtk::Orientation::Vertical,
+                        gtk::Box {
+                            add_css_class: "card",
+                            set_orientation: gtk::Orientation::Horizontal,
+                            set_spacing: 10,
+                            #[watch]
+                            set_visible: model.usage_warning.is_some(),
+                            gtk::Box {
+                                set_orientation: gtk::Orientation::Horizontal,
+                                set_spacing: 10,
+                                set_margin_top: 10,
+                                set_margin_bottom: 10,
+                                set_margin_start: 12,
+                                set_margin_end: 12,
+                                gtk::Image {
+                                    set_icon_name: Some("dialog-warning-symbolic"),
+                                    add_css_class: "warning",
+                                    set_valign: gtk::Align::Center,
+                                },
+                                gtk::Label {
+                                    add_css_class: "caption",
+                                    set_use_markup: false,
+                                    set_halign: gtk::Align::Start,
+                                    set_xalign: 0.0,
+                                    set_wrap: true,
+                                    set_hexpand: true,
+                                    #[watch]
+                                    set_label: model.usage_warning.as_deref().unwrap_or(""),
+                                },
+                            },
+                        },
                         adw::PreferencesGroup {
                             set_hexpand: true,
                             #[name(name_entry)]
@@ -195,6 +229,7 @@ impl SimpleComponent for Dialog {
             weeks_state,
             name: "Placeholder".into(),
             weeks: vec![],
+            usage_warning: None,
             period_entries,
         };
 
@@ -223,7 +258,12 @@ impl SimpleComponent for Dialog {
         self.should_redraw = false;
         self.move_front = false;
         match msg {
-            DialogInput::Show(periods, weeks_state, week_pattern) => {
+            DialogInput::Show {
+                periods,
+                weeks: weeks_state,
+                week_pattern,
+                usage_warning,
+            } => {
                 self.hidden = false;
                 self.move_front = true;
                 self.should_redraw = true;
@@ -238,6 +278,7 @@ impl SimpleComponent for Dialog {
                 self.name = week_pattern.name;
                 self.periods = periods;
                 self.weeks_state = weeks_state;
+                self.usage_warning = usage_warning;
 
                 self.update_factory();
             }

@@ -5,7 +5,9 @@ use relm4::{adw, gtk};
 
 use std::num::NonZeroU32;
 
-use collomatique_ops::IncompatibilitiesUpdateOp;
+use collomatique_ops::{IncompatibilitiesUpdateOp, WeekPatternsUpdateOp};
+
+use crate::editor::week_patterns::WeekPatternContext;
 
 mod incompat_params;
 mod incompats_display;
@@ -14,11 +16,12 @@ mod incompats_display;
 pub enum IncompatsInput {
     Update(
         collomatique_state_colloscopes::subjects::Subjects,
-        collomatique_state_colloscopes::week_patterns::WeekPatterns,
+        WeekPatternContext,
         collomatique_state_colloscopes::incompats::Incompats,
     ),
 
     IncompatParamsSelected(collomatique_state_colloscopes::incompats::Incompatibility),
+    WeekPatternOp(WeekPatternsUpdateOp),
     DeleteIncompat(collomatique_state_colloscopes::IncompatId),
     EditIncompat(collomatique_state_colloscopes::IncompatId),
     AddIncompat(collomatique_state_colloscopes::SubjectId),
@@ -30,6 +33,7 @@ pub enum IncompatsInput {
 #[derive(Debug)]
 pub enum IncompatsOutput {
     UpdateOp(IncompatibilitiesUpdateOp),
+    WeekPatternOp(WeekPatternsUpdateOp),
     /// A dialog of this panel just closed: the window underneath should be
     /// brought back to the front, because Windows will not do it on its own.
     PresentParent,
@@ -43,7 +47,7 @@ enum IncompatParamsSelectionReason {
 
 pub struct Incompats {
     subjects: collomatique_state_colloscopes::subjects::Subjects,
-    week_patterns: collomatique_state_colloscopes::week_patterns::WeekPatterns,
+    week_pattern_ctx: WeekPatternContext,
     incompats: collomatique_state_colloscopes::incompats::Incompats,
     incompats_list: FactoryVecDeque<incompats_display::Entry>,
 
@@ -197,12 +201,15 @@ impl Component for Incompats {
                 incompat_params::DialogOutput::Accepted(params) => {
                     IncompatsInput::IncompatParamsSelected(params)
                 }
+                incompat_params::DialogOutput::WeekPatternOp(op) => {
+                    IncompatsInput::WeekPatternOp(op)
+                }
                 incompat_params::DialogOutput::PresentParent => IncompatsInput::PresentParent,
             });
 
         let model = Incompats {
             subjects: collomatique_state_colloscopes::subjects::Subjects::default(),
-            week_patterns: collomatique_state_colloscopes::week_patterns::WeekPatterns::default(),
+            week_pattern_ctx: WeekPatternContext::default(),
             incompats: collomatique_state_colloscopes::incompats::Incompats::default(),
             incompats_list,
             incompat_params_dialog,
@@ -217,10 +224,17 @@ impl Component for Incompats {
 
     fn update(&mut self, message: Self::Input, sender: ComponentSender<Self>, _root: &Self::Root) {
         match message {
-            IncompatsInput::Update(subjects, week_patterns, incompats) => {
+            IncompatsInput::Update(subjects, week_pattern_ctx, incompats) => {
                 self.subjects = subjects;
-                self.week_patterns = week_patterns;
+                self.week_pattern_ctx = week_pattern_ctx;
                 self.incompats = incompats;
+
+                self.incompat_params_dialog
+                    .sender()
+                    .send(incompat_params::DialogInput::RefreshWeekPatterns(
+                        self.week_pattern_ctx.clone(),
+                    ))
+                    .unwrap();
 
                 let new_data: Vec<_> = self
                     .subjects
@@ -242,7 +256,7 @@ impl Component for Incompats {
                         incompats_display::EntryData {
                             subject_params: desc.parameters.clone(),
                             subject_id: *id,
-                            week_patterns: self.week_patterns.clone(),
+                            week_patterns: self.week_pattern_ctx.week_patterns.clone(),
                             subject_incompats,
                         }
                     })
@@ -275,7 +289,8 @@ impl Component for Incompats {
                     .sender()
                     .send(incompat_params::DialogInput::Show(
                         self.subjects.clone(),
-                        self.week_patterns.clone(),
+                        self.week_pattern_ctx.clone(),
+                        Some(incompat_id),
                         current_incompat,
                     ))
                     .unwrap();
@@ -294,10 +309,14 @@ impl Component for Incompats {
                     .sender()
                     .send(incompat_params::DialogInput::Show(
                         self.subjects.clone(),
-                        self.week_patterns.clone(),
+                        self.week_pattern_ctx.clone(),
+                        None,
                         default_incompat,
                     ))
                     .unwrap();
+            }
+            IncompatsInput::WeekPatternOp(op) => {
+                sender.output(IncompatsOutput::WeekPatternOp(op)).unwrap();
             }
             IncompatsInput::IncompatParamsSelected(params) => {
                 match self.incompat_params_selection_reason {

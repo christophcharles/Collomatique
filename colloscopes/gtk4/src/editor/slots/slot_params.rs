@@ -2,8 +2,14 @@ use std::collections::BTreeMap;
 
 use adw::prelude::{ComboRowExt, EditableExt, PreferencesGroupExt, PreferencesRowExt};
 use gtk::prelude::{AdjustmentExt, BoxExt, ButtonExt, GtkWindowExt, OrientableExt, WidgetExt};
-use relm4::{ComponentParts, ComponentSender, SimpleComponent};
+use relm4::{
+    Component, ComponentController, ComponentParts, ComponentSender, Controller, SimpleComponent,
+};
 use relm4::{adw, gtk};
+
+use collomatique_ops::WeekPatternsUpdateOp;
+
+use crate::editor::week_patterns::{WeekPatternContext, WeekPatternOwner, picker};
 
 pub struct Dialog {
     hidden: bool,
@@ -17,15 +23,14 @@ pub struct Dialog {
         collomatique_state_colloscopes::TeacherId,
         collomatique_state_colloscopes::teachers::Teacher,
     >,
-    week_patterns: collomatique_state_colloscopes::week_patterns::WeekPatterns,
     ordered_teachers: Vec<(collomatique_state_colloscopes::TeacherId, String, String)>,
-    ordered_week_patterns: Vec<(collomatique_state_colloscopes::WeekPatternId, String)>,
 
     teacher_selected: u32,
     day_selected: u32,
     hour_selected: u32,
     minute_selected: u32,
-    week_pattern_selected: u32,
+    week_pattern: Option<collomatique_state_colloscopes::WeekPatternId>,
+    week_pattern_picker: Controller<picker::Picker>,
     cost_selected: i32,
     extra_info: String,
 }
@@ -38,17 +43,21 @@ pub enum DialogInput {
             collomatique_state_colloscopes::TeacherId,
             collomatique_state_colloscopes::teachers::Teacher,
         >,
-        collomatique_state_colloscopes::week_patterns::WeekPatterns,
+        WeekPatternContext,
+        Option<collomatique_state_colloscopes::SlotId>,
         collomatique_state_colloscopes::slots::Slot,
     ),
+    RefreshWeekPatterns(WeekPatternContext),
     Cancel,
     Accept,
+    PresentSelf,
 
     UpdateSelectedTeacher(u32),
     UpdateSelectedDay(u32),
     UpdateSelectedHour(u32),
     UpdateSelectedMinute(u32),
-    UpdateSelectedWeekPattern(u32),
+    UpdateSelectedWeekPattern(Option<collomatique_state_colloscopes::WeekPatternId>),
+    WeekPatternOp(WeekPatternsUpdateOp),
     UpdateSelectedCost(i32),
     UpdateExtraInfo(String),
 }
@@ -56,6 +65,7 @@ pub enum DialogInput {
 #[derive(Debug)]
 pub enum DialogOutput {
     Accepted(collomatique_state_colloscopes::slots::Slot),
+    WeekPatternOp(WeekPatternsUpdateOp),
     /// The dialog just closed: whoever owns the window underneath should bring
     /// it back to the front, because Windows will not do it on its own.
     PresentParent,
@@ -114,43 +124,6 @@ impl Dialog {
             chrono::Weekday::Sat => 5,
             chrono::Weekday::Sun => 6,
         }
-    }
-
-    fn generate_week_patterns_model(&self) -> gtk::StringList {
-        let week_pattern_names_list: Vec<_> = ["Aucun (toutes les semaines)"]
-            .into_iter()
-            .chain(
-                self.ordered_week_patterns
-                    .iter()
-                    .map(|(_id, name)| name.as_str()),
-            )
-            .collect();
-        gtk::StringList::new(&week_pattern_names_list[..])
-    }
-
-    fn week_pattern_id_to_selected(
-        &self,
-        week_pattern_id_opt: Option<collomatique_state_colloscopes::WeekPatternId>,
-    ) -> u32 {
-        let Some(week_pattern_id) = week_pattern_id_opt else {
-            return 0;
-        };
-        for (i, (id, _)) in self.ordered_week_patterns.iter().enumerate() {
-            if *id == week_pattern_id {
-                return (i as u32) + 1;
-            }
-        }
-        panic!("Week pattern ID should be in list");
-    }
-
-    fn week_pattern_selected_to_id(
-        &self,
-        selected: u32,
-    ) -> Option<collomatique_state_colloscopes::WeekPatternId> {
-        if selected == 0 {
-            return None;
-        }
-        Some(self.ordered_week_patterns[(selected - 1) as usize].0)
     }
 }
 
@@ -273,21 +246,7 @@ impl SimpleComponent for Dialog {
                             },
                         },
                     },
-                    adw::PreferencesGroup {
-                        set_title: "Périodicité",
-                        set_hexpand: true,
-                        adw::ComboRow {
-                            set_title: "Modèle à utiliser",
-                            #[track(model.should_redraw)]
-                            set_model: Some(&model.generate_week_patterns_model()),
-                            #[track(model.should_redraw)]
-                            set_selected: model.week_pattern_selected,
-                            connect_selected_notify[sender] => move |widget| {
-                                let selected = widget.selected();
-                                sender.input(DialogInput::UpdateSelectedWeekPattern(selected));
-                            },
-                        },
-                    },
+                    append: model.week_pattern_picker.widget(),
                     adw::PreferencesGroup {
                         set_title: "Paramètres supplémentaires",
                         set_hexpand: true,
@@ -333,6 +292,20 @@ impl SimpleComponent for Dialog {
         root: Self::Root,
         sender: ComponentSender<Self>,
     ) -> ComponentParts<Self> {
+        let week_pattern_picker = picker::Picker::builder()
+            .launch(picker::PickerInit {
+                group_title: "Périodicité",
+                group_description: None,
+                parent_window: root.clone(),
+            })
+            .forward(sender.input_sender(), |msg| match msg {
+                picker::PickerOutput::SelectionChanged(wp) => {
+                    DialogInput::UpdateSelectedWeekPattern(wp)
+                }
+                picker::PickerOutput::WeekPatternOp(op) => DialogInput::WeekPatternOp(op),
+                picker::PickerOutput::PresentParent => DialogInput::PresentSelf,
+            });
+
         let model = Dialog {
             hidden: true,
             move_front: false,
@@ -340,14 +313,13 @@ impl SimpleComponent for Dialog {
             subject_id: None,
             subject_name: String::new(),
             teachers: BTreeMap::new(),
-            week_patterns: collomatique_state_colloscopes::week_patterns::WeekPatterns::default(),
             ordered_teachers: Vec::new(),
-            ordered_week_patterns: Vec::new(),
             teacher_selected: gtk::INVALID_LIST_POSITION,
             day_selected: 0,
             hour_selected: 18,
             minute_selected: 0,
-            week_pattern_selected: 0,
+            week_pattern: None,
+            week_pattern_picker,
             cost_selected: 0,
             extra_info: String::new(),
         };
@@ -361,16 +333,35 @@ impl SimpleComponent for Dialog {
         self.should_redraw = false;
         self.move_front = false;
         match msg {
-            DialogInput::Show(subject_name, teachers, week_patterns, params) => {
+            DialogInput::Show(subject_name, teachers, week_pattern_ctx, slot_id, params) => {
                 self.hidden = false;
                 self.move_front = true;
                 self.should_redraw = true;
                 self.subject_name = subject_name;
                 self.teachers = teachers;
-                self.week_patterns = week_patterns;
                 self.build_ordered_teachers();
-                self.build_ordered_week_patterns();
                 self.update_data_from_params(&params);
+                self.week_pattern_picker
+                    .sender()
+                    .send(picker::PickerInput::Reset {
+                        ctx: week_pattern_ctx,
+                        selected: params.week_pattern,
+                        owner: slot_id.map(WeekPatternOwner::Slot),
+                    })
+                    .unwrap();
+            }
+            DialogInput::RefreshWeekPatterns(week_pattern_ctx) => {
+                if !self.hidden {
+                    self.week_pattern_picker
+                        .sender()
+                        .send(picker::PickerInput::RefreshContext(week_pattern_ctx))
+                        .unwrap();
+                }
+            }
+            DialogInput::PresentSelf => {
+                if !self.hidden {
+                    self.move_front = true;
+                }
             }
             DialogInput::Cancel => {
                 if !self.hidden {
@@ -399,8 +390,11 @@ impl SimpleComponent for Dialog {
             DialogInput::UpdateSelectedMinute(minute_selected) => {
                 self.minute_selected = minute_selected;
             }
-            DialogInput::UpdateSelectedWeekPattern(week_pattern_selected) => {
-                self.week_pattern_selected = week_pattern_selected;
+            DialogInput::UpdateSelectedWeekPattern(week_pattern) => {
+                self.week_pattern = week_pattern;
+            }
+            DialogInput::WeekPatternOp(op) => {
+                sender.output(DialogOutput::WeekPatternOp(op)).unwrap();
             }
             DialogInput::UpdateSelectedCost(cost_selected) => {
                 self.cost_selected = cost_selected;
@@ -430,7 +424,7 @@ impl Dialog {
         self.day_selected = Self::day_enum_to_selected(params.start_time.weekday);
         self.hour_selected = params.start_time.start_time.hour();
         self.minute_selected = params.start_time.start_time.minute();
-        self.week_pattern_selected = self.week_pattern_id_to_selected(params.week_pattern);
+        self.week_pattern = params.week_pattern;
         self.cost_selected = params.cost;
         self.extra_info = params.extra_info.clone();
     }
@@ -453,17 +447,6 @@ impl Dialog {
         self.ordered_teachers = teachers;
     }
 
-    fn build_ordered_week_patterns(&mut self) {
-        let mut week_patterns: Vec<_> = self
-            .week_patterns
-            .week_pattern_map
-            .iter()
-            .map(|(week_pattern_id, week_pattern)| (week_pattern_id, week_pattern.name.clone()))
-            .collect();
-        week_patterns.sort_by_key(|(id, name)| (name.clone(), *id));
-        self.ordered_week_patterns = week_patterns;
-    }
-
     fn build_params_from_data(&self) -> collomatique_state_colloscopes::slots::Slot {
         let teacher_id = self.teacher_selected_to_id(self.teacher_selected);
         collomatique_state_colloscopes::slots::Slot {
@@ -480,7 +463,7 @@ impl Dialog {
                 .unwrap(),
             },
             extra_info: self.extra_info.clone(),
-            week_pattern: self.week_pattern_selected_to_id(self.week_pattern_selected),
+            week_pattern: self.week_pattern,
             cost: self.cost_selected,
         }
     }

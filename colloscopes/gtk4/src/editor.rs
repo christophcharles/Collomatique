@@ -1,6 +1,7 @@
 use adw::prelude::NavigationPageExt;
 use collomatique_state::traits::Manager;
-use gtk::prelude::{BoxExt, ButtonExt, ListBoxRowExt, OrientableExt, WidgetExt};
+use gtk::gio::prelude::ListModelExt;
+use gtk::prelude::{BoxExt, ButtonExt, GtkWindowExt, ListBoxRowExt, OrientableExt, WidgetExt};
 use libadwaita::prelude::Cast;
 use relm4::RelmWidgetExt;
 use relm4::prelude::ComponentController;
@@ -300,10 +301,10 @@ impl SidebarSection {
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub enum PanelNumbers {
     GeneralPlanning,
-    WeekPatterns,
     Subjects,
     Teachers,
     Slots,
+    WeekPatterns,
     Students,
     Assignments,
     GroupLists,
@@ -324,10 +325,10 @@ impl PanelNumbers {
     fn iter() -> impl Iterator<Item = PanelNumbers> {
         [
             PanelNumbers::GeneralPlanning,
-            PanelNumbers::WeekPatterns,
             PanelNumbers::Subjects,
             PanelNumbers::Teachers,
             PanelNumbers::Slots,
+            PanelNumbers::WeekPatterns,
             PanelNumbers::Students,
             PanelNumbers::Assignments,
             PanelNumbers::GroupLists,
@@ -445,7 +446,8 @@ impl PanelNumbers {
     fn is_advanced(&self) -> bool {
         matches!(
             self,
-            PanelNumbers::IncompatExceptions
+            PanelNumbers::WeekPatterns
+                | PanelNumbers::IncompatExceptions
                 | PanelNumbers::ExtraSettings
                 | PanelNumbers::SlotPairings
                 | PanelNumbers::Pairings
@@ -597,6 +599,9 @@ impl EditorPanel {
 
     fn send_msg_for_interface_update(&self, sender: ComponentSender<Self>) {
         sender.output(EditorOutput::UpdateActions).unwrap();
+        let week_pattern_ctx = week_patterns::WeekPatternContext::from_params(
+            &self.data.get_data().get_inner_data().params,
+        );
         self.general_planning
             .sender()
             .send(general_planning::GeneralPlanningInput::Update(
@@ -607,14 +612,7 @@ impl EditorPanel {
         self.subjects
             .sender()
             .send(subjects::SubjectsInput::Update(
-                self.data.get_data().get_inner_data().params.periods.clone(),
-                self.data.get_data().get_inner_data().params.weeks.clone(),
-                self.data
-                    .get_data()
-                    .get_inner_data()
-                    .params
-                    .week_patterns
-                    .clone(),
+                week_pattern_ctx.clone(),
                 self.data
                     .get_data()
                     .get_inner_data()
@@ -681,14 +679,7 @@ impl EditorPanel {
         self.week_patterns
             .sender()
             .send(week_patterns::WeekPatternsInput::Update(
-                self.data.get_data().get_inner_data().params.periods.clone(),
-                self.data.get_data().get_inner_data().params.weeks.clone(),
-                self.data
-                    .get_data()
-                    .get_inner_data()
-                    .params
-                    .week_patterns
-                    .clone(),
+                week_pattern_ctx.clone(),
             ))
             .unwrap();
         self.slots
@@ -706,12 +697,7 @@ impl EditorPanel {
                     .params
                     .teachers
                     .clone(),
-                self.data
-                    .get_data()
-                    .get_inner_data()
-                    .params
-                    .week_patterns
-                    .clone(),
+                week_pattern_ctx.clone(),
                 self.data.get_data().get_inner_data().params.slots.clone(),
             ))
             .unwrap();
@@ -749,12 +735,7 @@ impl EditorPanel {
                     .params
                     .subjects
                     .clone(),
-                self.data
-                    .get_data()
-                    .get_inner_data()
-                    .params
-                    .week_patterns
-                    .clone(),
+                week_pattern_ctx,
                 self.data
                     .get_data()
                     .get_inner_data()
@@ -1198,6 +1179,9 @@ impl Component for EditorPanel {
                 subjects::SubjectsOutput::UpdateOp(op) => {
                     EditorInput::UpdateOp(collomatique_ops::UpdateOp::Subjects(op))
                 }
+                subjects::SubjectsOutput::WeekPatternOp(op) => {
+                    EditorInput::UpdateOp(collomatique_ops::UpdateOp::WeekPatterns(op))
+                }
                 subjects::SubjectsOutput::PresentParent => EditorInput::PresentParent,
             },
         );
@@ -1244,6 +1228,9 @@ impl Component for EditorPanel {
                 slots::SlotsOutput::UpdateOp(op) => {
                     EditorInput::UpdateOp(collomatique_ops::UpdateOp::Slots(op))
                 }
+                slots::SlotsOutput::WeekPatternOp(op) => {
+                    EditorInput::UpdateOp(collomatique_ops::UpdateOp::WeekPatterns(op))
+                }
                 slots::SlotsOutput::PresentParent => EditorInput::PresentParent,
             });
 
@@ -1263,6 +1250,9 @@ impl Component for EditorPanel {
                 .forward(sender.input_sender(), |msg| match msg {
                     incompats::IncompatsOutput::UpdateOp(op) => {
                         EditorInput::UpdateOp(collomatique_ops::UpdateOp::Incompatibilities(op))
+                    }
+                    incompats::IncompatsOutput::WeekPatternOp(op) => {
+                        EditorInput::UpdateOp(collomatique_ops::UpdateOp::WeekPatterns(op))
                     }
                     incompats::IncompatsOutput::PresentParent => EditorInput::PresentParent,
                 });
@@ -1868,6 +1858,12 @@ impl Component for EditorPanel {
                             let lines = warning_lines(&roots, &children, &texts, 0);
 
                             self.state_to_commit = Some(result.new_state);
+                            let transient = self.active_nested_modal(root).or_else(|| {
+                                root.root().and_then(|r| r.downcast::<gtk::Window>().ok())
+                            });
+                            self.warning_op_dialog
+                                .widget()
+                                .set_transient_for(transient.as_ref());
                             self.warning_op_dialog
                                 .sender()
                                 .send(warning_op::DialogInput::Show(lines))
@@ -2240,7 +2236,11 @@ impl Component for EditorPanel {
                 sender.output(EditorOutput::EndOpenSaveDialog).unwrap();
             }
             EditorInput::PresentParent => {
-                sender.output(EditorOutput::PresentParent).unwrap();
+                if let Some(nested) = self.active_nested_modal(root) {
+                    nested.present();
+                } else {
+                    sender.output(EditorOutput::PresentParent).unwrap();
+                }
             }
         }
     }
@@ -2515,6 +2515,24 @@ enum DataUpdate {
 }
 
 impl EditorPanel {
+    fn active_nested_modal(&self, root: &adw::NavigationSplitView) -> Option<gtk::Window> {
+        let main_win = root.root().and_then(|r| r.downcast::<gtk::Window>().ok());
+        let warning_win: gtk::Window = self.warning_op_dialog.widget().clone();
+        let toplevels = gtk::Window::toplevels();
+        for idx in 0..toplevels.n_items() {
+            if let Some(obj) = toplevels.item(idx)
+                && let Ok(win) = obj.downcast::<gtk::Window>()
+                && win.is_visible()
+                && win.is_modal()
+                && Some(&win) != main_win.as_ref()
+                && win != warning_win
+            {
+                return Some(win);
+            }
+        }
+        None
+    }
+
     fn bump_import_flow(&mut self) -> u64 {
         self.import_flow_gen = self.import_flow_gen.wrapping_add(1);
         self.pending_import_script = None;

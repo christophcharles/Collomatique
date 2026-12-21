@@ -1,3 +1,5 @@
+use std::collections::BTreeMap;
+
 use adw::prelude::{ActionRowExt, PreferencesRowExt};
 use gtk::prelude::{BoxExt, ButtonExt, ListBoxRowExt, OrientableExt, WidgetExt};
 use relm4::FactorySender;
@@ -8,15 +10,188 @@ use relm4::{adw, gtk};
 
 use collomatique_ops::WeekPatternsUpdateOp;
 
-mod dialog;
+pub(crate) mod dialog;
+pub(crate) mod picker;
+
+/// Identifies the entity currently being edited so usage warnings can exclude it
+/// from the count of *other* entities sharing the same week pattern.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum WeekPatternOwner {
+    Subject(collomatique_state_colloscopes::SubjectId),
+    Slot(collomatique_state_colloscopes::SlotId),
+    Incompat(collomatique_state_colloscopes::IncompatId),
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct WeekPatternUsage {
+    pub subjects: Vec<collomatique_state_colloscopes::SubjectId>,
+    pub slots: Vec<collomatique_state_colloscopes::SlotId>,
+    pub incompats: Vec<collomatique_state_colloscopes::IncompatId>,
+}
+
+/// Snapshot of the document data needed to pick, summarize, create, or edit
+/// week patterns from any panel or dialog.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct WeekPatternContext {
+    pub periods: collomatique_state_colloscopes::periods::Periods,
+    pub weeks: collomatique_state_colloscopes::weeks::Weeks,
+    pub week_patterns: collomatique_state_colloscopes::week_patterns::WeekPatterns,
+    pub usage: BTreeMap<collomatique_state_colloscopes::WeekPatternId, WeekPatternUsage>,
+}
+
+impl WeekPatternContext {
+    pub fn from_params(
+        params: &collomatique_state_colloscopes::colloscope_params::Parameters,
+    ) -> Self {
+        let mut usage: BTreeMap<collomatique_state_colloscopes::WeekPatternId, WeekPatternUsage> =
+            BTreeMap::new();
+
+        for (subject_id, subject) in params.subjects.ordered_subject_list.iter() {
+            if let Some(wp_id) = subject.week_pattern {
+                usage.entry(wp_id).or_default().subjects.push(subject_id);
+            }
+        }
+        for (slot_id, slot) in params.slots.all_slots() {
+            if let Some(wp_id) = slot.week_pattern {
+                usage.entry(wp_id).or_default().slots.push(*slot_id);
+            }
+        }
+        for (incompat_id, incompat) in params.incompats.incompat_map.iter() {
+            if let Some(wp_id) = incompat.week_pattern_id {
+                usage.entry(wp_id).or_default().incompats.push(incompat_id);
+            }
+        }
+
+        Self {
+            periods: params.periods.clone(),
+            weeks: params.weeks.clone(),
+            week_patterns: params.week_patterns.clone(),
+            usage,
+        }
+    }
+
+    pub fn format_pattern_subtitle(
+        &self,
+        week_pattern: &collomatique_state_colloscopes::week_patterns::WeekPattern,
+    ) -> String {
+        format_pattern_subtitle(&self.periods, &self.weeks, week_pattern)
+    }
+
+    /// Build a human-readable warning when modifying `id` affects other items
+    /// (excluding `exclude_owner`, if editing from inside that item's dialog).
+    pub fn format_usage_warning(
+        &self,
+        id: collomatique_state_colloscopes::WeekPatternId,
+        exclude_owner: Option<WeekPatternOwner>,
+    ) -> Option<String> {
+        let usage = self.usage.get(&id)?;
+        let subject_count = usage
+            .subjects
+            .iter()
+            .filter(|&&sid| exclude_owner != Some(WeekPatternOwner::Subject(sid)))
+            .count();
+        let slot_count = usage
+            .slots
+            .iter()
+            .filter(|&&sid| exclude_owner != Some(WeekPatternOwner::Slot(sid)))
+            .count();
+        let incompat_count = usage
+            .incompats
+            .iter()
+            .filter(|&&iid| exclude_owner != Some(WeekPatternOwner::Incompat(iid)))
+            .count();
+
+        let total = subject_count + slot_count + incompat_count;
+        if total == 0 {
+            return None;
+        }
+
+        let mut parts = Vec::new();
+        if slot_count > 0 {
+            parts.push(if slot_count == 1 {
+                String::from("1 créneau")
+            } else {
+                format!("{slot_count} créneaux")
+            });
+        }
+        if subject_count > 0 {
+            parts.push(if subject_count == 1 {
+                String::from("1 matière")
+            } else {
+                format!("{subject_count} matières")
+            });
+        }
+        if incompat_count > 0 {
+            parts.push(if incompat_count == 1 {
+                String::from("1 incompatibilité")
+            } else {
+                format!("{incompat_count} incompatibilités")
+            });
+        }
+
+        let joined = match parts.as_slice() {
+            [a] => a.clone(),
+            [a, b] => format!("{a} et {b}"),
+            [a, b, c] => format!("{a}, {b} et {c}"),
+            _ => unreachable!(),
+        };
+
+        let pronoun = if total == 1 { "l'" } else { "les " };
+        let suffix = if exclude_owner.is_some() {
+            format!(
+                "Ce modèle est également utilisé par {joined} : le modifier {pronoun}affectera aussi."
+            )
+        } else if total == 1 {
+            format!("Ce modèle est utilisé par {joined} : le modifier l'affectera.")
+        } else {
+            format!("Ce modèle est utilisé par {joined} : le modifier les affectera tous.")
+        };
+        Some(suffix)
+    }
+}
+
+pub(crate) fn format_pattern_subtitle(
+    periods: &collomatique_state_colloscopes::periods::Periods,
+    weeks: &collomatique_state_colloscopes::weeks::Weeks,
+    week_pattern: &collomatique_state_colloscopes::week_patterns::WeekPattern,
+) -> String {
+    let mut total_interrogation_weeks = 0usize;
+    let mut active_in_pattern = 0usize;
+
+    for (_period_id, week_id, week) in weeks.walk(periods) {
+        if week.interrogations {
+            total_interrogation_weeks += 1;
+            if !week_pattern.excluded_weeks.contains(&week_id) {
+                active_in_pattern += 1;
+            }
+        }
+    }
+
+    if total_interrogation_weeks == 0 {
+        return String::from("Aucune semaine de colles configurée");
+    }
+    if active_in_pattern == total_interrogation_weeks {
+        let word = if total_interrogation_weeks <= 1 {
+            "semaine de colles"
+        } else {
+            "semaines de colles"
+        };
+        return format!("Toutes les {total_interrogation_weeks} {word}");
+    }
+    if active_in_pattern == 0 {
+        return format!("Aucune semaine active (sur {total_interrogation_weeks})");
+    }
+    let word = if active_in_pattern <= 1 {
+        "semaine de colles active"
+    } else {
+        "semaines de colles actives"
+    };
+    format!("{active_in_pattern} {word} sur {total_interrogation_weeks}")
+}
 
 #[derive(Debug)]
 pub enum WeekPatternsInput {
-    Update(
-        collomatique_state_colloscopes::periods::Periods,
-        collomatique_state_colloscopes::weeks::Weeks,
-        collomatique_state_colloscopes::week_patterns::WeekPatterns,
-    ),
+    Update(WeekPatternContext),
     EditWeekPatternClicked(collomatique_state_colloscopes::WeekPatternId),
     DeleteWeekPatternClicked(collomatique_state_colloscopes::WeekPatternId),
     AddWeekPatternClicked,
@@ -41,9 +216,7 @@ enum WeekPatternModificationReason {
 }
 
 pub struct WeekPatterns {
-    periods: collomatique_state_colloscopes::periods::Periods,
-    weeks: collomatique_state_colloscopes::weeks::Weeks,
-    week_patterns: collomatique_state_colloscopes::week_patterns::WeekPatterns,
+    ctx: WeekPatternContext,
 
     week_pattern_modification_reason: WeekPatternModificationReason,
 
@@ -124,7 +297,7 @@ impl Component for WeekPatterns {
                         add_css_class: "boxed-list",
                         set_selection_mode: gtk::SelectionMode::None,
                         #[watch]
-                        set_visible: !model.week_patterns.week_pattern_map.is_empty(),
+                        set_visible: !model.ctx.week_patterns.week_pattern_map.is_empty(),
                     },
 
                     // Empty state card
@@ -133,7 +306,7 @@ impl Component for WeekPatterns {
                         set_orientation: gtk::Orientation::Vertical,
                         set_halign: gtk::Align::Fill,
                         #[watch]
-                        set_visible: model.week_patterns.week_pattern_map.is_empty(),
+                        set_visible: model.ctx.week_patterns.week_pattern_map.is_empty(),
 
                         gtk::Box {
                             set_orientation: gtk::Orientation::Vertical,
@@ -188,9 +361,7 @@ impl Component for WeekPatterns {
                 dialog::DialogOutput::PresentParent => WeekPatternsInput::PresentParent,
             });
         let model = WeekPatterns {
-            periods: collomatique_state_colloscopes::periods::Periods::default(),
-            weeks: collomatique_state_colloscopes::weeks::Weeks::default(),
-            week_patterns: collomatique_state_colloscopes::week_patterns::WeekPatterns::default(),
+            ctx: WeekPatternContext::default(),
             week_pattern_modification_reason: WeekPatternModificationReason::New,
             week_pattern_entries,
             dialog,
@@ -203,10 +374,8 @@ impl Component for WeekPatterns {
 
     fn update(&mut self, message: Self::Input, sender: ComponentSender<Self>, _root: &Self::Root) {
         match message {
-            WeekPatternsInput::Update(new_periods, new_weeks, new_week_patterns) => {
-                self.periods = new_periods;
-                self.weeks = new_weeks;
-                self.week_patterns = new_week_patterns;
+            WeekPatternsInput::Update(new_ctx) => {
+                self.ctx = new_ctx;
                 self.update_factory();
             }
             WeekPatternsInput::DeleteWeekPatternClicked(id) => {
@@ -219,31 +388,35 @@ impl Component for WeekPatterns {
             WeekPatternsInput::EditWeekPatternClicked(id) => {
                 self.week_pattern_modification_reason = WeekPatternModificationReason::Edit(id);
                 let week_pattern_data = self
+                    .ctx
                     .week_patterns
                     .week_pattern_map
                     .get(&id)
                     .expect("Week pattern id should be valid on edit");
+                let usage_warning = self.ctx.format_usage_warning(id, None);
                 self.dialog
                     .sender()
-                    .send(dialog::DialogInput::Show(
-                        self.periods.clone(),
-                        self.weeks.clone(),
-                        week_pattern_data.clone(),
-                    ))
+                    .send(dialog::DialogInput::Show {
+                        periods: self.ctx.periods.clone(),
+                        weeks: self.ctx.weeks.clone(),
+                        week_pattern: week_pattern_data.clone(),
+                        usage_warning,
+                    })
                     .unwrap();
             }
             WeekPatternsInput::AddWeekPatternClicked => {
                 self.week_pattern_modification_reason = WeekPatternModificationReason::New;
                 self.dialog
                     .sender()
-                    .send(dialog::DialogInput::Show(
-                        self.periods.clone(),
-                        self.weeks.clone(),
-                        collomatique_state_colloscopes::week_patterns::WeekPattern {
+                    .send(dialog::DialogInput::Show {
+                        periods: self.ctx.periods.clone(),
+                        weeks: self.ctx.weeks.clone(),
+                        week_pattern: collomatique_state_colloscopes::week_patterns::WeekPattern {
                             name: "Nouveau modèle".into(),
                             excluded_weeks: std::collections::BTreeSet::new(),
                         },
-                    ))
+                        usage_warning: None,
+                    })
                     .unwrap();
             }
             WeekPatternsInput::WeekPatternEditResult(week_pattern_data) => {
@@ -271,53 +444,16 @@ impl Component for WeekPatterns {
 }
 
 impl WeekPatterns {
-    fn format_pattern_subtitle(
-        &self,
-        week_pattern: &collomatique_state_colloscopes::week_patterns::WeekPattern,
-    ) -> String {
-        let mut total_interrogation_weeks = 0usize;
-        let mut active_in_pattern = 0usize;
-
-        for (_period_id, week_id, week) in self.weeks.walk(&self.periods) {
-            if week.interrogations {
-                total_interrogation_weeks += 1;
-                if !week_pattern.excluded_weeks.contains(&week_id) {
-                    active_in_pattern += 1;
-                }
-            }
-        }
-
-        if total_interrogation_weeks == 0 {
-            return String::from("Aucune semaine de colles configurée");
-        }
-        if active_in_pattern == total_interrogation_weeks {
-            let word = if total_interrogation_weeks <= 1 {
-                "semaine de colles"
-            } else {
-                "semaines de colles"
-            };
-            return format!("Toutes les {total_interrogation_weeks} {word}");
-        }
-        if active_in_pattern == 0 {
-            return format!("Aucune semaine active (sur {total_interrogation_weeks})");
-        }
-        let word = if active_in_pattern <= 1 {
-            "semaine de colles active"
-        } else {
-            "semaines de colles actives"
-        };
-        format!("{active_in_pattern} {word} sur {total_interrogation_weeks}")
-    }
-
     fn update_factory(&mut self) {
         let mut week_patterns_vec: Vec<_> = self
+            .ctx
             .week_patterns
             .week_pattern_map
             .iter()
             .map(|(id, week_pattern)| EntryData {
                 id,
                 name: week_pattern.name.clone(),
-                subtitle: self.format_pattern_subtitle(week_pattern),
+                subtitle: self.ctx.format_pattern_subtitle(week_pattern),
             })
             .collect();
 

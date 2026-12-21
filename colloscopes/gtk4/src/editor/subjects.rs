@@ -3,7 +3,9 @@ use relm4::factory::FactoryVecDeque;
 use relm4::{Component, ComponentController, ComponentParts, ComponentSender, Controller};
 use relm4::{adw, gtk};
 
-use collomatique_ops::SubjectsUpdateOp;
+use collomatique_ops::{SubjectsUpdateOp, WeekPatternsUpdateOp};
+
+use crate::editor::week_patterns::WeekPatternContext;
 
 mod subject_params;
 mod subjects_display;
@@ -11,9 +13,7 @@ mod subjects_display;
 #[derive(Debug)]
 pub enum SubjectsInput {
     Update(
-        collomatique_state_colloscopes::periods::Periods,
-        collomatique_state_colloscopes::weeks::Weeks,
-        collomatique_state_colloscopes::week_patterns::WeekPatterns,
+        WeekPatternContext,
         collomatique_state_colloscopes::subjects::Subjects,
     ),
     AddSubjectClicked,
@@ -28,6 +28,7 @@ pub enum SubjectsInput {
         collomatique_state_colloscopes::SubjectParameters,
         Option<collomatique_state_colloscopes::WeekPatternId>,
     ),
+    WeekPatternOp(WeekPatternsUpdateOp),
     /// A dialog of this panel just closed. The panel hosts no window of its
     /// own, so it passes the request up to the editor.
     PresentParent,
@@ -36,6 +37,7 @@ pub enum SubjectsInput {
 #[derive(Debug)]
 pub enum SubjectsOutput {
     UpdateOp(SubjectsUpdateOp),
+    WeekPatternOp(WeekPatternsUpdateOp),
     /// A dialog of this panel just closed: the window underneath should be
     /// brought back to the front, because Windows will not do it on its own.
     PresentParent,
@@ -48,9 +50,7 @@ enum SubjectParamsSelectionReason {
 }
 
 pub struct Subjects {
-    periods: collomatique_state_colloscopes::periods::Periods,
-    weeks: collomatique_state_colloscopes::weeks::Weeks,
-    week_patterns: collomatique_state_colloscopes::week_patterns::WeekPatterns,
+    week_pattern_ctx: WeekPatternContext,
     subjects: collomatique_state_colloscopes::subjects::Subjects,
     subjects_list: FactoryVecDeque<subjects_display::Entry>,
 
@@ -215,6 +215,7 @@ impl Component for Subjects {
                 subject_params::DialogOutput::Accepted(params, week_pattern) => {
                     SubjectsInput::SubjectParamsSelected(params, week_pattern)
                 }
+                subject_params::DialogOutput::WeekPatternOp(op) => SubjectsInput::WeekPatternOp(op),
                 subject_params::DialogOutput::PresentParent => SubjectsInput::PresentParent,
             });
 
@@ -239,9 +240,7 @@ impl Component for Subjects {
             });
 
         let model = Subjects {
-            periods: collomatique_state_colloscopes::periods::Periods::default(),
-            weeks: collomatique_state_colloscopes::weeks::Weeks::default(),
-            week_patterns: collomatique_state_colloscopes::week_patterns::WeekPatterns::default(),
+            week_pattern_ctx: WeekPatternContext::default(),
             subjects: collomatique_state_colloscopes::subjects::Subjects::default(),
             subjects_list,
             subject_params_selection_reason: SubjectParamsSelectionReason::New,
@@ -255,11 +254,16 @@ impl Component for Subjects {
 
     fn update(&mut self, message: Self::Input, sender: ComponentSender<Self>, _root: &Self::Root) {
         match message {
-            SubjectsInput::Update(new_periods, new_weeks, new_week_patterns, new_subjects) => {
-                self.periods = new_periods;
-                self.weeks = new_weeks;
-                self.week_patterns = new_week_patterns;
+            SubjectsInput::Update(new_week_pattern_ctx, new_subjects) => {
+                self.week_pattern_ctx = new_week_pattern_ctx;
                 self.subjects = new_subjects;
+
+                self.subject_params_dialog
+                    .sender()
+                    .send(subject_params::DialogInput::RefreshWeekPatterns(
+                        self.week_pattern_ctx.clone(),
+                    ))
+                    .unwrap();
 
                 crate::tools::factories::update_vec_deque(
                     &mut self.subjects_list,
@@ -269,18 +273,20 @@ impl Component for Subjects {
                         .map(|(id, desc)| subjects_display::EntryData {
                             subject_params: desc.parameters.clone(),
                             week_pattern_name: desc.week_pattern.and_then(|wp_id| {
-                                self.week_patterns
+                                self.week_pattern_ctx
+                                    .week_patterns
                                     .week_pattern_map
                                     .get(&wp_id)
                                     .map(|wp| wp.name.clone())
                             }),
                             periods: self
+                                .week_pattern_ctx
                                 .periods
                                 .period_ids()
                                 .map(|id| subjects_display::PeriodData {
                                     title: collomatique_ui_text::rendering::render_period(
-                                        &self.periods,
-                                        &self.weeks,
+                                        &self.week_pattern_ctx.periods,
+                                        &self.week_pattern_ctx.weeks,
                                         id,
                                     )
                                     .expect("the period comes from the document being displayed"),
@@ -300,8 +306,9 @@ impl Component for Subjects {
                 self.subject_params_dialog
                     .sender()
                     .send(subject_params::DialogInput::Show(
-                        self.periods.first_week.clone(),
-                        self.week_patterns.clone(),
+                        self.week_pattern_ctx.periods.first_week.clone(),
+                        self.week_pattern_ctx.clone(),
+                        None,
                         collomatique_state_colloscopes::SubjectParameters::default(),
                         None,
                     ))
@@ -313,8 +320,9 @@ impl Component for Subjects {
                 self.subject_params_dialog
                     .sender()
                     .send(subject_params::DialogInput::Show(
-                        self.periods.first_week.clone(),
-                        self.week_patterns.clone(),
+                        self.week_pattern_ctx.periods.first_week.clone(),
+                        self.week_pattern_ctx.clone(),
+                        Some(id),
                         current_subject.parameters.clone(),
                         current_subject.week_pattern,
                     ))
@@ -346,7 +354,8 @@ impl Component for Subjects {
                     .output(SubjectsOutput::UpdateOp(
                         SubjectsUpdateOp::UpdatePeriodStatus(
                             id,
-                            self.periods
+                            self.week_pattern_ctx
+                                .periods
                                 .period_id_at(period_num)
                                 .expect("valid period index"),
                             status,
@@ -367,6 +376,9 @@ impl Component for Subjects {
                         },
                     ))
                     .unwrap();
+            }
+            SubjectsInput::WeekPatternOp(op) => {
+                sender.output(SubjectsOutput::WeekPatternOp(op)).unwrap();
             }
             SubjectsInput::PresentParent => {
                 sender.output(SubjectsOutput::PresentParent).unwrap();

@@ -5,7 +5,9 @@ use relm4::factory::FactoryVecDeque;
 use relm4::{Component, ComponentController, ComponentParts, ComponentSender, Controller};
 use relm4::{adw, gtk};
 
-use collomatique_ops::SlotsUpdateOp;
+use collomatique_ops::{SlotsUpdateOp, WeekPatternsUpdateOp};
+
+use crate::editor::week_patterns::WeekPatternContext;
 
 mod slot_params;
 mod slots_display;
@@ -15,11 +17,12 @@ pub enum SlotsInput {
     Update(
         collomatique_state_colloscopes::subjects::Subjects,
         collomatique_state_colloscopes::teachers::Teachers,
-        collomatique_state_colloscopes::week_patterns::WeekPatterns,
+        WeekPatternContext,
         collomatique_state_colloscopes::slots::Slots,
     ),
 
     SlotParamsSelected(collomatique_state_colloscopes::slots::Slot),
+    WeekPatternOp(WeekPatternsUpdateOp),
     MoveSlotUp(collomatique_state_colloscopes::SlotId),
     MoveSlotDown(collomatique_state_colloscopes::SlotId),
     DeleteSlot(collomatique_state_colloscopes::SlotId),
@@ -33,6 +36,7 @@ pub enum SlotsInput {
 #[derive(Debug)]
 pub enum SlotsOutput {
     UpdateOp(SlotsUpdateOp),
+    WeekPatternOp(WeekPatternsUpdateOp),
     /// A dialog of this panel just closed: the window underneath should be
     /// brought back to the front, because Windows will not do it on its own.
     PresentParent,
@@ -47,7 +51,7 @@ enum SlotParamsSelectionReason {
 pub struct Slots {
     subjects: collomatique_state_colloscopes::subjects::Subjects,
     teachers: collomatique_state_colloscopes::teachers::Teachers,
-    week_patterns: collomatique_state_colloscopes::week_patterns::WeekPatterns,
+    week_pattern_ctx: WeekPatternContext,
     slots: collomatique_state_colloscopes::slots::Slots,
     subjects_list: FactoryVecDeque<slots_display::Entry>,
 
@@ -172,13 +176,14 @@ impl Component for Slots {
                 slot_params::DialogOutput::Accepted(params) => {
                     SlotsInput::SlotParamsSelected(params)
                 }
+                slot_params::DialogOutput::WeekPatternOp(op) => SlotsInput::WeekPatternOp(op),
                 slot_params::DialogOutput::PresentParent => SlotsInput::PresentParent,
             });
 
         let model = Slots {
             subjects: collomatique_state_colloscopes::subjects::Subjects::default(),
             teachers: collomatique_state_colloscopes::teachers::Teachers::default(),
-            week_patterns: collomatique_state_colloscopes::week_patterns::WeekPatterns::default(),
+            week_pattern_ctx: WeekPatternContext::default(),
             slots: collomatique_state_colloscopes::slots::Slots::default(),
             subjects_list,
             slot_params_dialog,
@@ -193,11 +198,18 @@ impl Component for Slots {
 
     fn update(&mut self, message: Self::Input, sender: ComponentSender<Self>, _root: &Self::Root) {
         match message {
-            SlotsInput::Update(subjects, teachers, week_patterns, slots) => {
+            SlotsInput::Update(subjects, teachers, week_pattern_ctx, slots) => {
                 self.subjects = subjects;
                 self.teachers = teachers;
-                self.week_patterns = week_patterns;
+                self.week_pattern_ctx = week_pattern_ctx;
                 self.slots = slots;
+
+                self.slot_params_dialog
+                    .sender()
+                    .send(slot_params::DialogInput::RefreshWeekPatterns(
+                        self.week_pattern_ctx.clone(),
+                    ))
+                    .unwrap();
 
                 let new_data: Vec<_> = self
                     .subjects
@@ -216,7 +228,7 @@ impl Component for Slots {
                             subject_params: desc.parameters.clone(),
                             subject_id: *id,
                             teachers: self.filter_teachers(*id),
-                            week_patterns: self.week_patterns.clone(),
+                            week_patterns: self.week_pattern_ctx.week_patterns.clone(),
                             subject_slots,
                         })
                     })
@@ -268,7 +280,8 @@ impl Component for Slots {
                     .send(slot_params::DialogInput::Show(
                         subject_name,
                         teachers,
-                        self.week_patterns.clone(),
+                        self.week_pattern_ctx.clone(),
+                        Some(slot_id),
                         current_slot,
                     ))
                     .unwrap();
@@ -308,10 +321,14 @@ impl Component for Slots {
                     .send(slot_params::DialogInput::Show(
                         subject_name,
                         teachers,
-                        self.week_patterns.clone(),
+                        self.week_pattern_ctx.clone(),
+                        None,
                         default_slot,
                     ))
                     .unwrap();
+            }
+            SlotsInput::WeekPatternOp(op) => {
+                sender.output(SlotsOutput::WeekPatternOp(op)).unwrap();
             }
             SlotsInput::SlotParamsSelected(params) => {
                 let reason = self
