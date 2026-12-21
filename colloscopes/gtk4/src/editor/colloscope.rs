@@ -41,7 +41,7 @@ mod blame_dialog;
 mod colloscope_display;
 mod group_list_dialog;
 mod group_lists_display;
-mod interrogation_dialog;
+mod interrogation_popover;
 
 /// Build the incremental epoch payload from the freshly-built model: every `StudentInGroup` base
 /// variable is solved first (epoch 0), then each `GroupInInterrogation` variable is solved in the
@@ -66,11 +66,11 @@ pub enum ColloscopeInput {
     EditGroupList(collomatique_state_colloscopes::GroupListId),
     GroupListAccepted(std::collections::BTreeMap<collomatique_state_colloscopes::StudentId, u32>),
 
-    EditInterrogation(
+    UpdateInterrogation(
         collomatique_state_colloscopes::SlotId,
         collomatique_state_colloscopes::WeekId,
+        std::collections::BTreeSet<u32>,
     ),
-    InterrogationAccepted(std::collections::BTreeSet<u32>),
 
     SolveColloscopeClicked,
     ResetSolveConfig,
@@ -274,7 +274,6 @@ pub struct Colloscope {
     group_list_entries: FactoryVecDeque<group_lists_display::Entry>,
     group_list_dialog: Controller<group_list_dialog::Dialog>,
     colloscope_display: Controller<colloscope_display::Display>,
-    interrogation_dialog: Controller<interrogation_dialog::Dialog>,
     blame_dialog: Controller<blame_dialog::Dialog>,
     config_dialog: Controller<ConfigDialog>,
     loading_dialog: Controller<loading_dialog::Dialog>,
@@ -287,10 +286,6 @@ pub struct Colloscope {
     strategy: collomatique_strategies::ConductorStrategy,
 
     edited_group_list: Option<collomatique_state_colloscopes::GroupListId>,
-    edited_interrogation: Option<(
-        collomatique_state_colloscopes::SlotId,
-        collomatique_state_colloscopes::WeekId,
-    )>,
 
     // The instant of the last `Update` signal, used to debounce recomputation.
     last_update: Option<std::time::Instant>,
@@ -767,21 +762,13 @@ impl Component for Colloscope {
         let colloscope_display = colloscope_display::Display::builder().launch(()).forward(
             sender.input_sender(),
             |msg| match msg {
-                colloscope_display::DisplayOutput::InterrogationClicked(slot_id, week_id) => {
-                    ColloscopeInput::EditInterrogation(slot_id, week_id)
-                }
+                colloscope_display::DisplayOutput::UpdateInterrogation(
+                    slot_id,
+                    week_id,
+                    assigned_groups,
+                ) => ColloscopeInput::UpdateInterrogation(slot_id, week_id, assigned_groups),
             },
         );
-
-        let interrogation_dialog = interrogation_dialog::Dialog::builder()
-            .transient_for(&root)
-            .launch(())
-            .forward(sender.input_sender(), |msg| match msg {
-                interrogation_dialog::DialogOutput::Accepted(interrogation) => {
-                    ColloscopeInput::InterrogationAccepted(interrogation)
-                }
-                interrogation_dialog::DialogOutput::PresentParent => ColloscopeInput::PresentParent,
-            });
 
         let blame_dialog = blame_dialog::Dialog::builder()
             .transient_for(&root)
@@ -819,8 +806,6 @@ impl Component for Colloscope {
             group_list_dialog,
             edited_group_list: None,
             colloscope_display,
-            interrogation_dialog,
-            edited_interrogation: None,
             blame_dialog,
             config_dialog,
             loading_dialog,
@@ -914,72 +899,7 @@ impl Component for Colloscope {
                     ))
                     .unwrap();
             }
-            ColloscopeInput::EditInterrogation(slot_id, week_id) => {
-                // The edit is only meaningful on a possible interrogation cell.
-                if !self.params.is_interrogation_possible(slot_id, week_id) {
-                    return;
-                }
-                self.edited_interrogation = Some((slot_id, week_id));
-
-                let (period_id, _pos) = self
-                    .params
-                    .weeks
-                    .week_position(week_id)
-                    .expect("week id should be valid");
-                let (subject_id, _pos) = self
-                    .params
-                    .slots
-                    .find_slot_subject_and_position(slot_id)
-                    .expect("Slot ID should be valid");
-                let group_list_id = self
-                    .params
-                    .group_lists
-                    .subjects_associations
-                    .get(&(period_id, subject_id))
-                    .expect("A group list is needed to be able to edit a slot");
-                let group_list = self
-                    .params
-                    .group_lists
-                    .group_list_map
-                    .get(group_list_id)
-                    .expect("Group list ID should be valid");
-
-                // « Groupe 3 » or « Groupe 3 : B2 » — the number always shows
-                // here, because it is what the colloscope cell stores.
-                let group_titles: Vec<_> = (0..group_list.params().group_names.len() as u32)
-                    .map(|num| {
-                        let name = collomatique_ui_text::rendering::render_group_name(
-                            &self.params.group_lists,
-                            *group_list_id,
-                            num,
-                        )
-                        .expect("the group comes from the document being displayed");
-                        match name {
-                            Some(name) => format!("Groupe {} : {}", num + 1, name),
-                            None => format!("Groupe {}", num + 1),
-                        }
-                    })
-                    .collect();
-
-                let assigned_groups = self
-                    .colloscope
-                    .interrogation(slot_id, week_id)
-                    .cloned()
-                    .unwrap_or_default();
-
-                self.interrogation_dialog
-                    .sender()
-                    .send(interrogation_dialog::DialogInput::Show(
-                        group_titles,
-                        assigned_groups,
-                    ))
-                    .unwrap();
-            }
-            ColloscopeInput::InterrogationAccepted(assigned_groups) => {
-                let (slot_id, week_id) = self
-                    .edited_interrogation
-                    .take()
-                    .expect("Interrogation information should have been stored for edition");
+            ColloscopeInput::UpdateInterrogation(slot_id, week_id, assigned_groups) => {
                 sender
                     .output(ColloscopeOutput::UpdateOp(
                         ColloscopeUpdateOp::UpdateColloscopeInterrogation(

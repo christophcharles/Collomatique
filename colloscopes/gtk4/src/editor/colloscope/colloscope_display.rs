@@ -1,10 +1,12 @@
 use crate::tools::dynamic_column_view::{DynamicColumnView, LabelColumn, RelmColumn};
 use gtk::prelude::{BoxExt, ButtonExt, ObjectExt, OrientableExt, WidgetExt};
 use libadwaita::glib::SignalHandlerId;
-use relm4::{Component, ComponentParts, ComponentSender};
+use relm4::{Component, ComponentController, ComponentParts, ComponentSender, Controller};
 use relm4::{adw, gtk};
 
 use std::collections::{BTreeMap, BTreeSet};
+
+use super::interrogation_popover::{self, PopoverInput, PopoverOpenData, PopoverSyncData};
 
 const VIOLATION_CSS_CLASS: &str = "error";
 
@@ -18,14 +20,22 @@ pub enum DisplayInput {
     InterrogationClicked(
         collomatique_state_colloscopes::SlotId,
         collomatique_state_colloscopes::WeekId,
+        gtk::Button,
     ),
+    PopoverUpdateGroups(
+        collomatique_state_colloscopes::SlotId,
+        collomatique_state_colloscopes::WeekId,
+        BTreeSet<u32>,
+    ),
+    PopoverClosed,
 }
 
 #[derive(Debug)]
 pub enum DisplayOutput {
-    InterrogationClicked(
+    UpdateInterrogation(
         collomatique_state_colloscopes::SlotId,
         collomatique_state_colloscopes::WeekId,
+        BTreeSet<u32>,
     ),
 }
 
@@ -43,7 +53,24 @@ pub struct Display {
 
     issue: Option<DisplayIssue>,
     column_view: DynamicColumnView<SlotItem, gtk::SingleSelection>,
+    current_week_columns: Vec<(
+        collomatique_state_colloscopes::PeriodId,
+        collomatique_state_colloscopes::WeekId,
+    )>,
     current_items: Vec<SlotItemData>,
+    cell_violations: BTreeMap<
+        (
+            collomatique_state_colloscopes::SlotId,
+            collomatique_state_colloscopes::WeekId,
+        ),
+        String,
+    >,
+    interrogation_popover: Controller<interrogation_popover::Popover>,
+    anchor_widget: Option<gtk::Box>,
+    open_popover_cell: Option<(
+        collomatique_state_colloscopes::SlotId,
+        collomatique_state_colloscopes::WeekId,
+    )>,
 }
 
 #[relm4::component(pub)]
@@ -60,6 +87,7 @@ impl Component for Display {
             set_hexpand: true,
             set_vexpand: true,
 
+            #[name(grid_card)]
             gtk::Box {
                 add_css_class: "card",
                 set_overflow: gtk::Overflow::Hidden,
@@ -134,20 +162,42 @@ impl Component for Display {
     fn init(
         _params: Self::Init,
         root: Self::Root,
-        _sender: ComponentSender<Self>,
+        sender: ComponentSender<Self>,
     ) -> ComponentParts<Self> {
         let column_view = DynamicColumnView::new();
 
-        let model = Display {
+        let interrogation_popover = interrogation_popover::Popover::builder()
+            .launch(())
+            .forward(sender.input_sender(), |msg| match msg {
+                interrogation_popover::PopoverOutput::UpdateGroups(slot_id, week_id, groups) => {
+                    DisplayInput::PopoverUpdateGroups(slot_id, week_id, groups)
+                }
+                interrogation_popover::PopoverOutput::Closed => DisplayInput::PopoverClosed,
+            });
+
+        let mut model = Display {
             params: collomatique_state_colloscopes::colloscope_params::Parameters::default(),
             colloscope: collomatique_state_colloscopes::colloscopes::Colloscope::default(),
             issue: None,
             column_view,
+            current_week_columns: vec![],
             current_items: vec![],
+            cell_violations: BTreeMap::new(),
+            interrogation_popover,
+            anchor_widget: None,
+            open_popover_cell: None,
         };
 
         let column_view_widget = &model.column_view.view;
         let widgets = view_output!();
+
+        let anchor_widget = widgets.grid_card.clone();
+        let popover_widget = model.interrogation_popover.widget().clone();
+        popover_widget.set_parent(&anchor_widget);
+        anchor_widget.connect_destroy(move |_| {
+            popover_widget.unparent();
+        });
+        model.anchor_widget = Some(anchor_widget);
 
         ComponentParts { model, widgets }
     }
@@ -159,14 +209,29 @@ impl Component for Display {
                 self.colloscope = colloscope;
 
                 self.update_display_issue();
-                self.clear_columns();
+                let new_week_columns = self.collect_week_columns();
+                let rebuild_columns = new_week_columns != self.current_week_columns
+                    || self.current_week_columns.is_empty();
+                if rebuild_columns {
+                    self.clear_columns();
+                }
                 self.update_view_wrapper(sender);
-                self.build_columns();
+                if rebuild_columns {
+                    self.build_columns();
+                    self.current_week_columns = new_week_columns;
+                }
+                self.sync_open_popover();
             }
-            DisplayInput::InterrogationClicked(slot_id, week_id) => {
+            DisplayInput::InterrogationClicked(slot_id, week_id, button) => {
+                self.open_popover_for_cell(slot_id, week_id, &button);
+            }
+            DisplayInput::PopoverUpdateGroups(slot_id, week_id, groups) => {
                 sender
-                    .output(DisplayOutput::InterrogationClicked(slot_id, week_id))
+                    .output(DisplayOutput::UpdateInterrogation(slot_id, week_id, groups))
                     .unwrap();
+            }
+            DisplayInput::PopoverClosed => {
+                self.open_popover_cell = None;
             }
         }
     }
@@ -213,6 +278,191 @@ impl Display {
         };
     }
 
+    fn collect_week_columns(
+        &self,
+    ) -> Vec<(
+        collomatique_state_colloscopes::PeriodId,
+        collomatique_state_colloscopes::WeekId,
+    )> {
+        let mut cols = Vec::new();
+        for period_id in self.params.periods.period_ids() {
+            let period_len = self
+                .params
+                .weeks
+                .week_count_for_period(period_id)
+                .unwrap_or(0);
+            for week_in_period in 0..period_len {
+                let week_id = self
+                    .params
+                    .weeks
+                    .week_id_at(period_id, week_in_period)
+                    .expect("position within the period is valid");
+                cols.push((period_id, week_id));
+            }
+        }
+        cols
+    }
+
+    fn build_popover_sync_data(
+        &self,
+        slot_id: collomatique_state_colloscopes::SlotId,
+        week_id: collomatique_state_colloscopes::WeekId,
+    ) -> Option<PopoverSyncData> {
+        if !self.params.is_interrogation_possible(slot_id, week_id) {
+            return None;
+        }
+        let (period_id, _week_pos) = self.params.weeks.week_position(week_id)?;
+        let (subject_id, slot) = self.params.slots.find_slot_with_subject(slot_id)?;
+        let group_list_id = self
+            .params
+            .group_lists
+            .subjects_associations
+            .get(&(period_id, subject_id))?;
+        let group_list = self.params.group_lists.group_list_map.get(group_list_id)?;
+        let subject = self.params.subjects.find_subject(subject_id)?;
+        let teacher = self.params.teachers.teacher_map.get(&slot.teacher_id)?;
+        let global_week_pos = self
+            .params
+            .weeks
+            .global_week_position(&self.params.periods, week_id)?;
+
+        let title = match &self.params.periods.first_week {
+            Some(first_week) => {
+                let monday = first_week
+                    .monday()
+                    .checked_add_days(chrono::Days::new(7 * (global_week_pos as u64)))
+                    .expect("Valid week date");
+                format!(
+                    "{} · Semaine {} ({})",
+                    subject.parameters.name,
+                    global_week_pos + 1,
+                    monday.format("%d/%m"),
+                )
+            }
+            None => format!(
+                "{} · Semaine {}",
+                subject.parameters.name,
+                global_week_pos + 1,
+            ),
+        };
+
+        let base_subtitle = format!(
+            "{} {} · {}",
+            teacher.desc.firstname,
+            teacher.desc.surname,
+            slot.start_time.capitalize(),
+        );
+        let subtitle = match self
+            .params
+            .weeks
+            .find_week(week_id)
+            .and_then(|w| w.annotation.as_ref().map(|s| s.as_str()))
+        {
+            Some(annotation) => format!("{base_subtitle} · {annotation}"),
+            None => base_subtitle,
+        };
+
+        // « Groupe 3 » or « Groupe 3 : B2 » — the number always shows
+        // here, because it is what the colloscope cell stores.
+        let group_titles: Vec<String> = (0..group_list.params().group_names.len() as u32)
+            .map(|num| {
+                let name = collomatique_ui_text::rendering::render_group_name(
+                    &self.params.group_lists,
+                    *group_list_id,
+                    num,
+                )
+                .expect("the group comes from the document being displayed");
+                match name {
+                    Some(name) => format!("Groupe {} : {}", num + 1, name),
+                    None => format!("Groupe {}", num + 1),
+                }
+            })
+            .collect();
+
+        let assigned_groups = self
+            .colloscope
+            .interrogation(slot_id, week_id)
+            .cloned()
+            .unwrap_or_default();
+
+        let incompat_violations = self.cell_violations.get(&(slot_id, week_id)).cloned();
+
+        Some(PopoverSyncData {
+            title,
+            subtitle,
+            group_titles,
+            assigned_groups,
+            incompat_violations,
+        })
+    }
+
+    fn open_popover_for_cell(
+        &mut self,
+        slot_id: collomatique_state_colloscopes::SlotId,
+        week_id: collomatique_state_colloscopes::WeekId,
+        button: &gtk::Button,
+    ) {
+        let Some(anchor) = &self.anchor_widget else {
+            return;
+        };
+        let Some(sync_data) = self.build_popover_sync_data(slot_id, week_id) else {
+            return;
+        };
+        let Some(bounds) = button.compute_bounds(anchor) else {
+            return;
+        };
+        let pointing_to = gtk::gdk::Rectangle::new(
+            bounds.x().round() as i32,
+            bounds.y().round() as i32,
+            bounds.width().round() as i32,
+            bounds.height().round() as i32,
+        );
+
+        self.open_popover_cell = Some((slot_id, week_id));
+        self.interrogation_popover
+            .sender()
+            .send(PopoverInput::Open(PopoverOpenData {
+                slot_id,
+                week_id,
+                title: sync_data.title,
+                subtitle: sync_data.subtitle,
+                group_titles: sync_data.group_titles,
+                assigned_groups: sync_data.assigned_groups,
+                incompat_violations: sync_data.incompat_violations,
+                pointing_to,
+            }))
+            .unwrap();
+    }
+
+    fn sync_open_popover(&mut self) {
+        let Some((slot_id, week_id)) = self.open_popover_cell else {
+            return;
+        };
+        if self.issue.is_some() {
+            self.open_popover_cell = None;
+            self.interrogation_popover
+                .sender()
+                .send(PopoverInput::Close)
+                .unwrap();
+            return;
+        }
+        match self.build_popover_sync_data(slot_id, week_id) {
+            Some(sync_data) => {
+                self.interrogation_popover
+                    .sender()
+                    .send(PopoverInput::Sync(sync_data))
+                    .unwrap();
+            }
+            None => {
+                self.open_popover_cell = None;
+                self.interrogation_popover
+                    .sender()
+                    .send(PopoverInput::Close)
+                    .unwrap();
+            }
+        }
+    }
+
     fn clear_columns(&mut self) {
         self.column_view.clear_columns();
     }
@@ -257,6 +507,11 @@ impl Display {
 
     fn update_view_wrapper(&mut self, sender: ComponentSender<Self>) {
         let all_violations = self.colloscope.all_incompat_violations(&self.params);
+        self.cell_violations = all_violations
+            .iter()
+            .filter(|(_, v)| !v.is_empty())
+            .map(|(&key, v)| (key, format_incompat_violations(&self.params, v)))
+            .collect();
         let mut new_items = vec![];
 
         for (subject_id, subject) in self.params.subjects.ordered_subject_list.iter() {
@@ -322,10 +577,8 @@ impl Display {
                                     None => (*num + 1).to_string(),
                                 })
                                 .collect();
-                            let incompat_violations = all_violations
-                                .get(&(*slot_id, week_id))
-                                .filter(|v| !v.is_empty())
-                                .map(|v| format_incompat_violations(&self.params, v));
+                            let incompat_violations =
+                                self.cell_violations.get(&(*slot_id, week_id)).cloned();
                             Some(CellData {
                                 groups,
                                 incompat_violations,
@@ -636,8 +889,12 @@ impl RelmColumn for WeekColumn {
                 let week_in_period = self.week_in_period;
                 item.handler_ids.insert(
                     (period_id, week_in_period),
-                    root.connect_clicked(move |_widget| {
-                        sender.input(DisplayInput::InterrogationClicked(slot_id, week_id));
+                    root.connect_clicked(move |widget| {
+                        sender.input(DisplayInput::InterrogationClicked(
+                            slot_id,
+                            week_id,
+                            widget.clone(),
+                        ));
                     }),
                 );
             }
