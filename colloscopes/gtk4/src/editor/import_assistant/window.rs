@@ -130,7 +130,7 @@ impl Window {
     fn generate_title(&self) -> String {
         match &self.path {
             Some(path) => format!(
-                "Assistant d'importation — {}",
+                "Assistant d'importation : {}",
                 path.file_name().unwrap_or_default().to_string_lossy()
             ),
             None => String::from("Assistant d'importation"),

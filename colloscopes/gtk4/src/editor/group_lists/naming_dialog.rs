@@ -4,7 +4,9 @@ mod spec_row;
 use std::collections::BTreeSet;
 
 use adw::prelude::PreferencesGroupExt;
-use gtk::prelude::{BoxExt, ButtonExt, GtkWindowExt, OrientableExt, ToggleButtonExt, WidgetExt};
+use gtk::prelude::{
+    AdjustmentExt, BoxExt, ButtonExt, GtkWindowExt, OrientableExt, ToggleButtonExt, WidgetExt,
+};
 use relm4::factory::FactoryVecDeque;
 use relm4::{Component, ComponentController, ComponentParts, ComponentSender, Controller};
 use relm4::{adw, gtk};
@@ -237,6 +239,10 @@ impl Component for Dialog {
                 add_top_bar = &adw::HeaderBar {
                     set_show_start_title_buttons: false,
                     set_show_end_title_buttons: false,
+                    #[wrap(Some)]
+                    set_title_widget = &adw::WindowTitle {
+                        set_title: "Nommer les nouvelles listes de groupes",
+                    },
                     pack_start = &gtk::Button {
                         set_label: "Annuler",
                         connect_clicked => DialogInput::Cancel,
@@ -307,6 +313,7 @@ impl Component for Dialog {
                             set_label: &model.skipped_text,
                         },
                     },
+                    #[name(scrolled_window)]
                     gtk::ScrolledWindow {
                         set_hexpand: true,
                         set_vexpand: true,
@@ -325,6 +332,8 @@ impl Component for Dialog {
                             rows_box -> adw::PreferencesGroup {
                                 set_hexpand: true,
                                 set_title: "Noms des listes générées",
+                                #[watch]
+                                set_visible: !model.rows_data.is_empty(),
                             },
                             adw::Spinner {
                                 set_halign: gtk::Align::Center,
@@ -533,6 +542,7 @@ impl Component for Dialog {
 
     fn post_view(&self, widgets: &mut Self::Widgets, _sender: ComponentSender<Self>) {
         if self.move_front {
+            widgets.scrolled_window.vadjustment().set_value(0.0);
             widgets.root_window.present();
         }
     }

@@ -448,13 +448,24 @@ impl MacroDialog {
         gtk::StringList::new(&labels)
     }
 
-    fn window_title(&self) -> String {
-        let prefix = if self.edit_index.is_none() {
+    fn window_title_prefix(&self) -> &'static str {
+        if self.edit_index.is_none() {
             "Nouvelle macro"
         } else {
             "Modifier la macro"
-        };
-        format!("{prefix} — {}", catalog::macro_kind_label(&self.kind))
+        }
+    }
+
+    fn window_subtitle(&self) -> &'static str {
+        catalog::macro_kind_label(&self.kind)
+    }
+
+    fn window_title(&self) -> String {
+        format!(
+            "{} : {}",
+            self.window_title_prefix(),
+            self.window_subtitle()
+        )
     }
 
     fn is_ensure_periods(&self) -> bool {
@@ -752,6 +763,16 @@ impl SimpleComponent for MacroDialog {
                 sender.input(MacroDialogInput::Cancel);
                 gtk::glib::Propagation::Stop
             },
+            add_controller = gtk::EventControllerKey {
+                connect_key_pressed[sender] => move |_, key, _, _| {
+                    if key == gtk::gdk::Key::Escape {
+                        sender.input(MacroDialogInput::Cancel);
+                        gtk::glib::Propagation::Stop
+                    } else {
+                        gtk::glib::Propagation::Proceed
+                    }
+                }
+            },
 
             adw::ToolbarView {
                 set_bottom_bar_style: adw::ToolbarStyle::Raised,
@@ -759,6 +780,29 @@ impl SimpleComponent for MacroDialog {
                 add_top_bar = &adw::HeaderBar {
                     set_show_start_title_buttons: false,
                     set_show_end_title_buttons: false,
+                    #[wrap(Some)]
+                    set_title_widget = &adw::WindowTitle {
+                        #[watch]
+                        set_title: model.window_title_prefix(),
+                        #[watch]
+                        set_subtitle: model.window_subtitle(),
+                    },
+                    pack_start = &gtk::Button {
+                        set_label: "Annuler",
+                        connect_clicked => MacroDialogInput::Cancel,
+                    },
+                    pack_end = &gtk::Box {
+                        #[watch]
+                        set_tooltip_text: model.accept_disabled_reason().as_deref(),
+
+                        gtk::Button {
+                            set_label: "Valider",
+                            add_css_class: "suggested-action",
+                            #[watch]
+                            set_sensitive: model.can_accept(),
+                            connect_clicked => MacroDialogInput::Accept,
+                        },
+                    },
                 },
 
                 #[wrap(Some)]
@@ -1241,7 +1285,7 @@ impl SimpleComponent for MacroDialog {
                     },
                 },
 
-                // Footer bar: [Déplier (edit only)]   <spacer>   [Annuler] [Valider]
+                // Footer bar (edit mode only): [Déplier en étapes élémentaires]
                 add_bottom_bar = &gtk::Box {
                     set_orientation: gtk::Orientation::Horizontal,
                     set_spacing: 8,
@@ -1250,10 +1294,10 @@ impl SimpleComponent for MacroDialog {
                     set_margin_start: 12,
                     set_margin_end: 12,
                     set_valign: gtk::Align::Center,
+                    #[watch]
+                    set_visible: model.edit_index.is_some(),
 
                     gtk::Box {
-                        #[watch]
-                        set_visible: model.edit_index.is_some(),
                         #[watch]
                         set_tooltip_text: Some(&model.unfold_tooltip()),
 
@@ -1263,28 +1307,6 @@ impl SimpleComponent for MacroDialog {
                             #[watch]
                             set_sensitive: model.can_accept(),
                             connect_clicked => MacroDialogInput::Unfold,
-                        },
-                    },
-
-                    gtk::Box {
-                        set_hexpand: true,
-                    },
-
-                    gtk::Button {
-                        set_label: "Annuler",
-                        connect_clicked => MacroDialogInput::Cancel,
-                    },
-
-                    gtk::Box {
-                        #[watch]
-                        set_tooltip_text: model.accept_disabled_reason().as_deref(),
-
-                        gtk::Button {
-                            set_label: "Valider",
-                            add_css_class: "suggested-action",
-                            #[watch]
-                            set_sensitive: model.can_accept(),
-                            connect_clicked => MacroDialogInput::Accept,
                         },
                     },
                 },

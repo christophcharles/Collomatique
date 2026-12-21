@@ -1,7 +1,7 @@
 mod kept_list_row;
 mod period_group;
 
-use gtk::prelude::{BoxExt, ButtonExt, GtkWindowExt, OrientableExt, WidgetExt};
+use gtk::prelude::{AdjustmentExt, BoxExt, ButtonExt, GtkWindowExt, OrientableExt, WidgetExt};
 use relm4::factory::FactoryVecDeque;
 use relm4::{ComponentParts, ComponentSender, SimpleComponent};
 use relm4::{adw, gtk};
@@ -310,6 +310,10 @@ impl SimpleComponent for Dialog {
                 add_top_bar = &adw::HeaderBar {
                     set_show_start_title_buttons: false,
                     set_show_end_title_buttons: false,
+                    #[wrap(Some)]
+                    set_title_widget = &adw::WindowTitle {
+                        set_title: "Génération automatique de listes de groupes",
+                    },
                     pack_start = &gtk::Button {
                         set_label: "Annuler",
                         connect_clicked => DialogInput::Cancel,
@@ -389,6 +393,7 @@ impl SimpleComponent for Dialog {
                                 },
                             },
                         },
+                        #[name(periods_scrolled_window)]
                         gtk::ScrolledWindow {
                             set_hexpand: true,
                             set_vexpand: true,
@@ -481,6 +486,7 @@ impl SimpleComponent for Dialog {
                                 },
                             },
                         },
+                        #[name(kept_lists_scrolled_window)]
                         gtk::ScrolledWindow {
                             set_hexpand: true,
                             set_vexpand: true,
@@ -655,6 +661,11 @@ impl SimpleComponent for Dialog {
 
     fn post_view(&self, widgets: &mut Self::Widgets, _sender: ComponentSender<Self>) {
         if self.move_front {
+            widgets.periods_scrolled_window.vadjustment().set_value(0.0);
+            widgets
+                .kept_lists_scrolled_window
+                .vadjustment()
+                .set_value(0.0);
             widgets.root_window.present();
         }
     }

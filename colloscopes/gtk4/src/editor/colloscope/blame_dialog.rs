@@ -66,6 +66,13 @@ impl Dialog {
     fn is_rebuilding_warnings(&self) -> bool {
         matches!(&self.warnings, ComputationState::RecomputingWarnings)
     }
+
+    fn has_warnings(&self) -> bool {
+        matches!(
+            &self.warnings,
+            ComputationState::ResultAvailable(Ok(w)) if !w.is_empty()
+        )
+    }
 }
 
 #[derive(Debug)]
@@ -140,7 +147,7 @@ impl SimpleComponent for Dialog {
                         set_vexpand: true,
                         set_policy: (gtk::PolicyType::Never, gtk::PolicyType::Automatic),
                         #[watch]
-                        set_visible: !model.show_debug,
+                        set_visible: !model.show_debug && !model.has_warnings(),
                         gtk::Box {
                             set_orientation: gtk::Orientation::Vertical,
                             set_hexpand: true,
@@ -244,14 +251,23 @@ impl SimpleComponent for Dialog {
                                         .unwrap_or_default(),
                                 },
                             },
-                            #[local_ref]
-                            messages_listview -> gtk::ListView {
-                                set_hexpand: true,
-                                set_vexpand: true,
-                                add_css_class: "boxed-list",
-                                #[watch]
-                                set_visible: matches!(&model.warnings, ComputationState::ResultAvailable(Ok(w)) if !w.is_empty()),
-                            }
+                        },
+                    },
+                    gtk::ScrolledWindow {
+                        set_hexpand: true,
+                        set_vexpand: true,
+                        set_margin_top: 16,
+                        set_margin_bottom: 20,
+                        set_margin_start: 16,
+                        set_margin_end: 16,
+                        set_policy: (gtk::PolicyType::Never, gtk::PolicyType::Automatic),
+                        #[watch]
+                        set_visible: !model.show_debug && model.has_warnings(),
+                        #[local_ref]
+                        messages_listview -> gtk::ListView {
+                            set_hexpand: true,
+                            set_vexpand: true,
+                            add_css_class: "boxed-list",
                         },
                     },
                 },

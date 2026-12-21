@@ -1,8 +1,6 @@
-use gtk::prelude::{
-    BoxExt, ButtonExt, EntryBufferExt, EntryBufferExtManual, EntryExt, GtkWindowExt, WidgetExt,
-};
-use relm4::gtk::prelude::OrientableExt;
-use relm4::{ComponentParts, ComponentSender, RelmWidgetExt, SimpleComponent};
+use adw::prelude::{EditableExt, EntryRowExt, PreferencesRowExt};
+use gtk::prelude::{ButtonExt, GtkWindowExt, OrientableExt, WidgetExt};
+use relm4::{ComponentParts, ComponentSender, SimpleComponent};
 use relm4::{adw, gtk};
 
 pub struct Dialog {
@@ -43,12 +41,32 @@ impl SimpleComponent for Dialog {
             #[watch]
             set_visible: !model.hidden,
             set_title: Some("Modifier l'annotation"),
+            // Reset AdwWindow's built-in 360x200 minimum size so this compact
+            // dialog hugs its single row vertically.
             set_size_request: (-1, -1),
+            connect_close_request[sender] => move |_| {
+                sender.input(DialogInput::Cancel);
+                gtk::glib::Propagation::Stop
+            },
+            add_controller = gtk::EventControllerKey {
+                connect_key_pressed[sender] => move |_, key, _, _| {
+                    if key == gtk::gdk::Key::Escape {
+                        sender.input(DialogInput::Cancel);
+                        gtk::glib::Propagation::Stop
+                    } else {
+                        gtk::glib::Propagation::Proceed
+                    }
+                }
+            },
 
             adw::ToolbarView {
                 add_top_bar = &adw::HeaderBar {
                     set_show_start_title_buttons: false,
                     set_show_end_title_buttons: false,
+                    #[wrap(Some)]
+                    set_title_widget = &adw::WindowTitle {
+                        set_title: "Modifier l'annotation",
+                    },
                     pack_start = &gtk::Button {
                         set_label: "Annuler",
                         connect_clicked => DialogInput::Cancel,
@@ -62,28 +80,26 @@ impl SimpleComponent for Dialog {
                 #[wrap(Some)]
                 set_content = &gtk::Box {
                     set_hexpand: true,
-                    set_width_request: 360,
-                    set_margin_all: 12,
-                    set_spacing: 12,
+                    set_valign: gtk::Align::Start,
+                    set_width_request: 400,
+                    set_margin_top: 16,
+                    set_margin_bottom: 20,
+                    set_margin_start: 16,
+                    set_margin_end: 16,
                     set_orientation: gtk::Orientation::Vertical,
-                    gtk::Label {
+                    adw::PreferencesGroup {
                         set_hexpand: true,
-                        set_halign: gtk::Align::Start,
-                        set_label: "Entrez votre annotation ci-dessous :",
-                    },
-                    #[name(entry)]
-                    gtk::Entry {
-                        set_placeholder_text: Some("Annotation pour la semaine"),
-                        set_buffer = &gtk::EntryBuffer {
+                        #[name(entry)]
+                        adw::EntryRow {
+                            set_use_markup: false,
+                            set_title: "Annotation pour la semaine",
                             #[track(model.should_redraw)]
                             set_text: &model.entry,
                             connect_text_notify[sender] => move |widget| {
-                                let text : String = widget.text().into();
+                                let text: String = widget.text().into();
                                 sender.input(DialogInput::UpdateEntry(text));
                             },
-                        },
-                        connect_activate[sender] => move |_widget| {
-                            sender.input(DialogInput::Accept);
+                            connect_entry_activated => DialogInput::Accept,
                         },
                     },
                 },

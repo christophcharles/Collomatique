@@ -563,6 +563,8 @@ impl SimpleComponent for Dialog {
                             adw::EntryRow {
                                 set_use_markup: false,
                                 set_title: "Nom de la colonne d'info supplémentaire",
+                                #[watch]
+                                set_visible: model.config.extra_info_column_enabled,
                                 #[track(model.should_redraw)]
                                 set_text: &model.config.extra_info_column_name,
                                 connect_text_notify[sender] => move |widget| {
@@ -586,6 +588,8 @@ impl SimpleComponent for Dialog {
                             adw::EntryRow {
                                 set_use_markup: false,
                                 set_title: "Nom de la colonne email",
+                                #[watch]
+                                set_visible: model.config.teacher_email_enabled,
                                 #[track(model.should_redraw)]
                                 set_text: &model.config.teacher_email,
                                 connect_text_notify[sender] => move |widget| {
@@ -609,6 +613,8 @@ impl SimpleComponent for Dialog {
                             adw::EntryRow {
                                 set_use_markup: false,
                                 set_title: "Nom de la colonne téléphone",
+                                #[watch]
+                                set_visible: model.config.teacher_tel_enabled,
                                 #[track(model.should_redraw)]
                                 set_text: &model.config.teacher_tel,
                                 connect_text_notify[sender] => move |widget| {
@@ -685,6 +691,8 @@ impl SimpleComponent for Dialog {
                                 set_use_markup: false,
                                 set_activatable: false,
                                 set_title: "Couleur d'annotation",
+                                #[watch]
+                                set_visible: model.config.annotation_color_enabled,
                                 add_suffix = &gtk::ColorDialogButton {
                                     set_valign: gtk::Align::Center,
                                     #[watch]
@@ -717,6 +725,8 @@ impl SimpleComponent for Dialog {
                                 set_use_markup: false,
                                 set_activatable: false,
                                 set_title: "Couleur d'incompatibilité",
+                                #[watch]
+                                set_visible: model.config.incompat_violation_color_enabled,
                                 add_suffix = &gtk::ColorDialogButton {
                                     set_valign: gtk::Align::Center,
                                     #[watch]

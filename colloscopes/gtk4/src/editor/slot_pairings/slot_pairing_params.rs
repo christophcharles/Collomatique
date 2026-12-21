@@ -204,13 +204,18 @@ impl SimpleComponent for Dialog {
             set_resizable: true,
             #[watch]
             set_visible: !model.hidden,
-            #[watch]
             set_title: Some("Configuration de l'appariement de créneaux"),
             set_default_size: (520, 560),
             adw::ToolbarView {
                 add_top_bar = &adw::HeaderBar {
                     set_show_start_title_buttons: false,
                     set_show_end_title_buttons: false,
+                    #[wrap(Some)]
+                    set_title_widget = &adw::WindowTitle {
+                        set_title: "Configuration de l'appariement de créneaux",
+                        #[watch]
+                        set_subtitle: &model.subject_name,
+                    },
                     pack_start = &gtk::Button {
                         set_label: "Annuler",
                         connect_clicked => DialogInput::Cancel,
@@ -315,13 +320,6 @@ impl SimpleComponent for Dialog {
                                 set_hexpand: true,
                                 #[watch]
                                 set_visible: !model.period_data.is_empty(),
-                            },
-                            gtk::Label {
-                                add_css_class: "dimmed",
-                                add_css_class: "caption",
-                                set_use_markup: false,
-                                #[watch]
-                                set_label: &format!("Matière concernée : {}", model.subject_name),
                             },
                         },
                     },

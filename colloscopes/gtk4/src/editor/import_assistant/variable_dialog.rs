@@ -1713,11 +1713,26 @@ impl SimpleComponent for VariableDialog {
                 sender.input(VariableDialogInput::Cancel);
                 gtk::glib::Propagation::Stop
             },
+            add_controller = gtk::EventControllerKey {
+                connect_key_pressed[sender] => move |_, key, _, _| {
+                    if key == gtk::gdk::Key::Escape {
+                        sender.input(VariableDialogInput::Cancel);
+                        gtk::glib::Propagation::Stop
+                    } else {
+                        gtk::glib::Propagation::Proceed
+                    }
+                }
+            },
 
             adw::ToolbarView {
                 add_top_bar = &adw::HeaderBar {
                     set_show_start_title_buttons: false,
                     set_show_end_title_buttons: false,
+                    #[wrap(Some)]
+                    set_title_widget = &adw::WindowTitle {
+                        #[watch]
+                        set_title: model.window_title(),
+                    },
                     pack_start = &gtk::Button {
                         set_label: "Annuler",
                         connect_clicked => VariableDialogInput::Cancel,

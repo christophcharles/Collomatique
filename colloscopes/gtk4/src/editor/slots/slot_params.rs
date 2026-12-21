@@ -168,9 +168,8 @@ impl SimpleComponent for Dialog {
             set_resizable: true,
             #[watch]
             set_visible: !model.hidden,
-            #[watch]
             set_title: Some("Configuration du créneau de colle"),
-            set_default_size: (500, -1),
+            set_default_size: (500, 620),
             adw::ToolbarView {
                 add_top_bar = &adw::HeaderBar {
                     set_show_start_title_buttons: false,
@@ -191,15 +190,19 @@ impl SimpleComponent for Dialog {
                         connect_clicked => DialogInput::Accept,
                     },
                 },
+                #[name(scrolled_window)]
                 #[wrap(Some)]
-                set_content = &gtk::Box {
+                set_content = &gtk::ScrolledWindow {
                     set_hexpand: true,
-                    set_margin_top: 16,
-                    set_margin_bottom: 20,
-                    set_margin_start: 16,
-                    set_margin_end: 16,
-                    set_spacing: 18,
-                    set_orientation: gtk::Orientation::Vertical,
+                    set_policy: (gtk::PolicyType::Never, gtk::PolicyType::Automatic),
+                    gtk::Box {
+                        set_hexpand: true,
+                        set_margin_top: 16,
+                        set_margin_bottom: 20,
+                        set_margin_start: 16,
+                        set_margin_end: 16,
+                        set_spacing: 18,
+                        set_orientation: gtk::Orientation::Vertical,
                     adw::PreferencesGroup {
                         set_title: "Paramètres généraux",
                         set_hexpand: true,
@@ -320,6 +323,7 @@ impl SimpleComponent for Dialog {
                         },
                     },
                 },
+                },
             }
         }
     }
@@ -410,6 +414,10 @@ impl SimpleComponent for Dialog {
     fn post_view(&self, widgets: &mut Self::Widgets, _sender: ComponentSender<Self>) {
         if self.move_front {
             widgets.root_window.present();
+        }
+        if self.should_redraw {
+            let adj = widgets.scrolled_window.vadjustment();
+            adj.set_value(0.);
         }
     }
 }

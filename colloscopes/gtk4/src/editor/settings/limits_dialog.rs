@@ -8,6 +8,7 @@ pub struct Dialog {
     hidden: bool,
     move_front: bool,
     should_redraw: bool,
+    reset_scroll: bool,
     student_name: Option<String>,
 
     has_max_interrogations_per_day: bool,
@@ -156,7 +157,7 @@ impl SimpleComponent for Dialog {
                             adw::SwitchRow {
                                 set_hexpand: true,
                                 set_use_markup: false,
-                                set_title: "Contrainte douce",
+                                set_title: "Contrainte souple",
                                 #[watch]
                                 set_visible: model.has_max_interrogations_per_week,
                                 #[track(self.should_redraw)]
@@ -211,7 +212,7 @@ impl SimpleComponent for Dialog {
                             adw::SwitchRow {
                                 set_hexpand: true,
                                 set_use_markup: false,
-                                set_title: "Contrainte douce",
+                                set_title: "Contrainte souple",
                                 #[watch]
                                 set_visible: model.has_min_interrogations_per_week,
                                 #[track(self.should_redraw)]
@@ -262,7 +263,7 @@ impl SimpleComponent for Dialog {
                             adw::SwitchRow {
                                 set_hexpand: true,
                                 set_use_markup: false,
-                                set_title: "Contrainte douce",
+                                set_title: "Contrainte souple",
                                 #[watch]
                                 set_visible: model.has_max_interrogations_per_day,
                                 #[track(self.should_redraw)]
@@ -288,6 +289,7 @@ impl SimpleComponent for Dialog {
             hidden: true,
             move_front: false,
             should_redraw: false,
+            reset_scroll: false,
             student_name: None,
             has_max_interrogations_per_day: false,
             selected_max_interrogations_per_day: 1,
@@ -307,12 +309,14 @@ impl SimpleComponent for Dialog {
 
     fn update(&mut self, msg: Self::Input, sender: ComponentSender<Self>) {
         self.should_redraw = false;
+        self.reset_scroll = false;
         self.move_front = false;
         match msg {
             DialogInput::Show(limits, student_name) => {
                 self.hidden = false;
                 self.move_front = true;
                 self.should_redraw = true;
+                self.reset_scroll = true;
                 self.student_name = student_name;
                 self.update_state_from_limits(limits);
             }
@@ -406,7 +410,7 @@ impl SimpleComponent for Dialog {
         if self.move_front {
             widgets.root_window.present();
         }
-        if self.should_redraw {
+        if self.reset_scroll {
             let adj = widgets.scrolled_window.vadjustment();
             adj.set_value(0.);
         }

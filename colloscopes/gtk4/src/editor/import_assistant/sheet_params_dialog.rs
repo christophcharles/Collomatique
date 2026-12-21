@@ -46,13 +46,20 @@ pub enum DialogOutput {
 }
 
 impl Dialog {
+    fn filename(&self) -> String {
+        self.path
+            .as_ref()
+            .and_then(|p| p.file_name())
+            .map(|n| n.to_string_lossy().into_owned())
+            .unwrap_or_default()
+    }
+
     fn generate_title(&self) -> String {
-        match &self.path {
-            Some(path) => format!(
-                "Paramètres de lecture — {}",
-                path.file_name().unwrap_or_default().to_string_lossy()
-            ),
-            None => String::from("Paramètres de lecture"),
+        let filename = self.filename();
+        if filename.is_empty() {
+            String::from("Paramètres de lecture")
+        } else {
+            format!("Paramètres de lecture : {filename}")
         }
     }
 }
@@ -93,6 +100,12 @@ impl SimpleComponent for Dialog {
                 add_top_bar = &adw::HeaderBar {
                     set_show_start_title_buttons: false,
                     set_show_end_title_buttons: false,
+                    #[wrap(Some)]
+                    set_title_widget = &adw::WindowTitle {
+                        set_title: "Paramètres de lecture",
+                        #[watch]
+                        set_subtitle: &model.filename(),
+                    },
                     pack_start = &gtk::Button {
                         set_label: "Annuler",
                         connect_clicked => DialogInput::Cancel,

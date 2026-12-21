@@ -138,6 +138,8 @@ impl SimpleComponent for Dialog {
                                 set_use_markup: false,
                                 set_activatable: false,
                                 set_title: "Couleur de zébrage",
+                                #[watch]
+                                set_visible: model.config.stripes_color_enabled,
                                 add_suffix = &gtk::ColorDialogButton {
                                     set_valign: gtk::Align::Center,
                                     #[watch]
