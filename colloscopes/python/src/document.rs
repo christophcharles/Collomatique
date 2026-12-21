@@ -1152,7 +1152,43 @@ impl Document {
             let mut inner = doc.data().get_inner_data().clone();
             let raw_config = match given {
                 Some((raw_config, orientations)) => {
-                    inner.params.export_orientations.slots = orientations.into_iter().collect();
+                    // Temporary Étape 3 bridge (removed in Étape 4 when Python
+                    // exposes `doc.display_config`): mirror palette, forced
+                    // orientations, and legacy `extra_colors` from the caller's
+                    // `ExportConfigData` onto the temporary `DisplayConfig` copy
+                    // so existing Python scripts and tests keep working.
+                    inner.display_config.palette =
+                        collomatique_state_colloscopes::display_config::DisplayPalette {
+                            background_color: raw_config.global.background_color,
+                            stripes_color_enabled: raw_config.global.stripes_color_enabled,
+                            stripes_color: raw_config.global.stripes_color,
+                            no_interrogation_color: raw_config
+                                .colloscope_config
+                                .no_interrogation_color,
+                            annotation_color_enabled: raw_config
+                                .colloscope_config
+                                .annotation_color_enabled,
+                            annotation_color: raw_config.colloscope_config.annotation_color,
+                            incompat_violation_color_enabled: raw_config
+                                .colloscope_config
+                                .incompat_violation_color_enabled,
+                            incompat_violation_color: raw_config
+                                .colloscope_config
+                                .incompat_violation_color,
+                        };
+                    inner.display_config.slot_orientations = orientations.into_iter().collect();
+                    inner.display_config.week_colors = inner
+                        .params
+                        .walk_weeks()
+                        .filter_map(|(_period_id, week_id, week)| {
+                            let annotation = week.annotation.as_ref()?;
+                            let &color = raw_config
+                                .colloscope_config
+                                .extra_colors
+                                .get(annotation.as_str())?;
+                            Some((week_id, color))
+                        })
+                        .collect();
                     raw_config
                 }
                 None => inner.export_config.clone(),
@@ -1160,7 +1196,7 @@ impl Document {
             (inner, raw_config)
         };
 
-        let xlsx_config = collomatique_xlsx::Config::from(&raw_config);
+        let xlsx_config = collomatique_xlsx::Config::from((&inner.display_config, &raw_config));
 
         // Released for the duration: building a workbook out of a whole
         // colloscope and writing it is long enough to be worth not blocking

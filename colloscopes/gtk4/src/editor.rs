@@ -860,6 +860,7 @@ impl EditorPanel {
         self.export_panel
             .sender()
             .send(export_panel::ExportPanelInput::Update(
+                self.data.get_data().get_inner_data().display_config.clone(),
                 self.data.get_data().get_inner_data().export_config.clone(),
                 self.file_name.path().cloned(),
                 annotations,

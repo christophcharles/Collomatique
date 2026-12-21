@@ -65,12 +65,18 @@ pub fn build(
         ));
     }
     for students in groups.values_mut() {
-        students.sort_by(|a, b| (&a.0, &a.1).cmp(&(&b.0, &b.1)));
+        students.sort_by(|a, b| {
+            crate::cmp_student_names(&a.0, &a.1, &b.0, &b.1, global.student_name_format)
+        });
     }
 
     // 4. Title row
     let header_fmt = formats::header(bg);
-    let mut col_headers: Vec<&str> = vec!["Groupe", "Nom", "Prénom"];
+    let mut col_headers: Vec<&str> = match global.student_name_format {
+        crate::StudentNameFormat::SurnameAndFirstname => vec!["Groupe", "Nom", "Prénom"],
+        crate::StudentNameFormat::SurnameOnly => vec!["Groupe", "Nom"],
+        crate::StudentNameFormat::FirstnameOnly => vec!["Groupe", "Prénom"],
+    };
     if show_emails {
         col_headers.push("Courriel");
     }
@@ -82,9 +88,9 @@ pub fn build(
 
     // 5. Header row
     for (col, name) in col_headers.iter().enumerate() {
-        let fmt = match col {
-            1 => formats::header_cell(2, 1, bg),
-            2 => formats::header_cell(1, 2, bg),
+        let fmt = match (global.student_name_format, col) {
+            (crate::StudentNameFormat::SurnameAndFirstname, 1) => formats::header_cell(2, 1, bg),
+            (crate::StudentNameFormat::SurnameAndFirstname, 2) => formats::header_cell(1, 2, bg),
             _ => formats::header(bg),
         };
         worksheet.write_with_format(1, col as u16, *name, &fmt)?;
@@ -150,12 +156,26 @@ pub fn build(
                 }
             }
 
-            // Cols 1+: surname, firstname, (email), (telephone)
-            let nom_fmt = formats::data_cell(top_b, bottom_b, 2, 1, row_bg);
-            let prenom_fmt = formats::data_cell(top_b, bottom_b, 1, 2, row_bg);
-            worksheet.write_with_format(current_row, 1, surname, &nom_fmt)?;
-            worksheet.write_with_format(current_row, 2, firstname, &prenom_fmt)?;
-            let mut c = 3u16;
+            // Cols 1+: student name column(s), (email), (telephone)
+            let mut c = match global.student_name_format {
+                crate::StudentNameFormat::SurnameAndFirstname => {
+                    let nom_fmt = formats::data_cell(top_b, bottom_b, 2, 1, row_bg);
+                    let prenom_fmt = formats::data_cell(top_b, bottom_b, 1, 2, row_bg);
+                    worksheet.write_with_format(current_row, 1, surname, &nom_fmt)?;
+                    worksheet.write_with_format(current_row, 2, firstname, &prenom_fmt)?;
+                    3u16
+                }
+                crate::StudentNameFormat::SurnameOnly => {
+                    let nom_fmt = formats::data_cell(top_b, bottom_b, 2, 2, row_bg);
+                    worksheet.write_with_format(current_row, 1, surname, &nom_fmt)?;
+                    2u16
+                }
+                crate::StudentNameFormat::FirstnameOnly => {
+                    let prenom_fmt = formats::data_cell(top_b, bottom_b, 2, 2, row_bg);
+                    worksheet.write_with_format(current_row, 1, firstname, &prenom_fmt)?;
+                    2u16
+                }
+            };
             if show_emails {
                 let data_fmt = formats::data_cell(top_b, bottom_b, 2, 2, row_bg);
                 if email.is_empty() {
@@ -179,9 +199,21 @@ pub fn build(
 
     // Column widths
     worksheet.set_column_width(0, 14)?;
-    worksheet.set_column_width(1, 16)?;
-    worksheet.set_column_width(2, 14)?;
-    let mut c = 3u16;
+    let mut c = match global.student_name_format {
+        crate::StudentNameFormat::SurnameAndFirstname => {
+            worksheet.set_column_width(1, 16)?;
+            worksheet.set_column_width(2, 14)?;
+            3u16
+        }
+        crate::StudentNameFormat::SurnameOnly => {
+            worksheet.set_column_width(1, 16)?;
+            2u16
+        }
+        crate::StudentNameFormat::FirstnameOnly => {
+            worksheet.set_column_width(1, 14)?;
+            2u16
+        }
+    };
     if show_emails {
         worksheet.set_column_width(c, 24)?;
         c += 1;
@@ -193,4 +225,259 @@ pub fn build(
     let _ = c;
 
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use std::collections::BTreeSet;
+
+    use collomatique_state_colloscopes::group_lists::{
+        GroupList, GroupListFilling, GroupListParameters, PrefilledGroup,
+    };
+    use collomatique_state_colloscopes::ids::{NewId, StudentId};
+    use collomatique_state_colloscopes::{Data, GroupListOp, Op, StudentOp};
+    use non_empty_string::NonEmptyString;
+
+    use crate::test_util::{apply, build_and_parse, make_student};
+
+    fn unwrap_student(id: Option<NewId>) -> StudentId {
+        match id {
+            Some(NewId::StudentId(id)) => id,
+            other => panic!("expected StudentId, got {other:?}"),
+        }
+    }
+
+    fn sample_data() -> Data {
+        let mut data = Data::new();
+        // Put 3 students in group 0 to test sorting + tie-breaking inside a group
+        let st_zola = unwrap_student(apply(
+            &mut data,
+            Op::Student(StudentOp::Add(make_student(
+                "Zola",
+                "Alice",
+                Some("zola@example.com"),
+                Some("0101"),
+            ))),
+        ));
+        let st_alpha = unwrap_student(apply(
+            &mut data,
+            Op::Student(StudentOp::Add(make_student(
+                "Alpha",
+                "Zoé",
+                Some("alpha@example.com"),
+                Some("0202"),
+            ))),
+        ));
+        let st_beta = unwrap_student(apply(
+            &mut data,
+            Op::Student(StudentOp::Add(make_student(
+                "Beta",
+                "Alice",
+                Some("beta@example.com"),
+                Some("0303"),
+            ))),
+        ));
+
+        let gl = GroupList::new(
+            GroupListParameters {
+                name: "Maths".into(),
+                group_names: vec![Some(NonEmptyString::new("Groupe 1".into()).unwrap())],
+                ..Default::default()
+            },
+            GroupListFilling::Prefilled {
+                groups: vec![PrefilledGroup {
+                    students: BTreeSet::from([st_zola, st_alpha, st_beta]),
+                }],
+            },
+        )
+        .unwrap();
+        apply(&mut data, Op::GroupList(GroupListOp::Add(gl)));
+        data
+    }
+
+    fn per_group_list_config(
+        data: &Data,
+        format: crate::StudentNameFormat,
+        show_emails: bool,
+        show_tel: bool,
+    ) -> crate::Config {
+        let inner = data.get_inner_data();
+        let mut ec = inner.export_config.clone();
+        ec.colloscope_enabled = false;
+        ec.all_groups_enabled = false;
+        ec.automatic_groups_enabled = false;
+        ec.prefilled_groups_enabled = false;
+        ec.per_group_list_enabled = true;
+        ec.per_group_list_config.show_emails = show_emails;
+        ec.per_group_list_config.show_tel = show_tel;
+        let mut cfg = crate::Config::from((&inner.display_config, &ec));
+        cfg.global.student_name_format = format;
+        cfg
+    }
+
+    #[test]
+    fn surname_and_firstname_with_and_without_email() {
+        let data = sample_data();
+
+        // With emails & tel
+        let cfg = per_group_list_config(
+            &data,
+            crate::StudentNameFormat::SurnameAndFirstname,
+            true,
+            true,
+        );
+        let wb = build_and_parse(data.get_inner_data(), &cfg);
+        let ws = wb.sheet("Maths");
+
+        assert!(ws.has_merge("A1:E1"));
+        assert_eq!(ws.value("A1"), Some("Maths"));
+        assert_eq!(ws.value("A2"), Some("Groupe"));
+        assert_eq!(ws.value("B2"), Some("Nom"));
+        assert_eq!(ws.value("C2"), Some("Prénom"));
+        assert_eq!(ws.value("D2"), Some("Courriel"));
+        assert_eq!(ws.value("E2"), Some("Téléphone"));
+
+        // Borders on header row
+        assert_eq!(ws.border("A2").left.as_deref(), Some("medium"));
+        assert_eq!(ws.border("A2").right.as_deref(), Some("medium"));
+        assert_eq!(ws.border("B2").left.as_deref(), Some("medium"));
+        assert_eq!(ws.border("B2").right.as_deref(), Some("thin"));
+        assert_eq!(ws.border("C2").left.as_deref(), Some("thin"));
+        assert_eq!(ws.border("C2").right.as_deref(), Some("medium"));
+        assert_eq!(ws.border("D2").left.as_deref(), Some("medium"));
+        assert_eq!(ws.border("D2").right.as_deref(), Some("medium"));
+
+        // Data sorted by (surname, firstname)
+        assert!(ws.has_merge("A3:A5"));
+        assert_eq!(ws.value("A3"), Some("Groupe 1"));
+        assert_eq!(ws.value("B3"), Some("Alpha"));
+        assert_eq!(ws.value("C3"), Some("Zoé"));
+        assert_eq!(ws.value("D3"), Some("alpha@example.com"));
+        assert_eq!(ws.value("E3"), Some("0202"));
+        assert_eq!(ws.value("B4"), Some("Beta"));
+        assert_eq!(ws.value("C4"), Some("Alice"));
+        assert_eq!(ws.value("B5"), Some("Zola"));
+        assert_eq!(ws.value("C5"), Some("Alice"));
+
+        assert_eq!(ws.border("B3").left.as_deref(), Some("medium"));
+        assert_eq!(ws.border("B3").right.as_deref(), Some("thin"));
+        assert_eq!(ws.border("C3").left.as_deref(), Some("thin"));
+        assert_eq!(ws.border("C3").right.as_deref(), Some("medium"));
+
+        // Widths: 14, 16, 14, 24, 14
+        assert!((ws.col_width(0).unwrap() - 14.0).abs() < 1.0);
+        assert!((ws.col_width(1).unwrap() - 16.0).abs() < 1.0);
+        assert!((ws.col_width(2).unwrap() - 14.0).abs() < 1.0);
+        assert!((ws.col_width(3).unwrap() - 24.0).abs() < 1.0);
+        assert!((ws.col_width(4).unwrap() - 14.0).abs() < 1.0);
+
+        // Without emails & tel -> merge shrinks to A1:C1
+        let cfg_no_email = per_group_list_config(
+            &data,
+            crate::StudentNameFormat::SurnameAndFirstname,
+            false,
+            false,
+        );
+        let wb2 = build_and_parse(data.get_inner_data(), &cfg_no_email);
+        let ws2 = wb2.sheet("Maths");
+        assert!(ws2.has_merge("A1:C1"));
+        assert_eq!(ws2.value("D2"), None);
+    }
+
+    #[test]
+    fn surname_only_with_and_without_email() {
+        let data = sample_data();
+
+        // With emails
+        let cfg = per_group_list_config(&data, crate::StudentNameFormat::SurnameOnly, true, false);
+        let wb = build_and_parse(data.get_inner_data(), &cfg);
+        let ws = wb.sheet("Maths");
+
+        assert!(ws.has_merge("A1:C1"));
+        assert_eq!(ws.value("A2"), Some("Groupe"));
+        assert_eq!(ws.value("B2"), Some("Nom"));
+        assert_eq!(ws.value("C2"), Some("Courriel"));
+        assert_eq!(ws.value("D2"), None);
+
+        // No residual thin border on col 1 (Nom) or col 2 (Courriel)
+        assert_eq!(ws.border("B2").left.as_deref(), Some("medium"));
+        assert_eq!(ws.border("B2").right.as_deref(), Some("medium"));
+        assert_eq!(ws.border("C2").left.as_deref(), Some("medium"));
+        assert_eq!(ws.border("C2").right.as_deref(), Some("medium"));
+
+        // Data sorted by (surname, firstname)
+        assert_eq!(ws.value("B3"), Some("Alpha"));
+        assert_eq!(ws.value("C3"), Some("alpha@example.com"));
+        assert_eq!(ws.value("B4"), Some("Beta"));
+        assert_eq!(ws.value("C4"), Some("beta@example.com"));
+        assert_eq!(ws.value("B5"), Some("Zola"));
+        assert_eq!(ws.value("C5"), Some("zola@example.com"));
+
+        assert_eq!(ws.border("B3").left.as_deref(), Some("medium"));
+        assert_eq!(ws.border("B3").right.as_deref(), Some("medium"));
+        assert_eq!(ws.border("C3").left.as_deref(), Some("medium"));
+        assert_eq!(ws.border("C3").right.as_deref(), Some("medium"));
+
+        // Widths: 14, 16, 24
+        assert!((ws.col_width(0).unwrap() - 14.0).abs() < 1.0);
+        assert!((ws.col_width(1).unwrap() - 16.0).abs() < 1.0);
+        assert!((ws.col_width(2).unwrap() - 24.0).abs() < 1.0);
+
+        // Without emails -> merge shrinks to A1:B1
+        let cfg_no_email =
+            per_group_list_config(&data, crate::StudentNameFormat::SurnameOnly, false, false);
+        let wb2 = build_and_parse(data.get_inner_data(), &cfg_no_email);
+        let ws2 = wb2.sheet("Maths");
+        assert!(ws2.has_merge("A1:B1"));
+        assert_eq!(ws2.value("C2"), None);
+    }
+
+    #[test]
+    fn firstname_only_with_and_without_email() {
+        let data = sample_data();
+
+        // With emails
+        let cfg =
+            per_group_list_config(&data, crate::StudentNameFormat::FirstnameOnly, true, false);
+        let wb = build_and_parse(data.get_inner_data(), &cfg);
+        let ws = wb.sheet("Maths");
+
+        assert!(ws.has_merge("A1:C1"));
+        assert_eq!(ws.value("A2"), Some("Groupe"));
+        assert_eq!(ws.value("B2"), Some("Prénom"));
+        assert_eq!(ws.value("C2"), Some("Courriel"));
+        assert_eq!(ws.value("D2"), None);
+
+        // No residual thin border on col 1 or col 2
+        assert_eq!(ws.border("B2").left.as_deref(), Some("medium"));
+        assert_eq!(ws.border("B2").right.as_deref(), Some("medium"));
+        assert_eq!(ws.border("C2").left.as_deref(), Some("medium"));
+        assert_eq!(ws.border("C2").right.as_deref(), Some("medium"));
+
+        // Data sorted by (firstname, surname): ("Alice", "Beta"), ("Alice", "Zola"), ("Zoé", "Alpha")
+        assert_eq!(ws.value("B3"), Some("Alice"));
+        assert_eq!(ws.value("C3"), Some("beta@example.com"));
+        assert_eq!(ws.value("B4"), Some("Alice"));
+        assert_eq!(ws.value("C4"), Some("zola@example.com"));
+        assert_eq!(ws.value("B5"), Some("Zoé"));
+        assert_eq!(ws.value("C5"), Some("alpha@example.com"));
+
+        assert_eq!(ws.border("B3").left.as_deref(), Some("medium"));
+        assert_eq!(ws.border("B3").right.as_deref(), Some("medium"));
+        assert_eq!(ws.border("C3").left.as_deref(), Some("medium"));
+        assert_eq!(ws.border("C3").right.as_deref(), Some("medium"));
+
+        // Widths: 14, 14, 24
+        assert!((ws.col_width(0).unwrap() - 14.0).abs() < 1.0);
+        assert!((ws.col_width(1).unwrap() - 14.0).abs() < 1.0);
+        assert!((ws.col_width(2).unwrap() - 24.0).abs() < 1.0);
+
+        // Without emails -> merge shrinks to A1:B1
+        let cfg_no_email =
+            per_group_list_config(&data, crate::StudentNameFormat::FirstnameOnly, false, false);
+        let wb2 = build_and_parse(data.get_inner_data(), &cfg_no_email);
+        let ws2 = wb2.sheet("Maths");
+        assert!(ws2.has_merge("A1:B1"));
+        assert_eq!(ws2.value("C2"), None);
+    }
 }

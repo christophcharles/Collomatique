@@ -10,11 +10,12 @@ use relm4::{adw, gtk};
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::PathBuf;
 
-use collomatique_state_colloscopes::export_config;
+use collomatique_state_colloscopes::{display_config, export_config};
 
 use crate::tools;
 
 pub struct ExportPanel {
+    display_config: display_config::DisplayConfig,
     export_config: export_config::ExportConfig,
     file_name: Option<PathBuf>,
     annotations: BTreeSet<String>,
@@ -33,6 +34,7 @@ pub struct ExportPanel {
 #[derive(Debug)]
 pub enum ExportPanelInput {
     Update(
+        display_config::DisplayConfig,
         export_config::ExportConfig,
         Option<PathBuf>,
         BTreeSet<String>,
@@ -705,6 +707,7 @@ impl Component for ExportPanel {
             });
 
         let model = ExportPanel {
+            display_config: display_config::DisplayConfig::default(),
             export_config: export_config::ExportConfig::default(),
             file_name: None,
             annotations: BTreeSet::new(),
@@ -727,6 +730,7 @@ impl Component for ExportPanel {
     fn update(&mut self, message: Self::Input, sender: ComponentSender<Self>, root: &Self::Root) {
         match message {
             ExportPanelInput::Update(
+                display_config,
                 config,
                 file_name,
                 annotations,
@@ -735,6 +739,7 @@ impl Component for ExportPanel {
                 slots,
                 export_orientations,
             ) => {
+                self.display_config = display_config;
                 self.export_config = config;
                 self.file_name = file_name;
                 self.annotations = annotations;
@@ -987,7 +992,8 @@ impl Component for ExportPanel {
         match message {
             ExportPanelCommandOutput::FileNotChosen => {}
             ExportPanelCommandOutput::FileChosen(path) => {
-                let xlsx_config = collomatique_xlsx::Config::from(&self.export_config);
+                let xlsx_config =
+                    collomatique_xlsx::Config::from((&self.display_config, &self.export_config));
                 sender
                     .output(ExportPanelOutput::ExportColloscopeAs(path, xlsx_config))
                     .unwrap();

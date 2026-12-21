@@ -3,8 +3,9 @@ mod config_conversion;
 mod formats;
 mod per_group_list_sheet;
 mod per_student_groups_sheet;
+#[cfg(test)]
+mod test_util;
 
-use std::collections::BTreeMap;
 use std::path::Path;
 
 use collomatique_state_colloscopes::InnerData;
@@ -17,17 +18,35 @@ const PAPER_SIZE_A4: u8 = 9;
 /// Group sheets with at least this many group lists switch to landscape
 const AUTO_LANDSCAPE_GROUP_LIST_THRESHOLD: usize = 4;
 
-#[derive(Debug)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum PageOrientation {
     Portrait,
     Landscape,
 }
 
-#[derive(Debug, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Color {
     red: u8,
     green: u8,
     blue: u8,
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum TeacherNameFormat {
+    #[default]
+    SurnameOnly,
+    FirstnameOnly,
+    SurnameFirstname,
+    FirstnameSurname,
+    InitialSurname,
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum StudentNameFormat {
+    #[default]
+    SurnameAndFirstname,
+    SurnameOnly,
+    FirstnameOnly,
 }
 
 impl Color {
@@ -65,6 +84,8 @@ impl From<XlsxError> for Error {
 pub struct GlobalConfig {
     pub background_color: Color,
     pub stripes_color: Option<Color>,
+    pub teacher_name_format: TeacherNameFormat,
+    pub student_name_format: StudentNameFormat,
 }
 
 #[derive(Debug)]
@@ -74,12 +95,12 @@ pub struct ColloscopeConfig {
     pub teacher_email: Option<String>,
     pub teacher_tel: Option<String>,
     pub orientation: PageOrientation,
+    pub display_periods: bool,
     pub display_week_dates: bool,
     pub display_annotations: bool,
     pub no_interrogation_color: Color,
     pub annotation_color: Option<Color>,
     pub incompat_violation_color: Option<Color>,
-    pub extra_colors: BTreeMap<String, Color>,
 }
 
 #[derive(Debug)]
@@ -130,7 +151,22 @@ fn apply_orientation(ws: &mut rust_xlsxwriter::Worksheet, orientation: &PageOrie
     };
 }
 
-pub fn write_xlsx(data: &InnerData, path: &Path, config: &Config) -> Result<(), Error> {
+pub(crate) fn cmp_student_names(
+    a_surname: &str,
+    a_firstname: &str,
+    b_surname: &str,
+    b_firstname: &str,
+    format: StudentNameFormat,
+) -> std::cmp::Ordering {
+    match format {
+        StudentNameFormat::SurnameAndFirstname | StudentNameFormat::SurnameOnly => {
+            (a_surname, a_firstname).cmp(&(b_surname, b_firstname))
+        }
+        StudentNameFormat::FirstnameOnly => (a_firstname, a_surname).cmp(&(b_firstname, b_surname)),
+    }
+}
+
+pub(crate) fn build_workbook(data: &InnerData, config: &Config) -> Result<Workbook, Error> {
     let mut workbook = Workbook::new();
 
     if let Some(colloscope_config) = &config.colloscope {
@@ -267,6 +303,11 @@ pub fn write_xlsx(data: &InnerData, path: &Path, config: &Config) -> Result<(), 
         }
     }
 
+    Ok(workbook)
+}
+
+pub fn write_xlsx(data: &InnerData, path: &Path, config: &Config) -> Result<(), Error> {
+    let mut workbook = build_workbook(data, config)?;
     workbook.save(path)?;
     Ok(())
 }
