@@ -1,4 +1,4 @@
-use gtk::prelude::{BoxExt, ButtonExt, GtkWindowExt, OrientableExt, WidgetExt};
+use gtk::prelude::{BoxExt, ButtonExt, GtkWindowExt, OrientableExt, ToggleButtonExt, WidgetExt};
 use relm4::prelude::FactoryVecDeque;
 use relm4::{
     Component, ComponentController, ComponentParts, ComponentSender, Controller, RelmWidgetExt,
@@ -61,7 +61,9 @@ pub enum ColloscopeInput {
     Update(
         collomatique_state_colloscopes::colloscope_params::Parameters,
         collomatique_state_colloscopes::colloscopes::Colloscope,
+        collomatique_state_colloscopes::export_config::ExportConfig,
     ),
+    ToggleFreezeHeaders(bool),
 
     EditGroupList(collomatique_state_colloscopes::GroupListId),
     GroupListAccepted(std::collections::BTreeMap<collomatique_state_colloscopes::StudentId, u32>),
@@ -270,6 +272,8 @@ struct SolveInstance {
 pub struct Colloscope {
     params: collomatique_state_colloscopes::colloscope_params::Parameters,
     colloscope: collomatique_state_colloscopes::colloscopes::Colloscope,
+    export_config: collomatique_state_colloscopes::export_config::ExportConfig,
+    freeze_headers: bool,
 
     group_list_entries: FactoryVecDeque<group_lists_display::Entry>,
     group_list_dialog: Controller<group_list_dialog::Dialog>,
@@ -550,6 +554,27 @@ impl Component for Colloscope {
                         set_tooltip_text: Some(model.erase_colloscope_tooltip()),
                         connect_clicked => ColloscopeInput::EraseColloscopeClicked,
                     },
+                    gtk::ToggleButton {
+                        set_active: true,
+                        add_css_class: "flat",
+                        add_css_class: "circular",
+                        set_valign: gtk::Align::Center,
+                        #[watch]
+                        set_icon_name: if model.freeze_headers {
+                            "changes-prevent-symbolic"
+                        } else {
+                            "changes-allow-symbolic"
+                        },
+                        #[watch]
+                        set_tooltip_text: Some(if model.freeze_headers {
+                            "Volets figés : cliquer pour déverrouiller les en-têtes et les colonnes de gauche"
+                        } else {
+                            "Volets libres : cliquer pour figer les en-têtes et les colonnes de gauche"
+                        }),
+                        connect_toggled[sender] => move |btn| {
+                            sender.input(ColloscopeInput::ToggleFreezeHeaders(btn.is_active()));
+                        },
+                    },
                     gtk::Box {
                         set_hexpand: true,
                         set_orientation: gtk::Orientation::Horizontal,
@@ -815,6 +840,8 @@ impl Component for Colloscope {
         let model = Colloscope {
             params: collomatique_state_colloscopes::colloscope_params::Parameters::default(),
             colloscope: collomatique_state_colloscopes::colloscopes::Colloscope::default(),
+            export_config: collomatique_state_colloscopes::export_config::ExportConfig::default(),
+            freeze_headers: true,
             group_list_entries,
             group_list_dialog,
             edited_group_list: None,
@@ -844,7 +871,11 @@ impl Component for Colloscope {
 
     fn update(&mut self, message: Self::Input, sender: ComponentSender<Self>, _root: &Self::Root) {
         match message {
-            ColloscopeInput::Update(params, colloscope) => {
+            ColloscopeInput::Update(params, colloscope, export_config) => {
+                let model_data_changed = params != self.params
+                    || colloscope != self.colloscope
+                    || self.last_update.is_none();
+
                 // An unkilled in-flight reconstruction was launched from the
                 // current `params`/`colloscope`, so comparing before overwriting
                 // tells us whether it just went stale. If it did, kill it now
@@ -857,27 +888,39 @@ impl Component for Colloscope {
 
                 self.params = params;
                 self.colloscope = colloscope;
-                self.last_update = Some(std::time::Instant::now());
+                self.export_config = export_config;
 
-                // The redundancy of an import depends on the document: re-judge it on every
-                // change, for each window holding a cached incumbent. (With no incumbent the
-                // flag is already `false` — `Run` reset it, or the last push said so.)
-                for instance in self.solves.values() {
-                    if instance.incumbent.is_some() {
-                        Self::push_import_redundancy(instance, &self.colloscope);
+                if model_data_changed {
+                    self.last_update = Some(std::time::Instant::now());
+
+                    // The redundancy of an import depends on the document: re-judge it on every
+                    // change, for each window holding a cached incumbent. (With no incumbent the
+                    // flag is already `false` — `Run` reset it, or the last push said so.)
+                    for instance in self.solves.values() {
+                        if instance.incumbent.is_some() {
+                            Self::push_import_redundancy(instance, &self.colloscope);
+                        }
                     }
+
+                    // (Re)arm the debounce so the UI shows "En attente des données...".
+                    // The debounce timer, when it fires, drives the choke point; we do
+                    // not call it directly here.
+                    if !self.inflight_cmd.debouncing {
+                        self.launch_debounce(sender.clone());
+                    }
+
+                    self.update_group_list_entries();
+                    self.notify_children(&sender);
                 }
 
-                // (Re)arm the debounce so the UI shows "En attente des données...".
-                // The debounce timer, when it fires, drives the choke point; we do
-                // not call it directly here.
-                if !self.inflight_cmd.debouncing {
-                    self.launch_debounce(sender.clone());
-                }
-
-                self.update_group_list_entries();
                 self.update_colloscope_display();
-                self.notify_children(&sender);
+            }
+            ColloscopeInput::ToggleFreezeHeaders(frozen) => {
+                self.freeze_headers = frozen;
+                self.colloscope_display
+                    .sender()
+                    .send(colloscope_display::DisplayInput::SetFrozen(frozen))
+                    .unwrap();
             }
             ColloscopeInput::EditGroupList(group_list_id) => {
                 self.edited_group_list = Some(group_list_id);
@@ -1604,6 +1647,7 @@ impl Colloscope {
             .send(colloscope_display::DisplayInput::Update(
                 self.params.clone(),
                 self.colloscope.clone(),
+                self.export_config.clone(),
             ))
             .unwrap();
     }

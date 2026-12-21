@@ -844,6 +844,7 @@ impl EditorPanel {
             .send(colloscope::ColloscopeInput::Update(
                 self.data.get_data().get_inner_data().params.clone(),
                 self.data.get_data().get_inner_data().colloscope.clone(),
+                self.data.get_data().get_inner_data().export_config.clone(),
             ))
             .unwrap();
         let annotations: BTreeSet<String> = self
