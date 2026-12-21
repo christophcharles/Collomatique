@@ -1,5 +1,5 @@
 use gtk::prelude::{BoxExt, OrientableExt, WidgetExt};
-use relm4::{ComponentParts, ComponentSender, RelmWidgetExt, SimpleComponent, gtk};
+use relm4::{ComponentParts, ComponentSender, SimpleComponent, gtk};
 
 use collomatique_strategies::{FindClosestProgressData, FuzzyProgressData};
 
@@ -31,19 +31,19 @@ impl SimpleComponent for FuzzyPanel {
         #[root]
         gtk::Box {
             set_orientation: gtk::Orientation::Vertical,
-            set_margin_all: 5,
             set_hexpand: true,
             set_vexpand: true,
             set_halign: gtk::Align::Start,
             set_valign: gtk::Align::Center,
-            set_spacing: 5,
+            set_spacing: 8,
             #[watch]
             set_visible: model.visible,
             gtk::Box {
                 set_orientation: gtk::Orientation::Horizontal,
+                set_spacing: 6,
                 gtk::Label {
-                    set_label: "Étape : ",
-                    set_attributes: Some(&gtk::pango::AttrList::from_string("weight bold").unwrap()),
+                    set_label: "Étape :",
+                    add_css_class: "heading",
                 },
                 gtk::Label {
                     #[watch]
@@ -52,33 +52,39 @@ impl SimpleComponent for FuzzyPanel {
             },
             gtk::Box {
                 set_orientation: gtk::Orientation::Horizontal,
+                set_spacing: 6,
                 gtk::Label {
-                    set_label: "Variables perturbées : ",
-                    set_attributes: Some(&gtk::pango::AttrList::from_string("weight bold").unwrap()),
+                    set_label: "Variables perturbées :",
+                    add_css_class: "heading",
                 },
                 gtk::Label {
+                    add_css_class: "numeric",
                     #[watch]
                     set_label: &model.perturbed_count(),
                 },
             },
             gtk::Box {
                 set_orientation: gtk::Orientation::Horizontal,
+                set_spacing: 6,
                 gtk::Label {
-                    set_label: "Distance L1 : ",
-                    set_attributes: Some(&gtk::pango::AttrList::from_string("weight bold").unwrap()),
+                    set_label: "Distance L1 :",
+                    add_css_class: "heading",
                 },
                 gtk::Label {
+                    add_css_class: "numeric",
                     #[watch]
                     set_label: &model.l1_distance(),
                 },
             },
             gtk::Box {
                 set_orientation: gtk::Orientation::Horizontal,
+                set_spacing: 6,
                 gtk::Label {
-                    set_label: "Objectif obtenu : ",
-                    set_attributes: Some(&gtk::pango::AttrList::from_string("weight bold").unwrap()),
+                    set_label: "Objectif obtenu :",
+                    add_css_class: "heading",
                 },
                 gtk::Label {
+                    add_css_class: "numeric",
                     #[watch]
                     set_label: &model.cost(),
                 },
