@@ -5,7 +5,9 @@ use relm4::gtk;
 use collomatique_state_colloscopes::colloscope_params::Parameters;
 use collomatique_state_colloscopes::colloscopes::Colloscope;
 use collomatique_state_colloscopes::export_config::{self, ExportConfig};
-use collomatique_state_colloscopes::{IncompatViolation, PeriodId, SlotId, SubjectId, WeekId};
+use collomatique_state_colloscopes::{
+    IncompatViolation, PeriodId, SlotId, SubjectId, TextOrientation, WeekId,
+};
 
 /// sRGB color in 0..=255.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -366,6 +368,7 @@ pub(crate) struct SlotRowModel {
     pub is_subject_last: bool,
     pub teacher_name: String,
     pub slot_time: String,
+    pub orientation: TextOrientation,
     pub row_bg: Rgb,
     pub cells: Vec<GridCell>,
 }
@@ -564,6 +567,7 @@ impl GridModel {
                     .desc;
                 let teacher_name = format!("{} {}", teacher_desc.firstname, teacher_desc.surname);
                 let slot_time = slot.start_time.capitalize();
+                let orientation = params.export_orientations.resolved(*slot_id, subject);
 
                 let mut cells = Vec::with_capacity(weeks.len());
                 for week in &weeks {
@@ -641,6 +645,7 @@ impl GridModel {
                     is_subject_last: slot_idx + 1 == row_count,
                     teacher_name,
                     slot_time,
+                    orientation,
                     row_bg,
                     cells,
                 });
@@ -1006,6 +1011,245 @@ mod tests {
         assert_ne!(
             Rgb::new(255, 255, 255).contrasting_text(),
             Rgb::new(20, 20, 30).contrasting_text()
+        );
+    }
+
+    #[test]
+    fn slot_orientation_uses_subject_default_and_respects_overrides() {
+        use collomatique_state_colloscopes::slots::Slot;
+        use collomatique_state_colloscopes::subjects::{
+            SubjectInterrogationParameters, SubjectPeriodicity,
+        };
+        use collomatique_state_colloscopes::teachers::Teacher;
+        use collomatique_state_colloscopes::{
+            ExportConfigOp, NonEmptyRangeInclusive, SlotOp, TeacherOp,
+        };
+        use collomatique_time::{NonZeroMinutes, SlotStart, Weekday, WholeMinuteTime};
+
+        let mut state = AppState::<Data, String>::new(Data::default());
+
+        let single_subject = Subject {
+            parameters: SubjectParameters {
+                name: "Maths".into(),
+                interrogation_parameters: Some(SubjectInterrogationParameters {
+                    students_per_group: NonEmptyRangeInclusive::new(
+                        NonZeroU32::new(2).unwrap()..=NonZeroU32::new(3).unwrap(),
+                    )
+                    .unwrap(),
+                    groups_per_interrogation: NonEmptyRangeInclusive::new(
+                        NonZeroU32::new(1).unwrap()..=NonZeroU32::new(1).unwrap(),
+                    )
+                    .unwrap(),
+                    duration: NonZeroMinutes::new(60).unwrap(),
+                    take_duration_into_account: true,
+                    periodicity: SubjectPeriodicity::OnceForEveryBlockOfWeeks {
+                        weeks_per_block: NonZeroU32::new(1).unwrap(),
+                        minimum_week_separation: NonZeroU32::new(1).unwrap(),
+                    },
+                }),
+            },
+            ..Default::default()
+        };
+        let single_subject_id = match state
+            .apply(
+                Op::Subject(SubjectOp::AddAfter(None, single_subject)),
+                make_desc(),
+            )
+            .unwrap()
+        {
+            Some(NewId::SubjectId(id)) => id,
+            other => panic!("expected SubjectId, got {other:?}"),
+        };
+
+        let multi_subject = Subject {
+            parameters: SubjectParameters {
+                name: "Physique".into(),
+                interrogation_parameters: Some(SubjectInterrogationParameters {
+                    students_per_group: NonEmptyRangeInclusive::new(
+                        NonZeroU32::new(2).unwrap()..=NonZeroU32::new(3).unwrap(),
+                    )
+                    .unwrap(),
+                    groups_per_interrogation: NonEmptyRangeInclusive::new(
+                        NonZeroU32::new(1).unwrap()..=NonZeroU32::new(3).unwrap(),
+                    )
+                    .unwrap(),
+                    duration: NonZeroMinutes::new(60).unwrap(),
+                    take_duration_into_account: true,
+                    periodicity: SubjectPeriodicity::OnceForEveryBlockOfWeeks {
+                        weeks_per_block: NonZeroU32::new(1).unwrap(),
+                        minimum_week_separation: NonZeroU32::new(1).unwrap(),
+                    },
+                }),
+            },
+            ..Default::default()
+        };
+        let multi_subject_id = match state
+            .apply(
+                Op::Subject(SubjectOp::AddAfter(Some(single_subject_id), multi_subject)),
+                make_desc(),
+            )
+            .unwrap()
+        {
+            Some(NewId::SubjectId(id)) => id,
+            other => panic!("expected SubjectId, got {other:?}"),
+        };
+
+        let teacher = Teacher {
+            desc: PersonWithContact {
+                firstname: "Alice".into(),
+                surname: "Martin".into(),
+                ..Default::default()
+            },
+            subjects: BTreeSet::from([single_subject_id, multi_subject_id]),
+        };
+        let teacher_id = match state
+            .apply(Op::Teacher(TeacherOp::Add(teacher)), make_desc())
+            .unwrap()
+        {
+            Some(NewId::TeacherId(id)) => id,
+            other => panic!("expected TeacherId, got {other:?}"),
+        };
+
+        let make_start = |hour: u32| SlotStart {
+            weekday: Weekday(chrono::Weekday::Mon),
+            start_time: WholeMinuteTime::new(chrono::NaiveTime::from_hms_opt(hour, 0, 0).unwrap())
+                .unwrap(),
+        };
+
+        let single_default_slot = match state
+            .apply(
+                Op::Slot(SlotOp::AddAfter(
+                    None,
+                    Slot {
+                        subject_id: single_subject_id,
+                        teacher_id,
+                        start_time: make_start(14),
+                        extra_info: String::new(),
+                        week_pattern: None,
+                        cost: 0,
+                    },
+                )),
+                make_desc(),
+            )
+            .unwrap()
+        {
+            Some(NewId::SlotId(id)) => id,
+            other => panic!("expected SlotId, got {other:?}"),
+        };
+
+        let single_overridden_slot = match state
+            .apply(
+                Op::Slot(SlotOp::AddAfter(
+                    Some(single_default_slot),
+                    Slot {
+                        subject_id: single_subject_id,
+                        teacher_id,
+                        start_time: make_start(15),
+                        extra_info: String::new(),
+                        week_pattern: None,
+                        cost: 0,
+                    },
+                )),
+                make_desc(),
+            )
+            .unwrap()
+        {
+            Some(NewId::SlotId(id)) => id,
+            other => panic!("expected SlotId, got {other:?}"),
+        };
+
+        let multi_default_slot = match state
+            .apply(
+                Op::Slot(SlotOp::AddAfter(
+                    None,
+                    Slot {
+                        subject_id: multi_subject_id,
+                        teacher_id,
+                        start_time: make_start(16),
+                        extra_info: String::new(),
+                        week_pattern: None,
+                        cost: 0,
+                    },
+                )),
+                make_desc(),
+            )
+            .unwrap()
+        {
+            Some(NewId::SlotId(id)) => id,
+            other => panic!("expected SlotId, got {other:?}"),
+        };
+
+        let multi_overridden_slot = match state
+            .apply(
+                Op::Slot(SlotOp::AddAfter(
+                    Some(multi_default_slot),
+                    Slot {
+                        subject_id: multi_subject_id,
+                        teacher_id,
+                        start_time: make_start(17),
+                        extra_info: String::new(),
+                        week_pattern: None,
+                        cost: 0,
+                    },
+                )),
+                make_desc(),
+            )
+            .unwrap()
+        {
+            Some(NewId::SlotId(id)) => id,
+            other => panic!("expected SlotId, got {other:?}"),
+        };
+
+        state
+            .apply(
+                Op::ExportConfig(ExportConfigOp::SetSlotOrientation(
+                    single_overridden_slot,
+                    Some(TextOrientation::Vertical),
+                )),
+                make_desc(),
+            )
+            .unwrap();
+        state
+            .apply(
+                Op::ExportConfig(ExportConfigOp::SetSlotOrientation(
+                    multi_overridden_slot,
+                    Some(TextOrientation::Horizontal),
+                )),
+                make_desc(),
+            )
+            .unwrap();
+
+        let inner = state.get_data().get_inner_data();
+        let model =
+            GridModel::from_document(&inner.params, &inner.colloscope, &ExportConfig::default());
+
+        let orientation_of = |slot_id: SlotId| {
+            model
+                .rows
+                .iter()
+                .find(|r| r.slot_id == slot_id)
+                .expect("slot row should exist")
+                .orientation
+        };
+
+        // Defaults: Horizontal for max=1, Vertical for max>1
+        assert_eq!(
+            orientation_of(single_default_slot),
+            TextOrientation::Horizontal
+        );
+        assert_eq!(
+            orientation_of(multi_default_slot),
+            TextOrientation::Vertical
+        );
+
+        // Explicit overrides win over defaults
+        assert_eq!(
+            orientation_of(single_overridden_slot),
+            TextOrientation::Vertical
+        );
+        assert_eq!(
+            orientation_of(multi_overridden_slot),
+            TextOrientation::Horizontal
         );
     }
 }

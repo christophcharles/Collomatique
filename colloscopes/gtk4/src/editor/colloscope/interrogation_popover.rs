@@ -1,7 +1,11 @@
+use std::cell::Cell;
 use std::collections::BTreeSet;
+use std::rc::Rc;
 
 use gtk::pango;
-use gtk::prelude::{AdjustmentExt, BoxExt, CheckButtonExt, OrientableExt, PopoverExt, WidgetExt};
+use gtk::prelude::{
+    AdjustmentExt, BoxExt, CheckButtonExt, ObjectExt, OrientableExt, PopoverExt, WidgetExt,
+};
 use relm4::gtk;
 use relm4::prelude::{DynamicIndex, FactoryComponent, FactoryVecDeque};
 use relm4::{Component, ComponentParts, ComponentSender, FactorySender};
@@ -68,6 +72,7 @@ pub struct Popover {
     pending_popup: Option<gtk::gdk::Rectangle>,
     pending_popdown: bool,
     reset_scroll: bool,
+    suppress_closed: Rc<Cell<bool>>,
 }
 
 #[relm4::component(pub)]
@@ -80,12 +85,9 @@ impl Component for Popover {
     view! {
         #[root]
         root_popover = gtk::Popover {
-            set_autohide: true,
+            set_autohide: false,
             set_has_arrow: true,
             set_width_request: 280,
-            connect_closed[sender] => move |_| {
-                sender.input(PopoverInput::Closed);
-            },
 
             gtk::Box {
                 set_orientation: gtk::Orientation::Vertical,
@@ -242,16 +244,43 @@ impl Component for Popover {
             pending_popup: None,
             pending_popdown: false,
             reset_scroll: false,
+            suppress_closed: Rc::new(Cell::new(false)),
         };
 
         let pinned_entries_widget = model.pinned_entries.widget();
         let other_entries_widget = model.other_entries.widget();
         let widgets = view_output!();
 
+        {
+            let input_sender = sender.input_sender().clone();
+            let suppress_closed = Rc::clone(&model.suppress_closed);
+            widgets.root_popover.connect_closed(move |_| {
+                if !suppress_closed.get() {
+                    input_sender.emit(PopoverInput::Closed);
+                }
+            });
+        }
+
+        let key_controller = gtk::EventControllerKey::new();
+        {
+            let popover_weak = widgets.root_popover.downgrade();
+            key_controller.connect_key_pressed(move |_, key, _, _| {
+                if key == gtk::gdk::Key::Escape {
+                    if let Some(popover) = popover_weak.upgrade() {
+                        popover.popdown();
+                    }
+                    gtk::glib::Propagation::Stop
+                } else {
+                    gtk::glib::Propagation::Proceed
+                }
+            });
+        }
+        widgets.root_popover.add_controller(key_controller);
+
         ComponentParts { model, widgets }
     }
 
-    fn update(&mut self, msg: Self::Input, sender: ComponentSender<Self>, _root: &Self::Root) {
+    fn update(&mut self, msg: Self::Input, sender: ComponentSender<Self>, root: &Self::Root) {
         self.pending_popup = None;
         self.pending_popdown = false;
         self.reset_scroll = false;
@@ -307,7 +336,7 @@ impl Component for Popover {
                 }
             }
             PopoverInput::Closed => {
-                if self.open_cell.take().is_some() {
+                if !root.is_visible() && self.open_cell.take().is_some() {
                     sender.output(PopoverOutput::Closed).unwrap();
                 }
             }
@@ -342,7 +371,9 @@ impl Component for Popover {
             widgets.root_popover.set_pointing_to(Some(&rect));
             widgets.root_popover.popup();
         } else if self.pending_popdown {
+            self.suppress_closed.set(true);
             widgets.root_popover.popdown();
+            self.suppress_closed.set(false);
         }
     }
 }

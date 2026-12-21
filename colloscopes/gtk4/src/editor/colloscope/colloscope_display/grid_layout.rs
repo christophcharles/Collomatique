@@ -1,5 +1,7 @@
 use std::ops::Range;
 
+use collomatique_state_colloscopes::TextOrientation;
+
 use super::grid_model::GridModel;
 
 pub(crate) const PERIOD_HEADER_HEIGHT: f64 = 26.0;
@@ -7,6 +9,7 @@ pub(crate) const DATE_HEADER_HEIGHT: f64 = 21.0;
 pub(crate) const WEEK_NUM_HEADER_HEIGHT: f64 = 25.0;
 pub(crate) const ANNOTATION_HEADER_HEIGHT: f64 = 22.0;
 pub(crate) const ROW_HEIGHT: f64 = 32.0;
+pub(crate) const MAX_VERTICAL_ROW_HEIGHT: f64 = 112.0;
 pub(crate) const SUBJECT_GAP: f64 = 6.0;
 /// Width of the double-line period separator gap between adjacent periods.
 pub(crate) const PERIOD_SEP_WIDTH: f64 = 3.0;
@@ -17,19 +20,29 @@ pub(crate) const MIN_TEACHER_COL_W: f64 = 110.0;
 pub(crate) const MAX_TEACHER_COL_W: f64 = 200.0;
 pub(crate) const MIN_TIME_COL_W: f64 = 96.0;
 pub(crate) const MAX_TIME_COL_W: f64 = 155.0;
-pub(crate) const MIN_WEEK_COL_W: f64 = 56.0;
+pub(crate) const MIN_WEEK_COL_W: f64 = 46.0;
 pub(crate) const MAX_WEEK_COL_W: f64 = 128.0;
+
+pub(crate) const USER_MIN_FIXED_COL_W: f64 = 48.0;
+pub(crate) const USER_MAX_FIXED_COL_W: f64 = 380.0;
+pub(crate) const USER_MIN_WEEK_COL_W: f64 = 36.0;
+pub(crate) const USER_MAX_WEEK_COL_W: f64 = 200.0;
+pub(crate) const RESIZE_HANDLE_HALF_W: f64 = 5.0;
 
 pub(crate) const CELL_H_PADDING: f64 = 10.0;
 pub(crate) const WEEK_CELL_H_PADDING: f64 = 8.0;
+pub(crate) const WEEK_CELL_V_PADDING: f64 = 6.0;
 
 /// Measured text width hints provided by the widget (or tests).
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone)]
 pub(crate) struct ColumnWidthHints {
     pub max_subject_text_w: f64,
     pub max_teacher_text_w: f64,
     pub max_time_text_w: f64,
     pub max_week_cell_text_w: f64,
+    /// For each row index: for `Vertical` rows, the max unrotated horizontal
+    /// pixel width of cell texts in that row; for `Horizontal` rows, `0.0`.
+    pub row_vertical_text_w: Vec<f64>,
 }
 
 impl Default for ColumnWidthHints {
@@ -39,8 +52,27 @@ impl Default for ColumnWidthHints {
             max_teacher_text_w: 110.0,
             max_time_text_w: 95.0,
             max_week_cell_text_w: 36.0,
+            row_vertical_text_w: Vec::new(),
         }
     }
+}
+
+/// Optional user-chosen column widths overriding the automatic measurements.
+#[derive(Debug, Clone, Copy, Default, PartialEq)]
+pub(crate) struct ColumnWidthOverrides {
+    pub subject_col_w: Option<f64>,
+    pub teacher_col_w: Option<f64>,
+    pub time_col_w: Option<f64>,
+    pub week_col_w: Option<f64>,
+}
+
+/// Interactive column divider that can be dragged or double-clicked to reset.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum ResizeHandle {
+    Subject,
+    Teacher,
+    Time,
+    Week { col: usize },
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -107,7 +139,8 @@ pub(crate) struct GridLayout {
 
     /// Content-space top Y of each slot row (starting at `frozen_top_h`).
     pub row_y: Vec<f64>,
-    pub row_h: f64,
+    /// Height of each slot row (variable when some rows use vertical text).
+    pub row_heights: Vec<f64>,
     /// Content-space `(top_y, height)` of each subject block.
     pub subject_block_spans: Vec<(f64, f64)>,
     /// Content-space `(top_y, height)` of the inter-subject gaps.
@@ -118,18 +151,42 @@ pub(crate) struct GridLayout {
 }
 
 impl GridLayout {
-    pub fn compute(model: &GridModel, hints: ColumnWidthHints) -> Self {
-        let subject_col_w = (hints.max_subject_text_w + CELL_H_PADDING * 2.0)
-            .clamp(MIN_SUBJECT_COL_W, MAX_SUBJECT_COL_W);
-        let teacher_col_w = (hints.max_teacher_text_w + CELL_H_PADDING * 2.0)
-            .clamp(MIN_TEACHER_COL_W, MAX_TEACHER_COL_W);
-        let time_col_w =
-            (hints.max_time_text_w + CELL_H_PADDING * 2.0).clamp(MIN_TIME_COL_W, MAX_TIME_COL_W);
-        let frozen_left_w = (subject_col_w + teacher_col_w + time_col_w).round();
-
-        let week_col_w = (hints.max_week_cell_text_w + WEEK_CELL_H_PADDING * 2.0)
+    pub fn compute(
+        model: &GridModel,
+        hints: &ColumnWidthHints,
+        overrides: ColumnWidthOverrides,
+    ) -> Self {
+        let auto_subject_w = (hints.max_subject_text_w + CELL_H_PADDING * 2.0)
+            .clamp(MIN_SUBJECT_COL_W, MAX_SUBJECT_COL_W)
+            .round();
+        let auto_teacher_w = (hints.max_teacher_text_w + CELL_H_PADDING * 2.0)
+            .clamp(MIN_TEACHER_COL_W, MAX_TEACHER_COL_W)
+            .round();
+        let auto_time_w = (hints.max_time_text_w + CELL_H_PADDING * 2.0)
+            .clamp(MIN_TIME_COL_W, MAX_TIME_COL_W)
+            .round();
+        let auto_week_w = (hints.max_week_cell_text_w + WEEK_CELL_H_PADDING * 2.0)
             .clamp(MIN_WEEK_COL_W, MAX_WEEK_COL_W)
             .round();
+
+        let subject_col_w = overrides
+            .subject_col_w
+            .map(|w| w.clamp(USER_MIN_FIXED_COL_W, USER_MAX_FIXED_COL_W).round())
+            .unwrap_or(auto_subject_w);
+        let teacher_col_w = overrides
+            .teacher_col_w
+            .map(|w| w.clamp(USER_MIN_FIXED_COL_W, USER_MAX_FIXED_COL_W).round())
+            .unwrap_or(auto_teacher_w);
+        let time_col_w = overrides
+            .time_col_w
+            .map(|w| w.clamp(USER_MIN_FIXED_COL_W, USER_MAX_FIXED_COL_W).round())
+            .unwrap_or(auto_time_w);
+        let week_col_w = overrides
+            .week_col_w
+            .map(|w| w.clamp(USER_MIN_WEEK_COL_W, USER_MAX_WEEK_COL_W).round())
+            .unwrap_or(auto_week_w);
+
+        let frozen_left_w = (subject_col_w + teacher_col_w + time_col_w).round();
 
         let period_row_y = 0.0;
         let period_row_h = PERIOD_HEADER_HEIGHT;
@@ -176,8 +233,9 @@ impl GridLayout {
 
         let total_width = cursor_x;
 
-        // Rows, subject blocks & gaps
+        // Rows, variable row heights, subject blocks & gaps
         let mut row_y = Vec::with_capacity(model.rows.len());
+        let mut row_heights = Vec::with_capacity(model.rows.len());
         let mut subject_block_spans = Vec::with_capacity(model.subject_blocks.len());
         let mut subject_gap_spans =
             Vec::with_capacity(model.subject_blocks.len().saturating_sub(1));
@@ -189,9 +247,24 @@ impl GridLayout {
                 body_y += SUBJECT_GAP;
             }
             let block_top = body_y;
-            for _ in 0..block.row_count {
+            for offset in 0..block.row_count {
+                let row_idx = block.first_row + offset;
+                let rh = match model.rows[row_idx].orientation {
+                    TextOrientation::Vertical => {
+                        let text_w = hints
+                            .row_vertical_text_w
+                            .get(row_idx)
+                            .copied()
+                            .unwrap_or(0.0);
+                        (text_w + WEEK_CELL_V_PADDING * 2.0)
+                            .clamp(ROW_HEIGHT, MAX_VERTICAL_ROW_HEIGHT)
+                            .round()
+                    }
+                    TextOrientation::Horizontal => ROW_HEIGHT,
+                };
                 row_y.push(body_y);
-                body_y += ROW_HEIGHT;
+                row_heights.push(rh);
+                body_y += rh;
             }
             subject_block_spans.push((block_top, body_y - block_top));
         }
@@ -199,9 +272,9 @@ impl GridLayout {
         let total_height = body_y;
 
         Self {
-            subject_col_w: subject_col_w.round(),
-            teacher_col_w: teacher_col_w.round(),
-            time_col_w: time_col_w.round(),
+            subject_col_w,
+            teacher_col_w,
+            time_col_w,
             frozen_left_w,
             period_row_y,
             period_row_h,
@@ -216,12 +289,16 @@ impl GridLayout {
             week_col_x,
             period_spans,
             row_y,
-            row_h: ROW_HEIGHT,
+            row_heights,
             subject_block_spans,
             subject_gap_spans,
             total_width,
             total_height,
         }
+    }
+
+    pub fn row_height(&self, row: usize) -> f64 {
+        self.row_heights.get(row).copied().unwrap_or(ROW_HEIGHT)
     }
 
     /// Whether freezing the left columns leaves enough room to view week cells.
@@ -231,7 +308,7 @@ impl GridLayout {
 
     /// Whether freezing the top header leaves enough room to view at least two rows.
     pub fn effective_freeze_top(&self, viewport_h: f64, frozen: bool) -> bool {
-        frozen && viewport_h >= self.frozen_top_h + self.row_h * 2.0
+        frozen && viewport_h >= self.frozen_top_h + ROW_HEIGHT * 2.0
     }
 
     pub fn max_scroll_x(&self, viewport_w: f64) -> f64 {
@@ -296,7 +373,17 @@ impl GridLayout {
         };
         let max_y = scroll_y + viewport_h;
 
-        let start = self.row_y.partition_point(|&ry| ry + self.row_h <= min_y);
+        let mut lo = 0usize;
+        let mut hi = self.row_y.len();
+        while lo < hi {
+            let mid = lo + (hi - lo) / 2;
+            if self.row_y[mid] + self.row_heights[mid] <= min_y {
+                lo = mid + 1;
+            } else {
+                hi = mid;
+            }
+        }
+        let start = lo;
         let end = self.row_y.partition_point(|&ry| ry < max_y);
         start.min(end)..end
     }
@@ -337,7 +424,7 @@ impl GridLayout {
         }
         let row = idx - 1;
         let ry = self.row_y[row];
-        if content_y >= ry && content_y < ry + self.row_h {
+        if content_y >= ry && content_y < ry + self.row_heights[row] {
             Some(row)
         } else {
             None
@@ -427,6 +514,72 @@ impl GridLayout {
         }
     }
 
+    /// Map a widget-space `(x, y)` coordinate to an interactive column resize
+    /// divider, if any.
+    #[allow(clippy::too_many_arguments)]
+    pub fn hit_test_resize_handle(
+        &self,
+        x: f64,
+        y: f64,
+        scroll_x: f64,
+        scroll_y: f64,
+        viewport_w: f64,
+        viewport_h: f64,
+        frozen: bool,
+    ) -> Option<ResizeHandle> {
+        if x < 0.0 || y < 0.0 || x >= viewport_w || y >= viewport_h {
+            return None;
+        }
+        if self.total_width <= 0.0 || self.total_height <= 0.0 {
+            return None;
+        }
+
+        let freeze_left = self.effective_freeze_left(viewport_w, frozen);
+        let freeze_top = self.effective_freeze_top(viewport_h, frozen);
+
+        let in_frozen_top = freeze_top && y < self.frozen_top_h;
+        let content_y = if in_frozen_top { y } else { y + scroll_y };
+        if content_y >= self.total_height {
+            return None;
+        }
+
+        // Fixed column dividers (Subject, Teacher, Time) are active across the
+        // full table height and checked before Week so `Time` wins right on
+        // `frozen_left_w`.
+        let fixed_x = if freeze_left { x } else { x + scroll_x };
+        let subject_div = self.subject_col_w;
+        let teacher_div = self.subject_col_w + self.teacher_col_w;
+        let time_div = self.frozen_left_w;
+
+        if (fixed_x - subject_div).abs() <= RESIZE_HANDLE_HALF_W {
+            return Some(ResizeHandle::Subject);
+        }
+        if (fixed_x - teacher_div).abs() <= RESIZE_HANDLE_HALF_W {
+            return Some(ResizeHandle::Teacher);
+        }
+        if (fixed_x - time_div).abs() <= RESIZE_HANDLE_HALF_W {
+            return Some(ResizeHandle::Time);
+        }
+
+        // Week column dividers are active only in the week header rows below
+        // the period banner, and never behind the frozen left pane.
+        let week_header_top = self.period_row_y + self.period_row_h;
+        if content_y >= week_header_top
+            && content_y < self.frozen_top_h
+            && (!freeze_left || x >= self.frozen_left_w + RESIZE_HANDLE_HALF_W)
+        {
+            let content_x = x + scroll_x;
+            for (col, &cx) in self.week_col_x.iter().enumerate() {
+                let right_edge = cx + self.week_col_w;
+                if (content_x - right_edge).abs() <= RESIZE_HANDLE_HALF_W {
+                    return Some(ResizeHandle::Week { col });
+                }
+            }
+        }
+
+        None
+    }
+
     /// Widget-space rectangle of a body cell, clipped to the visible body pane.
     /// Returns `None` if the cell is completely scrolled out of view.
     #[allow(clippy::too_many_arguments)]
@@ -442,6 +595,7 @@ impl GridLayout {
     ) -> Option<Rect> {
         let cx = *self.week_col_x.get(col)?;
         let ry = *self.row_y.get(row)?;
+        let rh = self.row_height(row);
 
         let vx = cx - scroll_x;
         let vy = ry - scroll_y;
@@ -460,7 +614,7 @@ impl GridLayout {
         let left = vx.max(min_x);
         let top = vy.max(min_y);
         let right = (vx + self.week_col_w).min(viewport_w);
-        let bottom = (vy + self.row_h).min(viewport_h);
+        let bottom = (vy + rh).min(viewport_h);
 
         if right <= left || bottom <= top {
             return None;
@@ -567,6 +721,7 @@ mod tests {
                     is_subject_last: r + 1 == r_count,
                     teacher_name: "Alice Martin".to_string(),
                     slot_time: "Lundi 14h00".to_string(),
+                    orientation: TextOrientation::Horizontal,
                     row_bg: Rgb::new(255, 255, 255),
                     cells,
                 });
@@ -588,7 +743,11 @@ mod tests {
     #[test]
     fn layout_adds_period_separator_and_subject_gaps() {
         let model = dummy_model(&[2, 3], &[2, 2], true, true);
-        let layout = GridLayout::compute(&model, ColumnWidthHints::default());
+        let layout = GridLayout::compute(
+            &model,
+            &ColumnWidthHints::default(),
+            ColumnWidthOverrides::default(),
+        );
 
         assert_eq!(layout.week_col_x.len(), 5);
         // Adjacent weeks within a period touch cleanly
@@ -615,7 +774,11 @@ mod tests {
     #[test]
     fn hit_test_respects_frozen_panes_when_scrolled() {
         let model = dummy_model(&[4, 4], &[5, 5], false, false);
-        let layout = GridLayout::compute(&model, ColumnWidthHints::default());
+        let layout = GridLayout::compute(
+            &model,
+            &ColumnWidthHints::default(),
+            ColumnWidthOverrides::default(),
+        );
         let vw = 900.0;
         let vh = 500.0;
         let scroll_x = layout.week_col_w * 2.0;
@@ -673,7 +836,11 @@ mod tests {
     #[test]
     fn hit_test_without_freeze_scrolls_headers_away() {
         let model = dummy_model(&[8], &[10], false, false);
-        let layout = GridLayout::compute(&model, ColumnWidthHints::default());
+        let layout = GridLayout::compute(
+            &model,
+            &ColumnWidthHints::default(),
+            ColumnWidthOverrides::default(),
+        );
         let vw = 900.0;
         let vh = 500.0;
         let scroll_x = layout.frozen_left_w + layout.week_col_w;
@@ -689,7 +856,11 @@ mod tests {
     #[test]
     fn cell_viewport_rect_returns_none_when_hidden_under_frozen_pane() {
         let model = dummy_model(&[8], &[4], false, false);
-        let layout = GridLayout::compute(&model, ColumnWidthHints::default());
+        let layout = GridLayout::compute(
+            &model,
+            &ColumnWidthHints::default(),
+            ColumnWidthOverrides::default(),
+        );
         let vw = 900.0;
         let vh = 500.0;
 
@@ -705,5 +876,178 @@ mod tests {
             .expect("column 2 should be visible");
         assert!((rect.x - layout.frozen_left_w).abs() < 1e-6);
         assert!((rect.width - layout.week_col_w).abs() < 1e-6);
+    }
+
+    #[test]
+    fn variable_row_heights_handle_vertical_and_horizontal_rows() {
+        let mut model = dummy_model(&[4], &[3], false, false);
+        // Row 0: Horizontal (stays ROW_HEIGHT even if hint is non-zero)
+        // Row 1: Vertical with medium text (60 + 12 = 72)
+        // Row 2: Vertical with huge text (capped at MAX_VERTICAL_ROW_HEIGHT)
+        model.rows[0].orientation = TextOrientation::Horizontal;
+        model.rows[1].orientation = TextOrientation::Vertical;
+        model.rows[2].orientation = TextOrientation::Vertical;
+
+        let hints = ColumnWidthHints {
+            row_vertical_text_w: vec![90.0, 60.0, 240.0],
+            ..ColumnWidthHints::default()
+        };
+        let layout = GridLayout::compute(&model, &hints, ColumnWidthOverrides::default());
+
+        assert_eq!(
+            layout.row_heights,
+            vec![ROW_HEIGHT, 72.0, MAX_VERTICAL_ROW_HEIGHT]
+        );
+        assert_eq!(layout.row_y[0], layout.frozen_top_h);
+        assert_eq!(layout.row_y[1], layout.frozen_top_h + ROW_HEIGHT);
+        assert_eq!(layout.row_y[2], layout.frozen_top_h + ROW_HEIGHT + 72.0);
+        assert_eq!(
+            layout.subject_block_spans[0].1,
+            ROW_HEIGHT + 72.0 + MAX_VERTICAL_ROW_HEIGHT
+        );
+
+        let vw = 900.0;
+        let vh = 500.0;
+        // Hit test near the bottom of tall row 1 still resolves to row 1
+        let target = layout.hit_test(
+            layout.frozen_left_w + 10.0,
+            layout.row_y[1] + 68.0,
+            0.0,
+            0.0,
+            vw,
+            vh,
+            true,
+        );
+        assert_eq!(target, HitTarget::Cell { row: 1, col: 0 });
+
+        // cell_viewport_rect height matches row 1's custom height
+        let rect = layout
+            .cell_viewport_rect(1, 0, 0.0, 0.0, vw, vh, true)
+            .expect("row 1 should be visible");
+        assert!((rect.height - 72.0).abs() < 1e-6);
+
+        // visible_row_range scrolled partially through row 1 includes row 1 and row 2, not row 0
+        let scroll_y = ROW_HEIGHT + 50.0;
+        assert_eq!(layout.visible_row_range(scroll_y, 200.0, true), 1..3);
+    }
+
+    #[test]
+    fn column_width_overrides_clamp_and_preserve_custom_widths() {
+        let model = dummy_model(&[4], &[2], false, false);
+        let overrides = ColumnWidthOverrides {
+            subject_col_w: Some(10.0),  // below min -> USER_MIN_FIXED_COL_W
+            teacher_col_w: Some(500.0), // above max -> USER_MAX_FIXED_COL_W
+            time_col_w: Some(135.4),    // within range -> rounded to 135.0
+            week_col_w: Some(250.0),    // above max -> USER_MAX_WEEK_COL_W
+        };
+        let layout = GridLayout::compute(&model, &ColumnWidthHints::default(), overrides);
+
+        assert_eq!(layout.subject_col_w, USER_MIN_FIXED_COL_W);
+        assert_eq!(layout.teacher_col_w, USER_MAX_FIXED_COL_W);
+        assert_eq!(layout.time_col_w, 135.0);
+        assert_eq!(layout.week_col_w, USER_MAX_WEEK_COL_W);
+        assert_eq!(
+            layout.frozen_left_w,
+            USER_MIN_FIXED_COL_W + USER_MAX_FIXED_COL_W + 135.0
+        );
+    }
+
+    #[test]
+    fn hit_test_resize_handle_covers_fixed_and_week_dividers() {
+        let model = dummy_model(&[6], &[4], true, false);
+        let layout = GridLayout::compute(
+            &model,
+            &ColumnWidthHints::default(),
+            ColumnWidthOverrides::default(),
+        );
+        let vw = 900.0;
+        let vh = 500.0;
+        let header_y = layout.week_num_row_y + 5.0;
+        let body_y = layout.frozen_top_h + 10.0;
+        let period_y = layout.period_row_y + 5.0;
+
+        // Fixed column dividers active in both header and body when frozen
+        assert_eq!(
+            layout.hit_test_resize_handle(layout.subject_col_w, body_y, 0.0, 0.0, vw, vh, true),
+            Some(ResizeHandle::Subject)
+        );
+        assert_eq!(
+            layout.hit_test_resize_handle(
+                layout.subject_col_w + layout.teacher_col_w,
+                header_y,
+                0.0,
+                0.0,
+                vw,
+                vh,
+                true
+            ),
+            Some(ResizeHandle::Teacher)
+        );
+        assert_eq!(
+            layout.hit_test_resize_handle(layout.frozen_left_w, body_y, 0.0, 0.0, vw, vh, true),
+            Some(ResizeHandle::Time)
+        );
+
+        // Fixed column dividers track scroll_x when unfrozen
+        let scroll_x = 40.0;
+        assert_eq!(
+            layout.hit_test_resize_handle(
+                layout.subject_col_w - scroll_x,
+                body_y,
+                scroll_x,
+                0.0,
+                vw,
+                vh,
+                false
+            ),
+            Some(ResizeHandle::Subject)
+        );
+
+        // Week divider active in week header rows below period banner
+        let week0_right = layout.week_col_x[0] + layout.week_col_w;
+        assert_eq!(
+            layout.hit_test_resize_handle(week0_right, header_y, 0.0, 0.0, vw, vh, true),
+            Some(ResizeHandle::Week { col: 0 })
+        );
+        // Week divider NOT active in period banner or body cells
+        assert_eq!(
+            layout.hit_test_resize_handle(week0_right, period_y, 0.0, 0.0, vw, vh, true),
+            None
+        );
+        assert_eq!(
+            layout.hit_test_resize_handle(week0_right, body_y, 0.0, 0.0, vw, vh, true),
+            None
+        );
+
+        // Scrolled week divider aligning with frozen_left_w yields Time, not Week
+        assert_eq!(
+            layout.hit_test_resize_handle(
+                layout.frozen_left_w,
+                header_y,
+                layout.week_col_w,
+                0.0,
+                vw,
+                vh,
+                true
+            ),
+            Some(ResizeHandle::Time)
+        );
+
+        // Hidden scrolled week divider under the frozen left pane is NOT grabbable
+        let hidden_scroll_x = layout.week_col_w + 20.0;
+        let hidden_widget_x = week0_right - hidden_scroll_x;
+        assert!(hidden_widget_x < layout.frozen_left_w - RESIZE_HANDLE_HALF_W);
+        assert_eq!(
+            layout.hit_test_resize_handle(
+                hidden_widget_x,
+                header_y,
+                hidden_scroll_x,
+                0.0,
+                vw,
+                vh,
+                true
+            ),
+            None
+        );
     }
 }

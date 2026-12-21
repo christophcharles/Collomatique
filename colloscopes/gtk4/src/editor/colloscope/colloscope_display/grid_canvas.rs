@@ -4,15 +4,19 @@ use gtk::gdk;
 use gtk::glib;
 use gtk::graphene;
 use gtk::pango;
-use gtk::prelude::{AdjustmentExt, EventControllerExt, GestureSingleExt, SnapshotExt, WidgetExt};
+use gtk::prelude::{
+    AdjustmentExt, EventControllerExt, GestureDragExt, GestureExt, GestureSingleExt, SnapshotExt,
+    WidgetExt,
+};
 use gtk::subclass::prelude::*;
 use relm4::gtk;
 
-use collomatique_state_colloscopes::{SlotId, WeekId};
+use collomatique_state_colloscopes::{SlotId, TextOrientation, WeekId};
 
 use super::grid_layout::{
-    CELL_H_PADDING, ColumnWidthHints, FixedColKind, GridLayout, HitTarget, PERIOD_SEP_WIDTH,
-    WEEK_CELL_H_PADDING,
+    CELL_H_PADDING, ColumnWidthHints, ColumnWidthOverrides, FixedColKind, GridLayout, HitTarget,
+    PERIOD_SEP_WIDTH, ROW_HEIGHT, ResizeHandle, USER_MAX_FIXED_COL_W, USER_MAX_WEEK_COL_W,
+    USER_MIN_FIXED_COL_W, USER_MIN_WEEK_COL_W, WEEK_CELL_H_PADDING, WEEK_CELL_V_PADDING,
 };
 use super::grid_model::{CellState, GridModel, Rgb};
 
@@ -28,12 +32,17 @@ mod imp {
     pub struct ColloscopeGridCanvas {
         pub(super) model: RefCell<GridModel>,
         pub(super) layout: RefCell<GridLayout>,
+        pub(super) width_hints: RefCell<ColumnWidthHints>,
+        pub(super) width_overrides: Cell<ColumnWidthOverrides>,
         pub(super) frozen: Cell<bool>,
         pub(super) scroll_x: Cell<f64>,
         pub(super) scroll_y: Cell<f64>,
         pub(super) viewport_w: Cell<f64>,
         pub(super) viewport_h: Cell<f64>,
         pub(super) hovered: Cell<HitTarget>,
+        pub(super) hovered_resize: Cell<Option<ResizeHandle>>,
+        pub(super) active_resize: Cell<Option<(ResizeHandle, f64, f64)>>,
+        pub(super) suppress_click: Cell<bool>,
         pub(super) open_cell: Cell<Option<(usize, usize)>>,
         pub(super) hadj: gtk::Adjustment,
         pub(super) vadj: gtk::Adjustment,
@@ -47,12 +56,17 @@ mod imp {
             Self {
                 model: RefCell::new(GridModel::default()),
                 layout: RefCell::new(GridLayout::default()),
+                width_hints: RefCell::new(ColumnWidthHints::default()),
+                width_overrides: Cell::new(ColumnWidthOverrides::default()),
                 frozen: Cell::new(true),
                 scroll_x: Cell::new(0.0),
                 scroll_y: Cell::new(0.0),
                 viewport_w: Cell::new(0.0),
                 viewport_h: Cell::new(0.0),
                 hovered: Cell::new(HitTarget::None),
+                hovered_resize: Cell::new(None),
+                active_resize: Cell::new(None),
+                suppress_click: Cell::new(false),
                 open_cell: Cell::new(None),
                 hadj: gtk::Adjustment::new(0.0, 0.0, 0.0, 48.0, 200.0, 0.0),
                 vadj: gtk::Adjustment::new(0.0, 0.0, 0.0, 32.0, 160.0, 0.0),
@@ -138,14 +152,59 @@ mod imp {
             }
             obj.add_controller(motion);
 
-            // Click gesture: open interrogation popover
+            // Drag gesture: resize column dividers
+            let drag = gtk::GestureDrag::new();
+            drag.set_button(gdk::BUTTON_PRIMARY);
+            {
+                let obj_weak = obj.downgrade();
+                drag.connect_drag_begin(move |_, start_x, start_y| {
+                    if let Some(obj) = obj_weak.upgrade() {
+                        obj.handle_resize_drag_begin(start_x, start_y);
+                    }
+                });
+            }
+            {
+                let obj_weak = obj.downgrade();
+                drag.connect_drag_update(move |_, offset_x, _offset_y| {
+                    if let Some(obj) = obj_weak.upgrade() {
+                        obj.handle_resize_drag_update(offset_x);
+                    }
+                });
+            }
+            {
+                let obj_weak = obj.downgrade();
+                drag.connect_drag_end(move |_, _offset_x, _offset_y| {
+                    if let Some(obj) = obj_weak.upgrade() {
+                        obj.handle_resize_drag_end();
+                    }
+                });
+            }
+            {
+                let obj_weak = obj.downgrade();
+                drag.connect_cancel(move |_, _| {
+                    if let Some(obj) = obj_weak.upgrade() {
+                        obj.handle_resize_drag_end();
+                    }
+                });
+            }
+            obj.add_controller(drag);
+
+            // Click gesture: double-click divider reset & open interrogation popover
             let click = gtk::GestureClick::new();
             click.set_button(gdk::BUTTON_PRIMARY);
             {
                 let obj_weak = obj.downgrade();
+                click.connect_pressed(move |gesture, n_press, x, y| {
+                    if let Some(obj) = obj_weak.upgrade() {
+                        obj.handle_click_pressed(gesture, n_press, x, y);
+                    }
+                });
+            }
+            {
+                let obj_weak = obj.downgrade();
                 click.connect_released(move |_, _n_press, x, y| {
                     if let Some(obj) = obj_weak.upgrade() {
-                        obj.handle_click(x, y);
+                        obj.handle_click_released(x, y);
                     }
                 });
             }
@@ -238,12 +297,13 @@ impl ColloscopeGridCanvas {
         *self.imp().on_scrolled.borrow_mut() = Some(Box::new(f));
     }
 
-    pub(super) fn set_model(&self, model: GridModel) {
-        let hints = self.measure_width_hints(&model);
-        let layout = GridLayout::compute(&model, hints);
-
+    fn recompute_layout(&self) {
         let imp = self.imp();
-        *imp.model.borrow_mut() = model;
+        let layout = GridLayout::compute(
+            &imp.model.borrow(),
+            &imp.width_hints.borrow(),
+            imp.width_overrides.get(),
+        );
         *imp.layout.borrow_mut() = layout;
 
         let vw = imp.viewport_w.get();
@@ -254,11 +314,25 @@ impl ColloscopeGridCanvas {
                 .clamp_scroll(imp.scroll_x.get(), imp.scroll_y.get(), vw, vh);
         imp.scroll_x.set(sx);
         imp.scroll_y.set(sy);
-        imp.hovered.set(HitTarget::None);
-        self.set_cursor_from_name(None);
 
         self.sync_adjustments();
         self.queue_draw();
+    }
+
+    pub(super) fn set_model(&self, model: GridModel) {
+        let hints = self.measure_width_hints(&model);
+
+        let imp = self.imp();
+        *imp.width_hints.borrow_mut() = hints;
+        *imp.model.borrow_mut() = model;
+
+        if imp.active_resize.get().is_none() {
+            imp.hovered.set(HitTarget::None);
+            imp.hovered_resize.set(None);
+            self.set_cursor_from_name(None);
+        }
+
+        self.recompute_layout();
     }
 
     pub fn set_frozen(&self, frozen: bool) {
@@ -266,7 +340,10 @@ impl ColloscopeGridCanvas {
         if imp.frozen.get() != frozen {
             imp.frozen.set(frozen);
             imp.hovered.set(HitTarget::None);
-            self.set_cursor_from_name(None);
+            if imp.active_resize.get().is_none() {
+                imp.hovered_resize.set(None);
+                self.set_cursor_from_name(None);
+            }
             self.queue_draw();
         }
     }
@@ -307,7 +384,7 @@ impl ColloscopeGridCanvas {
             &imp.vadj,
             sy,
             layout.total_height.max(vh),
-            layout.row_h.max(32.0),
+            ROW_HEIGHT,
             (vh * 0.85).max(80.0),
             vh,
         );
@@ -359,15 +436,28 @@ impl ColloscopeGridCanvas {
             max_week_cell = max_week_cell.max(measure(&week.number_label, &bold_font));
         }
 
+        let mut row_vertical_text_w = Vec::with_capacity(model.rows.len());
+
         for row in &model.rows {
             max_teacher = max_teacher.max(measure(&row.teacher_name, &base_font));
             max_time = max_time.max(measure(&row.slot_time, &base_font));
+
+            let mut max_row_vert = 0.0_f64;
             for cell in &row.cells {
                 let text = cell.text();
                 if !text.is_empty() {
-                    max_week_cell = max_week_cell.max(measure(text, &base_font));
+                    let w = measure(text, &base_font);
+                    match row.orientation {
+                        TextOrientation::Horizontal => {
+                            max_week_cell = max_week_cell.max(w);
+                        }
+                        TextOrientation::Vertical => {
+                            max_row_vert = max_row_vert.max(w);
+                        }
+                    }
                 }
             }
+            row_vertical_text_w.push(max_row_vert);
         }
 
         ColumnWidthHints {
@@ -375,6 +465,7 @@ impl ColloscopeGridCanvas {
             max_teacher_text_w: max_teacher,
             max_time_text_w: max_time,
             max_week_cell_text_w: max_week_cell,
+            row_vertical_text_w,
         }
     }
 
@@ -391,16 +482,33 @@ impl ColloscopeGridCanvas {
 
     fn handle_motion(&self, x: f64, y: f64) {
         let imp = self.imp();
-        let target = imp.layout.borrow().hit_test(
-            x,
-            y,
-            imp.scroll_x.get(),
-            imp.scroll_y.get(),
-            imp.viewport_w.get(),
-            imp.viewport_h.get(),
-            imp.frozen.get(),
-        );
-        if imp.hovered.get() != target {
+        if imp.active_resize.get().is_some() {
+            return;
+        }
+
+        let sx = imp.scroll_x.get();
+        let sy = imp.scroll_y.get();
+        let vw = imp.viewport_w.get();
+        let vh = imp.viewport_h.get();
+        let frozen = imp.frozen.get();
+
+        if let Some(handle) = imp
+            .layout
+            .borrow()
+            .hit_test_resize_handle(x, y, sx, sy, vw, vh, frozen)
+        {
+            if imp.hovered_resize.get() != Some(handle) || imp.hovered.get() != HitTarget::None {
+                imp.hovered_resize.set(Some(handle));
+                imp.hovered.set(HitTarget::None);
+                self.set_cursor_from_name(Some("col-resize"));
+                self.queue_draw();
+            }
+            return;
+        }
+
+        let cleared_resize = imp.hovered_resize.take().is_some();
+        let target = imp.layout.borrow().hit_test(x, y, sx, sy, vw, vh, frozen);
+        if cleared_resize || imp.hovered.get() != target {
             imp.hovered.set(target);
             let clickable = match target {
                 HitTarget::Cell { row, col } => imp
@@ -419,11 +527,163 @@ impl ColloscopeGridCanvas {
 
     fn handle_leave(&self) {
         let imp = self.imp();
-        if imp.hovered.get() != HitTarget::None {
+        if imp.active_resize.get().is_some() {
+            return;
+        }
+        let had_hover = imp.hovered.get() != HitTarget::None;
+        let had_resize = imp.hovered_resize.take().is_some();
+        if had_hover || had_resize {
             imp.hovered.set(HitTarget::None);
             self.set_cursor_from_name(None);
             self.queue_draw();
         }
+    }
+
+    fn handle_resize_drag_begin(&self, start_x: f64, start_y: f64) {
+        let imp = self.imp();
+        let handle = imp.layout.borrow().hit_test_resize_handle(
+            start_x,
+            start_y,
+            imp.scroll_x.get(),
+            imp.scroll_y.get(),
+            imp.viewport_w.get(),
+            imp.viewport_h.get(),
+            imp.frozen.get(),
+        );
+        let Some(handle) = handle else {
+            return;
+        };
+
+        let start_width = {
+            let layout = imp.layout.borrow();
+            match handle {
+                ResizeHandle::Subject => layout.subject_col_w,
+                ResizeHandle::Teacher => layout.teacher_col_w,
+                ResizeHandle::Time => layout.time_col_w,
+                ResizeHandle::Week { .. } => layout.week_col_w,
+            }
+        };
+
+        imp.active_resize
+            .set(Some((handle, start_width, imp.scroll_x.get())));
+        imp.hovered_resize.set(Some(handle));
+        imp.hovered.set(HitTarget::None);
+        imp.suppress_click.set(true);
+        self.set_cursor_from_name(Some("col-resize"));
+        self.notify_scrolled();
+        self.queue_draw();
+    }
+
+    fn handle_resize_drag_update(&self, offset_x: f64) {
+        let imp = self.imp();
+        let Some((handle, start_w, start_scroll_x)) = imp.active_resize.get() else {
+            return;
+        };
+
+        let mut overrides = imp.width_overrides.get();
+        let mut target_scroll_x: Option<f64> = None;
+        match handle {
+            ResizeHandle::Subject => {
+                overrides.subject_col_w = Some(
+                    (start_w + offset_x)
+                        .clamp(USER_MIN_FIXED_COL_W, USER_MAX_FIXED_COL_W)
+                        .round(),
+                );
+            }
+            ResizeHandle::Teacher => {
+                overrides.teacher_col_w = Some(
+                    (start_w + offset_x)
+                        .clamp(USER_MIN_FIXED_COL_W, USER_MAX_FIXED_COL_W)
+                        .round(),
+                );
+            }
+            ResizeHandle::Time => {
+                overrides.time_col_w = Some(
+                    (start_w + offset_x)
+                        .clamp(USER_MIN_FIXED_COL_W, USER_MAX_FIXED_COL_W)
+                        .round(),
+                );
+            }
+            ResizeHandle::Week { col } => {
+                // Keep the dragged week divider tracking the pointer 1:1 even
+                // though all week columns share one uniform width.
+                let col_f = col as f64;
+                let raw_delta = if start_scroll_x <= 0.5 {
+                    offset_x / (col_f + 1.0)
+                } else if start_scroll_x + col_f * offset_x >= 0.0 {
+                    offset_x
+                } else {
+                    (offset_x - start_scroll_x) / (col_f + 1.0)
+                };
+                let new_w = (start_w + raw_delta)
+                    .clamp(USER_MIN_WEEK_COL_W, USER_MAX_WEEK_COL_W)
+                    .round();
+                overrides.week_col_w = Some(new_w);
+                if start_scroll_x > 0.5 {
+                    let applied_delta = new_w - start_w;
+                    target_scroll_x = Some((start_scroll_x + col_f * applied_delta).max(0.0));
+                }
+            }
+        }
+
+        if imp.width_overrides.get() != overrides {
+            imp.width_overrides.set(overrides);
+            if let Some(sx) = target_scroll_x {
+                imp.scroll_x.set(sx);
+            }
+            self.recompute_layout();
+        }
+    }
+
+    fn handle_resize_drag_end(&self) {
+        let imp = self.imp();
+        if imp.active_resize.take().is_some() {
+            imp.hovered_resize.set(None);
+            self.set_cursor_from_name(None);
+            self.queue_draw();
+        }
+    }
+
+    fn handle_click_pressed(&self, gesture: &gtk::GestureClick, n_press: i32, x: f64, y: f64) {
+        let imp = self.imp();
+        let handle = imp.layout.borrow().hit_test_resize_handle(
+            x,
+            y,
+            imp.scroll_x.get(),
+            imp.scroll_y.get(),
+            imp.viewport_w.get(),
+            imp.viewport_h.get(),
+            imp.frozen.get(),
+        );
+        if let Some(handle) = handle {
+            imp.suppress_click.set(true);
+            if n_press == 2 {
+                imp.active_resize.set(None);
+                imp.hovered_resize.set(None);
+                self.set_cursor_from_name(None);
+                let mut overrides = imp.width_overrides.get();
+                match handle {
+                    ResizeHandle::Subject => overrides.subject_col_w = None,
+                    ResizeHandle::Teacher => overrides.teacher_col_w = None,
+                    ResizeHandle::Time => overrides.time_col_w = None,
+                    ResizeHandle::Week { .. } => overrides.week_col_w = None,
+                }
+                imp.width_overrides.set(overrides);
+                self.notify_scrolled();
+                self.recompute_layout();
+                gesture.set_state(gtk::EventSequenceState::Claimed);
+            }
+        } else {
+            imp.suppress_click.set(false);
+        }
+    }
+
+    fn handle_click_released(&self, x: f64, y: f64) {
+        let imp = self.imp();
+        if imp.suppress_click.replace(false) || imp.active_resize.get().is_some() {
+            return;
+        }
+        self.handle_click(x, y);
     }
 
     fn handle_click(&self, x: f64, y: f64) {
@@ -521,15 +781,29 @@ impl ColloscopeGridCanvas {
 
     fn handle_query_tooltip(&self, x: f64, y: f64, tooltip: &gtk::Tooltip) -> bool {
         let imp = self.imp();
-        let target = imp.layout.borrow().hit_test(
-            x,
-            y,
-            imp.scroll_x.get(),
-            imp.scroll_y.get(),
-            imp.viewport_w.get(),
-            imp.viewport_h.get(),
-            imp.frozen.get(),
-        );
+        if imp.active_resize.get().is_some() {
+            return false;
+        }
+
+        let sx = imp.scroll_x.get();
+        let sy = imp.scroll_y.get();
+        let vw = imp.viewport_w.get();
+        let vh = imp.viewport_h.get();
+        let frozen = imp.frozen.get();
+
+        if imp
+            .layout
+            .borrow()
+            .hit_test_resize_handle(x, y, sx, sy, vw, vh, frozen)
+            .is_some()
+        {
+            tooltip.set_text(Some(
+                "Glisser pour redimensionner · Double-cliquer pour réinitialiser",
+            ));
+            return true;
+        }
+
+        let target = imp.layout.borrow().hit_test(x, y, sx, sy, vw, vh, frozen);
         let model = imp.model.borrow();
         let text: Option<String> = match target {
             HitTarget::Cell { row, col } => model
@@ -719,6 +993,113 @@ impl ColloscopeGridCanvas {
                 FREEZE_SHADOW_SIZE,
             );
         }
+
+        // 6. Visual indicator for hovered / active column resize handle
+        let active_handle = imp.active_resize.get().map(|(h, _, _)| h);
+        if let Some(handle) = active_handle.or(imp.hovered_resize.get()) {
+            self.draw_resize_indicator(
+                snapshot,
+                &layout,
+                pal.accent,
+                handle,
+                active_handle.is_some(),
+                scroll_x,
+                scroll_y,
+                vw,
+                vh,
+                freeze_left,
+                freeze_top,
+                eff_left,
+            );
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn draw_resize_indicator(
+        &self,
+        snapshot: &gtk::Snapshot,
+        layout: &GridLayout,
+        accent: Rgb,
+        handle: ResizeHandle,
+        is_active: bool,
+        scroll_x: f64,
+        scroll_y: f64,
+        vw: f64,
+        vh: f64,
+        freeze_left: bool,
+        freeze_top: bool,
+        eff_left: f64,
+    ) {
+        let color = accent.to_rgba(if is_active { 0.9 } else { 0.55 });
+        let visible_table_bot = if freeze_top {
+            (layout.total_height - scroll_y).clamp(layout.frozen_top_h.min(vh), vh)
+        } else {
+            (layout.total_height - scroll_y).clamp(0.0, vh)
+        };
+
+        match handle {
+            ResizeHandle::Subject | ResizeHandle::Teacher | ResizeHandle::Time => {
+                let div_x = match handle {
+                    ResizeHandle::Subject => layout.subject_col_w,
+                    ResizeHandle::Teacher => layout.subject_col_w + layout.teacher_col_w,
+                    ResizeHandle::Time => layout.frozen_left_w,
+                    ResizeHandle::Week { .. } => unreachable!(),
+                };
+                let wx = if freeze_left { div_x } else { div_x - scroll_x };
+                if wx < 0.0 || wx > vw {
+                    return;
+                }
+                let y_top = if freeze_top {
+                    0.0
+                } else {
+                    (-scroll_y).max(0.0)
+                };
+                if visible_table_bot > y_top {
+                    snapshot.append_color(
+                        &color,
+                        &graphene::Rect::new(
+                            (wx - 1.0) as f32,
+                            y_top as f32,
+                            2.0,
+                            (visible_table_bot - y_top) as f32,
+                        ),
+                    );
+                }
+            }
+            ResizeHandle::Week { col } => {
+                let Some(&cx) = layout.week_col_x.get(col) else {
+                    return;
+                };
+                let wx = cx + layout.week_col_w - scroll_x;
+                if wx < eff_left || wx > vw {
+                    return;
+                }
+                let week_header_top = layout.period_row_y + layout.period_row_h;
+                let y_top = if freeze_top {
+                    week_header_top
+                } else {
+                    (week_header_top - scroll_y).clamp(0.0, vh)
+                };
+                let y_bot = if is_active {
+                    visible_table_bot
+                } else if freeze_top {
+                    layout.frozen_top_h.min(vh)
+                } else {
+                    (layout.frozen_top_h - scroll_y).clamp(0.0, vh)
+                };
+                if y_bot > y_top {
+                    snapshot.append_color(
+                        &color,
+                        &graphene::Rect::new(
+                            (wx - 1.0) as f32,
+                            y_top as f32,
+                            2.0,
+                            (y_bot - y_top) as f32,
+                        ),
+                    );
+                }
+            }
+        }
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -741,7 +1122,7 @@ impl ColloscopeGridCanvas {
         let first_x = layout.week_col_x[vis_cols.start];
         let last_x = layout.week_col_x[vis_cols.end - 1] + layout.week_col_w;
         let top_y = layout.row_y[vis_rows.start];
-        let bottom_y = layout.row_y[vis_rows.end - 1] + layout.row_h;
+        let bottom_y = layout.row_y[vis_rows.end - 1] + layout.row_height(vis_rows.end - 1);
 
         // Inter-subject gaps (tinted columns continue across gaps, like XLSX)
         for &(gap_y, gap_h) in &layout.subject_gap_spans {
@@ -777,13 +1158,13 @@ impl ColloscopeGridCanvas {
         for row_idx in vis_rows.clone() {
             let row = &model.rows[row_idx];
             let ry = layout.row_y[row_idx];
+            let ch = layout.row_height(row_idx);
             let is_active_row = active_row == Some(row_idx);
 
             for col_idx in vis_cols.clone() {
                 let cell = &row.cells[col_idx];
                 let cx = layout.week_col_x[col_idx];
                 let cw = layout.week_col_w;
-                let ch = layout.row_h;
                 let rect = graphene::Rect::new(cx as f32, ry as f32, cw as f32, ch as f32);
 
                 let bg = cell.effective_bg();
@@ -819,17 +1200,33 @@ impl ColloscopeGridCanvas {
                         CellState::NoGroupList { .. } => bg.muted_text(),
                         _ => bg.contrasting_text(),
                     };
-                    self.draw_text(
-                        snapshot,
-                        text,
-                        &fonts.regular,
-                        fg,
-                        cx + WEEK_CELL_H_PADDING,
-                        ry,
-                        (cw - WEEK_CELL_H_PADDING * 2.0).max(1.0),
-                        ch,
-                        pango::Alignment::Center,
-                    );
+                    match row.orientation {
+                        TextOrientation::Horizontal => {
+                            self.draw_text(
+                                snapshot,
+                                text,
+                                &fonts.regular,
+                                fg,
+                                cx + WEEK_CELL_H_PADDING,
+                                ry,
+                                (cw - WEEK_CELL_H_PADDING * 2.0).max(1.0),
+                                ch,
+                                pango::Alignment::Center,
+                            );
+                        }
+                        TextOrientation::Vertical => {
+                            self.draw_vertical_text(
+                                snapshot,
+                                text,
+                                &fonts.regular,
+                                fg,
+                                cx,
+                                ry,
+                                cw,
+                                ch,
+                            );
+                        }
+                    }
                 }
 
                 // Corner marker for incompatibility violations / future diagnostics
@@ -861,6 +1258,7 @@ impl ColloscopeGridCanvas {
         for row_idx in vis_rows.clone() {
             let row = &model.rows[row_idx];
             let ry = layout.row_y[row_idx];
+            let rh = layout.row_height(row_idx);
 
             if row.is_subject_first {
                 let (r, g, b) = pal.border_strong.to_cairo();
@@ -877,8 +1275,8 @@ impl ColloscopeGridCanvas {
             };
             let (r, g, b) = bot_color.to_cairo();
             cr.set_source_rgb(r, g, b);
-            cr.move_to(first_x, ry + layout.row_h - 0.5);
-            cr.line_to(last_x, ry + layout.row_h - 0.5);
+            cr.move_to(first_x, ry + rh - 0.5);
+            cr.line_to(last_x, ry + rh - 0.5);
             let _ = cr.stroke();
         }
 
@@ -946,7 +1344,7 @@ impl ColloscopeGridCanvas {
         }
         let pal = &model.palette;
         let top_y = layout.row_y[vis_rows.start];
-        let bottom_y = layout.row_y[vis_rows.end - 1] + layout.row_h;
+        let bottom_y = layout.row_y[vis_rows.end - 1] + layout.row_height(vis_rows.end - 1);
         let sx = 0.0;
         let tx = layout.subject_col_w;
         let hx = tx + layout.teacher_col_w;
@@ -998,7 +1396,7 @@ impl ColloscopeGridCanvas {
             // tall subjects stay readable while scrolling vertically.
             let vis_top = by.max(visible_body_top);
             let vis_bot = (by + bh).min(visible_body_bottom);
-            let (label_y, label_h) = if vis_bot - vis_top >= layout.row_h {
+            let (label_y, label_h) = if vis_bot - vis_top >= ROW_HEIGHT {
                 (vis_top, vis_bot - vis_top)
             } else {
                 (by, bh)
@@ -1021,7 +1419,7 @@ impl ColloscopeGridCanvas {
         for row_idx in vis_rows.clone() {
             let row = &model.rows[row_idx];
             let ry = layout.row_y[row_idx];
-            let ch = layout.row_h;
+            let ch = layout.row_height(row_idx);
             let bg = row.row_bg;
 
             let teacher_rect =
@@ -1073,6 +1471,7 @@ impl ColloscopeGridCanvas {
         for row_idx in vis_rows.clone() {
             let row = &model.rows[row_idx];
             let ry = layout.row_y[row_idx];
+            let rh = layout.row_height(row_idx);
 
             if row.is_subject_first {
                 let (r, g, b) = pal.border_strong.to_cairo();
@@ -1085,15 +1484,15 @@ impl ColloscopeGridCanvas {
             if row.is_subject_last {
                 let (r, g, b) = pal.border_strong.to_cairo();
                 cr.set_source_rgb(r, g, b);
-                cr.move_to(0.0, ry + layout.row_h - 0.5);
-                cr.line_to(layout.frozen_left_w, ry + layout.row_h - 0.5);
+                cr.move_to(0.0, ry + rh - 0.5);
+                cr.line_to(layout.frozen_left_w, ry + rh - 0.5);
                 let _ = cr.stroke();
             } else {
                 // Only draw inner horizontal separator across Teacher + Time (Subject is merged)
                 let (r, g, b) = pal.border_light.to_cairo();
                 cr.set_source_rgb(r, g, b);
-                cr.move_to(tx, ry + layout.row_h - 0.5);
-                cr.line_to(layout.frozen_left_w, ry + layout.row_h - 0.5);
+                cr.move_to(tx, ry + rh - 0.5);
+                cr.line_to(layout.frozen_left_w, ry + rh - 0.5);
                 let _ = cr.stroke();
             }
         }
@@ -1482,6 +1881,42 @@ impl ColloscopeGridCanvas {
         snapshot.translate(&graphene::Point::new(x as f32, text_y as f32));
         snapshot.append_layout(&pango_layout, &color.to_rgba(1.0));
         snapshot.restore();
+    }
+
+    /// Draw text rotated 90 degrees counter-clockwise (reading bottom-to-top)
+    /// centered inside the cell `(cx, ry, cw, ch)` and clipped to its bounds.
+    #[allow(clippy::too_many_arguments)]
+    fn draw_vertical_text(
+        &self,
+        snapshot: &gtk::Snapshot,
+        text: &str,
+        font: &pango::FontDescription,
+        color: Rgb,
+        cx: f64,
+        ry: f64,
+        cw: f64,
+        ch: f64,
+    ) {
+        let avail_len = (ch - WEEK_CELL_V_PADDING * 2.0).max(1.0);
+        let pango_layout = self.create_pango_layout(Some(text));
+        pango_layout.set_font_description(Some(font));
+        pango_layout.set_single_paragraph_mode(true);
+        pango_layout.set_ellipsize(pango::EllipsizeMode::End);
+        pango_layout.set_alignment(pango::Alignment::Center);
+        pango_layout.set_width((avail_len * pango::SCALE as f64).round() as i32);
+
+        let (_tw, th) = pango_layout.pixel_size();
+        let cell_rect = graphene::Rect::new(cx as f32, ry as f32, cw as f32, ch as f32);
+        let tx = cx + (cw - th as f64) / 2.0;
+        let ty = ry + ch - WEEK_CELL_V_PADDING;
+
+        snapshot.push_clip(&cell_rect);
+        snapshot.save();
+        snapshot.translate(&graphene::Point::new(tx as f32, ty as f32));
+        snapshot.rotate(-90.0);
+        snapshot.append_layout(&pango_layout, &color.to_rgba(1.0));
+        snapshot.restore();
+        snapshot.pop();
     }
 }
 

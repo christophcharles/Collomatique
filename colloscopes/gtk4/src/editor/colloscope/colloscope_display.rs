@@ -1,7 +1,11 @@
-use gtk::prelude::{AdjustmentExt, BoxExt, GridExt, OrientableExt, WidgetExt};
+use gtk::prelude::{
+    AdjustmentExt, BoxExt, Cast, CastNone, EventControllerExt, GestureSingleExt, GridExt,
+    GtkWindowExt, ObjectExt, OrientableExt, WidgetExt,
+};
 use relm4::{Component, ComponentController, ComponentParts, ComponentSender, Controller};
 use relm4::{adw, gtk};
 
+use std::cell::Cell;
 use std::collections::BTreeSet;
 
 use collomatique_state_colloscopes::colloscope_params::Parameters;
@@ -26,6 +30,8 @@ pub enum DisplayInput {
     SetFrozen(bool),
     CellClicked(SlotId, WeekId, gtk::gdk::Rectangle),
     CanvasScrolled,
+    WindowPressedOutsidePopover,
+    DismissPopover,
     PopoverUpdateGroups(SlotId, WeekId, BTreeSet<u32>),
     PopoverClosed,
 }
@@ -53,6 +59,7 @@ pub struct Display {
     canvas: ColloscopeGridCanvas,
     interrogation_popover: Controller<interrogation_popover::Popover>,
     open_popover_cell: Option<(SlotId, WeekId)>,
+    dismissed_cell_on_press: Option<(SlotId, WeekId)>,
 }
 
 #[relm4::component(pub)]
@@ -190,6 +197,7 @@ impl Component for Display {
             canvas,
             interrogation_popover,
             open_popover_cell: None,
+            dismissed_cell_on_press: None,
         };
 
         let canvas_widget = &model.canvas;
@@ -207,9 +215,64 @@ impl Component for Display {
 
         let popover_widget = model.interrogation_popover.widget().clone();
         popover_widget.set_parent(&model.canvas);
+        let popover_weak = popover_widget.upcast_ref::<gtk::Widget>().downgrade();
         model.canvas.connect_destroy(move |_| {
             popover_widget.unparent();
         });
+
+        {
+            let input_sender = sender.input_sender().clone();
+            model.canvas.connect_unmap(move |_| {
+                input_sender.emit(DisplayInput::DismissPopover);
+            });
+        }
+
+        let window_hooks_installed = Cell::new(false);
+        {
+            let input_sender = sender.input_sender().clone();
+            model.canvas.connect_map(move |canvas| {
+                if window_hooks_installed.get() {
+                    return;
+                }
+                let Some(window) = canvas.root().and_downcast::<gtk::Window>() else {
+                    return;
+                };
+                window_hooks_installed.set(true);
+
+                {
+                    let input_sender = input_sender.clone();
+                    window.connect_is_active_notify(move |win| {
+                        if !win.is_active() {
+                            input_sender.emit(DisplayInput::DismissPopover);
+                        }
+                    });
+                }
+
+                let window_click = gtk::GestureClick::new();
+                window_click.set_button(0);
+                window_click.set_propagation_phase(gtk::PropagationPhase::Capture);
+                {
+                    let input_sender = input_sender.clone();
+                    let popover_weak = popover_weak.clone();
+                    let window_weak = window.downgrade();
+                    window_click.connect_pressed(move |_, _n_press, x, y| {
+                        let Some(win) = window_weak.upgrade() else {
+                            return;
+                        };
+                        let Some(popover) = popover_weak.upgrade() else {
+                            return;
+                        };
+                        if let Some(picked) = win.pick(x, y, gtk::PickFlags::DEFAULT)
+                            && (picked == popover || picked.is_ancestor(&popover))
+                        {
+                            return;
+                        }
+                        input_sender.emit(DisplayInput::WindowPressedOutsidePopover);
+                    });
+                }
+                window.add_controller(window_click);
+            });
+        }
 
         ComponentParts { model, widgets }
     }
@@ -235,9 +298,35 @@ impl Component for Display {
                 self.canvas.set_frozen(frozen);
             }
             DisplayInput::CellClicked(slot_id, week_id, pointing_to) => {
+                if self.dismissed_cell_on_press.take() == Some((slot_id, week_id)) {
+                    return;
+                }
                 self.open_popover_for_cell(slot_id, week_id, pointing_to);
             }
             DisplayInput::CanvasScrolled => {
+                self.dismissed_cell_on_press = None;
+                if self.open_popover_cell.take().is_some() {
+                    self.canvas.set_open_cell(None);
+                    self.interrogation_popover
+                        .sender()
+                        .send(PopoverInput::Close)
+                        .unwrap();
+                }
+            }
+            DisplayInput::WindowPressedOutsidePopover => {
+                if let Some(cell) = self.open_popover_cell.take() {
+                    self.dismissed_cell_on_press = Some(cell);
+                    self.canvas.set_open_cell(None);
+                    self.interrogation_popover
+                        .sender()
+                        .send(PopoverInput::Close)
+                        .unwrap();
+                } else {
+                    self.dismissed_cell_on_press = None;
+                }
+            }
+            DisplayInput::DismissPopover => {
+                self.dismissed_cell_on_press = None;
                 if self.open_popover_cell.take().is_some() {
                     self.canvas.set_open_cell(None);
                     self.interrogation_popover
@@ -253,6 +342,7 @@ impl Component for Display {
             }
             DisplayInput::PopoverClosed => {
                 self.open_popover_cell = None;
+                self.dismissed_cell_on_press = None;
                 self.canvas.set_open_cell(None);
             }
         }
