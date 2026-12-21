@@ -690,89 +690,6 @@
       }
     },
     {
-      "minimum_spec_version": 2,
-      "needed_entry": true,
-      "content": {
-        "ExportConfig": {
-          "global": {
-            "background_color": {
-              "red": 240,
-              "green": 240,
-              "blue": 255
-            },
-            "stripes_color_enabled": false,
-            "stripes_color": {
-              "red": 200,
-              "green": 200,
-              "blue": 200
-            }
-          },
-          "colloscope_enabled": false,
-          "all_groups_enabled": true,
-          "automatic_groups_enabled": false,
-          "prefilled_groups_enabled": true,
-          "per_group_list_enabled": true,
-          "colloscope_config": {
-            "sheet_name": "Colloscope 2026",
-            "extra_info_column_enabled": true,
-            "extra_info_column_name": "Salle",
-            "teacher_email_enabled": true,
-            "teacher_email": "Courriel",
-            "teacher_tel_enabled": false,
-            "teacher_tel": "",
-            "orientation": "Landscape",
-            "display_week_dates": true,
-            "display_annotations": true,
-            "no_interrogation_color": {
-              "red": 128,
-              "green": 128,
-              "blue": 128
-            },
-            "annotation_color_enabled": true,
-            "annotation_color": {
-              "red": 255,
-              "green": 255,
-              "blue": 0
-            },
-            "extra_colors": [
-              {
-                "name": "Vacances",
-                "color": {
-                  "red": 0,
-                  "green": 128,
-                  "blue": 0
-                }
-              }
-            ]
-          },
-          "all_groups_config": {
-            "sheet_name": "Groupes",
-            "orientation": "Portrait",
-            "show_emails": true,
-            "show_tel": false
-          },
-          "automatic_groups_config": {
-            "sheet_name": "Groupes automatiques",
-            "orientation": null,
-            "show_emails": true,
-            "show_tel": false
-          },
-          "prefilled_groups_config": {
-            "sheet_name": "Groupes préremplis",
-            "orientation": null,
-            "show_emails": true,
-            "show_tel": false
-          },
-          "per_group_list_config": {
-            "orientation": "Landscape",
-            "show_emails": false,
-            "show_tel": true,
-            "center_vertically": true
-          }
-        }
-      }
-    },
-    {
       "minimum_spec_version": 3,
       "needed_entry": true,
       "content": {
@@ -788,16 +705,64 @@
       "minimum_spec_version": 3,
       "needed_entry": false,
       "content": {
-        "SlotExportOrientations": [
-          {
-            "slot_id": 23,
-            "orientation": "Vertical"
+        "DisplayConfig": {
+          "background_color": {
+            "red": 240,
+            "green": 240,
+            "blue": 255
           },
-          {
-            "slot_id": 25,
-            "orientation": "Horizontal"
-          }
-        ]
+          "stripes_color_enabled": false,
+          "stripes_color": {
+            "red": 200,
+            "green": 200,
+            "blue": 200
+          },
+          "no_interrogation_color": {
+            "red": 128,
+            "green": 128,
+            "blue": 128
+          },
+          "annotation_color_enabled": false,
+          "annotation_color": {
+            "red": 255,
+            "green": 230,
+            "blue": 120
+          },
+          "incompat_violation_color_enabled": false,
+          "incompat_violation_color": {
+            "red": 220,
+            "green": 80,
+            "blue": 60
+          },
+          "week_colors": [
+            {
+              "week_id": 1,
+              "color": {
+                "red": 200,
+                "green": 240,
+                "blue": 255
+              }
+            },
+            {
+              "week_id": 7,
+              "color": {
+                "red": 0,
+                "green": 128,
+                "blue": 0
+              }
+            }
+          ],
+          "slot_orientations": [
+            {
+              "slot_id": 23,
+              "orientation": "Vertical"
+            },
+            {
+              "slot_id": 25,
+              "orientation": "Horizontal"
+            }
+          ]
+        }
       }
     },
     {
@@ -852,12 +817,52 @@
       "minimum_spec_version": 3,
       "needed_entry": false,
       "content": {
-        "ExportIncompatViolationColor": {
-          "enabled": false,
-          "color": {
-            "red": 220,
-            "green": 80,
-            "blue": 60
+        "ExportSettings": {
+          "global": {
+            "teacher_name_format": "InitialSurname",
+            "student_name_format": "SurnameOnly"
+          },
+          "colloscope_enabled": false,
+          "all_groups_enabled": true,
+          "automatic_groups_enabled": false,
+          "prefilled_groups_enabled": true,
+          "per_group_list_enabled": true,
+          "colloscope_config": {
+            "sheet_name": "Colloscope 2026",
+            "extra_info_column_enabled": true,
+            "extra_info_column_name": "Salle",
+            "teacher_email_enabled": true,
+            "teacher_email": "Courriel",
+            "teacher_tel_enabled": false,
+            "teacher_tel": "",
+            "orientation": "Landscape",
+            "display_periods": false,
+            "display_week_dates": true,
+            "display_annotations": true
+          },
+          "all_groups_config": {
+            "sheet_name": "Groupes",
+            "orientation": "Portrait",
+            "show_emails": true,
+            "show_tel": false
+          },
+          "automatic_groups_config": {
+            "sheet_name": "Groupes automatiques",
+            "orientation": null,
+            "show_emails": true,
+            "show_tel": false
+          },
+          "prefilled_groups_config": {
+            "sheet_name": "Groupes préremplis",
+            "orientation": null,
+            "show_emails": true,
+            "show_tel": false
+          },
+          "per_group_list_config": {
+            "orientation": "Landscape",
+            "show_emails": false,
+            "show_tel": true,
+            "center_vertically": true
           }
         }
       }

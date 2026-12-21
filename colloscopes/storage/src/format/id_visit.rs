@@ -144,8 +144,11 @@ pub fn visit_ids(blocks: &Blocks, f: &mut impl FnMut(u64)) {
             f(row.week_pattern_id);
         }
     }
-    if let Some(block) = &blocks.slot_export_orientations {
-        for row in block.iter() {
+    if let Some(block) = &blocks.display_config {
+        for row in block.week_colors.iter() {
+            f(row.week_id);
+        }
+        for row in block.slot_orientations.iter() {
             f(row.slot_id);
         }
     }
@@ -161,12 +164,60 @@ pub fn visit_ids(blocks: &Blocks, f: &mut impl FnMut(u64)) {
             f(row.incompat_id);
         }
     }
-    // ExportIncompatViolationColor holds no ids at all.
+    // ExportSettings holds no ids at all.
 }
 
 /// Visits the elements of an id set
 fn visit_unique(vec: &super::keyed::UniqueVec<u64>, f: &mut impl FnMut(u64)) {
     for element in vec.iter() {
         f(*element);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::format::display_config::{
+        DisplayConfig, SlotOrientation, TextOrientation, WeekColor,
+    };
+    use crate::format::keyed::KeyedVec;
+    use crate::format::scalars::Color;
+
+    #[test]
+    fn visit_ids_covers_display_config_week_and_slot_ids() {
+        let blocks = Blocks {
+            display_config: Some(DisplayConfig {
+                week_colors: KeyedVec::new(vec![
+                    WeekColor {
+                        week_id: 10,
+                        color: Color {
+                            red: 1,
+                            green: 2,
+                            blue: 3,
+                        },
+                    },
+                    WeekColor {
+                        week_id: 11,
+                        color: Color {
+                            red: 4,
+                            green: 5,
+                            blue: 6,
+                        },
+                    },
+                ])
+                .unwrap(),
+                slot_orientations: KeyedVec::new(vec![SlotOrientation {
+                    slot_id: 20,
+                    orientation: TextOrientation::Vertical,
+                }])
+                .unwrap(),
+                ..DisplayConfig::default()
+            }),
+            ..Blocks::default()
+        };
+
+        let mut visited = Vec::new();
+        visit_ids(&blocks, &mut |id| visited.push(id));
+        assert_eq!(visited, vec![10, 11, 20]);
     }
 }

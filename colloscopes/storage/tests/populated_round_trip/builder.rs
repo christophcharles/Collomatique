@@ -10,13 +10,13 @@ use std::num::NonZeroU32;
 
 use collomatique_state::{AppState, traits::Manager};
 use collomatique_state_colloscopes::{
-    AssignmentOp, BalancingOp, ColloscopeOp, Data, ExportConfigOp, GroupListOp, IncompatLevel,
-    IncompatOp, NewId, NonEmptyRangeInclusive, Op, PairingOp, PeriodOp, PersonWithContact,
-    SettingsOp, SlotOp, SlotPairingOp, StudentOp, Subject, SubjectInterrogationParameters,
-    SubjectOp, SubjectParameters, SubjectPeriodicity, TeacherOp, TextOrientation, WeekOp,
-    WeekPatternOp,
+    AssignmentOp, BalancingOp, ColloscopeOp, Data, DisplayConfigOp, ExportConfigOp, GroupListOp,
+    IncompatLevel, IncompatOp, NewId, NonEmptyRangeInclusive, Op, PairingOp, PeriodOp,
+    PersonWithContact, SettingsOp, SlotOp, SlotPairingOp, StudentOp, Subject,
+    SubjectInterrogationParameters, SubjectOp, SubjectParameters, SubjectPeriodicity, TeacherOp,
+    TextOrientation, WeekOp, WeekPatternOp,
     balancing::BalancingOptions,
-    export_config,
+    display_config, export_config,
     group_lists::{GroupList, GroupListFilling, GroupListParameters, PrefilledGroup},
     ids::{PeriodId, WeekId},
     incompats::Incompatibility,
@@ -519,10 +519,71 @@ pub fn build_rich_data() -> Data {
         SlotId
     );
 
-    // Two slots forcing a text orientation, one each way
+    // Display configuration: non-default palette, two per-week color
+    // overrides, and two slots forcing a text orientation (one each way).
     apply(
         &mut state,
-        Op::ExportConfig(ExportConfigOp::SetSlotOrientation(
+        Op::DisplayConfig(DisplayConfigOp::UpdatePalette(
+            display_config::DisplayPalette {
+                background_color: display_config::Color {
+                    red: 240,
+                    green: 240,
+                    blue: 255,
+                },
+                stripes_color_enabled: false,
+                stripes_color: display_config::Color {
+                    red: 200,
+                    green: 200,
+                    blue: 200,
+                },
+                no_interrogation_color: display_config::Color {
+                    red: 128,
+                    green: 128,
+                    blue: 128,
+                },
+                annotation_color_enabled: false,
+                annotation_color: display_config::Color {
+                    red: 255,
+                    green: 230,
+                    blue: 120,
+                },
+                incompat_violation_color_enabled: false,
+                incompat_violation_color: display_config::Color {
+                    red: 220,
+                    green: 80,
+                    blue: 60,
+                },
+            },
+        )),
+        "display palette",
+    );
+    apply(
+        &mut state,
+        Op::DisplayConfig(DisplayConfigOp::SetWeekColor(
+            week_ids[0],
+            Some(display_config::Color {
+                red: 200,
+                green: 240,
+                blue: 255,
+            }),
+        )),
+        "week 0 color",
+    );
+    apply(
+        &mut state,
+        Op::DisplayConfig(DisplayConfigOp::SetWeekColor(
+            week_ids[5],
+            Some(display_config::Color {
+                red: 0,
+                green: 128,
+                blue: 0,
+            }),
+        )),
+        "week 5 color",
+    );
+    apply(
+        &mut state,
+        Op::DisplayConfig(DisplayConfigOp::SetSlotOrientation(
             slot_maths1,
             Some(TextOrientation::Vertical),
         )),
@@ -530,7 +591,7 @@ pub fn build_rich_data() -> Data {
     );
     apply(
         &mut state,
-        Op::ExportConfig(ExportConfigOp::SetSlotOrientation(
+        Op::DisplayConfig(DisplayConfigOp::SetSlotOrientation(
             slot_physics,
             Some(TextOrientation::Horizontal),
         )),
@@ -811,27 +872,17 @@ pub fn build_rich_data() -> Data {
         "interrogation physics",
     );
 
-    // Export configuration: one whole-struct op, values away from defaults.
-    // The fields the earlier per-field script never touched are spelled out
-    // with the exact `Default for ExportConfig` values, so the final state —
-    // and the written bytes — are unchanged.
+    // Export settings: one whole-struct op, values away from defaults.
+    // The transitional legacy color / `extra_colors` fields (removed in
+    // Step 8) stay at `Default` so the spec-3 round trip is an identity on
+    // `InnerData`.
     apply(
         &mut state,
         Op::ExportConfig(ExportConfigOp::Update(export_config::ExportConfig {
             global: export_config::GlobalConfig {
-                background_color: export_config::Color {
-                    red: 240,
-                    green: 240,
-                    blue: 255,
-                },
-                stripes_color_enabled: false,
-                stripes_color: export_config::Color {
-                    red: 200,
-                    green: 200,
-                    blue: 200,
-                },
-                teacher_name_format: Default::default(),
-                student_name_format: Default::default(),
+                teacher_name_format: export_config::TeacherNameFormat::InitialSurname,
+                student_name_format: export_config::StudentNameFormat::SurnameOnly,
+                ..export_config::GlobalConfig::default()
             },
             colloscope_enabled: false,
             all_groups_enabled: true,
@@ -847,34 +898,10 @@ pub fn build_rich_data() -> Data {
                 teacher_tel_enabled: false,
                 teacher_tel: String::new(),
                 orientation: export_config::PageOrientation::Landscape,
-                display_periods: true,
+                display_periods: false,
                 display_week_dates: true,
                 display_annotations: true,
-                no_interrogation_color: export_config::Color {
-                    red: 128,
-                    green: 128,
-                    blue: 128,
-                },
-                annotation_color_enabled: true,
-                annotation_color: export_config::Color {
-                    red: 255,
-                    green: 255,
-                    blue: 0,
-                },
-                incompat_violation_color_enabled: false,
-                incompat_violation_color: export_config::Color {
-                    red: 220,
-                    green: 80,
-                    blue: 60,
-                },
-                extra_colors: BTreeMap::from([(
-                    "Vacances".to_string(),
-                    export_config::Color {
-                        red: 0,
-                        green: 128,
-                        blue: 0,
-                    },
-                )]),
+                ..export_config::ColloscopeConfig::default()
             },
             all_groups_config: export_config::PerStudentGroupsConfig {
                 sheet_name: "Groupes".to_string(),
@@ -1112,27 +1139,40 @@ fn check_all_sections_populated(data: &Data) {
 
     assert!(!params.settings.students.is_empty());
     assert!(!params.balancing.subjects.is_empty());
-    assert!(!params.export_orientations.slots.is_empty());
     assert!(!params.pairings.pairing_rule_map.is_empty());
     assert!(!params.slot_pairings.slot_pairing_rule_map.is_empty());
 
     assert!(!inner.colloscope.are_interrogations_empty());
     assert!(!inner.colloscope.are_group_lists_empty());
 
-    assert!(inner.export_config != export_config::ExportConfig::default());
-    let default_colloscope_config = export_config::ColloscopeConfig::default();
+    let default_palette = display_config::DisplayPalette::default();
+    assert_ne!(inner.display_config.palette, default_palette);
     assert_ne!(
         inner
-            .export_config
-            .colloscope_config
+            .display_config
+            .palette
             .incompat_violation_color_enabled,
-        default_colloscope_config.incompat_violation_color_enabled
+        default_palette.incompat_violation_color_enabled
     );
     assert_ne!(
-        inner
-            .export_config
-            .colloscope_config
-            .incompat_violation_color,
-        default_colloscope_config.incompat_violation_color
+        inner.display_config.palette.incompat_violation_color,
+        default_palette.incompat_violation_color
+    );
+    assert!(inner.display_config.week_colors.len() >= 2);
+    assert!(!inner.display_config.slot_orientations.is_empty());
+
+    let default_export = export_config::ExportConfig::default();
+    assert_ne!(inner.export_config, default_export);
+    assert_ne!(
+        inner.export_config.global.teacher_name_format,
+        default_export.global.teacher_name_format
+    );
+    assert_ne!(
+        inner.export_config.global.student_name_format,
+        default_export.global.student_name_format
+    );
+    assert_ne!(
+        inner.export_config.colloscope_config.display_periods,
+        default_export.colloscope_config.display_periods
     );
 }

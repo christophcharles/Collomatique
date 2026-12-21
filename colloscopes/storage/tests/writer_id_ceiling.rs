@@ -7,7 +7,10 @@
 //! would accept.
 
 use collomatique_state::{AppState, traits::Manager};
-use collomatique_state_colloscopes::{Data, NewId, Op, StudentOp, students::Student};
+use collomatique_state_colloscopes::{
+    Data, DisplayConfigOp, NewId, Op, SlotOp, StudentOp, TextOrientation, WeekOp,
+    display_config::Color, slots::Slot, students::Student, weeks::WeekDesc,
+};
 use collomatique_storage::*;
 
 /// Runs the in-memory invariant gate on a decoded document
@@ -206,5 +209,190 @@ fn one_edit_on_the_near_ceiling_fixture_passes_the_ceiling() {
     assert_eq!(
         check_encodable(state.get_data().get_inner_data()),
         Err(EncodeError::IdAboveCeiling { id: 1 << 63 })
+    );
+}
+
+#[test]
+fn display_config_week_and_slot_ids_respect_the_ceiling_and_compact_cleanly() {
+    // A document with one period (id 1), one week at the ceiling - 1, one
+    // subject (id 2), one teacher (id 3), and one slot exactly at the ceiling,
+    // both referenced by `DisplayConfig`.
+    let ceiling = u64::MAX >> 1;
+    let week_at_ceiling_minus_one = ceiling - 1;
+    let content = document(&[
+        entry(&format!(
+            r#"{{ "GeneralPlanning": {{
+                "first_week": null,
+                "periods": [
+                    {{ "id": 1, "weeks": [
+                        {{ "id": {week_at_ceiling_minus_one}, "interrogations": true, "annotation": null }}
+                    ] }}
+                ]
+            }} }}"#
+        )),
+        entry(
+            r#"{ "Subjects": [
+                {
+                    "id": 2,
+                    "name": "Mathématiques",
+                    "interrogation_parameters": {
+                        "students_per_group": { "min": 1, "max": 2 },
+                        "groups_per_interrogation": { "min": 1, "max": 1 },
+                        "duration_minutes": 60,
+                        "take_duration_into_account": true,
+                        "periodicity": { "ExactlyPeriodic": { "periodicity_in_weeks": 2 } }
+                    },
+                    "excluded_periods": []
+                }
+            ] }"#,
+        ),
+        entry(
+            r#"{ "Teachers": [
+                { "id": 3, "surname": "Rogue", "firstname": "Severus", "tel": null, "email": null, "subjects": [2] }
+            ] }"#,
+        ),
+        entry(&format!(
+            r#"{{ "Slots": [
+                {{ "subject_id": 2, "slots": [
+                    {{ "id": {ceiling}, "teacher_id": 3, "start": {{ "day": "monday", "time": "14:00" }}, "extra_info": "", "week_pattern_id": null, "cost": 0 }}
+                ] }}
+            ] }}"#
+        )),
+        format!(
+            r#"{{ "minimum_spec_version": 3, "needed_entry": false, "content": {{ "DisplayConfig": {{
+                "background_color": {{ "red": 255, "green": 255, "blue": 255 }},
+                "stripes_color_enabled": true,
+                "stripes_color": {{ "red": 220, "green": 220, "blue": 230 }},
+                "no_interrogation_color": {{ "red": 140, "green": 140, "blue": 140 }},
+                "annotation_color_enabled": true,
+                "annotation_color": {{ "red": 255, "green": 255, "blue": 0 }},
+                "incompat_violation_color_enabled": true,
+                "incompat_violation_color": {{ "red": 255, "green": 140, "blue": 105 }},
+                "week_colors": [ {{ "week_id": {week_at_ceiling_minus_one}, "color": {{ "red": 10, "green": 20, "blue": 30 }} }} ],
+                "slot_orientations": [ {{ "slot_id": {ceiling}, "orientation": "Vertical" }} ]
+            }} }} }}"#
+        ),
+    ]);
+
+    let (inner, caveats) = deserialize_data(&content).expect("Ceiling DisplayConfig should decode");
+    assert!(caveats.is_empty());
+    let data = gate(inner);
+    assert_eq!(check_encodable(data.get_inner_data()), Ok(()));
+    assert!(serialize_data(data.get_inner_data()).is_ok());
+
+    // Adding one week and one slot past the ceiling and referencing both in
+    // `DisplayConfig` makes the document unwritable until compacted.
+    let mut state = AppState::<_, String>::new(data);
+    let period_id = state
+        .get_data()
+        .get_inner_data()
+        .params
+        .periods
+        .period_ids()
+        .next()
+        .unwrap();
+    let subject_id = state
+        .get_data()
+        .get_inner_data()
+        .params
+        .subjects
+        .ordered_subject_list
+        .keys()
+        .next()
+        .unwrap();
+    let teacher_id = state
+        .get_data()
+        .get_inner_data()
+        .params
+        .teachers
+        .teacher_map
+        .keys()
+        .next()
+        .unwrap();
+
+    let Some(NewId::WeekId(new_week_id)) = state
+        .apply(
+            Op::Week(WeekOp::AddFront(period_id, WeekDesc::new(true))),
+            "Add week past ceiling".to_string(),
+        )
+        .expect("AddWeek should succeed")
+    else {
+        panic!("Expected WeekId");
+    };
+    state
+        .apply(
+            Op::DisplayConfig(DisplayConfigOp::SetWeekColor(
+                new_week_id,
+                Some(Color {
+                    red: 1,
+                    green: 2,
+                    blue: 3,
+                }),
+            )),
+            "Set color on new week".to_string(),
+        )
+        .expect("SetWeekColor should succeed");
+
+    let Some(NewId::SlotId(new_slot_id)) = state
+        .apply(
+            Op::Slot(SlotOp::AddAfter(
+                None,
+                Slot {
+                    subject_id,
+                    teacher_id,
+                    start_time: collomatique_time::SlotStart {
+                        weekday: collomatique_time::Weekday(chrono::Weekday::Tue),
+                        start_time: collomatique_time::WholeMinuteTime::new(
+                            chrono::NaiveTime::from_hms_opt(15, 0, 0).unwrap(),
+                        )
+                        .unwrap(),
+                    },
+                    extra_info: String::new(),
+                    week_pattern: None,
+                    cost: 0,
+                },
+            )),
+            "Add slot past ceiling".to_string(),
+        )
+        .expect("AddSlot should succeed")
+    else {
+        panic!("Expected SlotId");
+    };
+    state
+        .apply(
+            Op::DisplayConfig(DisplayConfigOp::SetSlotOrientation(
+                new_slot_id,
+                Some(TextOrientation::Horizontal),
+            )),
+            "Set orientation on new slot".to_string(),
+        )
+        .expect("SetSlotOrientation should succeed");
+
+    assert_eq!(
+        check_encodable(state.get_data().get_inner_data()),
+        Err(EncodeError::IdAboveCeiling { id: 1 << 63 })
+    );
+    assert_eq!(
+        serialize_data(state.get_data().get_inner_data()),
+        Err(EncodeError::IdAboveCeiling { id: 1 << 63 })
+    );
+
+    // Compacting remaps DisplayConfig's week_colors and slot_orientations too.
+    let compacted = state.get_data().get_inner_data().clone().compact_ids();
+    let rescued = serialize_data(&compacted).expect("Compacted DisplayConfig should be writable");
+    let (reloaded, caveats) = deserialize_data(&rescued).expect("Rescued file should decode");
+    assert!(caveats.is_empty());
+    let reloaded = gate(reloaded);
+    assert_eq!(
+        reloaded.get_inner_data().display_config.week_colors.len(),
+        2
+    );
+    assert_eq!(
+        reloaded
+            .get_inner_data()
+            .display_config
+            .slot_orientations
+            .len(),
+        2
     );
 }

@@ -22,8 +22,9 @@ pub mod scalars;
 pub mod assignments;
 pub mod balancing;
 pub mod colloscope;
+pub mod display_config;
 pub mod export_config;
-pub mod export_incompat_violation_color;
+pub mod export_settings;
 pub mod general_planning;
 pub mod group_list_associations;
 pub mod group_lists;
@@ -32,7 +33,6 @@ pub mod incompat_overrides;
 pub mod incompatibilities;
 pub mod pairings;
 pub mod settings;
-pub mod slot_export_orientations;
 pub mod slot_pairings;
 pub mod slots;
 pub mod students;
@@ -70,10 +70,10 @@ pub enum Block {
     Colloscope(colloscope::Colloscope),
     ExportConfig(export_config::ExportConfig),
     SubjectWeekPatterns(subject_week_patterns::SubjectWeekPatterns),
-    SlotExportOrientations(slot_export_orientations::SlotExportOrientations),
+    DisplayConfig(display_config::DisplayConfig),
     IncompatLevels(incompat_levels::IncompatLevels),
     IncompatOverrides(incompat_overrides::IncompatOverrides),
-    ExportIncompatViolationColor(export_incompat_violation_color::ExportIncompatViolationColor),
+    ExportSettings(export_settings::ExportSettings),
 }
 
 /// The name of a spec-2 block, without its payload
@@ -99,10 +99,10 @@ pub enum BlockName {
     Colloscope,
     ExportConfig,
     SubjectWeekPatterns,
-    SlotExportOrientations,
+    DisplayConfig,
     IncompatLevels,
     IncompatOverrides,
-    ExportIncompatViolationColor,
+    ExportSettings,
 }
 
 impl BlockName {
@@ -125,10 +125,10 @@ impl BlockName {
         BlockName::Colloscope,
         BlockName::ExportConfig,
         BlockName::SubjectWeekPatterns,
-        BlockName::SlotExportOrientations,
+        BlockName::DisplayConfig,
         BlockName::IncompatLevels,
         BlockName::IncompatOverrides,
-        BlockName::ExportIncompatViolationColor,
+        BlockName::ExportSettings,
     ];
 
     /// The spec level at which this block was introduced — the canonical
@@ -139,10 +139,10 @@ impl BlockName {
     pub(crate) fn canonical_spec_version(self) -> u32 {
         match self {
             BlockName::SubjectWeekPatterns
-            | BlockName::SlotExportOrientations
+            | BlockName::DisplayConfig
             | BlockName::IncompatLevels
             | BlockName::IncompatOverrides
-            | BlockName::ExportIncompatViolationColor => 3,
+            | BlockName::ExportSettings => 3,
             _ => 2,
         }
     }
@@ -155,7 +155,7 @@ impl BlockName {
     /// the document.
     pub(crate) fn canonical_needed_entry(self) -> bool {
         match self {
-            BlockName::SlotExportOrientations | BlockName::ExportIncompatViolationColor => false,
+            BlockName::DisplayConfig | BlockName::ExportSettings => false,
             _ => true,
         }
     }
@@ -180,10 +180,10 @@ impl BlockName {
             BlockName::Colloscope => "Colloscope",
             BlockName::ExportConfig => "ExportConfig",
             BlockName::SubjectWeekPatterns => "SubjectWeekPatterns",
-            BlockName::SlotExportOrientations => "SlotExportOrientations",
+            BlockName::DisplayConfig => "DisplayConfig",
             BlockName::IncompatLevels => "IncompatLevels",
             BlockName::IncompatOverrides => "IncompatOverrides",
-            BlockName::ExportIncompatViolationColor => "ExportIncompatViolationColor",
+            BlockName::ExportSettings => "ExportSettings",
         }
     }
 
@@ -217,10 +217,10 @@ impl Block {
             Block::Colloscope(_) => BlockName::Colloscope,
             Block::ExportConfig(_) => BlockName::ExportConfig,
             Block::SubjectWeekPatterns(_) => BlockName::SubjectWeekPatterns,
-            Block::SlotExportOrientations(_) => BlockName::SlotExportOrientations,
+            Block::DisplayConfig(_) => BlockName::DisplayConfig,
             Block::IncompatLevels(_) => BlockName::IncompatLevels,
             Block::IncompatOverrides(_) => BlockName::IncompatOverrides,
-            Block::ExportIncompatViolationColor(_) => BlockName::ExportIncompatViolationColor,
+            Block::ExportSettings(_) => BlockName::ExportSettings,
         }
     }
 }
@@ -253,11 +253,10 @@ pub struct Blocks {
     pub colloscope: Option<colloscope::Colloscope>,
     pub export_config: Option<export_config::ExportConfig>,
     pub subject_week_patterns: Option<subject_week_patterns::SubjectWeekPatterns>,
-    pub slot_export_orientations: Option<slot_export_orientations::SlotExportOrientations>,
+    pub display_config: Option<display_config::DisplayConfig>,
     pub incompat_levels: Option<incompat_levels::IncompatLevels>,
     pub incompat_overrides: Option<incompat_overrides::IncompatOverrides>,
-    pub export_incompat_violation_color:
-        Option<export_incompat_violation_color::ExportIncompatViolationColor>,
+    pub export_settings: Option<export_settings::ExportSettings>,
 }
 
 #[cfg(test)]

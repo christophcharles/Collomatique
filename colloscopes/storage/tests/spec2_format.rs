@@ -34,8 +34,8 @@ fn entry_at(version: u32, needed_entry: bool, content: &str) -> String {
 }
 
 /// An entry for a block introduced by spec 2, which is all of them but
-/// `SubjectWeekPatterns`, `SlotExportOrientations`, `IncompatLevels`,
-/// `IncompatOverrides` and `ExportIncompatViolationColor`
+/// `SubjectWeekPatterns`, `DisplayConfig`, `IncompatLevels`,
+/// `IncompatOverrides` and `ExportSettings`
 fn entry(content: &str) -> String {
     entry_at_version(2, content)
 }
@@ -137,7 +137,7 @@ fn blank_data_serializes_to_zero_blocks() {
     // canonical form omits them all. In particular this pins the
     // equivalence of the in-memory defaults and the frozen format
     // defaults for the blocks with non-trivial ones (Balancing,
-    // ExportConfig).
+    // DisplayConfig, ExportSettings).
     let data = collomatique_state_colloscopes::Data::new();
 
     let content = serialize_data(data.get_inner_data()).expect("Data should be writable");
@@ -492,19 +492,31 @@ fn known_block_with_non_canonical_envelope_values_is_rejected() {
         DecodeError::MismatchedSpecRequirementInEntry("SubjectWeekPatterns")
     );
 
-    // `needed_entry` is per block too: the one block that declares `false`
-    // is invalid declaring `true`, and so is a spec-2 stamp on it.
-    const ORIENTATIONS_BLOCK: &str =
-        r#"{ "SlotExportOrientations": [ { "slot_id": 7, "orientation": "Vertical" } ] }"#;
-    let needed = document(&[entry_at(3, true, ORIENTATIONS_BLOCK)]);
+    // `needed_entry` is per block too: `DisplayConfig` and `ExportSettings`
+    // declare `minimum_spec_version: 3` and `needed_entry: false`, while
+    // legacy `ExportConfig` declares `minimum_spec_version: 2` and
+    // `needed_entry: true`.
+    const DISPLAY_CONFIG_BLOCK: &str = r#"{ "DisplayConfig": {
+        "background_color": { "red": 255, "green": 255, "blue": 255 },
+        "stripes_color_enabled": true,
+        "stripes_color": { "red": 220, "green": 220, "blue": 230 },
+        "no_interrogation_color": { "red": 140, "green": 140, "blue": 140 },
+        "annotation_color_enabled": true,
+        "annotation_color": { "red": 255, "green": 255, "blue": 0 },
+        "incompat_violation_color_enabled": false,
+        "incompat_violation_color": { "red": 220, "green": 80, "blue": 60 },
+        "week_colors": [],
+        "slot_orientations": []
+    } }"#;
+    let display_needed = document(&[entry_at(3, true, DISPLAY_CONFIG_BLOCK)]);
     assert_eq!(
-        expect_decode_error(&needed),
-        DecodeError::MismatchedSpecRequirementInEntry("SlotExportOrientations")
+        expect_decode_error(&display_needed),
+        DecodeError::MismatchedSpecRequirementInEntry("DisplayConfig")
     );
-    let spec_2 = document(&[entry_at(2, false, ORIENTATIONS_BLOCK)]);
+    let display_spec_2 = document(&[entry_at(2, false, DISPLAY_CONFIG_BLOCK)]);
     assert_eq!(
-        expect_decode_error(&spec_2),
-        DecodeError::MismatchedSpecRequirementInEntry("SlotExportOrientations")
+        expect_decode_error(&display_spec_2),
+        DecodeError::MismatchedSpecRequirementInEntry("DisplayConfig")
     );
 
     // The two incompatibility level/override blocks are spec 3 and needed.
@@ -533,16 +545,75 @@ fn known_block_with_non_canonical_envelope_values_is_rejected() {
         DecodeError::MismatchedSpecRequirementInEntry("IncompatOverrides")
     );
 
-    const VIOLATION_COLOR_BLOCK: &str = r#"{ "ExportIncompatViolationColor": { "enabled": false, "color": { "red": 220, "green": 80, "blue": 60 } } }"#;
-    let violation_color_spec_2 = document(&[entry_at(2, false, VIOLATION_COLOR_BLOCK)]);
+    const EXPORT_SETTINGS_BLOCK: &str = r#"{ "ExportSettings": {
+        "global": {
+            "teacher_name_format": "InitialSurname",
+            "student_name_format": "SurnameOnly"
+        },
+        "colloscope_enabled": true,
+        "all_groups_enabled": true,
+        "automatic_groups_enabled": false,
+        "prefilled_groups_enabled": false,
+        "per_group_list_enabled": true,
+        "colloscope_config": {
+            "sheet_name": "Colloscope",
+            "extra_info_column_enabled": true,
+            "extra_info_column_name": "Info",
+            "teacher_email_enabled": true,
+            "teacher_email": "Contact",
+            "teacher_tel_enabled": false,
+            "teacher_tel": "",
+            "orientation": "Landscape",
+            "display_periods": false,
+            "display_week_dates": true,
+            "display_annotations": true
+        },
+        "all_groups_config": {
+            "sheet_name": "Tous les groupes",
+            "orientation": null,
+            "show_emails": true,
+            "show_tel": false
+        },
+        "automatic_groups_config": {
+            "sheet_name": "Groupes automatiques",
+            "orientation": null,
+            "show_emails": true,
+            "show_tel": false
+        },
+        "prefilled_groups_config": {
+            "sheet_name": "Groupes préremplis",
+            "orientation": null,
+            "show_emails": true,
+            "show_tel": false
+        },
+        "per_group_list_config": {
+            "orientation": "Portrait",
+            "show_emails": true,
+            "show_tel": false,
+            "center_vertically": false
+        }
+    } }"#;
+    let export_settings_spec_2 = document(&[entry_at(2, false, EXPORT_SETTINGS_BLOCK)]);
     assert_eq!(
-        expect_decode_error(&violation_color_spec_2),
-        DecodeError::MismatchedSpecRequirementInEntry("ExportIncompatViolationColor")
+        expect_decode_error(&export_settings_spec_2),
+        DecodeError::MismatchedSpecRequirementInEntry("ExportSettings")
     );
-    let violation_color_needed = document(&[entry_at(3, true, VIOLATION_COLOR_BLOCK)]);
+    let export_settings_needed = document(&[entry_at(3, true, EXPORT_SETTINGS_BLOCK)]);
     assert_eq!(
-        expect_decode_error(&violation_color_needed),
-        DecodeError::MismatchedSpecRequirementInEntry("ExportIncompatViolationColor")
+        expect_decode_error(&export_settings_needed),
+        DecodeError::MismatchedSpecRequirementInEntry("ExportSettings")
+    );
+
+    let legacy_export_spec_3 = document(&[entry_at(3, true, LEGACY_DEFAULT_EXPORT_CONFIG_BLOCK)]);
+    assert_eq!(
+        expect_decode_error(&legacy_export_spec_3),
+        DecodeError::MismatchedSpecRequirementInEntry("ExportConfig")
+    );
+    let legacy_export_not_needed =
+        document(&[entry_at(2, false, LEGACY_DEFAULT_EXPORT_CONFIG_BLOCK)]);
+    assert_eq!(
+        expect_decode_error(&legacy_export_not_needed),
+        DecodeError::MismatchedSpecRequirementInEntry("ExportConfig")
     );
 }
 
@@ -1728,20 +1799,19 @@ fn colloscope_row_on_a_subject_pattern_on_week_decodes() {
     assert!(caveats.is_empty());
 }
 
-/// A scheduling setup with one slot forcing, or not, a text orientation
+/// A scheduling setup for `DisplayConfig` tests
 ///
-/// One period of one week, one subject (id 2) with interrogations, one
-/// teacher, and one slot (id 7). `rows` is the `SlotExportOrientations`
-/// block under test, spelled out so the dangling case can point it at a
-/// slot that does not exist.
-fn slot_orientation_document(rows: &str, extra: &[String]) -> String {
+/// One period of two weeks (ids 20 and 21), one subject (id 2) with
+/// interrogations, one teacher, and two slots (ids 7 and 8).
+fn display_config_document(display_config: &str, extra: &[String]) -> String {
     let mut entries = vec![
         entry(
             r#"{ "GeneralPlanning": {
                 "first_week": null,
                 "periods": [
                     { "id": 1, "weeks": [
-                        { "id": 20, "interrogations": true, "annotation": null }
+                        { "id": 20, "interrogations": true, "annotation": "Rentrée" },
+                        { "id": 21, "interrogations": false, "annotation": "Vacances" }
                     ] }
                 ]
             } }"#,
@@ -1758,94 +1828,239 @@ fn slot_orientation_document(rows: &str, extra: &[String]) -> String {
         entry(
             r#"{ "Slots": [
                 { "subject_id": 2, "slots": [
-                    { "id": 7, "teacher_id": 3, "start": { "day": "monday", "time": "14:00" }, "extra_info": "", "week_pattern_id": null, "cost": 0 }
+                    { "id": 7, "teacher_id": 3, "start": { "day": "monday", "time": "14:00" }, "extra_info": "", "week_pattern_id": null, "cost": 0 },
+                    { "id": 8, "teacher_id": 3, "start": { "day": "tuesday", "time": "14:00" }, "extra_info": "", "week_pattern_id": null, "cost": 0 }
                 ] }
             ] }"#,
         ),
         entry_at(
             3,
             false,
-            &format!(r#"{{ "SlotExportOrientations": {rows} }}"#),
+            &format!(r#"{{ "DisplayConfig": {display_config} }}"#),
         ),
     ];
     entries.extend_from_slice(extra);
     document(&entries)
 }
 
+const DEFAULT_DISPLAY_CONFIG_PAYLOAD: &str = r#"{
+    "background_color": { "red": 255, "green": 255, "blue": 255 },
+    "stripes_color_enabled": true,
+    "stripes_color": { "red": 220, "green": 220, "blue": 230 },
+    "no_interrogation_color": { "red": 140, "green": 140, "blue": 140 },
+    "annotation_color_enabled": true,
+    "annotation_color": { "red": 255, "green": 255, "blue": 0 },
+    "incompat_violation_color_enabled": true,
+    "incompat_violation_color": { "red": 255, "green": 140, "blue": 105 },
+    "week_colors": [],
+    "slot_orientations": []
+}"#;
+
 #[test]
-fn slot_export_orientation_slot_must_exist() {
-    let content =
-        slot_orientation_document(r#"[ { "slot_id": 99, "orientation": "Vertical" } ]"#, &[]);
+fn display_config_week_color_week_must_exist() {
+    let payload = DEFAULT_DISPLAY_CONFIG_PAYLOAD.replace(
+        r#""week_colors": []"#,
+        r#""week_colors": [ { "week_id": 99, "color": { "red": 0, "green": 128, "blue": 0 } } ]"#,
+    );
+    let content = display_config_document(&payload, &[]);
 
     assert_eq!(
         expect_decode_error(&content),
-        dangling("SlotExportOrientations", RowKey::Id(99), IdKind::Slot, 99)
+        dangling("DisplayConfig", RowKey::Id(99), IdKind::Week, 99)
     );
 }
 
 #[test]
-fn slot_export_orientation_decodes_and_reserializes_identically() {
-    let content =
-        slot_orientation_document(r#"[ { "slot_id": 7, "orientation": "Vertical" } ]"#, &[]);
+fn display_config_slot_orientation_slot_must_exist() {
+    let payload = DEFAULT_DISPLAY_CONFIG_PAYLOAD.replace(
+        r#""slot_orientations": []"#,
+        r#""slot_orientations": [ { "slot_id": 99, "orientation": "Vertical" } ]"#,
+    );
+    let content = display_config_document(&payload, &[]);
+
+    assert_eq!(
+        expect_decode_error(&content),
+        dangling("DisplayConfig", RowKey::Id(99), IdKind::Slot, 99)
+    );
+}
+
+#[test]
+fn display_config_decodes_and_reserializes_canonically() {
+    // Deliberately unsorted week_colors and slot_orientations in input to
+    // verify that canonical re-serialization sorts both by ascending id.
+    let content = display_config_document(
+        r#"{
+            "background_color": { "red": 240, "green": 240, "blue": 255 },
+            "stripes_color_enabled": false,
+            "stripes_color": { "red": 200, "green": 200, "blue": 200 },
+            "no_interrogation_color": { "red": 128, "green": 128, "blue": 128 },
+            "annotation_color_enabled": false,
+            "annotation_color": { "red": 255, "green": 230, "blue": 100 },
+            "incompat_violation_color_enabled": false,
+            "incompat_violation_color": { "red": 220, "green": 80, "blue": 60 },
+            "week_colors": [
+                { "week_id": 21, "color": { "red": 0, "green": 128, "blue": 0 } },
+                { "week_id": 20, "color": { "red": 10, "green": 20, "blue": 30 } }
+            ],
+            "slot_orientations": [
+                { "slot_id": 8, "orientation": "Horizontal" },
+                { "slot_id": 7, "orientation": "Vertical" }
+            ]
+        }"#,
+        &[],
+    );
 
     let (inner, caveats) = deserialize_data(&content).expect("The document should decode");
     assert!(caveats.is_empty());
-    let forced: Vec<_> = inner
-        .params
-        .export_orientations
-        .slots
+    let data = gate(inner);
+    let dc = &data.get_inner_data().display_config;
+    assert_eq!(
+        dc.palette.background_color,
+        collomatique_state_colloscopes::display_config::Color {
+            red: 240,
+            green: 240,
+            blue: 255
+        }
+    );
+    assert!(!dc.palette.stripes_color_enabled);
+    assert!(!dc.palette.annotation_color_enabled);
+    assert!(!dc.palette.incompat_violation_color_enabled);
+    assert_eq!(
+        dc.palette.incompat_violation_color,
+        collomatique_state_colloscopes::display_config::Color {
+            red: 220,
+            green: 80,
+            blue: 60
+        }
+    );
+    let week_colors: Vec<_> = dc
+        .week_colors
         .iter()
-        .map(|(slot_id, orientation)| (slot_id.inner(), *orientation))
+        .map(|(w, c)| (w.inner(), *c))
         .collect();
     assert_eq!(
-        forced,
-        vec![(7, collomatique_state_colloscopes::TextOrientation::Vertical)]
+        week_colors,
+        vec![
+            (
+                20,
+                collomatique_state_colloscopes::display_config::Color {
+                    red: 10,
+                    green: 20,
+                    blue: 30
+                }
+            ),
+            (
+                21,
+                collomatique_state_colloscopes::display_config::Color {
+                    red: 0,
+                    green: 128,
+                    blue: 0
+                }
+            ),
+        ]
+    );
+    let orientations: Vec<_> = dc
+        .slot_orientations
+        .iter()
+        .map(|(s, o)| (s.inner(), *o))
+        .collect();
+    assert_eq!(
+        orientations,
+        vec![
+            (7, collomatique_state_colloscopes::TextOrientation::Vertical),
+            (
+                8,
+                collomatique_state_colloscopes::TextOrientation::Horizontal
+            ),
+        ]
     );
 
-    // The writer stamps the block's own envelope values: it is the only
-    // entry declaring 3, and it is not needed.
     let reserialized =
-        serialize_data(gate(inner).get_inner_data()).expect("The document should be writable");
+        serialize_data(data.get_inner_data()).expect("The document should be writable");
     let value: serde_json::Value = serde_json::from_str(&reserialized).unwrap();
     let entries = value["entries"].as_array().expect("entries is an array");
-    let spec_3: Vec<_> = entries
+    let dc_entry = entries
         .iter()
-        .filter(|entry| entry["minimum_spec_version"] == serde_json::json!(3))
-        .map(|entry| {
-            (
-                entry["content"].get("SlotExportOrientations").is_some(),
-                entry["needed_entry"].clone(),
-            )
-        })
-        .collect();
-    assert_eq!(spec_3, vec![(true, serde_json::json!(false))]);
-
-    let (decoded_again, _caveats) =
-        deserialize_data(&reserialized).expect("Reserialized document should decode");
+        .find(|entry| entry["content"].get("DisplayConfig").is_some())
+        .expect("DisplayConfig block should be present");
+    assert_eq!(dc_entry["minimum_spec_version"], serde_json::json!(3));
+    assert_eq!(dc_entry["needed_entry"], serde_json::json!(false));
     assert_eq!(
-        serialize_data(gate(decoded_again).get_inner_data()).expect("still writable"),
+        dc_entry["content"]["DisplayConfig"]["week_colors"],
+        serde_json::json!([
+            { "week_id": 20, "color": { "red": 10, "green": 20, "blue": 30 } },
+            { "week_id": 21, "color": { "red": 0, "green": 128, "blue": 0 } }
+        ])
+    );
+    assert_eq!(
+        dc_entry["content"]["DisplayConfig"]["slot_orientations"],
+        serde_json::json!([
+            { "slot_id": 7, "orientation": "Vertical" },
+            { "slot_id": 8, "orientation": "Horizontal" }
+        ])
+    );
+
+    let (decoded_again, caveats_again) =
+        deserialize_data(&reserialized).expect("Reserialized document should decode");
+    assert!(caveats_again.is_empty());
+    assert_eq!(gate(decoded_again), data);
+    assert_eq!(
+        serialize_data(data.get_inner_data()).expect("still writable"),
         reserialized
     );
 }
 
 #[test]
-fn slot_export_orientation_block_is_omitted_when_the_table_is_empty() {
-    let content = slot_orientation_document("[]", &[]);
+fn display_config_is_omitted_when_default() {
+    let content = display_config_document(DEFAULT_DISPLAY_CONFIG_PAYLOAD, &[]);
 
     let (inner, caveats) = deserialize_data(&content).expect("The document should decode");
     assert!(caveats.is_empty());
-    assert!(inner.params.export_orientations.slots.is_empty());
+    let data = gate(inner);
+    assert_eq!(
+        data.get_inner_data().display_config,
+        collomatique_state_colloscopes::display_config::DisplayConfig::default()
+    );
 
     let reserialized =
-        serialize_data(gate(inner).get_inner_data()).expect("The document should be writable");
+        serialize_data(data.get_inner_data()).expect("The document should be writable");
     let value: serde_json::Value = serde_json::from_str(&reserialized).unwrap();
     assert!(
         value["entries"]
             .as_array()
             .expect("entries is an array")
             .iter()
-            .all(|entry| entry["content"].get("SlotExportOrientations").is_none())
+            .all(|entry| entry["content"].get("DisplayConfig").is_none())
     );
+}
+
+#[test]
+fn display_config_rejects_missing_and_unknown_fields() {
+    let missing_field = document(&[entry_at(
+        3,
+        false,
+        r#"{ "DisplayConfig": { "week_colors": [], "slot_orientations": [] } }"#,
+    )]);
+    let error = expect_decode_error(&missing_field);
+    let DecodeError::IllformedBlock { block, .. } = error else {
+        panic!("The error should be IllformedBlock, got {error:?}");
+    };
+    assert_eq!(block, "DisplayConfig");
+
+    let unknown_payload = DEFAULT_DISPLAY_CONFIG_PAYLOAD.replace(
+        r#""slot_orientations": []"#,
+        r#""slot_orientations": [], "extra": 1"#,
+    );
+    let unknown_field = document(&[entry_at(
+        3,
+        false,
+        &format!(r#"{{ "DisplayConfig": {unknown_payload} }}"#),
+    )]);
+    let error = expect_decode_error(&unknown_field);
+    let DecodeError::IllformedBlock { block, .. } = error else {
+        panic!("The error should be IllformedBlock, got {error:?}");
+    };
+    assert_eq!(block, "DisplayConfig");
 }
 
 /// A minimal setup for `IncompatLevels` and `IncompatOverrides` tests:
@@ -2767,6 +2982,22 @@ fn document_with_all_references_resolving_decodes() {
                 ]
             } }"#,
         ),
+        entry_at(
+            3,
+            false,
+            r#"{ "DisplayConfig": {
+                "background_color": { "red": 255, "green": 255, "blue": 255 },
+                "stripes_color_enabled": true,
+                "stripes_color": { "red": 220, "green": 220, "blue": 230 },
+                "no_interrogation_color": { "red": 140, "green": 140, "blue": 140 },
+                "annotation_color_enabled": true,
+                "annotation_color": { "red": 255, "green": 255, "blue": 0 },
+                "incompat_violation_color_enabled": true,
+                "incompat_violation_color": { "red": 255, "green": 140, "blue": 105 },
+                "week_colors": [ { "week_id": 43, "color": { "red": 0, "green": 128, "blue": 0 } } ],
+                "slot_orientations": [ { "slot_id": 7, "orientation": "Vertical" } ]
+            } }"#,
+        ),
         entry_at_version(
             3,
             r#"{ "IncompatLevels": [ { "incompat_id": 9, "level": "soft" } ] }"#,
@@ -3358,44 +3589,207 @@ fn a_week_without_an_id_is_rejected() {
     );
 }
 
+const DEFAULT_EXPORT_SETTINGS_BLOCK: &str = r#"{ "ExportSettings": {
+    "global": {
+        "teacher_name_format": "SurnameOnly",
+        "student_name_format": "SurnameAndFirstname"
+    },
+    "colloscope_enabled": true,
+    "all_groups_enabled": true,
+    "automatic_groups_enabled": false,
+    "prefilled_groups_enabled": false,
+    "per_group_list_enabled": true,
+    "colloscope_config": {
+        "sheet_name": "Colloscope",
+        "extra_info_column_enabled": true,
+        "extra_info_column_name": "Info",
+        "teacher_email_enabled": true,
+        "teacher_email": "Contact",
+        "teacher_tel_enabled": false,
+        "teacher_tel": "",
+        "orientation": "Landscape",
+        "display_periods": true,
+        "display_week_dates": true,
+        "display_annotations": true
+    },
+    "all_groups_config": {
+        "sheet_name": "Tous les groupes",
+        "orientation": null,
+        "show_emails": true,
+        "show_tel": false
+    },
+    "automatic_groups_config": {
+        "sheet_name": "Groupes automatiques",
+        "orientation": null,
+        "show_emails": true,
+        "show_tel": false
+    },
+    "prefilled_groups_config": {
+        "sheet_name": "Groupes préremplis",
+        "orientation": null,
+        "show_emails": true,
+        "show_tel": false
+    },
+    "per_group_list_config": {
+        "orientation": "Portrait",
+        "show_emails": true,
+        "show_tel": false,
+        "center_vertically": false
+    }
+} }"#;
+
+const LEGACY_DEFAULT_EXPORT_CONFIG_BLOCK: &str = r#"{ "ExportConfig": {
+    "global": {
+        "background_color": { "red": 255, "green": 255, "blue": 255 },
+        "stripes_color_enabled": true,
+        "stripes_color": { "red": 220, "green": 220, "blue": 230 }
+    },
+    "colloscope_enabled": true,
+    "all_groups_enabled": true,
+    "automatic_groups_enabled": false,
+    "prefilled_groups_enabled": false,
+    "per_group_list_enabled": true,
+    "colloscope_config": {
+        "sheet_name": "Colloscope",
+        "extra_info_column_enabled": true,
+        "extra_info_column_name": "Info",
+        "teacher_email_enabled": true,
+        "teacher_email": "Contact",
+        "teacher_tel_enabled": false,
+        "teacher_tel": "",
+        "orientation": "Landscape",
+        "display_week_dates": true,
+        "display_annotations": true,
+        "no_interrogation_color": { "red": 140, "green": 140, "blue": 140 },
+        "annotation_color_enabled": true,
+        "annotation_color": { "red": 255, "green": 255, "blue": 0 },
+        "extra_colors": []
+    },
+    "all_groups_config": {
+        "sheet_name": "Tous les groupes",
+        "orientation": null,
+        "show_emails": true,
+        "show_tel": false
+    },
+    "automatic_groups_config": {
+        "sheet_name": "Groupes automatiques",
+        "orientation": null,
+        "show_emails": true,
+        "show_tel": false
+    },
+    "prefilled_groups_config": {
+        "sheet_name": "Groupes préremplis",
+        "orientation": null,
+        "show_emails": true,
+        "show_tel": false
+    },
+    "per_group_list_config": {
+        "orientation": "Portrait",
+        "show_emails": true,
+        "show_tel": false,
+        "center_vertically": false
+    }
+} }"#;
+
 #[test]
-fn export_incompat_violation_color_round_trips_with_canonical_envelope() {
+fn export_settings_round_trips_with_canonical_envelope() {
     let content = document(&[entry_at(
         3,
         false,
-        r#"{ "ExportIncompatViolationColor": { "enabled": false, "color": { "red": 220, "green": 80, "blue": 60 } } }"#,
+        r#"{ "ExportSettings": {
+            "global": {
+                "teacher_name_format": "InitialSurname",
+                "student_name_format": "FirstnameOnly"
+            },
+            "colloscope_enabled": false,
+            "all_groups_enabled": true,
+            "automatic_groups_enabled": true,
+            "prefilled_groups_enabled": false,
+            "per_group_list_enabled": false,
+            "colloscope_config": {
+                "sheet_name": "Feuille colles",
+                "extra_info_column_enabled": false,
+                "extra_info_column_name": "Salle",
+                "teacher_email_enabled": false,
+                "teacher_email": "Email",
+                "teacher_tel_enabled": true,
+                "teacher_tel": "Tél",
+                "orientation": "Portrait",
+                "display_periods": false,
+                "display_week_dates": false,
+                "display_annotations": false
+            },
+            "all_groups_config": {
+                "sheet_name": "Tous",
+                "orientation": "Landscape",
+                "show_emails": false,
+                "show_tel": true
+            },
+            "automatic_groups_config": {
+                "sheet_name": "Auto",
+                "orientation": "Portrait",
+                "show_emails": true,
+                "show_tel": true
+            },
+            "prefilled_groups_config": {
+                "sheet_name": "Fixes",
+                "orientation": null,
+                "show_emails": false,
+                "show_tel": false
+            },
+            "per_group_list_config": {
+                "orientation": "Landscape",
+                "show_emails": false,
+                "show_tel": true,
+                "center_vertically": true
+            }
+        } }"#,
     )]);
 
     let (inner, caveats) = deserialize_data(&content).expect("The document should decode");
     assert!(caveats.is_empty());
     let data = gate(inner);
-    let cc = &data.get_inner_data().export_config.colloscope_config;
-    assert!(!cc.incompat_violation_color_enabled);
+    let ec = &data.get_inner_data().export_config;
     assert_eq!(
-        cc.incompat_violation_color,
-        collomatique_state_colloscopes::export_config::Color {
-            red: 220,
-            green: 80,
-            blue: 60,
-        }
+        ec.global.teacher_name_format,
+        collomatique_state_colloscopes::export_config::TeacherNameFormat::InitialSurname
     );
+    assert_eq!(
+        ec.global.student_name_format,
+        collomatique_state_colloscopes::export_config::StudentNameFormat::FirstnameOnly
+    );
+    assert!(!ec.colloscope_enabled);
+    assert!(ec.automatic_groups_enabled);
+    assert!(!ec.colloscope_config.display_periods);
+    assert_eq!(ec.colloscope_config.sheet_name, "Feuille colles");
+    assert!(ec.per_group_list_config.center_vertically);
 
     let reserialized =
         serialize_data(data.get_inner_data()).expect("The document should be writable");
     let value: serde_json::Value = serde_json::from_str(&reserialized).unwrap();
     let entries = value["entries"].as_array().expect("entries is an array");
-    let color_entry = entries
+    assert!(
+        entries
+            .iter()
+            .all(|e| e["content"].get("ExportConfig").is_none()),
+        "spec-3 writer must never emit legacy ExportConfig"
+    );
+    let settings_entry = entries
         .iter()
-        .find(|e| e["content"].get("ExportIncompatViolationColor").is_some())
-        .expect("ExportIncompatViolationColor block should be present");
-    assert_eq!(color_entry["minimum_spec_version"], serde_json::json!(3));
-    assert_eq!(color_entry["needed_entry"], serde_json::json!(false));
+        .find(|e| e["content"].get("ExportSettings").is_some())
+        .expect("ExportSettings block should be present");
+    assert_eq!(settings_entry["minimum_spec_version"], serde_json::json!(3));
+    assert_eq!(settings_entry["needed_entry"], serde_json::json!(false));
     assert_eq!(
-        color_entry["content"]["ExportIncompatViolationColor"],
+        settings_entry["content"]["ExportSettings"]["global"],
         serde_json::json!({
-            "enabled": false,
-            "color": { "red": 220, "green": 80, "blue": 60 }
+            "teacher_name_format": "InitialSurname",
+            "student_name_format": "FirstnameOnly"
         })
+    );
+    assert_eq!(
+        settings_entry["content"]["ExportSettings"]["colloscope_config"]["display_periods"],
+        serde_json::json!(false)
     );
 
     let (decoded_again, caveats_again) =
@@ -3409,85 +3803,380 @@ fn export_incompat_violation_color_round_trips_with_canonical_envelope() {
 }
 
 #[test]
-fn export_incompat_violation_color_is_omitted_when_default() {
-    // Absent block decodes to the default and stays omitted on reserialize.
+fn export_settings_is_omitted_when_default() {
     let absent = document(&[]);
     let (inner_absent, caveats_absent) =
         deserialize_data(&absent).expect("Empty document should decode");
     assert!(caveats_absent.is_empty());
     let data_absent = gate(inner_absent);
-    let default_cc = collomatique_state_colloscopes::export_config::ColloscopeConfig::default();
     assert_eq!(
-        data_absent
-            .get_inner_data()
-            .export_config
-            .colloscope_config
-            .incompat_violation_color_enabled,
-        default_cc.incompat_violation_color_enabled
-    );
-    assert_eq!(
-        data_absent
-            .get_inner_data()
-            .export_config
-            .colloscope_config
-            .incompat_violation_color,
-        default_cc.incompat_violation_color
-    );
-    let reserialized_absent =
-        serialize_data(data_absent.get_inner_data()).expect("Should be writable");
-    let value_absent: serde_json::Value = serde_json::from_str(&reserialized_absent).unwrap();
-    assert!(
-        value_absent["entries"]
-            .as_array()
-            .expect("entries is an array")
-            .iter()
-            .all(|e| e["content"].get("ExportIncompatViolationColor").is_none())
+        data_absent.get_inner_data().export_config,
+        collomatique_state_colloscopes::export_config::ExportConfig::default()
     );
 
-    // Explicit default block decodes to the same state and is omitted in canonical form.
-    let explicit_default = document(&[entry_at(
-        3,
-        false,
-        r#"{ "ExportIncompatViolationColor": { "enabled": true, "color": { "red": 255, "green": 140, "blue": 105 } } }"#,
-    )]);
+    let explicit_default = document(&[entry_at(3, false, DEFAULT_EXPORT_SETTINGS_BLOCK)]);
     let (inner_explicit, caveats_explicit) =
         deserialize_data(&explicit_default).expect("Explicit default block should decode");
     assert!(caveats_explicit.is_empty());
     let data_explicit = gate(inner_explicit);
     assert_eq!(data_explicit, data_absent);
-    let reserialized_explicit =
-        serialize_data(data_explicit.get_inner_data()).expect("Should be writable");
-    let value_explicit: serde_json::Value = serde_json::from_str(&reserialized_explicit).unwrap();
+
+    let reserialized = serialize_data(data_explicit.get_inner_data()).expect("Should be writable");
+    let value: serde_json::Value = serde_json::from_str(&reserialized).unwrap();
     assert!(
-        value_explicit["entries"]
+        value["entries"]
             .as_array()
             .expect("entries is an array")
             .iter()
-            .all(|e| e["content"].get("ExportIncompatViolationColor").is_none())
+            .all(|e| e["content"].get("ExportSettings").is_none())
     );
 }
 
 #[test]
-fn export_incompat_violation_color_rejects_missing_and_unknown_fields() {
+fn export_settings_rejects_missing_and_unknown_fields() {
     let missing_field = document(&[entry_at(
         3,
         false,
-        r#"{ "ExportIncompatViolationColor": { "enabled": false } }"#,
+        r#"{ "ExportSettings": { "colloscope_enabled": false } }"#,
     )]);
     let error = expect_decode_error(&missing_field);
     let DecodeError::IllformedBlock { block, .. } = error else {
         panic!("The error should be IllformedBlock, got {error:?}");
     };
-    assert_eq!(block, "ExportIncompatViolationColor");
+    assert_eq!(block, "ExportSettings");
 
     let unknown_field = document(&[entry_at(
         3,
         false,
-        r#"{ "ExportIncompatViolationColor": { "enabled": false, "color": { "red": 220, "green": 80, "blue": 60 }, "extra": 1 } }"#,
+        &DEFAULT_EXPORT_SETTINGS_BLOCK.replace(
+            r#""colloscope_enabled": true,"#,
+            r#""colloscope_enabled": true, "extra": 1,"#,
+        ),
     )]);
     let error = expect_decode_error(&unknown_field);
     let DecodeError::IllformedBlock { block, .. } = error else {
         panic!("The error should be IllformedBlock, got {error:?}");
     };
-    assert_eq!(block, "ExportIncompatViolationColor");
+    assert_eq!(block, "ExportSettings");
+}
+
+#[test]
+fn legacy_spec2_export_config_migrates_fully_and_reserializes_to_spec3() {
+    use collomatique_state_colloscopes::display_config::{Color, DisplayPalette};
+    use collomatique_state_colloscopes::export_config::{
+        PageOrientation, StudentNameFormat, TeacherNameFormat,
+    };
+
+    let content = document(&[
+        entry(
+            r#"{ "GeneralPlanning": {
+                "first_week": null,
+                "periods": [
+                    { "id": 1, "weeks": [
+                        { "id": 20, "interrogations": true, "annotation": "DS" },
+                        { "id": 21, "interrogations": true, "annotation": null },
+                        { "id": 22, "interrogations": false, "annotation": "Vacances" },
+                        { "id": 23, "interrogations": true, "annotation": "DS" }
+                    ] }
+                ]
+            } }"#,
+        ),
+        entry(
+            r#"{ "ExportConfig": {
+                "global": {
+                    "background_color": { "red": 240, "green": 240, "blue": 255 },
+                    "stripes_color_enabled": false,
+                    "stripes_color": { "red": 200, "green": 200, "blue": 200 }
+                },
+                "colloscope_enabled": false,
+                "all_groups_enabled": true,
+                "automatic_groups_enabled": true,
+                "prefilled_groups_enabled": false,
+                "per_group_list_enabled": true,
+                "colloscope_config": {
+                    "sheet_name": "Colloscope 2025",
+                    "extra_info_column_enabled": false,
+                    "extra_info_column_name": "Salle",
+                    "teacher_email_enabled": true,
+                    "teacher_email": "Courriel",
+                    "teacher_tel_enabled": true,
+                    "teacher_tel": "Tél",
+                    "orientation": "Portrait",
+                    "display_week_dates": false,
+                    "display_annotations": true,
+                    "no_interrogation_color": { "red": 120, "green": 120, "blue": 120 },
+                    "annotation_color_enabled": false,
+                    "annotation_color": { "red": 250, "green": 220, "blue": 10 },
+                    "extra_colors": [
+                        { "name": "DS", "color": { "red": 255, "green": 200, "blue": 200 } },
+                        { "name": "Orphan", "color": { "red": 1, "green": 2, "blue": 3 } },
+                        { "name": "Vacances", "color": { "red": 0, "green": 128, "blue": 0 } }
+                    ]
+                },
+                "all_groups_config": {
+                    "sheet_name": "Groupes",
+                    "orientation": "Portrait",
+                    "show_emails": false,
+                    "show_tel": true
+                },
+                "automatic_groups_config": {
+                    "sheet_name": "Groupes automatiques",
+                    "orientation": null,
+                    "show_emails": true,
+                    "show_tel": false
+                },
+                "prefilled_groups_config": {
+                    "sheet_name": "Groupes préremplis",
+                    "orientation": null,
+                    "show_emails": true,
+                    "show_tel": false
+                },
+                "per_group_list_config": {
+                    "orientation": "Landscape",
+                    "show_emails": false,
+                    "show_tel": true,
+                    "center_vertically": true
+                }
+            } }"#,
+        ),
+    ]);
+
+    let (inner, caveats) = deserialize_data(&content).expect("Legacy spec-2 file should decode");
+    assert!(caveats.is_empty());
+    let data = gate(inner);
+    let inner = data.get_inner_data();
+
+    // Palette fields migrated; incompat violation color takes its default.
+    let default_palette = DisplayPalette::default();
+    assert_eq!(
+        inner.display_config.palette,
+        DisplayPalette {
+            background_color: Color {
+                red: 240,
+                green: 240,
+                blue: 255
+            },
+            stripes_color_enabled: false,
+            stripes_color: Color {
+                red: 200,
+                green: 200,
+                blue: 200
+            },
+            no_interrogation_color: Color {
+                red: 120,
+                green: 120,
+                blue: 120
+            },
+            annotation_color_enabled: false,
+            annotation_color: Color {
+                red: 250,
+                green: 220,
+                blue: 10
+            },
+            incompat_violation_color_enabled: default_palette.incompat_violation_color_enabled,
+            incompat_violation_color: default_palette.incompat_violation_color,
+        }
+    );
+
+    // `extra_colors` migrated onto matching weeks; unannotated week 21 skipped;
+    // orphan key "Orphan" ignored.
+    let week_colors: Vec<_> = inner
+        .display_config
+        .week_colors
+        .iter()
+        .map(|(w, c)| (w.inner(), *c))
+        .collect();
+    assert_eq!(
+        week_colors,
+        vec![
+            (
+                20,
+                Color {
+                    red: 255,
+                    green: 200,
+                    blue: 200
+                }
+            ),
+            (
+                22,
+                Color {
+                    red: 0,
+                    green: 128,
+                    blue: 0
+                }
+            ),
+            (
+                23,
+                Color {
+                    red: 255,
+                    green: 200,
+                    blue: 200
+                }
+            ),
+        ]
+    );
+    assert!(inner.display_config.slot_orientations.is_empty());
+
+    // Pure export settings migrated with spec-3 defaults for new options.
+    assert_eq!(
+        inner.export_config.global.teacher_name_format,
+        TeacherNameFormat::SurnameOnly
+    );
+    assert_eq!(
+        inner.export_config.global.student_name_format,
+        StudentNameFormat::SurnameAndFirstname
+    );
+    assert!(!inner.export_config.colloscope_enabled);
+    assert!(inner.export_config.automatic_groups_enabled);
+    assert_eq!(
+        inner.export_config.colloscope_config.sheet_name,
+        "Colloscope 2025"
+    );
+    assert_eq!(
+        inner.export_config.colloscope_config.orientation,
+        PageOrientation::Portrait
+    );
+    assert!(inner.export_config.colloscope_config.display_periods);
+    assert!(!inner.export_config.colloscope_config.display_week_dates);
+    assert!(inner.export_config.per_group_list_config.center_vertically);
+
+    // Re-encoding writes canonical spec 3 (`DisplayConfig` + `ExportSettings`),
+    // never the superseded `ExportConfig`.
+    let reserialized = serialize_data(inner).expect("Migrated document should be writable");
+    let value: serde_json::Value = serde_json::from_str(&reserialized).unwrap();
+    let entries = value["entries"].as_array().expect("entries is an array");
+    assert!(
+        entries
+            .iter()
+            .all(|e| e["content"].get("ExportConfig").is_none())
+    );
+    assert!(
+        entries
+            .iter()
+            .any(|e| e["content"].get("DisplayConfig").is_some()
+                && e["minimum_spec_version"] == serde_json::json!(3)
+                && e["needed_entry"] == serde_json::json!(false))
+    );
+    assert!(
+        entries
+            .iter()
+            .any(|e| e["content"].get("ExportSettings").is_some()
+                && e["minimum_spec_version"] == serde_json::json!(3)
+                && e["needed_entry"] == serde_json::json!(false))
+    );
+
+    let (reloaded, reloaded_caveats) =
+        deserialize_data(&reserialized).expect("Re-encoded spec-3 document should decode");
+    assert!(reloaded_caveats.is_empty());
+    assert_eq!(gate(reloaded), data);
+}
+
+#[test]
+fn legacy_spec2_export_config_with_only_defaults_or_orphan_extra_colors_omits_spec3_blocks() {
+    // A spec-2 ExportConfig identical to defaults except an orphan extra_colors
+    // entry matching no week migrates to default DisplayConfig + default
+    // ExportSettings, so both blocks are omitted on canonical re-serialization.
+    let legacy_with_orphan = LEGACY_DEFAULT_EXPORT_CONFIG_BLOCK.replace(
+        r#""extra_colors": []"#,
+        r#""extra_colors": [ { "name": "Introuvable", "color": { "red": 10, "green": 20, "blue": 30 } } ]"#,
+    );
+    let content = document(&[entry(&legacy_with_orphan)]);
+    let (inner, caveats) = deserialize_data(&content).expect("Legacy spec-2 file should decode");
+    assert!(caveats.is_empty());
+    let data = gate(inner);
+    assert_eq!(
+        data.get_inner_data().display_config,
+        collomatique_state_colloscopes::display_config::DisplayConfig::default()
+    );
+    assert_eq!(
+        data.get_inner_data().export_config,
+        collomatique_state_colloscopes::export_config::ExportConfig::default()
+    );
+
+    let reserialized = serialize_data(data.get_inner_data()).expect("Should be writable");
+    let value: serde_json::Value = serde_json::from_str(&reserialized).unwrap();
+    assert_eq!(value["entries"], serde_json::json!([]));
+
+    // A spec-2 ExportConfig with only a non-default export field (and default
+    // palette) re-encodes with `ExportSettings` only, omitting `DisplayConfig`.
+    let legacy_export_only = LEGACY_DEFAULT_EXPORT_CONFIG_BLOCK.replace(
+        r#""colloscope_enabled": true"#,
+        r#""colloscope_enabled": false"#,
+    );
+    let (inner_export, caveats_export) =
+        deserialize_data(&document(&[entry(&legacy_export_only)])).expect("Should decode");
+    assert!(caveats_export.is_empty());
+    let data_export = gate(inner_export);
+    let reserialized_export =
+        serialize_data(data_export.get_inner_data()).expect("Should be writable");
+    let value_export: serde_json::Value = serde_json::from_str(&reserialized_export).unwrap();
+    let entries_export = value_export["entries"].as_array().unwrap();
+    assert_eq!(entries_export.len(), 1);
+    assert!(entries_export[0]["content"].get("ExportSettings").is_some());
+}
+
+#[test]
+fn legacy_export_config_conflicts_with_display_config_and_export_settings_in_any_order() {
+    let legacy_entry = entry(LEGACY_DEFAULT_EXPORT_CONFIG_BLOCK);
+    let display_entry = entry_at(
+        3,
+        false,
+        &format!(r#"{{ "DisplayConfig": {DEFAULT_DISPLAY_CONFIG_PAYLOAD} }}"#),
+    );
+    let settings_entry = entry_at(3, false, DEFAULT_EXPORT_SETTINGS_BLOCK);
+
+    // ExportConfig + DisplayConfig (both orders)
+    for entries in [
+        vec![legacy_entry.clone(), display_entry.clone()],
+        vec![display_entry.clone(), legacy_entry.clone()],
+    ] {
+        assert_eq!(
+            expect_decode_error(&document(&entries)),
+            DecodeError::ConflictingBlocks {
+                first: "ExportConfig",
+                second: "DisplayConfig",
+            }
+        );
+    }
+
+    // ExportConfig + ExportSettings (both orders)
+    for entries in [
+        vec![legacy_entry.clone(), settings_entry.clone()],
+        vec![settings_entry.clone(), legacy_entry.clone()],
+    ] {
+        assert_eq!(
+            expect_decode_error(&document(&entries)),
+            DecodeError::ConflictingBlocks {
+                first: "ExportConfig",
+                second: "ExportSettings",
+            }
+        );
+    }
+
+    // All three together (independent of JSON order, DisplayConfig is reported first)
+    for entries in [
+        vec![
+            legacy_entry.clone(),
+            display_entry.clone(),
+            settings_entry.clone(),
+        ],
+        vec![
+            settings_entry.clone(),
+            display_entry.clone(),
+            legacy_entry.clone(),
+        ],
+        vec![
+            settings_entry.clone(),
+            legacy_entry.clone(),
+            display_entry.clone(),
+        ],
+    ] {
+        assert_eq!(
+            expect_decode_error(&document(&entries)),
+            DecodeError::ConflictingBlocks {
+                first: "ExportConfig",
+                second: "DisplayConfig",
+            }
+        );
+    }
 }

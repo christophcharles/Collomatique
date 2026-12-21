@@ -207,6 +207,10 @@ impl FileLoader {
                 "Le fichier est mal formé et est probablement corrompu.\n(Le bloc {} apparaît plusieurs fois)",
                 block
             ),
+            DecodeError::ConflictingBlocks { first, second } => format!(
+                "Le fichier est mal formé et est probablement corrompu.\n(Les blocs {} et {} ne peuvent pas coexister dans le même fichier)",
+                first, second
+            ),
             DecodeError::IllformedBlock { block, detail } => format!(
                 "Le fichier est mal formé et est probablement corrompu.\n(Le bloc {} est mal formé : {})",
                 block, detail
