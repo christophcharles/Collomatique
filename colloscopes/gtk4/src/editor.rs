@@ -849,40 +849,12 @@ impl EditorPanel {
                 self.data.get_data().get_inner_data().export_config.clone(),
             ))
             .unwrap();
-        let annotations: BTreeSet<String> = self
-            .data
-            .get_data()
-            .get_inner_data()
-            .params
-            .walk_weeks()
-            .filter_map(|(_, _, w)| w.annotation.as_ref().map(|a| a.to_string()))
-            .collect();
         self.export_panel
             .sender()
             .send(export_panel::ExportPanelInput::Update(
                 self.data.get_data().get_inner_data().display_config.clone(),
                 self.data.get_data().get_inner_data().export_config.clone(),
                 self.file_name.path().cloned(),
-                annotations,
-                self.data
-                    .get_data()
-                    .get_inner_data()
-                    .params
-                    .subjects
-                    .clone(),
-                self.data
-                    .get_data()
-                    .get_inner_data()
-                    .params
-                    .teachers
-                    .clone(),
-                self.data.get_data().get_inner_data().params.slots.clone(),
-                self.data
-                    .get_data()
-                    .get_inner_data()
-                    .params
-                    .export_orientations
-                    .clone(),
             ))
             .unwrap();
         self.advanced_tools
