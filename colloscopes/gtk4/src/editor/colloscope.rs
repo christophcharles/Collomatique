@@ -43,6 +43,8 @@ mod group_list_dialog;
 mod group_lists_display;
 mod group_lists_window;
 mod interrogation_popover;
+mod slot_orientation_popover;
+mod week_color_popover;
 
 /// Build the incremental epoch payload from the freshly-built model: every `StudentInGroup` base
 /// variable is solved first (epoch 0), then each `GroupInInterrogation` variable is solved in the
@@ -68,6 +70,7 @@ pub enum ColloscopeInput {
     ToggleFreezeHeaders(bool),
     ShowAppearanceDialog,
     AppearanceDialogAccepted(collomatique_ops::DisplayConfigContents),
+    UpdateDisplayConfig(DisplayConfigUpdateOp),
 
     UpdateGroupList(
         collomatique_state_colloscopes::GroupListId,
@@ -772,6 +775,9 @@ impl Component for Colloscope {
                     week_id,
                     assigned_groups,
                 ) => ColloscopeInput::UpdateInterrogation(slot_id, week_id, assigned_groups),
+                colloscope_display::DisplayOutput::UpdateDisplayConfig(op) => {
+                    ColloscopeInput::UpdateDisplayConfig(op)
+                }
             },
         );
 
@@ -906,6 +912,11 @@ impl Component for Colloscope {
                     .output(ColloscopeOutput::UpdateDisplayConfig(
                         DisplayConfigUpdateOp::UpdateDisplayConfig(contents),
                     ))
+                    .unwrap();
+            }
+            ColloscopeInput::UpdateDisplayConfig(op) => {
+                sender
+                    .output(ColloscopeOutput::UpdateDisplayConfig(op))
                     .unwrap();
             }
             ColloscopeInput::ShowGroupLists => {

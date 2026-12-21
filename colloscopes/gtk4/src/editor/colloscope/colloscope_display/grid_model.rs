@@ -335,6 +335,7 @@ impl WeekColumnModel {
         if let Some(ann) = &self.annotation {
             lines.push(format!("Annotation : {ann}"));
         }
+        lines.push("Cliquer pour choisir la couleur de la semaine".to_string());
         lines.join("\n")
     }
 }
@@ -656,9 +657,17 @@ impl GridModel {
         }
     }
 
+    pub fn find_week_col(&self, week_id: WeekId) -> Option<usize> {
+        self.weeks.iter().position(|w| w.week_id == week_id)
+    }
+
+    pub fn find_slot_row(&self, slot_id: SlotId) -> Option<usize> {
+        self.rows.iter().position(|r| r.slot_id == slot_id)
+    }
+
     pub fn find_cell_coords(&self, slot_id: SlotId, week_id: WeekId) -> Option<(usize, usize)> {
-        let row = self.rows.iter().position(|r| r.slot_id == slot_id)?;
-        let col = self.weeks.iter().position(|w| w.week_id == week_id)?;
+        let row = self.find_slot_row(slot_id)?;
+        let col = self.find_week_col(week_id)?;
         Some((row, col))
     }
 }

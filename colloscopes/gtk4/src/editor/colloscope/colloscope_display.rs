@@ -7,41 +7,68 @@ use relm4::{adw, gtk};
 
 use std::cell::Cell;
 use std::collections::BTreeSet;
+use std::rc::Rc;
 
+use collomatique_ops::DisplayConfigUpdateOp;
 use collomatique_state_colloscopes::colloscope_params::Parameters;
 use collomatique_state_colloscopes::colloscopes::Colloscope;
-use collomatique_state_colloscopes::display_config::DisplayConfig;
+use collomatique_state_colloscopes::display_config::{Color, DisplayConfig};
 use collomatique_state_colloscopes::group_lists::GroupListFilling;
-use collomatique_state_colloscopes::{GroupListId, PeriodId, SlotId, SubjectId, WeekId};
+use collomatique_state_colloscopes::{
+    GroupListId, PeriodId, SlotId, SubjectId, TextOrientation, WeekId,
+};
 
 use super::interrogation_popover::{
     self, PopoverGroupInfo, PopoverInput, PopoverOpenData, PopoverSyncData,
 };
+use super::{slot_orientation_popover, week_color_popover};
 
 mod grid_canvas;
 mod grid_layout;
 mod grid_model;
 
-use grid_canvas::ColloscopeGridCanvas;
+use grid_canvas::{ColloscopeGridCanvas, OpenPopoverTarget};
 use grid_model::GridModel;
 
 const SCROLLBAR_SHOW_HYSTERESIS_PX: f64 = 16.0;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PopoverKind {
+    Interrogation,
+    WeekColor,
+    SlotOrientation,
+}
+
+impl OpenPopoverTarget {
+    fn kind(self) -> PopoverKind {
+        match self {
+            Self::Cell(_, _) => PopoverKind::Interrogation,
+            Self::WeekHeader(_) => PopoverKind::WeekColor,
+            Self::RowHeader(_) => PopoverKind::SlotOrientation,
+        }
+    }
+}
 
 #[derive(Debug)]
 pub enum DisplayInput {
     Update(Parameters, Colloscope, DisplayConfig),
     SetFrozen(bool),
     CellClicked(SlotId, WeekId, gtk::gdk::Rectangle),
+    WeekHeaderClicked(WeekId, gtk::gdk::Rectangle),
+    RowHeaderClicked(SlotId, gtk::gdk::Rectangle),
     CanvasScrolled,
     WindowPressedOutsidePopover,
     DismissPopover,
     PopoverUpdateGroups(SlotId, WeekId, BTreeSet<u32>),
-    PopoverClosed,
+    PopoverSetWeekColor(WeekId, Option<Color>),
+    PopoverSetSlotOrientation(SlotId, Option<TextOrientation>),
+    PopoverClosed(PopoverKind),
 }
 
 #[derive(Debug)]
 pub enum DisplayOutput {
     UpdateInterrogation(SlotId, WeekId, BTreeSet<u32>),
+    UpdateDisplayConfig(DisplayConfigUpdateOp),
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -61,8 +88,10 @@ pub struct Display {
     grid_model: GridModel,
     canvas: ColloscopeGridCanvas,
     interrogation_popover: Controller<interrogation_popover::Popover>,
-    open_popover_cell: Option<(SlotId, WeekId)>,
-    dismissed_cell_on_press: Option<(SlotId, WeekId)>,
+    week_color_popover: Controller<week_color_popover::Popover>,
+    slot_orientation_popover: Controller<slot_orientation_popover::Popover>,
+    open_popover: Option<OpenPopoverTarget>,
+    dismissed_target_on_press: Option<OpenPopoverTarget>,
 }
 
 #[relm4::component(pub)]
@@ -177,10 +206,24 @@ impl Component for Display {
         }
         {
             let input_sender = sender.input_sender().clone();
+            canvas.set_on_week_header_clicked(move |week_id, rect| {
+                input_sender.emit(DisplayInput::WeekHeaderClicked(week_id, rect));
+            });
+        }
+        {
+            let input_sender = sender.input_sender().clone();
+            canvas.set_on_row_header_clicked(move |slot_id, rect| {
+                input_sender.emit(DisplayInput::RowHeaderClicked(slot_id, rect));
+            });
+        }
+        {
+            let input_sender = sender.input_sender().clone();
             canvas.set_on_scrolled(move || {
                 input_sender.emit(DisplayInput::CanvasScrolled);
             });
         }
+
+        let color_dialog_open = Rc::new(Cell::new(false));
 
         let interrogation_popover = interrogation_popover::Popover::builder()
             .launch(())
@@ -188,7 +231,32 @@ impl Component for Display {
                 interrogation_popover::PopoverOutput::UpdateGroups(slot_id, week_id, groups) => {
                     DisplayInput::PopoverUpdateGroups(slot_id, week_id, groups)
                 }
-                interrogation_popover::PopoverOutput::Closed => DisplayInput::PopoverClosed,
+                interrogation_popover::PopoverOutput::Closed => {
+                    DisplayInput::PopoverClosed(PopoverKind::Interrogation)
+                }
+            });
+
+        let week_color_popover = week_color_popover::Popover::builder()
+            .launch(Rc::clone(&color_dialog_open))
+            .forward(sender.input_sender(), |msg| match msg {
+                week_color_popover::PopoverOutput::SetWeekColor(week_id, color) => {
+                    DisplayInput::PopoverSetWeekColor(week_id, color)
+                }
+                week_color_popover::PopoverOutput::Closed => {
+                    DisplayInput::PopoverClosed(PopoverKind::WeekColor)
+                }
+            });
+
+        let slot_orientation_popover = slot_orientation_popover::Popover::builder()
+            .launch(())
+            .forward(sender.input_sender(), |msg| match msg {
+                slot_orientation_popover::PopoverOutput::SetSlotOrientation(
+                    slot_id,
+                    orientation,
+                ) => DisplayInput::PopoverSetSlotOrientation(slot_id, orientation),
+                slot_orientation_popover::PopoverOutput::Closed => {
+                    DisplayInput::PopoverClosed(PopoverKind::SlotOrientation)
+                }
             });
 
         let model = Display {
@@ -199,8 +267,10 @@ impl Component for Display {
             grid_model: GridModel::default(),
             canvas,
             interrogation_popover,
-            open_popover_cell: None,
-            dismissed_cell_on_press: None,
+            week_color_popover,
+            slot_orientation_popover,
+            open_popover: None,
+            dismissed_target_on_press: None,
         };
 
         let canvas_widget = &model.canvas;
@@ -216,11 +286,25 @@ impl Component for Display {
         bind_scrollbar_auto_visibility(&hadj, &widgets.hscrollbar);
         bind_scrollbar_auto_visibility(&vadj, &widgets.vscrollbar);
 
-        let popover_widget = model.interrogation_popover.widget().clone();
-        popover_widget.set_parent(&model.canvas);
-        let popover_weak = popover_widget.upcast_ref::<gtk::Widget>().downgrade();
+        let interrogation_widget = model.interrogation_popover.widget().clone();
+        let week_color_widget = model.week_color_popover.widget().clone();
+        let slot_orientation_widget = model.slot_orientation_popover.widget().clone();
+        interrogation_widget.set_parent(&model.canvas);
+        week_color_widget.set_parent(&model.canvas);
+        slot_orientation_widget.set_parent(&model.canvas);
+
+        let popover_weaks: Vec<gtk::glib::WeakRef<gtk::Widget>> = vec![
+            interrogation_widget.upcast_ref::<gtk::Widget>().downgrade(),
+            week_color_widget.upcast_ref::<gtk::Widget>().downgrade(),
+            slot_orientation_widget
+                .upcast_ref::<gtk::Widget>()
+                .downgrade(),
+        ];
+
         model.canvas.connect_destroy(move |_| {
-            popover_widget.unparent();
+            interrogation_widget.unparent();
+            week_color_widget.unparent();
+            slot_orientation_widget.unparent();
         });
 
         {
@@ -244,8 +328,9 @@ impl Component for Display {
 
                 {
                     let input_sender = input_sender.clone();
+                    let color_dialog_open = Rc::clone(&color_dialog_open);
                     window.connect_is_active_notify(move |win| {
-                        if !win.is_active() {
+                        if !win.is_active() && !color_dialog_open.get() {
                             input_sender.emit(DisplayInput::DismissPopover);
                         }
                     });
@@ -256,17 +341,21 @@ impl Component for Display {
                 window_click.set_propagation_phase(gtk::PropagationPhase::Capture);
                 {
                     let input_sender = input_sender.clone();
-                    let popover_weak = popover_weak.clone();
+                    let popover_weaks = popover_weaks.clone();
                     let window_weak = window.downgrade();
+                    let color_dialog_open = Rc::clone(&color_dialog_open);
                     window_click.connect_pressed(move |_, _n_press, x, y| {
+                        if color_dialog_open.get() {
+                            return;
+                        }
                         let Some(win) = window_weak.upgrade() else {
                             return;
                         };
-                        let Some(popover) = popover_weak.upgrade() else {
-                            return;
-                        };
                         if let Some(picked) = win.pick(x, y, gtk::PickFlags::DEFAULT)
-                            && (picked == popover || picked.is_ancestor(&popover))
+                            && popover_weaks.iter().any(|weak| {
+                                weak.upgrade()
+                                    .is_some_and(|pop| picked == pop || picked.is_ancestor(&pop))
+                            })
                         {
                             return;
                         }
@@ -295,58 +384,70 @@ impl Component for Display {
                 };
                 self.canvas.set_model(self.grid_model.clone());
                 self.sync_open_popover();
-                self.canvas.set_open_cell(self.open_popover_cell);
+                self.canvas.set_open_target(self.open_popover);
             }
             DisplayInput::SetFrozen(frozen) => {
+                self.dismissed_target_on_press = None;
+                self.close_open_popover();
                 self.canvas.set_frozen(frozen);
             }
             DisplayInput::CellClicked(slot_id, week_id, pointing_to) => {
-                if self.dismissed_cell_on_press.take() == Some((slot_id, week_id)) {
+                let target = OpenPopoverTarget::Cell(slot_id, week_id);
+                if self.dismissed_target_on_press.take() == Some(target) {
                     return;
                 }
                 self.open_popover_for_cell(slot_id, week_id, pointing_to);
             }
-            DisplayInput::CanvasScrolled => {
-                self.dismissed_cell_on_press = None;
-                if self.open_popover_cell.take().is_some() {
-                    self.canvas.set_open_cell(None);
-                    self.interrogation_popover
-                        .sender()
-                        .send(PopoverInput::Close)
-                        .unwrap();
+            DisplayInput::WeekHeaderClicked(week_id, pointing_to) => {
+                let target = OpenPopoverTarget::WeekHeader(week_id);
+                if self.dismissed_target_on_press.take() == Some(target) {
+                    return;
                 }
+                self.open_popover_for_week(week_id, pointing_to);
+            }
+            DisplayInput::RowHeaderClicked(slot_id, pointing_to) => {
+                let target = OpenPopoverTarget::RowHeader(slot_id);
+                if self.dismissed_target_on_press.take() == Some(target) {
+                    return;
+                }
+                self.open_popover_for_slot(slot_id, pointing_to);
+            }
+            DisplayInput::CanvasScrolled => {
+                self.dismissed_target_on_press = None;
+                self.close_open_popover();
             }
             DisplayInput::WindowPressedOutsidePopover => {
-                if let Some(cell) = self.open_popover_cell.take() {
-                    self.dismissed_cell_on_press = Some(cell);
-                    self.canvas.set_open_cell(None);
-                    self.interrogation_popover
-                        .sender()
-                        .send(PopoverInput::Close)
-                        .unwrap();
-                } else {
-                    self.dismissed_cell_on_press = None;
-                }
+                self.dismissed_target_on_press = self.close_open_popover();
             }
             DisplayInput::DismissPopover => {
-                self.dismissed_cell_on_press = None;
-                if self.open_popover_cell.take().is_some() {
-                    self.canvas.set_open_cell(None);
-                    self.interrogation_popover
-                        .sender()
-                        .send(PopoverInput::Close)
-                        .unwrap();
-                }
+                self.dismissed_target_on_press = None;
+                self.close_open_popover();
             }
             DisplayInput::PopoverUpdateGroups(slot_id, week_id, groups) => {
                 sender
                     .output(DisplayOutput::UpdateInterrogation(slot_id, week_id, groups))
                     .unwrap();
             }
-            DisplayInput::PopoverClosed => {
-                self.open_popover_cell = None;
-                self.dismissed_cell_on_press = None;
-                self.canvas.set_open_cell(None);
+            DisplayInput::PopoverSetWeekColor(week_id, color) => {
+                sender
+                    .output(DisplayOutput::UpdateDisplayConfig(
+                        DisplayConfigUpdateOp::SetWeekColor(week_id, color),
+                    ))
+                    .unwrap();
+            }
+            DisplayInput::PopoverSetSlotOrientation(slot_id, orientation) => {
+                sender
+                    .output(DisplayOutput::UpdateDisplayConfig(
+                        DisplayConfigUpdateOp::SetSlotOrientation(slot_id, orientation),
+                    ))
+                    .unwrap();
+            }
+            DisplayInput::PopoverClosed(kind) => {
+                if self.open_popover.is_some_and(|t| t.kind() == kind) {
+                    self.open_popover = None;
+                    self.dismissed_target_on_press = None;
+                    self.canvas.set_open_target(None);
+                }
             }
         }
     }
@@ -493,6 +594,115 @@ impl Display {
         })
     }
 
+    fn close_popover_kind(&self, kind: PopoverKind) {
+        match kind {
+            PopoverKind::Interrogation => {
+                self.interrogation_popover
+                    .sender()
+                    .send(PopoverInput::Close)
+                    .unwrap();
+            }
+            PopoverKind::WeekColor => {
+                self.week_color_popover
+                    .sender()
+                    .send(week_color_popover::PopoverInput::Close)
+                    .unwrap();
+            }
+            PopoverKind::SlotOrientation => {
+                self.slot_orientation_popover
+                    .sender()
+                    .send(slot_orientation_popover::PopoverInput::Close)
+                    .unwrap();
+            }
+        }
+    }
+
+    fn close_open_popover(&mut self) -> Option<OpenPopoverTarget> {
+        let prev = self.open_popover.take()?;
+        self.canvas.set_open_target(None);
+        self.close_popover_kind(prev.kind());
+        Some(prev)
+    }
+
+    fn build_week_popover_sync_data(
+        &self,
+        week_id: WeekId,
+    ) -> Option<week_color_popover::PopoverSyncData> {
+        let week = self.params.weeks.find_week(week_id)?;
+        let global_week_pos = self
+            .params
+            .weeks
+            .global_week_position(&self.params.periods, week_id)?;
+
+        let title = format!("Semaine {}", global_week_pos + 1);
+        let mut subtitle_parts = Vec::new();
+        if let Some(first_week) = &self.params.periods.first_week {
+            let monday = first_week
+                .monday()
+                .checked_add_days(chrono::Days::new(7 * (global_week_pos as u64)))
+                .expect("Valid week date");
+            let sunday = monday
+                .checked_add_days(chrono::Days::new(6))
+                .expect("Valid week date");
+            subtitle_parts.push(format!(
+                "Du {} au {}",
+                monday.format("%d/%m/%Y"),
+                sunday.format("%d/%m/%Y"),
+            ));
+        }
+        if !week.interrogations {
+            subtitle_parts.push("Semaine sans colle".to_string());
+        }
+        if let Some(annotation) = &week.annotation {
+            subtitle_parts.push(annotation.to_string());
+        }
+        let subtitle = (!subtitle_parts.is_empty()).then(|| subtitle_parts.join(" · "));
+
+        let forced_color = self.display_config.forced_week_color(week_id);
+        let effective_color = week_color_popover::resolve_effective_week_color(
+            &self.display_config,
+            week_id,
+            week.interrogations,
+            week.annotation.is_some(),
+        );
+        let used_colors =
+            week_color_popover::collect_used_week_colors(&self.display_config, week_id);
+
+        Some(week_color_popover::PopoverSyncData {
+            title,
+            subtitle,
+            forced_color,
+            effective_color,
+            used_colors,
+        })
+    }
+
+    fn build_slot_popover_sync_data(
+        &self,
+        slot_id: SlotId,
+    ) -> Option<slot_orientation_popover::PopoverSyncData> {
+        let (subject_id, slot) = self.params.slots.find_slot_with_subject(slot_id)?;
+        let subject = self.params.subjects.find_subject(subject_id)?;
+        let teacher = self.params.teachers.teacher_map.get(&slot.teacher_id)?;
+
+        let title = subject.parameters.name.clone();
+        let subtitle = format!(
+            "{} {} · {}",
+            teacher.desc.firstname,
+            teacher.desc.surname,
+            slot.start_time.capitalize(),
+        );
+        let default_orientation = TextOrientation::default_for_subject(subject);
+        let forced_orientation = self.display_config.forced_slot_orientation(slot_id);
+
+        Some(slot_orientation_popover::PopoverSyncData {
+            title,
+            subtitle,
+            default_orientation,
+            forced_orientation,
+        })
+    }
+
     fn open_popover_for_cell(
         &mut self,
         slot_id: SlotId,
@@ -503,8 +713,15 @@ impl Display {
             return;
         };
 
-        self.open_popover_cell = Some((slot_id, week_id));
-        self.canvas.set_open_cell(self.open_popover_cell);
+        if let Some(prev) = self.open_popover
+            && prev.kind() != PopoverKind::Interrogation
+        {
+            self.close_popover_kind(prev.kind());
+        }
+
+        let target = OpenPopoverTarget::Cell(slot_id, week_id);
+        self.open_popover = Some(target);
+        self.canvas.set_open_target(Some(target));
         self.interrogation_popover
             .sender()
             .send(PopoverInput::Open(PopoverOpenData {
@@ -520,31 +737,112 @@ impl Display {
             .unwrap();
     }
 
+    fn open_popover_for_week(&mut self, week_id: WeekId, pointing_to: gtk::gdk::Rectangle) {
+        let Some(sync_data) = self.build_week_popover_sync_data(week_id) else {
+            return;
+        };
+
+        if let Some(prev) = self.open_popover
+            && prev.kind() != PopoverKind::WeekColor
+        {
+            self.close_popover_kind(prev.kind());
+        }
+
+        let target = OpenPopoverTarget::WeekHeader(week_id);
+        self.open_popover = Some(target);
+        self.canvas.set_open_target(Some(target));
+        self.week_color_popover
+            .sender()
+            .send(week_color_popover::PopoverInput::Open(
+                week_color_popover::PopoverOpenData {
+                    week_id,
+                    title: sync_data.title,
+                    subtitle: sync_data.subtitle,
+                    forced_color: sync_data.forced_color,
+                    effective_color: sync_data.effective_color,
+                    used_colors: sync_data.used_colors,
+                    pointing_to,
+                },
+            ))
+            .unwrap();
+    }
+
+    fn open_popover_for_slot(&mut self, slot_id: SlotId, pointing_to: gtk::gdk::Rectangle) {
+        let Some(sync_data) = self.build_slot_popover_sync_data(slot_id) else {
+            return;
+        };
+
+        if let Some(prev) = self.open_popover
+            && prev.kind() != PopoverKind::SlotOrientation
+        {
+            self.close_popover_kind(prev.kind());
+        }
+
+        let target = OpenPopoverTarget::RowHeader(slot_id);
+        self.open_popover = Some(target);
+        self.canvas.set_open_target(Some(target));
+        self.slot_orientation_popover
+            .sender()
+            .send(slot_orientation_popover::PopoverInput::Open(
+                slot_orientation_popover::PopoverOpenData {
+                    slot_id,
+                    title: sync_data.title,
+                    subtitle: sync_data.subtitle,
+                    default_orientation: sync_data.default_orientation,
+                    forced_orientation: sync_data.forced_orientation,
+                    pointing_to,
+                },
+            ))
+            .unwrap();
+    }
+
     fn sync_open_popover(&mut self) {
-        let Some((slot_id, week_id)) = self.open_popover_cell else {
+        let Some(target) = self.open_popover else {
             return;
         };
         if self.issue.is_some() {
-            self.open_popover_cell = None;
-            self.interrogation_popover
-                .sender()
-                .send(PopoverInput::Close)
-                .unwrap();
+            self.close_open_popover();
             return;
         }
-        match self.build_popover_sync_data(slot_id, week_id) {
-            Some(sync_data) => {
-                self.interrogation_popover
-                    .sender()
-                    .send(PopoverInput::Sync(sync_data))
-                    .unwrap();
+        match target {
+            OpenPopoverTarget::Cell(slot_id, week_id) => {
+                match self.build_popover_sync_data(slot_id, week_id) {
+                    Some(sync_data) => {
+                        self.interrogation_popover
+                            .sender()
+                            .send(PopoverInput::Sync(sync_data))
+                            .unwrap();
+                    }
+                    None => {
+                        self.close_open_popover();
+                    }
+                }
             }
-            None => {
-                self.open_popover_cell = None;
-                self.interrogation_popover
-                    .sender()
-                    .send(PopoverInput::Close)
-                    .unwrap();
+            OpenPopoverTarget::WeekHeader(week_id) => {
+                match self.build_week_popover_sync_data(week_id) {
+                    Some(sync_data) => {
+                        self.week_color_popover
+                            .sender()
+                            .send(week_color_popover::PopoverInput::Sync(sync_data))
+                            .unwrap();
+                    }
+                    None => {
+                        self.close_open_popover();
+                    }
+                }
+            }
+            OpenPopoverTarget::RowHeader(slot_id) => {
+                match self.build_slot_popover_sync_data(slot_id) {
+                    Some(sync_data) => {
+                        self.slot_orientation_popover
+                            .sender()
+                            .send(slot_orientation_popover::PopoverInput::Sync(sync_data))
+                            .unwrap();
+                    }
+                    None => {
+                        self.close_open_popover();
+                    }
+                }
             }
         }
     }

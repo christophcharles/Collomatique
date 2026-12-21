@@ -45,7 +45,7 @@ pub enum DialogOutput {
     PresentParent,
 }
 
-fn color_to_rgba(color: Color) -> gtk::gdk::RGBA {
+pub(super) fn color_to_rgba(color: Color) -> gtk::gdk::RGBA {
     gtk::gdk::RGBA::new(
         color.red as f32 / 255.0,
         color.green as f32 / 255.0,
@@ -54,7 +54,7 @@ fn color_to_rgba(color: Color) -> gtk::gdk::RGBA {
     )
 }
 
-fn rgba_to_color(rgba: &gtk::gdk::RGBA) -> Color {
+pub(super) fn rgba_to_color(rgba: &gtk::gdk::RGBA) -> Color {
     Color {
         red: (rgba.red().clamp(0.0, 1.0) * 255.0).round() as u8,
         green: (rgba.green().clamp(0.0, 1.0) * 255.0).round() as u8,

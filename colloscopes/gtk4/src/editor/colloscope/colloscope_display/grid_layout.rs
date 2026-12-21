@@ -627,6 +627,111 @@ impl GridLayout {
             height: bottom - top,
         })
     }
+
+    /// Widget-space rectangle of a week header (date, week number, annotation),
+    /// clipped to the visible top-header pane. Returns `None` if completely
+    /// scrolled out of view.
+    #[allow(clippy::too_many_arguments)]
+    pub fn week_header_viewport_rect(
+        &self,
+        col: usize,
+        scroll_x: f64,
+        scroll_y: f64,
+        viewport_w: f64,
+        viewport_h: f64,
+        frozen: bool,
+    ) -> Option<Rect> {
+        let cx = *self.week_col_x.get(col)?;
+        let freeze_left = self.effective_freeze_left(viewport_w, frozen);
+        let freeze_top = self.effective_freeze_top(viewport_h, frozen);
+
+        let header_top = self.period_row_y + self.period_row_h;
+        let header_h = self.frozen_top_h - header_top;
+        if header_h <= 0.0 {
+            return None;
+        }
+
+        let vx = cx - scroll_x;
+        let vy = if freeze_top {
+            header_top
+        } else {
+            header_top - scroll_y
+        };
+
+        let min_x = if freeze_left { self.frozen_left_w } else { 0.0 };
+        let max_y = if freeze_top {
+            self.frozen_top_h.min(viewport_h)
+        } else {
+            viewport_h
+        };
+
+        let left = vx.max(min_x);
+        let top = vy.max(0.0);
+        let right = (vx + self.week_col_w).min(viewport_w);
+        let bottom = (vy + header_h).min(max_y);
+
+        if right <= left || bottom <= top {
+            return None;
+        }
+
+        Some(Rect {
+            x: left,
+            y: top,
+            width: right - left,
+            height: bottom - top,
+        })
+    }
+
+    /// Widget-space rectangle of a row's Teacher or Time header cell, clipped
+    /// to the visible left pane. Returns `None` if completely scrolled out of
+    /// view.
+    #[allow(clippy::too_many_arguments)]
+    pub fn row_header_viewport_rect(
+        &self,
+        row: usize,
+        col: FixedColKind,
+        scroll_x: f64,
+        scroll_y: f64,
+        viewport_w: f64,
+        viewport_h: f64,
+        frozen: bool,
+    ) -> Option<Rect> {
+        let ry = *self.row_y.get(row)?;
+        let rh = self.row_height(row);
+        let freeze_left = self.effective_freeze_left(viewport_w, frozen);
+        let freeze_top = self.effective_freeze_top(viewport_h, frozen);
+
+        let (cx, cw) = match col {
+            FixedColKind::Teacher => (self.subject_col_w, self.teacher_col_w),
+            FixedColKind::Time => (self.subject_col_w + self.teacher_col_w, self.time_col_w),
+        };
+
+        let vx = if freeze_left { cx } else { cx - scroll_x };
+        let vy = ry - scroll_y;
+
+        let max_x = if freeze_left {
+            self.frozen_left_w.min(viewport_w)
+        } else {
+            viewport_w
+        };
+        let min_y = if freeze_top { self.frozen_top_h } else { 0.0 };
+
+        let left = vx.max(0.0);
+        let top = vy.max(min_y);
+        let right = (vx + cw).min(max_x);
+        let bottom = (vy + rh).min(viewport_h);
+
+        if right <= left || bottom <= top {
+            return None;
+        }
+
+        Some(Rect {
+            x: left,
+            y: top,
+            width: right - left,
+            height: bottom - top,
+        })
+    }
 }
 
 #[cfg(test)]
@@ -1048,6 +1153,139 @@ mod tests {
                 true
             ),
             None
+        );
+    }
+
+    #[test]
+    fn week_header_viewport_rect_respects_freeze_and_scroll() {
+        let model = dummy_model(&[8], &[6], true, true);
+        let layout = GridLayout::compute(
+            &model,
+            &ColumnWidthHints::default(),
+            ColumnWidthOverrides::default(),
+        );
+        let vw = 900.0;
+        let vh = 500.0;
+        let expected_top = layout.period_row_y + layout.period_row_h;
+        let expected_h = layout.frozen_top_h - expected_top;
+
+        // Frozen: vertical scrolling does not move the week header
+        let rect = layout
+            .week_header_viewport_rect(0, 0.0, 120.0, vw, vh, true)
+            .expect("week 0 header should remain visible when frozen");
+        assert!((rect.x - layout.frozen_left_w).abs() < 1e-6);
+        assert!((rect.y - expected_top).abs() < 1e-6);
+        assert!((rect.width - layout.week_col_w).abs() < 1e-6);
+        assert!((rect.height - expected_h).abs() < 1e-6);
+
+        // Frozen: horizontal scrolling hides col 0 behind frozen_left_w and clips col 1
+        assert!(
+            layout
+                .week_header_viewport_rect(0, layout.week_col_w, 0.0, vw, vh, true)
+                .is_none()
+        );
+        let half_clipped = layout
+            .week_header_viewport_rect(1, layout.week_col_w * 1.5, 0.0, vw, vh, true)
+            .expect("partially visible week header should clip to frozen_left_w");
+        assert!((half_clipped.x - layout.frozen_left_w).abs() < 1e-6);
+        assert!((half_clipped.width - layout.week_col_w * 0.5).abs() < 1e-6);
+
+        // Unfrozen: vertical scroll moves header upward and eventually hides it
+        let partial_y = expected_top + 10.0;
+        let unfrozen_clipped = layout
+            .week_header_viewport_rect(0, 0.0, partial_y, vw, vh, false)
+            .expect("partially scrolled unfrozen week header should clip at y=0");
+        assert!((unfrozen_clipped.y - 0.0).abs() < 1e-6);
+        assert!((unfrozen_clipped.height - (expected_h - 10.0)).abs() < 1e-6);
+        assert!(
+            layout
+                .week_header_viewport_rect(0, 0.0, layout.frozen_top_h, vw, vh, false)
+                .is_none()
+        );
+
+        // Out-of-bounds column returns None
+        assert!(
+            layout
+                .week_header_viewport_rect(99, 0.0, 0.0, vw, vh, true)
+                .is_none()
+        );
+    }
+
+    #[test]
+    fn row_header_viewport_rect_respects_freeze_scroll_and_col_kind() {
+        let mut model = dummy_model(&[8], &[4], false, false);
+        model.rows[1].orientation = TextOrientation::Vertical;
+        let hints = ColumnWidthHints {
+            row_vertical_text_w: vec![0.0, 60.0, 0.0, 0.0],
+            ..ColumnWidthHints::default()
+        };
+        let layout = GridLayout::compute(&model, &hints, ColumnWidthOverrides::default());
+        let vw = 900.0;
+        let vh = 500.0;
+
+        // Frozen: horizontal scroll leaves Teacher and Time at their fixed positions
+        // and respects variable row height on row 1 (60 + 12 = 72)
+        let teacher_rect = layout
+            .row_header_viewport_rect(1, FixedColKind::Teacher, 180.0, 0.0, vw, vh, true)
+            .expect("teacher header should be visible");
+        assert!((teacher_rect.x - layout.subject_col_w).abs() < 1e-6);
+        assert!((teacher_rect.width - layout.teacher_col_w).abs() < 1e-6);
+        assert!((teacher_rect.y - layout.row_y[1]).abs() < 1e-6);
+        assert!((teacher_rect.height - 72.0).abs() < 1e-6);
+
+        let time_rect = layout
+            .row_header_viewport_rect(1, FixedColKind::Time, 180.0, 0.0, vw, vh, true)
+            .expect("time header should be visible");
+        assert!((time_rect.x - (layout.subject_col_w + layout.teacher_col_w)).abs() < 1e-6);
+        assert!((time_rect.width - layout.time_col_w).abs() < 1e-6);
+        assert!((time_rect.height - 72.0).abs() < 1e-6);
+
+        // Frozen: vertical scroll hides row 0 behind frozen_top_h and clips row 1
+        assert!(
+            layout
+                .row_header_viewport_rect(0, FixedColKind::Teacher, 0.0, ROW_HEIGHT, vw, vh, true)
+                .is_none()
+        );
+        let clipped_row1 = layout
+            .row_header_viewport_rect(1, FixedColKind::Time, 0.0, ROW_HEIGHT + 20.0, vw, vh, true)
+            .expect("partially visible row 1 should clip to frozen_top_h");
+        assert!((clipped_row1.y - layout.frozen_top_h).abs() < 1e-6);
+        assert!((clipped_row1.height - 52.0).abs() < 1e-6);
+
+        // Unfrozen: horizontal scroll can hide Teacher while Time stays visible
+        let scroll_past_teacher = layout.subject_col_w + layout.teacher_col_w;
+        assert!(
+            layout
+                .row_header_viewport_rect(
+                    0,
+                    FixedColKind::Teacher,
+                    scroll_past_teacher,
+                    0.0,
+                    vw,
+                    vh,
+                    false
+                )
+                .is_none()
+        );
+        let unfrozen_time = layout
+            .row_header_viewport_rect(
+                0,
+                FixedColKind::Time,
+                scroll_past_teacher,
+                0.0,
+                vw,
+                vh,
+                false,
+            )
+            .expect("time header should sit at x=0 when scrolled past teacher");
+        assert!((unfrozen_time.x - 0.0).abs() < 1e-6);
+        assert!((unfrozen_time.width - layout.time_col_w).abs() < 1e-6);
+
+        // Out-of-bounds row returns None
+        assert!(
+            layout
+                .row_header_viewport_rect(99, FixedColKind::Teacher, 0.0, 0.0, vw, vh, true)
+                .is_none()
         );
     }
 }
