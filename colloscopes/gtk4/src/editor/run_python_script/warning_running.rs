@@ -60,8 +60,8 @@ impl SimpleComponent for Dialog {
                 set_margin_all: 25,
 
                 gtk::Label {
-                    set_label: "<big><b>Interrompre l'exécution du script ?</b></big>",
-                    set_use_markup: true,
+                    add_css_class: "title-2",
+                    set_label: "Interrompre l'exécution du script ?",
                     set_halign: gtk::Align::Center,
                 },
 
@@ -69,6 +69,7 @@ impl SimpleComponent for Dialog {
                     set_label: "Toutes les modifications sur le colloscope seront perdues.",
                     set_wrap: true,
                     set_halign: gtk::Align::Center,
+                    set_justify: gtk::Justification::Center,
                 },
 
                 gtk::Box {
@@ -76,6 +77,7 @@ impl SimpleComponent for Dialog {
                     set_spacing: 10,
                     set_halign: gtk::Align::Center,
 
+                    #[name(cancel_button)]
                     gtk::Button {
                         set_size_request: (200, 40),
                         set_label: "Annuler",
@@ -137,6 +139,7 @@ impl SimpleComponent for Dialog {
     fn post_view(&self, widgets: &mut Self::Widgets, _sender: ComponentSender<Self>) {
         if self.move_front {
             widgets.dialog.present();
+            widgets.cancel_button.grab_focus();
         }
     }
 }

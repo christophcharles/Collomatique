@@ -138,6 +138,10 @@ impl SimpleComponent for Dialog {
                     gtk::Box {
                         set_hexpand: true,
                         set_vexpand: true,
+                        set_margin_top: 16,
+                        set_margin_bottom: 20,
+                        set_margin_start: 16,
+                        set_margin_end: 16,
                         #[watch]
                         set_visible: model.show_debug,
                         append: model.debug_view.widget(),

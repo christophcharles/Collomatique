@@ -83,6 +83,7 @@ impl FactoryComponent for StrategyFrame {
             gtk::Box {
                 set_hexpand: true,
                 set_vexpand: true,
+                set_margin_all: 5,
                 #[watch]
                 set_visible: self.show_debug,
                 append = self.debug_view.widget(),

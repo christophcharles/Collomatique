@@ -472,7 +472,7 @@ where
                     gtk::Box {
                         set_hexpand: true,
                         set_vexpand: true,
-                        set_margin_all: 0,
+                        set_margin_all: 5,
                         #[watch]
                         set_visible: !model.initializing && model.displayed_worker.is_none() && model.show_debug,
                         append: model.global_debug_view.widget(),

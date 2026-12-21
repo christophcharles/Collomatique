@@ -14,15 +14,6 @@ pub enum DialogInput {
     Hide,
 }
 
-impl Dialog {
-    fn generate_secondary_text(&self) -> String {
-        format!(
-            "Erreur pendant l'exécution du script Python\n\n{}",
-            self.err_info
-        )
-    }
-}
-
 #[derive(Debug)]
 pub enum DialogOutput {
     /// The dialog just closed: whoever owns the window underneath should bring
@@ -68,16 +59,29 @@ impl SimpleComponent for Dialog {
                 set_margin_all: 25,
 
                 gtk::Label {
-                    set_label: "<big><b>Erreur !</b></big>",
-                    set_use_markup: true,
+                    add_css_class: "title-2",
+                    set_label: "Erreur pendant l'exécution du script Python",
                     set_halign: gtk::Align::Center,
+                    set_wrap: true,
+                    set_justify: gtk::Justification::Center,
                 },
 
-                gtk::Label {
-                    #[watch]
-                    set_label: &model.generate_secondary_text(),
-                    set_wrap: true,
-                    set_halign: gtk::Align::Center,
+                gtk::ScrolledWindow {
+                    set_hscrollbar_policy: gtk::PolicyType::Never,
+                    set_propagate_natural_height: true,
+                    set_max_content_height: 400,
+
+                    gtk::Label {
+                        #[watch]
+                        set_label: &model.err_info,
+                        set_use_markup: false,
+                        set_wrap: true,
+                        set_wrap_mode: gtk::pango::WrapMode::WordChar,
+                        set_max_width_chars: 60,
+                        set_selectable: true,
+                        set_halign: gtk::Align::Center,
+                        set_justify: gtk::Justification::Center,
+                    },
                 },
 
                 gtk::Box {
