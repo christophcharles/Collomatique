@@ -127,59 +127,37 @@ impl Component for Popover {
                 set_margin_start: 12,
                 set_margin_end: 12,
 
-                // Header row: week description on the left, clickable column color swatch on the right
+                // Header: week description (full width)
                 gtk::Box {
-                    set_orientation: gtk::Orientation::Horizontal,
-                    set_spacing: 12,
-                    set_valign: gtk::Align::Center,
+                    set_orientation: gtk::Orientation::Vertical,
+                    set_spacing: 2,
+                    set_hexpand: true,
 
-                    gtk::Box {
-                        set_orientation: gtk::Orientation::Vertical,
-                        set_spacing: 2,
-                        set_hexpand: true,
-                        set_valign: gtk::Align::Center,
-
-                        gtk::Label {
-                            add_css_class: "heading",
-                            set_use_markup: false,
-                            set_halign: gtk::Align::Start,
-                            set_xalign: 0.0,
-                            set_ellipsize: pango::EllipsizeMode::End,
-                            #[watch]
-                            set_label: &model.title,
-                            #[watch]
-                            set_tooltip_text: Some(&model.title),
-                        },
-
-                        gtk::Label {
-                            add_css_class: "dimmed",
-                            add_css_class: "caption",
-                            set_use_markup: false,
-                            set_halign: gtk::Align::Start,
-                            set_xalign: 0.0,
-                            set_ellipsize: pango::EllipsizeMode::End,
-                            #[watch]
-                            set_visible: model.subtitle.is_some(),
-                            #[watch]
-                            set_label: model.subtitle.as_deref().unwrap_or(""),
-                            #[watch]
-                            set_tooltip_text: model.subtitle.as_deref(),
-                        },
+                    gtk::Label {
+                        add_css_class: "heading",
+                        set_use_markup: false,
+                        set_halign: gtk::Align::Start,
+                        set_xalign: 0.0,
+                        set_ellipsize: pango::EllipsizeMode::End,
+                        #[watch]
+                        set_label: &model.title,
+                        #[watch]
+                        set_tooltip_text: Some(&model.title),
                     },
 
-                    gtk::Button {
-                        add_css_class: "flat",
-                        set_halign: gtk::Align::End,
-                        set_valign: gtk::Align::Center,
-                        set_tooltip_text: Some("Cliquer pour choisir une couleur personnalisée"),
-                        connect_clicked => PopoverInput::OpenColorDialog,
-
-                        #[name(preview_area)]
-                        gtk::DrawingArea {
-                            set_content_width: 38,
-                            set_content_height: 24,
-                            set_valign: gtk::Align::Center,
-                        },
+                    gtk::Label {
+                        add_css_class: "dimmed",
+                        add_css_class: "caption",
+                        set_use_markup: false,
+                        set_halign: gtk::Align::Start,
+                        set_xalign: 0.0,
+                        set_ellipsize: pango::EllipsizeMode::End,
+                        #[watch]
+                        set_visible: model.subtitle.is_some(),
+                        #[watch]
+                        set_label: model.subtitle.as_deref().unwrap_or(""),
+                        #[watch]
+                        set_tooltip_text: model.subtitle.as_deref(),
                     },
                 },
 
@@ -187,29 +165,39 @@ impl Component for Popover {
                     set_orientation: gtk::Orientation::Horizontal,
                 },
 
-                // Bottom swatch strip: scrollable custom column colors on the left,
-                // fixed palette defaults on the right (column's own default rightmost).
+                // Row 1: modal color picker button + active palette defaults
                 gtk::Box {
                     set_orientation: gtk::Orientation::Horizontal,
                     set_spacing: 8,
                     set_valign: gtk::Align::Start,
 
-                    gtk::ScrolledWindow {
-                        set_hscrollbar_policy: gtk::PolicyType::Automatic,
-                        set_vscrollbar_policy: gtk::PolicyType::Never,
-                        set_propagate_natural_width: true,
-                        set_propagate_natural_height: true,
-                        set_max_content_width: 210,
-                        set_hexpand: true,
-                        #[watch]
-                        set_visible: !model.custom_swatches.is_empty(),
+                    gtk::Box {
+                        set_orientation: gtk::Orientation::Vertical,
+                        set_spacing: 2,
+                        set_halign: gtk::Align::Center,
+                        set_valign: gtk::Align::Start,
 
-                        #[name(custom_swatches_box)]
-                        gtk::Box {
-                            set_orientation: gtk::Orientation::Horizontal,
-                            set_spacing: 4,
-                            set_halign: gtk::Align::Start,
-                            set_valign: gtk::Align::Start,
+                        gtk::Button {
+                            set_halign: gtk::Align::Center,
+                            set_valign: gtk::Align::Center,
+                            set_tooltip_text: Some("Choisir une couleur personnalisée"),
+                            connect_clicked => PopoverInput::OpenColorDialog,
+
+                            #[name(preview_area)]
+                            gtk::DrawingArea {
+                                set_content_width: 30,
+                                set_content_height: 20,
+                                set_valign: gtk::Align::Center,
+                            },
+                        },
+
+                        gtk::Label {
+                            add_css_class: "dimmed",
+                            add_css_class: "caption",
+                            set_use_markup: false,
+                            set_halign: gtk::Align::Center,
+                            set_justify: gtk::Justification::Center,
+                            set_label: "Autre…",
                         },
                     },
 
@@ -217,8 +205,6 @@ impl Component for Popover {
                         set_orientation: gtk::Orientation::Vertical,
                         set_margin_top: 2,
                         set_margin_bottom: 2,
-                        #[watch]
-                        set_visible: !model.custom_swatches.is_empty(),
                     },
 
                     #[name(default_swatches_box)]
@@ -227,8 +213,32 @@ impl Component for Popover {
                         set_spacing: 4,
                         set_halign: gtk::Align::End,
                         set_valign: gtk::Align::Start,
-                        #[watch]
-                        set_hexpand: model.custom_swatches.is_empty(),
+                        set_hexpand: true,
+                    },
+                },
+
+                gtk::Separator {
+                    set_orientation: gtk::Orientation::Horizontal,
+                    #[watch]
+                    set_visible: !model.custom_swatches.is_empty(),
+                },
+
+                // Row 2: custom colors already used on other columns (shown only if any exist)
+                gtk::ScrolledWindow {
+                    set_hscrollbar_policy: gtk::PolicyType::Automatic,
+                    set_vscrollbar_policy: gtk::PolicyType::Never,
+                    set_propagate_natural_width: false,
+                    set_propagate_natural_height: true,
+                    set_hexpand: true,
+                    #[watch]
+                    set_visible: !model.custom_swatches.is_empty(),
+
+                    #[name(custom_swatches_box)]
+                    gtk::Box {
+                        set_orientation: gtk::Orientation::Horizontal,
+                        set_spacing: 4,
+                        set_halign: gtk::Align::Start,
+                        set_valign: gtk::Align::Center,
                     },
                 },
             },
