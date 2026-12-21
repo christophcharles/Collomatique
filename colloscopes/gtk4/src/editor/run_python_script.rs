@@ -538,7 +538,7 @@ impl Component for Dialog {
 
 impl Dialog {
     fn has_modifications(&self) -> bool {
-        self.app_session.as_ref().map_or(false, |s| s.can_undo())
+        self.app_session.as_ref().is_some_and(|s| s.can_undo())
     }
 
     fn send_response(&self, msg: ColloResultMsg) {
