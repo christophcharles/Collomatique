@@ -10,13 +10,19 @@ use relm4::gtk;
 use relm4::prelude::{DynamicIndex, FactoryComponent, FactoryVecDeque};
 use relm4::{Component, ComponentParts, ComponentSender, FactorySender};
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PopoverGroupInfo {
+    pub title: String,
+    pub students: Vec<String>,
+}
+
 #[derive(Debug, Clone)]
 pub struct PopoverOpenData {
     pub slot_id: collomatique_state_colloscopes::SlotId,
     pub week_id: collomatique_state_colloscopes::WeekId,
     pub title: String,
     pub subtitle: String,
-    pub group_titles: Vec<String>,
+    pub groups: Vec<PopoverGroupInfo>,
     pub assigned_groups: BTreeSet<u32>,
     pub incompat_violations: Option<String>,
     pub pointing_to: gtk::gdk::Rectangle,
@@ -26,7 +32,7 @@ pub struct PopoverOpenData {
 pub struct PopoverSyncData {
     pub title: String,
     pub subtitle: String,
-    pub group_titles: Vec<String>,
+    pub groups: Vec<PopoverGroupInfo>,
     pub assigned_groups: BTreeSet<u32>,
     pub incompat_violations: Option<String>,
 }
@@ -58,16 +64,21 @@ pub struct Popover {
     title: String,
     subtitle: String,
     incompat_violations: Option<String>,
-    group_titles: Vec<String>,
+    groups: Vec<PopoverGroupInfo>,
     assigned_groups: BTreeSet<u32>,
     /// Group indices that were selected when the popover opened, kept pinned at
     /// the top until the popover closes so rows never jump under the cursor.
     pinned_order: Vec<u32>,
-    /// Remaining group indices in ascending order.
-    other_order: Vec<u32>,
+    /// Remaining non-empty group indices (having at least one enrolled student
+    /// for the subject) in ascending order.
+    other_non_empty_order: Vec<u32>,
+    /// Remaining empty group indices (no enrolled student for the subject) in
+    /// ascending order, shown at the bottom of the list.
+    other_empty_order: Vec<u32>,
 
     pinned_entries: FactoryVecDeque<GroupCheckEntry>,
-    other_entries: FactoryVecDeque<GroupCheckEntry>,
+    other_non_empty_entries: FactoryVecDeque<GroupCheckEntry>,
+    other_empty_entries: FactoryVecDeque<GroupCheckEntry>,
 
     pending_popup: Option<gtk::gdk::Rectangle>,
     pending_popdown: bool,
@@ -87,7 +98,7 @@ impl Component for Popover {
         root_popover = gtk::Popover {
             set_autohide: false,
             set_has_arrow: true,
-            set_width_request: 280,
+            set_width_request: 320,
 
             gtk::Box {
                 set_orientation: gtk::Orientation::Vertical,
@@ -149,7 +160,7 @@ impl Component for Popover {
                         set_halign: gtk::Align::Start,
                         set_xalign: 0.0,
                         set_wrap: true,
-                        set_max_width_chars: 36,
+                        set_max_width_chars: 40,
                         #[watch]
                         set_label: model.incompat_violations.as_deref().unwrap_or(""),
                     },
@@ -168,26 +179,26 @@ impl Component for Popover {
                     set_margin_bottom: 8,
                     set_label: "Aucun groupe disponible pour cette colle.",
                     #[watch]
-                    set_visible: model.group_titles.is_empty(),
+                    set_visible: model.groups.is_empty(),
                 },
 
                 #[name(scrolled_window)]
                 gtk::ScrolledWindow {
                     set_hexpand: true,
                     set_propagate_natural_height: true,
-                    set_max_content_height: 300,
+                    set_max_content_height: 360,
                     set_policy: (gtk::PolicyType::Never, gtk::PolicyType::Automatic),
                     #[watch]
-                    set_visible: !model.group_titles.is_empty(),
+                    set_visible: !model.groups.is_empty(),
 
                     gtk::Box {
                         set_orientation: gtk::Orientation::Vertical,
-                        set_spacing: 2,
+                        set_spacing: 4,
 
                         #[local_ref]
                         pinned_entries_widget -> gtk::Box {
                             set_orientation: gtk::Orientation::Vertical,
-                            set_spacing: 2,
+                            set_spacing: 4,
                             #[watch]
                             set_visible: !model.pinned_order.is_empty(),
                         },
@@ -197,15 +208,34 @@ impl Component for Popover {
                             set_margin_top: 4,
                             set_margin_bottom: 4,
                             #[watch]
-                            set_visible: !model.pinned_order.is_empty() && !model.other_order.is_empty(),
+                            set_visible: !model.pinned_order.is_empty()
+                                && (!model.other_non_empty_order.is_empty()
+                                    || !model.other_empty_order.is_empty()),
                         },
 
                         #[local_ref]
-                        other_entries_widget -> gtk::Box {
+                        other_non_empty_entries_widget -> gtk::Box {
                             set_orientation: gtk::Orientation::Vertical,
-                            set_spacing: 2,
+                            set_spacing: 4,
                             #[watch]
-                            set_visible: !model.other_order.is_empty(),
+                            set_visible: !model.other_non_empty_order.is_empty(),
+                        },
+
+                        gtk::Separator {
+                            set_orientation: gtk::Orientation::Horizontal,
+                            set_margin_top: 4,
+                            set_margin_bottom: 4,
+                            #[watch]
+                            set_visible: !model.other_non_empty_order.is_empty()
+                                && !model.other_empty_order.is_empty(),
+                        },
+
+                        #[local_ref]
+                        other_empty_entries_widget -> gtk::Box {
+                            set_orientation: gtk::Orientation::Vertical,
+                            set_spacing: 4,
+                            #[watch]
+                            set_visible: !model.other_empty_order.is_empty(),
                         },
                     },
                 },
@@ -224,7 +254,13 @@ impl Component for Popover {
                 GroupCheckOutput::Toggled(num, checked) => PopoverInput::ToggleGroup(num, checked),
             });
 
-        let other_entries = FactoryVecDeque::builder()
+        let other_non_empty_entries = FactoryVecDeque::builder()
+            .launch(gtk::Box::default())
+            .forward(sender.input_sender(), |msg| match msg {
+                GroupCheckOutput::Toggled(num, checked) => PopoverInput::ToggleGroup(num, checked),
+            });
+
+        let other_empty_entries = FactoryVecDeque::builder()
             .launch(gtk::Box::default())
             .forward(sender.input_sender(), |msg| match msg {
                 GroupCheckOutput::Toggled(num, checked) => PopoverInput::ToggleGroup(num, checked),
@@ -235,12 +271,14 @@ impl Component for Popover {
             title: String::new(),
             subtitle: String::new(),
             incompat_violations: None,
-            group_titles: Vec::new(),
+            groups: Vec::new(),
             assigned_groups: BTreeSet::new(),
             pinned_order: Vec::new(),
-            other_order: Vec::new(),
+            other_non_empty_order: Vec::new(),
+            other_empty_order: Vec::new(),
             pinned_entries,
-            other_entries,
+            other_non_empty_entries,
+            other_empty_entries,
             pending_popup: None,
             pending_popdown: false,
             reset_scroll: false,
@@ -248,7 +286,8 @@ impl Component for Popover {
         };
 
         let pinned_entries_widget = model.pinned_entries.widget();
-        let other_entries_widget = model.other_entries.widget();
+        let other_non_empty_entries_widget = model.other_non_empty_entries.widget();
+        let other_empty_entries_widget = model.other_empty_entries.widget();
         let widgets = view_output!();
 
         {
@@ -291,16 +330,14 @@ impl Component for Popover {
                 self.title = data.title;
                 self.subtitle = data.subtitle;
                 self.incompat_violations = data.incompat_violations;
-                self.group_titles = data.group_titles;
+                self.groups = data.groups;
                 self.assigned_groups = data.assigned_groups;
 
-                let count = self.group_titles.len() as u32;
-                self.pinned_order = (0..count)
-                    .filter(|num| self.assigned_groups.contains(num))
-                    .collect();
-                self.other_order = (0..count)
-                    .filter(|num| !self.assigned_groups.contains(num))
-                    .collect();
+                let (pinned, other_non_empty, other_empty) =
+                    partition_groups_for_open(&self.groups, &self.assigned_groups);
+                self.pinned_order = pinned;
+                self.other_non_empty_order = other_non_empty;
+                self.other_empty_order = other_empty;
 
                 self.rebuild_factories();
                 self.reset_scroll = true;
@@ -313,18 +350,26 @@ impl Component for Popover {
                 self.title = data.title;
                 self.subtitle = data.subtitle;
                 self.incompat_violations = data.incompat_violations;
-                self.group_titles = data.group_titles;
+                self.groups = data.groups;
                 self.assigned_groups = data.assigned_groups;
 
-                let count = self.group_titles.len() as u32;
+                let count = self.groups.len() as u32;
                 // Preserve the order established at open time so checkboxes do
                 // not jump under the user's pointer; only drop removed groups
                 // or append newly added ones.
                 self.pinned_order.retain(|&num| num < count);
-                self.other_order.retain(|&num| num < count);
+                self.other_non_empty_order.retain(|&num| num < count);
+                self.other_empty_order.retain(|&num| num < count);
                 for num in 0..count {
-                    if !self.pinned_order.contains(&num) && !self.other_order.contains(&num) {
-                        self.other_order.push(num);
+                    if !self.pinned_order.contains(&num)
+                        && !self.other_non_empty_order.contains(&num)
+                        && !self.other_empty_order.contains(&num)
+                    {
+                        if self.groups[num as usize].students.is_empty() {
+                            self.other_empty_order.push(num);
+                        } else {
+                            self.other_non_empty_order.push(num);
+                        }
                     }
                 }
 
@@ -378,35 +423,54 @@ impl Component for Popover {
     }
 }
 
-impl Popover {
-    fn rebuild_factories(&mut self) {
-        let pinned_items: Vec<GroupCheckData> = self
-            .pinned_order
-            .iter()
-            .filter_map(|&num| {
-                self.group_titles
-                    .get(num as usize)
-                    .map(|title| GroupCheckData {
-                        num,
-                        title: title.clone(),
-                        checked: self.assigned_groups.contains(&num),
-                    })
-            })
-            .collect();
+fn partition_groups_for_open(
+    groups: &[PopoverGroupInfo],
+    assigned_groups: &BTreeSet<u32>,
+) -> (Vec<u32>, Vec<u32>, Vec<u32>) {
+    let mut pinned = Vec::new();
+    let mut other_non_empty = Vec::new();
+    let mut other_empty = Vec::new();
 
-        let other_items: Vec<GroupCheckData> = self
-            .other_order
+    for (idx, group) in groups.iter().enumerate() {
+        let num = idx as u32;
+        if assigned_groups.contains(&num) {
+            pinned.push(num);
+        } else if group.students.is_empty() {
+            other_empty.push(num);
+        } else {
+            other_non_empty.push(num);
+        }
+    }
+
+    (pinned, other_non_empty, other_empty)
+}
+
+impl Popover {
+    fn build_check_items(&self, order: &[u32]) -> Vec<GroupCheckData> {
+        order
             .iter()
             .filter_map(|&num| {
-                self.group_titles
-                    .get(num as usize)
-                    .map(|title| GroupCheckData {
+                self.groups.get(num as usize).map(|group| {
+                    let students_subtitle = if group.students.is_empty() {
+                        "Aucun élève".to_string()
+                    } else {
+                        group.students.join(", ")
+                    };
+                    GroupCheckData {
                         num,
-                        title: title.clone(),
+                        title: group.title.clone(),
+                        students_subtitle,
                         checked: self.assigned_groups.contains(&num),
-                    })
+                    }
+                })
             })
-            .collect();
+            .collect()
+    }
+
+    fn rebuild_factories(&mut self) {
+        let pinned_items = self.build_check_items(&self.pinned_order);
+        let other_non_empty_items = self.build_check_items(&self.other_non_empty_order);
+        let other_empty_items = self.build_check_items(&self.other_empty_order);
 
         crate::tools::factories::update_vec_deque(
             &mut self.pinned_entries,
@@ -414,8 +478,13 @@ impl Popover {
             GroupCheckInput::UpdateData,
         );
         crate::tools::factories::update_vec_deque(
-            &mut self.other_entries,
-            other_items.into_iter(),
+            &mut self.other_non_empty_entries,
+            other_non_empty_items.into_iter(),
+            GroupCheckInput::UpdateData,
+        );
+        crate::tools::factories::update_vec_deque(
+            &mut self.other_empty_entries,
+            other_empty_items.into_iter(),
             GroupCheckInput::UpdateData,
         );
     }
@@ -425,6 +494,7 @@ impl Popover {
 struct GroupCheckData {
     num: u32,
     title: String,
+    students_subtitle: String,
     checked: bool,
 }
 
@@ -458,14 +528,43 @@ impl FactoryComponent for GroupCheckEntry {
             set_hexpand: true,
             set_margin_top: 2,
             set_margin_bottom: 2,
-            #[watch]
-            set_label: Some(&self.data.title),
             #[track(check_btn.is_active() != self.data.checked)]
             #[block_signal(toggled_handler)]
             set_active: self.data.checked,
             connect_toggled[sender] => move |btn| {
                 sender.input(GroupCheckInput::Toggled(btn.is_active()));
             } @ toggled_handler,
+
+            #[wrap(Some)]
+            set_child = &gtk::Box {
+                set_orientation: gtk::Orientation::Vertical,
+                set_spacing: 2,
+                set_hexpand: true,
+                set_margin_top: 1,
+                set_margin_bottom: 1,
+
+                gtk::Label {
+                    set_use_markup: false,
+                    set_halign: gtk::Align::Start,
+                    set_xalign: 0.0,
+                    set_ellipsize: pango::EllipsizeMode::End,
+                    #[watch]
+                    set_label: &self.data.title,
+                },
+
+                gtk::Label {
+                    add_css_class: "dimmed",
+                    add_css_class: "caption",
+                    set_use_markup: false,
+                    set_halign: gtk::Align::Start,
+                    set_xalign: 0.0,
+                    set_wrap: true,
+                    set_wrap_mode: pango::WrapMode::WordChar,
+                    set_max_width_chars: 38,
+                    #[watch]
+                    set_label: &self.data.students_subtitle,
+                },
+            },
         }
     }
 
@@ -487,5 +586,44 @@ impl FactoryComponent for GroupCheckEntry {
                 }
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn partition_places_selected_first_and_empty_groups_last() {
+        let groups = vec![
+            PopoverGroupInfo {
+                title: "Groupe 1".into(),
+                students: vec![],
+            },
+            PopoverGroupInfo {
+                title: "Groupe 2".into(),
+                students: vec!["Alice Dupont".into()],
+            },
+            PopoverGroupInfo {
+                title: "Groupe 3".into(),
+                students: vec![],
+            },
+            PopoverGroupInfo {
+                title: "Groupe 4".into(),
+                students: vec!["Bob Martin".into()],
+            },
+            PopoverGroupInfo {
+                title: "Groupe 5".into(),
+                students: vec!["Claire Petit".into()],
+            },
+        ];
+
+        // Group 0 is empty but selected; Group 3 is non-empty and selected.
+        let assigned = BTreeSet::from([0, 3]);
+        let (pinned, other_non_empty, other_empty) = partition_groups_for_open(&groups, &assigned);
+
+        assert_eq!(pinned, vec![0, 3]);
+        assert_eq!(other_non_empty, vec![1, 4]);
+        assert_eq!(other_empty, vec![2]);
     }
 }
