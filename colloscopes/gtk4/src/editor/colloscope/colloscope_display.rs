@@ -7,7 +7,6 @@ use relm4::{adw, gtk};
 
 use std::cell::Cell;
 use std::collections::BTreeSet;
-use std::rc::Rc;
 
 use collomatique_ops::DisplayConfigUpdateOp;
 use collomatique_state_colloscopes::colloscope_params::Parameters;
@@ -223,8 +222,6 @@ impl Component for Display {
             });
         }
 
-        let color_dialog_open = Rc::new(Cell::new(false));
-
         let interrogation_popover = interrogation_popover::Popover::builder()
             .launch(())
             .forward(sender.input_sender(), |msg| match msg {
@@ -236,16 +233,17 @@ impl Component for Display {
                 }
             });
 
-        let week_color_popover = week_color_popover::Popover::builder()
-            .launch(Rc::clone(&color_dialog_open))
-            .forward(sender.input_sender(), |msg| match msg {
+        let week_color_popover = week_color_popover::Popover::builder().launch(()).forward(
+            sender.input_sender(),
+            |msg| match msg {
                 week_color_popover::PopoverOutput::SetWeekColor(week_id, color) => {
                     DisplayInput::PopoverSetWeekColor(week_id, color)
                 }
                 week_color_popover::PopoverOutput::Closed => {
                     DisplayInput::PopoverClosed(PopoverKind::WeekColor)
                 }
-            });
+            },
+        );
 
         let slot_orientation_popover = slot_orientation_popover::Popover::builder()
             .launch(())
@@ -328,9 +326,8 @@ impl Component for Display {
 
                 {
                     let input_sender = input_sender.clone();
-                    let color_dialog_open = Rc::clone(&color_dialog_open);
                     window.connect_is_active_notify(move |win| {
-                        if !win.is_active() && !color_dialog_open.get() {
+                        if !win.is_active() {
                             input_sender.emit(DisplayInput::DismissPopover);
                         }
                     });
@@ -343,11 +340,7 @@ impl Component for Display {
                     let input_sender = input_sender.clone();
                     let popover_weaks = popover_weaks.clone();
                     let window_weak = window.downgrade();
-                    let color_dialog_open = Rc::clone(&color_dialog_open);
                     window_click.connect_pressed(move |_, _n_press, x, y| {
-                        if color_dialog_open.get() {
-                            return;
-                        }
                         let Some(win) = window_weak.upgrade() else {
                             return;
                         };
@@ -665,15 +658,24 @@ impl Display {
             week.interrogations,
             week.annotation.is_some(),
         );
-        let used_colors =
-            week_color_popover::collect_used_week_colors(&self.display_config, week_id);
+        let default_swatches = week_color_popover::build_default_swatches(
+            &self.display_config.palette,
+            week.interrogations,
+            week.annotation.is_some(),
+        );
+        let custom_swatches = week_color_popover::build_custom_swatches(
+            &self.params,
+            &self.display_config,
+            &default_swatches,
+        );
 
         Some(week_color_popover::PopoverSyncData {
             title,
             subtitle,
             forced_color,
             effective_color,
-            used_colors,
+            custom_swatches,
+            default_swatches,
         })
     }
 
@@ -760,7 +762,8 @@ impl Display {
                     subtitle: sync_data.subtitle,
                     forced_color: sync_data.forced_color,
                     effective_color: sync_data.effective_color,
-                    used_colors: sync_data.used_colors,
+                    custom_swatches: sync_data.custom_swatches,
+                    default_swatches: sync_data.default_swatches,
                     pointing_to,
                 },
             ))

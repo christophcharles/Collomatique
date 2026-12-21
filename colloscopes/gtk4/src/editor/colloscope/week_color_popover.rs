@@ -11,9 +11,34 @@ use relm4::gtk;
 use relm4::{Component, ComponentParts, ComponentSender};
 
 use collomatique_state_colloscopes::WeekId;
-use collomatique_state_colloscopes::display_config::{Color, DisplayConfig};
+use collomatique_state_colloscopes::colloscope_params::Parameters;
+use collomatique_state_colloscopes::display_config::{Color, DisplayConfig, DisplayPalette};
 
 use super::appearance_dialog;
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CustomSwatch {
+    pub color: Color,
+    /// Full tooltip listing annotations (or week numbers) and the hex color.
+    pub tooltip: String,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum DefaultSwatchKind {
+    Background,
+    NoInterrogation,
+    Annotation,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DefaultSwatch {
+    pub color: Color,
+    pub short_label: &'static str,
+    pub tooltip: String,
+    /// True for the rightmost swatch representing this column's automatic default.
+    /// Clicking it resets the week to `None`.
+    pub is_column_default: bool,
+}
 
 #[derive(Debug, Clone)]
 pub struct PopoverOpenData {
@@ -22,7 +47,8 @@ pub struct PopoverOpenData {
     pub subtitle: Option<String>,
     pub forced_color: Option<Color>,
     pub effective_color: Color,
-    pub used_colors: Vec<Color>,
+    pub custom_swatches: Vec<CustomSwatch>,
+    pub default_swatches: Vec<DefaultSwatch>,
     pub pointing_to: gtk::gdk::Rectangle,
 }
 
@@ -32,7 +58,8 @@ pub struct PopoverSyncData {
     pub subtitle: Option<String>,
     pub forced_color: Option<Color>,
     pub effective_color: Color,
-    pub used_colors: Vec<Color>,
+    pub custom_swatches: Vec<CustomSwatch>,
+    pub default_swatches: Vec<DefaultSwatch>,
 }
 
 #[derive(Debug)]
@@ -42,6 +69,7 @@ pub enum PopoverInput {
     Close,
     Closed,
     OpenColorDialog,
+    DialogColorSelected(WeekId, Color),
     SelectColor(Color),
     ResetToDefault,
 }
@@ -58,37 +86,28 @@ pub struct Popover {
     subtitle: Option<String>,
     forced_color: Option<Color>,
     effective_color: Color,
-    used_colors: Vec<Color>,
+    custom_swatches: Vec<CustomSwatch>,
+    default_swatches: Vec<DefaultSwatch>,
 
     preview_color: Rc<Cell<Color>>,
     swatches_dirty: bool,
     pending_popup: Option<gtk::gdk::Rectangle>,
     pending_popdown: bool,
     suppress_closed: Rc<Cell<bool>>,
-    color_dialog_open: Rc<Cell<bool>>,
     color_dialog_cancellable: Rc<RefCell<Option<gtk::gio::Cancellable>>>,
 }
 
 impl Popover {
-    fn reset_tooltip(&self) -> &'static str {
-        if self.forced_color.is_some() {
-            "Rétablir la couleur automatique de cette semaine"
-        } else {
-            "Cette semaine utilise déjà sa couleur automatique"
-        }
-    }
-
     fn cancel_color_dialog(&self) {
         if let Some(cancellable) = self.color_dialog_cancellable.borrow_mut().take() {
             cancellable.cancel();
         }
-        self.color_dialog_open.set(false);
     }
 }
 
 #[relm4::component(pub)]
 impl Component for Popover {
-    type Init = Rc<Cell<bool>>;
+    type Init = ();
     type Input = PopoverInput;
     type Output = PopoverOutput;
     type CommandOutput = ();
@@ -98,136 +117,126 @@ impl Component for Popover {
         root_popover = gtk::Popover {
             set_autohide: false,
             set_has_arrow: true,
-            set_width_request: 280,
+            set_width_request: 260,
 
             gtk::Box {
                 set_orientation: gtk::Orientation::Vertical,
-                set_spacing: 8,
+                set_spacing: 10,
                 set_margin_top: 10,
                 set_margin_bottom: 10,
                 set_margin_start: 12,
                 set_margin_end: 12,
 
-                // Header (week title + optional dates / no-interrogation / annotation)
-                gtk::Box {
-                    set_orientation: gtk::Orientation::Vertical,
-                    set_spacing: 2,
-
-                    gtk::Label {
-                        add_css_class: "heading",
-                        set_use_markup: false,
-                        set_halign: gtk::Align::Start,
-                        set_xalign: 0.0,
-                        set_ellipsize: pango::EllipsizeMode::End,
-                        #[watch]
-                        set_label: &model.title,
-                        #[watch]
-                        set_tooltip_text: Some(&model.title),
-                    },
-
-                    gtk::Label {
-                        add_css_class: "dimmed",
-                        add_css_class: "caption",
-                        set_use_markup: false,
-                        set_halign: gtk::Align::Start,
-                        set_xalign: 0.0,
-                        set_ellipsize: pango::EllipsizeMode::End,
-                        #[watch]
-                        set_visible: model.subtitle.is_some(),
-                        #[watch]
-                        set_label: model.subtitle.as_deref().unwrap_or(""),
-                        #[watch]
-                        set_tooltip_text: model.subtitle.as_deref(),
-                    },
-                },
-
-                gtk::Separator {
-                    set_orientation: gtk::Orientation::Horizontal,
-                },
-
-                // Color picker row
+                // Header row: week description on the left, clickable column color swatch on the right
                 gtk::Box {
                     set_orientation: gtk::Orientation::Horizontal,
-                    set_spacing: 8,
+                    set_spacing: 12,
                     set_valign: gtk::Align::Center,
 
-                    gtk::Label {
-                        set_use_markup: false,
-                        set_halign: gtk::Align::Start,
+                    gtk::Box {
+                        set_orientation: gtk::Orientation::Vertical,
+                        set_spacing: 2,
                         set_hexpand: true,
-                        set_label: "Couleur",
+                        set_valign: gtk::Align::Center,
+
+                        gtk::Label {
+                            add_css_class: "heading",
+                            set_use_markup: false,
+                            set_halign: gtk::Align::Start,
+                            set_xalign: 0.0,
+                            set_ellipsize: pango::EllipsizeMode::End,
+                            #[watch]
+                            set_label: &model.title,
+                            #[watch]
+                            set_tooltip_text: Some(&model.title),
+                        },
+
+                        gtk::Label {
+                            add_css_class: "dimmed",
+                            add_css_class: "caption",
+                            set_use_markup: false,
+                            set_halign: gtk::Align::Start,
+                            set_xalign: 0.0,
+                            set_ellipsize: pango::EllipsizeMode::End,
+                            #[watch]
+                            set_visible: model.subtitle.is_some(),
+                            #[watch]
+                            set_label: model.subtitle.as_deref().unwrap_or(""),
+                            #[watch]
+                            set_tooltip_text: model.subtitle.as_deref(),
+                        },
                     },
 
                     gtk::Button {
+                        add_css_class: "flat",
+                        set_halign: gtk::Align::End,
                         set_valign: gtk::Align::Center,
+                        set_tooltip_text: Some("Cliquer pour choisir une couleur personnalisée"),
                         connect_clicked => PopoverInput::OpenColorDialog,
 
-                        gtk::Box {
-                            set_orientation: gtk::Orientation::Horizontal,
-                            set_spacing: 8,
+                        #[name(preview_area)]
+                        gtk::DrawingArea {
+                            set_content_width: 38,
+                            set_content_height: 24,
                             set_valign: gtk::Align::Center,
-
-                            #[name(preview_area)]
-                            gtk::DrawingArea {
-                                set_content_width: 28,
-                                set_content_height: 16,
-                                set_valign: gtk::Align::Center,
-                            },
-
-                            gtk::Label {
-                                set_use_markup: false,
-                                set_label: "Choisir…",
-                            },
                         },
                     },
                 },
 
-                // Quick swatches of colors already used on other weeks
-                gtk::Box {
-                    set_orientation: gtk::Orientation::Vertical,
-                    set_spacing: 6,
-                    #[watch]
-                    set_visible: !model.used_colors.is_empty(),
-
-                    gtk::Label {
-                        add_css_class: "dimmed",
-                        add_css_class: "caption",
-                        set_use_markup: false,
-                        set_halign: gtk::Align::Start,
-                        set_xalign: 0.0,
-                        set_label: "Couleurs utilisées",
-                    },
-
-                    #[name(swatches_flow)]
-                    gtk::FlowBox {
-                        set_selection_mode: gtk::SelectionMode::None,
-                        set_homogeneous: true,
-                        set_max_children_per_line: 6,
-                        set_min_children_per_line: 1,
-                        set_row_spacing: 4,
-                        set_column_spacing: 4,
-                        set_halign: gtk::Align::Start,
-                    },
-                },
-
                 gtk::Separator {
                     set_orientation: gtk::Orientation::Horizontal,
                 },
 
-                gtk::Button {
-                    set_label: "Couleur par défaut",
-                    #[watch]
-                    set_sensitive: model.forced_color.is_some(),
-                    #[watch]
-                    set_tooltip_text: Some(model.reset_tooltip()),
-                    connect_clicked => PopoverInput::ResetToDefault,
+                // Bottom swatch strip: scrollable custom column colors on the left,
+                // fixed palette defaults on the right (column's own default rightmost).
+                gtk::Box {
+                    set_orientation: gtk::Orientation::Horizontal,
+                    set_spacing: 8,
+                    set_valign: gtk::Align::Start,
+
+                    gtk::ScrolledWindow {
+                        set_hscrollbar_policy: gtk::PolicyType::Automatic,
+                        set_vscrollbar_policy: gtk::PolicyType::Never,
+                        set_propagate_natural_width: true,
+                        set_propagate_natural_height: true,
+                        set_max_content_width: 210,
+                        set_hexpand: true,
+                        #[watch]
+                        set_visible: !model.custom_swatches.is_empty(),
+
+                        #[name(custom_swatches_box)]
+                        gtk::Box {
+                            set_orientation: gtk::Orientation::Horizontal,
+                            set_spacing: 4,
+                            set_halign: gtk::Align::Start,
+                            set_valign: gtk::Align::Start,
+                        },
+                    },
+
+                    gtk::Separator {
+                        set_orientation: gtk::Orientation::Vertical,
+                        set_margin_top: 2,
+                        set_margin_bottom: 2,
+                        #[watch]
+                        set_visible: !model.custom_swatches.is_empty(),
+                    },
+
+                    #[name(default_swatches_box)]
+                    gtk::Box {
+                        set_orientation: gtk::Orientation::Horizontal,
+                        set_spacing: 4,
+                        set_halign: gtk::Align::End,
+                        set_valign: gtk::Align::Start,
+                        #[watch]
+                        set_hexpand: model.custom_swatches.is_empty(),
+                    },
                 },
             },
         }
     }
 
     fn init(
-        color_dialog_open: Self::Init,
+        _init: Self::Init,
         root: Self::Root,
         sender: ComponentSender<Self>,
     ) -> ComponentParts<Self> {
@@ -244,13 +253,13 @@ impl Component for Popover {
             subtitle: None,
             forced_color: None,
             effective_color: default_color,
-            used_colors: Vec::new(),
+            custom_swatches: Vec::new(),
+            default_swatches: Vec::new(),
             preview_color: Rc::clone(&preview_color),
             swatches_dirty: false,
             pending_popup: None,
             pending_popdown: false,
             suppress_closed: Rc::new(Cell::new(false)),
-            color_dialog_open,
             color_dialog_cancellable: Rc::new(RefCell::new(None)),
         };
 
@@ -270,7 +279,7 @@ impl Component for Popover {
                         0.5,
                         (w - 1.0).max(0.0),
                         (h - 1.0).max(0.0),
-                        3.0,
+                        5.0,
                     );
                     cr.set_source_rgb(
                         color.red as f64 / 255.0,
@@ -330,7 +339,8 @@ impl Component for Popover {
                 self.subtitle = data.subtitle;
                 self.forced_color = data.forced_color;
                 self.effective_color = data.effective_color;
-                self.used_colors = data.used_colors;
+                self.custom_swatches = data.custom_swatches;
+                self.default_swatches = data.default_swatches;
                 self.preview_color.set(self.effective_color);
                 self.swatches_dirty = true;
                 self.pending_popup = Some(data.pointing_to);
@@ -339,47 +349,56 @@ impl Component for Popover {
                 if self.open_week.is_none() {
                     return;
                 }
-                if self.used_colors != data.used_colors || self.forced_color != data.forced_color {
+                if self.custom_swatches != data.custom_swatches
+                    || self.default_swatches != data.default_swatches
+                    || self.forced_color != data.forced_color
+                {
                     self.swatches_dirty = true;
                 }
                 self.title = data.title;
                 self.subtitle = data.subtitle;
                 self.forced_color = data.forced_color;
                 self.effective_color = data.effective_color;
-                self.used_colors = data.used_colors;
+                self.custom_swatches = data.custom_swatches;
+                self.default_swatches = data.default_swatches;
                 self.preview_color.set(self.effective_color);
             }
             PopoverInput::Close => {
-                self.cancel_color_dialog();
                 if self.open_week.take().is_some() {
                     self.pending_popdown = true;
                 }
             }
             PopoverInput::Closed => {
-                if !root.is_visible() {
-                    self.cancel_color_dialog();
-                    if self.open_week.take().is_some() {
-                        sender.output(PopoverOutput::Closed).unwrap();
-                    }
+                if !root.is_visible() && self.open_week.take().is_some() {
+                    sender.output(PopoverOutput::Closed).unwrap();
                 }
             }
             PopoverInput::OpenColorDialog => {
-                if self.open_week.is_none() || self.color_dialog_open.get() {
+                let Some(week_id) = self.open_week.take() else {
                     return;
-                }
+                };
+                let parent = root.root().and_downcast::<gtk::Window>();
+                let initial = appearance_dialog::color_to_rgba(self.effective_color);
+                let prev_forced = self.forced_color;
+
+                // Close the popover synchronously before presenting the modal
+                // `GtkColorDialog` so the `xdg_popup` surface never stacks
+                // above the color picker window on Wayland/compositors.
+                self.suppress_closed.set(true);
+                root.popdown();
+                self.suppress_closed.set(false);
+                sender.output(PopoverOutput::Closed).unwrap();
+
+                self.cancel_color_dialog();
                 let dialog = gtk::ColorDialog::builder()
                     .title("Choisir la couleur de la semaine")
                     .with_alpha(false)
                     .modal(true)
                     .build();
-                let parent = root.root().and_downcast::<gtk::Window>();
-                let initial = appearance_dialog::color_to_rgba(self.effective_color);
                 let cancellable = gtk::gio::Cancellable::new();
                 *self.color_dialog_cancellable.borrow_mut() = Some(cancellable.clone());
-                self.color_dialog_open.set(true);
 
                 let input_sender = sender.input_sender().clone();
-                let color_dialog_open = Rc::clone(&self.color_dialog_open);
                 let cancellable_slot = Rc::clone(&self.color_dialog_cancellable);
                 let cancellable_check = cancellable.clone();
                 dialog.choose_rgba(
@@ -391,19 +410,25 @@ impl Component for Popover {
                             let mut slot = cancellable_slot.borrow_mut();
                             if slot.as_ref() == Some(&cancellable_check) {
                                 *slot = None;
-                                color_dialog_open.set(false);
                                 true
                             } else {
                                 false
                             }
                         };
                         if is_current && let Ok(rgba) = result {
-                            input_sender.emit(PopoverInput::SelectColor(
-                                appearance_dialog::rgba_to_color(&rgba),
-                            ));
+                            let color = appearance_dialog::rgba_to_color(&rgba);
+                            if prev_forced != Some(color) {
+                                input_sender
+                                    .emit(PopoverInput::DialogColorSelected(week_id, color));
+                            }
                         }
                     },
                 );
+            }
+            PopoverInput::DialogColorSelected(week_id, color) => {
+                sender
+                    .output(PopoverOutput::SetWeekColor(week_id, Some(color)))
+                    .unwrap();
             }
             PopoverInput::SelectColor(color) => {
                 let Some(week_id) = self.open_week else {
@@ -440,16 +465,52 @@ impl Component for Popover {
         widgets.preview_area.queue_draw();
 
         if self.swatches_dirty {
-            while let Some(child) = widgets.swatches_flow.first_child() {
-                widgets.swatches_flow.remove(&child);
+            while let Some(child) = widgets.custom_swatches_box.first_child() {
+                widgets.custom_swatches_box.remove(&child);
             }
-            for &color in &self.used_colors {
-                let is_selected = self.forced_color == Some(color);
-                let btn = build_swatch_button(color, is_selected, sender.input_sender().clone());
-                widgets.swatches_flow.insert(&btn, -1);
-                if let Some(flow_child) = btn.parent() {
-                    flow_child.set_focusable(false);
-                }
+            while let Some(child) = widgets.default_swatches_box.first_child() {
+                widgets.default_swatches_box.remove(&child);
+            }
+
+            let matched_in_custom = self
+                .forced_color
+                .is_some_and(|c| self.custom_swatches.iter().any(|s| s.color == c));
+
+            for swatch in &self.custom_swatches {
+                let is_selected = self.forced_color == Some(swatch.color);
+                let item = build_swatch_item(swatch.color, is_selected, None, &swatch.tooltip, {
+                    let sender = sender.input_sender().clone();
+                    let color = swatch.color;
+                    move || sender.emit(PopoverInput::SelectColor(color))
+                });
+                widgets.custom_swatches_box.append(&item);
+            }
+
+            for swatch in &self.default_swatches {
+                let is_selected = if swatch.is_column_default {
+                    self.forced_color.is_none()
+                } else {
+                    !matched_in_custom && self.forced_color == Some(swatch.color)
+                };
+                let item = build_swatch_item(
+                    swatch.color,
+                    is_selected,
+                    Some(swatch.short_label),
+                    &swatch.tooltip,
+                    {
+                        let sender = sender.input_sender().clone();
+                        let is_col_default = swatch.is_column_default;
+                        let color = swatch.color;
+                        move || {
+                            if is_col_default {
+                                sender.emit(PopoverInput::ResetToDefault);
+                            } else {
+                                sender.emit(PopoverInput::SelectColor(color));
+                            }
+                        }
+                    },
+                );
+                widgets.default_swatches_box.append(&item);
             }
         }
 
@@ -464,18 +525,26 @@ impl Component for Popover {
     }
 }
 
-fn build_swatch_button(
+fn build_swatch_item<F: Fn() + 'static>(
     color: Color,
     is_selected: bool,
-    input_sender: relm4::Sender<PopoverInput>,
-) -> gtk::Button {
+    caption: Option<&str>,
+    tooltip: &str,
+    on_click: F,
+) -> gtk::Box {
+    let container = gtk::Box::new(gtk::Orientation::Vertical, 2);
+    container.set_halign(gtk::Align::Center);
+    container.set_valign(gtk::Align::Start);
+    if caption.is_some() {
+        container.set_width_request(44);
+    }
+    container.set_tooltip_text(Some(tooltip));
+
     let btn = gtk::Button::new();
     btn.add_css_class("flat");
     btn.add_css_class("circular");
-    btn.set_tooltip_text(Some(&format!(
-        "#{:02X}{:02X}{:02X}",
-        color.red, color.green, color.blue
-    )));
+    btn.set_halign(gtk::Align::Center);
+    btn.set_tooltip_text(Some(tooltip));
 
     let da = gtk::DrawingArea::new();
     da.set_content_width(26);
@@ -528,10 +597,20 @@ fn build_swatch_button(
     });
 
     btn.set_child(Some(&da));
-    btn.connect_clicked(move |_| {
-        input_sender.emit(PopoverInput::SelectColor(color));
-    });
-    btn
+    btn.connect_clicked(move |_| on_click());
+    container.append(&btn);
+
+    if let Some(caption) = caption {
+        let label = gtk::Label::new(Some(caption));
+        label.add_css_class("dimmed");
+        label.add_css_class("caption");
+        label.set_use_markup(false);
+        label.set_halign(gtk::Align::Center);
+        label.set_justify(gtk::Justification::Center);
+        container.append(&label);
+    }
+
+    container
 }
 
 fn draw_rounded_rect_path(cr: &gtk::cairo::Context, x: f64, y: f64, w: f64, h: f64, radius: f64) {
@@ -558,22 +637,158 @@ fn draw_rounded_rect_path(cr: &gtk::cairo::Context, x: f64, y: f64, w: f64, h: f
     cr.close_path();
 }
 
-/// Collects distinct custom colors already used on other weeks of the document
-/// (excluding `current_week_id`), preserving deterministic iteration order.
-pub(super) fn collect_used_week_colors(
-    display_config: &DisplayConfig,
-    current_week_id: WeekId,
-) -> Vec<Color> {
-    let mut colors = Vec::new();
-    for (week_id, &color) in display_config.week_colors.iter() {
-        if week_id == current_week_id {
+fn format_hex(color: Color) -> String {
+    format!("#{:02X}{:02X}{:02X}", color.red, color.green, color.blue)
+}
+
+/// Builds the fixed right-hand swatches for all active palette defaults,
+/// deduplicating identical RGB values and always placing this column's own
+/// automatic default rightmost.
+pub(super) fn build_default_swatches(
+    palette: &DisplayPalette,
+    has_interrogations: bool,
+    has_annotation: bool,
+) -> Vec<DefaultSwatch> {
+    let column_kind = if !has_interrogations {
+        DefaultSwatchKind::NoInterrogation
+    } else if has_annotation && palette.annotation_color_enabled {
+        DefaultSwatchKind::Annotation
+    } else {
+        DefaultSwatchKind::Background
+    };
+
+    let swatch_meta =
+        |kind: DefaultSwatchKind| -> (Color, &'static str, &'static str, &'static str) {
+            match kind {
+                DefaultSwatchKind::Background => {
+                    (palette.background_color, "Fond", "Couleur de fond", "fond")
+                }
+                DefaultSwatchKind::NoInterrogation => (
+                    palette.no_interrogation_color,
+                    "Sans colle",
+                    "Couleur des semaines sans colle",
+                    "sans colle",
+                ),
+                DefaultSwatchKind::Annotation => (
+                    palette.annotation_color,
+                    "Annotée",
+                    "Couleur des semaines annotées",
+                    "annotée",
+                ),
+            }
+        };
+
+    let (column_color, _col_short, _col_title, col_desc) = swatch_meta(column_kind);
+
+    let mut candidates = vec![
+        DefaultSwatchKind::Background,
+        DefaultSwatchKind::NoInterrogation,
+    ];
+    if palette.annotation_color_enabled {
+        candidates.push(DefaultSwatchKind::Annotation);
+    }
+
+    let mut swatches = Vec::new();
+    let mut seen_colors = vec![column_color];
+
+    for kind in candidates {
+        if kind == column_kind {
             continue;
         }
-        if !colors.contains(&color) {
-            colors.push(color);
+        let (color, short_label, title, _desc) = swatch_meta(kind);
+        if seen_colors.contains(&color) {
+            continue;
         }
+        seen_colors.push(color);
+        swatches.push(DefaultSwatch {
+            color,
+            short_label,
+            tooltip: format!("{title} ({})", format_hex(color)),
+            is_column_default: false,
+        });
     }
-    colors
+
+    swatches.push(DefaultSwatch {
+        color: column_color,
+        short_label: "Défaut",
+        tooltip: format!(
+            "Couleur par défaut de cette semaine : {col_desc} ({})",
+            format_hex(column_color)
+        ),
+        is_column_default: true,
+    });
+
+    swatches
+}
+
+/// Builds the scrollable left-hand swatches for custom colors currently forced
+/// on week columns in chronological week order, annotated with the annotations
+/// (or week numbers) that use each color.
+///
+/// Colors that already appear in `default_swatches` are omitted unless they
+/// carry at least one annotation, avoiding redundant unlabelled duplicates when
+/// a palette default color is forced onto a plain week.
+pub(super) fn build_custom_swatches(
+    params: &Parameters,
+    display_config: &DisplayConfig,
+    default_swatches: &[DefaultSwatch],
+) -> Vec<CustomSwatch> {
+    struct Entry {
+        color: Color,
+        annotations: Vec<String>,
+        week_numbers: Vec<usize>,
+    }
+
+    let mut entries: Vec<Entry> = Vec::new();
+    for (global_idx, (_period_id, week_id, week)) in params.walk_weeks().enumerate() {
+        let Some(color) = display_config.forced_week_color(week_id) else {
+            continue;
+        };
+        let entry = match entries.iter_mut().find(|e| e.color == color) {
+            Some(existing) => existing,
+            None => {
+                entries.push(Entry {
+                    color,
+                    annotations: Vec::new(),
+                    week_numbers: Vec::new(),
+                });
+                entries.last_mut().expect("just pushed")
+            }
+        };
+        if let Some(annotation) = &week.annotation {
+            let trimmed = annotation.as_str().trim();
+            if !trimmed.is_empty() && !entry.annotations.iter().any(|a| a == trimmed) {
+                entry.annotations.push(trimmed.to_string());
+            }
+        }
+        entry.week_numbers.push(global_idx + 1);
+    }
+
+    entries
+        .into_iter()
+        .filter(|entry| {
+            !entry.annotations.is_empty()
+                || !default_swatches.iter().any(|d| d.color == entry.color)
+        })
+        .map(|entry| {
+            let hex = format_hex(entry.color);
+            let tooltip = if !entry.annotations.is_empty() {
+                format!("{} ({hex})", entry.annotations.join(", "))
+            } else {
+                let weeks = entry
+                    .week_numbers
+                    .iter()
+                    .map(|n| format!("S{n}"))
+                    .collect::<Vec<_>>()
+                    .join(", ");
+                format!("{weeks} ({hex})")
+            };
+            CustomSwatch {
+                color: entry.color,
+                tooltip,
+            }
+        })
+        .collect()
 }
 
 /// Resolves the effective background color of a week column using the exact
@@ -615,62 +830,178 @@ fn is_dark_color(color: Color) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use collomatique_state::AppState;
+    use collomatique_state::traits::Manager;
     use collomatique_state_colloscopes::ids::Id;
+    use collomatique_state_colloscopes::weeks::WeekDesc;
+    use collomatique_state_colloscopes::{Data, DisplayConfigOp, NewId, Op, PeriodOp, WeekOp};
+    use non_empty_string::NonEmptyString;
 
     fn wid(n: u64) -> WeekId {
         unsafe { WeekId::new(n) }
     }
 
     #[test]
-    fn collect_used_week_colors_deduplicates_and_excludes_only_current_week() {
-        let mut config = DisplayConfig::default();
-        let red = Color {
-            red: 220,
-            green: 80,
-            blue: 80,
-        };
-        let blue = Color {
-            red: 80,
-            green: 140,
-            blue: 220,
-        };
-        let green = Color {
-            red: 90,
-            green: 190,
-            blue: 110,
-        };
+    fn build_default_swatches_places_column_default_rightmost() {
+        let palette = DisplayPalette::default();
 
-        config.week_colors.insert(wid(1), red);
-        config.week_colors.insert(wid(2), blue);
-        config.week_colors.insert(wid(3), red);
-        config.week_colors.insert(wid(4), green);
+        // Plain week: [Sans colle, Annotée, Défaut (Fond)]
+        let plain = build_default_swatches(&palette, true, false);
+        assert_eq!(plain.len(), 3);
+        assert_eq!(plain[0].short_label, "Sans colle");
+        assert!(!plain[0].is_column_default);
+        assert_eq!(plain[1].short_label, "Annotée");
+        assert!(!plain[1].is_column_default);
+        assert_eq!(plain[2].short_label, "Défaut");
+        assert!(plain[2].is_column_default);
+        assert_eq!(plain[2].color, palette.background_color);
 
-        // Current week shares `red` with week 3 -> `red` remains in the palette.
-        assert_eq!(
-            collect_used_week_colors(&config, wid(1)),
-            vec![blue, red, green]
-        );
-        // Current week is the sole user of `green` -> `green` is omitted.
-        assert_eq!(collect_used_week_colors(&config, wid(4)), vec![red, blue]);
-        // Week without custom color sees all distinct colors from other weeks.
-        assert_eq!(
-            collect_used_week_colors(&config, wid(9)),
-            vec![red, blue, green]
-        );
+        // No-interrogation annotated week: [Fond, Annotée, Défaut (Sans colle)]
+        let no_interrog = build_default_swatches(&palette, false, true);
+        assert_eq!(no_interrog.len(), 3);
+        assert_eq!(no_interrog[0].short_label, "Fond");
+        assert_eq!(no_interrog[1].short_label, "Annotée");
+        assert_eq!(no_interrog[2].short_label, "Défaut");
+        assert!(no_interrog[2].is_column_default);
+        assert_eq!(no_interrog[2].color, palette.no_interrogation_color);
+
+        // Annotated week: [Fond, Sans colle, Défaut (Annotée)]
+        let annotated = build_default_swatches(&palette, true, true);
+        assert_eq!(annotated.len(), 3);
+        assert_eq!(annotated[0].short_label, "Fond");
+        assert_eq!(annotated[1].short_label, "Sans colle");
+        assert_eq!(annotated[2].short_label, "Défaut");
+        assert!(annotated[2].is_column_default);
+        assert_eq!(annotated[2].color, palette.annotation_color);
     }
 
     #[test]
-    fn collect_used_week_colors_is_empty_when_only_current_week_is_colored() {
-        let mut config = DisplayConfig::default();
-        config.week_colors.insert(
-            wid(1),
-            Color {
-                red: 100,
-                green: 150,
-                blue: 200,
-            },
-        );
-        assert!(collect_used_week_colors(&config, wid(1)).is_empty());
+    fn build_default_swatches_omits_disabled_annotation_and_deduplicates() {
+        let palette = DisplayPalette {
+            annotation_color_enabled: false,
+            ..Default::default()
+        };
+        let swatches = build_default_swatches(&palette, true, true);
+        assert_eq!(swatches.len(), 2);
+        assert_eq!(swatches[0].short_label, "Sans colle");
+        assert_eq!(swatches[1].short_label, "Défaut");
+        assert_eq!(swatches[1].color, palette.background_color);
+
+        // Duplicate RGB between annotation and background is collapsed into column default.
+        let default_bg = DisplayPalette::default().background_color;
+        let dup_palette = DisplayPalette {
+            annotation_color: default_bg,
+            ..Default::default()
+        };
+        let dup_swatches = build_default_swatches(&dup_palette, true, false);
+        assert_eq!(dup_swatches.len(), 2);
+        assert_eq!(dup_swatches[0].short_label, "Sans colle");
+        assert_eq!(dup_swatches[1].short_label, "Défaut");
+    }
+
+    #[test]
+    fn build_custom_swatches_groups_annotations_and_skips_unannotated_default_dupes() {
+        let mut state = AppState::<Data, String>::new(Data::default());
+        let Some(NewId::PeriodId(period_id)) = state
+            .apply(Op::Period(PeriodOp::AddFront), String::new())
+            .unwrap()
+        else {
+            panic!("expected period id");
+        };
+
+        let mut weeks = Vec::new();
+        for _ in 0..4 {
+            let op = match weeks.last().copied() {
+                None => Op::Week(WeekOp::AddFront(period_id, WeekDesc::default())),
+                Some(prev) => Op::Week(WeekOp::AddAfter(prev, WeekDesc::default())),
+            };
+            let Some(NewId::WeekId(w)) = state.apply(op, String::new()).unwrap() else {
+                panic!("expected week id");
+            };
+            weeks.push(w);
+        }
+
+        // Annotate weeks 0 and 2, leave weeks 1 and 3 unannotated.
+        state
+            .apply(
+                Op::Week(WeekOp::Update(
+                    weeks[0],
+                    WeekDesc {
+                        interrogations: true,
+                        annotation: Some(NonEmptyString::new("Vacances".into()).unwrap()),
+                    },
+                )),
+                String::new(),
+            )
+            .unwrap();
+        state
+            .apply(
+                Op::Week(WeekOp::Update(
+                    weeks[2],
+                    WeekDesc {
+                        interrogations: true,
+                        annotation: Some(NonEmptyString::new("DS".into()).unwrap()),
+                    },
+                )),
+                String::new(),
+            )
+            .unwrap();
+
+        let blue = Color {
+            red: 120,
+            green: 180,
+            blue: 240,
+        };
+        let green = Color {
+            red: 140,
+            green: 220,
+            blue: 150,
+        };
+        let default_ann = state
+            .get_data()
+            .get_inner_data()
+            .display_config
+            .palette
+            .annotation_color;
+
+        // Force `blue` on weeks 0 ("Vacances") and 2 ("DS"), `green` on week 1 (unannotated),
+        // and the palette's annotation color on week 3 (unannotated).
+        state
+            .apply(
+                Op::DisplayConfig(DisplayConfigOp::SetWeekColor(weeks[0], Some(blue))),
+                String::new(),
+            )
+            .unwrap();
+        state
+            .apply(
+                Op::DisplayConfig(DisplayConfigOp::SetWeekColor(weeks[1], Some(green))),
+                String::new(),
+            )
+            .unwrap();
+        state
+            .apply(
+                Op::DisplayConfig(DisplayConfigOp::SetWeekColor(weeks[2], Some(blue))),
+                String::new(),
+            )
+            .unwrap();
+        state
+            .apply(
+                Op::DisplayConfig(DisplayConfigOp::SetWeekColor(weeks[3], Some(default_ann))),
+                String::new(),
+            )
+            .unwrap();
+
+        let inner = state.get_data().get_inner_data();
+        let defaults = build_default_swatches(&inner.display_config.palette, true, false);
+        let custom = build_custom_swatches(&inner.params, &inner.display_config, &defaults);
+
+        // `default_ann` is unannotated and already in `defaults` -> skipped.
+        assert_eq!(custom.len(), 2);
+        assert_eq!(custom[0].color, blue);
+        assert_eq!(custom[0].tooltip, "Vacances, DS (#78B4F0)");
+
+        assert_eq!(custom[1].color, green);
+        assert_eq!(custom[1].tooltip, "S2 (#8CDC96)");
     }
 
     #[test]
