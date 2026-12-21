@@ -85,7 +85,8 @@ impl FactoryComponent for GroupListGroup {
             gtk::Label {
                 #[watch]
                 set_label: summary(&self.data),
-                add_css_class: "dim-label",
+                add_css_class: "dimmed",
+                add_css_class: "caption",
                 set_wrap: true,
                 set_xalign: 0.0,
                 set_margin_start: 12,

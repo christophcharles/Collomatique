@@ -47,58 +47,50 @@ impl SimpleComponent for Extension {
 
     view! {
         #[root]
-        gtk::Frame {
+        gtk::Box {
             set_hexpand: true,
-            set_margin_all: 5,
+            set_orientation: gtk::Orientation::Horizontal,
+            set_valign: gtk::Align::Center,
+            set_spacing: 10,
+            gtk::Label {
+                add_css_class: "heading",
+                set_label: "Problème exporté :",
+            },
             gtk::Box {
-                set_orientation: gtk::Orientation::Horizontal,
-                set_spacing: 5,
-                gtk::Label {
-                    set_margin_start: 10,
-                    set_margin_all: 5,
-                    set_label: "<b>Problème exporté :</b>",
-                    set_use_markup: true,
+                set_spacing: 0,
+                add_css_class: "linked",
+                #[name(full_toggle_btn)]
+                gtk::ToggleButton {
+                    set_label: "Complet",
+                    #[track(full_toggle_btn.is_active() != model.is_full())]
+                    set_active: model.is_full(),
+                    connect_toggled[sender] => move |widget| {
+                        let new_state = widget.is_active();
+                        sender.input(if new_state {
+                            ExtensionInput::UpdateChecker(false)
+                        } else {
+                            ExtensionInput::IgnoreOrRefresh
+                        });
+                    }
                 },
-                gtk::Box {
-                    set_spacing: 0,
-                    add_css_class: "linked",
-                    #[name(full_toggle_btn)]
-                    gtk::ToggleButton {
-                        set_margin_top: 5,
-                        set_margin_bottom: 5,
-                        set_label: "Complet",
-                        #[track(full_toggle_btn.is_active() != model.is_full())]
-                        set_active: model.is_full(),
-                        connect_toggled[sender] => move |widget| {
-                            let new_state = widget.is_active();
-                            sender.input(if new_state {
-                                ExtensionInput::UpdateChecker(false)
-                            } else {
-                                ExtensionInput::IgnoreOrRefresh
-                            });
-                        }
-                    },
-                    #[name(checker_toggle_btn)]
-                    gtk::ToggleButton {
-                        set_margin_top: 5,
-                        set_margin_bottom: 5,
-                        set_label: "Vérification seule",
-                        set_tooltip: "Les contraintes seules : ni objectif, ni les variables qui n'existaient que pour lui. Le fichier dit alors « ce colloscope est-il autorisé ? » au lieu de « quel est le meilleur colloscope ? ».",
-                        #[track(checker_toggle_btn.is_active() != model.is_checker())]
-                        set_active: model.is_checker(),
-                        connect_toggled[sender] => move |widget| {
-                            let new_state = widget.is_active();
-                            sender.input(if new_state {
-                                ExtensionInput::UpdateChecker(true)
-                            } else {
-                                ExtensionInput::IgnoreOrRefresh
-                            });
-                        }
-                    },
+                #[name(checker_toggle_btn)]
+                gtk::ToggleButton {
+                    set_label: "Vérification seule",
+                    set_tooltip: "Les contraintes seules : ni objectif, ni les variables qui n'existaient que pour lui. Le fichier dit alors « ce colloscope est-il autorisé ? » au lieu de « quel est le meilleur colloscope ? ».",
+                    #[track(checker_toggle_btn.is_active() != model.is_checker())]
+                    set_active: model.is_checker(),
+                    connect_toggled[sender] => move |widget| {
+                        let new_state = widget.is_active();
+                        sender.input(if new_state {
+                            ExtensionInput::UpdateChecker(true)
+                        } else {
+                            ExtensionInput::IgnoreOrRefresh
+                        });
+                    }
                 },
-                gtk::Box {
-                    set_hexpand: true,
-                },
+            },
+            gtk::Box {
+                set_hexpand: true,
             },
         }
     }

@@ -88,6 +88,16 @@ impl Component for Dialog {
                 sender.input(DialogInput::Close);
                 gtk::glib::Propagation::Stop
             },
+            add_controller = gtk::EventControllerKey {
+                connect_key_pressed[sender] => move |_, key, _, _| {
+                    if key == gtk::gdk::Key::Escape {
+                        sender.input(DialogInput::Close);
+                        gtk::glib::Propagation::Stop
+                    } else {
+                        gtk::glib::Propagation::Proceed
+                    }
+                }
+            },
             #[wrap(Some)]
             set_titlebar = &gtk::Box {
                 set_visible: false,
@@ -95,45 +105,65 @@ impl Component for Dialog {
 
             gtk::Box {
                 set_orientation: gtk::Orientation::Vertical,
-                set_spacing: 10,
-                set_margin_all: 15,
+                set_spacing: 12,
+                set_margin_top: 16,
+                set_margin_bottom: 16,
+                set_margin_start: 16,
+                set_margin_end: 16,
 
                 gtk::Box {
-                    set_orientation: gtk::Orientation::Vertical,
+                    set_orientation: gtk::Orientation::Horizontal,
                     set_halign: gtk::Align::Center,
-                    set_spacing: 5,
+                    set_valign: gtk::Align::Center,
+                    set_spacing: 12,
+                    set_margin_top: 4,
+                    set_margin_bottom: 4,
                     #[watch]
                     set_visible: model.error.is_none(),
                     adw::Spinner {
-                        set_size_request: (64, 64),
+                        set_size_request: (24, 24),
                     },
                     gtk::Label {
-                        set_margin_top: 15,
-                        set_label: "Construction du modèle...",
-                        set_attributes: Some(&gtk::pango::AttrList::from_string("weight bold, scale 1.2").unwrap()),
+                        add_css_class: "title-4",
+                        set_label: "Construction du modèle…",
                     },
                 },
 
                 gtk::Box {
                     set_orientation: gtk::Orientation::Vertical,
-                    set_halign: gtk::Align::Center,
-                    set_spacing: 5,
+                    set_spacing: 8,
+                    set_margin_top: 4,
                     #[watch]
                     set_visible: model.error.is_some(),
-                    gtk::Image::from_icon_name("dialog-error-symbolic") {
-                        set_size_request: (64, 64),
-                        set_pixel_size: 64,
+                    gtk::Box {
+                        set_orientation: gtk::Orientation::Horizontal,
+                        set_halign: gtk::Align::Center,
+                        set_valign: gtk::Align::Center,
+                        set_spacing: 12,
+                        gtk::Image::from_icon_name("dialog-error-symbolic") {
+                            set_pixel_size: 24,
+                            add_css_class: "error",
+                        },
+                        gtk::Label {
+                            add_css_class: "title-4",
+                            add_css_class: "error",
+                            set_label: "Échec de la construction du modèle",
+                        },
                     },
-                    gtk::Label {
-                        set_margin_top: 15,
-                        set_label: "Échec de la construction du modèle",
-                        set_attributes: Some(&gtk::pango::AttrList::from_string("weight bold, scale 1.2").unwrap()),
-                    },
-                    gtk::Label {
-                        set_wrap: true,
-                        set_justify: gtk::Justification::Center,
-                        #[watch]
-                        set_label: model.error.as_deref().unwrap_or(""),
+                    gtk::ScrolledWindow {
+                        set_hscrollbar_policy: gtk::PolicyType::Never,
+                        set_propagate_natural_height: true,
+                        set_max_content_height: 120,
+                        gtk::Label {
+                            set_use_markup: false,
+                            set_wrap: true,
+                            set_wrap_mode: gtk::pango::WrapMode::WordChar,
+                            set_selectable: true,
+                            set_halign: gtk::Align::Center,
+                            set_justify: gtk::Justification::Center,
+                            #[watch]
+                            set_label: model.error.as_deref().unwrap_or(""),
+                        },
                     },
                 },
 
