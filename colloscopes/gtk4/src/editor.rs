@@ -1,8 +1,10 @@
-use adw::prelude::NavigationPageExt;
+use adw::prelude::BreakpointBinExt;
 use collomatique_state::traits::Manager;
 use gtk::gio::prelude::ListModelExt;
+use gtk::glib::value::ToValue;
 use gtk::prelude::{
-    BoxExt, ButtonExt, GtkWindowExt, ListBoxRowExt, ObjectExt, OrientableExt, WidgetExt,
+    BoxExt, ButtonExt, GtkWindowExt, ListBoxRowExt, ObjectExt, OrientableExt, ToggleButtonExt,
+    WidgetExt,
 };
 use libadwaita::prelude::Cast;
 use relm4::RelmWidgetExt;
@@ -1003,28 +1005,31 @@ impl Component for EditorPanel {
 
     view! {
         #[root]
-        nav_view = adw::NavigationSplitView {
+        breakpoint_bin = adw::BreakpointBin {
             set_hexpand: true,
             set_vexpand: true,
-            set_min_sidebar_width: 240.0,
-            set_max_sidebar_width: 300.0,
+            set_size_request: (360, 200),
+
             #[wrap(Some)]
-            set_sidebar = &adw::NavigationPage {
-                set_title: "Collomatique",
+            #[name(split_view)]
+            set_child = &adw::OverlaySplitView {
+                set_hexpand: true,
+                set_vexpand: true,
+                set_min_sidebar_width: 240.0,
+                set_max_sidebar_width: 260.0,
+                set_sidebar_width_fraction: 0.2,
+                set_show_sidebar: true,
+                set_enable_hide_gesture: true,
+                set_enable_show_gesture: true,
+
                 #[wrap(Some)]
-                set_child = &adw::ToolbarView {
+                set_sidebar = &adw::ToolbarView {
+                    #[name(sidebar_header)]
                     add_top_bar = &adw::HeaderBar {
+                        set_show_end_title_buttons: false,
                         #[wrap(Some)]
                         set_title_widget = &adw::WindowTitle {
                             set_title: "Collomatique",
-                            #[watch]
-                            set_subtitle: &model.generate_subtitle(),
-                            #[watch]
-                            set_tooltip_text: Some(&model.generate_tooltip_text()),
-                        },
-                        pack_end = &gtk::MenuButton {
-                            set_icon_name: "open-menu-symbolic",
-                            set_menu_model: Some(&main_menu),
                         },
                     },
                     #[wrap(Some)]
@@ -1039,8 +1044,10 @@ impl Component for EditorPanel {
                             set_selection_mode: gtk::SelectionMode::Single,
                             set_margin_top: 4,
                             set_margin_bottom: 8,
-                            connect_row_activated[nav_view] => move |_, _| {
-                                nav_view.set_show_content(true);
+                            connect_row_activated[split_view] => move |_, _| {
+                                if split_view.is_collapsed() {
+                                    split_view.set_show_sidebar(false);
+                                }
                             },
                         },
                     },
@@ -1077,14 +1084,27 @@ impl Component for EditorPanel {
                         },
                     },
                 },
-            },
-            #[wrap(Some)]
-            set_content = &adw::NavigationPage {
-                #[watch]
-                set_title: model.active_panel.panel_title(),
+
                 #[wrap(Some)]
-                set_child = &adw::ToolbarView {
+                set_content = &adw::ToolbarView {
+                    #[name(content_header)]
                     add_top_bar = &adw::HeaderBar {
+                        set_show_start_title_buttons: false,
+                        #[wrap(Some)]
+                        set_title_widget = &adw::WindowTitle {
+                            #[watch]
+                            set_title: model.active_panel.panel_title(),
+                            #[watch]
+                            set_subtitle: &model.generate_subtitle(),
+                            #[watch]
+                            set_tooltip_text: Some(&model.generate_tooltip_text()),
+                        },
+                        #[name(sidebar_toggle)]
+                        pack_start = &gtk::ToggleButton {
+                            set_icon_name: "sidebar-show-symbolic",
+                            set_tooltip_text: Some("Afficher ou masquer la barre latérale (F9)"),
+                            set_active: true,
+                        },
                         pack_start = &gtk::Box {
                             add_css_class: "linked",
                             gtk::Button {
@@ -1104,13 +1124,10 @@ impl Component for EditorPanel {
                                 connect_clicked => EditorInput::RedoClicked,
                             },
                         },
-                        pack_end = &gtk::Separator {
-                            set_orientation: gtk::Orientation::Vertical,
-                            add_css_class: "spacer",
-                        },
-                        pack_end = &gtk::Separator {
-                            set_orientation: gtk::Orientation::Vertical,
-                            add_css_class: "spacer",
+                        pack_end = &gtk::MenuButton {
+                            set_icon_name: "open-menu-symbolic",
+                            set_tooltip_text: Some("Menu principal"),
+                            set_menu_model: Some(&main_menu),
                         },
                         pack_end = &gtk::Box {
                             add_css_class: "linked",
@@ -1582,6 +1599,59 @@ impl Component for EditorPanel {
             warning_compact_ids_dialog,
         };
         let widgets = view_output!();
+
+        // Automatically collapse the sidebar into an overlay drawer on narrow widths.
+        let breakpoint = adw::Breakpoint::new(adw::BreakpointCondition::new_length(
+            adw::BreakpointConditionLengthType::MaxWidth,
+            860.0,
+            adw::LengthUnit::Sp,
+        ));
+        breakpoint.add_setter(&widgets.split_view, "collapsed", Some(&true.to_value()));
+        root.add_breakpoint(breakpoint);
+
+        widgets
+            .split_view
+            .bind_property("show-sidebar", &widgets.sidebar_toggle, "active")
+            .bidirectional()
+            .sync_create()
+            .build();
+
+        let sync_header_buttons = {
+            let sidebar_header = widgets.sidebar_header.clone();
+            let content_header = widgets.content_header.clone();
+            move |sv: &adw::OverlaySplitView| {
+                let collapsed = sv.is_collapsed();
+                let docked_sidebar = sv.shows_sidebar() && !collapsed;
+                sidebar_header.set_show_start_title_buttons(!collapsed);
+                content_header.set_show_start_title_buttons(!docked_sidebar);
+            }
+        };
+        sync_header_buttons(&widgets.split_view);
+        {
+            let sync = sync_header_buttons.clone();
+            widgets
+                .split_view
+                .connect_show_sidebar_notify(move |sv| sync(sv));
+        }
+        widgets
+            .split_view
+            .connect_collapsed_notify(move |sv| sync_header_buttons(sv));
+
+        // F9 toggles the sidebar visibility while the editor is active.
+        let shortcut_controller = gtk::ShortcutController::new();
+        shortcut_controller.set_scope(gtk::ShortcutScope::Local);
+        let split_view_weak = widgets.split_view.downgrade();
+        let toggle_sidebar_shortcut = gtk::Shortcut::new(
+            gtk::ShortcutTrigger::parse_string("F9"),
+            Some(gtk::CallbackAction::new(move |_, _| {
+                if let Some(sv) = split_view_weak.upgrade() {
+                    sv.set_show_sidebar(!sv.shows_sidebar());
+                }
+                gtk::glib::Propagation::Stop
+            })),
+        );
+        shortcut_controller.add_shortcut(toggle_sidebar_shortcut);
+        root.add_controller(shortcut_controller);
 
         let mut current_section: Option<SidebarSection> = None;
         for panel in PanelNumbers::iter() {
@@ -2534,7 +2604,7 @@ enum DataUpdate {
 }
 
 impl EditorPanel {
-    fn active_nested_modal(&self, root: &adw::NavigationSplitView) -> Option<gtk::Window> {
+    fn active_nested_modal(&self, root: &adw::BreakpointBin) -> Option<gtk::Window> {
         let main_win = root.root().and_then(|r| r.downcast::<gtk::Window>().ok());
         let warning_win: gtk::Window = self.warning_op_dialog.widget().clone();
         let toplevels = gtk::Window::toplevels();
@@ -2562,7 +2632,7 @@ impl EditorPanel {
     fn start_import_file_picker(
         &self,
         sender: &ComponentSender<Self>,
-        root: &adw::NavigationSplitView,
+        root: &adw::BreakpointBin,
         target: ImportTarget,
         generation: u64,
     ) {
@@ -2583,7 +2653,7 @@ impl EditorPanel {
     fn start_script_file_picker(
         &self,
         sender: &ComponentSender<Self>,
-        root: &adw::NavigationSplitView,
+        root: &adw::BreakpointBin,
         args: Vec<String>,
     ) {
         sender.output(EditorOutput::StartOpenSaveDialog).unwrap();
