@@ -1,7 +1,9 @@
 use adw::prelude::NavigationPageExt;
 use collomatique_state::traits::Manager;
 use gtk::gio::prelude::ListModelExt;
-use gtk::prelude::{BoxExt, ButtonExt, GtkWindowExt, ListBoxRowExt, OrientableExt, WidgetExt};
+use gtk::prelude::{
+    BoxExt, ButtonExt, GtkWindowExt, ListBoxRowExt, ObjectExt, OrientableExt, WidgetExt,
+};
 use libadwaita::prelude::Cast;
 use relm4::RelmWidgetExt;
 use relm4::prelude::ComponentController;
@@ -481,6 +483,10 @@ pub struct EditorPanel {
     active_panel: PanelNumbers,
     show_advanced_panels: bool,
     sidebar_rows: BTreeMap<PanelNumbers, gtk::ListBoxRow>,
+    sidebar_select_handler: Option<gtk::glib::SignalHandlerId>,
+    /// True when `active_panel` was changed programmatically (not by clicking a
+    /// sidebar row) and `sidebar_list`'s selection must be updated in `post_view`.
+    sync_sidebar_selection: bool,
     state_to_commit: Option<
         collomatique_state::AppState<collomatique_state_colloscopes::Data, collomatique_ops::Desc>,
     >,
@@ -933,9 +939,12 @@ impl EditorPanel {
             || panel == self.active_panel
     }
 
-    fn set_active_panel(&mut self, panel: PanelNumbers) {
+    fn set_active_panel(&mut self, panel: PanelNumbers, programmatic: bool) {
         let changed = self.active_panel != panel;
         self.active_panel = panel;
+        if programmatic {
+            self.sync_sidebar_selection = true;
+        }
         if changed && panel == PanelNumbers::Import {
             self.import_panel
                 .emit(import_panel::ImportPanelInput::Refresh);
@@ -943,6 +952,24 @@ impl EditorPanel {
     }
 
     fn sync_sidebar(&self, sidebar_list: &gtk::ListBox) {
+        if let Some(handler) = &self.sidebar_select_handler {
+            sidebar_list.block_signal(handler);
+        }
+
+        if self.sync_sidebar_selection
+            && let Some(target_row) = self.sidebar_rows.get(&self.active_panel)
+        {
+            if !target_row.is_visible() {
+                target_row.set_visible(true);
+            }
+            let already_selected = sidebar_list
+                .selected_row()
+                .is_some_and(|r| r == *target_row);
+            if !already_selected {
+                sidebar_list.select_row(Some(target_row));
+            }
+        }
+
         let params = &self.data.get_data().get_inner_data().params;
         for (&panel, row) in &self.sidebar_rows {
             let visible = self.should_show_panel(panel, params);
@@ -960,13 +987,8 @@ impl EditorPanel {
             row.set_tooltip_text(tooltip);
         }
 
-        if let Some(target_row) = self.sidebar_rows.get(&self.active_panel) {
-            let already_selected = sidebar_list
-                .selected_row()
-                .is_some_and(|r| r == *target_row);
-            if !already_selected {
-                sidebar_list.select_row(Some(target_row));
-            }
+        if let Some(handler) = &self.sidebar_select_handler {
+            sidebar_list.unblock_signal(handler);
         }
     }
 }
@@ -1016,14 +1038,6 @@ impl Component for EditorPanel {
                             set_selection_mode: gtk::SelectionMode::Single,
                             set_margin_top: 4,
                             set_margin_bottom: 8,
-                            connect_row_selected[sender] => move |_, row| {
-                                if let Some(row) = row
-                                    && let Some(panel) =
-                                        PanelNumbers::from_name(row.widget_name().as_str())
-                                {
-                                    sender.input(EditorInput::SelectPanel(panel));
-                                }
-                            },
                             connect_row_activated[nav_view] => move |_, _| {
                                 nav_view.set_show_content(true);
                             },
@@ -1053,13 +1067,11 @@ impl Component for EditorPanel {
                             },
                             gtk::Switch {
                                 set_valign: gtk::Align::Center,
-                                #[watch]
-                                #[block_signal(advanced_switch_handler)]
-                                set_active: model.show_advanced_panels,
+                                set_active: false,
                                 connect_state_set[sender] => move |_, state| {
                                     sender.input(EditorInput::SetShowAdvancedPanels(state));
                                     gtk::glib::Propagation::Proceed
-                                } @advanced_switch_handler,
+                                },
                             },
                         },
                     },
@@ -1531,6 +1543,8 @@ impl Component for EditorPanel {
             active_panel: PanelNumbers::GeneralPlanning,
             show_advanced_panels: false,
             sidebar_rows: BTreeMap::new(),
+            sidebar_select_handler: None,
+            sync_sidebar_selection: true,
             state_to_commit: None,
             save_pending_compaction: None,
             repl_replace_pending: None,
@@ -1643,6 +1657,16 @@ impl Component for EditorPanel {
                 .add_titled(&widget, Some(panel.panel_name()), panel.panel_title());
         }
 
+        let select_sender = sender.clone();
+        let sidebar_select_handler = widgets.sidebar_list.connect_row_selected(move |_, row| {
+            if let Some(row) = row
+                && let Some(panel) = PanelNumbers::from_name(row.widget_name().as_str())
+            {
+                select_sender.input(EditorInput::SelectPanel(panel));
+            }
+        });
+        model.sidebar_select_handler = Some(sidebar_select_handler);
+
         widgets
             .main_stack
             .set_visible_child_name(model.active_panel.panel_name());
@@ -1652,9 +1676,10 @@ impl Component for EditorPanel {
     }
 
     fn update(&mut self, message: Self::Input, sender: ComponentSender<Self>, root: &Self::Root) {
+        self.sync_sidebar_selection = false;
         match message {
             EditorInput::SelectPanel(panel) => {
-                self.set_active_panel(panel);
+                self.set_active_panel(panel, false);
             }
             EditorInput::SetShowAdvancedPanels(show) => {
                 self.show_advanced_panels = show;
@@ -1663,7 +1688,7 @@ impl Component for EditorPanel {
                     if self.active_panel.is_advanced()
                         && !self.active_panel.has_non_default_data(params)
                     {
-                        self.set_active_panel(PanelNumbers::GeneralPlanning);
+                        self.set_active_panel(PanelNumbers::GeneralPlanning, true);
                     }
                 }
             }
@@ -1671,7 +1696,7 @@ impl Component for EditorPanel {
                 self.file_name = file_name;
                 self.dirty = false;
                 self.bump_import_flow();
-                self.set_active_panel(PanelNumbers::GeneralPlanning);
+                self.set_active_panel(PanelNumbers::GeneralPlanning, true);
                 self.update_data(DataUpdate::Replace(AppState::new(data)));
                 self.colloscope
                     .sender()
@@ -1806,7 +1831,7 @@ impl Component for EditorPanel {
                     let target_panel = Self::op_cat_to_panel_number(cat);
                     self.update_data(DataUpdate::Undo);
                     if let Some(panel) = target_panel {
-                        self.set_active_panel(panel);
+                        self.set_active_panel(panel, true);
                     }
                     self.dirty = true;
                     self.send_msg_for_interface_update(sender);
@@ -1818,7 +1843,7 @@ impl Component for EditorPanel {
                     let target_panel = Self::op_cat_to_panel_number(cat);
                     self.update_data(DataUpdate::Redo);
                     if let Some(panel) = target_panel {
-                        self.set_active_panel(panel);
+                        self.set_active_panel(panel, true);
                     }
                     self.dirty = true;
                     self.send_msg_for_interface_update(sender);
@@ -2142,7 +2167,7 @@ impl Component for EditorPanel {
                 if let Some((cat, _desc)) = self.data.get_undo_name()
                     && let Some(panel) = Self::op_cat_to_panel_number(cat)
                 {
-                    self.set_active_panel(panel);
+                    self.set_active_panel(panel, true);
                 }
                 self.dirty = true;
                 self.send_msg_for_interface_update(sender);
@@ -2251,6 +2276,7 @@ impl Component for EditorPanel {
         sender: ComponentSender<Self>,
         root: &Self::Root,
     ) {
+        self.sync_sidebar_selection = false;
         match message {
             EditorCommandOutput::FileNotChosen => {
                 sender.output(EditorOutput::EndOpenSaveDialog).unwrap();
