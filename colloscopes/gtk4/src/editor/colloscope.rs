@@ -4,7 +4,7 @@ use relm4::{
 };
 use relm4::{adw, gtk};
 
-use collomatique_ops::{ColloscopeUpdateOp, DisplayConfigUpdateOp};
+use collomatique_ops::{ColloscopeUpdateOp, DisplayConfigUpdateOp, GeneralPlanningUpdateOp};
 
 use crate::editor::build_model::{config_dialog, loading_dialog};
 use crate::editor::run_solver;
@@ -70,6 +70,7 @@ pub enum ColloscopeInput {
     ToggleFreezeHeaders(bool),
     ShowAppearanceDialog,
     AppearanceDialogAccepted(collomatique_ops::DisplayConfigContents),
+    UpdateGeneralPlanning(GeneralPlanningUpdateOp),
     UpdateDisplayConfig(DisplayConfigUpdateOp),
 
     UpdateGroupList(
@@ -139,6 +140,7 @@ pub enum ColloscopeCommandOutput {
 #[derive(Debug)]
 pub enum ColloscopeOutput {
     UpdateOp(ColloscopeUpdateOp),
+    UpdateGeneralPlanning(GeneralPlanningUpdateOp),
     UpdateDisplayConfig(DisplayConfigUpdateOp),
     NewColloscope(
         SolveId,
@@ -775,6 +777,9 @@ impl Component for Colloscope {
                     week_id,
                     assigned_groups,
                 ) => ColloscopeInput::UpdateInterrogation(slot_id, week_id, assigned_groups),
+                colloscope_display::DisplayOutput::UpdateGeneralPlanning(op) => {
+                    ColloscopeInput::UpdateGeneralPlanning(op)
+                }
                 colloscope_display::DisplayOutput::UpdateDisplayConfig(op) => {
                     ColloscopeInput::UpdateDisplayConfig(op)
                 }
@@ -912,6 +917,11 @@ impl Component for Colloscope {
                     .output(ColloscopeOutput::UpdateDisplayConfig(
                         DisplayConfigUpdateOp::UpdateDisplayConfig(contents),
                     ))
+                    .unwrap();
+            }
+            ColloscopeInput::UpdateGeneralPlanning(op) => {
+                sender
+                    .output(ColloscopeOutput::UpdateGeneralPlanning(op))
                     .unwrap();
             }
             ColloscopeInput::UpdateDisplayConfig(op) => {

@@ -8,7 +8,7 @@ use relm4::{adw, gtk};
 use std::cell::Cell;
 use std::collections::BTreeSet;
 
-use collomatique_ops::DisplayConfigUpdateOp;
+use collomatique_ops::{DisplayConfigUpdateOp, GeneralPlanningUpdateOp};
 use collomatique_state_colloscopes::colloscope_params::Parameters;
 use collomatique_state_colloscopes::colloscopes::Colloscope;
 use collomatique_state_colloscopes::display_config::{Color, DisplayConfig};
@@ -59,6 +59,7 @@ pub enum DisplayInput {
     WindowPressedOutsidePopover,
     DismissPopover,
     PopoverUpdateGroups(SlotId, WeekId, BTreeSet<u32>),
+    PopoverSetWeekAnnotation(WeekId, Option<non_empty_string::NonEmptyString>),
     PopoverSetWeekColor(WeekId, Option<Color>),
     PopoverSetSlotOrientation(SlotId, Option<TextOrientation>),
     PopoverClosed(PopoverKind),
@@ -67,6 +68,7 @@ pub enum DisplayInput {
 #[derive(Debug)]
 pub enum DisplayOutput {
     UpdateInterrogation(SlotId, WeekId, BTreeSet<u32>),
+    UpdateGeneralPlanning(GeneralPlanningUpdateOp),
     UpdateDisplayConfig(DisplayConfigUpdateOp),
 }
 
@@ -236,6 +238,9 @@ impl Component for Display {
         let week_color_popover = week_color_popover::Popover::builder().launch(()).forward(
             sender.input_sender(),
             |msg| match msg {
+                week_color_popover::PopoverOutput::SetWeekAnnotation(week_id, annotation) => {
+                    DisplayInput::PopoverSetWeekAnnotation(week_id, annotation)
+                }
                 week_color_popover::PopoverOutput::SetWeekColor(week_id, color) => {
                     DisplayInput::PopoverSetWeekColor(week_id, color)
                 }
@@ -419,6 +424,18 @@ impl Component for Display {
             DisplayInput::PopoverUpdateGroups(slot_id, week_id, groups) => {
                 sender
                     .output(DisplayOutput::UpdateInterrogation(slot_id, week_id, groups))
+                    .unwrap();
+            }
+            DisplayInput::PopoverSetWeekAnnotation(week_id, annotation) => {
+                let Some((period_id, week_num)) = self.params.weeks.week_position(week_id) else {
+                    return;
+                };
+                sender
+                    .output(DisplayOutput::UpdateGeneralPlanning(
+                        GeneralPlanningUpdateOp::UpdateWeekAnnotation(
+                            period_id, week_num, annotation,
+                        ),
+                    ))
                     .unwrap();
             }
             DisplayInput::PopoverSetWeekColor(week_id, color) => {
@@ -628,8 +645,7 @@ impl Display {
             .global_week_position(&self.params.periods, week_id)?;
 
         let title = format!("Semaine {}", global_week_pos + 1);
-        let mut subtitle_parts = Vec::new();
-        if let Some(first_week) = &self.params.periods.first_week {
+        let subtitle = self.params.periods.first_week.as_ref().map(|first_week| {
             let monday = first_week
                 .monday()
                 .checked_add_days(chrono::Days::new(7 * (global_week_pos as u64)))
@@ -637,19 +653,17 @@ impl Display {
             let sunday = monday
                 .checked_add_days(chrono::Days::new(6))
                 .expect("Valid week date");
-            subtitle_parts.push(format!(
+            format!(
                 "Du {} au {}",
                 monday.format("%d/%m/%Y"),
                 sunday.format("%d/%m/%Y"),
-            ));
-        }
-        if !week.interrogations {
-            subtitle_parts.push("Semaine sans colle".to_string());
-        }
-        if let Some(annotation) = &week.annotation {
-            subtitle_parts.push(annotation.to_string());
-        }
-        let subtitle = (!subtitle_parts.is_empty()).then(|| subtitle_parts.join(" · "));
+            )
+        });
+        let annotation = week
+            .annotation
+            .as_ref()
+            .map(|a| a.to_string())
+            .unwrap_or_default();
 
         let forced_color = self.display_config.forced_week_color(week_id);
         let effective_color = week_color_popover::resolve_effective_week_color(
@@ -672,6 +686,8 @@ impl Display {
         Some(week_color_popover::PopoverSyncData {
             title,
             subtitle,
+            has_interrogations: week.interrogations,
+            annotation,
             forced_color,
             effective_color,
             custom_swatches,
@@ -760,6 +776,8 @@ impl Display {
                     week_id,
                     title: sync_data.title,
                     subtitle: sync_data.subtitle,
+                    has_interrogations: sync_data.has_interrogations,
+                    annotation: sync_data.annotation,
                     forced_color: sync_data.forced_color,
                     effective_color: sync_data.effective_color,
                     custom_swatches: sync_data.custom_swatches,

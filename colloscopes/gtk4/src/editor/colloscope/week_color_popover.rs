@@ -4,9 +4,10 @@ use std::rc::Rc;
 use gtk::gio::prelude::CancellableExt;
 use gtk::pango;
 use gtk::prelude::{
-    BoxExt, ButtonExt, CastNone, DrawingAreaExt, DrawingAreaExtManual, ObjectExt, OrientableExt,
-    PopoverExt, WidgetExt,
+    BoxExt, ButtonExt, CastNone, DrawingAreaExt, DrawingAreaExtManual, EditableExt, EntryExt,
+    ObjectExt, OrientableExt, PopoverExt, WidgetExt,
 };
+use non_empty_string::NonEmptyString;
 use relm4::gtk;
 use relm4::{Component, ComponentParts, ComponentSender};
 
@@ -45,6 +46,8 @@ pub struct PopoverOpenData {
     pub week_id: WeekId,
     pub title: String,
     pub subtitle: Option<String>,
+    pub has_interrogations: bool,
+    pub annotation: String,
     pub forced_color: Option<Color>,
     pub effective_color: Color,
     pub custom_swatches: Vec<CustomSwatch>,
@@ -56,6 +59,8 @@ pub struct PopoverOpenData {
 pub struct PopoverSyncData {
     pub title: String,
     pub subtitle: Option<String>,
+    pub has_interrogations: bool,
+    pub annotation: String,
     pub forced_color: Option<Color>,
     pub effective_color: Color,
     pub custom_swatches: Vec<CustomSwatch>,
@@ -68,6 +73,8 @@ pub enum PopoverInput {
     Sync(PopoverSyncData),
     Close,
     Closed,
+    AnnotationChanged(String),
+    CommitAnnotation,
     OpenColorDialog,
     DialogColorSelected(WeekId, Color),
     SelectColor(Color),
@@ -76,6 +83,7 @@ pub enum PopoverInput {
 
 #[derive(Debug)]
 pub enum PopoverOutput {
+    SetWeekAnnotation(WeekId, Option<NonEmptyString>),
     SetWeekColor(WeekId, Option<Color>),
     Closed,
 }
@@ -84,6 +92,9 @@ pub struct Popover {
     open_week: Option<WeekId>,
     title: String,
     subtitle: Option<String>,
+    has_interrogations: bool,
+    saved_annotation: String,
+    draft_annotation: String,
     forced_color: Option<Color>,
     effective_color: Color,
     custom_swatches: Vec<CustomSwatch>,
@@ -91,9 +102,11 @@ pub struct Popover {
 
     preview_color: Rc<Cell<Color>>,
     swatches_dirty: bool,
+    annotation_entry_dirty: bool,
     pending_popup: Option<gtk::gdk::Rectangle>,
     pending_popdown: bool,
     suppress_closed: Rc<Cell<bool>>,
+    suppress_entry_changed: Rc<Cell<bool>>,
     color_dialog_cancellable: Rc<RefCell<Option<gtk::gio::Cancellable>>>,
 }
 
@@ -102,6 +115,10 @@ impl Popover {
         if let Some(cancellable) = self.color_dialog_cancellable.borrow_mut().take() {
             cancellable.cancel();
         }
+    }
+
+    fn is_annotation_dirty(&self) -> bool {
+        self.draft_annotation.trim() != self.saved_annotation.trim()
     }
 }
 
@@ -127,7 +144,7 @@ impl Component for Popover {
                 set_margin_start: 12,
                 set_margin_end: 12,
 
-                // Header: week description (full width)
+                // Header: week number + date range
                 gtk::Box {
                     set_orientation: gtk::Orientation::Vertical,
                     set_spacing: 2,
@@ -139,6 +156,7 @@ impl Component for Popover {
                         set_halign: gtk::Align::Start,
                         set_xalign: 0.0,
                         set_ellipsize: pango::EllipsizeMode::End,
+                        set_max_width_chars: 32,
                         #[watch]
                         set_label: &model.title,
                         #[watch]
@@ -152,12 +170,57 @@ impl Component for Popover {
                         set_halign: gtk::Align::Start,
                         set_xalign: 0.0,
                         set_ellipsize: pango::EllipsizeMode::End,
+                        set_max_width_chars: 32,
                         #[watch]
                         set_visible: model.subtitle.is_some(),
                         #[watch]
                         set_label: model.subtitle.as_deref().unwrap_or(""),
                         #[watch]
                         set_tooltip_text: model.subtitle.as_deref(),
+                    },
+                },
+
+                gtk::Separator {
+                    set_orientation: gtk::Orientation::Horizontal,
+                },
+
+                // Middle section: optional "Semaine sans colle" notice + annotation editor
+                gtk::Box {
+                    set_orientation: gtk::Orientation::Vertical,
+                    set_spacing: 6,
+                    set_hexpand: true,
+
+                    gtk::Label {
+                        add_css_class: "dimmed",
+                        set_use_markup: false,
+                        set_halign: gtk::Align::Start,
+                        set_xalign: 0.0,
+                        set_label: "Semaine sans colle",
+                        #[watch]
+                        set_visible: !model.has_interrogations,
+                    },
+
+                    gtk::Box {
+                        set_orientation: gtk::Orientation::Horizontal,
+                        add_css_class: "linked",
+                        set_hexpand: true,
+
+                        #[name(annotation_entry)]
+                        gtk::Entry {
+                            set_hexpand: true,
+                            set_width_chars: 14,
+                            set_placeholder_text: Some("Annotation…"),
+                            connect_activate => PopoverInput::CommitAnnotation,
+                        },
+
+                        #[name(annotation_commit_btn)]
+                        gtk::Button {
+                            set_icon_name: "object-select-symbolic",
+                            set_tooltip_text: Some("Enregistrer l'annotation"),
+                            #[watch]
+                            set_sensitive: model.is_annotation_dirty(),
+                            connect_clicked => PopoverInput::CommitAnnotation,
+                        },
                     },
                 },
 
@@ -261,19 +324,34 @@ impl Component for Popover {
             open_week: None,
             title: String::new(),
             subtitle: None,
+            has_interrogations: true,
+            saved_annotation: String::new(),
+            draft_annotation: String::new(),
             forced_color: None,
             effective_color: default_color,
             custom_swatches: Vec::new(),
             default_swatches: Vec::new(),
             preview_color: Rc::clone(&preview_color),
             swatches_dirty: false,
+            annotation_entry_dirty: false,
             pending_popup: None,
             pending_popdown: false,
             suppress_closed: Rc::new(Cell::new(false)),
+            suppress_entry_changed: Rc::new(Cell::new(false)),
             color_dialog_cancellable: Rc::new(RefCell::new(None)),
         };
 
         let widgets = view_output!();
+
+        {
+            let input_sender = sender.input_sender().clone();
+            let suppress = Rc::clone(&model.suppress_entry_changed);
+            widgets.annotation_entry.connect_changed(move |entry| {
+                if !suppress.get() {
+                    input_sender.emit(PopoverInput::AnnotationChanged(entry.text().into()));
+                }
+            });
+        }
 
         {
             let preview_color = Rc::clone(&preview_color);
@@ -340,6 +418,7 @@ impl Component for Popover {
         self.pending_popup = None;
         self.pending_popdown = false;
         self.swatches_dirty = false;
+        self.annotation_entry_dirty = false;
 
         match msg {
             PopoverInput::Open(data) => {
@@ -347,6 +426,10 @@ impl Component for Popover {
                 self.open_week = Some(data.week_id);
                 self.title = data.title;
                 self.subtitle = data.subtitle;
+                self.has_interrogations = data.has_interrogations;
+                self.saved_annotation = data.annotation.clone();
+                self.draft_annotation = data.annotation;
+                self.annotation_entry_dirty = true;
                 self.forced_color = data.forced_color;
                 self.effective_color = data.effective_color;
                 self.custom_swatches = data.custom_swatches;
@@ -367,6 +450,12 @@ impl Component for Popover {
                 }
                 self.title = data.title;
                 self.subtitle = data.subtitle;
+                self.has_interrogations = data.has_interrogations;
+                if self.saved_annotation != data.annotation {
+                    self.saved_annotation = data.annotation.clone();
+                    self.draft_annotation = data.annotation;
+                    self.annotation_entry_dirty = true;
+                }
                 self.forced_color = data.forced_color;
                 self.effective_color = data.effective_color;
                 self.custom_swatches = data.custom_swatches;
@@ -382,6 +471,25 @@ impl Component for Popover {
                 if !root.is_visible() && self.open_week.take().is_some() {
                     sender.output(PopoverOutput::Closed).unwrap();
                 }
+            }
+            PopoverInput::AnnotationChanged(text) => {
+                self.draft_annotation = text;
+            }
+            PopoverInput::CommitAnnotation => {
+                let Some(week_id) = self.open_week else {
+                    return;
+                };
+                if !self.is_annotation_dirty() {
+                    return;
+                }
+                let trimmed = self.draft_annotation.trim().to_string();
+                let annotation = NonEmptyString::new(trimmed.clone()).ok();
+                self.saved_annotation = trimmed.clone();
+                self.draft_annotation = trimmed;
+                self.annotation_entry_dirty = true;
+                sender
+                    .output(PopoverOutput::SetWeekAnnotation(week_id, annotation))
+                    .unwrap();
             }
             PopoverInput::OpenColorDialog => {
                 let Some(week_id) = self.open_week.take() else {
@@ -473,6 +581,23 @@ impl Component for Popover {
 
     fn post_view(&self, widgets: &mut Self::Widgets, sender: ComponentSender<Self>) {
         widgets.preview_area.queue_draw();
+
+        if self.annotation_entry_dirty {
+            self.suppress_entry_changed.set(true);
+            widgets.annotation_entry.set_text(&self.draft_annotation);
+            widgets.annotation_entry.set_position(-1);
+            self.suppress_entry_changed.set(false);
+        }
+
+        if self.is_annotation_dirty() {
+            widgets
+                .annotation_commit_btn
+                .add_css_class("suggested-action");
+        } else {
+            widgets
+                .annotation_commit_btn
+                .remove_css_class("suggested-action");
+        }
 
         if self.swatches_dirty {
             while let Some(child) = widgets.custom_swatches_box.first_child() {

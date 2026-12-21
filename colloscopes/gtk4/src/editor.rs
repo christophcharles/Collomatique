@@ -134,6 +134,7 @@ pub enum EditorInput {
     UndoClicked,
     RedoClicked,
     UpdateOp(collomatique_ops::UpdateOp),
+    UpdateOpWithCategory(collomatique_ops::UpdateOp, collomatique_ops::OpCategory),
     /// Install the colloscope a solver window produced. Unlike `UpdateOp`, the outcome is
     /// reported back to that window (through the colloscope panel, which named it with the
     /// id — echoed back verbatim), so a rejected install keeps the window open with an
@@ -1316,6 +1317,12 @@ impl Component for EditorPanel {
                     ColloscopeOutput::UpdateOp(op) => {
                         EditorInput::UpdateOp(collomatique_ops::UpdateOp::Colloscope(op))
                     }
+                    ColloscopeOutput::UpdateGeneralPlanning(op) => {
+                        EditorInput::UpdateOpWithCategory(
+                            collomatique_ops::UpdateOp::GeneralPlanning(op),
+                            collomatique_ops::OpCategory::Colloscope,
+                        )
+                    }
                     ColloscopeOutput::UpdateDisplayConfig(op) => {
                         EditorInput::UpdateOp(collomatique_ops::UpdateOp::DisplayConfig(op))
                     }
@@ -1888,61 +1895,10 @@ impl Component for EditorPanel {
                 }
             }
             EditorInput::UpdateOp(op) => {
-                match op.dry_apply(&self.data) {
-                    Ok(result) => {
-                        if result.warnings.is_empty() {
-                            sender.input(EditorInput::CommitUpdateOp(result.new_state));
-                        } else {
-                            // self.data still holds the pre-state the interface is
-                            // showing, which is exactly the state a warning must be
-                            // rendered against.
-                            let texts: Vec<String> = result
-                                .warnings
-                                .iter()
-                                .map(|w| {
-                                    w.text(self.data.get_data())
-                                        .expect("warning must render against the pre-state")
-                                })
-                                .collect();
-
-                            // Rebuild the repair tree from the parent links. The
-                            // warnings come in application order (a repair lands
-                            // before the one that needed it), so filling the lists
-                            // by ascending index leaves every sibling group in
-                            // application order too.
-                            let mut roots = Vec::new();
-                            let mut children = vec![Vec::new(); result.warnings.len()];
-                            for (i, warning) in result.warnings.iter().enumerate() {
-                                match warning.parent() {
-                                    Some(parent) => children[parent].push(i),
-                                    None => roots.push(i),
-                                }
-                            }
-                            let lines = warning_lines(&roots, &children, &texts, 0);
-
-                            self.state_to_commit = Some(result.new_state);
-                            let transient = self.active_nested_modal(root).or_else(|| {
-                                root.root().and_then(|r| r.downcast::<gtk::Window>().ok())
-                            });
-                            self.warning_op_dialog
-                                .widget()
-                                .set_transient_for(transient.as_ref());
-                            self.warning_op_dialog
-                                .sender()
-                                .send(warning_op::DialogInput::Show(lines))
-                                .unwrap();
-                        }
-                    }
-                    Err(e) => {
-                        self.error_dialog
-                            .sender()
-                            .send(error_dialog::DialogInput::Show(e.to_string()))
-                            .unwrap();
-                        // Update interface anyway, this is useful if we need to restore
-                        // some GUI element to the correct state in case of error
-                        self.send_msg_for_interface_update(sender);
-                    }
-                }
+                self.handle_update_op(op, None, sender, root);
+            }
+            EditorInput::UpdateOpWithCategory(op, category) => {
+                self.handle_update_op(op, Some(category), sender, root);
             }
             EditorInput::InstallSolverColloscope(id, colloscope) => {
                 let op = collomatique_ops::UpdateOp::Colloscope(
@@ -2643,6 +2599,70 @@ impl EditorPanel {
 }
 
 impl EditorPanel {
+    fn handle_update_op(
+        &mut self,
+        op: collomatique_ops::UpdateOp,
+        category_override: Option<collomatique_ops::OpCategory>,
+        sender: ComponentSender<Self>,
+        root: &<Self as Component>::Root,
+    ) {
+        match op.dry_apply_with_category(&self.data, category_override) {
+            Ok(result) => {
+                if result.warnings.is_empty() {
+                    sender.input(EditorInput::CommitUpdateOp(result.new_state));
+                } else {
+                    // self.data still holds the pre-state the interface is
+                    // showing, which is exactly the state a warning must be
+                    // rendered against.
+                    let texts: Vec<String> = result
+                        .warnings
+                        .iter()
+                        .map(|w| {
+                            w.text(self.data.get_data())
+                                .expect("warning must render against the pre-state")
+                        })
+                        .collect();
+
+                    // Rebuild the repair tree from the parent links. The
+                    // warnings come in application order (a repair lands
+                    // before the one that needed it), so filling the lists
+                    // by ascending index leaves every sibling group in
+                    // application order too.
+                    let mut roots = Vec::new();
+                    let mut children = vec![Vec::new(); result.warnings.len()];
+                    for (i, warning) in result.warnings.iter().enumerate() {
+                        match warning.parent() {
+                            Some(parent) => children[parent].push(i),
+                            None => roots.push(i),
+                        }
+                    }
+                    let lines = warning_lines(&roots, &children, &texts, 0);
+
+                    self.state_to_commit = Some(result.new_state);
+                    let transient = self
+                        .active_nested_modal(root)
+                        .or_else(|| root.root().and_then(|r| r.downcast::<gtk::Window>().ok()));
+                    self.warning_op_dialog
+                        .widget()
+                        .set_transient_for(transient.as_ref());
+                    self.warning_op_dialog
+                        .sender()
+                        .send(warning_op::DialogInput::Show(lines))
+                        .unwrap();
+                }
+            }
+            Err(e) => {
+                self.error_dialog
+                    .sender()
+                    .send(error_dialog::DialogInput::Show(e.to_string()))
+                    .unwrap();
+                // Update interface anyway, this is useful if we need to restore
+                // some GUI element to the correct state in case of error
+                self.send_msg_for_interface_update(sender);
+            }
+        }
+    }
+
     fn update_data(&mut self, update: DataUpdate) {
         match update {
             DataUpdate::Undo => {
