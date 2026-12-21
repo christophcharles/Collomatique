@@ -10,7 +10,7 @@ use std::collections::BTreeSet;
 
 use collomatique_state_colloscopes::colloscope_params::Parameters;
 use collomatique_state_colloscopes::colloscopes::Colloscope;
-use collomatique_state_colloscopes::export_config::ExportConfig;
+use collomatique_state_colloscopes::display_config::DisplayConfig;
 use collomatique_state_colloscopes::group_lists::GroupListFilling;
 use collomatique_state_colloscopes::{GroupListId, PeriodId, SlotId, SubjectId, WeekId};
 
@@ -29,7 +29,7 @@ const SCROLLBAR_SHOW_HYSTERESIS_PX: f64 = 16.0;
 
 #[derive(Debug)]
 pub enum DisplayInput {
-    Update(Parameters, Colloscope, ExportConfig),
+    Update(Parameters, Colloscope, DisplayConfig),
     SetFrozen(bool),
     CellClicked(SlotId, WeekId, gtk::gdk::Rectangle),
     CanvasScrolled,
@@ -55,7 +55,7 @@ enum DisplayIssue {
 pub struct Display {
     params: Parameters,
     colloscope: Colloscope,
-    export_config: ExportConfig,
+    display_config: DisplayConfig,
 
     issue: Option<DisplayIssue>,
     grid_model: GridModel,
@@ -194,7 +194,7 @@ impl Component for Display {
         let model = Display {
             params: Parameters::default(),
             colloscope: Colloscope::default(),
-            export_config: ExportConfig::default(),
+            display_config: DisplayConfig::default(),
             issue: None,
             grid_model: GridModel::default(),
             canvas,
@@ -282,14 +282,14 @@ impl Component for Display {
 
     fn update(&mut self, message: Self::Input, sender: ComponentSender<Self>, _root: &Self::Root) {
         match message {
-            DisplayInput::Update(params, colloscope, export_config) => {
+            DisplayInput::Update(params, colloscope, display_config) => {
                 self.params = params;
                 self.colloscope = colloscope;
-                self.export_config = export_config;
+                self.display_config = display_config;
 
                 self.update_display_issue();
                 self.grid_model = if self.issue.is_none() {
-                    GridModel::from_document(&self.params, &self.colloscope, &self.export_config)
+                    GridModel::from_document(&self.params, &self.colloscope, &self.display_config)
                 } else {
                     GridModel::default()
                 };

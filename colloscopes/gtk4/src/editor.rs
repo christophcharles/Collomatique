@@ -846,7 +846,7 @@ impl EditorPanel {
             .send(colloscope::ColloscopeInput::Update(
                 self.data.get_data().get_inner_data().params.clone(),
                 self.data.get_data().get_inner_data().colloscope.clone(),
-                self.data.get_data().get_inner_data().export_config.clone(),
+                self.data.get_data().get_inner_data().display_config.clone(),
             ))
             .unwrap();
         self.export_panel
@@ -1315,6 +1315,9 @@ impl Component for EditorPanel {
                 .forward(sender.input_sender(), |op| match op {
                     ColloscopeOutput::UpdateOp(op) => {
                         EditorInput::UpdateOp(collomatique_ops::UpdateOp::Colloscope(op))
+                    }
+                    ColloscopeOutput::UpdateDisplayConfig(op) => {
+                        EditorInput::UpdateOp(collomatique_ops::UpdateOp::DisplayConfig(op))
                     }
                     ColloscopeOutput::NewColloscope(id, colloscope) => {
                         EditorInput::InstallSolverColloscope(id, colloscope)

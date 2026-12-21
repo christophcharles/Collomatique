@@ -4,7 +4,7 @@ use relm4::{
 };
 use relm4::{adw, gtk};
 
-use collomatique_ops::ColloscopeUpdateOp;
+use collomatique_ops::{ColloscopeUpdateOp, DisplayConfigUpdateOp};
 
 use crate::editor::build_model::{config_dialog, loading_dialog};
 use crate::editor::run_solver;
@@ -36,6 +36,7 @@ const DEBOUNCE_DURATION: std::time::Duration = std::time::Duration::from_millis(
 /// [`SolveConfig`]: collomatique_constraints_colloscopes::SolveConfig
 type ConfigDialog = config_dialog::Dialog<run_solver::strategy_extension::Extension>;
 
+mod appearance_dialog;
 mod blame_dialog;
 mod colloscope_display;
 mod group_list_dialog;
@@ -61,10 +62,12 @@ pub enum ColloscopeInput {
     Update(
         collomatique_state_colloscopes::colloscope_params::Parameters,
         collomatique_state_colloscopes::colloscopes::Colloscope,
-        collomatique_state_colloscopes::export_config::ExportConfig,
+        collomatique_state_colloscopes::display_config::DisplayConfig,
     ),
     ShowGroupLists,
     ToggleFreezeHeaders(bool),
+    ShowAppearanceDialog,
+    AppearanceDialogAccepted(collomatique_ops::DisplayConfigContents),
 
     UpdateGroupList(
         collomatique_state_colloscopes::GroupListId,
@@ -133,6 +136,7 @@ pub enum ColloscopeCommandOutput {
 #[derive(Debug)]
 pub enum ColloscopeOutput {
     UpdateOp(ColloscopeUpdateOp),
+    UpdateDisplayConfig(DisplayConfigUpdateOp),
     NewColloscope(
         SolveId,
         collomatique_state_colloscopes::colloscopes::Colloscope,
@@ -275,9 +279,10 @@ struct SolveInstance {
 pub struct Colloscope {
     params: collomatique_state_colloscopes::colloscope_params::Parameters,
     colloscope: collomatique_state_colloscopes::colloscopes::Colloscope,
-    export_config: collomatique_state_colloscopes::export_config::ExportConfig,
+    display_config: collomatique_state_colloscopes::display_config::DisplayConfig,
     freeze_headers: bool,
 
+    appearance_dialog: Controller<appearance_dialog::Dialog>,
     group_lists_window: Controller<group_lists_window::Dialog>,
     colloscope_display: Controller<colloscope_display::Display>,
     blame_dialog: Controller<blame_dialog::Dialog>,
@@ -575,6 +580,16 @@ impl Component for Colloscope {
                     },
                 },
                 gtk::Button {
+                    set_icon_name: "applications-graphics-symbolic",
+                    add_css_class: "flat",
+                    add_css_class: "circular",
+                    set_valign: gtk::Align::Center,
+                    set_tooltip_text: Some("Apparence du colloscope"),
+                    #[watch]
+                    set_visible: model.has_colloscope_grid(),
+                    connect_clicked => ColloscopeInput::ShowAppearanceDialog,
+                },
+                gtk::Button {
                     set_icon_name: "system-users-symbolic",
                     add_css_class: "flat",
                     add_css_class: "circular",
@@ -726,6 +741,16 @@ impl Component for Colloscope {
         root: Self::Root,
         sender: ComponentSender<Self>,
     ) -> ComponentParts<Self> {
+        let appearance_dialog = appearance_dialog::Dialog::builder()
+            .transient_for(&root)
+            .launch(())
+            .forward(sender.input_sender(), |msg| match msg {
+                appearance_dialog::DialogOutput::Accepted(contents) => {
+                    ColloscopeInput::AppearanceDialogAccepted(contents)
+                }
+                appearance_dialog::DialogOutput::PresentParent => ColloscopeInput::PresentParent,
+            });
+
         let group_lists_window = group_lists_window::Dialog::builder()
             .transient_for(&root)
             .launch(())
@@ -782,8 +807,10 @@ impl Component for Colloscope {
         let model = Colloscope {
             params: collomatique_state_colloscopes::colloscope_params::Parameters::default(),
             colloscope: collomatique_state_colloscopes::colloscopes::Colloscope::default(),
-            export_config: collomatique_state_colloscopes::export_config::ExportConfig::default(),
+            display_config: collomatique_state_colloscopes::display_config::DisplayConfig::default(
+            ),
             freeze_headers: true,
+            appearance_dialog,
             group_lists_window,
             colloscope_display,
             blame_dialog,
@@ -810,10 +837,11 @@ impl Component for Colloscope {
 
     fn update(&mut self, message: Self::Input, sender: ComponentSender<Self>, _root: &Self::Root) {
         match message {
-            ColloscopeInput::Update(params, colloscope, export_config) => {
+            ColloscopeInput::Update(params, colloscope, display_config) => {
                 let model_data_changed = params != self.params
                     || colloscope != self.colloscope
                     || self.last_update.is_none();
+                let display_changed = model_data_changed || display_config != self.display_config;
 
                 // An unkilled in-flight reconstruction was launched from the
                 // current `params`/`colloscope`, so comparing before overwriting
@@ -827,7 +855,7 @@ impl Component for Colloscope {
 
                 self.params = params;
                 self.colloscope = colloscope;
-                self.export_config = export_config;
+                self.display_config = display_config;
 
                 if model_data_changed {
                     self.last_update = Some(std::time::Instant::now());
@@ -858,7 +886,27 @@ impl Component for Colloscope {
                     self.notify_children(&sender);
                 }
 
-                self.update_colloscope_display();
+                if display_changed {
+                    self.update_colloscope_display();
+                }
+            }
+            ColloscopeInput::ShowAppearanceDialog => {
+                self.appearance_dialog
+                    .sender()
+                    .send(appearance_dialog::DialogInput::Show(
+                        self.display_config.clone(),
+                    ))
+                    .unwrap();
+            }
+            ColloscopeInput::AppearanceDialogAccepted(contents) => {
+                if collomatique_ops::DisplayConfigContents::from(&self.display_config) == contents {
+                    return;
+                }
+                sender
+                    .output(ColloscopeOutput::UpdateDisplayConfig(
+                        DisplayConfigUpdateOp::UpdateDisplayConfig(contents),
+                    ))
+                    .unwrap();
             }
             ColloscopeInput::ShowGroupLists => {
                 self.group_lists_window
@@ -1551,7 +1599,7 @@ impl Colloscope {
             .send(colloscope_display::DisplayInput::Update(
                 self.params.clone(),
                 self.colloscope.clone(),
-                self.export_config.clone(),
+                self.display_config.clone(),
             ))
             .unwrap();
     }

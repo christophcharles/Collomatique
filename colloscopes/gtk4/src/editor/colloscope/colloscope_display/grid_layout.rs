@@ -636,7 +636,7 @@ mod tests {
         CellState, GridCell, GridPalette, PeriodHeaderModel, Rgb, SlotRowModel, SubjectBlockModel,
         WeekColumnModel,
     };
-    use collomatique_state_colloscopes::export_config::ExportConfig;
+    use collomatique_state_colloscopes::display_config::DisplayConfig;
     use collomatique_state_colloscopes::ids::{Id, PeriodId, SlotId, SubjectId, WeekId};
 
     fn dummy_model(
@@ -645,7 +645,7 @@ mod tests {
         has_dates: bool,
         has_annotations: bool,
     ) -> GridModel {
-        let palette = GridPalette::from_export_config(&ExportConfig::default());
+        let palette = GridPalette::from_display_config(&DisplayConfig::default());
         let mut periods = Vec::new();
         let mut weeks = Vec::new();
         let mut global_w = 0usize;
