@@ -1158,7 +1158,7 @@ nothing here blocks the new crate any more.
    handler: the generic `UpdateOp` arm now does the dry-apply, the warning dialog and
    the error dialog. Two user-visible consequences — the undo entry reads « Mettre à
    jour le colloscope » rather than « Résolution du colloscope » (the op is not
-   solver-specific), and its category is `OpCategory::Colloscope`, so undoing a solve
+   solver-specific), and it is tagged with `PanelNumbers::Colloscope`, so undoing a solve
    result brings the colloscope panel forward.
 
 2. **`to_xlsx_config` in the `xlsx` crate** — done (273f3e28). It moved out of

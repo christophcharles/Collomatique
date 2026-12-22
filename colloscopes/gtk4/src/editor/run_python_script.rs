@@ -8,7 +8,7 @@ use relm4::factory::FactoryVecDeque;
 use relm4::{Component, ComponentController, adw, gtk};
 use relm4::{ComponentParts, ComponentSender, Controller};
 
-use collomatique_ops::Desc;
+use super::EditorDesc;
 use collomatique_state::{AppSession, AppState};
 use collomatique_state_colloscopes::Data;
 
@@ -33,7 +33,7 @@ pub struct Dialog {
     warning_running: Controller<warning_running::Dialog>,
     errors: FactoryVecDeque<error_display::Entry>,
     adjust_scrolling: bool,
-    app_session: Option<AppSession<AppState<Data, Desc>, Desc>>,
+    app_session: Option<AppSession<AppState<Data, EditorDesc>, EditorDesc>>,
 }
 
 #[derive(Debug)]
@@ -42,7 +42,7 @@ pub enum DialogInput {
         path: PathBuf,
         script: String,
         args: Vec<String>,
-        app_state: AppState<Data, Desc>,
+        app_state: AppState<Data, EditorDesc>,
     },
     CancelRequest,
     Accept,
@@ -64,7 +64,7 @@ pub enum DialogCmdOutput {
 
 #[derive(Debug)]
 pub enum DialogOutput {
-    NewData(AppState<Data, Desc>),
+    NewData(AppState<Data, EditorDesc>),
     /// This window just closed: whoever owns the window underneath should bring
     /// it back to the front, because Windows will not do it on its own.
     PresentParent,
@@ -447,10 +447,7 @@ impl Component for Dialog {
                         let op = collomatique_state_colloscopes::Op::GlobalUpdate(
                             data.into_inner_data(),
                         );
-                        let desc = (
-                            collomatique_ops::OpCategory::None,
-                            String::from("Mise à jour globale"),
-                        );
+                        let desc = (None, String::from("Mise à jour globale"));
                         match collomatique_state::traits::Manager::apply(app_session, op, desc) {
                             Ok(_) => {
                                 self.send_response(ResultMsg::Ack);
@@ -484,13 +481,12 @@ impl Component for Dialog {
                     .app_session
                     .take()
                     .expect("there should be some current state to accept");
-                let last_op_cat = match app_session.get_undo_name() {
-                    Some((cat, _desc)) => cat.clone(),
-                    None => collomatique_ops::OpCategory::None,
-                };
+                let last_panel = app_session
+                    .get_undo_name()
+                    .and_then(|(panel, _desc)| *panel);
                 sender
                     .output(DialogOutput::NewData(app_session.commit((
-                        last_op_cat,
+                        last_panel,
                         format!("Exécution de {}", self.path.to_string_lossy()),
                     ))))
                     .unwrap();

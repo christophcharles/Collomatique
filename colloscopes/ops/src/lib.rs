@@ -66,31 +66,6 @@ pub use export_config::*;
 pub mod anonymize;
 pub use anonymize::*;
 
-pub type Desc = (OpCategory, String);
-
-#[derive(Debug, Clone)]
-pub enum OpCategory {
-    None,
-    GeneralPlanning,
-    Subjects,
-    Teachers,
-    Students,
-    Assignments,
-    WeekPatterns,
-    Slots,
-    Incompatibilities,
-    IncompatExceptions,
-    Pairings,
-    SlotPairings,
-    GroupLists,
-    Settings,
-    Balancing,
-    Colloscope,
-    DisplayConfig,
-    ExportConfig,
-    Anonymize,
-}
-
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub enum UpdateOp {
     GeneralPlanning(GeneralPlanningUpdateOp),

@@ -14,10 +14,8 @@ chrono.workspace = true
 thiserror.workspace = true
 
 [dev-dependencies]
-# The rendering and solver tests build a document through `AppState` to pin the
-# shapes [render_period] and [fixed_pin_violation_text] can take. `Description`
-# is a `Send + Sync + Clone` trait, so a test-local stand-in for
-# `collomatique_ops`'s `Desc` works and keeps this crate out of a cycle with the
-# crate that depends on it. `non-empty-string` only names a group.
+# The rendering and solver tests build a document through `AppState<Data, String>`
+# to pin the shapes [render_period] and [fixed_pin_violation_text] can take.
+# `non-empty-string` only names a group.
 collomatique-state = { path = "../../generic/state" }
 non-empty-string.workspace = true
