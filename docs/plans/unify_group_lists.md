@@ -50,10 +50,10 @@ Puisque les listes `Fixed` n'embarquent pas les contraintes pures de remplissage
 
 Pour éviter d'obliger les appelants spécialisés (`config_dialog`, et à terme `group_lists_window`) à filtrer le gros enum `ConstraintDesc` avec un `_ =>` fragile, le vérificateur renvoie un **enum dédié et exhaustif `GroupListViolation`** muni d'un `impl From<GroupListViolation> for ConstraintDesc` :
 - `StudentHasGroup { student, group_list }` → `Level1(StructuralConstraint::StudentHasGroup { ... })` : élève $s \in S(L)$ sans groupe.
-- `StudentNotConcerned { student, group_list }` → `Level2(QualityConstraint::StudentNotConcernedByGroupList { ... })` *(nouvelle variante)* : **jamais émise par le modèle ILP**, émise uniquement par le vérificateur programmatique lorsqu'un élève $s \notin S(L)$ est placé dans un groupe de $L$. Niveau `Level2` (`Quality` : même affichage d'erreur rouge que `Level1`, mais trié après les collisions structurelles puisqu'un élève non inscrit ne perturbe pas les colles).
-- `StudentsPerGroupMax { ... }` / `StudentsPerGroupForSubjectMax { ... }` → `Level2(QualityConstraint::...)` : dépassement de l'effectif max d'un groupe non vide (en ne comptant que les élèves concernés $s \in S(L)$ / inscrits à la matière).
-- `StudentsPerGroupMin { ... }` / `StudentsPerGroupForSubjectMin { ... }` → `Level3(ProgressiveConstraint::...)` : sous-effectif d'un groupe non vide.
+- `StudentsPerGroupMax { ... }` / `StudentsPerGroupForSubjectMax { ... }` → `Level2(QualityConstraint::...)` : dépassement de l'effectif max d'un groupe non vide (en ne comptant **que** les élèves concernés $s \in S(L)$ / inscrits à la matière, en cohérence stricte avec l'ILP).
+- `StudentsPerGroupMin { ... }` / `StudentsPerGroupForSubjectMin { ... }` → `Level3(ProgressiveConstraint::...)` : sous-effectif d'un groupe non vide (en ne comptant que les élèves concernés $s \in S(L)$ / inscrits à la matière).
 - `GroupFilledByAscendingOrder { ... }` → `Level4(PreferenceConstraint::...)` : trou dans la numérotation des groupes remplis.
+- `StudentNotConcerned { student, group_list }` → `Level4(PreferenceConstraint::StudentNotConcernedByGroupList { ... })` *(nouvelle variante)* : **jamais émise par le modèle ILP**, émise uniquement par le vérificateur programmatique lorsqu'un élève $s \notin S(L)$ est placé dans un groupe de $L$. Niveau `Level4` (`Preference` : un élève non concerné ne perturbe aucune colle ni aucun effectif — s'il manque dans une autre liste, `StudentHasGroup` le signale ailleurs ; seul, c'est un avertissement cosmétique/informatif qui ne doit pas déclencher un recalcul automatique).
 
 **Système unifié de violations et filtrage minimal sur l'union :**
 - Pour la vérification globale du colloscope, on convertit les `GroupListViolation` via `.into()` en `ConstraintDesc`, puis on rassemble dans un **unique `MinimalBlame<ConstraintDesc>`** les éléments issus de `sol.minimal_blame()` et ceux issus de `check_group_lists(params, colloscope)`.
@@ -65,8 +65,8 @@ Pour éviter d'obliger les appelants spécialisés (`config_dialog`, et à terme
 Plus d'affinité stockée dans le document :
 - Par défaut, dans `SolveConfig` / `config_dialog`, les listes de groupes sont **figées** (`recompute: None`).
 - À l'ouverture du dialogue de résolution, on lance `check_group_list` sur chaque liste et on inspecte directement les `GroupListViolation` par un `match` exhaustif :
-  - Si une liste est **valide** (ou sans erreur bloquante — voir §5 pour le seuil de sévérité), elle est **décochée** (« ne pas recalculer ») par défaut.
-  - Si une liste présente des **erreurs de remplissage** (ex. liste vide, élèves manquants, élèves en trop, effectifs invalides), elle est **pré-cochée** (« recalculer ») par défaut, avec un court sous-texte explicatif dans la ligne du dialogue (ex. « Recalcul proposé : 3 élèves sans groupe » ou « Recalcul proposé : liste incomplète ou incohérente »).
+  - Si une liste n'a aucune erreur de niveau 1, 2 ou 3 (y compris si elle n'a que du niveau 4 : `GroupFilledByAscendingOrder` ou `StudentNotConcerned`, ou si elle est temporairement désassociée), elle est **décochée** (« ne pas recalculer ») par défaut.
+  - Si une liste présente au moins une **erreur de niveau 1, 2 ou 3** (`StudentHasGroup`, `StudentsPerGroupMin/Max`, `StudentsPerGroupForSubjectMin/Max`), elle est **pré-cochée** (« recalculer ») par défaut, avec un court sous-texte explicatif dans la ligne du dialogue (ex. « Recalcul proposé : 3 élèves sans groupe »).
 - L'utilisateur reste libre de cocher ou décocher n'importe quelle liste (y compris de demander le recalcul d'une liste déjà remplie, éventuellement avec ancrage sur les valeurs actuelles).
 
 ### 2.4. Générateur glouton (`greedy-groups`)
@@ -88,13 +88,13 @@ Plus d'affinité stockée dans le document :
 
 ### 2.6. Format de fichier (spec 3) et système de `Caveat`
 
-- **Nouveau bloc spec 3** (nom à confirmer, ex. `GroupListDefinitions` ou `GroupListsV2`, `minimum_spec_version: 3`, `needed_entry: true`) :
+- **Nouveau bloc spec 3 `UnifiedGroupLists`** (`minimum_spec_version: 3`, `needed_entry: true`) :
   - Chaque entrée : `{ id, name, students_per_group, group_names }`.
   - Mutuellement exclusif avec le bloc spec 2 `GroupLists` (`DecodeError::ConflictingBlocks`).
 - **Bloc `Colloscope`** : schéma JSON inchangé (`interrogations`, `group_lists`), simplement autorisé à contenir les placements de toutes les listes (la contrainte `InvalidColloscopeGroupList` ne s'applique plus qu'au décodage d'un fichier contenant le bloc spec 2 `GroupLists`).
 - **Décodage rétrocompatible du bloc spec 2 `GroupLists`** :
-  - `Prefilled { groups }` → définition de liste + placements copiés dans `Colloscope.group_lists`.
-  - `Automatic { excluded_students }` → définition de liste ; placements déjà dans `Colloscope.group_lists` conservés tels quels ; `excluded_students` abandonné (car remplacé par $S(L)$).
+  - `Prefilled { groups }` → définition de liste + placements copiés dans `Colloscope.group_lists` (aucune perte, aucun `Caveat`).
+  - `Automatic { excluded_students }` → définition de liste ; placements déjà dans `Colloscope.group_lists` conservés tels quels ; `excluded_students` abandonné (car remplacé par $S(L)$). Si l'ensemble des élèves inclus dans l'ancien fichier (`Tous \ excluded_students`) diffère de l'ensemble calculé $S(L)$ (autrement dit `excluded_students != (Tous \ S(L))`), on émet un `Caveat::LegacyDataIgnored` ; sinon aucun `Caveat`.
 - **Adaptation du système de `Caveat`** :
   - Aujourd'hui `Caveat` n'a que deux variantes (`CreatedWithNewerVersion`, `UnknownEntry`), et le tooltip du bouton « Enregistrer » dans `editor.rs` ainsi que le message `CaveatedOverwrite` dans `python/src/document.rs` supposent tous qu'un caveat provient d'un fichier *plus récent*.
   - On ajoute une **unique nouvelle variante** de premier niveau dans `Caveat` : `LegacyDataIgnored(LegacyDataIgnored)` (ou nom voisin) portant un **sous-enum** détaillant le cas précis (ex. `ExcludedStudents { ... }`, `SplitGroupExportSheets`).
@@ -149,7 +149,7 @@ Pour éviter un big bang impossible à relire et garder des commits qui compilen
 ### Phase B : Migration des consommateurs
 
 - **Étape 2 — `constraints-colloscopes` : modèle paramétré (listes fixées vs libres), $S(L)$ et vérificateur programmatique**
-  - Ajouter `QualityConstraint::StudentNotConcernedByGroupList { student, group_list }` (`Level2`) dans `types.rs` + `user_readable.rs` + `colloscopes/ui-text/src/solver/`.
+  - Ajouter `PreferenceConstraint::StudentNotConcernedByGroupList { student, group_list }` (`Level4`) dans `types.rs` + `user_readable.rs` + `colloscopes/ui-text/src/solver/`.
   - Définir l'enum exhaustif `GroupListViolation` + `impl From<GroupListViolation> for ConstraintDesc`.
   - Paramétrer `VarEnv` / `build_model` par les listes fixées (`BTreeMap<GroupListId, BTreeMap<StudentId, u32>>` ou équivalent) ; basculer `students_for_group_list` sur `params.concerned_students_for_group_list(gl_id)` (plus de dépendance à `legacy_prefilled` / `legacy_excluded_students`).
   - Implémenter `check_group_lists(params, colloscope)` / `check_group_list(params, colloscope, gl_id)` retournant des `GroupListViolation`, ainsi qu'un helper de fusion dans un unique `MinimalBlame<ConstraintDesc>` (`sol.minimal_blame()` + `check_group_lists(...).into_iter().map(ConstraintDesc::from)`).
@@ -192,7 +192,7 @@ Pour éviter un big bang impossible à relire et garder des commits qui compilen
 
 - **Étape 8 — Suppression des champs transitoires + nouveau format spec 3 + `Caveat`s de migration**
   - Retirer `legacy_prefilled` et `legacy_excluded_students` de `state-colloscopes` (et `ColloscopeStudentExcluded` si encore présent).
-  - Introduire le nouveau bloc spec 3 (ex. `GroupListDefinitions`) dans `colloscopes/storage/src/format/` et nettoyer `ExportSettings` (spec 3).
+  - Introduire le nouveau bloc spec 3 `UnifiedGroupLists` dans `colloscopes/storage/src/format/` et nettoyer `ExportSettings` (spec 3).
   - Mettre à jour `encode/spec2.rs` pour émettre le nouveau bloc spec 3.
   - Mettre à jour `decode/spec2.rs` pour :
     - décoder le nouveau bloc spec 3 ;
@@ -209,18 +209,15 @@ Pour éviter un big bang impossible à relire et garder des commits qui compilen
 
 ---
 
-## 5. Points ouverts à trancher lors de la relecture
+## 5. Récapitulatif des arbitrages arrêtés
 
-1. **Nom du nouveau bloc spec 3** :
-   - `GroupListDefinitions` ? `GroupListsV2` ? `UnifiedGroupLists` ? (Pour info, les autres blocs spec 3 s'appellent `SubjectWeekPatterns`, `DisplayConfig`, `IncompatLevels`, `IncompatOverrides`, `ExportSettings` — plutôt des noms métier sans suffixe `V2`.)
-2. **Critère de pré-cochage « Recalculer » dans `config_dialog`** :
-   - Pré-cocher une liste dès qu'elle a au moins une erreur de niveau 1, 2 ou 3 (`StudentHasGroup`, `StudentNotConcernedByGroupList`, `StudentsPerGroupMin/Max`, `StudentsPerGroupForSubjectMin/Max`), en ignorant le niveau 4 (`GroupFilledByAscendingOrder`) ? Ou inclure le niveau 4 aussi ?
-   - Et si une liste n'est associée à aucune matière ($S(L) = \emptyset$) et est vide : elle n'a aucune erreur, donc décochée par défaut (logique). Si elle a des élèves placés hors $S(L)$, elle a des erreurs `Level2` (`StudentNotConcernedByGroupList`), donc pré-cochée (et recalculer la videra) — est-ce le comportement voulu ?
-3. **Critères exacts des `Caveat`s lors de la migration d'un fichier spec 2** :
-   - Pour `GroupLists` (spec 2) :
-     - Ancienne liste `Prefilled` : aucune perte (les placements migrent dans `Colloscope.group_lists`) → **aucun caveat**.
-     - Ancienne liste `Automatic` :
-       - Émettre un caveat uniquement si `excluded_students` diverge réellement de $\text{Tous} \setminus S(L)$ ? Ou plus finement : uniquement si un élève de $S(L)$ était exclu, ou si un élève hors $S(L)$ n'était pas exclu (et a/n'a pas de placement) ?
-   - Pour `ExportConfig` (spec 2) : **tranché (§2.5)** — aucun caveat si les deux feuilles séparées sont à `false` ; sinon `all_groups_enabled = true`, priorité `all_groups_config` (si activé) > `prefilled_groups_config` > `automatic_groups_config`, + `Caveat`.
-4. **Règle de `StudentsPerGroupMin/Max` quand un élève hors $S(L)$ est placé** :
-   - Dans le vérificateur programmatique, doit-on compter uniquement les élèves de $S(L)$ pour la taille d'un groupe (cohérent avec l'ILP), sachant que l'élève hors $S(L)$ déclenche déjà sa propre erreur `Level2(StudentNotConcernedByGroupList)` ?
+1. **Nom du nouveau bloc spec 3** : `UnifiedGroupLists` (`minimum_spec_version: 3`, `needed_entry: true`).
+2. **Sévérité de `StudentNotConcernedByGroupList` et pré-cochage solveur** :
+   - `StudentNotConcernedByGroupList` est en **Level 4 (`PreferenceConstraint`)**.
+   - `config_dialog` pré-coche « Recalculer » uniquement si la liste a au moins une erreur de **niveau 1, 2 ou 3** (jamais pour du niveau 4, ce qui protège à la fois les listes valides ayant un élève parasite et les listes temporairement désassociées).
+3. **Comptage des effectifs (`StudentsPerGroupMin/Max`)** :
+   - Le vérificateur programmatique ne compte que les élèves concernés $S(L)$ (strictement aligné sur l'ILP), les élèves hors $S(L)$ étant signalés séparément en Level 4.
+4. **Critères des `Caveat::LegacyDataIgnored` lors de la migration spec 2** :
+   - `GroupLists::Prefilled` → aucun caveat (migration sans perte).
+   - `GroupLists::Automatic` → caveat émis si et seulement si `(Tous \ excluded_students) != S(L)`.
+   - `ExportConfig` → aucun caveat si `prefilled_groups_enabled == false && automatic_groups_enabled == false` ; sinon `all_groups_enabled = true` avec priorité `all_groups_config` (si activé) > `prefilled_groups_config` > `automatic_groups_config`, + caveat.
