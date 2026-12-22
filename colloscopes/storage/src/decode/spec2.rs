@@ -434,9 +434,22 @@ fn reconstruct(blocks: Blocks, caveats: &mut BTreeSet<Caveat>) -> Result<InnerDa
         &legacy_group_lists_meta,
     )?;
 
+    let (display_config, export_config) = if let Some(legacy) = blocks.export_config {
+        migrate_legacy_export_config(legacy, &params, caveats)
+    } else {
+        let display_config = reconstruct_display_config(
+            blocks.display_config.unwrap_or_default(),
+            &params.weeks,
+            &params.slots,
+        )?;
+        let export_config = reconstruct_export_settings(blocks.export_settings.unwrap_or_default());
+        (display_config, export_config)
+    };
+
     // Emit migration caveats for spec-2 automatic group lists whose
     // `excluded_students` complement differs from the derived concerned set
-    // S(L) (only after params & colloscope validation has succeeded).
+    // S(L), only after all fallible reconstruction steps have succeeded so
+    // `caveats` is never mutated on an `Err` path.
     if !legacy_group_lists_meta.automatic_excluded.is_empty() {
         let all_students: BTreeSet<StudentId> = params.students.student_map.keys().collect();
         for (gl_id, excluded) in &legacy_group_lists_meta.automatic_excluded {
@@ -458,18 +471,6 @@ fn reconstruct(blocks: Blocks, caveats: &mut BTreeSet<Caveat>) -> Result<InnerDa
             }
         }
     }
-
-    let (display_config, export_config) = if let Some(legacy) = blocks.export_config {
-        migrate_legacy_export_config(legacy, &params, caveats)
-    } else {
-        let display_config = reconstruct_display_config(
-            blocks.display_config.unwrap_or_default(),
-            &params.weeks,
-            &params.slots,
-        )?;
-        let export_config = reconstruct_export_settings(blocks.export_settings.unwrap_or_default());
-        (display_config, export_config)
-    };
 
     Ok(InnerData {
         params,

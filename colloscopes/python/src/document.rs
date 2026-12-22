@@ -62,7 +62,7 @@ impl Origin {
         }
     }
 
-    /// What could not be read, empty for everything but a file
+    /// Load caveats (unreadable future data or ignored legacy data), empty for everything but a file
     fn caveats(&self) -> &BTreeSet<Caveat> {
         static EMPTY: BTreeSet<Caveat> = BTreeSet::new();
 
@@ -111,9 +111,9 @@ pub fn load(path: PathBuf) -> PyResult<Document> {
     // Caveats are handed back, not announced: nothing is printed and no
     // `warnings.warn` is raised. The GUI shows a modal because a human is
     // sitting in front of it; a script has nobody, and a library writing to
-    // stderr on its own is a nuisance in a cron job. What was skipped was, by
-    // construction, something this build cannot use anyway — the loss only
-    // happens when the file is written back.
+    // stderr on its own is a nuisance in a cron job. What was skipped or
+    // ignored on migration is either unknown to this build or deprecated — the
+    // loss on disk only happens when the file is written back.
     Ok(Document {
         state: SessionStack::new(data),
         origin: Origin::File { path, caveats },
@@ -888,16 +888,19 @@ impl Document {
         matches!(self.origin, Origin::Hosted)
     }
 
-    /// What could not be read from the file, as a `frozenset` of [Caveat]s
+    /// Caveats raised when opening the file, as a `frozenset` of [Caveat]s
     ///
     /// Empty for a clean file and for [new_document]. It is part of the
     /// origin, so it is fixed at creation like the path is: writing a copy of
-    /// the document does not make the file it came from any more readable, so
-    /// nothing clears it. (The GUI *does* clear its `FileName::CaveatFile`
-    /// after a save, but that field is a save *target*, which is a different
-    /// thing from an origin.)
+    /// the document does not make the file it came from any more readable or
+    /// less legacy, so nothing clears it. (The GUI *does* clear its
+    /// `FileName::CaveatFile` after a save, but that field is a save *target*,
+    /// which is a different thing from an origin.)
     ///
-    /// Each element says what was dropped; `str()` on one is a french sentence,
+    /// Each element says what was skipped (`CreatedWithNewerVersion`,
+    /// `UnknownEntry`) or what obsolete legacy data was ignored or merged on
+    /// migration (`LegacyDataIgnored`: `LegacyGroupListExcludedStudents`,
+    /// `LegacySplitGroupExportSheets`). `str()` on one is a french sentence,
     /// the same one the application's caveat dialog writes, and the classes
     /// are in the module, so a script can test for the caveat it knows how to
     /// handle:
@@ -1039,8 +1042,9 @@ impl Document {
     /// not move — `save(other)` does not re-target a later `save()`.
     ///
     /// Writing back over a file that was loaded with caveats raises
-    /// `CaveatedOverwrite` instead, because whatever could not be read is
-    /// dropped by the rewrite. The four forms are:
+    /// `CaveatedOverwrite` instead, because whatever could not be read — or
+    /// obsolete data ignored during migration — would be dropped by the
+    /// rewrite. The four forms are:
     ///
     /// ```python
     /// doc.save()                      # raises, when doc.caveats is non-empty

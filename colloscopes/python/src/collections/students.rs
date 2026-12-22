@@ -6,9 +6,9 @@
 //! junction table of its own, keyed by period and subject.
 //!
 //! Written through `add`, `update` and `remove`. A student's name is written
-//! down all over the document — the rows of `doc.assignments`, the groups of a
-//! prefilled group list, the excluded set of an automatic one, the per-student
-//! entry of `doc.settings`, the placements of a colloscope — and none of those
+//! down all over the document — the rows of `doc.assignments`, the per-student
+//! overrides of `doc.incompats` and `doc.settings`, the placements of a
+//! colloscope — and none of those
 //! sites can go on naming somebody the document no longer holds, so removing a
 //! student takes their name out of every one of them, and each removal comes
 //! back on the `OpResult`. An `update` cascades too, without anybody being
@@ -170,12 +170,11 @@ impl Students {
     /// Removes a student
     ///
     /// Every site that names the student lets go of them — the assignment rows
-    /// they sat in, the prefilled group that held them, the automatic list that
-    /// excluded them, their entry in the settings, their placements in a
-    /// colloscope — and the `OpResult` carries every one of those repairs.
-    /// Nothing else is removed with them: an assignment row, a group list and a
-    /// limits entry all survive losing one name, so this cascade is wide rather
-    /// than deep. Handles naming the student go stale.
+    /// they sat in, their overrides in `doc.incompats` and `doc.settings`, and
+    /// their placements in a colloscope — and the `OpResult` carries every one
+    /// of those repairs. Nothing else is removed with them: an assignment row
+    /// and a group list both survive losing one name, so this cascade is wide
+    /// rather than deep. Handles naming the student go stale.
     fn remove(&self, py: Python<'_>, key: &Bound<'_, PyAny>) -> PyResult<OpResult> {
         let id = argument::<Student>(&self.doc, key)?;
 

@@ -150,7 +150,7 @@ fn check_ids(blocks: &format::Blocks) -> Result<(), EncodeError> {
 ///
 /// The block comes as the `Option` field of [format::Blocks]; the writer
 /// fills every emitted block (every field except the legacy read-only
-/// `export_config`), so `None` cannot happen here.
+/// `group_lists` and `export_config`), so `None` cannot happen here.
 fn push<B: Default + PartialEq>(
     entries: &mut Vec<Spec2Entry>,
     block: Option<B>,

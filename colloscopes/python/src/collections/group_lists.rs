@@ -425,7 +425,7 @@ impl GroupLists {
 impl GroupLists {
     /// Writes through the document the view came from
     ///
-    /// The eight mutators that report no created id end here — seven that
+    /// The seven mutators that report no created id end here — six that
     /// create nothing, and [GroupLists::add_generated], whose op mints a list
     /// per entry and hands none of their ids back. The one that does ends in
     /// [crate::results::created], which takes the same borrow and keeps the id

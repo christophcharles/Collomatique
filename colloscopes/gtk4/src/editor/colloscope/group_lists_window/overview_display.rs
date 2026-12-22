@@ -412,6 +412,12 @@ impl Display {
         let group_list = self.params.group_lists.group_list_map.get(&group_list_id)?;
         let placements = group_list_placements(&self.params, &self.colloscope, group_list_id);
         let selected_group = placements.get(&student_id).copied();
+        let is_associated = self
+            .params
+            .group_lists
+            .subjects_associations
+            .iter()
+            .any(|(_, &gl_id)| gl_id == group_list_id);
         let is_concerned = self
             .params
             .concerned_students_for_group_list(group_list_id)
@@ -456,6 +462,8 @@ impl Display {
 
         let subtitle = if is_concerned {
             group_list.params().name.clone()
+        } else if !is_associated {
+            format!("{} · Aucune matière associée", group_list.params().name)
         } else {
             format!(
                 "{} · Élève non inscrit dans les matières associées",

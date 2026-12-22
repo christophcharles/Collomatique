@@ -1,9 +1,10 @@
-//! What could not be read from the file a document came from
+//! Caveats raised when opening the file a document came from
 //!
-//! A caveat means the file held something this build does not understand, and
-//! that it was dropped. `collomatique_storage::Caveat` says which; this module
-//! is its python face — one class per variant, under a common base so a script
-//! can write `isinstance(c, clm.Caveat)` without listing them.
+//! A caveat means either the file held something this build does not understand
+//! (and it was skipped), or obsolete data from an older file format was ignored
+//! or merged during migration. `collomatique_storage::Caveat` says which; this
+//! module is its python face — one class per variant, under a common base so a
+//! script can write `isinstance(c, clm.Caveat)` without listing them.
 //!
 //! These are rust classes rather than `.py` dataclasses. The reason the value
 //! classes are dataclasses is that a pyo3 getter clones the struct it hands
@@ -14,7 +15,7 @@ use pyo3::prelude::*;
 
 use collomatique_settings::Version;
 
-/// Something in the file could not be read
+/// Something in the file could not be read verbatim or was ignored on migration
 ///
 /// The base class of every caveat, so `isinstance(caveat, Caveat)` catches all
 /// of them. It has no constructor of its own: every caveat is one of the

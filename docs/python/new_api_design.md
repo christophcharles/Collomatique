@@ -321,7 +321,7 @@ colloscope, export config).
 | Incompatibilities (3) | `doc.incompats.add/update/remove` |
 | Pairings (3) | `doc.pairings.add/update/remove` |
 | SlotPairings (3) | `doc.slot_pairings.add/update/remove` |
-| GroupLists (7) | `doc.group_lists.add/update/remove/remove_all`, `.set_association(p, subj, gl_or_None)`, `.duplicate_previous_period(p)`, `.clear_associations(p)`, `.add_generated(entries)` |
+| GroupLists (8) | `doc.group_lists.add/update/remove/remove_all`, `.set_association(p, subj, gl_or_None)`, `.duplicate_previous_period(p)`, `.clear_associations(p)`, `.add_generated(entries)` |
 | Settings (3) | `doc.settings.set_global_limits(LimitsData)`, `.set_student_limits(student, LimitsData)`, `.remove_student_limits(student)` |
 | Balancing (3) | `doc.balancing.set_global(BalancingData)`, `.set_subject(subj, BalancingData)`, `.remove_subject(subj)` |
 | Colloscope (4 + 1 new) | `doc.colloscope.set_group_list(gl, {student: group})`, `.set_interrogation(slot, week, groups)`, `.erase()`, `.erase_group_list(gl)`, `.install(ColloscopeData)` (`InstallColloscope`, §11.1) |
@@ -329,8 +329,8 @@ colloscope, export config).
 
 > **Added since**, on the `greedy_group_lists` branch (`e99f861b`, `42fd5a74`):
 > `group_lists.remove_all()` and `group_lists.clear_associations(period)`,
-> mirroring the two new ops `DeleteAllGroupLists` and `ClearPeriodAssociations`.
-> The GroupLists row counts neither, and neither does the total above it.
+> mirroring the two new ops `DeleteAllGroupLists` and `ClearPeriodAssociations`
+> (the historical total above does not count them).
 >
 > And `group_lists.add_generated(entries)`, mirroring
 > `AddGeneratedGroupLists` — the landing door of the generation §10 describes,
@@ -545,17 +545,23 @@ Three primitives, all usable in either context:
 
 - `clm.new_document()` — an empty document, no origin.
 - `clm.load(path)` — open a file. Surfaces the storage caveats (foreign version,
-  unknown entries) on the document.
+  unknown entries, or obsolete legacy-format data ignored/merged on migration)
+  on the document.
 - `clm.current_document()` — the hosted document, or `None` when standalone.
 
 The caveats land on `doc.caveats`, a `frozenset` of `Caveat` values — one class per
-kind (`CreatedWithNewerVersion`, `UnknownEntry`), all under a `Caveat` base so
-`isinstance` catches them without listing the kinds. They are values with `==`, a
+kind (`CreatedWithNewerVersion`, `UnknownEntry`, and the abstract
+`LegacyDataIgnored` subclass with `LegacyGroupListExcludedStudents(group_list_name)`
+and `LegacySplitGroupExportSheets()`), all under a `Caveat` base so
+`isinstance` catches them without listing the kinds (`isinstance(c, clm.LegacyDataIgnored)`
+likewise catches any legacy-migration caveat). They are values with `==`, a
 `repr` and a `str` — the `str` being the same French sentence the GUI's caveat
 dialog writes (§3) — so a script names the one it knows how to handle:
 
 ```python
 if clm.UnknownEntry("colloscope", 3) in doc.caveats:
+    ...
+if any(isinstance(c, clm.LegacyDataIgnored) for c in doc.caveats):
     ...
 ```
 
@@ -563,9 +569,9 @@ if clm.UnknownEntry("colloscope", 3) in doc.caveats:
 the origin: it is fixed at load and no save changes it. Loading prints nothing and
 raises no `warnings.warn` — the GUI shows a modal because a human is there, a script
 has nobody, and a library writing to stderr is a nuisance in a cron job. What was
-skipped is by construction something this build cannot use, so a read-only script
-loses nothing by the silence; the loss happens on rewrite, which is where §9.2 puts
-the guard.
+skipped or ignored on migration is either unknown to this build or deprecated, so a
+read-only script loses nothing by the silence; the loss on disk happens on rewrite,
+which is where §9.2 puts the guard.
 
 Most scripts want the same resolution chain, so it gets a name of its own:
 
@@ -649,8 +655,9 @@ The origin is immutable: `doc.save("other.collomatique")` does not re-target a l
 `doc.save()`. Silent re-targeting of the hosted document would be nasty.
 
 **A caveated file is not overwritten behind the script's back.** When `doc.caveats`
-(§9.1) is non-empty, the file held something this build could not read, and the format
-spec is explicit that rewriting drops it. So the no-argument form raises
+(§9.1) is non-empty, either the file held something this build could not read or
+obsolete data from an older format was ignored or merged during migration, and
+rewriting the file would permanently drop it. So the no-argument form raises
 `CaveatedOverwrite` — a `SaveError` — and the ways out are named in its message:
 
 ```python

@@ -35,7 +35,7 @@ fn entry_at(version: u32, needed_entry: bool, content: &str) -> String {
 
 /// An entry for a block introduced by spec 2, which is all of them but
 /// `SubjectWeekPatterns`, `DisplayConfig`, `IncompatLevels`,
-/// `IncompatOverrides` and `ExportSettings`
+/// `IncompatOverrides`, `ExportSettings` and `UnifiedGroupLists`
 fn entry(content: &str) -> String {
     entry_at_version(2, content)
 }
