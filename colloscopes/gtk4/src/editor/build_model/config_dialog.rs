@@ -77,10 +77,7 @@ fn summarize_group_list_violations(violations: &[GroupListViolation]) -> (bool, 
         } else if underfull > 1 {
             parts.push(format!("{underfull} groupes en sous-effectif"));
         }
-        (
-            true,
-            Some(format!("Recalcul proposé : {}", parts.join(", "))),
-        )
+        (true, Some(parts.join(", ")))
     } else {
         let mut notes = Vec::new();
         if not_concerned_students == 1 {
@@ -105,6 +102,43 @@ fn summarize_group_list_violations(violations: &[GroupListViolation]) -> (bool, 
     }
 }
 
+/// Registers the lightweight CSS classes used by the model-configuration dialog
+/// once per display, built from Libadwaita's semantic theme colors.
+fn ensure_config_dialog_css() {
+    static REGISTERED: std::sync::Once = std::sync::Once::new();
+    REGISTERED.call_once(|| {
+        if let Some(display) = gtk::gdk::Display::default() {
+            let provider = gtk::CssProvider::new();
+            #[allow(deprecated)]
+            provider.load_from_data(
+                ".group-list-warning-banner {\n\
+                    background-color: alpha(@warning_bg_color, 0.24);\n\
+                    border: 1px solid alpha(@warning_bg_color, 0.60);\n\
+                    border-radius: 12px;\n\
+                    padding: 12px 14px;\n\
+                }\n\
+                .group-list-diagnostic-row {\n\
+                    background-color: alpha(@warning_bg_color, 0.16);\n\
+                }",
+            );
+            gtk::style_context_add_provider_for_display(
+                &display,
+                &provider,
+                gtk::STYLE_PROVIDER_PRIORITY_APPLICATION,
+            );
+        }
+    });
+}
+
+const GROUP_LISTS_WARNING_TITLE: &str = "Attention : recalcul des listes de groupes";
+const GROUP_LISTS_WARNING_BODY: &str = "L'algorithme peut recalculer les listes de groupes en même temps que le colloscope (les listes incomplètes ou invalides sont cochées par défaut), mais cela consomme énormément de temps de calcul. Il est fortement conseillé de remplir les listes de groupes avant de lancer la résolution.";
+
+/// Returns `true` when the fixed yellow warning banner should be shown above the group lists:
+/// whenever at least one list is checked for recomputation or has Level 1/2/3 violations.
+fn show_group_lists_banner(data: &[group_list_group::Data]) -> bool {
+    data.iter().any(|d| d.recompute || d.recommended_recompute)
+}
+
 pub struct Dialog<E: ConfigExtension> {
     hidden: bool,
     move_front: bool,
@@ -127,6 +161,8 @@ pub struct Dialog<E: ConfigExtension> {
     periods_data: Vec<period_group::Data>,
     /// Per-group-list switch state backing `group_lists_list`, sorted by `(name, id)`.
     group_lists_data: Vec<group_list_group::Data>,
+    /// Whether the yellow warning banner above the group lists is currently visible.
+    show_group_lists_warning: bool,
     /// Softening of the cross-fixed-period constraints: `Some(weight)` objectifies them, `None`
     /// keeps them hard. Configured through the "Paramètres avancés" dialog.
     objectify_cross_fixed_period: Option<f64>,
@@ -285,8 +321,10 @@ impl<E: ConfigExtension> Dialog<E> {
         );
     }
 
-    /// Push the current `group_lists_data` into the right-hand factory list.
+    /// Push the current `group_lists_data` into the right-hand factory list and refresh the
+    /// warning banner above it.
     fn refresh_group_lists_list(&mut self) {
+        self.show_group_lists_warning = show_group_lists_banner(&self.group_lists_data);
         crate::tools::factories::update_vec_deque(
             &mut self.group_lists_list,
             self.group_lists_data.iter().cloned(),
@@ -425,6 +463,45 @@ where
                                 #[watch]
                                 set_visible: model.has_group_lists(),
                             },
+                            gtk::Box {
+                                add_css_class: "group-list-warning-banner",
+                                set_orientation: gtk::Orientation::Horizontal,
+                                set_spacing: 12,
+                                set_margin_top: 4,
+                                set_margin_bottom: 8,
+                                set_margin_start: 16,
+                                set_margin_end: 16,
+                                #[watch]
+                                set_visible: model.has_group_lists() && model.show_group_lists_warning,
+                                gtk::Image {
+                                    set_icon_name: Some("dialog-warning-symbolic"),
+                                    set_pixel_size: 28,
+                                    set_valign: gtk::Align::Start,
+                                    set_margin_top: 2,
+                                    add_css_class: "warning",
+                                },
+                                gtk::Box {
+                                    set_orientation: gtk::Orientation::Vertical,
+                                    set_hexpand: true,
+                                    set_spacing: 4,
+                                    gtk::Label {
+                                        add_css_class: "heading",
+                                        add_css_class: "warning",
+                                        set_halign: gtk::Align::Start,
+                                        set_xalign: 0.0,
+                                        set_wrap: true,
+                                        set_use_markup: false,
+                                        set_label: GROUP_LISTS_WARNING_TITLE,
+                                    },
+                                    gtk::Label {
+                                        set_halign: gtk::Align::Start,
+                                        set_xalign: 0.0,
+                                        set_wrap: true,
+                                        set_use_markup: false,
+                                        set_label: GROUP_LISTS_WARNING_BODY,
+                                    },
+                                },
+                            },
                             #[name(group_lists_scrolled)]
                             gtk::ScrolledWindow {
                                 set_hexpand: true,
@@ -492,6 +569,8 @@ where
         root: Self::Root,
         sender: ComponentSender<Self>,
     ) -> ComponentParts<Self> {
+        ensure_config_dialog_css();
+
         // The extension is handed this window so that its own dialogs can be transient for it.
         let extension = E::builder()
             .launch(root.clone().upcast::<gtk::Window>())
@@ -544,6 +623,7 @@ where
             group_lists_list,
             periods_data: Vec::new(),
             group_lists_data: Vec::new(),
+            show_group_lists_warning: false,
             objectify_cross_fixed_period: SolveConfig::default().objectify_cross_fixed_period,
             l1_anchor_weight: SolveConfig::default().l1_anchor_weight,
         };
@@ -760,7 +840,7 @@ mod tests {
             (
                 true,
                 Some(
-                    "Recalcul proposé : 2 élèves sans groupe, 1 groupe en sureffectif, 2 groupes en sous-effectif"
+                    "2 élèves sans groupe, 1 groupe en sureffectif, 2 groupes en sous-effectif"
                         .to_string()
                 )
             )
@@ -830,5 +910,35 @@ mod tests {
                 )
             )
         );
+    }
+
+    fn gl_data(id: u64, recommended_recompute: bool, recompute: bool) -> group_list_group::Data {
+        group_list_group::Data {
+            group_list_id: gl(id),
+            title: format!("Liste {id}"),
+            recommended_recompute,
+            diagnostic: None,
+            recompute,
+            previous_values_as_objective: false,
+        }
+    }
+
+    #[test]
+    fn banner_hidden_when_all_valid_and_fixed() {
+        assert!(!show_group_lists_banner(&[]));
+        assert!(!show_group_lists_banner(&[
+            gl_data(1, false, false),
+            gl_data(2, false, false),
+        ]));
+    }
+
+    #[test]
+    fn banner_shown_when_any_list_incomplete_or_recomputed() {
+        assert!(show_group_lists_banner(&[
+            gl_data(1, true, true),
+            gl_data(2, false, false),
+        ]));
+        assert!(show_group_lists_banner(&[gl_data(1, false, true)]));
+        assert!(show_group_lists_banner(&[gl_data(1, true, false)]));
     }
 }
