@@ -54,9 +54,7 @@ pub enum DisplayConfigUpdateError {
 }
 
 impl DisplayConfigUpdateOp {
-    pub(crate) fn apply_to_session<
-        T: collomatique_state::traits::Manager<Data = Data, Desc = Desc>,
-    >(
+    pub(crate) fn apply_to_session<T: collomatique_state::traits::Manager<Data = Data>>(
         &self,
         session: &mut CascadeSession<T>,
     ) -> Result<(), DisplayConfigUpdateError> {
@@ -67,19 +65,17 @@ impl DisplayConfigUpdateOp {
         match self {
             Self::UpdatePalette(palette) => {
                 let result = session
-                    .apply(
-                        Op::DisplayConfig(DisplayConfigOp::UpdatePalette(palette.clone())),
-                        self.get_desc(),
-                    )
+                    .apply(Op::DisplayConfig(DisplayConfigOp::UpdatePalette(
+                        palette.clone(),
+                    )))
                     .expect("DisplayConfigOp::UpdatePalette should never fail");
                 assert!(result.is_none());
             }
             Self::SetWeekColor(week_id, color) => {
                 let result = session
-                    .apply(
-                        Op::DisplayConfig(DisplayConfigOp::SetWeekColor(*week_id, *color)),
-                        self.get_desc(),
-                    )
+                    .apply(Op::DisplayConfig(DisplayConfigOp::SetWeekColor(
+                        *week_id, *color,
+                    )))
                     .map_err(|e| match &e {
                         Error::InvalidOp(InvalidOp::Precheck(PrecheckError::DisplayConfig(
                             DisplayConfigPrecheckError::InvalidWeekId(id),
@@ -90,13 +86,10 @@ impl DisplayConfigUpdateOp {
             }
             Self::SetSlotOrientation(slot_id, orientation) => {
                 let result = session
-                    .apply(
-                        Op::DisplayConfig(DisplayConfigOp::SetSlotOrientation(
-                            *slot_id,
-                            *orientation,
-                        )),
-                        self.get_desc(),
-                    )
+                    .apply(Op::DisplayConfig(DisplayConfigOp::SetSlotOrientation(
+                        *slot_id,
+                        *orientation,
+                    )))
                     .map_err(|e| match &e {
                         Error::InvalidOp(InvalidOp::Precheck(PrecheckError::DisplayConfig(
                             DisplayConfigPrecheckError::InvalidSlotId(id),
@@ -162,36 +155,28 @@ impl DisplayConfigUpdateOp {
                     (palette_changed, week_changes, slot_changes)
                 };
 
-                let desc = self.get_desc();
                 if palette_changed {
                     let result = session
-                        .apply(
-                            Op::DisplayConfig(DisplayConfigOp::UpdatePalette(
-                                contents.palette.clone(),
-                            )),
-                            desc.clone(),
-                        )
+                        .apply(Op::DisplayConfig(DisplayConfigOp::UpdatePalette(
+                            contents.palette.clone(),
+                        )))
                         .expect("DisplayConfigOp::UpdatePalette should never fail");
                     assert!(result.is_none());
                 }
                 for (week_id, color) in week_changes {
                     let result = session
-                        .apply(
-                            Op::DisplayConfig(DisplayConfigOp::SetWeekColor(week_id, color)),
-                            desc.clone(),
-                        )
+                        .apply(Op::DisplayConfig(DisplayConfigOp::SetWeekColor(
+                            week_id, color,
+                        )))
                         .expect("SetWeekColor on a live week should never fail");
                     assert!(result.is_none());
                 }
                 for (slot_id, orientation) in slot_changes {
                     let result = session
-                        .apply(
-                            Op::DisplayConfig(DisplayConfigOp::SetSlotOrientation(
-                                slot_id,
-                                orientation,
-                            )),
-                            desc.clone(),
-                        )
+                        .apply(Op::DisplayConfig(DisplayConfigOp::SetSlotOrientation(
+                            slot_id,
+                            orientation,
+                        )))
                         .expect("SetSlotOrientation on a live slot should never fail");
                     assert!(result.is_none());
                 }
@@ -201,30 +186,27 @@ impl DisplayConfigUpdateOp {
         Ok(())
     }
 
-    pub fn get_desc(&self) -> (OpCategory, String) {
-        (
-            OpCategory::DisplayConfig,
-            match self {
-                DisplayConfigUpdateOp::UpdatePalette(_) => {
-                    "Mettre à jour la palette d'affichage du colloscope".into()
-                }
-                DisplayConfigUpdateOp::SetWeekColor(_, Some(_)) => {
-                    "Définir la couleur personnalisée d'une semaine".into()
-                }
-                DisplayConfigUpdateOp::SetWeekColor(_, None) => {
-                    "Réinitialiser la couleur d'une semaine".into()
-                }
-                DisplayConfigUpdateOp::SetSlotOrientation(_, Some(_)) => {
-                    "Définir l'orientation d'affichage d'un créneau".into()
-                }
-                DisplayConfigUpdateOp::SetSlotOrientation(_, None) => {
-                    "Réinitialiser l'orientation d'affichage d'un créneau".into()
-                }
-                DisplayConfigUpdateOp::UpdateDisplayConfig(_) => {
-                    "Mettre à jour l'apparence du colloscope".into()
-                }
-            },
-        )
+    pub fn get_desc(&self) -> String {
+        match self {
+            DisplayConfigUpdateOp::UpdatePalette(_) => {
+                "Mettre à jour la palette d'affichage du colloscope".into()
+            }
+            DisplayConfigUpdateOp::SetWeekColor(_, Some(_)) => {
+                "Définir la couleur personnalisée d'une semaine".into()
+            }
+            DisplayConfigUpdateOp::SetWeekColor(_, None) => {
+                "Réinitialiser la couleur d'une semaine".into()
+            }
+            DisplayConfigUpdateOp::SetSlotOrientation(_, Some(_)) => {
+                "Définir l'orientation d'affichage d'un créneau".into()
+            }
+            DisplayConfigUpdateOp::SetSlotOrientation(_, None) => {
+                "Réinitialiser l'orientation d'affichage d'un créneau".into()
+            }
+            DisplayConfigUpdateOp::UpdateDisplayConfig(_) => {
+                "Mettre à jour l'apparence du colloscope".into()
+            }
+        }
     }
 }
 
@@ -241,12 +223,12 @@ mod tests {
     use std::collections::BTreeSet;
     use std::num::NonZeroU32;
 
-    fn apply_op(state: &mut AppState<Data, Desc>, op: UpdateOp) -> Option<NewId> {
+    fn apply_op(state: &mut AppState<Data, String>, op: UpdateOp) -> Option<NewId> {
         op.apply(state)
             .unwrap_or_else(|e| panic!("{op:?} should land, got {e:?}"))
     }
 
-    fn small_document() -> (AppState<Data, Desc>, WeekId, WeekId, SlotId, SlotId) {
+    fn small_document() -> (AppState<Data, String>, WeekId, WeekId, SlotId, SlotId) {
         let mut state = AppState::new(Data::default());
 
         let Some(NewId::PeriodId(period_id)) = apply_op(
@@ -339,7 +321,7 @@ mod tests {
         (state, w1, w2, s1, s2)
     }
 
-    fn contents_of<T: Manager<Data = Data, Desc = Desc>>(state: &T) -> DisplayConfigContents {
+    fn contents_of<T: Manager<Data = Data>>(state: &T) -> DisplayConfigContents {
         DisplayConfigContents::from(&state.get_data().get_inner_data().display_config)
     }
 

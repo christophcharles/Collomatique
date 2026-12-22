@@ -55,9 +55,7 @@ pub enum UpdateSlotPairingRuleError {
 }
 
 impl SlotPairingsUpdateOp {
-    pub(crate) fn apply_to_session<
-        T: collomatique_state::traits::Manager<Data = Data, Desc = Desc>,
-    >(
+    pub(crate) fn apply_to_session<T: collomatique_state::traits::Manager<Data = Data>>(
         &self,
         session: &mut CascadeSession<T>,
     ) -> Result<Option<collomatique_state_colloscopes::SlotPairingRuleId>, SlotPairingsUpdateError>
@@ -65,12 +63,9 @@ impl SlotPairingsUpdateOp {
         match self {
             Self::AddNewSlotPairingRule(rule) => {
                 let result = session
-                    .apply(
-                        collomatique_state_colloscopes::Op::SlotPairing(
-                            collomatique_state_colloscopes::SlotPairingOp::Add(rule.clone()),
-                        ),
-                        self.get_desc(),
-                    )
+                    .apply(collomatique_state_colloscopes::Op::SlotPairing(
+                        collomatique_state_colloscopes::SlotPairingOp::Add(rule.clone()),
+                    ))
                     .map_err(|e| {
                         use collomatique_state_colloscopes::{
                             Convergence, Error, FixableInvariant, PeriodRefSite, Reference,
@@ -159,12 +154,9 @@ impl SlotPairingsUpdateOp {
             }
             Self::DeleteSlotPairingRule(rule_id) => {
                 let result = session
-                    .apply(
-                        collomatique_state_colloscopes::Op::SlotPairing(
-                            collomatique_state_colloscopes::SlotPairingOp::Remove(*rule_id),
-                        ),
-                        self.get_desc(),
-                    )
+                    .apply(collomatique_state_colloscopes::Op::SlotPairing(
+                        collomatique_state_colloscopes::SlotPairingOp::Remove(*rule_id),
+                    ))
                     .map_err(|e| {
                         use collomatique_state_colloscopes::{
                             Error, InvalidOp, PrecheckError, SlotPairingPrecheckError,
@@ -197,15 +189,12 @@ impl SlotPairingsUpdateOp {
             }
             Self::UpdateSlotPairingRule(rule_id, rule) => {
                 let result = session
-                    .apply(
-                        collomatique_state_colloscopes::Op::SlotPairing(
-                            collomatique_state_colloscopes::SlotPairingOp::Update(
-                                *rule_id,
-                                rule.clone(),
-                            ),
+                    .apply(collomatique_state_colloscopes::Op::SlotPairing(
+                        collomatique_state_colloscopes::SlotPairingOp::Update(
+                            *rule_id,
+                            rule.clone(),
                         ),
-                        self.get_desc(),
-                    )
+                    ))
                     .map_err(|e| {
                         use collomatique_state_colloscopes::{
                             Convergence, Error, FixableInvariant, InvalidOp, PeriodRefSite,
@@ -295,21 +284,18 @@ impl SlotPairingsUpdateOp {
         }
     }
 
-    pub fn get_desc(&self) -> (OpCategory, String) {
-        (
-            OpCategory::SlotPairings,
-            match self {
-                SlotPairingsUpdateOp::AddNewSlotPairingRule(_) => {
-                    "Ajouter un appariement de créneaux".into()
-                }
-                SlotPairingsUpdateOp::DeleteSlotPairingRule(_) => {
-                    "Supprimer un appariement de créneaux".into()
-                }
-                SlotPairingsUpdateOp::UpdateSlotPairingRule(_, _) => {
-                    "Modifier un appariement de créneaux".into()
-                }
-            },
-        )
+    pub fn get_desc(&self) -> String {
+        match self {
+            SlotPairingsUpdateOp::AddNewSlotPairingRule(_) => {
+                "Ajouter un appariement de créneaux".into()
+            }
+            SlotPairingsUpdateOp::DeleteSlotPairingRule(_) => {
+                "Supprimer un appariement de créneaux".into()
+            }
+            SlotPairingsUpdateOp::UpdateSlotPairingRule(_, _) => {
+                "Modifier un appariement de créneaux".into()
+            }
+        }
     }
 }
 
@@ -466,11 +452,11 @@ mod tests {
 
     /// Replays `ops` on a clone of `base`: the document a fixture expects,
     /// written as the elementary ops it expects to have landed.
-    fn expected_document(base: &AppState<Data, Desc>, ops: Vec<Op>) -> AppState<Data, Desc> {
+    fn expected_document(base: &AppState<Data, String>, ops: Vec<Op>) -> AppState<Data, String> {
         let mut expected = base.clone();
         for op in ops {
             expected
-                .apply(op, (OpCategory::SlotPairings, "Expected".into()))
+                .apply(op, "Expected".into())
                 .expect("each expected op lands in the order the cascade landed it");
         }
 
@@ -593,7 +579,7 @@ mod tests {
         );
 
         assert_eq!(session.get_data(), base.get_data());
-        let (_state, warnings) = session.commit((OpCategory::SlotPairings, "Rien".into()));
+        let (_state, warnings) = session.commit("Rien".into());
         assert!(warnings.is_empty(), "nothing was applied: {warnings:?}");
     }
 

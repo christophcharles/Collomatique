@@ -867,7 +867,7 @@ fn periods_and_weeks_are_added_resized_cut_merged_and_removed() {
     // strings. Only the variant is read, so the payloads below are the nearest
     // ones to hand — and the two ops that name their own direction get one
     // label each way.
-    let label = |op: GeneralPlanningUpdateOp| op.get_desc().1;
+    let label = |op: GeneralPlanningUpdateOp| op.get_desc();
     let some_period = period_ids[0];
     let add_label = label(GeneralPlanningUpdateOp::AddNewPeriod(1));
     let week_count_label = label(GeneralPlanningUpdateOp::UpdatePeriodWeekCount(
@@ -920,11 +920,9 @@ fn periods_and_weeks_are_added_resized_cut_merged_and_removed() {
         original[0][0],
         BTreeSet::new(),
     )
-    .get_desc()
-    .1;
-    let exclude_label = SubjectsUpdateOp::UpdatePeriodStatus(spare, period_ids[2], false)
-        .get_desc()
-        .1;
+    .get_desc();
+    let exclude_label =
+        SubjectsUpdateOp::UpdatePeriodStatus(spare, period_ids[2], false).get_desc();
 
     run(include_str!("scripts/calendar_write.py"), |globals| {
         globals.set_item("source", &source)?;
@@ -1036,7 +1034,7 @@ fn writes_are_undone_and_redone_one_at_a_time() {
         })
         .collect();
 
-    let label = |op: collomatique_ops::GeneralPlanningUpdateOp| op.get_desc().1;
+    let label = |op: collomatique_ops::GeneralPlanningUpdateOp| op.get_desc();
     let update_label = label(collomatique_ops::GeneralPlanningUpdateOp::UpdateFirstWeek(
         collomatique_time::WeekStart::new(mondays[0]).expect("7 September 2026 is a monday"),
     ));
@@ -1093,8 +1091,7 @@ fn a_transaction_makes_a_block_of_writes_one_step() {
     let update_label = collomatique_ops::GeneralPlanningUpdateOp::UpdateFirstWeek(
         collomatique_time::WeekStart::new(mondays[0]).expect("7 September 2026 is a monday"),
     )
-    .get_desc()
-    .1;
+    .get_desc();
 
     run(include_str!("scripts/transaction.py"), |globals| {
         globals.set_item("source", &source)?;
@@ -2130,7 +2127,7 @@ fn incompatibilities_are_added_rewritten_and_removed() {
     // The french labels the three operations carry, so that the script's undo
     // assertions pin the operation's own name and not merely some string. Only
     // the variant is read, so the payloads below are the nearest ones to hand.
-    let label = |op: collomatique_ops::IncompatibilitiesUpdateOp| op.get_desc().1;
+    let label = |op: collomatique_ops::IncompatibilitiesUpdateOp| op.get_desc();
     let some_incompat = *before.iter().next().expect("the example has incompats");
     let add_label = label(collomatique_ops::IncompatibilitiesUpdateOp::AddNewIncompat(
         written_out.clone(),
@@ -2250,7 +2247,7 @@ fn pairing_rules_are_added_rewritten_and_removed() {
     // The french labels the three operations carry, so that the script's undo
     // assertions pin the operation's own name and not merely some string. Only
     // the variant is read, so the payloads below are the nearest ones to hand.
-    let label = |op: collomatique_ops::PairingsUpdateOp| op.get_desc().1;
+    let label = |op: collomatique_ops::PairingsUpdateOp| op.get_desc();
     let some_rule = unsafe { collomatique_state_colloscopes::PairingRuleId::new(1) };
     let add_label = label(collomatique_ops::PairingsUpdateOp::AddNewPairingRule(
         written_out.clone(),
@@ -2375,7 +2372,7 @@ fn slot_pairing_rules_are_added_rewritten_and_removed() {
     // The french labels the three operations carry, so that the script's undo
     // assertions pin the operation's own name and not merely some string. Only
     // the variant is read, so the payloads below are the nearest ones to hand.
-    let label = |op: collomatique_ops::SlotPairingsUpdateOp| op.get_desc().1;
+    let label = |op: collomatique_ops::SlotPairingsUpdateOp| op.get_desc();
     let some_rule = unsafe { collomatique_state_colloscopes::SlotPairingRuleId::new(1) };
     let add_label =
         label(collomatique_ops::SlotPairingsUpdateOp::AddNewSlotPairingRule(written_out.clone()));
@@ -2505,7 +2502,7 @@ fn the_limits_are_set_overridden_and_un_overridden() {
     // The french labels the three operations carry, so that the script's undo
     // assertions pin the operation's own name and not merely some string. Only
     // the variant is read, so the payloads below are the nearest ones to hand.
-    let label = |op: collomatique_ops::SettingsUpdateOp| op.get_desc().1;
+    let label = |op: collomatique_ops::SettingsUpdateOp| op.get_desc();
     let global_label = label(collomatique_ops::SettingsUpdateOp::UpdateGlobalLimits(
         new_global.clone(),
     ));
@@ -2644,7 +2641,7 @@ fn the_balancing_options_are_set_overridden_and_un_overridden() {
     // The french labels the three operations carry, so that the script's undo
     // assertions pin the operation's own name and not merely some string. Only
     // the variant is read, so the payloads below are the nearest ones to hand.
-    let label = |op: collomatique_ops::BalancingUpdateOp| op.get_desc().1;
+    let label = |op: collomatique_ops::BalancingUpdateOp| op.get_desc();
     let global_label = label(collomatique_ops::BalancingUpdateOp::UpdateGlobalOptions(
         new_global.clone(),
     ));
@@ -2719,7 +2716,7 @@ fn the_export_configuration_is_rewritten_section_by_section() {
     // writes them, so that its undo assertions pin the operations' own names
     // and not merely some strings. Only the variant is read, so the payloads
     // are the emptiest ones to hand.
-    let label = |op: ExportConfigUpdateOp| op.get_desc().1;
+    let label = |op: ExportConfigUpdateOp| op.get_desc();
     let labels = vec![
         label(ExportConfigUpdateOp::UpdateGlobalConfig(
             GlobalConfig::default(),
@@ -2921,7 +2918,7 @@ fn teachers_are_added_rewritten_and_removed() {
     // The french labels the three operations carry, so that the script's undo
     // assertions pin the operation's own name and not merely some string. Only
     // the variant is read, so the payloads below are the nearest ones to hand.
-    let label = |op: collomatique_ops::TeachersUpdateOp| op.get_desc().1;
+    let label = |op: collomatique_ops::TeachersUpdateOp| op.get_desc();
     let some_teacher = unsafe { collomatique_state_colloscopes::TeacherId::new(1) };
     let add_label = label(collomatique_ops::TeachersUpdateOp::AddNewTeacher(
         Teacher::default(),
@@ -3099,7 +3096,7 @@ fn students_are_added_rewritten_and_removed() {
     // The french labels the three operations carry, so that the script's undo
     // assertions pin the operation's own name and not merely some string. Only
     // the variant is read, so the payloads below are the nearest ones to hand.
-    let label = |op: collomatique_ops::StudentsUpdateOp| op.get_desc().1;
+    let label = |op: collomatique_ops::StudentsUpdateOp| op.get_desc();
     let some_student = unsafe { collomatique_state_colloscopes::StudentId::new(1) };
     let add_label = label(collomatique_ops::StudentsUpdateOp::AddNewStudent(
         Student::default(),
@@ -3265,7 +3262,7 @@ fn the_assignments_are_written_one_student_a_row_and_a_period_at_a_time() {
     // assertions pin the operations' own names and not merely some strings.
     // Only the variant and the flag are read, so the ids below are the nearest
     // ones to hand.
-    let label = |op: AssignmentsUpdateOp| op.get_desc().1;
+    let label = |op: AssignmentsUpdateOp| op.get_desc();
     let assign_label = label(AssignmentsUpdateOp::Assign(
         first_period,
         excluded,
@@ -3283,9 +3280,8 @@ fn the_assignments_are_written_one_student_a_row_and_a_period_at_a_time() {
     let duplicate_label = label(AssignmentsUpdateOp::DuplicatePreviousPeriod(second_period));
     // The one write of another family the script makes: the exclusion it needs
     // before it can be refused over an absent student.
-    let student_update_label = StudentsUpdateOp::UpdateStudent(excluded, Student::default())
-        .get_desc()
-        .1;
+    let student_update_label =
+        StudentsUpdateOp::UpdateStudent(excluded, Student::default()).get_desc();
 
     run_stages(
         &[
@@ -3475,7 +3471,7 @@ fn week_patterns_are_added_rewritten_and_removed() {
     // The french labels the three operations carry, so that the script's undo
     // assertions pin the operations' own names and not merely some strings. Only
     // the variant is read, so the payloads below are the nearest ones to hand.
-    let label = |op: WeekPatternsUpdateOp| op.get_desc().1;
+    let label = |op: WeekPatternsUpdateOp| op.get_desc();
     let some_pattern = pattern_ids[0];
     let blank = WeekPattern {
         name: String::new(),
@@ -3497,9 +3493,8 @@ fn week_patterns_are_added_rewritten_and_removed() {
         .iter()
         .next()
         .expect("the example holds incompatibilities");
-    let incompat_label = IncompatibilitiesUpdateOp::UpdateIncompat(some_incompat, incompat.clone())
-        .get_desc()
-        .1;
+    let incompat_label =
+        IncompatibilitiesUpdateOp::UpdateIncompat(some_incompat, incompat.clone()).get_desc();
 
     run_stages(
         &[
@@ -3708,7 +3703,7 @@ fn slots_are_added_rewritten_moved_and_removed() {
     // The french labels the five operations carry, so that the script's undo
     // assertions pin the operations' own names and not merely some strings. Only
     // the variant is read, so the payloads below are the nearest ones to hand.
-    let label = |op: SlotsUpdateOp| op.get_desc().1;
+    let label = |op: SlotsUpdateOp| op.get_desc();
     let blank = params
         .slots
         .find_slot(cell_slot)
@@ -5088,9 +5083,7 @@ fn a_script_anonymizes_every_name_in_one_call() {
     let seed = 20260905u64;
     // The operation's own french name, so the script's undo assertions pin what
     // `ops` calls this rather than a string typed twice.
-    let label = collomatique_ops::AnonymizeUpdateOp::AnonymizeNames { seed }
-        .get_desc()
-        .1;
+    let label = collomatique_ops::AnonymizeUpdateOp::AnonymizeNames { seed }.get_desc();
 
     // Every person's card, in the order the op walks them: the students first,
     // then the teachers, both in id order.
@@ -8809,7 +8802,7 @@ fn group_lists_are_added_rewritten_associated_and_removed() {
     // assertions pin the operations' own names and not merely some strings.
     // Only the variant — and, for the association, whether it names a list — is
     // read, so the payloads below are the nearest ones to hand.
-    let label = |op: GroupListsUpdateOp| op.get_desc().1;
+    let label = |op: GroupListsUpdateOp| op.get_desc();
     let blank = params
         .group_lists
         .group_list_map
@@ -9060,7 +9053,7 @@ fn the_colloscope_is_written_row_by_row_and_erased() {
     // assertions pin the operations' own names and not merely some strings.
     // Only the variant is read, so the payloads below are the nearest ones to
     // hand.
-    let label = |op: ColloscopeUpdateOp| op.get_desc().1;
+    let label = |op: ColloscopeUpdateOp| op.get_desc();
     let set_interrogation_label = label(ColloscopeUpdateOp::UpdateColloscopeInterrogation(
         cell_slot,
         cell_week,
@@ -9080,14 +9073,12 @@ fn the_colloscope_is_written_row_by_row_and_erased() {
             .expect("the list was just read off the table")
             .clone(),
     )
-    .get_desc()
-    .1;
+    .get_desc();
     // The one write rust makes itself, between the two stages: the second stage
     // reads its label to say that the refusal it asserts cost no undo slot of
     // its own.
-    let exclusion_label = SubjectsUpdateOp::UpdatePeriodStatus(cell_subject, cell_period, false)
-        .get_desc()
-        .1;
+    let exclusion_label =
+        SubjectsUpdateOp::UpdatePeriodStatus(cell_subject, cell_period, false).get_desc();
 
     let globals = run_stages(
         &[
@@ -9313,7 +9304,7 @@ fn subjects_are_added_rewritten_moved_and_removed() {
     // strings. Only the variant is read, so the payloads below are the nearest
     // ones to hand — and `set_period_status` gets two, since the op names its
     // own direction.
-    let label = |op: SubjectsUpdateOp| op.get_desc().1;
+    let label = |op: SubjectsUpdateOp| op.get_desc();
     let blank = params
         .subjects
         .find_subject(rich)
@@ -12268,9 +12259,8 @@ fn a_colloscope_lands_whole_through_install() {
     // The french label the operation carries, so that the script's undo
     // assertion pins the operation's own name and not merely some string.
     // Only the variant is read, so the payload is the nearest one to hand.
-    let install_label = ColloscopeUpdateOp::InstallColloscope(ColloscopeContents::default())
-        .get_desc()
-        .1;
+    let install_label =
+        ColloscopeUpdateOp::InstallColloscope(ColloscopeContents::default()).get_desc();
 
     run(include_str!("scripts/colloscope_install.py"), |globals| {
         globals.set_item("source", &source)?;
@@ -15535,12 +15525,10 @@ fn incompatibility_overrides_are_read_set_cleared_and_cascaded() {
 
     let set_level_label =
         collomatique_ops::IncompatibilitiesUpdateOp::SetStudentLevel(p1, alice, inc, None)
-            .get_desc()
-            .1;
+            .get_desc();
     let duplicate_overrides_label =
         collomatique_ops::IncompatibilitiesUpdateOp::DuplicatePreviousPeriodOverrides(p2)
-            .get_desc()
-            .1;
+            .get_desc();
 
     run(include_str!("scripts/incompats_overrides.py"), |globals| {
         globals.set_item("source", &source)?;
@@ -16448,7 +16436,7 @@ fn the_display_configuration_is_rewritten_and_cascades() {
         })
         .collect();
 
-    let label = |op: DisplayConfigUpdateOp| op.get_desc().1;
+    let label = |op: DisplayConfigUpdateOp| op.get_desc();
     let labels = vec![
         label(DisplayConfigUpdateOp::UpdatePalette(
             DisplayPalette::default(),

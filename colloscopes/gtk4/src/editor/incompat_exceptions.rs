@@ -590,7 +590,6 @@ mod tests {
     use std::collections::BTreeSet;
     use std::num::NonZeroU32;
 
-    use collomatique_ops::{Desc, OpCategory};
     use collomatique_state::AppState;
     use collomatique_state::traits::Manager;
     use collomatique_state_colloscopes::{
@@ -602,11 +601,11 @@ mod tests {
     use super::*;
     use exceptions_display::PeriodEmptyReason;
 
-    fn desc() -> Desc {
-        (OpCategory::None, "Test".into())
+    fn desc() -> String {
+        "Test".into()
     }
 
-    fn add_period(state: &mut AppState<Data, Desc>, after: Option<PeriodId>) -> PeriodId {
+    fn add_period(state: &mut AppState<Data, String>, after: Option<PeriodId>) -> PeriodId {
         let op = match after {
             None => PeriodOp::AddFront,
             Some(prev) => PeriodOp::AddAfter(prev),
@@ -618,7 +617,7 @@ mod tests {
     }
 
     fn add_subject(
-        state: &mut AppState<Data, Desc>,
+        state: &mut AppState<Data, String>,
         after: Option<SubjectId>,
         name: &str,
         excluded_periods: BTreeSet<PeriodId>,
@@ -640,7 +639,11 @@ mod tests {
         }
     }
 
-    fn add_student(state: &mut AppState<Data, Desc>, surname: &str, firstname: &str) -> StudentId {
+    fn add_student(
+        state: &mut AppState<Data, String>,
+        surname: &str,
+        firstname: &str,
+    ) -> StudentId {
         let student = Student {
             desc: PersonWithContact {
                 surname: surname.to_string(),
@@ -659,7 +662,7 @@ mod tests {
     }
 
     fn add_incompat(
-        state: &mut AppState<Data, Desc>,
+        state: &mut AppState<Data, String>,
         subject_id: SubjectId,
         name: &str,
         level: IncompatLevel,
@@ -682,7 +685,7 @@ mod tests {
     }
 
     fn assign(
-        state: &mut AppState<Data, Desc>,
+        state: &mut AppState<Data, String>,
         period_id: PeriodId,
         student_id: StudentId,
         subject_id: SubjectId,
@@ -705,7 +708,7 @@ mod tests {
     }
 
     fn set_override(
-        state: &mut AppState<Data, Desc>,
+        state: &mut AppState<Data, String>,
         period_id: PeriodId,
         student_id: StudentId,
         incompat_id: IncompatId,
@@ -724,7 +727,7 @@ mod tests {
             .unwrap();
     }
 
-    fn entries_for(state: &AppState<Data, Desc>) -> Vec<exceptions_display::PeriodEntryData> {
+    fn entries_for(state: &AppState<Data, String>) -> Vec<exceptions_display::PeriodEntryData> {
         let params = &state.get_data().get_inner_data().params;
         build_period_entries(
             &params.periods,
@@ -738,7 +741,7 @@ mod tests {
 
     #[test]
     fn empty_reasons_distinguish_no_running_subjects_from_no_enrolled_students() {
-        let mut state = AppState::<Data, Desc>::new(Data::default());
+        let mut state = AppState::<Data, String>::new(Data::default());
         let p1 = add_period(&mut state, None);
         let p2 = add_period(&mut state, Some(p1));
         let p3 = add_period(&mut state, Some(p2));
@@ -796,7 +799,7 @@ mod tests {
 
     #[test]
     fn preserves_document_subject_order_student_sort_and_incompat_id_order() {
-        let mut state = AppState::<Data, Desc>::new(Data::default());
+        let mut state = AppState::<Data, String>::new(Data::default());
         let p1 = add_period(&mut state, None);
 
         // Insert subjects at front so document order is [s_second, s_first],
@@ -862,7 +865,7 @@ mod tests {
 
     #[test]
     fn isolates_overrides_across_periods_and_preserves_override_equal_to_default_verbatim() {
-        let mut state = AppState::<Data, Desc>::new(Data::default());
+        let mut state = AppState::<Data, String>::new(Data::default());
         let p1 = add_period(&mut state, None);
         let p2 = add_period(&mut state, Some(p1));
 

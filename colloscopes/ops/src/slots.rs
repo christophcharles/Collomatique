@@ -90,9 +90,7 @@ pub enum MoveSlotDownError {
 }
 
 impl SlotsUpdateOp {
-    pub(crate) fn apply_to_session<
-        T: collomatique_state::traits::Manager<Data = Data, Desc = Desc>,
-    >(
+    pub(crate) fn apply_to_session<T: collomatique_state::traits::Manager<Data = Data>>(
         &self,
         session: &mut CascadeSession<T>,
     ) -> Result<Option<collomatique_state_colloscopes::SlotId>, SlotsUpdateError> {
@@ -134,12 +132,9 @@ impl SlotsUpdateOp {
                 slot.subject_id = *subject_id;
 
                 let result = session
-                    .apply(
-                        collomatique_state_colloscopes::Op::Slot(
-                            collomatique_state_colloscopes::SlotOp::AddAfter(last_slot_id, slot),
-                        ),
-                        self.get_desc(),
-                    )
+                    .apply(collomatique_state_colloscopes::Op::Slot(
+                        collomatique_state_colloscopes::SlotOp::AddAfter(last_slot_id, slot),
+                    ))
                     .map_err(|e| {
                         use collomatique_state_colloscopes::{
                             Convergence, Error, FixableInvariant, Reference, TeacherRefSite,
@@ -228,12 +223,9 @@ impl SlotsUpdateOp {
                 }
 
                 let result = session
-                    .apply(
-                        collomatique_state_colloscopes::Op::Slot(
-                            collomatique_state_colloscopes::SlotOp::Update(*slot_id, slot),
-                        ),
-                        self.get_desc(),
-                    )
+                    .apply(collomatique_state_colloscopes::Op::Slot(
+                        collomatique_state_colloscopes::SlotOp::Update(*slot_id, slot),
+                    ))
                     .map_err(|e| {
                         use collomatique_state_colloscopes::{
                             Convergence, Error, FixableInvariant, InvalidOp, PrecheckError,
@@ -340,12 +332,9 @@ impl SlotsUpdateOp {
             }
             Self::DeleteSlot(slot_id) => {
                 let result = session
-                    .apply(
-                        collomatique_state_colloscopes::Op::Slot(
-                            collomatique_state_colloscopes::SlotOp::Remove(*slot_id),
-                        ),
-                        self.get_desc(),
-                    )
+                    .apply(collomatique_state_colloscopes::Op::Slot(
+                        collomatique_state_colloscopes::SlotOp::Remove(*slot_id),
+                    ))
                     .map_err(|e| {
                         use collomatique_state_colloscopes::{
                             Error, InvalidOp, PrecheckError, SlotPrecheckError,
@@ -393,15 +382,12 @@ impl SlotsUpdateOp {
                 }
 
                 let result = session
-                    .apply(
-                        collomatique_state_colloscopes::Op::Slot(
-                            collomatique_state_colloscopes::SlotOp::ChangePosition(
-                                *slot_id,
-                                current_position - 1,
-                            ),
+                    .apply(collomatique_state_colloscopes::Op::Slot(
+                        collomatique_state_colloscopes::SlotOp::ChangePosition(
+                            *slot_id,
+                            current_position - 1,
                         ),
-                        self.get_desc(),
-                    )
+                    ))
                     .expect("No error should be possible at this point");
 
                 assert!(result.is_none());
@@ -431,15 +417,12 @@ impl SlotsUpdateOp {
                 }
 
                 let result = session
-                    .apply(
-                        collomatique_state_colloscopes::Op::Slot(
-                            collomatique_state_colloscopes::SlotOp::ChangePosition(
-                                *slot_id,
-                                current_position + 1,
-                            ),
+                    .apply(collomatique_state_colloscopes::Op::Slot(
+                        collomatique_state_colloscopes::SlotOp::ChangePosition(
+                            *slot_id,
+                            current_position + 1,
                         ),
-                        self.get_desc(),
-                    )
+                    ))
                     .expect("No error should be possible at this point");
 
                 assert!(result.is_none());
@@ -449,17 +432,14 @@ impl SlotsUpdateOp {
         }
     }
 
-    pub fn get_desc(&self) -> (OpCategory, String) {
-        (
-            OpCategory::Slots,
-            match self {
-                SlotsUpdateOp::AddNewSlot(_desc, _slot) => "Ajouter un créneau de colle".into(),
-                SlotsUpdateOp::UpdateSlot(_id, _slot) => "Modifier un créneau de colle".into(),
-                SlotsUpdateOp::DeleteSlot(_id) => "Supprimer un créneau de colle".into(),
-                SlotsUpdateOp::MoveSlotUp(_id) => "Remonter un créneau de colle".into(),
-                SlotsUpdateOp::MoveSlotDown(_id) => "Descendre un créneau de colle".into(),
-            },
-        )
+    pub fn get_desc(&self) -> String {
+        match self {
+            SlotsUpdateOp::AddNewSlot(_desc, _slot) => "Ajouter un créneau de colle".into(),
+            SlotsUpdateOp::UpdateSlot(_id, _slot) => "Modifier un créneau de colle".into(),
+            SlotsUpdateOp::DeleteSlot(_id) => "Supprimer un créneau de colle".into(),
+            SlotsUpdateOp::MoveSlotUp(_id) => "Remonter un créneau de colle".into(),
+            SlotsUpdateOp::MoveSlotDown(_id) => "Descendre un créneau de colle".into(),
+        }
     }
 }
 
@@ -639,11 +619,11 @@ mod tests {
     /// Replays `ops` on a clone of `base`: the document a fixture expects,
     /// written as the elementary ops it expects the cascade to have landed —
     /// each of them valid in that order, exactly as the cascade lands them.
-    fn expected_document(base: &AppState<Data, Desc>, ops: Vec<Op>) -> AppState<Data, Desc> {
+    fn expected_document(base: &AppState<Data, String>, ops: Vec<Op>) -> AppState<Data, String> {
         let mut expected = base.clone();
         for op in ops {
             expected
-                .apply(op, (OpCategory::Slots, "Expected".into()))
+                .apply(op, "Expected".into())
                 .expect("each expected op lands in the order the cascade landed it");
         }
 
@@ -653,9 +633,9 @@ mod tests {
     /// Runs one op alone on `base` and hands back what the document became and
     /// what the cascade had to repair on the way.
     fn apply_alone(
-        base: &AppState<Data, Desc>,
+        base: &AppState<Data, String>,
         op: &SlotsUpdateOp,
-    ) -> (AppState<Data, Desc>, Vec<CascadeWarning>) {
+    ) -> (AppState<Data, String>, Vec<CascadeWarning>) {
         let mut session = CascadeSession::new(base.clone());
         op.apply_to_session(&mut session)
             .unwrap_or_else(|e| panic!("{op:?} should land, got {e:?}"));
@@ -734,7 +714,7 @@ mod tests {
                     *week,
                     BTreeSet::from([0]),
                 )),
-                (OpCategory::Colloscope, "Préparation".into()),
+                "Préparation".into(),
             )
             .expect("a group of the associated list may be placed on an active week");
         }
@@ -817,7 +797,7 @@ mod tests {
                     week,
                     BTreeSet::from([0]),
                 )),
-                (OpCategory::Colloscope, "Préparation".into()),
+                "Préparation".into(),
             )
             .expect("a group of the associated list may be placed on an active week");
         }
@@ -901,7 +881,7 @@ mod tests {
         );
 
         assert_eq!(session.get_data(), base.get_data());
-        let (_state, warnings) = session.commit((OpCategory::Slots, "Rien".into()));
+        let (_state, warnings) = session.commit("Rien".into());
         assert!(warnings.is_empty(), "nothing was applied: {warnings:?}");
     }
 

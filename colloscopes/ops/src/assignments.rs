@@ -85,9 +85,7 @@ pub enum DuplicatePreviousPeriodError {
 }
 
 impl AssignmentsUpdateOp {
-    pub(crate) fn apply_to_session<
-        T: collomatique_state::traits::Manager<Data = Data, Desc = Desc>,
-    >(
+    pub(crate) fn apply_to_session<T: collomatique_state::traits::Manager<Data = Data>>(
         &self,
         session: &mut CascadeSession<T>,
     ) -> Result<(), AssignmentsUpdateError> {
@@ -113,16 +111,13 @@ impl AssignmentsUpdateOp {
                 }
 
                 let result = session
-                    .apply(
-                        collomatique_state_colloscopes::Op::Assignment(
-                            collomatique_state_colloscopes::AssignmentOp::SetRow(
-                                *period_id,
-                                *subject_id,
-                                new_row,
-                            ),
+                    .apply(collomatique_state_colloscopes::Op::Assignment(
+                        collomatique_state_colloscopes::AssignmentOp::SetRow(
+                            *period_id,
+                            *subject_id,
+                            new_row,
                         ),
-                        self.get_desc(),
-                    )
+                    ))
                     .map_err(|e| {
                         use collomatique_state_colloscopes::{
                             AssignmentPrecheckError, Convergence, Error, FixableInvariant,
@@ -322,16 +317,13 @@ impl AssignmentsUpdateOp {
                     // live and, by the exclusion test above, present for the
                     // period.
                     session
-                        .apply(
-                            collomatique_state_colloscopes::Op::Assignment(
-                                collomatique_state_colloscopes::AssignmentOp::SetRow(
-                                    *period_id,
-                                    *subject_id,
-                                    new_row,
-                                ),
+                        .apply(collomatique_state_colloscopes::Op::Assignment(
+                            collomatique_state_colloscopes::AssignmentOp::SetRow(
+                                *period_id,
+                                *subject_id,
+                                new_row,
                             ),
-                            self.get_desc(),
-                        )
+                        ))
                         .expect("a copied row names only live, present students");
                 }
 
@@ -389,16 +381,13 @@ impl AssignmentsUpdateOp {
                 // names are live and present for the period — the filter is
                 // what makes the second half true.
                 let result = session
-                    .apply(
-                        collomatique_state_colloscopes::Op::Assignment(
-                            collomatique_state_colloscopes::AssignmentOp::SetRow(
-                                *period_id,
-                                *subject_id,
-                                new_row,
-                            ),
+                    .apply(collomatique_state_colloscopes::Op::Assignment(
+                        collomatique_state_colloscopes::AssignmentOp::SetRow(
+                            *period_id,
+                            *subject_id,
+                            new_row,
                         ),
-                        self.get_desc(),
-                    )
+                    ))
                     .expect("the row names only live students present for the period");
 
                 assert!(result.is_none());
@@ -408,29 +397,26 @@ impl AssignmentsUpdateOp {
         }
     }
 
-    pub fn get_desc(&self) -> (OpCategory, String) {
-        (
-            OpCategory::Assignments,
-            match self {
-                AssignmentsUpdateOp::Assign(_, _, _, status) => {
-                    if *status {
-                        "Inscrire un élève à une matière".into()
-                    } else {
-                        "Désinscrire un élève d'une matière".into()
-                    }
+    pub fn get_desc(&self) -> String {
+        match self {
+            AssignmentsUpdateOp::Assign(_, _, _, status) => {
+                if *status {
+                    "Inscrire un élève à une matière".into()
+                } else {
+                    "Désinscrire un élève d'une matière".into()
                 }
-                AssignmentsUpdateOp::DuplicatePreviousPeriod(_) => {
-                    "Dupliquer les inscriptions d'une période".into()
+            }
+            AssignmentsUpdateOp::DuplicatePreviousPeriod(_) => {
+                "Dupliquer les inscriptions d'une période".into()
+            }
+            AssignmentsUpdateOp::AssignAll(_, _, status) => {
+                if *status {
+                    "Inscrire tous les élèves à une matière".into()
+                } else {
+                    "Désinscrire tous les élèves d'une matière".into()
                 }
-                AssignmentsUpdateOp::AssignAll(_, _, status) => {
-                    if *status {
-                        "Inscrire tous les élèves à une matière".into()
-                    } else {
-                        "Désinscrire tous les élèves d'une matière".into()
-                    }
-                }
-            },
-        )
+            }
+        }
     }
 }
 
@@ -559,15 +545,15 @@ mod tests {
     /// out of every row they were in — that is the students family's business,
     /// not this one's, and here it is only how the fixture gets the document it
     /// wants to talk about.
-    fn seed(state: &mut AppState<Data, Desc>, op: Op) {
+    fn seed(state: &mut AppState<Data, String>, op: Op) {
         state
-            .apply_cascade(op, (OpCategory::None, "Préparation".into()))
+            .apply_cascade(op, "Préparation".into())
             .expect("the fixture's setup op should land");
     }
 
     /// Marks `student` as absent for `period`, cascading them out of the rows
     /// they were in.
-    fn exclude_student(state: &mut AppState<Data, Desc>, student: StudentId, period: PeriodId) {
+    fn exclude_student(state: &mut AppState<Data, String>, student: StudentId, period: PeriodId) {
         let mut updated = state
             .get_data()
             .get_inner_data()
@@ -583,7 +569,7 @@ mod tests {
     }
 
     /// Stops `subject` from running on `period`, cascading its row away.
-    fn exclude_subject(state: &mut AppState<Data, Desc>, subject: SubjectId, period: PeriodId) {
+    fn exclude_subject(state: &mut AppState<Data, String>, subject: SubjectId, period: PeriodId) {
         let mut updated = state
             .get_data()
             .get_inner_data()
@@ -599,11 +585,11 @@ mod tests {
 
     /// Replays `ops` on a clone of `base`: the document a fixture expects,
     /// written as the elementary ops it expects to have landed.
-    fn expected_document(base: &AppState<Data, Desc>, ops: Vec<Op>) -> AppState<Data, Desc> {
+    fn expected_document(base: &AppState<Data, String>, ops: Vec<Op>) -> AppState<Data, String> {
         let mut expected = base.clone();
         for op in ops {
             expected
-                .apply(op, (OpCategory::Assignments, "Expected".into()))
+                .apply(op, "Expected".into())
                 .expect("each expected op lands in the order the cascade landed it");
         }
 
@@ -613,9 +599,9 @@ mod tests {
     /// Runs one op alone on `base` and hands back what the document became and
     /// what the cascade had to repair on the way.
     fn apply_alone(
-        base: &AppState<Data, Desc>,
+        base: &AppState<Data, String>,
         op: &AssignmentsUpdateOp,
-    ) -> (AppState<Data, Desc>, Vec<CascadeWarning>) {
+    ) -> (AppState<Data, String>, Vec<CascadeWarning>) {
         let mut session = CascadeSession::new(base.clone());
         op.apply_to_session(&mut session)
             .unwrap_or_else(|e| panic!("{op:?} should land, got {e:?}"));
@@ -697,8 +683,7 @@ mod tests {
         AssignmentsUpdateOp::Assign(first_period, last_one_standing, quidditch, false)
             .apply_to_session(&mut session)
             .expect("unassigning the last student cannot fail either");
-        let (state, warnings) =
-            session.commit((OpCategory::Assignments, "Vider le Quidditch".into()));
+        let (state, warnings) = session.commit("Vider le Quidditch".into());
 
         assert!(warnings.is_empty(), "nothing to repair: {warnings:?}");
         assert_eq!(
@@ -748,7 +733,7 @@ mod tests {
         );
 
         assert_eq!(session.get_data(), base.get_data());
-        let (_state, warnings) = session.commit((OpCategory::Assignments, "Rien".into()));
+        let (_state, warnings) = session.commit("Rien".into());
         assert!(warnings.is_empty(), "nothing was applied: {warnings:?}");
     }
 
@@ -1255,7 +1240,7 @@ mod tests {
         );
 
         assert_eq!(session.get_data(), base.get_data());
-        let (_state, warnings) = session.commit((OpCategory::Assignments, "Rien".into()));
+        let (_state, warnings) = session.commit("Rien".into());
         assert!(warnings.is_empty(), "nothing was applied: {warnings:?}");
     }
 }

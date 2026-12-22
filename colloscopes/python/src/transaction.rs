@@ -7,8 +7,6 @@
 
 use pyo3::prelude::*;
 
-use collomatique_ops::OpCategory;
-
 use crate::Document;
 use crate::errors::Error;
 
@@ -148,10 +146,7 @@ impl Transaction {
             if exc_type.is_some() {
                 doc.cancel_transaction();
             } else {
-                // The same shape the application uses for a whole script run:
-                // no category, because there is no screen a script's block
-                // belongs to.
-                doc.commit_transaction((OpCategory::None, label));
+                doc.commit_transaction(label);
             }
         }
 

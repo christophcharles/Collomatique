@@ -32,7 +32,6 @@ use collomatique_state::AppSession;
 use collomatique_state::traits::Manager;
 use collomatique_state_colloscopes::{Data, Error, Fix, NewId, Op};
 
-use crate::Desc;
 use collomatique_ui_text::rendering::MissingId;
 
 /// One warning attached to an update: a repair the cascade had to apply beyond
@@ -102,12 +101,12 @@ impl CascadeWarning {
 /// op that creates an entity returns its id inline, so a later op of the same
 /// composite can use it, and each op is applied to the state its predecessors
 /// (and their cascades) actually produced.
-pub struct CascadeSession<T: Manager<Data = Data, Desc = Desc>> {
-    session: AppSession<T, Desc>,
+pub struct CascadeSession<T: Manager<Data = Data>> {
+    session: AppSession<T, ()>,
     warnings: Vec<CascadeWarning>,
 }
 
-impl<T: Manager<Data = Data, Desc = Desc>> CascadeSession<T> {
+impl<T: Manager<Data = Data>> CascadeSession<T> {
     /// Opens a session on `manager`, taking ownership of it.
     pub fn new(manager: T) -> Self {
         CascadeSession {
@@ -131,8 +130,8 @@ impl<T: Manager<Data = Data, Desc = Desc>> CascadeSession<T> {
     /// back inline. On `Err` the document is unchanged and nothing is logged:
     /// the op could not be made sense of against the current state, and no
     /// repair would have helped.
-    pub fn apply(&mut self, op: Op, desc: Desc) -> Result<Option<NewId>, Error> {
-        let (new_id, fixes) = self.session.apply_cascade(op, desc)?;
+    pub fn apply(&mut self, op: Op) -> Result<Option<NewId>, Error> {
+        let (new_id, fixes) = self.session.apply_cascade(op, ())?;
 
         // The engine's parent indices are local to this op's cascade; the
         // warning log spans the whole composite, so shift them past what is
@@ -152,7 +151,7 @@ impl<T: Manager<Data = Data, Desc = Desc>> CascadeSession<T> {
     /// document back to where the composite found it.
     ///
     /// Returns the manager and the warnings, in application order.
-    pub fn commit(self, desc: Desc) -> (T, Vec<CascadeWarning>) {
+    pub fn commit(self, desc: T::Desc) -> (T, Vec<CascadeWarning>) {
         let CascadeSession { session, warnings } = self;
 
         (session.commit(desc), warnings)
@@ -169,7 +168,7 @@ impl<T: Manager<Data = Data, Desc = Desc>> CascadeSession<T> {
 /// The outcome of applying an [crate::UpdateOp] without committing it: the new
 /// state is handed to the caller to install (or to drop, if the user refuses
 /// the warnings).
-pub struct CascadeResult<T: Manager<Data = Data, Desc = Desc>> {
+pub struct CascadeResult<T: Manager<Data = Data>> {
     /// The repairs the cascade had to apply, in application order.
     pub warnings: Vec<CascadeWarning>,
     /// The id created by the op, if it created one.

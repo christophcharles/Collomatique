@@ -11,7 +11,7 @@
 //! Ids are looked up by name rather than written as literals: the fixture is
 //! frozen, but a test that says « Bibine » says what it means.
 
-use collomatique_ops::{CascadeSession, CascadeWarning, Desc, OpCategory};
+use collomatique_ops::{CascadeSession, CascadeWarning};
 use collomatique_state::{AppState, traits::Manager};
 use collomatique_state_colloscopes::{
     Data, Error, Fix, NewId, Op, PersonWithContact, SlotOp, SlotPairingOp, TeacherOp,
@@ -23,12 +23,12 @@ use std::collections::BTreeSet;
 
 const HOGWARTS: &str = include_str!("fixtures/hogwarts.collomatique");
 
-fn desc(text: &str) -> Desc {
-    (OpCategory::Teachers, text.to_string())
+fn desc(text: &str) -> String {
+    text.to_string()
 }
 
 /// The frozen base document, decoded and wrapped in a blank-history state.
-fn hogwarts() -> AppState<Data, Desc> {
+fn hogwarts() -> AppState<Data, String> {
     let (inner_data, caveats) =
         deserialize_data(HOGWARTS).expect("the frozen fixture should decode");
     assert!(
@@ -121,7 +121,7 @@ fn deleting_a_teacher_logs_the_slots_the_cascade_had_to_remove() {
 
     let mut session = CascadeSession::new(base.clone());
     let new_id = session
-        .apply(Op::Teacher(TeacherOp::Remove(bibine)), desc("Supprimer"))
+        .apply(Op::Teacher(TeacherOp::Remove(bibine)))
         .expect("the cascade clears the way for the removal");
     let (state, warnings) = session.commit(desc("Supprimer un colleur"));
 
@@ -162,18 +162,19 @@ fn commit_collapses_the_whole_session_into_one_undo_step() {
 
     let mut session = CascadeSession::new(base.clone());
     session
-        .apply(Op::Teacher(TeacherOp::Remove(bibine)), desc("Supprimer"))
+        .apply(Op::Teacher(TeacherOp::Remove(bibine)))
         .expect("the cascade clears the way");
     session
-        .apply(
-            Op::Teacher(TeacherOp::Add(teacher("Rusard", "Argus", BTreeSet::new()))),
-            desc("Ajouter"),
-        )
+        .apply(Op::Teacher(TeacherOp::Add(teacher(
+            "Rusard",
+            "Argus",
+            BTreeSet::new(),
+        ))))
         .expect("an unattached teacher breaks nothing");
     let (mut state, _warnings) = session.commit(desc("Remplacer un colleur"));
 
     assert_eq!(
-        state.get_undo_name().map(|(_category, text)| text.as_str()),
+        state.get_undo_name().map(String::as_str),
         Some("Remplacer un colleur"),
     );
 
@@ -195,7 +196,7 @@ fn cancel_returns_the_manager_untouched() {
 
     let mut session = CascadeSession::new(base.clone());
     session
-        .apply(Op::Teacher(TeacherOp::Remove(bibine)), desc("Supprimer"))
+        .apply(Op::Teacher(TeacherOp::Remove(bibine)))
         .expect("the cascade clears the way");
     assert_ne!(
         session.get_data(),
@@ -218,23 +219,21 @@ fn an_add_hands_its_id_back_for_the_next_op_to_use() {
 
     let mut session = CascadeSession::new(base.clone());
     let new_id = session
-        .apply(
-            Op::Teacher(TeacherOp::Add(teacher("Rusard", "Argus", BTreeSet::new()))),
-            desc("Ajouter"),
-        )
+        .apply(Op::Teacher(TeacherOp::Add(teacher(
+            "Rusard",
+            "Argus",
+            BTreeSet::new(),
+        ))))
         .expect("an unattached teacher breaks nothing");
     let Some(NewId::TeacherId(rusard)) = new_id else {
         panic!("adding a teacher should return a teacher id, got {new_id:?}");
     };
 
     session
-        .apply(
-            Op::Teacher(TeacherOp::Update(
-                rusard,
-                teacher("Rusard", "Argus Severus", BTreeSet::new()),
-            )),
-            desc("Modifier"),
-        )
+        .apply(Op::Teacher(TeacherOp::Update(
+            rusard,
+            teacher("Rusard", "Argus Severus", BTreeSet::new()),
+        )))
         .expect("the id the session just issued names a live teacher");
     let (state, warnings) = session.commit(desc("Ajouter un colleur"));
 
@@ -268,19 +267,16 @@ fn a_convicted_op_errs_and_logs_nothing() {
 
     let mut session = CascadeSession::new(base.clone());
     session
-        .apply(Op::Teacher(TeacherOp::Remove(bibine)), desc("Supprimer"))
+        .apply(Op::Teacher(TeacherOp::Remove(bibine)))
         .expect("the cascade clears the way");
     let data_before = session.get_data().clone();
 
     let err = session
-        .apply(
-            Op::Teacher(TeacherOp::Add(teacher(
-                "Rusard",
-                "Argus",
-                BTreeSet::from([dangling_subject]),
-            ))),
-            desc("Ajouter"),
-        )
+        .apply(Op::Teacher(TeacherOp::Add(teacher(
+            "Rusard",
+            "Argus",
+            BTreeSet::from([dangling_subject]),
+        ))))
         .expect_err("a teacher teaching a subject that does not exist cannot land");
 
     assert!(

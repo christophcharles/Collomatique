@@ -51,21 +51,16 @@ pub enum DeleteTeacherError {
 }
 
 impl TeachersUpdateOp {
-    pub(crate) fn apply_to_session<
-        T: collomatique_state::traits::Manager<Data = Data, Desc = Desc>,
-    >(
+    pub(crate) fn apply_to_session<T: collomatique_state::traits::Manager<Data = Data>>(
         &self,
         session: &mut CascadeSession<T>,
     ) -> Result<Option<collomatique_state_colloscopes::TeacherId>, TeachersUpdateError> {
         match self {
             Self::AddNewTeacher(teacher) => {
                 let result = session
-                    .apply(
-                        collomatique_state_colloscopes::Op::Teacher(
-                            collomatique_state_colloscopes::TeacherOp::Add(teacher.clone()),
-                        ),
-                        self.get_desc(),
-                    )
+                    .apply(collomatique_state_colloscopes::Op::Teacher(
+                        collomatique_state_colloscopes::TeacherOp::Add(teacher.clone()),
+                    ))
                     .map_err(|e| {
                         use collomatique_state_colloscopes::{
                             Convergence, Error, FixableInvariant, Reference, SubjectRefSite,
@@ -121,15 +116,12 @@ impl TeachersUpdateOp {
             }
             Self::UpdateTeacher(teacher_id, teacher) => {
                 let result = session
-                    .apply(
-                        collomatique_state_colloscopes::Op::Teacher(
-                            collomatique_state_colloscopes::TeacherOp::Update(
-                                *teacher_id,
-                                teacher.clone(),
-                            ),
+                    .apply(collomatique_state_colloscopes::Op::Teacher(
+                        collomatique_state_colloscopes::TeacherOp::Update(
+                            *teacher_id,
+                            teacher.clone(),
                         ),
-                        self.get_desc(),
-                    )
+                    ))
                     .map_err(|e| {
                         use collomatique_state_colloscopes::{
                             Convergence, Error, FixableInvariant, InvalidOp, PrecheckError,
@@ -196,12 +188,9 @@ impl TeachersUpdateOp {
             }
             Self::DeleteTeacher(teacher_id) => {
                 let result = session
-                    .apply(
-                        collomatique_state_colloscopes::Op::Teacher(
-                            collomatique_state_colloscopes::TeacherOp::Remove(*teacher_id),
-                        ),
-                        self.get_desc(),
-                    )
+                    .apply(collomatique_state_colloscopes::Op::Teacher(
+                        collomatique_state_colloscopes::TeacherOp::Remove(*teacher_id),
+                    ))
                     .map_err(|e| {
                         use collomatique_state_colloscopes::{
                             Error, InvalidOp, PrecheckError, TeacherPrecheckError,
@@ -232,15 +221,12 @@ impl TeachersUpdateOp {
         }
     }
 
-    pub fn get_desc(&self) -> (OpCategory, String) {
-        (
-            OpCategory::Teachers,
-            match self {
-                TeachersUpdateOp::AddNewTeacher(_desc) => "Ajouter un colleur".into(),
-                TeachersUpdateOp::UpdateTeacher(_id, _desc) => "Modifier un colleur".into(),
-                TeachersUpdateOp::DeleteTeacher(_id) => "Supprimer un colleur".into(),
-            },
-        )
+    pub fn get_desc(&self) -> String {
+        match self {
+            TeachersUpdateOp::AddNewTeacher(_desc) => "Ajouter un colleur".into(),
+            TeachersUpdateOp::UpdateTeacher(_id, _desc) => "Modifier un colleur".into(),
+            TeachersUpdateOp::DeleteTeacher(_id) => "Supprimer un colleur".into(),
+        }
     }
 }
 
@@ -381,11 +367,11 @@ mod tests {
     /// Replays `ops` on a clone of `base`: the document a fixture expects,
     /// written as the elementary ops it expects the cascade to have landed —
     /// each of them valid in that order, exactly as the cascade lands them.
-    fn expected_document(base: &AppState<Data, Desc>, ops: Vec<Op>) -> AppState<Data, Desc> {
+    fn expected_document(base: &AppState<Data, String>, ops: Vec<Op>) -> AppState<Data, String> {
         let mut expected = base.clone();
         for op in ops {
             expected
-                .apply(op, (OpCategory::Teachers, "Expected".into()))
+                .apply(op, "Expected".into())
                 .expect("each expected op lands in the order the cascade landed it");
         }
 
@@ -535,7 +521,7 @@ mod tests {
         );
 
         assert_eq!(session.get_data(), base.get_data());
-        let (_state, warnings) = session.commit((OpCategory::Teachers, "Rien".into()));
+        let (_state, warnings) = session.commit("Rien".into());
         assert!(warnings.is_empty(), "nothing was applied: {warnings:?}");
     }
 

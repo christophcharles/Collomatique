@@ -41,21 +41,16 @@ pub enum DeleteStudentError {
 }
 
 impl StudentsUpdateOp {
-    pub(crate) fn apply_to_session<
-        T: collomatique_state::traits::Manager<Data = Data, Desc = Desc>,
-    >(
+    pub(crate) fn apply_to_session<T: collomatique_state::traits::Manager<Data = Data>>(
         &self,
         session: &mut CascadeSession<T>,
     ) -> Result<Option<collomatique_state_colloscopes::StudentId>, StudentsUpdateError> {
         match self {
             Self::AddNewStudent(student) => {
                 let result = session
-                    .apply(
-                        collomatique_state_colloscopes::Op::Student(
-                            collomatique_state_colloscopes::StudentOp::Add(student.clone()),
-                        ),
-                        self.get_desc(),
-                    )
+                    .apply(collomatique_state_colloscopes::Op::Student(
+                        collomatique_state_colloscopes::StudentOp::Add(student.clone()),
+                    ))
                     .map_err(|e| {
                         use collomatique_state_colloscopes::{
                             Error, FixableInvariant, PeriodRefSite, Reference,
@@ -90,15 +85,12 @@ impl StudentsUpdateOp {
             }
             Self::UpdateStudent(student_id, student) => {
                 let result = session
-                    .apply(
-                        collomatique_state_colloscopes::Op::Student(
-                            collomatique_state_colloscopes::StudentOp::Update(
-                                *student_id,
-                                student.clone(),
-                            ),
+                    .apply(collomatique_state_colloscopes::Op::Student(
+                        collomatique_state_colloscopes::StudentOp::Update(
+                            *student_id,
+                            student.clone(),
                         ),
-                        self.get_desc(),
-                    )
+                    ))
                     .map_err(|e| {
                         use collomatique_state_colloscopes::{
                             Error, FixableInvariant, InvalidOp, PeriodRefSite, PrecheckError,
@@ -147,12 +139,9 @@ impl StudentsUpdateOp {
             }
             Self::DeleteStudent(student_id) => {
                 let result = session
-                    .apply(
-                        collomatique_state_colloscopes::Op::Student(
-                            collomatique_state_colloscopes::StudentOp::Remove(*student_id),
-                        ),
-                        self.get_desc(),
-                    )
+                    .apply(collomatique_state_colloscopes::Op::Student(
+                        collomatique_state_colloscopes::StudentOp::Remove(*student_id),
+                    ))
                     .map_err(|e| {
                         use collomatique_state_colloscopes::{
                             Error, InvalidOp, PrecheckError, StudentPrecheckError,
@@ -183,15 +172,12 @@ impl StudentsUpdateOp {
         }
     }
 
-    pub fn get_desc(&self) -> (OpCategory, String) {
-        (
-            OpCategory::Students,
-            match self {
-                StudentsUpdateOp::AddNewStudent(_desc) => "Ajouter un élève".into(),
-                StudentsUpdateOp::UpdateStudent(_id, _desc) => "Modifier un élève".into(),
-                StudentsUpdateOp::DeleteStudent(_id) => "Supprimer un élève".into(),
-            },
-        )
+    pub fn get_desc(&self) -> String {
+        match self {
+            StudentsUpdateOp::AddNewStudent(_desc) => "Ajouter un élève".into(),
+            StudentsUpdateOp::UpdateStudent(_id, _desc) => "Modifier un élève".into(),
+            StudentsUpdateOp::DeleteStudent(_id) => "Supprimer un élève".into(),
+        }
     }
 }
 
@@ -351,11 +337,11 @@ mod tests {
     /// Replays `ops` on a clone of `base`: the document a fixture expects,
     /// written as the elementary ops it expects the cascade to have landed —
     /// each of them valid in that order, exactly as the cascade lands them.
-    fn expected_document(base: &AppState<Data, Desc>, ops: Vec<Op>) -> AppState<Data, Desc> {
+    fn expected_document(base: &AppState<Data, String>, ops: Vec<Op>) -> AppState<Data, String> {
         let mut expected = base.clone();
         for op in ops {
             expected
-                .apply(op, (OpCategory::Students, "Expected".into()))
+                .apply(op, "Expected".into())
                 .expect("each expected op lands in the order the cascade landed it");
         }
 
@@ -365,9 +351,9 @@ mod tests {
     /// Runs one op alone on `base` and hands back what the document became and
     /// what the cascade had to repair on the way.
     fn apply_alone(
-        base: &AppState<Data, Desc>,
+        base: &AppState<Data, String>,
         op: &StudentsUpdateOp,
-    ) -> (AppState<Data, Desc>, Vec<CascadeWarning>) {
+    ) -> (AppState<Data, String>, Vec<CascadeWarning>) {
         let mut session = CascadeSession::new(base.clone());
         op.apply_to_session(&mut session)
             .unwrap_or_else(|e| panic!("{op:?} should land, got {e:?}"));
@@ -608,7 +594,7 @@ mod tests {
         );
 
         assert_eq!(session.get_data(), base.get_data());
-        let (_state, warnings) = session.commit((OpCategory::Students, "Rien".into()));
+        let (_state, warnings) = session.commit("Rien".into());
         assert!(warnings.is_empty(), "nothing was applied: {warnings:?}");
     }
 
@@ -650,14 +636,14 @@ mod tests {
 
     // ---- The tiny document of the exclusion/colloscope fixture.
 
-    fn add_student(base: &mut AppState<Data, Desc>, surname: &str, firstname: &str) -> StudentId {
+    fn add_student(base: &mut AppState<Data, String>, surname: &str, firstname: &str) -> StudentId {
         match base.apply(
             Op::Student(StudentOp::Add(new_student(
                 surname,
                 firstname,
                 BTreeSet::new(),
             ))),
-            (OpCategory::Students, "Préparation".into()),
+            "Préparation".into(),
         ) {
             Ok(Some(NewId::StudentId(id))) => id,
             other => panic!("adding a student should hand back its id, got {other:?}"),
@@ -676,10 +662,10 @@ mod tests {
         })
     }
 
-    fn add_group_list(base: &mut AppState<Data, Desc>, name: &str) -> GroupListId {
+    fn add_group_list(base: &mut AppState<Data, String>, name: &str) -> GroupListId {
         match base.apply(
             Op::GroupList(GroupListOp::Add(make_group_list(name))),
-            (OpCategory::GroupLists, "Préparation".into()),
+            "Préparation".into(),
         ) {
             Ok(Some(NewId::GroupListId(id))) => id,
             other => panic!("adding a group list should hand back its id, got {other:?}"),
@@ -687,13 +673,13 @@ mod tests {
     }
 
     fn set_placements(
-        base: &mut AppState<Data, Desc>,
+        base: &mut AppState<Data, String>,
         group_list: GroupListId,
         placements: BTreeMap<StudentId, u32>,
     ) {
         base.apply(
             Op::Colloscope(ColloscopeOp::SetGroupList(group_list, placements)),
-            (OpCategory::Colloscope, "Préparation".into()),
+            "Préparation".into(),
         )
         .expect("placing live students in a live automatic list breaks nothing");
     }
