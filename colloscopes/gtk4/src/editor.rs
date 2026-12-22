@@ -2171,9 +2171,11 @@ impl Component for EditorPanel {
                     text: format!("Export en cours de {}...", path.to_string_lossy()),
                     timeout: None,
                 });
-                let inner_data = self.data.get_data().get_inner_data().clone();
+                let inner_data = self.data.get_data().get_inner_data();
+                let params = inner_data.params.clone();
+                let colloscope = inner_data.colloscope.clone();
                 sender.spawn_oneshot_command(move || {
-                    match export::export_to_xlsx(&inner_data, &path, &xlsx_config) {
+                    match export::export_to_xlsx(&params, &colloscope, &path, &xlsx_config) {
                         Ok(()) => EditorCommandOutput::ExportXlsxSuccessful(path),
                         Err(e) => EditorCommandOutput::ExportXlsxFailed(path, e.to_string()),
                     }

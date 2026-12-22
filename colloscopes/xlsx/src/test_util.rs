@@ -129,7 +129,8 @@ impl ParsedSheet {
 }
 
 pub fn build_and_parse(data: &InnerData, config: &crate::Config) -> ParsedWorkbook {
-    let mut wb = crate::build_workbook(data, config).expect("build_workbook should succeed");
+    let mut wb = crate::build_workbook(&data.params, &data.colloscope, config)
+        .expect("build_workbook should succeed");
     let bytes = wb.save_to_buffer().expect("save_to_buffer should succeed");
     parse_xlsx_bytes(&bytes)
 }

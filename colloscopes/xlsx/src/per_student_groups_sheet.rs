@@ -2,7 +2,8 @@ use std::collections::HashMap;
 
 use rust_xlsxwriter::{Url, Worksheet};
 
-use collomatique_state_colloscopes::InnerData;
+use collomatique_state_colloscopes::colloscope_params::Parameters;
+use collomatique_state_colloscopes::colloscopes::Colloscope;
 use collomatique_state_colloscopes::group_lists::GroupListFilling;
 use collomatique_state_colloscopes::ids::{GroupListId, StudentId};
 
@@ -17,10 +18,10 @@ type GroupListsAndMembers = (
 
 /// Membership of the solver-assigned ("automatic") groups, from the colloscope.
 fn automatic_student_groups(
-    data: &InnerData,
+    colloscope: &Colloscope,
     student_groups: &mut HashMap<(GroupListId, StudentId), i64>,
 ) {
-    for (gl_id, placements) in data.colloscope.group_lists_iter() {
+    for (gl_id, placements) in colloscope.group_lists_iter() {
         for (student_id, group_number) in placements {
             student_groups.insert((gl_id, *student_id), *group_number as i64);
         }
@@ -29,10 +30,10 @@ fn automatic_student_groups(
 
 /// Membership of the prefilled groups, from the parameters (group index = position in the list).
 fn prefilled_student_groups(
-    data: &InnerData,
+    params: &Parameters,
     student_groups: &mut HashMap<(GroupListId, StudentId), i64>,
 ) {
-    for (gl_id, group_list) in data.params.group_lists.group_list_map.iter() {
+    for (gl_id, group_list) in params.group_lists.group_list_map.iter() {
         if let GroupListFilling::Prefilled { groups } = group_list.filling() {
             for (group_index, group) in groups.iter().enumerate() {
                 for student_id in &group.students {
@@ -43,23 +44,21 @@ fn prefilled_student_groups(
     }
 }
 
-fn query_all(data: &InnerData) -> GroupListsAndMembers {
-    let group_lists = crate::non_empty_group_lists_by_name(data);
+fn query_all(params: &Parameters, colloscope: &Colloscope) -> GroupListsAndMembers {
+    let group_lists = crate::non_empty_group_lists_by_name(params, colloscope);
 
     let mut student_groups = HashMap::new();
-    automatic_student_groups(data, &mut student_groups);
-    prefilled_student_groups(data, &mut student_groups);
+    automatic_student_groups(colloscope, &mut student_groups);
+    prefilled_student_groups(params, &mut student_groups);
 
     (group_lists, student_groups)
 }
 
-fn query_automatic(data: &InnerData) -> GroupListsAndMembers {
-    let mut group_lists: Vec<(GroupListId, String)> = data
-        .colloscope
+fn query_automatic(params: &Parameters, colloscope: &Colloscope) -> GroupListsAndMembers {
+    let mut group_lists: Vec<(GroupListId, String)> = colloscope
         .group_lists_iter()
         .map(|(gl_id, _placements)| {
-            let name = data
-                .params
+            let name = params
                 .group_lists
                 .group_list_map
                 .get(&gl_id)
@@ -71,14 +70,13 @@ fn query_automatic(data: &InnerData) -> GroupListsAndMembers {
     group_lists.sort_by(|a, b| a.1.cmp(&b.1));
 
     let mut student_groups = HashMap::new();
-    automatic_student_groups(data, &mut student_groups);
+    automatic_student_groups(colloscope, &mut student_groups);
 
     (group_lists, student_groups)
 }
 
-fn query_prefilled(data: &InnerData) -> GroupListsAndMembers {
-    let mut group_lists: Vec<(GroupListId, String)> = data
-        .params
+fn query_prefilled(params: &Parameters) -> GroupListsAndMembers {
+    let mut group_lists: Vec<(GroupListId, String)> = params
         .group_lists
         .group_list_map
         .iter()
@@ -88,14 +86,14 @@ fn query_prefilled(data: &InnerData) -> GroupListsAndMembers {
     group_lists.sort_by(|a, b| a.1.cmp(&b.1));
 
     let mut student_groups = HashMap::new();
-    prefilled_student_groups(data, &mut student_groups);
+    prefilled_student_groups(params, &mut student_groups);
 
     (group_lists, student_groups)
 }
 
 fn build_internal(
     worksheet: &mut Worksheet,
-    data: &InnerData,
+    params: &Parameters,
     global: &crate::GlobalConfig,
     show_emails: bool,
     show_tel: bool,
@@ -152,8 +150,7 @@ fn build_internal(
     }
 
     // Students sorted by name
-    let mut students: Vec<_> = data
-        .params
+    let mut students: Vec<_> = params
         .students
         .student_map
         .iter()
@@ -170,8 +167,7 @@ fn build_internal(
     });
 
     // Group names: group_list_id -> Vec<String>
-    let group_names_map: HashMap<GroupListId, Vec<String>> = data
-        .params
+    let group_names_map: HashMap<GroupListId, Vec<String>> = params
         .group_lists
         .group_list_map
         .iter()
@@ -281,15 +277,16 @@ fn build_internal(
 
 pub fn build_all(
     worksheet: &mut Worksheet,
-    data: &InnerData,
+    params: &Parameters,
+    colloscope: &Colloscope,
     global: &crate::GlobalConfig,
     show_emails: bool,
     show_tel: bool,
 ) -> Result<usize, Error> {
-    let (group_lists, student_groups) = query_all(data);
+    let (group_lists, student_groups) = query_all(params, colloscope);
     build_internal(
         worksheet,
-        data,
+        params,
         global,
         show_emails,
         show_tel,
@@ -300,15 +297,16 @@ pub fn build_all(
 
 pub fn build_automatic(
     worksheet: &mut Worksheet,
-    data: &InnerData,
+    params: &Parameters,
+    colloscope: &Colloscope,
     global: &crate::GlobalConfig,
     show_emails: bool,
     show_tel: bool,
 ) -> Result<usize, Error> {
-    let (group_lists, student_groups) = query_automatic(data);
+    let (group_lists, student_groups) = query_automatic(params, colloscope);
     build_internal(
         worksheet,
-        data,
+        params,
         global,
         show_emails,
         show_tel,
@@ -319,15 +317,15 @@ pub fn build_automatic(
 
 pub fn build_prefilled(
     worksheet: &mut Worksheet,
-    data: &InnerData,
+    params: &Parameters,
     global: &crate::GlobalConfig,
     show_emails: bool,
     show_tel: bool,
 ) -> Result<usize, Error> {
-    let (group_lists, student_groups) = query_prefilled(data);
+    let (group_lists, student_groups) = query_prefilled(params);
     build_internal(
         worksheet,
-        data,
+        params,
         global,
         show_emails,
         show_tel,

@@ -2,8 +2,10 @@ use std::collections::{BTreeMap, HashMap, HashSet};
 
 use rust_xlsxwriter::{Url, Worksheet};
 
+use collomatique_state_colloscopes::colloscope_params::Parameters;
+use collomatique_state_colloscopes::colloscopes::Colloscope;
+use collomatique_state_colloscopes::display_config::TextOrientation as StateTextOrientation;
 use collomatique_state_colloscopes::ids::{GroupListId, PeriodId};
-use collomatique_state_colloscopes::{InnerData, TextOrientation};
 
 use crate::Error;
 use crate::format_slot_time;
@@ -75,12 +77,12 @@ struct PeriodLayout {
 
 pub fn build(
     worksheet: &mut Worksheet,
-    data: &InnerData,
+    params: &Parameters,
+    colloscope: &Colloscope,
     global: &crate::GlobalConfig,
-    colloscope: &crate::ColloscopeConfig,
+    colloscope_config: &crate::ColloscopeConfig,
 ) -> Result<(), Error> {
-    let params = &data.params;
-    let cols = FixedColumns::from_config(colloscope);
+    let cols = FixedColumns::from_config(colloscope_config);
 
     let bg = global.background_color.to_xlsx();
     let stripe = global
@@ -117,7 +119,7 @@ pub fn build(
     let first_week: Option<chrono::NaiveDate> =
         params.periods.first_week.as_ref().map(|w| *w.monday());
 
-    let show_week_dates = colloscope.display_week_dates && first_week.is_some();
+    let show_week_dates = colloscope_config.display_week_dates && first_week.is_some();
 
     // Weeks with no interrogations, annotations, and explicit per-week colors
     let mut no_interrog_weeks: HashSet<(PeriodId, usize)> = HashSet::new();
@@ -137,17 +139,17 @@ pub fn build(
             if let Some(annotation) = &week.annotation {
                 annotations.insert((period_id, week_index), annotation.to_string());
             }
-            if let Some(color) = data.display_config.forced_week_color(*week_id) {
-                week_forced_colors.insert(
-                    (period_id, week_index),
-                    crate::Color::from(&color).to_xlsx(),
-                );
+            if let Some(color) = colloscope_config.week_colors.get(week_id) {
+                week_forced_colors.insert((period_id, week_index), color.to_xlsx());
             }
         }
     }
 
-    let no_interrog_bg = colloscope.no_interrogation_color.to_xlsx();
-    let annotation_bg = colloscope.annotation_color.as_ref().map(|c| c.to_xlsx());
+    let no_interrog_bg = colloscope_config.no_interrogation_color.to_xlsx();
+    let annotation_bg = colloscope_config
+        .annotation_color
+        .as_ref()
+        .map(|c| c.to_xlsx());
 
     let week_bg = |period_id: PeriodId,
                    week_index: usize,
@@ -166,7 +168,7 @@ pub fn build(
     let mut next_row: u32 = 0;
 
     // -- Optional period labels row --
-    if colloscope.display_periods {
+    if colloscope_config.display_periods {
         for pl in &period_layout {
             let label = crate::generate_period_title(
                 &first_week,
@@ -216,16 +218,19 @@ pub fn build(
     worksheet.write_with_format(header_row, cols.subject_col, "Matière", &header_fmt)?;
     worksheet.write_with_format(header_row, cols.teacher_col, "Colleur", &header_fmt)?;
     if let Some(email_col) = cols.email_col {
-        let name = colloscope.teacher_email.as_deref().unwrap_or("Email");
+        let name = colloscope_config
+            .teacher_email
+            .as_deref()
+            .unwrap_or("Email");
         worksheet.write_with_format(header_row, email_col, name, &header_fmt)?;
     }
     if let Some(tel_col) = cols.tel_col {
-        let name = colloscope.teacher_tel.as_deref().unwrap_or("Tél");
+        let name = colloscope_config.teacher_tel.as_deref().unwrap_or("Tél");
         worksheet.write_with_format(header_row, tel_col, name, &header_fmt)?;
     }
     worksheet.write_with_format(header_row, cols.slot_col, "Créneau", &header_fmt)?;
     if let Some(extra_info_col) = cols.extra_info_col {
-        let name = colloscope
+        let name = colloscope_config
             .extra_info_column_name
             .as_deref()
             .unwrap_or("Info");
@@ -252,12 +257,12 @@ pub fn build(
         .collect();
 
     // Precompute incompatibility violations once if violation highlighting is enabled
-    let violations = if colloscope.incompat_violation_color.is_some() {
-        data.all_incompat_violations()
+    let violations = if colloscope_config.incompat_violation_color.is_some() {
+        colloscope.all_incompat_violations(params)
     } else {
         BTreeMap::new()
     };
-    let violation_bg = colloscope
+    let violation_bg = colloscope_config
         .incompat_violation_color
         .as_ref()
         .map(|c| c.to_xlsx());
@@ -325,10 +330,12 @@ pub fn build(
 
             let (top_b, bot_b) = vertical_borders(slot_idx, slot_count);
             let row_bg = if stripe_index % 2 == 0 { stripe } else { bg };
-            let vertical = data
-                .display_config
-                .resolved_slot_orientation(*slot_id, subject)
-                == TextOrientation::Vertical;
+            let resolved_orientation = colloscope_config
+                .slot_orientations
+                .get(slot_id)
+                .copied()
+                .unwrap_or_else(|| StateTextOrientation::default_for_subject(subject).into());
+            let vertical = resolved_orientation == crate::TextOrientation::Vertical;
 
             let slot_time = format_slot_time(day, start_time);
 
@@ -374,7 +381,7 @@ pub fn build(
                     // Sparse colloscope surface: translate the positional week
                     // to its id and read the (slot, week) row (absent = empty).
                     let cell_text = week_id
-                        .and_then(|wid| data.colloscope.interrogation(*slot_id, wid))
+                        .and_then(|wid| colloscope.interrogation(*slot_id, wid))
                         .map(|assigned_groups| {
                             assigned_groups
                                 .iter()
@@ -422,7 +429,7 @@ pub fn build(
     }
 
     // Annotation row
-    if colloscope.display_annotations && !annotations.is_empty() {
+    if colloscope_config.display_annotations && !annotations.is_empty() {
         for pl in &period_layout {
             for w in 0..pl.num_weeks {
                 if let Some(text) = annotations.get(&(pl.period_id, w)) {
@@ -495,7 +502,7 @@ fn format_teacher_name(surname: &str, firstname: &str, format: crate::TeacherNam
 }
 
 /// Resolves the background color of a week column with strict priority:
-/// 1. Explicit per-week color (`DisplayConfig::week_colors`)
+/// 1. Explicit per-week color (`ColloscopeConfig::week_colors`)
 /// 2. Week with no interrogations
 /// 3. Annotated week (when annotation color is enabled)
 /// 4. Default background (base or stripe)
@@ -932,6 +939,20 @@ mod tests {
         assert_eq!(ws2.fill_rgb("G3"), Some("FFDCDCE6"));
         assert_eq!(ws2.fill_rgb("H3"), Some("FF8C8C8C"));
         assert_eq!(ws2.fill_rgb("I3"), Some("FF336699"));
+
+        // Overriding config.colloscope.week_colors ignores the document's DisplayConfig
+        let mut cfg_custom = only_colloscope_config(&data);
+        let cc = cfg_custom.colloscope.as_mut().unwrap();
+        cc.week_colors.clear();
+        cc.week_colors
+            .insert(w1, crate::Color::new(0x12, 0x34, 0x56));
+        let wb3 = build_and_parse(data.get_inner_data(), &cfg_custom);
+        let ws3 = wb3.sheet("Colloscope");
+        assert_eq!(ws3.fill_rgb("F2"), Some("FF123456"));
+        assert_eq!(ws3.fill_rgb("F3"), Some("FF123456"));
+        // w4 no longer has a forced color -> falls back to no_interrogation_color (8C8C8C)
+        assert_eq!(ws3.fill_rgb("I2"), Some("FF8C8C8C"));
+        assert_eq!(ws3.fill_rgb("I3"), Some("FF8C8C8C"));
     }
 
     #[test]
@@ -1156,6 +1177,19 @@ mod tests {
         assert_eq!(ws.text_rotation("F4"), Some(90));
         assert_eq!(ws.text_rotation("F6"), Some(90));
         assert_eq!(ws.text_rotation("F7"), None);
+
+        // Overriding config.colloscope.slot_orientations ignores the document's DisplayConfig
+        let mut custom_cfg = only_colloscope_config(&data);
+        let cc = custom_cfg.colloscope.as_mut().unwrap();
+        cc.slot_orientations.clear();
+        cc.slot_orientations
+            .insert(sl_single_default, crate::TextOrientation::Vertical);
+        let wb_custom = build_and_parse(data.get_inner_data(), &custom_cfg);
+        let ws_custom = wb_custom.sheet("Colloscope");
+        assert_eq!(ws_custom.text_rotation("F3"), Some(90));
+        assert_eq!(ws_custom.text_rotation("F4"), None);
+        assert_eq!(ws_custom.text_rotation("F6"), Some(90));
+        assert_eq!(ws_custom.text_rotation("F7"), Some(90));
     }
 
     #[test]

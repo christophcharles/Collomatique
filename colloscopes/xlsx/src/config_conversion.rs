@@ -4,9 +4,11 @@
 //! The two sides stay separate on purpose. `display_config::DisplayConfig` and
 //! `export_config::ExportConfig` keep their `*_enabled` flags beside the values
 //! they gate, so the interface can remember what was chosen before a section
-//! was switched off. `Config` is the resolved form with `Option<T>`, so a sheet
-//! builder cannot read a disabled value by accident. This module is the step
-//! that resolves them into one another.
+//! was switched off. `Config` is the resolved, self-contained form (including
+//! per-week colors and per-slot orientations) that [`crate::write_xlsx`]
+//! consumes exclusively — sheet builders never see `DisplayConfig` or
+//! `ExportConfig` directly, preventing dual sources of truth and letting
+//! callers tweak a `Config` for a single export without altering the document.
 
 use collomatique_state_colloscopes::{display_config, export_config};
 
@@ -17,6 +19,15 @@ fn optional<T>(enabled: bool, val: T) -> Option<T> {
 impl From<&display_config::Color> for crate::Color {
     fn from(c: &display_config::Color) -> Self {
         crate::Color::new(c.red, c.green, c.blue)
+    }
+}
+
+impl From<display_config::TextOrientation> for crate::TextOrientation {
+    fn from(o: display_config::TextOrientation) -> Self {
+        match o {
+            display_config::TextOrientation::Horizontal => crate::TextOrientation::Horizontal,
+            display_config::TextOrientation::Vertical => crate::TextOrientation::Vertical,
+        }
     }
 }
 
@@ -110,6 +121,16 @@ impl From<(&display_config::DisplayConfig, &export_config::ExportConfig)> for cr
                         palette.incompat_violation_color_enabled,
                         (&palette.incompat_violation_color).into(),
                     ),
+                    week_colors: dc
+                        .week_colors
+                        .iter()
+                        .map(|(week_id, color)| (week_id, color.into()))
+                        .collect(),
+                    slot_orientations: dc
+                        .slot_orientations
+                        .iter()
+                        .map(|(slot_id, &orientation)| (slot_id, orientation.into()))
+                        .collect(),
                 })
             } else {
                 None
@@ -360,5 +381,69 @@ mod tests {
         assert!(config_toggled.automatic_groups.is_some());
         assert!(config_toggled.prefilled_groups.is_some());
         assert!(config_toggled.per_group_list.is_none());
+    }
+
+    #[test]
+    fn week_colors_and_slot_orientations_are_forwarded() {
+        use collomatique_state_colloscopes::ids::{Id, SlotId, WeekId};
+
+        let w1 = unsafe { WeekId::new(1) };
+        let w2 = unsafe { WeekId::new(2) };
+        let sl1 = unsafe { SlotId::new(10) };
+        let sl2 = unsafe { SlotId::new(20) };
+
+        let dc = display_config::DisplayConfig {
+            week_colors: [
+                (
+                    w1,
+                    display_config::Color {
+                        red: 11,
+                        green: 22,
+                        blue: 33,
+                    },
+                ),
+                (
+                    w2,
+                    display_config::Color {
+                        red: 44,
+                        green: 55,
+                        blue: 66,
+                    },
+                ),
+            ]
+            .into_iter()
+            .collect(),
+            slot_orientations: [
+                (sl1, display_config::TextOrientation::Vertical),
+                (sl2, display_config::TextOrientation::Horizontal),
+            ]
+            .into_iter()
+            .collect(),
+            ..Default::default()
+        };
+
+        let ec = export_config::ExportConfig::default();
+        let config = crate::Config::from((&dc, &ec));
+        let cc = config.colloscope.expect("colloscope enabled");
+
+        assert_eq!(cc.week_colors.len(), 2);
+        assert_eq!(
+            cc.week_colors.get(&w1),
+            Some(&crate::Color::new(11, 22, 33))
+        );
+        assert_eq!(
+            cc.week_colors.get(&w2),
+            Some(&crate::Color::new(44, 55, 66))
+        );
+
+        assert_eq!(cc.slot_orientations.len(), 2);
+        assert_eq!(
+            cc.slot_orientations.get(&sl1),
+            Some(&crate::TextOrientation::Vertical)
+        );
+        assert_eq!(
+            cc.slot_orientations.get(&sl2),
+            Some(&crate::TextOrientation::Horizontal)
+        );
     }
 }

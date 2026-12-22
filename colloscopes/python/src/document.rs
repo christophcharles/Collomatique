@@ -1158,27 +1158,26 @@ impl Document {
         // Copied out of the borrow: the write below runs with the GIL released,
         // and it must not hold the document while another thread could be
         // handed it.
-        let (inner, raw_export) = {
+        let (params, colloscope, xlsx_config) = {
             let doc = slf.borrow(py);
-            let mut inner = doc.data().get_inner_data().clone();
-            if let Some(contents) = given_display {
-                inner.display_config =
-                    collomatique_state_colloscopes::display_config::DisplayConfig {
-                        palette: contents.palette,
-                        week_colors: contents.week_colors.into_iter().collect(),
-                        slot_orientations: contents.slot_orientations.into_iter().collect(),
-                    };
-            }
-            let raw_export = given_export.unwrap_or_else(|| inner.export_config.clone());
-            (inner, raw_export)
+            let inner = doc.data().get_inner_data();
+            let raw_display = given_display.map(|contents| {
+                collomatique_state_colloscopes::display_config::DisplayConfig {
+                    palette: contents.palette,
+                    week_colors: contents.week_colors.into_iter().collect(),
+                    slot_orientations: contents.slot_orientations.into_iter().collect(),
+                }
+            });
+            let display_cfg = raw_display.as_ref().unwrap_or(&inner.display_config);
+            let export_cfg = given_export.as_ref().unwrap_or(&inner.export_config);
+            let xlsx_config = collomatique_xlsx::Config::from((display_cfg, export_cfg));
+            (inner.params.clone(), inner.colloscope.clone(), xlsx_config)
         };
-
-        let xlsx_config = collomatique_xlsx::Config::from((&inner.display_config, &raw_export));
 
         // Released for the duration: building a workbook out of a whole
         // colloscope and writing it is long enough to be worth not blocking
         // the interpreter over (`host.rs`, `dialogs.rs`).
-        py.detach(|| collomatique_xlsx::write_xlsx(&inner, &path, &xlsx_config))
+        py.detach(|| collomatique_xlsx::write_xlsx(&params, &colloscope, &path, &xlsx_config))
             .map_err(|e| ExportError::new_err(format!("{}: {e}", path.display())))
     }
 

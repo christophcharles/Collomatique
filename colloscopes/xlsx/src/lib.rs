@@ -1,3 +1,11 @@
+//! XLSX workbook generator for Collomatique.
+//!
+//! By design, [`write_xlsx`] takes only `&Parameters`, `&Colloscope`, and a
+//! self-contained [`Config`] — never `&InnerData`. Every presentation and
+//! export setting (palette, per-week colors, per-slot orientations, sheet
+//! options) must flow through [`Config`], so there is a single source of truth
+//! and callers can customize a one-off export without mutating the document.
+
 mod colloscope_sheet;
 mod config_conversion;
 mod formats;
@@ -6,10 +14,13 @@ mod per_student_groups_sheet;
 #[cfg(test)]
 mod test_util;
 
+use std::collections::BTreeMap;
 use std::path::Path;
 
-use collomatique_state_colloscopes::InnerData;
+use collomatique_state_colloscopes::colloscope_params::Parameters;
+use collomatique_state_colloscopes::colloscopes::Colloscope;
 use collomatique_state_colloscopes::group_lists::GroupList;
+use collomatique_state_colloscopes::ids::{SlotId, WeekId};
 use rust_xlsxwriter::{Workbook, XlsxError};
 
 /// rust_xlsxwriter paper-size index for A4 (210 × 297 mm)
@@ -22,6 +33,12 @@ const AUTO_LANDSCAPE_GROUP_LIST_THRESHOLD: usize = 4;
 pub enum PageOrientation {
     Portrait,
     Landscape,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TextOrientation {
+    Horizontal,
+    Vertical,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -101,6 +118,8 @@ pub struct ColloscopeConfig {
     pub no_interrogation_color: Color,
     pub annotation_color: Option<Color>,
     pub incompat_violation_color: Option<Color>,
+    pub week_colors: BTreeMap<WeekId, Color>,
+    pub slot_orientations: BTreeMap<SlotId, TextOrientation>,
 }
 
 #[derive(Debug)]
@@ -166,7 +185,11 @@ pub(crate) fn cmp_student_names(
     }
 }
 
-pub(crate) fn build_workbook(data: &InnerData, config: &Config) -> Result<Workbook, Error> {
+pub(crate) fn build_workbook(
+    params: &Parameters,
+    colloscope: &Colloscope,
+    config: &Config,
+) -> Result<Workbook, Error> {
     let mut workbook = Workbook::new();
 
     if let Some(colloscope_config) = &config.colloscope {
@@ -174,7 +197,13 @@ pub(crate) fn build_workbook(data: &InnerData, config: &Config) -> Result<Workbo
         if let Some(safe_name) = sanitize_sheet_name(&colloscope_config.sheet_name) {
             colloscope_ws.set_name(&safe_name)?;
         }
-        colloscope_sheet::build(colloscope_ws, data, &config.global, colloscope_config)?;
+        colloscope_sheet::build(
+            colloscope_ws,
+            params,
+            colloscope,
+            &config.global,
+            colloscope_config,
+        )?;
         colloscope_ws.set_paper_size(PAPER_SIZE_A4);
         colloscope_ws.set_print_center_horizontally(true);
         colloscope_ws.set_print_center_vertically(true);
@@ -189,7 +218,8 @@ pub(crate) fn build_workbook(data: &InnerData, config: &Config) -> Result<Workbo
         }
         let gl_count = per_student_groups_sheet::build_all(
             all_groups_ws,
-            data,
+            params,
+            colloscope,
             &config.global,
             all_groups_config.show_emails,
             all_groups_config.show_tel,
@@ -209,8 +239,7 @@ pub(crate) fn build_workbook(data: &InnerData, config: &Config) -> Result<Workbo
     }
 
     if let Some(automatic_groups_config) = &config.automatic_groups {
-        let has_automatic_groups = data
-            .params
+        let has_automatic_groups = params
             .group_lists
             .group_list_map
             .values()
@@ -223,7 +252,8 @@ pub(crate) fn build_workbook(data: &InnerData, config: &Config) -> Result<Workbo
             }
             let gl_count = per_student_groups_sheet::build_automatic(
                 groups_ws,
-                data,
+                params,
+                colloscope,
                 &config.global,
                 automatic_groups_config.show_emails,
                 automatic_groups_config.show_tel,
@@ -244,8 +274,7 @@ pub(crate) fn build_workbook(data: &InnerData, config: &Config) -> Result<Workbo
     }
 
     if let Some(prefilled_groups_config) = &config.prefilled_groups {
-        let has_prefilled_groups = data
-            .params
+        let has_prefilled_groups = params
             .group_lists
             .group_list_map
             .values()
@@ -258,7 +287,7 @@ pub(crate) fn build_workbook(data: &InnerData, config: &Config) -> Result<Workbo
             }
             let gl_count = per_student_groups_sheet::build_prefilled(
                 prefilled_ws,
-                data,
+                params,
                 &config.global,
                 prefilled_groups_config.show_emails,
                 prefilled_groups_config.show_tel,
@@ -279,7 +308,7 @@ pub(crate) fn build_workbook(data: &InnerData, config: &Config) -> Result<Workbo
     }
 
     if let Some(per_group_list_config) = &config.per_group_list {
-        let group_lists = non_empty_group_lists_by_name(data);
+        let group_lists = non_empty_group_lists_by_name(params, colloscope);
 
         for (gl_id, gl_name) in &group_lists {
             let ws = workbook.add_worksheet();
@@ -288,7 +317,8 @@ pub(crate) fn build_workbook(data: &InnerData, config: &Config) -> Result<Workbo
             }
             per_group_list_sheet::build(
                 ws,
-                data,
+                params,
+                colloscope,
                 &config.global,
                 *gl_id,
                 gl_name,
@@ -306,8 +336,19 @@ pub(crate) fn build_workbook(data: &InnerData, config: &Config) -> Result<Workbo
     Ok(workbook)
 }
 
-pub fn write_xlsx(data: &InnerData, path: &Path, config: &Config) -> Result<(), Error> {
-    let mut workbook = build_workbook(data, config)?;
+/// Writes the colloscope and group sheets to an `.xlsx` file.
+///
+/// Intentionally takes `params` and `colloscope` rather than `&InnerData` so
+/// that all visual and export settings come exclusively from `config` (built
+/// via `Config::from((&DisplayConfig, &ExportConfig))` or customized per
+/// export).
+pub fn write_xlsx(
+    params: &Parameters,
+    colloscope: &Colloscope,
+    path: &Path,
+    config: &Config,
+) -> Result<(), Error> {
+    let mut workbook = build_workbook(params, colloscope, config)?;
     workbook.save(path)?;
     Ok(())
 }
@@ -315,17 +356,17 @@ pub fn write_xlsx(data: &InnerData, path: &Path, config: &Config) -> Result<(), 
 /// Group lists that have at least one student, either assigned by the solver
 /// (`colloscope.group_lists`) or prefilled in the parameters, sorted by name.
 pub(crate) fn non_empty_group_lists_by_name(
-    data: &InnerData,
+    params: &Parameters,
+    colloscope: &Colloscope,
 ) -> Vec<(collomatique_state_colloscopes::ids::GroupListId, String)> {
-    let mut group_lists: Vec<_> = data
-        .params
+    let mut group_lists: Vec<_> = params
         .group_lists
         .group_list_map
         .iter()
         .filter(|(gl_id, gl)| {
             // Sparse surface: `group_list` yields `Some` only for a non-empty
             // placement row.
-            let has_automatic_students = data.colloscope.group_list(*gl_id).is_some();
+            let has_automatic_students = colloscope.group_list(*gl_id).is_some();
             let has_prefilled_students = gl.filling().iter_students().next().is_some();
             has_automatic_students || has_prefilled_students
         })

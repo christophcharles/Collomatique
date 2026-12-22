@@ -2,7 +2,8 @@ use std::collections::BTreeMap;
 
 use rust_xlsxwriter::{Url, Worksheet};
 
-use collomatique_state_colloscopes::InnerData;
+use collomatique_state_colloscopes::colloscope_params::Parameters;
+use collomatique_state_colloscopes::colloscopes::Colloscope;
 use collomatique_state_colloscopes::group_lists::GroupListFilling;
 use collomatique_state_colloscopes::ids::{GroupListId, StudentId};
 
@@ -12,7 +13,8 @@ use crate::get_group_name;
 
 pub fn build(
     worksheet: &mut Worksheet,
-    data: &InnerData,
+    params: &Parameters,
+    colloscope: &Colloscope,
     global: &crate::GlobalConfig,
     gl_id: GroupListId,
     gl_name: &str,
@@ -26,14 +28,14 @@ pub fn build(
         .map(|c| c.to_xlsx())
         .unwrap_or(bg);
 
-    let group_list = data.params.group_lists.group_list_map.get(&gl_id);
+    let group_list = params.group_lists.group_list_map.get(&gl_id);
 
     // 1. Group names for this group list
     let group_names: Vec<String> = group_list.map(crate::group_names_vec).unwrap_or_default();
 
     // 2. Students per group (both automatic and prefilled sources)
     let mut members: Vec<(i64, StudentId)> = Vec::new();
-    if let Some(placements) = data.colloscope.group_list(gl_id) {
+    if let Some(placements) = colloscope.group_list(gl_id) {
         for (student_id, group_number) in placements {
             members.push((*group_number as i64, *student_id));
         }
@@ -50,7 +52,7 @@ pub fn build(
     //    sorted by name within each group
     let mut groups: BTreeMap<i64, Vec<(String, String, String, String)>> = BTreeMap::new();
     for (group_idx, student_id) in members {
-        let Some(student) = data.params.students.student_map.get(&student_id) else {
+        let Some(student) = params.students.student_map.get(&student_id) else {
             continue;
         };
         let desc = &student.desc;
