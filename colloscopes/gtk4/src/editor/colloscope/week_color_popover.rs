@@ -73,6 +73,7 @@ pub enum PopoverInput {
     Sync(PopoverSyncData),
     Close,
     Closed,
+    WeekStatusToggled(bool),
     AnnotationChanged(String),
     CommitAnnotation,
     OpenColorDialog,
@@ -83,6 +84,7 @@ pub enum PopoverInput {
 
 #[derive(Debug)]
 pub enum PopoverOutput {
+    SetWeekStatus(WeekId, bool),
     SetWeekAnnotation(WeekId, Option<NonEmptyString>),
     SetWeekColor(WeekId, Option<Color>),
     Closed,
@@ -102,10 +104,12 @@ pub struct Popover {
 
     preview_color: Rc<Cell<Color>>,
     swatches_dirty: bool,
+    switch_dirty: bool,
     annotation_entry_dirty: bool,
     pending_popup: Option<gtk::gdk::Rectangle>,
     pending_popdown: bool,
     suppress_closed: Rc<Cell<bool>>,
+    suppress_switch_changed: Rc<Cell<bool>>,
     suppress_entry_changed: Rc<Cell<bool>>,
     color_dialog_cancellable: Rc<RefCell<Option<gtk::gio::Cancellable>>>,
 }
@@ -184,20 +188,37 @@ impl Component for Popover {
                     set_orientation: gtk::Orientation::Horizontal,
                 },
 
-                // Middle section: optional "Semaine sans colle" notice + annotation editor
+                // Middle section: "Semaine avec colles" switch + annotation editor
                 gtk::Box {
                     set_orientation: gtk::Orientation::Vertical,
                     set_spacing: 6,
                     set_hexpand: true,
 
-                    gtk::Label {
-                        add_css_class: "dimmed",
-                        set_use_markup: false,
-                        set_halign: gtk::Align::Start,
-                        set_xalign: 0.0,
-                        set_label: "Semaine sans colle",
-                        #[watch]
-                        set_visible: !model.has_interrogations,
+                    gtk::Box {
+                        set_orientation: gtk::Orientation::Horizontal,
+                        set_spacing: 8,
+                        set_hexpand: true,
+
+                        gtk::Label {
+                            set_label: "Semaine avec colles",
+                            set_use_markup: false,
+                            set_halign: gtk::Align::Start,
+                            set_xalign: 0.0,
+                            set_valign: gtk::Align::Center,
+                            set_hexpand: true,
+                        },
+
+                        #[name(interrogations_switch)]
+                        gtk::Switch {
+                            set_valign: gtk::Align::Center,
+                            set_active: true,
+                            #[watch]
+                            set_tooltip_text: Some(if model.has_interrogations {
+                                "Désactiver les colles pour la semaine"
+                            } else {
+                                "Réactiver les colles pour la semaine"
+                            }),
+                        },
                     },
 
                     gtk::Box {
@@ -333,15 +354,30 @@ impl Component for Popover {
             default_swatches: Vec::new(),
             preview_color: Rc::clone(&preview_color),
             swatches_dirty: false,
+            switch_dirty: false,
             annotation_entry_dirty: false,
             pending_popup: None,
             pending_popdown: false,
             suppress_closed: Rc::new(Cell::new(false)),
+            suppress_switch_changed: Rc::new(Cell::new(false)),
             suppress_entry_changed: Rc::new(Cell::new(false)),
             color_dialog_cancellable: Rc::new(RefCell::new(None)),
         };
 
         let widgets = view_output!();
+
+        {
+            let input_sender = sender.input_sender().clone();
+            let suppress = Rc::clone(&model.suppress_switch_changed);
+            widgets
+                .interrogations_switch
+                .connect_state_set(move |_switch, state| {
+                    if !suppress.get() {
+                        input_sender.emit(PopoverInput::WeekStatusToggled(state));
+                    }
+                    gtk::glib::Propagation::Proceed
+                });
+        }
 
         {
             let input_sender = sender.input_sender().clone();
@@ -418,6 +454,7 @@ impl Component for Popover {
         self.pending_popup = None;
         self.pending_popdown = false;
         self.swatches_dirty = false;
+        self.switch_dirty = false;
         self.annotation_entry_dirty = false;
 
         match msg {
@@ -427,6 +464,7 @@ impl Component for Popover {
                 self.title = data.title;
                 self.subtitle = data.subtitle;
                 self.has_interrogations = data.has_interrogations;
+                self.switch_dirty = true;
                 self.saved_annotation = data.annotation.clone();
                 self.draft_annotation = data.annotation;
                 self.annotation_entry_dirty = true;
@@ -450,7 +488,10 @@ impl Component for Popover {
                 }
                 self.title = data.title;
                 self.subtitle = data.subtitle;
-                self.has_interrogations = data.has_interrogations;
+                if self.has_interrogations != data.has_interrogations {
+                    self.has_interrogations = data.has_interrogations;
+                    self.switch_dirty = true;
+                }
                 if self.saved_annotation != data.annotation {
                     self.saved_annotation = data.annotation.clone();
                     self.draft_annotation = data.annotation;
@@ -471,6 +512,18 @@ impl Component for Popover {
                 if !root.is_visible() && self.open_week.take().is_some() {
                     sender.output(PopoverOutput::Closed).unwrap();
                 }
+            }
+            PopoverInput::WeekStatusToggled(active) => {
+                let Some(week_id) = self.open_week else {
+                    return;
+                };
+                if self.has_interrogations == active {
+                    return;
+                }
+                self.has_interrogations = active;
+                sender
+                    .output(PopoverOutput::SetWeekStatus(week_id, active))
+                    .unwrap();
             }
             PopoverInput::AnnotationChanged(text) => {
                 self.draft_annotation = text;
@@ -581,6 +634,14 @@ impl Component for Popover {
 
     fn post_view(&self, widgets: &mut Self::Widgets, sender: ComponentSender<Self>) {
         widgets.preview_area.queue_draw();
+
+        if self.switch_dirty {
+            self.suppress_switch_changed.set(true);
+            widgets
+                .interrogations_switch
+                .set_active(self.has_interrogations);
+            self.suppress_switch_changed.set(false);
+        }
 
         if self.annotation_entry_dirty {
             self.suppress_entry_changed.set(true);

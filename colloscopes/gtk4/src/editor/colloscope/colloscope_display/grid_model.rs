@@ -335,7 +335,7 @@ impl WeekColumnModel {
         if let Some(ann) = &self.annotation {
             lines.push(format!("Annotation : {ann}"));
         }
-        lines.push("Cliquer pour choisir la couleur de la semaine".to_string());
+        lines.push("Cliquer pour configurer la semaine".to_string());
         lines.join("\n")
     }
 }
@@ -1527,6 +1527,66 @@ mod tests {
         assert_eq!(
             orientation_of(multi_overridden_slot),
             TextOrientation::Horizontal
+        );
+    }
+
+    #[test]
+    fn week_header_tooltip_covers_dates_status_and_annotation() {
+        use collomatique_state_colloscopes::ids::Id;
+
+        let make_week = |global_week_index: usize,
+                         has_interrogations: bool,
+                         date_tooltip: Option<&str>,
+                         annotation: Option<&str>| WeekColumnModel {
+            period_id: unsafe { PeriodId::new(1) },
+            week_id: unsafe { WeekId::new(global_week_index as u64 + 1) },
+            period_index: 0,
+            week_in_period: global_week_index,
+            global_week_index,
+            is_period_start: global_week_index == 0,
+            is_period_end: false,
+            has_interrogations,
+            number_label: format!("S{}", global_week_index + 1),
+            date_label: date_tooltip.map(|_| "01/09".to_string()),
+            date_tooltip: date_tooltip.map(str::to_string),
+            annotation: annotation.map(str::to_string),
+            column_tint: None,
+            header_bg: Rgb::new(255, 255, 255),
+        };
+
+        let normal_no_date = make_week(0, true, None, None);
+        assert_eq!(
+            normal_no_date.header_tooltip(),
+            "Semaine 1\nCliquer pour configurer la semaine"
+        );
+
+        let normal_with_date = make_week(1, true, Some("Du 08/09/2025 au 14/09/2025"), None);
+        assert_eq!(
+            normal_with_date.header_tooltip(),
+            "Semaine 2 : Du 08/09/2025 au 14/09/2025\nCliquer pour configurer la semaine"
+        );
+
+        let inactive_week = make_week(2, false, None, None);
+        assert_eq!(
+            inactive_week.header_tooltip(),
+            "Semaine 3\nSemaine sans colle\nCliquer pour configurer la semaine"
+        );
+
+        let annotated_week = make_week(3, true, None, Some("DS de maths"));
+        assert_eq!(
+            annotated_week.header_tooltip(),
+            "Semaine 4\nAnnotation : DS de maths\nCliquer pour configurer la semaine"
+        );
+
+        let inactive_annotated_with_date = make_week(
+            4,
+            false,
+            Some("Du 29/09/2025 au 05/10/2025"),
+            Some("Vacances"),
+        );
+        assert_eq!(
+            inactive_annotated_with_date.header_tooltip(),
+            "Semaine 5 : Du 29/09/2025 au 05/10/2025\nSemaine sans colle\nAnnotation : Vacances\nCliquer pour configurer la semaine"
         );
     }
 }

@@ -59,6 +59,7 @@ pub enum DisplayInput {
     WindowPressedOutsidePopover,
     DismissPopover,
     PopoverUpdateGroups(SlotId, WeekId, BTreeSet<u32>),
+    PopoverSetWeekStatus(WeekId, bool),
     PopoverSetWeekAnnotation(WeekId, Option<non_empty_string::NonEmptyString>),
     PopoverSetWeekColor(WeekId, Option<Color>),
     PopoverSetSlotOrientation(SlotId, Option<TextOrientation>),
@@ -238,6 +239,9 @@ impl Component for Display {
         let week_color_popover = week_color_popover::Popover::builder().launch(()).forward(
             sender.input_sender(),
             |msg| match msg {
+                week_color_popover::PopoverOutput::SetWeekStatus(week_id, active) => {
+                    DisplayInput::PopoverSetWeekStatus(week_id, active)
+                }
                 week_color_popover::PopoverOutput::SetWeekAnnotation(week_id, annotation) => {
                     DisplayInput::PopoverSetWeekAnnotation(week_id, annotation)
                 }
@@ -424,6 +428,16 @@ impl Component for Display {
             DisplayInput::PopoverUpdateGroups(slot_id, week_id, groups) => {
                 sender
                     .output(DisplayOutput::UpdateInterrogation(slot_id, week_id, groups))
+                    .unwrap();
+            }
+            DisplayInput::PopoverSetWeekStatus(week_id, active) => {
+                let Some((period_id, week_num)) = self.params.weeks.week_position(week_id) else {
+                    return;
+                };
+                sender
+                    .output(DisplayOutput::UpdateGeneralPlanning(
+                        GeneralPlanningUpdateOp::UpdateWeekStatus(period_id, week_num, active),
+                    ))
                     .unwrap();
             }
             DisplayInput::PopoverSetWeekAnnotation(week_id, annotation) => {
