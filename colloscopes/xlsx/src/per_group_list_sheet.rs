@@ -223,7 +223,7 @@ pub fn build(
 
 #[cfg(test)]
 mod tests {
-    use std::collections::{BTreeMap, BTreeSet};
+    use std::collections::BTreeMap;
 
     use collomatique_state_colloscopes::group_lists::{GroupList, GroupListParameters};
     use collomatique_state_colloscopes::ids::{GroupListId, NewId, StudentId};
@@ -277,15 +277,11 @@ mod tests {
             ))),
         ));
 
-        let gl = GroupList {
-            params: GroupListParameters {
-                name: "Maths".into(),
-                group_names: vec![Some(NonEmptyString::new("Groupe 1".into()).unwrap())],
-                ..Default::default()
-            },
-            legacy_prefilled: true,
-            legacy_excluded_students: BTreeSet::new(),
-        };
+        let gl = GroupList::from_params(GroupListParameters {
+            name: "Maths".into(),
+            group_names: vec![Some(NonEmptyString::new("Groupe 1".into()).unwrap())],
+            ..Default::default()
+        });
         let gl_id = unwrap_group_list(apply(&mut data, Op::GroupList(GroupListOp::Add(gl))));
         apply(
             &mut data,
@@ -307,8 +303,6 @@ mod tests {
         let mut ec = inner.export_config.clone();
         ec.colloscope_enabled = false;
         ec.all_groups_enabled = false;
-        ec.automatic_groups_enabled = false;
-        ec.prefilled_groups_enabled = false;
         ec.per_group_list_enabled = true;
         ec.per_group_list_config.show_emails = show_emails;
         ec.per_group_list_config.show_tel = show_tel;
@@ -481,5 +475,139 @@ mod tests {
         let ws2 = wb2.sheet("Maths");
         assert!(ws2.has_merge("A1:B1"));
         assert_eq!(ws2.value("C2"), None);
+    }
+
+    #[test]
+    fn unassociated_list_and_non_concerned_students_exported_empty_list_skipped() {
+        use std::collections::BTreeSet;
+
+        use collomatique_state_colloscopes::ids::{PeriodId, SubjectId};
+        use collomatique_state_colloscopes::{AssignmentOp, PeriodOp, SubjectOp};
+
+        use crate::test_util::make_subject;
+
+        let mut data = Data::new();
+        let p1: PeriodId = match apply(&mut data, Op::Period(PeriodOp::AddFront)) {
+            Some(NewId::PeriodId(id)) => id,
+            other => panic!("expected PeriodId, got {other:?}"),
+        };
+        let s1: SubjectId = match apply(
+            &mut data,
+            Op::Subject(SubjectOp::AddAfter(None, make_subject("Maths", 1))),
+        ) {
+            Some(NewId::SubjectId(id)) => id,
+            other => panic!("expected SubjectId, got {other:?}"),
+        };
+        let st_in = unwrap_student(apply(
+            &mut data,
+            Op::Student(StudentOp::Add(make_student("Alpha", "Alice", None, None))),
+        ));
+        let st_out = unwrap_student(apply(
+            &mut data,
+            Op::Student(StudentOp::Add(make_student("Beta", "Bob", None, None))),
+        ));
+        // Only st_in is enrolled in (p1, s1); st_out is not concerned by gl_assoc.
+        apply(
+            &mut data,
+            Op::Assignment(AssignmentOp::SetRow(p1, s1, BTreeSet::from([st_in]))),
+        );
+
+        let gl_assoc = unwrap_group_list(apply(
+            &mut data,
+            Op::GroupList(GroupListOp::Add(GroupList::from_params(
+                GroupListParameters {
+                    name: "Maths".into(),
+                    group_names: vec![Some(NonEmptyString::new("M1".into()).unwrap())],
+                    ..Default::default()
+                },
+            ))),
+        ));
+        apply(
+            &mut data,
+            Op::GroupList(GroupListOp::AssignToSubject(p1, s1, Some(gl_assoc))),
+        );
+        apply(
+            &mut data,
+            Op::Colloscope(ColloscopeOp::SetGroupList(
+                gl_assoc,
+                BTreeMap::from([(st_in, 0), (st_out, 0)]),
+            )),
+        );
+
+        let gl_unassoc = unwrap_group_list(apply(
+            &mut data,
+            Op::GroupList(GroupListOp::Add(GroupList::from_params(
+                GroupListParameters {
+                    name: "Option".into(),
+                    group_names: vec![Some(NonEmptyString::new("O1".into()).unwrap())],
+                    ..Default::default()
+                },
+            ))),
+        ));
+        apply(
+            &mut data,
+            Op::Colloscope(ColloscopeOp::SetGroupList(
+                gl_unassoc,
+                BTreeMap::from([(st_out, 0)]),
+            )),
+        );
+
+        let gl_empty = unwrap_group_list(apply(
+            &mut data,
+            Op::GroupList(GroupListOp::Add(GroupList::from_params(
+                GroupListParameters {
+                    name: "Vide".into(),
+                    group_names: vec![Some(NonEmptyString::new("V1".into()).unwrap())],
+                    ..Default::default()
+                },
+            ))),
+        ));
+        apply(
+            &mut data,
+            Op::Colloscope(ColloscopeOp::SetGroupList(gl_empty, BTreeMap::new())),
+        );
+
+        let params = &data.get_inner_data().params;
+        assert!(
+            params
+                .concerned_students_for_group_list(gl_assoc)
+                .contains(&st_in)
+        );
+        assert!(
+            !params
+                .concerned_students_for_group_list(gl_assoc)
+                .contains(&st_out)
+        );
+        assert!(
+            params
+                .concerned_students_for_group_list(gl_unassoc)
+                .is_empty()
+        );
+
+        let cfg = per_group_list_config(
+            &data,
+            crate::StudentNameFormat::SurnameAndFirstname,
+            false,
+            false,
+        );
+        let wb = build_and_parse(data.get_inner_data(), &cfg);
+
+        // Empty list "Vide" is skipped; both "Maths" and unassociated "Option" are exported.
+        let sheet_names: Vec<&str> = wb.sheets.iter().map(|s| s.name.as_str()).collect();
+        assert_eq!(sheet_names, vec!["Maths", "Option"]);
+
+        // "Maths" contains both st_in (Alpha) and non-concerned st_out (Beta).
+        let ws_maths = wb.sheet("Maths");
+        assert_eq!(ws_maths.value("A3"), Some("M1"));
+        assert_eq!(ws_maths.value("B3"), Some("Alpha"));
+        assert_eq!(ws_maths.value("C3"), Some("Alice"));
+        assert_eq!(ws_maths.value("B4"), Some("Beta"));
+        assert_eq!(ws_maths.value("C4"), Some("Bob"));
+
+        // Unassociated "Option" exports st_out (Beta).
+        let ws_opt = wb.sheet("Option");
+        assert_eq!(ws_opt.value("A3"), Some("O1"));
+        assert_eq!(ws_opt.value("B3"), Some("Beta"));
+        assert_eq!(ws_opt.value("C3"), Some("Bob"));
     }
 }

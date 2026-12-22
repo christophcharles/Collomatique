@@ -645,8 +645,6 @@ mod tests {
         let mut ec = inner.export_config.clone();
         ec.colloscope_enabled = true;
         ec.all_groups_enabled = false;
-        ec.automatic_groups_enabled = false;
-        ec.prefilled_groups_enabled = false;
         ec.per_group_list_enabled = false;
         crate::Config::from((&inner.display_config, &ec))
     }
@@ -1019,15 +1017,13 @@ mod tests {
         );
         let gl1 = unwrap_group_list(apply(
             &mut data,
-            Op::GroupList(GroupListOp::Add(GroupList {
-                params: GroupListParameters {
+            Op::GroupList(GroupListOp::Add(GroupList::from_params(
+                GroupListParameters {
                     name: "G1".into(),
                     group_names: vec![None],
                     ..Default::default()
                 },
-                legacy_prefilled: true,
-                legacy_excluded_students: BTreeSet::new(),
-            })),
+            ))),
         ));
         apply(
             &mut data,

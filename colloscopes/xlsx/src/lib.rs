@@ -143,8 +143,6 @@ pub struct Config {
     pub global: GlobalConfig,
     pub colloscope: Option<ColloscopeConfig>,
     pub all_groups: Option<PerStudentGroupsConfig>,
-    pub automatic_groups: Option<PerStudentGroupsConfig>,
-    pub prefilled_groups: Option<PerStudentGroupsConfig>,
     pub per_group_list: Option<PerGroupListConfig>,
 }
 
@@ -216,7 +214,7 @@ pub(crate) fn build_workbook(
         if let Some(safe_name) = sanitize_sheet_name(&all_groups_config.sheet_name) {
             all_groups_ws.set_name(&safe_name)?;
         }
-        let gl_count = per_student_groups_sheet::build_all(
+        let gl_count = per_student_groups_sheet::build(
             all_groups_ws,
             params,
             colloscope,
@@ -236,76 +234,6 @@ pub(crate) fn build_workbook(
             },
         );
         apply_orientation(all_groups_ws, orientation);
-    }
-
-    if let Some(automatic_groups_config) = &config.automatic_groups {
-        let has_automatic_groups = params
-            .group_lists
-            .group_list_map
-            .values()
-            .any(|gl| !gl.is_prefilled());
-
-        if has_automatic_groups {
-            let groups_ws = workbook.add_worksheet();
-            if let Some(safe_name) = sanitize_sheet_name(&automatic_groups_config.sheet_name) {
-                groups_ws.set_name(&safe_name)?;
-            }
-            let gl_count = per_student_groups_sheet::build_automatic(
-                groups_ws,
-                params,
-                colloscope,
-                &config.global,
-                automatic_groups_config.show_emails,
-                automatic_groups_config.show_tel,
-            )?;
-            groups_ws.set_paper_size(PAPER_SIZE_A4);
-            groups_ws.set_print_center_horizontally(true);
-            groups_ws.set_print_center_vertically(true);
-            groups_ws.set_print_fit_to_pages(1, 1);
-            let orientation = automatic_groups_config.orientation.as_ref().unwrap_or(
-                if gl_count >= AUTO_LANDSCAPE_GROUP_LIST_THRESHOLD {
-                    &PageOrientation::Landscape
-                } else {
-                    &PageOrientation::Portrait
-                },
-            );
-            apply_orientation(groups_ws, orientation);
-        }
-    }
-
-    if let Some(prefilled_groups_config) = &config.prefilled_groups {
-        let has_prefilled_groups = params
-            .group_lists
-            .group_list_map
-            .values()
-            .any(|gl| gl.is_prefilled());
-
-        if has_prefilled_groups {
-            let prefilled_ws = workbook.add_worksheet();
-            if let Some(safe_name) = sanitize_sheet_name(&prefilled_groups_config.sheet_name) {
-                prefilled_ws.set_name(&safe_name)?;
-            }
-            let gl_count = per_student_groups_sheet::build_prefilled(
-                prefilled_ws,
-                params,
-                colloscope,
-                &config.global,
-                prefilled_groups_config.show_emails,
-                prefilled_groups_config.show_tel,
-            )?;
-            prefilled_ws.set_paper_size(PAPER_SIZE_A4);
-            prefilled_ws.set_print_center_horizontally(true);
-            prefilled_ws.set_print_center_vertically(true);
-            prefilled_ws.set_print_fit_to_pages(1, 1);
-            let orientation = prefilled_groups_config.orientation.as_ref().unwrap_or(
-                if gl_count >= AUTO_LANDSCAPE_GROUP_LIST_THRESHOLD {
-                    &PageOrientation::Landscape
-                } else {
-                    &PageOrientation::Portrait
-                },
-            );
-            apply_orientation(prefilled_ws, orientation);
-        }
     }
 
     if let Some(per_group_list_config) = &config.per_group_list {
@@ -450,4 +378,131 @@ pub(crate) fn format_slot_time(day: i64, start_time_minutes: i64) -> String {
     let hours = start_time_minutes / 60;
     let minutes = start_time_minutes % 60;
     format!("{day_name} {hours:02}h{minutes:02}")
+}
+
+#[cfg(test)]
+mod tests {
+    use std::collections::BTreeMap;
+
+    use collomatique_state_colloscopes::group_lists::{GroupList, GroupListParameters};
+    use collomatique_state_colloscopes::ids::{GroupListId, NewId, PeriodId, StudentId, SubjectId};
+    use collomatique_state_colloscopes::{
+        ColloscopeOp, Data, GroupListOp, Op, PeriodOp, StudentOp, SubjectOp,
+    };
+
+    use crate::test_util::{apply, build_and_parse, make_student, make_subject};
+
+    fn unwrap_period(id: Option<NewId>) -> PeriodId {
+        match id {
+            Some(NewId::PeriodId(id)) => id,
+            other => panic!("expected PeriodId, got {other:?}"),
+        }
+    }
+
+    fn unwrap_subject(id: Option<NewId>) -> SubjectId {
+        match id {
+            Some(NewId::SubjectId(id)) => id,
+            other => panic!("expected SubjectId, got {other:?}"),
+        }
+    }
+
+    fn unwrap_student(id: Option<NewId>) -> StudentId {
+        match id {
+            Some(NewId::StudentId(id)) => id,
+            other => panic!("expected StudentId, got {other:?}"),
+        }
+    }
+
+    fn unwrap_group_list(id: Option<NewId>) -> GroupListId {
+        match id {
+            Some(NewId::GroupListId(id)) => id,
+            other => panic!("expected GroupListId, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn workbook_emits_only_colloscope_all_groups_and_non_empty_per_group_list_sheets() {
+        let mut data = Data::new();
+        let p1 = unwrap_period(apply(&mut data, Op::Period(PeriodOp::AddFront)));
+        let s1 = unwrap_subject(apply(
+            &mut data,
+            Op::Subject(SubjectOp::AddAfter(None, make_subject("Maths", 1))),
+        ));
+        let st1 = unwrap_student(apply(
+            &mut data,
+            Op::Student(StudentOp::Add(make_student("Dupont", "Alice", None, None))),
+        ));
+
+        // Non-empty group list associated with (p1, s1)
+        let gl_maths = unwrap_group_list(apply(
+            &mut data,
+            Op::GroupList(GroupListOp::Add(GroupList::from_params(
+                GroupListParameters {
+                    name: "Maths".into(),
+                    group_names: vec![None],
+                    ..Default::default()
+                },
+            ))),
+        ));
+        apply(
+            &mut data,
+            Op::GroupList(GroupListOp::AssignToSubject(p1, s1, Some(gl_maths))),
+        );
+        apply(
+            &mut data,
+            Op::Colloscope(ColloscopeOp::SetGroupList(
+                gl_maths,
+                BTreeMap::from([(st1, 0)]),
+            )),
+        );
+
+        // Non-empty group list NOT associated with any subject/period
+        let gl_anglais = unwrap_group_list(apply(
+            &mut data,
+            Op::GroupList(GroupListOp::Add(GroupList::from_params(
+                GroupListParameters {
+                    name: "Anglais".into(),
+                    group_names: vec![None],
+                    ..Default::default()
+                },
+            ))),
+        ));
+        apply(
+            &mut data,
+            Op::Colloscope(ColloscopeOp::SetGroupList(
+                gl_anglais,
+                BTreeMap::from([(st1, 0)]),
+            )),
+        );
+
+        // Empty group list (no placements in colloscope)
+        let gl_empty = unwrap_group_list(apply(
+            &mut data,
+            Op::GroupList(GroupListOp::Add(GroupList::from_params(
+                GroupListParameters {
+                    name: "Chimie".into(),
+                    group_names: vec![None],
+                    ..Default::default()
+                },
+            ))),
+        ));
+        apply(
+            &mut data,
+            Op::Colloscope(ColloscopeOp::SetGroupList(gl_empty, BTreeMap::new())),
+        );
+
+        let inner = data.get_inner_data();
+        let mut ec = inner.export_config.clone();
+        ec.colloscope_enabled = true;
+        ec.all_groups_enabled = true;
+        ec.per_group_list_enabled = true;
+        let cfg = crate::Config::from((&inner.display_config, &ec));
+
+        let wb = build_and_parse(inner, &cfg);
+        let sheet_names: Vec<&str> = wb.sheets.iter().map(|s| s.name.as_str()).collect();
+        assert_eq!(
+            sheet_names,
+            vec!["Colloscope", "Tous les groupes", "Anglais", "Maths"]
+        );
+    }
 }
