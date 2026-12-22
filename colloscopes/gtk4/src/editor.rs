@@ -133,8 +133,7 @@ pub enum EditorInput {
     SaveClicked,
     UndoClicked,
     RedoClicked,
-    UpdateOp(collomatique_ops::UpdateOp),
-    UpdateOpWithCategory(collomatique_ops::UpdateOp, collomatique_ops::OpCategory),
+    UpdateOp(collomatique_ops::UpdateOp, collomatique_ops::OpCategory),
     /// Install the colloscope a solver window produced. Unlike `UpdateOp`, the outcome is
     /// reported back to that window (through the colloscope panel, which named it with the
     /// id — echoed back verbatim), so a rejected install keeps the window open with an
@@ -1189,9 +1188,10 @@ impl Component for EditorPanel {
         let general_planning = general_planning::GeneralPlanning::builder()
             .launch(())
             .forward(sender.input_sender(), |msg| match msg {
-                general_planning::GeneralPlanningOutput::UpdateOp(op) => {
-                    EditorInput::UpdateOp(collomatique_ops::UpdateOp::GeneralPlanning(op))
-                }
+                general_planning::GeneralPlanningOutput::UpdateOp(op) => EditorInput::UpdateOp(
+                    collomatique_ops::UpdateOp::GeneralPlanning(op),
+                    collomatique_ops::OpCategory::GeneralPlanning,
+                ),
                 general_planning::GeneralPlanningOutput::PresentParent => {
                     EditorInput::PresentParent
                 }
@@ -1200,12 +1200,14 @@ impl Component for EditorPanel {
         let subjects = subjects::Subjects::builder().launch(()).forward(
             sender.input_sender(),
             |msg| match msg {
-                subjects::SubjectsOutput::UpdateOp(op) => {
-                    EditorInput::UpdateOp(collomatique_ops::UpdateOp::Subjects(op))
-                }
-                subjects::SubjectsOutput::WeekPatternOp(op) => {
-                    EditorInput::UpdateOp(collomatique_ops::UpdateOp::WeekPatterns(op))
-                }
+                subjects::SubjectsOutput::UpdateOp(op) => EditorInput::UpdateOp(
+                    collomatique_ops::UpdateOp::Subjects(op),
+                    collomatique_ops::OpCategory::Subjects,
+                ),
+                subjects::SubjectsOutput::WeekPatternOp(op) => EditorInput::UpdateOp(
+                    collomatique_ops::UpdateOp::WeekPatterns(op),
+                    collomatique_ops::OpCategory::WeekPatterns,
+                ),
                 subjects::SubjectsOutput::PresentParent => EditorInput::PresentParent,
             },
         );
@@ -1213,9 +1215,10 @@ impl Component for EditorPanel {
         let teachers = teachers::Teachers::builder().launch(()).forward(
             sender.input_sender(),
             |msg| match msg {
-                teachers::TeachersOutput::UpdateOp(op) => {
-                    EditorInput::UpdateOp(collomatique_ops::UpdateOp::Teachers(op))
-                }
+                teachers::TeachersOutput::UpdateOp(op) => EditorInput::UpdateOp(
+                    collomatique_ops::UpdateOp::Teachers(op),
+                    collomatique_ops::OpCategory::Teachers,
+                ),
                 teachers::TeachersOutput::PresentParent => EditorInput::PresentParent,
             },
         );
@@ -1223,25 +1226,31 @@ impl Component for EditorPanel {
         let students = students::Students::builder().launch(()).forward(
             sender.input_sender(),
             |msg| match msg {
-                students::StudentsOutput::UpdateOp(op) => {
-                    EditorInput::UpdateOp(collomatique_ops::UpdateOp::Students(op))
-                }
+                students::StudentsOutput::UpdateOp(op) => EditorInput::UpdateOp(
+                    collomatique_ops::UpdateOp::Students(op),
+                    collomatique_ops::OpCategory::Students,
+                ),
                 students::StudentsOutput::PresentParent => EditorInput::PresentParent,
             },
         );
 
-        let assignments = assignments::Assignments::builder()
-            .launch(())
-            .forward(sender.input_sender(), |op| {
-                EditorInput::UpdateOp(collomatique_ops::UpdateOp::Assignments(op))
-            });
+        let assignments =
+            assignments::Assignments::builder()
+                .launch(())
+                .forward(sender.input_sender(), |op| {
+                    EditorInput::UpdateOp(
+                        collomatique_ops::UpdateOp::Assignments(op),
+                        collomatique_ops::OpCategory::Assignments,
+                    )
+                });
 
         let week_patterns = week_patterns::WeekPatterns::builder().launch(()).forward(
             sender.input_sender(),
             |msg| match msg {
-                week_patterns::WeekPatternsOutput::UpdateOp(op) => {
-                    EditorInput::UpdateOp(collomatique_ops::UpdateOp::WeekPatterns(op))
-                }
+                week_patterns::WeekPatternsOutput::UpdateOp(op) => EditorInput::UpdateOp(
+                    collomatique_ops::UpdateOp::WeekPatterns(op),
+                    collomatique_ops::OpCategory::WeekPatterns,
+                ),
                 week_patterns::WeekPatternsOutput::PresentParent => EditorInput::PresentParent,
             },
         );
@@ -1249,21 +1258,24 @@ impl Component for EditorPanel {
         let slots = slots::Slots::builder()
             .launch(())
             .forward(sender.input_sender(), |msg| match msg {
-                slots::SlotsOutput::UpdateOp(op) => {
-                    EditorInput::UpdateOp(collomatique_ops::UpdateOp::Slots(op))
-                }
-                slots::SlotsOutput::WeekPatternOp(op) => {
-                    EditorInput::UpdateOp(collomatique_ops::UpdateOp::WeekPatterns(op))
-                }
+                slots::SlotsOutput::UpdateOp(op) => EditorInput::UpdateOp(
+                    collomatique_ops::UpdateOp::Slots(op),
+                    collomatique_ops::OpCategory::Slots,
+                ),
+                slots::SlotsOutput::WeekPatternOp(op) => EditorInput::UpdateOp(
+                    collomatique_ops::UpdateOp::WeekPatterns(op),
+                    collomatique_ops::OpCategory::WeekPatterns,
+                ),
                 slots::SlotsOutput::PresentParent => EditorInput::PresentParent,
             });
 
         let slot_pairings = slot_pairings::SlotPairings::builder().launch(()).forward(
             sender.input_sender(),
             |msg| match msg {
-                slot_pairings::SlotPairingsOutput::UpdateOp(op) => {
-                    EditorInput::UpdateOp(collomatique_ops::UpdateOp::SlotPairings(op))
-                }
+                slot_pairings::SlotPairingsOutput::UpdateOp(op) => EditorInput::UpdateOp(
+                    collomatique_ops::UpdateOp::SlotPairings(op),
+                    collomatique_ops::OpCategory::SlotPairings,
+                ),
                 slot_pairings::SlotPairingsOutput::PresentParent => EditorInput::PresentParent,
             },
         );
@@ -1272,12 +1284,14 @@ impl Component for EditorPanel {
             incompats::Incompats::builder()
                 .launch(())
                 .forward(sender.input_sender(), |msg| match msg {
-                    incompats::IncompatsOutput::UpdateOp(op) => {
-                        EditorInput::UpdateOp(collomatique_ops::UpdateOp::Incompatibilities(op))
-                    }
-                    incompats::IncompatsOutput::WeekPatternOp(op) => {
-                        EditorInput::UpdateOp(collomatique_ops::UpdateOp::WeekPatterns(op))
-                    }
+                    incompats::IncompatsOutput::UpdateOp(op) => EditorInput::UpdateOp(
+                        collomatique_ops::UpdateOp::Incompatibilities(op),
+                        collomatique_ops::OpCategory::Incompatibilities,
+                    ),
+                    incompats::IncompatsOutput::WeekPatternOp(op) => EditorInput::UpdateOp(
+                        collomatique_ops::UpdateOp::WeekPatterns(op),
+                        collomatique_ops::OpCategory::WeekPatterns,
+                    ),
                     incompats::IncompatsOutput::PresentParent => EditorInput::PresentParent,
                 });
 
@@ -1285,7 +1299,10 @@ impl Component for EditorPanel {
             .launch(())
             .forward(sender.input_sender(), |msg| match msg {
                 incompat_exceptions::IncompatExceptionsOutput::UpdateOp(op) => {
-                    EditorInput::UpdateOp(collomatique_ops::UpdateOp::Incompatibilities(op))
+                    EditorInput::UpdateOp(
+                        collomatique_ops::UpdateOp::Incompatibilities(op),
+                        collomatique_ops::OpCategory::IncompatExceptions,
+                    )
                 }
                 incompat_exceptions::IncompatExceptionsOutput::PresentParent => {
                     EditorInput::PresentParent
@@ -1296,18 +1313,20 @@ impl Component for EditorPanel {
             group_lists::GroupLists::builder()
                 .launch(())
                 .forward(sender.input_sender(), |msg| match msg {
-                    group_lists::GroupListsOutput::UpdateOp(op) => {
-                        EditorInput::UpdateOp(collomatique_ops::UpdateOp::GroupLists(op))
-                    }
+                    group_lists::GroupListsOutput::UpdateOp(op) => EditorInput::UpdateOp(
+                        collomatique_ops::UpdateOp::GroupLists(op),
+                        collomatique_ops::OpCategory::GroupLists,
+                    ),
                     group_lists::GroupListsOutput::PresentParent => EditorInput::PresentParent,
                 });
 
         let pairings = pairings::Pairings::builder().launch(()).forward(
             sender.input_sender(),
             |msg| match msg {
-                pairings::PairingsOutput::UpdateOp(op) => {
-                    EditorInput::UpdateOp(collomatique_ops::UpdateOp::Pairings(op))
-                }
+                pairings::PairingsOutput::UpdateOp(op) => EditorInput::UpdateOp(
+                    collomatique_ops::UpdateOp::Pairings(op),
+                    collomatique_ops::OpCategory::Pairings,
+                ),
                 pairings::PairingsOutput::PresentParent => EditorInput::PresentParent,
             },
         );
@@ -1315,9 +1334,10 @@ impl Component for EditorPanel {
         let settings = settings::Settings::builder().launch(()).forward(
             sender.input_sender(),
             |msg| match msg {
-                settings::SettingsOutput::UpdateOp(op) => {
-                    EditorInput::UpdateOp(collomatique_ops::UpdateOp::Settings(op))
-                }
+                settings::SettingsOutput::UpdateOp(op) => EditorInput::UpdateOp(
+                    collomatique_ops::UpdateOp::Settings(op),
+                    collomatique_ops::OpCategory::Settings,
+                ),
                 settings::SettingsOutput::PresentParent => EditorInput::PresentParent,
             },
         );
@@ -1326,9 +1346,10 @@ impl Component for EditorPanel {
             balancing::Balancing::builder()
                 .launch(())
                 .forward(sender.input_sender(), |msg| match msg {
-                    balancing::BalancingOutput::UpdateOp(op) => {
-                        EditorInput::UpdateOp(collomatique_ops::UpdateOp::Balancing(op))
-                    }
+                    balancing::BalancingOutput::UpdateOp(op) => EditorInput::UpdateOp(
+                        collomatique_ops::UpdateOp::Balancing(op),
+                        collomatique_ops::OpCategory::Balancing,
+                    ),
                     balancing::BalancingOutput::PresentParent => EditorInput::PresentParent,
                 });
 
@@ -1336,18 +1357,18 @@ impl Component for EditorPanel {
             colloscope::Colloscope::builder()
                 .launch(())
                 .forward(sender.input_sender(), |op| match op {
-                    ColloscopeOutput::UpdateOp(op) => {
-                        EditorInput::UpdateOp(collomatique_ops::UpdateOp::Colloscope(op))
-                    }
-                    ColloscopeOutput::UpdateGeneralPlanning(op) => {
-                        EditorInput::UpdateOpWithCategory(
-                            collomatique_ops::UpdateOp::GeneralPlanning(op),
-                            collomatique_ops::OpCategory::Colloscope,
-                        )
-                    }
-                    ColloscopeOutput::UpdateDisplayConfig(op) => {
-                        EditorInput::UpdateOp(collomatique_ops::UpdateOp::DisplayConfig(op))
-                    }
+                    ColloscopeOutput::UpdateOp(op) => EditorInput::UpdateOp(
+                        collomatique_ops::UpdateOp::Colloscope(op),
+                        collomatique_ops::OpCategory::Colloscope,
+                    ),
+                    ColloscopeOutput::UpdateGeneralPlanning(op) => EditorInput::UpdateOp(
+                        collomatique_ops::UpdateOp::GeneralPlanning(op),
+                        collomatique_ops::OpCategory::Colloscope,
+                    ),
+                    ColloscopeOutput::UpdateDisplayConfig(op) => EditorInput::UpdateOp(
+                        collomatique_ops::UpdateOp::DisplayConfig(op),
+                        collomatique_ops::OpCategory::Colloscope,
+                    ),
                     ColloscopeOutput::NewColloscope(id, colloscope) => {
                         EditorInput::InstallSolverColloscope(id, colloscope)
                     }
@@ -1403,7 +1424,10 @@ impl Component for EditorPanel {
                         EditorInput::ExportColloscopeAs(path, config)
                     }
                     export_panel::ExportPanelOutput::UpdateExportConfig(update_op) => {
-                        EditorInput::UpdateOp(collomatique_ops::UpdateOp::ExportConfig(update_op))
+                        EditorInput::UpdateOp(
+                            collomatique_ops::UpdateOp::ExportConfig(update_op),
+                            collomatique_ops::OpCategory::ExportConfig,
+                        )
                     }
                     export_panel::ExportPanelOutput::PresentParent => EditorInput::PresentParent,
                 });
@@ -1435,11 +1459,14 @@ impl Component for EditorPanel {
                 // The seed is minted here, at click time: the op carries it so
                 // that replaying it gives the same fake names back.
                 advanced_tools::AdvancedToolsOutput::AnonymizeNamesClicked => {
-                    EditorInput::UpdateOp(collomatique_ops::UpdateOp::Anonymize(
-                        collomatique_ops::AnonymizeUpdateOp::AnonymizeNames {
-                            seed: rand::random(),
-                        },
-                    ))
+                    EditorInput::UpdateOp(
+                        collomatique_ops::UpdateOp::Anonymize(
+                            collomatique_ops::AnonymizeUpdateOp::AnonymizeNames {
+                                seed: rand::random(),
+                            },
+                        ),
+                        collomatique_ops::OpCategory::Anonymize,
+                    )
                 }
                 advanced_tools::AdvancedToolsOutput::PresentParent => EditorInput::PresentParent,
             },
@@ -1916,11 +1943,8 @@ impl Component for EditorPanel {
                     self.send_msg_for_interface_update(sender);
                 }
             }
-            EditorInput::UpdateOp(op) => {
-                self.handle_update_op(op, None, sender, root);
-            }
-            EditorInput::UpdateOpWithCategory(op, category) => {
-                self.handle_update_op(op, Some(category), sender, root);
+            EditorInput::UpdateOp(op, category) => {
+                self.handle_update_op(op, category, sender, root);
             }
             EditorInput::InstallSolverColloscope(id, colloscope) => {
                 let op = collomatique_ops::UpdateOp::Colloscope(
@@ -1928,7 +1952,9 @@ impl Component for EditorPanel {
                         collomatique_ops::ColloscopeContents::from(&colloscope),
                     ),
                 );
-                let outcome = match op.dry_apply(&self.data) {
+                let outcome = match op
+                    .dry_apply_with_tag(&self.data, collomatique_ops::OpCategory::Colloscope)
+                {
                     Ok(result) => {
                         // Colloscope ops never emit warnings, so there is no warning flow to
                         // mirror from `UpdateOp` here.
@@ -2628,11 +2654,11 @@ impl EditorPanel {
     fn handle_update_op(
         &mut self,
         op: collomatique_ops::UpdateOp,
-        category_override: Option<collomatique_ops::OpCategory>,
+        category: collomatique_ops::OpCategory,
         sender: ComponentSender<Self>,
         root: &<Self as Component>::Root,
     ) {
-        match op.dry_apply_with_category(&self.data, category_override) {
+        match op.dry_apply_with_tag(&self.data, category) {
             Ok(result) => {
                 if result.warnings.is_empty() {
                     sender.input(EditorInput::CommitUpdateOp(result.new_state));
