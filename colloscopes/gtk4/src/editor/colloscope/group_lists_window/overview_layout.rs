@@ -24,9 +24,6 @@ pub(crate) const USER_MAX_COL_W: f64 = 380.0;
 pub(crate) const RESIZE_HANDLE_HALF_W: f64 = 5.0;
 
 pub(crate) const CELL_H_PADDING: f64 = 10.0;
-pub(crate) const CLEAR_BTN_SIZE: f64 = 20.0;
-pub(crate) const CLEAR_BTN_RIGHT_INSET: f64 = 6.0;
-pub(crate) const CLEAR_BTN_GAP: f64 = 4.0;
 
 /// Measured text width hints provided by the widget (or tests).
 #[derive(Debug, Clone)]
@@ -74,9 +71,6 @@ pub(crate) enum HitTarget {
     ColHeader {
         col: usize,
     },
-    ColClearButton {
-        col: usize,
-    },
     RowHeader {
         row: usize,
     },
@@ -89,12 +83,6 @@ pub(crate) struct Rect {
     pub y: f64,
     pub width: f64,
     pub height: f64,
-}
-
-impl Rect {
-    pub fn contains(self, x: f64, y: f64) -> bool {
-        x >= self.x && x < self.x + self.width && y >= self.y && y < self.y + self.height
-    }
 }
 
 /// Precomputed pixel geometry for an [`OverviewModel`].
@@ -307,16 +295,7 @@ impl OverviewLayout {
             (true, true) => HitTarget::CornerHeader,
             (false, true) => self
                 .find_col_at(content_x)
-                .map(|col| {
-                    if self
-                        .col_clear_button_rect(col)
-                        .is_some_and(|r| r.contains(content_x, content_y))
-                    {
-                        HitTarget::ColClearButton { col }
-                    } else {
-                        HitTarget::ColHeader { col }
-                    }
-                })
+                .map(|col| HitTarget::ColHeader { col })
                 .unwrap_or(HitTarget::None),
             (true, false) => self
                 .find_row_at(content_y)
@@ -432,23 +411,47 @@ impl OverviewLayout {
         })
     }
 
-    /// Bounding rect (in content coordinates) of the per-column clear button, positioned
-    /// at the top-right of the column header below the top accent stripe and clear of the
-    /// column resize handles.
-    pub fn col_clear_button_rect(&self, col: usize) -> Option<Rect> {
+    /// Widget-space rectangle of a group-list column header, clipped against the
+    /// frozen left pane and viewport edges. Returns `None` if scrolled out of view.
+    #[allow(clippy::too_many_arguments)]
+    pub fn col_header_viewport_rect(
+        &self,
+        col: usize,
+        scroll_x: f64,
+        scroll_y: f64,
+        viewport_w: f64,
+        viewport_h: f64,
+        frozen: bool,
+    ) -> Option<Rect> {
         let &cx = self.col_x.get(col)?;
         let &cw = self.col_widths.get(col)?;
-        let x = cx + cw - CLEAR_BTN_RIGHT_INSET - CLEAR_BTN_SIZE;
-        if x < cx + RESIZE_HANDLE_HALF_W {
+        let freeze_left = self.effective_freeze_left(viewport_w, frozen);
+        let freeze_top = self.effective_freeze_top(viewport_h, frozen);
+
+        let x = cx - scroll_x;
+        let y = if freeze_top { 0.0 } else { -scroll_y };
+
+        let clip_left = if freeze_left { self.frozen_left_w } else { 0.0 };
+        let clip_bottom = if freeze_top {
+            self.frozen_top_h.min(viewport_h)
+        } else {
+            viewport_h
+        };
+
+        let vx0 = x.max(clip_left);
+        let vy0 = y.max(0.0);
+        let vx1 = (x + cw).min(viewport_w);
+        let vy1 = (y + self.frozen_top_h).min(clip_bottom);
+
+        if vx1 <= vx0 || vy1 <= vy0 {
             return None;
         }
-        let name_y = HEADER_TOP_STRIPE_H + 3.0;
-        let y = name_y + (HEADER_NAME_HEIGHT - CLEAR_BTN_SIZE) / 2.0;
+
         Some(Rect {
-            x,
-            y,
-            width: CLEAR_BTN_SIZE,
-            height: CLEAR_BTN_SIZE,
+            x: vx0,
+            y: vy0,
+            width: vx1 - vx0,
+            height: vy1 - vy0,
         })
     }
 
@@ -493,7 +496,6 @@ mod tests {
                 status_label: "Complet".into(),
                 unassigned_count: 0,
                 misplaced_count: 0,
-                has_assignments: true,
                 group_count: 3,
                 group_short_labels: vec!["1".into(), "2".into(), "3".into()],
             })
@@ -582,63 +584,65 @@ mod tests {
     }
 
     #[test]
-    fn col_clear_button_hit_test_and_non_overlap_with_resize_handles() {
+    fn col_header_hit_test_and_viewport_rect_clipping() {
         let model = sample_model(5, 3);
         let hints = OverviewWidthHints {
             max_surname_w: 100.0,
             max_firstname_w: 80.0,
             col_content_w: vec![100.0; 3],
         };
-        let mut overrides = OverviewWidthOverrides::default();
-        // Force column 2 down to minimum user width to verify no overlap even when narrow.
-        overrides
-            .group_list_col_w
-            .insert(model.columns[2].group_list_id, USER_MIN_COL_W);
-        let layout = OverviewLayout::compute(&model, &hints, &overrides);
+        let layout = OverviewLayout::compute(&model, &hints, &OverviewWidthOverrides::default());
 
-        let vw = 800.0;
+        let vw = 420.0;
         let vh = 300.0;
 
-        for col in 0..3 {
-            let btn = layout
-                .col_clear_button_rect(col)
-                .expect("clear button rect should exist for every column");
+        // Every point across a column header (away from resize handles) hits ColHeader.
+        for col in 0..2 {
             let cx = layout.col_x[col];
             let cw = layout.col_widths[col];
-
-            // Inside column header below top stripe, disjoint from both left and right resize handles.
-            assert!(btn.y >= HEADER_TOP_STRIPE_H);
-            assert!(btn.y + btn.height <= layout.frozen_top_h);
-            assert!(btn.x >= cx + RESIZE_HANDLE_HALF_W);
-            assert!(btn.x + btn.width <= cx + cw - RESIZE_HANDLE_HALF_W);
-
-            // Hitting center of button returns ColClearButton and never a resize handle.
-            let bx = btn.x + btn.width / 2.0;
-            let by = btn.y + btn.height / 2.0;
-            assert_eq!(
-                layout.hit_test(bx, by, 0.0, 0.0, vw, vh, true),
-                HitTarget::ColClearButton { col }
-            );
-            assert_eq!(
-                layout.hit_test_resize_handle(bx, by, 0.0, 0.0, vw, vh, true),
-                None
-            );
-
-            // Hitting outside button in same column header returns ColHeader.
-            assert_eq!(
-                layout.hit_test(cx + 8.0, layout.frozen_top_h - 6.0, 0.0, 0.0, vw, vh, true),
-                HitTarget::ColHeader { col }
-            );
+            if cx + cw / 2.0 < vw {
+                assert_eq!(
+                    layout.hit_test(cx + cw / 2.0, 12.0, 0.0, 0.0, vw, vh, true),
+                    HitTarget::ColHeader { col }
+                );
+            }
         }
 
-        // Scroll horizontally and verify hit_test tracks scrolled column header.
-        let scroll_x = layout.col_widths[0];
-        let btn1 = layout.col_clear_button_rect(1).unwrap();
-        let wx = btn1.x + btn1.width / 2.0 - scroll_x;
-        let wy = btn1.y + btn1.height / 2.0;
+        // Frozen header rect clips against frozen_left_w when scrolled partially left,
+        // and stays pinned vertically regardless of scroll_y.
+        let scroll_x = layout.col_widths[0] / 2.0;
+        let rect0 = layout
+            .col_header_viewport_rect(0, scroll_x, 80.0, vw, vh, true)
+            .expect("partially visible col 0 header should have a rect");
+        assert_eq!(rect0.x, layout.frozen_left_w);
+        assert_eq!(rect0.y, 0.0);
+        assert_eq!(rect0.height, layout.frozen_top_h);
+        assert!((rect0.width - (layout.col_widths[0] - scroll_x)).abs() < 1e-6);
+
+        // Fully scrolled behind frozen_left_w -> None.
         assert_eq!(
-            layout.hit_test(wx, wy, scroll_x, 0.0, vw, vh, true),
-            HitTarget::ColClearButton { col: 1 }
+            layout.col_header_viewport_rect(0, layout.col_widths[0], 0.0, vw, vh, true),
+            None
         );
+
+        // Unfrozen and scrolled vertically past header height -> None.
+        assert_eq!(
+            layout.col_header_viewport_rect(0, 0.0, layout.frozen_top_h + 10.0, vw, vh, false),
+            None
+        );
+
+        // Unfrozen and scrolled vertically partway -> clipped at top edge (y = 0).
+        let rect_partial_y = layout
+            .col_header_viewport_rect(0, 0.0, 10.0, vw, vh, false)
+            .expect("partially scrolled unfrozen header should be visible");
+        assert_eq!(rect_partial_y.y, 0.0);
+        assert!((rect_partial_y.height - (layout.frozen_top_h - 10.0)).abs() < 1e-6);
+
+        // Rightmost column clipped against viewport_w.
+        let rect_right = layout
+            .col_header_viewport_rect(2, 0.0, 0.0, layout.col_x[2] + 30.0, vh, true)
+            .expect("partially visible right header should have a rect");
+        assert_eq!(rect_right.x, layout.col_x[2]);
+        assert!((rect_right.width - 30.0).abs() < 1e-6);
     }
 }

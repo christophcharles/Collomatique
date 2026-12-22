@@ -19,7 +19,7 @@ type GeneratedList = (
 );
 
 mod associations_display;
-mod edit_dialog;
+pub(crate) mod edit_dialog;
 mod generate_dialog;
 mod group_lists_display;
 mod naming_dialog;

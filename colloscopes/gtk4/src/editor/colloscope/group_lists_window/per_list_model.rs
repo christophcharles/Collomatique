@@ -43,7 +43,7 @@ impl GroupBlock {
             format!("{expected_min} à {expected_max}")
         };
         format!(
-            "{}\n{} (attendu : {range})\nCliquer pour choisir les élèves de ce groupe",
+            "{}\n{} (attendu : {range})\nCliquer pour gérer ce groupe",
             self.full_label, self.count_label
         )
     }
@@ -57,7 +57,6 @@ pub(crate) struct PerListModel {
     pub list_name: String,
     pub is_associated: bool,
     pub concerned_count: usize,
-    pub has_assignments: bool,
     pub expected_min: u32,
     pub expected_max: u32,
     pub groups: Vec<GroupBlock>,
@@ -154,15 +153,12 @@ impl PerListModel {
             });
         }
 
-        let has_assignments = groups.iter().any(|g| !g.students.is_empty());
-
         Some(PerListModel {
             palette,
             group_list_id: Some(group_list_id),
             list_name: group_list.params().name.clone(),
             is_associated,
             concerned_count,
-            has_assignments,
             expected_min,
             expected_max,
             groups,
@@ -327,7 +323,6 @@ mod tests {
         assert_eq!(model.list_name, "Allemand");
         assert!(model.is_associated);
         assert_eq!(model.concerned_count, 3);
-        assert!(model.has_assignments);
         assert_eq!(model.groups.len(), 3);
         assert_eq!(model.groups[0].label, "Binôme A");
         assert_eq!(model.groups[0].full_label, "Groupe 1 : Binôme A");
@@ -387,39 +382,11 @@ mod tests {
 
         assert!(!model.is_associated);
         assert_eq!(model.concerned_count, 0);
-        assert!(model.has_assignments);
         assert_eq!(model.groups.len(), 2);
         assert_eq!(model.groups[0].students.len(), 1);
         assert_eq!(model.groups[0].students[0].student_id, st_alpha);
         assert!(!model.groups[0].students[0].is_concerned);
         assert!(model.groups[1].students.is_empty());
         assert!(model.unassigned.is_empty());
-    }
-
-    #[test]
-    fn has_assignments_is_false_when_all_groups_are_empty() {
-        let mut data = Data::new();
-        let _st = add_student(&mut data, "Alpha", "Bob");
-
-        let gl = GroupList::from_params(GroupListParameters {
-            name: "Vide".into(),
-            group_names: vec![None, None],
-            ..Default::default()
-        });
-        let gl_id = match apply(&mut data, Op::GroupList(GroupListOp::Add(gl))) {
-            Some(NewId::GroupListId(id)) => id,
-            other => panic!("expected GroupListId, got {other:?}"),
-        };
-
-        let inner = data.get_inner_data();
-        let model = PerListModel::from_document(
-            &inner.params,
-            &inner.colloscope,
-            &inner.display_config,
-            gl_id,
-        )
-        .unwrap();
-
-        assert!(!model.has_assignments);
     }
 }

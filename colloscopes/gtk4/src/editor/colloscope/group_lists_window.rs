@@ -1,6 +1,8 @@
+use std::collections::BTreeSet;
+
 use gtk::prelude::{
-    AdjustmentExt, BoxExt, ButtonExt, GtkWindowExt, IsA, ObjectExt, OrientableExt, SnapshotExt,
-    SymbolicPaintableExt, ToggleButtonExt, WidgetExt,
+    AdjustmentExt, BoxExt, ButtonExt, GtkWindowExt, ObjectExt, OrientableExt, ToggleButtonExt,
+    WidgetExt,
 };
 use relm4::FactorySender;
 use relm4::prelude::{DynamicIndex, FactoryComponent, FactoryVecDeque};
@@ -9,11 +11,16 @@ use relm4::{
 };
 use relm4::{adw, gtk};
 
+use collomatique_ops::GroupListsUpdateOp;
 use collomatique_state_colloscopes::GroupListId;
 use collomatique_state_colloscopes::colloscope_params::Parameters;
 use collomatique_state_colloscopes::colloscopes::Colloscope;
 use collomatique_state_colloscopes::display_config::DisplayConfig;
+use collomatique_state_colloscopes::group_lists::{GroupList, GroupListParameters};
 
+use crate::editor::group_lists::edit_dialog;
+
+mod group_list_header_popover;
 mod group_members_popover;
 mod overview_canvas;
 mod overview_display;
@@ -33,6 +40,12 @@ pub enum ActiveTab {
     GroupList(GroupListId),
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum EditDialogMode {
+    New,
+    Edit(GroupListId),
+}
+
 pub struct Dialog {
     hidden: bool,
     move_front: bool,
@@ -44,6 +57,9 @@ pub struct Dialog {
     overview_display: Controller<overview_display::Display>,
     per_list_display: Controller<per_list_display::Display>,
     tab_buttons: FactoryVecDeque<ListTabButton>,
+    edit_dialog: Controller<edit_dialog::Dialog>,
+    edit_dialog_mode: EditDialogMode,
+    pending_new_list_prev_ids: Option<BTreeSet<GroupListId>>,
 }
 
 #[derive(Debug)]
@@ -55,12 +71,19 @@ pub enum DialogInput {
     SelectTab(ActiveTab),
     UpdateGroupList(GroupListEdit),
     ClearGroupList(GroupListId),
+    AddGroupList,
+    EditGroupList(GroupListId),
+    EditDialogAccepted(GroupList),
+    DeleteGroupList(GroupListId),
+    UpdateGroupListsOp(GroupListsUpdateOp),
+    PresentSelf,
 }
 
 #[derive(Debug)]
 pub enum DialogOutput {
     UpdateGroupList(GroupListEdit),
     ClearGroupList(GroupListId),
+    UpdateGroupListsOp(GroupListsUpdateOp),
     /// The dialog just closed: whoever owns the window underneath should bring
     /// it back to the front, because Windows will not do it on its own.
     PresentParent,
@@ -121,47 +144,19 @@ impl Dialog {
     }
 
     fn rebuild_tab_buttons(&mut self) {
-        let associated_lists: std::collections::BTreeSet<GroupListId> = self
-            .params
-            .group_lists
-            .subjects_associations
-            .iter()
-            .map(|(_, &gl_id)| gl_id)
-            .collect();
-
         let mut lists = Vec::new();
 
-        for (id, gl) in self.params.group_lists.group_list_map.iter() {
-            let is_associated = associated_lists.contains(&id);
-            let concerned = self.params.concerned_students_for_group_list(id);
-            let group_count = gl.params().group_names.len();
-            let placements = self.colloscope.group_list(id);
-            let assigned_concerned = concerned
-                .iter()
-                .filter(|st_id| {
-                    placements
-                        .and_then(|m| m.get(st_id))
-                        .is_some_and(|&g| (g as usize) < group_count)
-                })
-                .count();
-            let unassigned = concerned.len().saturating_sub(assigned_concerned);
-
-            let status = if !is_associated {
-                "Aucune matière associée".to_string()
-            } else if concerned.is_empty() {
-                "Aucun élève inscrit".to_string()
-            } else {
-                match unassigned {
-                    0 => "Complet".to_string(),
-                    1 => "1 sans groupe".to_string(),
-                    n => format!("{n} sans groupe"),
-                }
+        for (id, _) in self.params.group_lists.group_list_map.iter() {
+            let Some(summary) =
+                overview_model::build_group_list_summary(&self.params, &self.colloscope, id)
+            else {
+                continue;
             };
 
             lists.push(ListTabData {
                 group_list_id: id,
-                name: gl.params().name.clone(),
-                tooltip: format!("{} · {}", gl.params().name, status),
+                tooltip: format!("{} · {}", summary.name, summary.status),
+                name: summary.name,
                 active: self.active_tab == ActiveTab::GroupList(id),
             });
         }
@@ -288,8 +283,6 @@ impl SimpleComponent for Dialog {
                     add_css_class: "toolbar",
                     set_orientation: gtk::Orientation::Horizontal,
                     set_spacing: 6,
-                    #[watch]
-                    set_visible: model.has_group_lists(),
 
                     #[name(overview_tab_btn)]
                     gtk::ToggleButton {
@@ -311,6 +304,8 @@ impl SimpleComponent for Dialog {
 
                     gtk::Separator {
                         set_orientation: gtk::Orientation::Vertical,
+                        #[watch]
+                        set_visible: model.has_group_lists(),
                     },
 
                     #[name(tabs_scroller)]
@@ -324,6 +319,13 @@ impl SimpleComponent for Dialog {
                             set_orientation: gtk::Orientation::Horizontal,
                             set_spacing: 4,
                         },
+                    },
+
+                    gtk::Button {
+                        add_css_class: "flat",
+                        set_icon_name: "list-add-symbolic",
+                        set_tooltip_text: Some("Ajouter une liste de groupes"),
+                        connect_clicked => DialogInput::AddGroupList,
                     },
                 },
             }
@@ -345,6 +347,13 @@ impl SimpleComponent for Dialog {
                     overview_display::DisplayOutput::ClearGroupList(id) => {
                         DialogInput::ClearGroupList(id)
                     }
+                    overview_display::DisplayOutput::EditGroupList(id) => {
+                        DialogInput::EditGroupList(id)
+                    }
+                    overview_display::DisplayOutput::DeleteGroupList(id) => {
+                        DialogInput::DeleteGroupList(id)
+                    }
+                    overview_display::DisplayOutput::AddGroupList => DialogInput::AddGroupList,
                 });
 
         let per_list_display =
@@ -357,12 +366,31 @@ impl SimpleComponent for Dialog {
                     per_list_display::DisplayOutput::ClearGroupList(id) => {
                         DialogInput::ClearGroupList(id)
                     }
+                    per_list_display::DisplayOutput::EditGroupList(id) => {
+                        DialogInput::EditGroupList(id)
+                    }
+                    per_list_display::DisplayOutput::DeleteGroupList(id) => {
+                        DialogInput::DeleteGroupList(id)
+                    }
+                    per_list_display::DisplayOutput::UpdateGroupListsOp(op) => {
+                        DialogInput::UpdateGroupListsOp(op)
+                    }
                 });
 
         let tab_buttons = FactoryVecDeque::builder()
             .launch(gtk::Box::default())
             .forward(sender.input_sender(), |msg| match msg {
                 ListTabOutput::Selected(id) => DialogInput::SelectTab(ActiveTab::GroupList(id)),
+            });
+
+        let edit_dialog = edit_dialog::Dialog::builder()
+            .transient_for(&root)
+            .launch(())
+            .forward(sender.input_sender(), |msg| match msg {
+                edit_dialog::DialogOutput::Accepted(group_list) => {
+                    DialogInput::EditDialogAccepted(group_list)
+                }
+                edit_dialog::DialogOutput::PresentParent => DialogInput::PresentSelf,
             });
 
         let model = Dialog {
@@ -376,6 +404,9 @@ impl SimpleComponent for Dialog {
             overview_display,
             per_list_display,
             tab_buttons,
+            edit_dialog,
+            edit_dialog_mode: EditDialogMode::New,
+            pending_new_list_prev_ids: None,
         };
 
         let overview_display_box = model.overview_display.widget();
@@ -415,6 +446,7 @@ impl SimpleComponent for Dialog {
                 self.move_front = true;
             }
             DialogInput::Close => {
+                self.pending_new_list_prev_ids = None;
                 if !self.hidden {
                     self.dismiss_all_popovers();
                     self.hidden = true;
@@ -425,6 +457,18 @@ impl SimpleComponent for Dialog {
                 self.params = params;
                 self.colloscope = colloscope;
                 self.display_config = display_config;
+
+                if let Some(prev_ids) = self.pending_new_list_prev_ids.take()
+                    && let Some((new_id, _)) = self
+                        .params
+                        .group_lists
+                        .group_list_map
+                        .iter()
+                        .find(|(id, _)| !prev_ids.contains(id))
+                {
+                    self.dismiss_all_popovers();
+                    self.active_tab = ActiveTab::GroupList(new_id);
+                }
 
                 if let ActiveTab::GroupList(id) = self.active_tab
                     && !self.is_valid_group_list(id)
@@ -455,6 +499,7 @@ impl SimpleComponent for Dialog {
                     .unwrap();
             }
             DialogInput::SelectTab(new_tab) => {
+                self.pending_new_list_prev_ids = None;
                 if self.active_tab == new_tab {
                     return;
                 }
@@ -469,6 +514,74 @@ impl SimpleComponent for Dialog {
             DialogInput::ClearGroupList(id) => {
                 self.dismiss_all_popovers();
                 sender.output(DialogOutput::ClearGroupList(id)).unwrap();
+            }
+            DialogInput::AddGroupList => {
+                self.dismiss_all_popovers();
+                self.edit_dialog_mode = EditDialogMode::New;
+
+                let mut group_list_params = GroupListParameters::default();
+                let max_group_count = (self.params.students.student_map.len() as u32)
+                    / (group_list_params.students_per_group.start().get());
+                let group_count = max_group_count.max(1) as usize;
+                group_list_params.group_names = vec![None; group_count];
+                let group_list = GroupList::from_params(group_list_params);
+
+                self.edit_dialog
+                    .sender()
+                    .send(edit_dialog::DialogInput::Show(group_list))
+                    .unwrap();
+            }
+            DialogInput::EditGroupList(id) => {
+                self.dismiss_all_popovers();
+                let Some(group_list) = self.params.group_lists.group_list_map.get(&id).cloned()
+                else {
+                    return;
+                };
+                self.edit_dialog_mode = EditDialogMode::Edit(id);
+                self.edit_dialog
+                    .sender()
+                    .send(edit_dialog::DialogInput::Show(group_list))
+                    .unwrap();
+            }
+            DialogInput::EditDialogAccepted(group_list) => match self.edit_dialog_mode {
+                EditDialogMode::New => {
+                    let prev_ids: BTreeSet<GroupListId> = self
+                        .params
+                        .group_lists
+                        .group_list_map
+                        .iter()
+                        .map(|(id, _)| id)
+                        .collect();
+                    self.pending_new_list_prev_ids = Some(prev_ids);
+                    sender
+                        .output(DialogOutput::UpdateGroupListsOp(
+                            GroupListsUpdateOp::AddNewGroupList(group_list),
+                        ))
+                        .unwrap();
+                }
+                EditDialogMode::Edit(id) => {
+                    sender
+                        .output(DialogOutput::UpdateGroupListsOp(
+                            GroupListsUpdateOp::UpdateGroupList(id, group_list),
+                        ))
+                        .unwrap();
+                }
+            },
+            DialogInput::DeleteGroupList(id) => {
+                self.dismiss_all_popovers();
+                sender
+                    .output(DialogOutput::UpdateGroupListsOp(
+                        GroupListsUpdateOp::DeleteGroupList(id),
+                    ))
+                    .unwrap();
+            }
+            DialogInput::UpdateGroupListsOp(op) => {
+                sender.output(DialogOutput::UpdateGroupListsOp(op)).unwrap();
+            }
+            DialogInput::PresentSelf => {
+                if !self.hidden {
+                    self.move_front = true;
+                }
             }
         }
     }
@@ -558,115 +671,4 @@ impl FactoryComponent for ListTabButton {
             }
         }
     }
-}
-
-/// Draw the per-list clear icon button (`edit-delete-symbolic`) inside a GTK4 canvas snapshot.
-/// Always visible; dimmed at low opacity when `enabled == false`, with a subtle destructive
-/// hover pill when `enabled && hovered`.
-#[allow(clippy::too_many_arguments)]
-pub(super) fn draw_clear_icon_button(
-    widget: &impl IsA<gtk::Widget>,
-    snapshot: &gtk::Snapshot,
-    x: f64,
-    y: f64,
-    width: f64,
-    height: f64,
-    header_bg: super::colloscope_display::Rgb,
-    enabled: bool,
-    hovered: bool,
-) {
-    let destructive = if header_bg.is_dark() {
-        super::colloscope_display::Rgb::new(255, 123, 99)
-    } else {
-        super::colloscope_display::Rgb::new(224, 27, 36)
-    };
-
-    if enabled && hovered {
-        let pill_rect = gtk::graphene::Rect::new(x as f32, y as f32, width as f32, height as f32);
-        let radius = (width.min(height) * 0.28).max(4.0) as f32;
-        let rr = gtk::gsk::RoundedRect::from_rect(pill_rect, radius);
-        let bg_alpha = if header_bg.is_dark() { 0.22 } else { 0.14 };
-        snapshot.push_rounded_clip(&rr);
-        snapshot.append_color(&destructive.to_rgba(bg_alpha), &pill_rect);
-        snapshot.pop();
-    }
-
-    let icon_rgba = if !enabled {
-        header_bg.muted_text().to_rgba(0.30)
-    } else if hovered {
-        destructive.to_rgba(1.0)
-    } else {
-        header_bg.muted_text().to_rgba(0.90)
-    };
-
-    let icon_size = 14.0_f64.min(width - 4.0).min(height - 4.0).max(8.0);
-    let icon_x = (x + (width - icon_size) / 2.0).round();
-    let icon_y = (y + (height - icon_size) / 2.0).round();
-
-    let icon_theme = gtk::IconTheme::for_display(&widget.display());
-    let scale = widget.scale_factor().max(1);
-    if icon_theme.has_icon("edit-delete-symbolic") {
-        let paintable = icon_theme.lookup_icon(
-            "edit-delete-symbolic",
-            &[],
-            icon_size.round() as i32,
-            scale,
-            gtk::TextDirection::None,
-            gtk::IconLookupFlags::FORCE_SYMBOLIC,
-        );
-        if paintable.is_symbolic() {
-            snapshot.save();
-            snapshot.translate(&gtk::graphene::Point::new(icon_x as f32, icon_y as f32));
-            paintable.snapshot_symbolic(snapshot, icon_size, icon_size, &[icon_rgba]);
-            snapshot.restore();
-            return;
-        }
-    }
-
-    draw_clear_icon_fallback(snapshot, icon_x, icon_y, icon_size, icon_rgba);
-}
-
-fn draw_clear_icon_fallback(
-    snapshot: &gtk::Snapshot,
-    x: f64,
-    y: f64,
-    size: f64,
-    color: gtk::gdk::RGBA,
-) {
-    let cr = snapshot.append_cairo(&gtk::graphene::Rect::new(
-        x as f32,
-        y as f32,
-        size as f32,
-        size as f32,
-    ));
-    cr.set_source_rgba(
-        color.red() as f64,
-        color.green() as f64,
-        color.blue() as f64,
-        color.alpha() as f64,
-    );
-    cr.set_line_width((size / 10.0).max(1.2));
-    cr.set_line_cap(gtk::cairo::LineCap::Round);
-    cr.set_line_join(gtk::cairo::LineJoin::Round);
-
-    let lid_y = y + size * 0.24;
-    cr.move_to(x + size * 0.16, lid_y);
-    cr.line_to(x + size * 0.84, lid_y);
-    cr.move_to(x + size * 0.38, lid_y);
-    cr.line_to(x + size * 0.38, y + size * 0.12);
-    cr.line_to(x + size * 0.62, y + size * 0.12);
-    cr.line_to(x + size * 0.62, lid_y);
-    let _ = cr.stroke();
-
-    cr.move_to(x + size * 0.25, lid_y);
-    cr.line_to(x + size * 0.30, y + size * 0.86);
-    cr.line_to(x + size * 0.70, y + size * 0.86);
-    cr.line_to(x + size * 0.75, lid_y);
-    let _ = cr.stroke();
-
-    cr.move_to(x + size * 0.43, y + size * 0.40);
-    cr.line_to(x + size * 0.44, y + size * 0.72);
-    cr.move_to(x + size * 0.57, y + size * 0.40);
-    cr.line_to(x + size * 0.56, y + size * 0.72);
-    let _ = cr.stroke();
 }

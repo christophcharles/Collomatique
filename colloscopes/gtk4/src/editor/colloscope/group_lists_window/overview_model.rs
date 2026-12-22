@@ -4,7 +4,7 @@ use collomatique_state_colloscopes::colloscope_params::Parameters;
 use collomatique_state_colloscopes::colloscopes::Colloscope;
 use collomatique_state_colloscopes::display_config::DisplayConfig;
 use collomatique_state_colloscopes::group_lists::GroupList;
-use collomatique_state_colloscopes::{GroupListId, StudentId};
+use collomatique_state_colloscopes::{GroupListId, StudentId, SubjectId};
 
 use super::super::colloscope_display::Rgb;
 
@@ -46,6 +46,105 @@ pub(crate) fn build_group_list_edit(
     Some(GroupListEdit {
         group_list_id,
         placements: filtered_placements,
+    })
+}
+
+/// Compact human-readable summary of a group list, shared by the overview header
+/// popover, the per-list footer card, and the bottom tab bar.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct GroupListSummary {
+    pub name: String,
+    pub status: String,
+    pub compact_info: String,
+    pub subjects_line: Option<String>,
+    pub has_assignments: bool,
+}
+
+/// Build a [`GroupListSummary`] for `group_list_id`, returning `None` if it does
+/// not exist in `params`.
+pub(crate) fn build_group_list_summary(
+    params: &Parameters,
+    colloscope: &Colloscope,
+    group_list_id: GroupListId,
+) -> Option<GroupListSummary> {
+    let gl = params.group_lists.group_list_map.get(&group_list_id)?;
+    let gl_params = gl.params();
+
+    let group_count = gl_params.group_names.len();
+    let group_part = if group_count <= 1 {
+        format!("{group_count} groupe")
+    } else {
+        format!("{group_count} groupes")
+    };
+
+    let start = gl_params.students_per_group.start().get();
+    let end = gl_params.students_per_group.end().get();
+    let size_part = if start == end {
+        if start <= 1 {
+            format!("{start} élève / groupe")
+        } else {
+            format!("{start} élèves / groupe")
+        }
+    } else {
+        format!("{start} à {end} élèves / groupe")
+    };
+    let compact_info = format!("{group_part} · {size_part}");
+
+    let associated_subject_ids: BTreeSet<SubjectId> = params
+        .group_lists
+        .subjects_associations
+        .iter()
+        .filter_map(|((_, subj_id), &gl_id)| (gl_id == group_list_id).then_some(subj_id))
+        .collect();
+    let is_associated = !associated_subject_ids.is_empty();
+
+    let subject_names: Vec<&str> = params
+        .subjects
+        .ordered_subject_list
+        .iter()
+        .filter_map(|(subj_id, subj)| {
+            associated_subject_ids
+                .contains(&subj_id)
+                .then_some(subj.parameters.name.as_str())
+        })
+        .collect();
+    let subjects_line = match subject_names.len() {
+        0 => None,
+        1 => Some(format!("Matière : {}", subject_names[0])),
+        _ => Some(format!("Matières : {}", subject_names.join(", "))),
+    };
+
+    let concerned = params.concerned_students_for_group_list(group_list_id);
+    let placements = group_list_placements(params, colloscope, group_list_id);
+    let assigned_concerned = concerned
+        .iter()
+        .filter(|st_id| {
+            placements
+                .get(st_id)
+                .is_some_and(|&g| (g as usize) < group_count)
+        })
+        .count();
+    let unassigned_count = concerned.len().saturating_sub(assigned_concerned);
+    let has_assignments = placements.values().any(|&g| (g as usize) < group_count);
+
+    let status = if !is_associated {
+        "Aucune matière associée".to_string()
+    } else if concerned.is_empty() {
+        "Aucun élève inscrit".to_string()
+    } else {
+        match unassigned_count {
+            0 => "Complet".to_string(),
+            1 => "1 sans groupe".to_string(),
+            n => format!("{n} sans groupe"),
+        }
+    };
+
+    Some(GroupListSummary {
+        name: gl_params.name.clone(),
+        status,
+        compact_info,
+        subjects_line,
+        has_assignments,
     })
 }
 
@@ -199,7 +298,6 @@ pub(crate) struct OverviewColumn {
     pub status_label: String,
     pub unassigned_count: usize,
     pub misplaced_count: usize,
-    pub has_assignments: bool,
     pub group_count: usize,
     /// All cell display labels used in this column (used to size the column width).
     pub group_short_labels: Vec<String>,
@@ -222,11 +320,14 @@ impl OverviewColumn {
                 )
             };
             format!(
-                "{}\n{} · {}\n{}",
+                "{}\n{} · {}\n{}\nCliquer pour gérer la liste de groupes",
                 self.name, self.status_label, groups_str, misplaced_str
             )
         } else {
-            format!("{}\n{} · {}", self.name, self.status_label, groups_str)
+            format!(
+                "{}\n{} · {}\nCliquer pour gérer la liste de groupes",
+                self.name, self.status_label, groups_str
+            )
         }
     }
 }
@@ -339,7 +440,6 @@ impl OverviewModel {
                 .iter()
                 .filter(|&(st_id, &g)| (g as usize) < group_count && !concerned.contains(st_id))
                 .count();
-            let has_assignments = placements.values().any(|&g| (g as usize) < group_count);
 
             let status_label = if !is_associated {
                 "Aucune matière associée".to_string()
@@ -379,7 +479,6 @@ impl OverviewModel {
                 status_label,
                 unassigned_count,
                 misplaced_count,
-                has_assignments,
                 group_count,
                 group_short_labels,
             });
@@ -451,16 +550,19 @@ impl OverviewModel {
         }
     }
 
+    pub fn find_col(&self, group_list_id: GroupListId) -> Option<usize> {
+        self.columns
+            .iter()
+            .position(|c| c.group_list_id == group_list_id)
+    }
+
     pub fn find_cell(
         &self,
         student_id: StudentId,
         group_list_id: GroupListId,
     ) -> Option<(usize, usize)> {
         let row = self.rows.iter().position(|r| r.student_id == student_id)?;
-        let col = self
-            .columns
-            .iter()
-            .position(|c| c.group_list_id == group_list_id)?;
+        let col = self.find_col(group_list_id)?;
         Some((row, col))
     }
 }
@@ -657,21 +759,18 @@ mod tests {
         assert_eq!(model.columns[0].status_label, "Aucune matière associée");
         assert_eq!(model.columns[0].unassigned_count, 0);
         assert_eq!(model.columns[0].misplaced_count, 1);
-        assert!(model.columns[0].has_assignments);
 
         assert_eq!(model.columns[1].name, "Maths");
         assert!(model.columns[1].is_associated);
         assert_eq!(model.columns[1].unassigned_count, 2);
         assert_eq!(model.columns[1].misplaced_count, 0);
         assert_eq!(model.columns[1].status_label, "2 sans groupe");
-        assert!(model.columns[1].has_assignments);
 
         assert_eq!(model.columns[2].name, "Physique");
         assert!(model.columns[2].is_associated);
         assert_eq!(model.columns[2].unassigned_count, 0);
         assert_eq!(model.columns[2].misplaced_count, 0);
         assert_eq!(model.columns[2].status_label, "Complet");
-        assert!(model.columns[2].has_assignments);
 
         // Rows sorted by (surname, firstname): Alpha, Beta, Zola.
         assert_eq!(model.rows.len(), 3);
@@ -798,10 +897,157 @@ mod tests {
         assert_eq!(model.columns.len(), 2);
         assert_eq!(model.columns[0].group_list_id, unassoc_id);
         assert_eq!(model.columns[0].status_label, "Aucune matière associée");
-        assert!(!model.columns[0].has_assignments);
 
         assert_eq!(model.columns[1].group_list_id, empty_enrolled_id);
         assert_eq!(model.columns[1].status_label, "Aucun élève inscrit");
-        assert!(!model.columns[1].has_assignments);
+    }
+
+    #[test]
+    fn build_group_list_summary_formats_counts_subjects_and_statuses() {
+        use collomatique_state_colloscopes::NonEmptyRangeInclusive;
+        use std::num::NonZeroU32;
+
+        let mut data = Data::new();
+        let p1 = add_period(&mut data);
+        let p2 = add_period(&mut data);
+        let subj_maths = add_subject(&mut data, "Maths");
+        let subj_phys = add_subject(&mut data, "Physique");
+        let st1 = add_student(&mut data, "Alpha", "Alice");
+        let st2 = add_student(&mut data, "Beta", "Bob");
+
+        apply(
+            &mut data,
+            Op::Assignment(AssignmentOp::SetRow(
+                p1,
+                subj_maths,
+                BTreeSet::from([st1, st2]),
+            )),
+        );
+        apply(
+            &mut data,
+            Op::Assignment(AssignmentOp::SetRow(p1, subj_phys, BTreeSet::from([st1]))),
+        );
+
+        // 1 group, 1..=1 student per group, unassociated
+        let gl_single = match apply(
+            &mut data,
+            Op::GroupList(GroupListOp::Add(GroupList::from_params(
+                GroupListParameters {
+                    name: "Solo".into(),
+                    students_per_group: NonEmptyRangeInclusive::new(
+                        NonZeroU32::new(1).unwrap()..=NonZeroU32::new(1).unwrap(),
+                    )
+                    .unwrap(),
+                    group_names: vec![None],
+                },
+            ))),
+        ) {
+            Some(NewId::GroupListId(id)) => id,
+            other => panic!("expected GroupListId, got {other:?}"),
+        };
+
+        // 3 groups, 2..=3 students per group, associated with Maths and Physique (across 2 periods)
+        let gl_multi = match apply(
+            &mut data,
+            Op::GroupList(GroupListOp::Add(GroupList::from_params(
+                GroupListParameters {
+                    name: "Trinômes".into(),
+                    students_per_group: NonEmptyRangeInclusive::new(
+                        NonZeroU32::new(2).unwrap()..=NonZeroU32::new(3).unwrap(),
+                    )
+                    .unwrap(),
+                    group_names: vec![None, None, None],
+                },
+            ))),
+        ) {
+            Some(NewId::GroupListId(id)) => id,
+            other => panic!("expected GroupListId, got {other:?}"),
+        };
+        apply(
+            &mut data,
+            Op::GroupList(GroupListOp::AssignToSubject(p1, subj_phys, Some(gl_multi))),
+        );
+        apply(
+            &mut data,
+            Op::GroupList(GroupListOp::AssignToSubject(p1, subj_maths, Some(gl_multi))),
+        );
+        // Duplicate association on p2 should not duplicate subject name.
+        apply(
+            &mut data,
+            Op::GroupList(GroupListOp::AssignToSubject(p2, subj_maths, Some(gl_multi))),
+        );
+        apply(
+            &mut data,
+            Op::Colloscope(ColloscopeOp::SetGroupList(
+                gl_multi,
+                BTreeMap::from([(st1, 0)]),
+            )),
+        );
+
+        // 2 groups, 2..=2 students per group, single subject
+        let gl_one_subj = match apply(
+            &mut data,
+            Op::GroupList(GroupListOp::Add(GroupList::from_params(
+                GroupListParameters {
+                    name: "Binômes".into(),
+                    students_per_group: NonEmptyRangeInclusive::new(
+                        NonZeroU32::new(2).unwrap()..=NonZeroU32::new(2).unwrap(),
+                    )
+                    .unwrap(),
+                    group_names: vec![None, None],
+                },
+            ))),
+        ) {
+            Some(NewId::GroupListId(id)) => id,
+            other => panic!("expected GroupListId, got {other:?}"),
+        };
+        apply(
+            &mut data,
+            Op::GroupList(GroupListOp::AssignToSubject(
+                p2,
+                subj_phys,
+                Some(gl_one_subj),
+            )),
+        );
+
+        let inner = data.get_inner_data();
+
+        let s_single = build_group_list_summary(&inner.params, &inner.colloscope, gl_single)
+            .expect("summary should exist");
+        assert_eq!(s_single.name, "Solo");
+        assert_eq!(s_single.status, "Aucune matière associée");
+        assert_eq!(s_single.compact_info, "1 groupe · 1 élève / groupe");
+        assert_eq!(s_single.subjects_line, None);
+        assert!(!s_single.has_assignments);
+
+        let s_multi = build_group_list_summary(&inner.params, &inner.colloscope, gl_multi)
+            .expect("summary should exist");
+        assert_eq!(s_multi.name, "Trinômes");
+        assert_eq!(s_multi.status, "1 sans groupe");
+        assert_eq!(s_multi.compact_info, "3 groupes · 2 à 3 élèves / groupe");
+        // Canonical ordered_subject_list order (`add_subject` uses `AddAfter(None)`, so
+        // Physique is ordered before Maths), deduplicated across p1/p2.
+        assert_eq!(
+            s_multi.subjects_line.as_deref(),
+            Some("Matières : Physique, Maths")
+        );
+        assert!(s_multi.has_assignments);
+
+        let s_one = build_group_list_summary(&inner.params, &inner.colloscope, gl_one_subj)
+            .expect("summary should exist");
+        assert_eq!(s_one.compact_info, "2 groupes · 2 élèves / groupe");
+        assert_eq!(s_one.subjects_line.as_deref(), Some("Matière : Physique"));
+        assert_eq!(s_one.status, "Aucun élève inscrit");
+        assert!(!s_one.has_assignments);
+
+        // Verify OverviewColumn::header_tooltip ends with action hint on both branches.
+        let model =
+            OverviewModel::from_document(&inner.params, &inner.colloscope, &inner.display_config);
+        for col in &model.columns {
+            assert!(
+                col.header_tooltip()
+                    .ends_with("\nCliquer pour gérer la liste de groupes")
+            );
+        }
     }
 }

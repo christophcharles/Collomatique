@@ -3,7 +3,11 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::rc::Rc;
 
 use gtk::pango;
-use gtk::prelude::{AdjustmentExt, BoxExt, CheckButtonExt, OrientableExt, PopoverExt, WidgetExt};
+use gtk::prelude::{
+    AdjustmentExt, BoxExt, ButtonExt, CheckButtonExt, EditableExt, EntryExt, ObjectExt,
+    OrientableExt, PopoverExt, WidgetExt,
+};
+use non_empty_string::NonEmptyString;
 use relm4::gtk;
 use relm4::prelude::{DynamicIndex, FactoryComponent, FactoryVecDeque};
 use relm4::{Component, ComponentParts, ComponentSender, FactorySender};
@@ -25,6 +29,8 @@ pub struct GroupPopoverOpenData {
     pub group_index: u32,
     pub title: String,
     pub subtitle: String,
+    pub custom_name: String,
+    pub default_name: String,
     pub students: Vec<PopoverStudentInfo>,
     pub pointing_to: gtk::gdk::Rectangle,
 }
@@ -33,6 +39,8 @@ pub struct GroupPopoverOpenData {
 pub struct GroupPopoverSyncData {
     pub title: String,
     pub subtitle: String,
+    pub custom_name: String,
+    pub default_name: String,
     pub students: Vec<PopoverStudentInfo>,
 }
 
@@ -42,12 +50,15 @@ pub enum GroupPopoverInput {
     Sync(GroupPopoverSyncData),
     Close,
     Closed,
+    NameChanged(String),
+    CommitName,
     ToggleStudent(StudentId, bool),
 }
 
 #[derive(Debug)]
 pub enum GroupPopoverOutput {
     ToggleMember(u32, StudentId, bool),
+    RenameGroup(u32, Option<NonEmptyString>),
     Closed,
 }
 
@@ -55,6 +66,11 @@ pub struct Popover {
     open_group: Option<u32>,
     title: String,
     subtitle: String,
+    saved_name: String,
+    draft_name: String,
+    default_name: String,
+    name_entry_dirty: bool,
+    suppress_entry_changed: Rc<Cell<bool>>,
     students_by_id: BTreeMap<StudentId, PopoverStudentInfo>,
     /// Students already in this group when the popover opened (pinned on top).
     pinned_order: Vec<StudentId>,
@@ -123,6 +139,39 @@ impl Component for Popover {
                         set_label: &model.subtitle,
                         #[watch]
                         set_tooltip_text: Some(&model.subtitle),
+                    },
+                },
+
+                gtk::Separator {
+                    set_orientation: gtk::Orientation::Horizontal,
+                },
+
+                // Inline group rename
+                gtk::Box {
+                    set_orientation: gtk::Orientation::Horizontal,
+                    add_css_class: "linked",
+                    set_hexpand: true,
+
+                    #[name(name_entry)]
+                    gtk::Entry {
+                        set_hexpand: true,
+                        #[watch]
+                        set_placeholder_text: Some(&model.default_name),
+                        connect_activate => GroupPopoverInput::CommitName,
+                    },
+
+                    #[name(name_commit_btn)]
+                    gtk::Button {
+                        set_icon_name: "object-select-symbolic",
+                        #[watch]
+                        set_sensitive: model.is_name_dirty(),
+                        #[watch]
+                        set_tooltip_text: Some(if model.is_name_dirty() {
+                            "Enregistrer le nom du groupe"
+                        } else {
+                            "Modifiez le nom pour l'enregistrer"
+                        }),
+                        connect_clicked => GroupPopoverInput::CommitName,
                     },
                 },
 
@@ -245,10 +294,12 @@ impl Component for Popover {
 
         let key_ctrl = gtk::EventControllerKey::new();
         {
-            let input_sender = sender.input_sender().clone();
+            let popover_weak = root.downgrade();
             key_ctrl.connect_key_pressed(move |_, key, _keycode, _mods| {
                 if key == gtk::gdk::Key::Escape {
-                    input_sender.emit(GroupPopoverInput::Close);
+                    if let Some(popover) = popover_weak.upgrade() {
+                        popover.popdown();
+                    }
                     gtk::glib::Propagation::Stop
                 } else {
                     gtk::glib::Propagation::Proceed
@@ -261,6 +312,11 @@ impl Component for Popover {
             open_group: None,
             title: String::new(),
             subtitle: String::new(),
+            saved_name: String::new(),
+            draft_name: String::new(),
+            default_name: String::new(),
+            name_entry_dirty: false,
+            suppress_entry_changed: Rc::new(Cell::new(false)),
             students_by_id: BTreeMap::new(),
             pinned_order: Vec::new(),
             unassigned_order: Vec::new(),
@@ -279,19 +335,34 @@ impl Component for Popover {
         let other_group_entries_widget = model.other_group_entries.widget();
         let widgets = view_output!();
 
+        {
+            let input_sender = sender.input_sender().clone();
+            let suppress = Rc::clone(&model.suppress_entry_changed);
+            widgets.name_entry.connect_changed(move |entry| {
+                if !suppress.get() {
+                    input_sender.emit(GroupPopoverInput::NameChanged(entry.text().into()));
+                }
+            });
+        }
+
         ComponentParts { model, widgets }
     }
 
-    fn update(&mut self, msg: Self::Input, sender: ComponentSender<Self>, _root: &Self::Root) {
+    fn update(&mut self, msg: Self::Input, sender: ComponentSender<Self>, root: &Self::Root) {
         self.pending_popup = None;
         self.pending_popdown = false;
         self.reset_scroll = false;
+        self.name_entry_dirty = false;
 
         match msg {
             GroupPopoverInput::Open(data) => {
                 self.open_group = Some(data.group_index);
                 self.title = data.title;
                 self.subtitle = data.subtitle;
+                self.saved_name = data.custom_name.clone();
+                self.draft_name = data.custom_name;
+                self.default_name = data.default_name;
+                self.name_entry_dirty = true;
                 let (pinned, unassigned, other) = partition_students_for_open(&data.students);
                 self.pinned_order = pinned;
                 self.unassigned_order = unassigned;
@@ -311,6 +382,12 @@ impl Component for Popover {
                 }
                 self.title = data.title;
                 self.subtitle = data.subtitle;
+                self.default_name = data.default_name;
+                if self.saved_name != data.custom_name {
+                    self.saved_name = data.custom_name.clone();
+                    self.draft_name = data.custom_name;
+                    self.name_entry_dirty = true;
+                }
                 let new_ids: BTreeSet<StudentId> =
                     data.students.iter().map(|s| s.student_id).collect();
                 self.pinned_order.retain(|id| new_ids.contains(id));
@@ -345,13 +422,31 @@ impl Component for Popover {
             GroupPopoverInput::Close => {
                 if self.open_group.take().is_some() {
                     self.pending_popdown = true;
-                    sender.output(GroupPopoverOutput::Closed).unwrap();
                 }
             }
             GroupPopoverInput::Closed => {
-                if self.open_group.take().is_some() {
+                if !root.is_visible() && self.open_group.take().is_some() {
                     sender.output(GroupPopoverOutput::Closed).unwrap();
                 }
+            }
+            GroupPopoverInput::NameChanged(text) => {
+                self.draft_name = text;
+            }
+            GroupPopoverInput::CommitName => {
+                let Some(group_index) = self.open_group else {
+                    return;
+                };
+                if !self.is_name_dirty() {
+                    return;
+                }
+                let trimmed = self.draft_name.trim().to_string();
+                let new_name = NonEmptyString::new(trimmed.clone()).ok();
+                self.saved_name = trimmed.clone();
+                self.draft_name = trimmed;
+                self.name_entry_dirty = true;
+                sender
+                    .output(GroupPopoverOutput::RenameGroup(group_index, new_name))
+                    .unwrap();
             }
             GroupPopoverInput::ToggleStudent(student_id, checked) => {
                 let Some(group_index) = self.open_group else {
@@ -375,6 +470,17 @@ impl Component for Popover {
     }
 
     fn post_view(&self, widgets: &mut Self::Widgets, _sender: ComponentSender<Self>) {
+        if self.name_entry_dirty {
+            self.suppress_entry_changed.set(true);
+            widgets.name_entry.set_text(&self.draft_name);
+            widgets.name_entry.set_position(-1);
+            self.suppress_entry_changed.set(false);
+        }
+        if self.is_name_dirty() {
+            widgets.name_commit_btn.add_css_class("suggested-action");
+        } else {
+            widgets.name_commit_btn.remove_css_class("suggested-action");
+        }
         if self.reset_scroll {
             widgets.scrolled_window.vadjustment().set_value(0.0);
         }
@@ -408,6 +514,10 @@ fn partition_students_for_open(
 }
 
 impl Popover {
+    fn is_name_dirty(&self) -> bool {
+        self.draft_name.trim() != self.saved_name.trim()
+    }
+
     fn build_items(&self, order: &[StudentId]) -> Vec<MemberCheckData> {
         order
             .iter()

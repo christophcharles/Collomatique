@@ -1,15 +1,19 @@
 use std::cell::Cell;
 
+use gtk::pango;
 use gtk::prelude::{
-    BoxExt, Cast, CastNone, EventControllerExt, GestureSingleExt, GtkWindowExt, ObjectExt,
-    OrientableExt, WidgetExt,
+    BoxExt, ButtonExt, Cast, CastNone, EventControllerExt, GestureSingleExt, GtkWindowExt,
+    ObjectExt, OrientableExt, WidgetExt,
 };
+use non_empty_string::NonEmptyString;
 use relm4::{Component, ComponentController, ComponentParts, ComponentSender, Controller};
 use relm4::{adw, gtk};
 
+use collomatique_ops::GroupListsUpdateOp;
 use collomatique_state_colloscopes::colloscope_params::Parameters;
 use collomatique_state_colloscopes::colloscopes::Colloscope;
 use collomatique_state_colloscopes::display_config::DisplayConfig;
+use collomatique_state_colloscopes::group_lists::GroupList;
 use collomatique_state_colloscopes::{GroupListId, StudentId};
 
 use super::group_members_popover::{
@@ -17,7 +21,8 @@ use super::group_members_popover::{
     PopoverStudentInfo,
 };
 use super::overview_model::{
-    GroupListEdit, build_group_list_edit, format_group_full_label, group_list_placements,
+    GroupListEdit, GroupListSummary, build_group_list_edit, build_group_list_summary,
+    format_group_full_label, group_list_placements,
 };
 use super::per_list_canvas::{OpenPopoverTarget, PerGroupListCanvas};
 use super::per_list_model::{DropTarget, PerListModel};
@@ -47,12 +52,15 @@ pub enum DisplayInput {
     StudentClicked(StudentId, gtk::gdk::Rectangle),
     GroupClicked(u32, gtk::gdk::Rectangle),
     StudentDropped(StudentId, DropTarget),
+    EditClicked,
     ClearClicked,
+    DeleteClicked,
     CanvasScrolled,
     WindowPressedOutsidePopover,
     DismissPopover,
     PopoverSelectGroup(StudentId, GroupListId, Option<u32>),
     PopoverToggleMember(u32, StudentId, bool),
+    PopoverRenameGroup(u32, Option<NonEmptyString>),
     PopoverClosed(PopoverKind),
 }
 
@@ -60,6 +68,9 @@ pub enum DisplayInput {
 pub enum DisplayOutput {
     UpdateGroupList(GroupListEdit),
     ClearGroupList(GroupListId),
+    EditGroupList(GroupListId),
+    DeleteGroupList(GroupListId),
+    UpdateGroupListsOp(GroupListsUpdateOp),
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -75,6 +86,7 @@ pub struct Display {
     group_list_id: Option<GroupListId>,
     empty_reason: Option<EmptyReason>,
     model_data: PerListModel,
+    summary: Option<GroupListSummary>,
     canvas: PerGroupListCanvas,
     student_popover: Controller<student_group_popover::Popover>,
     group_popover: Controller<group_members_popover::Popover>,
@@ -96,12 +108,102 @@ impl Component for Display {
             set_hexpand: true,
             set_vexpand: true,
 
-            #[local_ref]
-            canvas_widget -> PerGroupListCanvas {
+            #[name(canvas_overlay)]
+            gtk::Overlay {
                 set_hexpand: true,
                 set_vexpand: true,
                 #[watch]
                 set_visible: model.empty_reason.is_none(),
+
+                #[local_ref]
+                canvas_widget -> PerGroupListCanvas {
+                    set_hexpand: true,
+                    set_vexpand: true,
+                },
+
+                #[name(footer_card)]
+                add_overlay = &gtk::Box {
+                    add_css_class: "card",
+                    set_orientation: gtk::Orientation::Vertical,
+
+                    gtk::Box {
+                        set_orientation: gtk::Orientation::Vertical,
+                        set_spacing: 8,
+                        set_margin_top: 10,
+                        set_margin_bottom: 10,
+                        set_margin_start: 8,
+                        set_margin_end: 8,
+
+                        gtk::Box {
+                            set_orientation: gtk::Orientation::Vertical,
+                            set_spacing: 2,
+
+                            gtk::Label {
+                                add_css_class: "caption",
+                                add_css_class: "dimmed",
+                                set_use_markup: false,
+                                set_halign: gtk::Align::Start,
+                                set_xalign: 0.0,
+                                set_wrap: true,
+                                set_wrap_mode: pango::WrapMode::WordChar,
+                                #[watch]
+                                set_label: model.summary.as_ref().map(|s| s.compact_info.as_str()).unwrap_or(""),
+                            },
+
+                            gtk::Label {
+                                add_css_class: "caption",
+                                add_css_class: "dimmed",
+                                set_use_markup: false,
+                                set_halign: gtk::Align::Start,
+                                set_xalign: 0.0,
+                                set_wrap: true,
+                                set_wrap_mode: pango::WrapMode::WordChar,
+                                #[watch]
+                                set_visible: model.summary.as_ref().and_then(|s| s.subjects_line.as_ref()).is_some(),
+                                #[watch]
+                                set_label: model.summary.as_ref().and_then(|s| s.subjects_line.as_deref()).unwrap_or(""),
+                            },
+                        },
+
+                        gtk::Button {
+                            set_hexpand: true,
+                            set_tooltip_text: Some("Modifier les paramètres de cette liste"),
+                            connect_clicked => DisplayInput::EditClicked,
+                            adw::ButtonContent {
+                                set_icon_name: "document-edit-symbolic",
+                                set_label: "Paramètres…",
+                            },
+                        },
+
+                        gtk::Box {
+                            set_orientation: gtk::Orientation::Horizontal,
+                            set_spacing: 6,
+                            set_hexpand: true,
+
+                            gtk::Button {
+                                set_hexpand: true,
+                                set_label: "Vider",
+                                #[watch]
+                                set_sensitive: model.has_assignments(),
+                                #[watch]
+                                set_tooltip_text: Some(if model.has_assignments() {
+                                    "Effacer toutes les affectations de cette liste"
+                                } else {
+                                    "Aucune affectation à effacer"
+                                }),
+                                connect_clicked => DisplayInput::ClearClicked,
+                            },
+
+                            gtk::Button {
+                                add_css_class: "destructive-action",
+                                set_hexpand: true,
+                                set_label: "Supprimer",
+                                set_tooltip_text: Some("Supprimer cette liste de groupes"),
+                                connect_clicked => DisplayInput::DeleteClicked,
+                            },
+                        },
+                    },
+                },
             },
 
             adw::Clamp {
@@ -149,6 +251,35 @@ impl Component for Display {
                             #[watch]
                             set_label: model.empty_description(),
                         },
+
+                        gtk::Box {
+                            set_orientation: gtk::Orientation::Horizontal,
+                            set_spacing: 8,
+                            set_halign: gtk::Align::Center,
+                            set_margin_top: 10,
+                            #[watch]
+                            set_visible: model.empty_reason == Some(EmptyReason::NoGroupsDefined),
+
+                            gtk::Button {
+                                add_css_class: "suggested-action",
+                                set_tooltip_text: Some("Modifier les paramètres de cette liste"),
+                                connect_clicked => DisplayInput::EditClicked,
+                                adw::ButtonContent {
+                                    set_icon_name: "document-edit-symbolic",
+                                    set_label: "Paramètres…",
+                                },
+                            },
+
+                            gtk::Button {
+                                add_css_class: "destructive-action",
+                                set_tooltip_text: Some("Supprimer cette liste de groupes"),
+                                connect_clicked => DisplayInput::DeleteClicked,
+                                adw::ButtonContent {
+                                    set_icon_name: "user-trash-symbolic",
+                                    set_label: "Supprimer la liste",
+                                },
+                            },
+                        },
                     },
                 },
             },
@@ -181,12 +312,6 @@ impl Component for Display {
         }
         {
             let input_sender = sender.input_sender().clone();
-            canvas.set_on_clear_clicked(move || {
-                input_sender.emit(DisplayInput::ClearClicked);
-            });
-        }
-        {
-            let input_sender = sender.input_sender().clone();
             canvas.set_on_scrolled(move || {
                 input_sender.emit(DisplayInput::CanvasScrolled);
             });
@@ -207,6 +332,9 @@ impl Component for Display {
                 GroupPopoverOutput::ToggleMember(group_index, student_id, checked) => {
                     DisplayInput::PopoverToggleMember(group_index, student_id, checked)
                 }
+                GroupPopoverOutput::RenameGroup(group_index, new_name) => {
+                    DisplayInput::PopoverRenameGroup(group_index, new_name)
+                }
                 GroupPopoverOutput::Closed => DisplayInput::PopoverClosed(PopoverKind::Group),
             });
 
@@ -217,6 +345,7 @@ impl Component for Display {
             group_list_id: None,
             empty_reason: Some(EmptyReason::NoListSelected),
             model_data: PerListModel::default(),
+            summary: None,
             canvas,
             student_popover,
             group_popover,
@@ -226,6 +355,45 @@ impl Component for Display {
 
         let canvas_widget = &model.canvas;
         let widgets = view_output!();
+
+        widgets
+            .canvas_overlay
+            .set_measure_overlay(&widgets.footer_card, false);
+        widgets
+            .canvas_overlay
+            .set_clip_overlay(&widgets.footer_card, true);
+        {
+            let canvas = model.canvas.clone();
+            widgets
+                .canvas_overlay
+                .connect_get_child_position(move |overlay, child| {
+                    let ow = overlay.width();
+                    let oh = overlay.height();
+                    if ow <= 0 || oh <= 0 {
+                        return None;
+                    }
+                    let (min_w, _, _, _) = child.measure(gtk::Orientation::Horizontal, -1);
+                    let target_w = canvas.vessel_width().round() as i32;
+                    let alloc_w = target_w.max(min_w).min(ow).max(1);
+                    let (min_h, nat_h, _, _) = child.measure(gtk::Orientation::Vertical, alloc_w);
+                    let alloc_h = nat_h.max(min_h).min(oh).max(1);
+                    canvas.set_footer_size(min_w as f64, alloc_h as f64);
+                    Some(gtk::gdk::Rectangle::new(
+                        (ow - alloc_w).max(0),
+                        (oh - alloc_h).max(0),
+                        alloc_w,
+                        alloc_h,
+                    ))
+                });
+        }
+        {
+            let overlay_weak = widgets.canvas_overlay.downgrade();
+            model.canvas.set_on_vessel_width_changed(move || {
+                if let Some(overlay) = overlay_weak.upgrade() {
+                    overlay.queue_allocate();
+                }
+            });
+        }
 
         let student_pop_widget = model.student_popover.widget().clone();
         let group_pop_widget = model.group_popover.widget().clone();
@@ -327,8 +495,10 @@ impl Component for Display {
                         None
                     };
                     self.model_data = built;
+                    self.summary = build_group_list_summary(&self.params, &self.colloscope, gl_id);
                 } else {
                     self.model_data = PerListModel::default();
+                    self.summary = None;
                     self.empty_reason = Some(EmptyReason::NoListSelected);
                 }
 
@@ -365,12 +535,30 @@ impl Component for Display {
                 };
                 self.apply_student_assignment(group_list_id, student_id, chosen, &sender);
             }
+            DisplayInput::EditClicked => {
+                self.dismissed_target_on_press = None;
+                self.close_open_popover();
+                if let Some(group_list_id) = self.group_list_id {
+                    sender
+                        .output(DisplayOutput::EditGroupList(group_list_id))
+                        .unwrap();
+                }
+            }
             DisplayInput::ClearClicked => {
                 self.dismissed_target_on_press = None;
                 self.close_open_popover();
                 if let Some(group_list_id) = self.group_list_id {
                     sender
                         .output(DisplayOutput::ClearGroupList(group_list_id))
+                        .unwrap();
+                }
+            }
+            DisplayInput::DeleteClicked => {
+                self.dismissed_target_on_press = None;
+                self.close_open_popover();
+                if let Some(group_list_id) = self.group_list_id {
+                    sender
+                        .output(DisplayOutput::DeleteGroupList(group_list_id))
                         .unwrap();
                 }
             }
@@ -407,6 +595,30 @@ impl Component for Display {
                     sender.output(DisplayOutput::UpdateGroupList(edit)).unwrap();
                 }
             }
+            DisplayInput::PopoverRenameGroup(group_index, new_name) => {
+                let Some(group_list_id) = self.group_list_id else {
+                    return;
+                };
+                let Some(group_list) = self.params.group_lists.group_list_map.get(&group_list_id)
+                else {
+                    return;
+                };
+                let mut updated_params = group_list.params().clone();
+                let idx = group_index as usize;
+                if idx >= updated_params.group_names.len() {
+                    return;
+                }
+                if updated_params.group_names[idx] == new_name {
+                    return;
+                }
+                updated_params.group_names[idx] = new_name;
+                let updated = GroupList::from_params(updated_params);
+                sender
+                    .output(DisplayOutput::UpdateGroupListsOp(
+                        GroupListsUpdateOp::UpdateGroupList(group_list_id, updated),
+                    ))
+                    .unwrap();
+            }
             DisplayInput::PopoverClosed(kind) => {
                 if self.open_popover.is_some_and(|t| t.kind() == kind) {
                     self.open_popover = None;
@@ -419,6 +631,10 @@ impl Component for Display {
 }
 
 impl Display {
+    fn has_assignments(&self) -> bool {
+        self.summary.as_ref().is_some_and(|s| s.has_assignments)
+    }
+
     fn empty_title(&self) -> &'static str {
         match self.empty_reason {
             Some(EmptyReason::NoListSelected) => "Aucune liste sélectionnée",
@@ -433,7 +649,7 @@ impl Display {
                 "Sélectionnez une liste de groupes dans la barre inférieure."
             }
             Some(EmptyReason::NoGroupsDefined) => {
-                "Augmentez le nombre de groupes dans le panneau « Listes de groupes »."
+                "Configurez cette liste pour ajouter des groupes."
             }
             None => "",
         }
@@ -509,11 +725,21 @@ impl Display {
     }
 
     fn build_group_popover_sync(&self, group_index: u32) -> Option<GroupPopoverSyncData> {
+        let group_list_id = self.group_list_id?;
+        let group_list = self.params.group_lists.group_list_map.get(&group_list_id)?;
         let group = self
             .model_data
             .groups
             .iter()
             .find(|g| g.group_index == group_index)?;
+        let custom_name = group_list
+            .params()
+            .group_names
+            .get(group_index as usize)
+            .and_then(|n| n.as_ref())
+            .map(|n| n.to_string())
+            .unwrap_or_default();
+        let default_name = format!("Groupe {}", group_index + 1);
 
         let range = if self.model_data.expected_min == self.model_data.expected_max {
             format!("{}", self.model_data.expected_min)
@@ -590,6 +816,8 @@ impl Display {
         Some(GroupPopoverSyncData {
             title: group.full_label.clone(),
             subtitle,
+            custom_name,
+            default_name,
             students,
         })
     }
@@ -643,6 +871,8 @@ impl Display {
                 group_index,
                 title: sync.title,
                 subtitle: sync.subtitle,
+                custom_name: sync.custom_name,
+                default_name: sync.default_name,
                 students: sync.students,
                 pointing_to,
             }))

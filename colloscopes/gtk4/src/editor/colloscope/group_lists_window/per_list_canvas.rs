@@ -14,10 +14,9 @@ use collomatique_state_colloscopes::StudentId;
 
 use super::super::colloscope_display::Rgb;
 use super::per_list_layout::{
-    CELL_H_PADDING, GROUPS_CLEAR_BTN_GAP, GROUPS_CLEAR_BTN_RIGHT_INSET, GROUPS_CLEAR_BTN_SIZE,
-    HEADER_TOP_STRIPE_H, HitTarget, MIN_VESSEL_W, PANE_GAP, PerListLayout, PerListWidthHints,
-    PerListWidthOverrides, Rect, ResizeHandle, SCROLLBAR_WIDTH, ScrollbarPane, USER_MAX_COL_W,
-    USER_MIN_COL_W, VESSEL_ROW_HEIGHT,
+    CELL_H_PADDING, HEADER_TOP_STRIPE_H, HitTarget, MIN_VESSEL_W, PANE_GAP, PerListLayout,
+    PerListWidthHints, PerListWidthOverrides, Rect, ResizeHandle, SCROLLBAR_WIDTH, ScrollbarPane,
+    USER_MAX_COL_W, USER_MIN_COL_W, VESSEL_ROW_HEIGHT,
 };
 use super::per_list_model::{DropTarget, PerListModel};
 
@@ -68,8 +67,8 @@ enum DragMode {
 type StudentClickCallback = Box<dyn Fn(StudentId, gdk::Rectangle)>;
 type GroupClickCallback = Box<dyn Fn(u32, gdk::Rectangle)>;
 type StudentDropCallback = Box<dyn Fn(StudentId, DropTarget)>;
-type ClearClickCallback = Box<dyn Fn()>;
 type ScrolledCallback = Box<dyn Fn()>;
+type VesselWidthChangedCallback = Box<dyn Fn()>;
 
 mod imp {
     use super::*;
@@ -84,20 +83,22 @@ mod imp {
         pub(super) vessel_scroll_y: Cell<f64>,
         pub(super) viewport_w: Cell<f64>,
         pub(super) viewport_h: Cell<f64>,
+        pub(super) footer_min_w: Cell<f64>,
+        pub(super) footer_h: Cell<f64>,
+        pub(super) last_notified_vessel_w: Cell<f64>,
         pub(super) hovered: Cell<HitTarget>,
         pub(super) hovered_resize: Cell<Option<ResizeHandle>>,
         pub(super) hovered_scrollbar: Cell<Option<ScrollbarPane>>,
         pub(super) last_pointer_x: Cell<f64>,
         pub(super) drag_mode: RefCell<DragMode>,
         pub(super) suppress_click: Cell<bool>,
-        pub(super) pressed_clear: Cell<bool>,
         pub(super) open_target: Cell<Option<OpenPopoverTarget>>,
         pub(super) auto_scroll_source: RefCell<Option<glib::SourceId>>,
         pub(super) on_student_clicked: RefCell<Option<StudentClickCallback>>,
         pub(super) on_group_clicked: RefCell<Option<GroupClickCallback>>,
         pub(super) on_student_dropped: RefCell<Option<StudentDropCallback>>,
-        pub(super) on_clear_clicked: RefCell<Option<ClearClickCallback>>,
         pub(super) on_scrolled: RefCell<Option<ScrolledCallback>>,
+        pub(super) on_vessel_width_changed: RefCell<Option<VesselWidthChangedCallback>>,
     }
 
     impl Default for PerGroupListCanvas {
@@ -112,20 +113,22 @@ mod imp {
                 vessel_scroll_y: Cell::new(0.0),
                 viewport_w: Cell::new(0.0),
                 viewport_h: Cell::new(0.0),
+                footer_min_w: Cell::new(0.0),
+                footer_h: Cell::new(0.0),
+                last_notified_vessel_w: Cell::new(0.0),
                 hovered: Cell::new(HitTarget::None),
                 hovered_resize: Cell::new(None),
                 hovered_scrollbar: Cell::new(None),
                 last_pointer_x: Cell::new(0.0),
                 drag_mode: RefCell::new(DragMode::None),
                 suppress_click: Cell::new(false),
-                pressed_clear: Cell::new(false),
                 open_target: Cell::new(None),
                 auto_scroll_source: RefCell::new(None),
                 on_student_clicked: RefCell::new(None),
                 on_group_clicked: RefCell::new(None),
                 on_student_dropped: RefCell::new(None),
-                on_clear_clicked: RefCell::new(None),
                 on_scrolled: RefCell::new(None),
+                on_vessel_width_changed: RefCell::new(None),
             }
         }
     }
@@ -262,7 +265,7 @@ mod imp {
             {
                 self.viewport_w.set(vw);
                 self.viewport_h.set(vh);
-                self.obj().recompute_layout();
+                self.obj().recompute_layout(false);
             }
         }
 
@@ -310,18 +313,35 @@ impl PerGroupListCanvas {
         *self.imp().on_student_dropped.borrow_mut() = Some(Box::new(f));
     }
 
-    pub fn set_on_clear_clicked<F>(&self, f: F)
-    where
-        F: Fn() + 'static,
-    {
-        *self.imp().on_clear_clicked.borrow_mut() = Some(Box::new(f));
-    }
-
     pub fn set_on_scrolled<F>(&self, f: F)
     where
         F: Fn() + 'static,
     {
         *self.imp().on_scrolled.borrow_mut() = Some(Box::new(f));
+    }
+
+    pub fn set_on_vessel_width_changed<F>(&self, f: F)
+    where
+        F: Fn() + 'static,
+    {
+        *self.imp().on_vessel_width_changed.borrow_mut() = Some(Box::new(f));
+    }
+
+    pub fn vessel_width(&self) -> f64 {
+        self.imp().layout.borrow().vessel_card.width
+    }
+
+    pub fn set_footer_size(&self, min_w: f64, height: f64) {
+        let mw = min_w.max(0.0);
+        let h = height.max(0.0);
+        let imp = self.imp();
+        let w_changed = (imp.footer_min_w.get() - mw).abs() > 0.5;
+        let h_changed = (imp.footer_h.get() - h).abs() > 0.5;
+        if w_changed || h_changed {
+            imp.footer_min_w.set(mw);
+            imp.footer_h.set(h);
+            self.recompute_layout(false);
+        }
     }
 
     pub(super) fn set_model(&self, model: PerListModel) {
@@ -342,11 +362,10 @@ impl PerGroupListCanvas {
             imp.hovered.set(HitTarget::None);
             imp.hovered_resize.set(None);
             imp.hovered_scrollbar.set(None);
-            imp.pressed_clear.set(false);
             self.set_cursor_from_name(None);
         }
 
-        self.recompute_layout();
+        self.recompute_layout(true);
     }
 
     pub fn set_frozen(&self, frozen: bool) {
@@ -354,7 +373,6 @@ impl PerGroupListCanvas {
         if imp.frozen.get() != frozen {
             imp.frozen.set(frozen);
             imp.hovered.set(HitTarget::None);
-            imp.pressed_clear.set(false);
             self.queue_draw();
         }
     }
@@ -371,26 +389,38 @@ impl PerGroupListCanvas {
         self.stop_auto_scroll();
         let imp = self.imp();
         *imp.drag_mode.borrow_mut() = DragMode::None;
-        imp.pressed_clear.set(false);
         self.set_cursor_from_name(None);
     }
 
-    fn recompute_layout(&self) {
+    fn recompute_layout(&self, notify_overlay: bool) {
         let imp = self.imp();
         let vw = imp.viewport_w.get();
         let vh = imp.viewport_h.get();
+        let footer_min_w = imp.footer_min_w.get();
+        let footer_h = imp.footer_h.get();
         let layout = PerListLayout::compute(
             &imp.model.borrow(),
             &imp.width_hints.borrow(),
             &imp.width_overrides.get(),
             vw,
             vh,
+            footer_min_w,
+            footer_h,
         );
+        let new_vessel_w = layout.vessel_card.width;
         let clamped_groups = layout.clamp_groups_scroll(imp.groups_scroll_y.get());
         let clamped_vessel = layout.clamp_vessel_scroll(imp.vessel_scroll_y.get());
         imp.groups_scroll_y.set(clamped_groups);
         imp.vessel_scroll_y.set(clamped_vessel);
         *imp.layout.borrow_mut() = layout;
+
+        let prev_w = imp.last_notified_vessel_w.get();
+        if (new_vessel_w - prev_w).abs() > 0.5 {
+            imp.last_notified_vessel_w.set(new_vessel_w);
+            if notify_overlay && let Some(cb) = imp.on_vessel_width_changed.borrow().as_ref() {
+                cb();
+            }
+        }
         self.queue_draw();
     }
 
@@ -422,15 +452,7 @@ impl PerGroupListCanvas {
     fn measure_width_hints(&self, model: &PerListModel) -> PerListWidthHints {
         let fonts = Fonts::from_base(self.base_font());
 
-        // Reserve room beside the "Groupes" header label for the right-aligned clear button
-        // so the header stays symmetrically centered at its natural column width.
-        let clear_btn_extra =
-            (GROUPS_CLEAR_BTN_SIZE + GROUPS_CLEAR_BTN_RIGHT_INSET + GROUPS_CLEAR_BTN_GAP
-                - CELL_H_PADDING)
-                .max(0.0)
-                * 2.0;
-        let mut max_group_label_w =
-            self.measure_text_width("Groupes", &fonts.bold) + clear_btn_extra;
+        let mut max_group_label_w = self.measure_text_width("Groupe", &fonts.bold);
         let mut max_surname_w = self.measure_text_width("Nom", &fonts.bold);
         let mut max_firstname_w = self.measure_text_width("Prénom", &fonts.bold);
 
@@ -512,7 +534,6 @@ impl PerGroupListCanvas {
         let cursor = match target {
             HitTarget::GroupStudent { .. } | HitTarget::VesselStudent { .. } => Some("grab"),
             HitTarget::GroupCell { .. } | HitTarget::EmptyGroupBody { .. } => Some("pointer"),
-            HitTarget::GroupsClearButton => imp.model.borrow().has_assignments.then_some("pointer"),
             _ => None,
         };
         self.set_cursor_from_name(cursor);
@@ -713,18 +734,15 @@ impl PerGroupListCanvas {
                         );
                     }
                     ResizeHandle::PaneSplit => {
-                        let max_vessel =
-                            (imp.viewport_w.get() - PANE_GAP - 220.0).max(MIN_VESSEL_W);
-                        overrides.vessel_w = Some(
-                            (start_val - offset_x)
-                                .clamp(MIN_VESSEL_W, max_vessel)
-                                .round(),
-                        );
+                        let min_vessel = MIN_VESSEL_W.max(imp.footer_min_w.get());
+                        let max_vessel = (imp.viewport_w.get() - PANE_GAP - 200.0).max(min_vessel);
+                        overrides.vessel_w =
+                            Some((start_val - offset_x).clamp(min_vessel, max_vessel).round());
                     }
                 }
                 if imp.width_overrides.get() != overrides {
                     imp.width_overrides.set(overrides);
-                    self.recompute_layout();
+                    self.recompute_layout(true);
                 }
             }
             DragMode::PendingStudent {
@@ -931,7 +949,6 @@ impl PerGroupListCanvas {
             .is_some()
         {
             imp.suppress_click.set(true);
-            imp.pressed_clear.set(false);
             return;
         }
 
@@ -941,7 +958,6 @@ impl PerGroupListCanvas {
             .hit_test_resize_handle(x, y, groups_sy, frozen)
         {
             imp.suppress_click.set(true);
-            imp.pressed_clear.set(false);
             if n_press == 2 {
                 *imp.drag_mode.borrow_mut() = DragMode::None;
                 imp.hovered_resize.set(None);
@@ -954,27 +970,16 @@ impl PerGroupListCanvas {
                 }
                 imp.width_overrides.set(overrides);
                 self.notify_scrolled();
-                self.recompute_layout();
+                self.recompute_layout(true);
                 gesture.set_state(gtk::EventSequenceState::Claimed);
             }
         } else {
             imp.suppress_click.set(false);
-            let target = imp.layout.borrow().hit_test(
-                x,
-                y,
-                groups_sy,
-                imp.vessel_scroll_y.get(),
-                frozen,
-                &imp.model.borrow(),
-            );
-            imp.pressed_clear
-                .set(matches!(target, HitTarget::GroupsClearButton));
         }
     }
 
     fn handle_click_released(&self, x: f64, y: f64) {
         let imp = self.imp();
-        let pressed_clear = imp.pressed_clear.replace(false);
         if imp.suppress_click.replace(false) {
             return;
         }
@@ -1055,14 +1060,6 @@ impl PerGroupListCanvas {
                 };
                 if let Some(cb) = imp.on_student_clicked.borrow().as_ref() {
                     cb(student_id, rect_to_gdk(rect));
-                }
-            }
-            HitTarget::GroupsClearButton => {
-                if pressed_clear
-                    && imp.model.borrow().has_assignments
-                    && let Some(cb) = imp.on_clear_clicked.borrow().as_ref()
-                {
-                    cb();
                 }
             }
             HitTarget::VesselBody | HitTarget::Header | HitTarget::None => {}
@@ -1170,11 +1167,6 @@ impl PerGroupListCanvas {
                     "{}\nGlisser vers un groupe ou cliquer pour affecter",
                     s.full_name
                 )
-            }),
-            HitTarget::GroupsClearButton => Some(if model.has_assignments {
-                format!("Effacer toutes les affectations de « {} »", model.list_name)
-            } else {
-                format!("Aucune affectation à effacer pour « {} »", model.list_name)
             }),
             _ => None,
         };
@@ -1327,7 +1319,7 @@ impl PerGroupListCanvas {
         snapshot.translate(&graphene::Point::new(0.0, -scroll_y as f32));
 
         if !freeze_top {
-            self.draw_groups_header(snapshot, model, layout, fonts, hovered, dragging_student);
+            self.draw_groups_header(snapshot, model, layout, fonts);
         }
 
         let vis_top = eff_top + scroll_y;
@@ -1574,7 +1566,7 @@ impl PerGroupListCanvas {
                 layout.groups_header_h as f32,
             );
             snapshot.push_clip(&hdr_clip);
-            self.draw_groups_header(snapshot, model, layout, fonts, hovered, dragging_student);
+            self.draw_groups_header(snapshot, model, layout, fonts);
             snapshot.pop();
 
             if scroll_y > 0.5 {
@@ -1619,8 +1611,6 @@ impl PerGroupListCanvas {
         model: &PerListModel,
         layout: &PerListLayout,
         fonts: &Fonts,
-        hovered: HitTarget,
-        dragging_student: Option<StudentId>,
     ) {
         let pal = &model.palette;
         let bg = pal.header_bg;
@@ -1644,52 +1634,17 @@ impl PerGroupListCanvas {
             ),
         );
 
-        let clear_btn = layout.groups_clear_button_rect();
-        let (group_label_x, group_label_w) = if let Some(btn_rect) = clear_btn {
-            let right_reserved = layout.group_col_w - btn_rect.x + GROUPS_CLEAR_BTN_GAP;
-            let sym_w = layout.group_col_w - right_reserved * 2.0;
-            let title_w = self.measure_text_width("Groupes", &fonts.bold);
-            if sym_w >= title_w && sym_w >= 1.0 {
-                (right_reserved, sym_w)
-            } else {
-                (
-                    CELL_H_PADDING,
-                    (layout.group_col_w - CELL_H_PADDING - right_reserved).max(1.0),
-                )
-            }
-        } else {
-            (
-                CELL_H_PADDING,
-                (layout.group_col_w - CELL_H_PADDING * 2.0).max(1.0),
-            )
-        };
         self.draw_text(
             snapshot,
-            "Groupes",
+            "Groupe",
             &fonts.bold,
             fg,
-            group_label_x,
+            CELL_H_PADDING,
             HEADER_TOP_STRIPE_H,
-            group_label_w,
+            (layout.group_col_w - CELL_H_PADDING * 2.0).max(1.0),
             h - HEADER_TOP_STRIPE_H,
             pango::Alignment::Center,
         );
-        if let Some(btn_rect) = clear_btn {
-            let is_clear_hovered = hovered == HitTarget::GroupsClearButton
-                && model.has_assignments
-                && dragging_student.is_none();
-            super::draw_clear_icon_button(
-                self,
-                snapshot,
-                btn_rect.x,
-                btn_rect.y,
-                btn_rect.width,
-                btn_rect.height,
-                bg,
-                model.has_assignments,
-                is_clear_hovered,
-            );
-        }
         self.draw_text(
             snapshot,
             "Nom",

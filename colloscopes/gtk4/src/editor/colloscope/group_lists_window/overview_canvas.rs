@@ -15,17 +15,29 @@ use collomatique_state_colloscopes::{GroupListId, StudentId};
 
 use super::super::colloscope_display::Rgb;
 use super::overview_layout::{
-    CELL_H_PADDING, CLEAR_BTN_GAP, CLEAR_BTN_RIGHT_INSET, CLEAR_BTN_SIZE, HEADER_NAME_HEIGHT,
-    HEADER_STATUS_HEIGHT, HEADER_TOP_STRIPE_H, HitTarget, OverviewLayout, OverviewWidthHints,
-    OverviewWidthOverrides, ROW_HEIGHT, Rect, ResizeHandle, USER_MAX_COL_W, USER_MIN_COL_W,
+    CELL_H_PADDING, HEADER_NAME_HEIGHT, HEADER_STATUS_HEIGHT, HEADER_TOP_STRIPE_H, HitTarget,
+    OverviewLayout, OverviewWidthHints, OverviewWidthOverrides, ROW_HEIGHT, Rect, ResizeHandle,
+    USER_MAX_COL_W, USER_MIN_COL_W,
 };
 use super::overview_model::{OverviewCellState, OverviewModel};
 
 const WHEEL_SCROLL_STEP_PX: f64 = 48.0;
 const FREEZE_SHADOW_SIZE: f64 = 6.0;
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum OverviewPopoverTarget {
+    Cell(StudentId, GroupListId),
+    ColHeader(GroupListId),
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum OpenCoords {
+    Cell(usize, usize),
+    ColHeader(usize),
+}
+
 type CellClickCallback = Box<dyn Fn(StudentId, GroupListId, gdk::Rectangle)>;
-type ClearClickCallback = Box<dyn Fn(GroupListId)>;
+type HeaderClickCallback = Box<dyn Fn(GroupListId, gdk::Rectangle)>;
 type ScrolledCallback = Box<dyn Fn()>;
 
 mod imp {
@@ -45,13 +57,12 @@ mod imp {
         pub(super) hovered_resize: Cell<Option<ResizeHandle>>,
         pub(super) active_resize: Cell<Option<(ResizeHandle, f64)>>,
         pub(super) suppress_click: Cell<bool>,
-        pub(super) pressed_clear_col: Cell<Option<usize>>,
-        pub(super) open_cell: Cell<Option<(usize, usize)>>,
+        pub(super) open_target: Cell<Option<OpenCoords>>,
         pub(super) hadj: gtk::Adjustment,
         pub(super) vadj: gtk::Adjustment,
         pub(super) syncing_adj: Cell<bool>,
         pub(super) on_cell_clicked: RefCell<Option<CellClickCallback>>,
-        pub(super) on_clear_clicked: RefCell<Option<ClearClickCallback>>,
+        pub(super) on_header_clicked: RefCell<Option<HeaderClickCallback>>,
         pub(super) on_scrolled: RefCell<Option<ScrolledCallback>>,
     }
 
@@ -71,13 +82,12 @@ mod imp {
                 hovered_resize: Cell::new(None),
                 active_resize: Cell::new(None),
                 suppress_click: Cell::new(false),
-                pressed_clear_col: Cell::new(None),
-                open_cell: Cell::new(None),
+                open_target: Cell::new(None),
                 hadj: gtk::Adjustment::new(0.0, 0.0, 0.0, 48.0, 200.0, 0.0),
                 vadj: gtk::Adjustment::new(0.0, 0.0, 0.0, 32.0, 160.0, 0.0),
                 syncing_adj: Cell::new(false),
                 on_cell_clicked: RefCell::new(None),
-                on_clear_clicked: RefCell::new(None),
+                on_header_clicked: RefCell::new(None),
                 on_scrolled: RefCell::new(None),
             }
         }
@@ -296,11 +306,11 @@ impl GroupsOverviewCanvas {
         *self.imp().on_cell_clicked.borrow_mut() = Some(Box::new(f));
     }
 
-    pub fn set_on_clear_clicked<F>(&self, f: F)
+    pub fn set_on_header_clicked<F>(&self, f: F)
     where
-        F: Fn(GroupListId) + 'static,
+        F: Fn(GroupListId, gdk::Rectangle) + 'static,
     {
-        *self.imp().on_clear_clicked.borrow_mut() = Some(Box::new(f));
+        *self.imp().on_header_clicked.borrow_mut() = Some(Box::new(f));
     }
 
     pub fn set_on_scrolled<F>(&self, f: F)
@@ -342,7 +352,6 @@ impl GroupsOverviewCanvas {
         if imp.active_resize.get().is_none() {
             imp.hovered.set(HitTarget::None);
             imp.hovered_resize.set(None);
-            imp.pressed_clear_col.set(None);
             self.set_cursor_from_name(None);
         }
 
@@ -354,7 +363,6 @@ impl GroupsOverviewCanvas {
         if imp.frozen.get() != frozen {
             imp.frozen.set(frozen);
             imp.hovered.set(HitTarget::None);
-            imp.pressed_clear_col.set(None);
             if imp.active_resize.get().is_none() {
                 imp.hovered_resize.set(None);
                 self.set_cursor_from_name(None);
@@ -363,13 +371,21 @@ impl GroupsOverviewCanvas {
         }
     }
 
-    pub(super) fn set_open_cell(&self, target: Option<(StudentId, GroupListId)>) {
+    pub(super) fn set_open_target(&self, target: Option<OverviewPopoverTarget>) {
         let imp = self.imp();
-        let coords = target.and_then(|(student_id, group_list_id)| {
-            imp.model.borrow().find_cell(student_id, group_list_id)
+        let coords = target.and_then(|t| {
+            let model = imp.model.borrow();
+            match t {
+                OverviewPopoverTarget::Cell(student_id, group_list_id) => model
+                    .find_cell(student_id, group_list_id)
+                    .map(|(r, c)| OpenCoords::Cell(r, c)),
+                OverviewPopoverTarget::ColHeader(group_list_id) => {
+                    model.find_col(group_list_id).map(OpenCoords::ColHeader)
+                }
+            }
         });
-        if imp.open_cell.get() != coords {
-            imp.open_cell.set(coords);
+        if imp.open_target.get() != coords {
+            imp.open_target.set(coords);
             self.queue_draw();
         }
     }
@@ -457,12 +473,9 @@ impl GroupsOverviewCanvas {
                 max_firstname_w.max(self.measure_text_width(&row.firstname, &fonts.regular));
         }
 
-        let name_extra_w =
-            ((CLEAR_BTN_RIGHT_INSET + CLEAR_BTN_SIZE + CLEAR_BTN_GAP - CELL_H_PADDING) * 2.0)
-                .max(0.0);
         let mut col_content_w = Vec::with_capacity(model.columns.len());
         for col in &model.columns {
-            let mut max_w = self.measure_text_width(&col.name, &fonts.bold) + name_extra_w;
+            let mut max_w = self.measure_text_width(&col.name, &fonts.bold);
             max_w = max_w.max(self.measure_text_width(&col.status_label, &fonts.small));
             for label in &col.group_short_labels {
                 max_w = max_w.max(self.measure_text_width(label, &fonts.bold));
@@ -518,12 +531,7 @@ impl GroupsOverviewCanvas {
                 .get(row)
                 .and_then(|r| r.cells.get(col))
                 .is_some_and(|c| c.is_clickable()),
-            HitTarget::ColClearButton { col } => imp
-                .model
-                .borrow()
-                .columns
-                .get(col)
-                .is_some_and(|c| c.has_assignments),
+            HitTarget::ColHeader { col } => col < imp.model.borrow().columns.len(),
             _ => false,
         };
         self.set_cursor_from_name(is_clickable.then_some("pointer"));
@@ -648,7 +656,6 @@ impl GroupsOverviewCanvas {
         );
         if let Some(handle) = handle {
             imp.suppress_click.set(true);
-            imp.pressed_clear_col.set(None);
             if n_press == 2 {
                 imp.active_resize.set(None);
                 imp.hovered_resize.set(None);
@@ -673,32 +680,18 @@ impl GroupsOverviewCanvas {
             }
         } else {
             imp.suppress_click.set(false);
-            let target = imp.layout.borrow().hit_test(
-                x,
-                y,
-                imp.scroll_x.get(),
-                imp.scroll_y.get(),
-                imp.viewport_w.get(),
-                imp.viewport_h.get(),
-                imp.frozen.get(),
-            );
-            imp.pressed_clear_col.set(match target {
-                HitTarget::ColClearButton { col } => Some(col),
-                _ => None,
-            });
         }
     }
 
     fn handle_click_released(&self, x: f64, y: f64) {
         let imp = self.imp();
-        let pressed_clear_col = imp.pressed_clear_col.take();
         if imp.suppress_click.replace(false) || imp.active_resize.get().is_some() {
             return;
         }
-        self.handle_click(x, y, pressed_clear_col);
+        self.handle_click(x, y);
     }
 
-    fn handle_click(&self, x: f64, y: f64, pressed_clear_col: Option<usize>) {
+    fn handle_click(&self, x: f64, y: f64) {
         let imp = self.imp();
         let vw = imp.viewport_w.get();
         let vh = imp.viewport_h.get();
@@ -731,21 +724,20 @@ impl GroupsOverviewCanvas {
                     cb(student_id, group_list_id, rect_to_gdk(rect));
                 }
             }
-            HitTarget::ColClearButton { col } => {
-                if pressed_clear_col != Some(col) {
+            HitTarget::ColHeader { col } => {
+                let group_list_id = imp.model.borrow().columns.get(col).map(|c| c.group_list_id);
+                let Some(group_list_id) = group_list_id else {
                     return;
-                }
-                let group_list_id = {
-                    let model = imp.model.borrow();
-                    model
-                        .columns
-                        .get(col)
-                        .and_then(|c| c.has_assignments.then_some(c.group_list_id))
                 };
-                if let Some(group_list_id) = group_list_id
-                    && let Some(cb) = imp.on_clear_clicked.borrow().as_ref()
-                {
-                    cb(group_list_id);
+                let Some(rect) = imp
+                    .layout
+                    .borrow()
+                    .col_header_viewport_rect(col, sx, sy, vw, vh, frozen)
+                else {
+                    return;
+                };
+                if let Some(cb) = imp.on_header_clicked.borrow().as_ref() {
+                    cb(group_list_id, rect_to_gdk(rect));
                 }
             }
             _ => {}
@@ -836,13 +828,6 @@ impl GroupsOverviewCanvas {
                     })
             }),
             HitTarget::ColHeader { col } => model.columns.get(col).map(|c| c.header_tooltip()),
-            HitTarget::ColClearButton { col } => model.columns.get(col).map(|c| {
-                if c.has_assignments {
-                    format!("Effacer toutes les affectations de « {} »", c.name)
-                } else {
-                    format!("Aucune affectation à effacer pour « {} »", c.name)
-                }
-            }),
             HitTarget::RowHeader { row } => model.rows.get(row).map(|r| r.full_name.clone()),
             HitTarget::CornerHeader | HitTarget::None => None,
         };
@@ -885,20 +870,26 @@ impl GroupsOverviewCanvas {
         let eff_top = if freeze_top { layout.frozen_top_h } else { 0.0 };
 
         let hovered = imp.hovered.get();
-        let open_cell = imp.open_cell.get();
+        let open_target = imp.open_target.get();
+        let open_cell = match open_target {
+            Some(OpenCoords::Cell(r, c)) => Some((r, c)),
+            _ => None,
+        };
+        let open_col = match open_target {
+            Some(OpenCoords::Cell(_, c)) | Some(OpenCoords::ColHeader(c)) => Some(c),
+            None => None,
+        };
 
         let hovered_row = match hovered {
             HitTarget::Cell { row, .. } | HitTarget::RowHeader { row } => Some(row),
             _ => None,
         };
         let hovered_col = match hovered {
-            HitTarget::Cell { col, .. }
-            | HitTarget::ColHeader { col }
-            | HitTarget::ColClearButton { col } => Some(col),
+            HitTarget::Cell { col, .. } | HitTarget::ColHeader { col } => Some(col),
             _ => None,
         };
         let active_row = hovered_row.or(open_cell.map(|(r, _)| r));
-        let active_col = hovered_col.or(open_cell.map(|(_, c)| c));
+        let active_col = hovered_col.or(open_col);
 
         // Base canvas background
         let pal = &model.palette;
@@ -930,7 +921,14 @@ impl GroupsOverviewCanvas {
         }
         if !freeze_top {
             self.draw_top_headers(
-                snapshot, &model, &layout, &fonts, &vis_cols, active_col, hovered,
+                snapshot,
+                &model,
+                &layout,
+                &fonts,
+                &vis_cols,
+                active_col,
+                hovered,
+                open_target,
             );
         }
         if !freeze_left && !freeze_top {
@@ -967,7 +965,14 @@ impl GroupsOverviewCanvas {
             snapshot.save();
             snapshot.translate(&graphene::Point::new(-scroll_x as f32, 0.0));
             self.draw_top_headers(
-                snapshot, &model, &layout, &fonts, &vis_cols, active_col, hovered,
+                snapshot,
+                &model,
+                &layout,
+                &fonts,
+                &vis_cols,
+                active_col,
+                hovered,
+                open_target,
             );
             snapshot.restore();
             snapshot.pop();
@@ -1376,6 +1381,7 @@ impl GroupsOverviewCanvas {
         vis_cols: &std::ops::Range<usize>,
         active_col: Option<usize>,
         hovered: HitTarget,
+        open_target: Option<OpenCoords>,
     ) {
         if vis_cols.is_empty() {
             return;
@@ -1391,11 +1397,18 @@ impl GroupsOverviewCanvas {
             let cx = layout.col_x[col_idx];
             let cw = layout.col_widths[col_idx];
             let is_active = active_col == Some(col_idx);
+            let is_hovered_header = hovered == HitTarget::ColHeader { col: col_idx };
+            let is_open_header = open_target == Some(OpenCoords::ColHeader(col_idx));
 
             let rect = graphene::Rect::new(cx as f32, 0.0, cw as f32, layout.frozen_top_h as f32);
             snapshot.append_color(&bg.to_rgba(1.0), &rect);
             if is_active {
                 snapshot.append_color(&pal.accent.to_rgba(0.12), &rect);
+            }
+            if is_hovered_header {
+                snapshot.append_color(&pal.accent.to_rgba(0.08), &rect);
+            } else if is_open_header {
+                snapshot.append_color(&pal.accent.to_rgba(0.06), &rect);
             }
 
             // Subtle top accent bar.
@@ -1407,48 +1420,17 @@ impl GroupsOverviewCanvas {
             let avail_w = (cw - CELL_H_PADDING * 2.0).max(1.0);
             let name_y = HEADER_TOP_STRIPE_H + 3.0;
             let status_y = name_y + HEADER_NAME_HEIGHT;
-            let clear_btn = layout.col_clear_button_rect(col_idx);
-            let (name_x, name_avail_w) = if let Some(btn_rect) = clear_btn {
-                let right_reserved = (cx + cw) - btn_rect.x + CLEAR_BTN_GAP;
-                let sym_w = cw - right_reserved * 2.0;
-                let name_w = self.measure_text_width(&col.name, &fonts.bold);
-                if sym_w >= name_w && sym_w >= 1.0 {
-                    (cx + right_reserved, sym_w)
-                } else {
-                    (
-                        cx + CELL_H_PADDING,
-                        (cw - CELL_H_PADDING - right_reserved).max(1.0),
-                    )
-                }
-            } else {
-                (cx + CELL_H_PADDING, avail_w)
-            };
             self.draw_text(
                 snapshot,
                 &col.name,
                 &fonts.bold,
                 bg.contrasting_text(),
-                name_x,
+                cx + CELL_H_PADDING,
                 name_y,
-                name_avail_w,
+                avail_w,
                 HEADER_NAME_HEIGHT,
                 pango::Alignment::Center,
             );
-            if let Some(btn_rect) = clear_btn {
-                let is_clear_hovered =
-                    hovered == HitTarget::ColClearButton { col: col_idx } && col.has_assignments;
-                super::draw_clear_icon_button(
-                    self,
-                    snapshot,
-                    btn_rect.x,
-                    btn_rect.y,
-                    btn_rect.width,
-                    btn_rect.height,
-                    bg,
-                    col.has_assignments,
-                    is_clear_hovered,
-                );
-            }
             self.draw_text(
                 snapshot,
                 &col.status_label,
@@ -1505,6 +1487,26 @@ impl GroupsOverviewCanvas {
                 cr.move_to(cx + cw - 0.5, 0.0);
                 cr.line_to(cx + cw - 0.5, layout.frozen_top_h);
                 let _ = cr.stroke();
+            }
+        }
+
+        // Focused / hovered column header outline on top of header borders
+        for col_idx in vis_cols.clone() {
+            let is_open_header = open_target == Some(OpenCoords::ColHeader(col_idx));
+            let is_hovered_header = hovered == HitTarget::ColHeader { col: col_idx };
+            if is_open_header || is_hovered_header {
+                let cx = layout.col_x[col_idx];
+                let cw = layout.col_widths[col_idx];
+                let width = if is_open_header { 2.0 } else { 1.5 };
+                draw_cell_outline(
+                    snapshot,
+                    cx,
+                    0.0,
+                    cw,
+                    layout.frozen_top_h,
+                    pal.accent,
+                    width,
+                );
             }
         }
     }

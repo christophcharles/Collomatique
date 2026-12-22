@@ -4,7 +4,9 @@ use relm4::{
 };
 use relm4::{adw, gtk};
 
-use collomatique_ops::{ColloscopeUpdateOp, DisplayConfigUpdateOp, GeneralPlanningUpdateOp};
+use collomatique_ops::{
+    ColloscopeUpdateOp, DisplayConfigUpdateOp, GeneralPlanningUpdateOp, GroupListsUpdateOp,
+};
 
 use crate::editor::build_model::{config_dialog, loading_dialog};
 use crate::editor::run_solver;
@@ -73,6 +75,7 @@ pub enum ColloscopeInput {
 
     UpdateGroupList(group_lists_window::GroupListEdit),
     ClearGroupList(collomatique_state_colloscopes::GroupListId),
+    UpdateGroupLists(GroupListsUpdateOp),
 
     UpdateInterrogation(
         collomatique_state_colloscopes::SlotId,
@@ -144,6 +147,7 @@ pub enum ColloscopeOutput {
     UpdateOp(ColloscopeUpdateOp),
     UpdateGeneralPlanning(GeneralPlanningUpdateOp),
     UpdateDisplayConfig(DisplayConfigUpdateOp),
+    UpdateGroupLists(GroupListsUpdateOp),
     NewColloscope(
         SolveId,
         collomatique_state_colloscopes::colloscopes::Colloscope,
@@ -784,6 +788,9 @@ impl Component for Colloscope {
                 group_lists_window::DialogOutput::ClearGroupList(id) => {
                     ColloscopeInput::ClearGroupList(id)
                 }
+                group_lists_window::DialogOutput::UpdateGroupListsOp(op) => {
+                    ColloscopeInput::UpdateGroupLists(op)
+                }
                 group_lists_window::DialogOutput::PresentParent => ColloscopeInput::PresentParent,
             });
 
@@ -976,6 +983,11 @@ impl Component for Colloscope {
                     .output(ColloscopeOutput::UpdateOp(
                         ColloscopeUpdateOp::EraseGroupList(group_list_id),
                     ))
+                    .unwrap();
+            }
+            ColloscopeInput::UpdateGroupLists(op) => {
+                sender
+                    .output(ColloscopeOutput::UpdateGroupLists(op))
                     .unwrap();
             }
             ColloscopeInput::UpdateInterrogation(slot_id, week_id, assigned_groups) => {
