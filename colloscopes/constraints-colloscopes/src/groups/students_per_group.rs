@@ -3,19 +3,17 @@ use crate::ids::GroupNum;
 use crate::types::{ExtraVarName, ProgressiveConstraint, QualityConstraint};
 use crate::vars::{Var, VarEnv};
 use collomatique_ilp::int_linexpr::IntLinExpr;
-use collomatique_state_colloscopes::group_lists::GroupList;
 use collomatique_state_colloscopes::ids::GroupListId;
 
 fn build_for_group(
     env: &VarEnv,
     bundle: MyBundle,
     group_list: GroupListId,
-    gl: &GroupList,
     group: GroupNum,
     min_students: u32,
     max_students: u32,
 ) -> MyBundle {
-    let students = students_for_group_list(env, gl);
+    let students = students_for_group_list(env, group_list);
 
     let count: IntLinExpr<V> = students
         .iter()
@@ -58,18 +56,13 @@ fn build_for_group(
 pub(super) fn build(env: &VarEnv) -> MyBundle {
     let mut bundle = MyBundle::new();
     for (group_list, gl) in env.group_lists.group_list_map.iter() {
+        if env.is_group_list_fixed(group_list) {
+            continue;
+        }
         let min_students = gl.params().students_per_group.start().get();
         let max_students = gl.params().students_per_group.end().get();
         for group in GroupNum::enumerate(env, group_list) {
-            bundle = build_for_group(
-                env,
-                bundle,
-                group_list,
-                gl,
-                group,
-                min_students,
-                max_students,
-            );
+            bundle = build_for_group(env, bundle, group_list, group, min_students, max_students);
         }
     }
     bundle

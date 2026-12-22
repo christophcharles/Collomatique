@@ -165,6 +165,11 @@ pub fn visit_ids(blocks: &Blocks, f: &mut impl FnMut(u64)) {
         }
     }
     // ExportSettings holds no ids at all.
+    if let Some(block) = &blocks.unified_group_lists {
+        for group_list in block.iter() {
+            f(group_list.id);
+        }
+    }
 }
 
 /// Visits the elements of an id set
@@ -219,5 +224,45 @@ mod tests {
         let mut visited = Vec::new();
         visit_ids(&blocks, &mut |id| visited.push(id));
         assert_eq!(visited, vec![10, 11, 20]);
+    }
+
+    #[test]
+    fn visit_ids_covers_unified_group_lists_ids() {
+        use crate::format::scalars::Range;
+        use crate::format::unified_group_lists::UnifiedGroupList;
+        use std::num::NonZeroU32;
+
+        let blocks = Blocks {
+            unified_group_lists: Some(
+                KeyedVec::new(vec![
+                    UnifiedGroupList {
+                        id: 42,
+                        name: "Maths".to_string(),
+                        students_per_group: Range::new(
+                            NonZeroU32::new(2).unwrap(),
+                            NonZeroU32::new(3).unwrap(),
+                        )
+                        .unwrap(),
+                        group_names: vec![None],
+                    },
+                    UnifiedGroupList {
+                        id: 99,
+                        name: "Physique".to_string(),
+                        students_per_group: Range::new(
+                            NonZeroU32::new(1).unwrap(),
+                            NonZeroU32::new(2).unwrap(),
+                        )
+                        .unwrap(),
+                        group_names: vec![None, None],
+                    },
+                ])
+                .unwrap(),
+            ),
+            ..Blocks::default()
+        };
+
+        let mut visited = Vec::new();
+        visit_ids(&blocks, &mut |id| visited.push(id));
+        assert_eq!(visited, vec![42, 99]);
     }
 }

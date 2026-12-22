@@ -19,13 +19,9 @@ assert isinstance(tree, collomatique.ExportConfigData)
 assert isinstance(tree.global_config, collomatique.ExportGlobalConfigData)
 assert isinstance(tree.colloscope_config, collomatique.ExportColloscopeConfigData)
 assert isinstance(tree.all_groups_config, collomatique.ExportStudentGroupsConfigData)
-assert isinstance(tree.automatic_groups_config, collomatique.ExportStudentGroupsConfigData)
-assert isinstance(tree.prefilled_groups_config, collomatique.ExportStudentGroupsConfigData)
 assert isinstance(tree.per_group_list_config, collomatique.ExportGroupListConfigData)
 assert tree.colloscope_enabled is False
 assert tree.all_groups_enabled is False
-assert tree.automatic_groups_enabled is True
-assert tree.prefilled_groups_enabled is True
 assert tree.per_group_list_enabled is False
 assert tree.colloscope_config.display_periods is False
 
@@ -33,8 +29,6 @@ assert tree.colloscope_config.display_periods is False
 # model's own spelling for "chosen from the group count when the sheet is
 # written".
 assert tree.all_groups_config.orientation is None
-assert tree.automatic_groups_config.orientation == collomatique.Orientation.PORTRAIT
-assert tree.prefilled_groups_config.orientation == collomatique.Orientation.LANDSCAPE
 assert tree.colloscope_config.orientation == collomatique.Orientation.PORTRAIT
 assert tree.per_group_list_config.orientation == collomatique.Orientation.LANDSCAPE
 
@@ -70,51 +64,25 @@ assert colloscope_value == tree.colloscope_config
 all_groups_value = config.all_groups_config.to_data()
 assert isinstance(all_groups_value, collomatique.ExportStudentGroupsConfigData)
 assert all_groups_value == tree.all_groups_config
-automatic_value = config.automatic_groups_config.to_data()
-assert isinstance(automatic_value, collomatique.ExportStudentGroupsConfigData)
-assert automatic_value == tree.automatic_groups_config
-prefilled_value = config.prefilled_groups_config.to_data()
-assert isinstance(prefilled_value, collomatique.ExportStudentGroupsConfigData)
-assert prefilled_value == tree.prefilled_groups_config
 group_list_value = config.per_group_list_config.to_data()
 assert isinstance(group_list_value, collomatique.ExportGroupListConfigData)
 assert group_list_value == tree.per_group_list_config
 
-# The model has three constructors rather than one default for the
-# per-student-groups sheets, and the dataclass mirrors them as three
-# classmethods. `sheet_name` is the one required field of the whole family.
-assert collomatique.ExportStudentGroupsConfigData.all_groups().sheet_name == "Tous les groupes"
-assert (
-    collomatique.ExportStudentGroupsConfigData.automatic_groups().sheet_name
-    == "Groupes automatiques"
-)
-assert (
-    collomatique.ExportStudentGroupsConfigData.prefilled_groups().sheet_name
-    == "Groupes préremplis"
-)
-assert collomatique.ExportStudentGroupsConfigData.all_groups() == (
+# The all-groups sheet defaults to « Tous les groupes ».
+assert collomatique.ExportStudentGroupsConfigData().sheet_name == "Tous les groupes"
+assert collomatique.ExportStudentGroupsConfigData() == (
     collomatique.ExportStudentGroupsConfigData("Tous les groupes")
 )
-try:
-    collomatique.ExportStudentGroupsConfigData()
-except TypeError:
-    pass
-else:
-    raise AssertionError("sheet_name says which sheet a value is for, and it is required")
 
 # The field order, which is what a positional call depends on: the shared
-# settings and the five enabled flags first, then the four per-sheet configs.
+# settings and the three enabled flags first, then the three per-sheet configs.
 assert [f.name for f in dataclasses.fields(collomatique.ExportConfigData)] == [
     "global_config",
     "colloscope_enabled",
     "all_groups_enabled",
-    "automatic_groups_enabled",
-    "prefilled_groups_enabled",
     "per_group_list_enabled",
     "colloscope_config",
     "all_groups_config",
-    "automatic_groups_config",
-    "prefilled_groups_config",
     "per_group_list_config",
 ]
 
@@ -126,8 +94,7 @@ assert _same_class is collomatique.ExportConfigData
 assert collomatique.ExportConfigData.__module__ == "collomatique"
 
 # The defaults: every field the model's own. Rust pins each of them against
-# the model's own builders — the six section-level ones, the three
-# classmethods included, and the whole tree.
+# the model's own builders.
 defaults_global = collomatique.ExportGlobalConfigData()
 assert defaults_global.teacher_name_format == collomatique.TeacherNameFormat.SURNAME_ONLY
 assert (
@@ -136,16 +103,12 @@ assert (
 )
 defaults_colloscope = collomatique.ExportColloscopeConfigData()
 assert defaults_colloscope.display_periods is True
-defaults_student_all = collomatique.ExportStudentGroupsConfigData.all_groups()
-defaults_student_automatic = collomatique.ExportStudentGroupsConfigData.automatic_groups()
-defaults_student_prefilled = collomatique.ExportStudentGroupsConfigData.prefilled_groups()
+defaults_student_all = collomatique.ExportStudentGroupsConfigData()
 defaults_group_list = collomatique.ExportGroupListConfigData()
 defaults_tree = collomatique.ExportConfigData()
 assert defaults_tree.global_config == defaults_global
 assert defaults_tree.colloscope_config == defaults_colloscope
 assert defaults_tree.all_groups_config == defaults_student_all
-assert defaults_tree.automatic_groups_config == defaults_student_automatic
-assert defaults_tree.prefilled_groups_config == defaults_student_prefilled
 assert defaults_tree.per_group_list_config == defaults_group_list
 
 # A value is dumb: no `__post_init__`, no property setters, nothing refused at

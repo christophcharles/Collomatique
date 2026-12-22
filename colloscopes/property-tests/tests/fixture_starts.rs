@@ -205,16 +205,10 @@ fn assert_interesting(inner: &InnerData, serialized: &str, name: &str) {
          document must have rows big enough to split into several groups",
     );
 
-    let prefilled = inner
-        .params
-        .group_lists
-        .group_list_map
-        .iter()
-        .filter(|(_, list)| list.is_prefilled())
-        .count();
+    let populated_group_lists = inner.colloscope.group_lists_iter().count();
     assert!(
-        prefilled > 0,
-        "{name}: no prefilled group list — the walks need lists a request can keep",
+        populated_group_lists > 0,
+        "{name}: no populated group list in colloscope — the walks need lists with placements",
     );
 
     assert!(

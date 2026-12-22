@@ -264,6 +264,10 @@ pub enum PreferenceConstraint {
         group_list: GroupListId,
         group: GroupNum,
     },
+    StudentNotConcernedByGroupList {
+        student: StudentId,
+        group_list: GroupListId,
+    },
     PairingHavingImpliesHaving {
         student: StudentId,
         week: GlobalWeek,

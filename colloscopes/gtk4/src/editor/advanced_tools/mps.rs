@@ -141,7 +141,7 @@ impl Component for Workflow {
             .forward(sender.input_sender(), |msg| match msg {
                 // The MPS export writes the model out as it is; it decodes no solution, so the
                 // env the model was built from is of no use here.
-                loading_dialog::DialogOutput::ModelReady(model, _env) => {
+                loading_dialog::DialogOutput::ModelReady(model, _env, _fixed_group_lists) => {
                     WorkflowInput::ModelBuilt(model)
                 }
                 loading_dialog::DialogOutput::Cancelled => WorkflowInput::BuildCancelled,
@@ -170,7 +170,7 @@ impl Component for Workflow {
                 default_file,
             } => {
                 self.pending = Some(Pending::Configuring {
-                    colloscope,
+                    colloscope: colloscope.clone(),
                     default_file,
                 });
                 self.config_dialog
@@ -179,6 +179,7 @@ impl Component for Workflow {
                         self.config.clone(),
                         self.options,
                         params,
+                        colloscope,
                     ))
                     .unwrap();
             }

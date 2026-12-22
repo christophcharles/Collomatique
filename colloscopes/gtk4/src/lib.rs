@@ -588,7 +588,7 @@ impl Component for AppModel {
                 let file_name = if caveats.is_empty() {
                     editor::FileName::OkFile(path.clone())
                 } else {
-                    editor::FileName::CaveatFile(path.clone())
+                    editor::FileName::CaveatFile(path.clone(), caveats.clone())
                 };
                 if !caveats.is_empty() {
                     self.controllers

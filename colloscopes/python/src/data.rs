@@ -17,7 +17,7 @@ use pyo3::PyClass;
 use pyo3::exceptions::{PyAttributeError, PyTypeError, PyValueError};
 use pyo3::prelude::*;
 use pyo3::pyclass::boolean_struct::True;
-use pyo3::types::{PyDict, PyFrozenSet, PyList, PySet, PyTuple};
+use pyo3::types::{PyDict, PyList, PySet};
 
 use collomatique_constraints_colloscopes::{
     GroupListRecompute, GroupListSolveData, PeriodSolveData, SolveConfig,
@@ -1029,117 +1029,6 @@ fn group_names<T: TryFrom<String>>(
         .collect()
 }
 
-/// A field holding one of the two fillings of a group list
-///
-/// The sum keeps its two shapes in python — [values::AutomaticGroups] and
-/// [values::PrefilledGroups], under the [values::Filling] base — and the two
-/// are told apart by their class, the way the four periodicities are. The
-/// students inside resolve like every other entity reference: a handle or an
-/// id, against this document, so a foreign handle and a dead id are refused
-/// here. Nothing else can be refused: the group count and the duplicate check
-/// belong to the pair `{params, filling}` and stay in the model's own
-/// constructor, which the caller runs.
-fn filling(
-    doc: &Py<Document>,
-    site: Site<'_>,
-    obj: &Bound<'_, PyAny>,
-) -> PyResult<group_lists::GroupListFilling> {
-    let value = field(site, "filling", obj)?;
-
-    if let Ok(filling) = value.cast::<values::AutomaticGroups>() {
-        let excluded = filling.get().excluded_students.bind(obj.py());
-        let items = excluded.try_iter().map_err(|_| {
-            PyTypeError::new_err(format!(
-                "{} is a set of students, and {} cannot be iterated over",
-                site.field("filling"),
-                shown(excluded, "that value"),
-            ))
-        })?;
-        let excluded_students = items
-            .map(|student| argument::<Student>(doc, &student?))
-            .collect::<PyResult<BTreeSet<_>>>()?;
-
-        return Ok(group_lists::GroupListFilling::Automatic { excluded_students });
-    }
-
-    if let Ok(filling) = value.cast::<values::PrefilledGroups>() {
-        let groups = filling.get().groups.bind(obj.py());
-        let items = groups.try_iter().map_err(|_| {
-            PyTypeError::new_err(format!(
-                "{} is a collection of groups, and {} cannot be iterated over",
-                site.field("filling"),
-                shown(groups, "that value"),
-            ))
-        })?;
-        let mut prefilled = Vec::new();
-        for group in items {
-            let group = group?;
-            let members = group.try_iter().map_err(|_| {
-                PyTypeError::new_err(format!(
-                    "{} holds groups of students, and {} is not one",
-                    site.field("filling"),
-                    shown(&group, "that value"),
-                ))
-            })?;
-            let students = members
-                .map(|student| argument::<Student>(doc, &student?))
-                .collect::<PyResult<BTreeSet<_>>>()?;
-            prefilled.push(group_lists::PrefilledGroup { students });
-        }
-
-        return Ok(group_lists::GroupListFilling::Prefilled { groups: prefilled });
-    }
-
-    Err(PyTypeError::new_err(format!(
-        "{} is a Filling, and {} is not one",
-        site.field("filling"),
-        shown(&value, "that value"),
-    )))
-}
-
-/// The python filling for one model filling
-///
-/// The students come out as ids, like every entity reference of a value,
-/// inside the leaf value's frozen containers.
-fn filling_to_py<'py>(
-    py: Python<'py>,
-    filling: &group_lists::GroupListFilling,
-) -> PyResult<Bound<'py, PyAny>> {
-    Ok(match filling {
-        group_lists::GroupListFilling::Automatic { excluded_students } => Py::new(
-            py,
-            values::AutomaticGroups {
-                excluded_students: PyFrozenSet::new(
-                    py,
-                    excluded_students.iter().map(|id| StudentId::wrap(*id)),
-                )?
-                .into(),
-            }
-            .init(),
-        )?
-        .into_bound(py)
-        .into_any(),
-        group_lists::GroupListFilling::Prefilled { groups } => {
-            let groups: Vec<Bound<'py, PyAny>> = groups
-                .iter()
-                .map(|group| {
-                    PyFrozenSet::new(py, group.students.iter().map(|id| StudentId::wrap(*id)))
-                        .map(|set| set.into_any())
-                })
-                .collect::<PyResult<_>>()?;
-            Py::new(
-                py,
-                values::PrefilledGroups {
-                    groups: PyTuple::new(py, groups)?.into(),
-                }
-                .init(),
-            )?
-            .into_bound(py)
-            .into_any()
-        }
-    })
-}
-
 /// The person card the two classes share, read off a value
 ///
 /// The fields are read in the order they are declared in, so the first bad one
@@ -1505,41 +1394,23 @@ impl Value for IncompatData {
     }
 }
 
-/// One group list — a name, a student range, the group names, and the filling
-///
-/// The model splits the id-free parameters from the `#[fk]` filling, for its
-/// reference walk; python flattens them, the way the handle already shows
-/// them. What stays a sum is the filling itself: `PrefilledGroups` or
-/// `AutomaticGroups`, two leaf classes under the `Filling` base — the
-/// `{params, filling}` pair is sealed in the model, and the boundary calls
-/// the model's own constructor, which is where the group-count and
-/// duplicate-student checks stay.
+/// One group list — a name, a student range, and the group names
 pub struct GroupListData;
 
 impl Value for GroupListData {
-    /// The **entity**, and the op payload too: the group list ops carry the
-    /// whole sealed `GroupList`, so there is nothing more to say here.
     type Model = group_lists::GroupList;
 
     const CLASS: &'static str = "GroupListData";
 
-    fn from_py(doc: &Py<Document>, obj: &Bound<'_, PyAny>) -> PyResult<group_lists::GroupList> {
+    fn from_py(_doc: &Py<Document>, obj: &Bound<'_, PyAny>) -> PyResult<group_lists::GroupList> {
         let site = Site::whole(Self::CLASS);
 
-        // The fields are read in the order they are declared in the dataclass,
-        // so the first bad one is the one a refusal names. The two value-
-        // internal invariants — a prefilled filling has exactly as many groups
-        // as `group_names`, and no student appears in two — are the model's
-        // own, and their message is the one a script meets.
         let params = group_lists::GroupListParameters {
             name: plain_text(site, "name", obj)?,
             students_per_group: nonzero_range(site, "students_per_group", obj)?,
             group_names: group_names(site, obj)?,
         };
-        let filling = filling(doc, site, obj)?;
-
-        group_lists::GroupList::new(params, filling)
-            .map_err(|e| PyValueError::new_err(e.to_string()))
+        Ok(group_lists::GroupList::from_params(params))
     }
 
     fn to_py<'py>(
@@ -1563,7 +1434,6 @@ impl Value for GroupListData {
                     .map(|name| name.as_ref().map(|name| name.to_string())),
             )?,
         )?;
-        kwargs.set_item("filling", filling_to_py(py, group_list.filling())?)?;
 
         class(py, Self::CLASS)?.call((), Some(&kwargs))
     }
@@ -2185,12 +2055,12 @@ impl Value for ExportColloscopeConfigData {
     }
 }
 
-/// The settings of one per-student-groups sheet, read at the site the script
-/// wrote them
+/// The settings of the all-groups sheet, read at the site the script wrote
+/// them
 ///
 /// Split out of [ExportStudentGroupsConfigData::from_py] for the same reason
-/// [global_config] is: an `ExportConfigData` holds three of these and reads
-/// them at sites of their own.
+/// [global_config] is: an `ExportConfigData` holds one of these and reads it
+/// at a site of its own.
 fn student_groups_config(
     site: Site<'_>,
     obj: &Bound<'_, PyAny>,
@@ -2203,12 +2073,7 @@ fn student_groups_config(
     })
 }
 
-/// The settings of one per-student-groups sheet
-///
-/// The model has three constructors rather than one `Default` —
-/// `default_all_groups` and its two siblings — so the dataclass mirrors them
-/// as three classmethods and takes a required `sheet_name`: the one field
-/// that says *which* sheet a value is for.
+/// The settings of the all-groups sheet
 pub struct ExportStudentGroupsConfigData;
 
 impl Value for ExportStudentGroupsConfigData {
@@ -2294,7 +2159,7 @@ impl Value for ExportGroupListConfigData {
 /// The whole export configuration
 ///
 /// The tree `doc.export_config.to_data()` assembles, and the one
-/// [DocumentData] holds. No op takes it: the eleven export mutators each patch
+/// [DocumentData] holds. No op takes it: the seven export mutators each patch
 /// one field of the document's own configuration, so the coarse door is what
 /// consumes a whole one: it rides into `replace_all` inside [DocumentData].
 /// `doc.export_xlsx` takes one too, and stores nothing — there it says how to
@@ -2317,29 +2182,17 @@ impl Value for ExportConfigData {
         let global = field(site, "global_config", obj)?;
         let colloscope = field(site, "colloscope_config", obj)?;
         let all_groups = field(site, "all_groups_config", obj)?;
-        let automatic = field(site, "automatic_groups_config", obj)?;
-        let prefilled = field(site, "prefilled_groups_config", obj)?;
         let per_group_list = field(site, "per_group_list_config", obj)?;
 
         Ok(RawExportConfig {
             global: global_config(site.inside("global_config"), &global)?,
             colloscope_enabled: flag(site, "colloscope_enabled", obj)?,
             all_groups_enabled: flag(site, "all_groups_enabled", obj)?,
-            automatic_groups_enabled: flag(site, "automatic_groups_enabled", obj)?,
-            prefilled_groups_enabled: flag(site, "prefilled_groups_enabled", obj)?,
             per_group_list_enabled: flag(site, "per_group_list_enabled", obj)?,
             colloscope_config: colloscope_config(site.inside("colloscope_config"), &colloscope)?,
             all_groups_config: student_groups_config(
                 site.inside("all_groups_config"),
                 &all_groups,
-            )?,
-            automatic_groups_config: student_groups_config(
-                site.inside("automatic_groups_config"),
-                &automatic,
-            )?,
-            prefilled_groups_config: student_groups_config(
-                site.inside("prefilled_groups_config"),
-                &prefilled,
             )?,
             per_group_list_config: group_list_config(
                 site.inside("per_group_list_config"),
@@ -2356,8 +2209,6 @@ impl Value for ExportConfigData {
         )?;
         kwargs.set_item("colloscope_enabled", config.colloscope_enabled)?;
         kwargs.set_item("all_groups_enabled", config.all_groups_enabled)?;
-        kwargs.set_item("automatic_groups_enabled", config.automatic_groups_enabled)?;
-        kwargs.set_item("prefilled_groups_enabled", config.prefilled_groups_enabled)?;
         kwargs.set_item("per_group_list_enabled", config.per_group_list_enabled)?;
         kwargs.set_item(
             "colloscope_config",
@@ -2366,14 +2217,6 @@ impl Value for ExportConfigData {
         kwargs.set_item(
             "all_groups_config",
             ExportStudentGroupsConfigData::to_py(py, &config.all_groups_config)?,
-        )?;
-        kwargs.set_item(
-            "automatic_groups_config",
-            ExportStudentGroupsConfigData::to_py(py, &config.automatic_groups_config)?,
-        )?;
-        kwargs.set_item(
-            "prefilled_groups_config",
-            ExportStudentGroupsConfigData::to_py(py, &config.prefilled_groups_config)?,
         )?;
         kwargs.set_item(
             "per_group_list_config",
@@ -2518,9 +2361,8 @@ fn interrogation_rows(
 /// The second of the two sparse tables: a mapping of group lists to student
 /// placements. The outer keys resolve as [Keys] says — against a document, a
 /// `GroupList` handle or a `GroupListId`; detached, the id alone — and so do
-/// the inner ones, the placed students. A prefilled list never appears here:
-/// it has groups of its own, so the model never fills it. An empty placement
-/// map is the "no row" the payload promises rather than a shape to correct.
+/// the inner ones, the placed students. An empty placement map is the "no row"
+/// the payload promises rather than a shape to correct.
 fn placement_rows(
     keys: Keys<'_>,
     site: Site<'_>,
@@ -2600,7 +2442,7 @@ fn placement_rows(
 /// The whole colloscope — the two sparse tables, detached
 ///
 /// The result of a resolution: the assigned group numbers per `(slot, week)`
-/// cell, and the placements of each automatic group list. The op payload and
+/// cell, and the placements of each group list. The op payload and
 /// the entity are the same shape here — [ColloscopeContents] is the
 /// plain-map twin of the state's sparse `Colloscope`, and
 /// `InstallColloscope` takes it whole — so there is nothing more to say.
@@ -2942,9 +2784,10 @@ impl Value for DocumentData {
             }
         }
 
-        let group_lists_value =
-            entity_dict::<GroupList, GroupListData>(doc, site, "group_lists", obj)?;
-        let group_list_map = group_lists_value.into_iter().collect::<Table<_, _>>();
+        let group_list_map =
+            entity_dict::<GroupList, GroupListData>(doc, site, "group_lists", obj)?
+                .into_iter()
+                .collect::<Table<_, _>>();
         let associations_value = field(site, "group_list_associations", obj)?;
         let items = associations_value.call_method0("items").map_err(|_| {
             PyTypeError::new_err(format!(
@@ -3292,7 +3135,7 @@ pub struct GroupListFlags {
     pub previous_values_as_objective: bool,
 }
 
-/// What one automatic group list is to a solve
+/// What one group list is to a solve
 pub struct GroupListSolveConfig;
 
 impl Value for GroupListSolveConfig {
@@ -3340,32 +3183,6 @@ impl Value for ColloscopeSolveConfig {
 
         let entries =
             entity_dict::<GroupList, GroupListSolveConfig>(doc, site, "group_lists", obj)?;
-
-        // A prefilled list is refused before anything else is said about its
-        // entry: somebody wrote those groups, so there is no solve to
-        // configure. The model's own `sanitize` drops such an entry instead,
-        // but that runs before the application shows its dialog, to carry an
-        // earlier answer forward sensibly; a script writes its config at the
-        // moment it calls, so an entry like this is a mistake, and a mistake
-        // is said out loud.
-        let prefilled = {
-            let document = doc.borrow(obj.py());
-            let group_lists = &document.data().get_inner_data().params.group_lists;
-            entries.iter().map(|(id, _flags)| *id).find(|id| {
-                group_lists
-                    .group_list_map
-                    .get(id)
-                    .is_some_and(|group_list| group_list.is_prefilled())
-            })
-        };
-        if let Some(id) = prefilled {
-            return Err(PyValueError::new_err(format!(
-                "{} names {}, and that group list is prefilled: a solve computes the automatic \
-                 ones",
-                site.field("group_lists"),
-                GroupListId::text(id),
-            )));
-        }
 
         let mut group_lists = BTreeMap::new();
         for (id, flags) in entries {

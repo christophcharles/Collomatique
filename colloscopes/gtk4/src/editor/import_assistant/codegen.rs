@@ -1115,7 +1115,7 @@ def _read_weekday(row, key):
     if features.create_group_list {
         out.push_str(
             r#"def _create_group_list(
-    doc, name, students_per_group, group_count, prefilled=False, line=None
+    doc, name, students_per_group, group_count, line=None
 ):
     if any(g.name == name for g in doc.group_lists):
         prefix = f"Ligne {line} : " if line is not None else ""
@@ -1125,17 +1125,11 @@ def _read_weekday(row, key):
         )
         return None
     group_names = [None] * group_count
-    filling = (
-        clm.PrefilledGroups(tuple(set() for _ in range(group_count)))
-        if prefilled
-        else clm.AutomaticGroups()
-    )
     return doc.group_lists.add(
         clm.GroupListData(
             name,
             students_per_group=students_per_group,
             group_names=group_names,
-            filling=filling,
         )
     ).created
 
@@ -1201,32 +1195,31 @@ def _read_weekday(row, key):
         out.push_str(
             r#"def _add_student_to_group(doc, group_list, group_name, student):
     data = group_list.to_data()
-    if not isinstance(data.filling, clm.PrefilledGroups):
-        raise ValueError(
-            f"La liste de groupes « {data.name} » n'est pas pré-remplie : "
-            f"impossible d'y ajouter un élève."
-        )
-    groups = [set(g) for g in data.filling.groups]
-    for g in groups:
-        g.discard(student.id)
+    existing = doc.colloscope.group_list(group_list)
+    placements = dict(existing) if existing is not None else {}
+    placements.pop(student, None)
+    occupied = set(placements.values())
     target_idx = None
     for idx, name in enumerate(data.group_names):
         if name == group_name:
             target_idx = idx
             break
+    names_changed = False
     if target_idx is None:
-        for idx, (name, g) in enumerate(zip(data.group_names, groups)):
-            if name is None and not g:
+        for idx, name in enumerate(data.group_names):
+            if name is None and idx not in occupied:
                 data.group_names[idx] = group_name
                 target_idx = idx
+                names_changed = True
                 break
     if target_idx is None:
         data.group_names.append(group_name)
-        groups.append(set())
-        target_idx = len(groups) - 1
-    groups[target_idx].add(student.id)
-    data.filling = clm.PrefilledGroups(tuple(groups))
-    doc.group_lists.update(group_list, data)
+        target_idx = len(data.group_names) - 1
+        names_changed = True
+    if names_changed:
+        doc.group_lists.update(group_list, data)
+    placements[student] = target_idx
+    doc.colloscope.set_group_list(group_list, placements)
 
 
 "#,
@@ -2252,12 +2245,10 @@ impl<'a> EmitContext<'a> {
                 students_per_group_min,
                 students_per_group_max,
                 group_count,
-                prefilled,
                 ..
             } => format!(
-                "_create_group_list(doc, {}, ({students_per_group_min}, {students_per_group_max}), {group_count}, {}{line_arg})",
+                "_create_group_list(doc, {}, ({students_per_group_min}, {students_per_group_max}), {group_count}{line_arg})",
                 args[0],
-                py_bool(*prefilled),
             ),
 
             FunctionCall::LookupWeekPattern { case_sensitive, .. } => format!(
@@ -2619,7 +2610,6 @@ mod tests {
     use chrono::NaiveTime;
     use collomatique_python_runner::{Host, SendError, TakenDocument};
     use collomatique_sheets::{Cell, ColId, RowId};
-    use collomatique_state_colloscopes::group_lists::GroupListFilling;
     use collomatique_state_colloscopes::{Data, SubjectPeriodicity};
     use collomatique_time::Weekday;
 
@@ -3852,7 +3842,7 @@ mod tests {
         let mut plan = ImportPlan::new();
         plan.transaction_label = String::from("Import complet");
 
-        // BeforeLoop: Period + Subject without interrogation + Automatic GroupList + Prefilled GroupList
+        // BeforeLoop: Period + Subject without interrogation + two GroupLists
         let p1 = plan.alloc_var_id();
         plan.push_step(
             Section::BeforeLoop,
@@ -3920,7 +3910,6 @@ mod tests {
                         students_per_group_min: 2,
                         students_per_group_max: 4,
                         group_count: 8,
-                        prefilled: false,
                     },
                 ],
             }),
@@ -3943,7 +3932,6 @@ mod tests {
                         students_per_group_min: 2,
                         students_per_group_max: 3,
                         group_count: 2,
-                        prefilled: true,
                     },
                 ],
             }),
@@ -4357,7 +4345,7 @@ mod tests {
         assert_eq!(ds.week_pattern_id, Some(wp_id));
         assert_eq!(ds.minimum_free_slots.get(), 2);
 
-        // GroupLists: Automatique (automatic, 8 groups) + Trinômes (prefilled, grew from 2 to 3 groups: G1, G2, G3)
+        // GroupLists: Automatique (8 groups) + Trinômes (grew from 2 to 3 groups: G1, G2, G3)
         assert_eq!(d1.params.group_lists.group_list_map.len(), 2);
         let (_, auto_gl) = d1
             .params
@@ -4366,7 +4354,6 @@ mod tests {
             .iter()
             .find(|(_, g)| g.params().name == "Automatique")
             .unwrap();
-        assert!(!auto_gl.is_prefilled());
         assert_eq!(auto_gl.params().group_names.len(), 8);
 
         let (pref_id, pref_gl) = d1
@@ -4376,7 +4363,6 @@ mod tests {
             .iter()
             .find(|(_, g)| g.params().name == "Trinômes")
             .unwrap();
-        assert!(pref_gl.is_prefilled());
         // Association (p1, Maths) -> Trinômes
         assert_eq!(
             d1.params
@@ -4411,12 +4397,21 @@ mod tests {
         let s_chloe = student_id(&run1.data, "Chloé");
         let s_david = student_id(&run1.data, "David");
 
-        let GroupListFilling::Prefilled { groups } = pref_gl.filling() else {
-            panic!("expected prefilled groups");
-        };
-        assert_eq!(groups[0].students, BTreeSet::from([s_alice, s_bob]));
-        assert_eq!(groups[1].students, BTreeSet::from([s_chloe]));
-        assert_eq!(groups[2].students, BTreeSet::from([s_david]));
+        let placements = run1
+            .data
+            .get_inner_data()
+            .colloscope
+            .group_list(pref_id)
+            .expect("expected placements");
+        assert_eq!(
+            placements,
+            &std::collections::BTreeMap::from([
+                (s_alice, 0),
+                (s_bob, 0),
+                (s_chloe, 1),
+                (s_david, 2),
+            ])
+        );
 
         // Pass 2: Move Alice from G1 to G2 and keep Bob in G1 (idempotency + move!)
         let csv_pass2 = tmp.write_file(
@@ -4434,20 +4429,21 @@ mod tests {
             run1.data.clone(),
         );
         assert!(run2.result.is_ok(), "Run 2 failed: {:?}", run2.result);
-        let pref_gl2 = run2
+        let placements2 = run2
             .data
             .get_inner_data()
-            .params
-            .group_lists
-            .group_list_map
-            .get(&pref_id)
-            .unwrap();
-        let GroupListFilling::Prefilled { groups: groups2 } = pref_gl2.filling() else {
-            panic!("expected prefilled groups");
-        };
-        assert_eq!(groups2[0].students, BTreeSet::from([s_bob]));
-        assert_eq!(groups2[1].students, BTreeSet::from([s_chloe, s_alice]));
-        assert_eq!(groups2[2].students, BTreeSet::from([s_david]));
+            .colloscope
+            .group_list(pref_id)
+            .expect("expected placements");
+        assert_eq!(
+            placements2,
+            &std::collections::BTreeMap::from([
+                (s_bob, 0),
+                (s_chloe, 1),
+                (s_alice, 1),
+                (s_david, 2),
+            ])
+        );
 
         // Verify error guards:
         // 1. Invalid weekday cell -> ValueError
@@ -4817,10 +4813,10 @@ mod tests {
             );
         }
 
-        // Guard: AddStudentToGroup on an Automatic GroupList raises ValueError.
-        let mut bad_gl_plan = ImportPlan::new();
-        let gl = bad_gl_plan.alloc_var_id();
-        bad_gl_plan.push_step(
+        // Unified group lists: AddStudentToGroup works on any group list.
+        let mut unified_gl_plan = ImportPlan::new();
+        let gl = unified_gl_plan.alloc_var_id();
+        unified_gl_plan.push_step(
             Section::BeforeLoop,
             Step::Variable(VariableStep {
                 id: gl,
@@ -4831,12 +4827,11 @@ mod tests {
                     students_per_group_min: 2,
                     students_per_group_max: 3,
                     group_count: 4,
-                    prefilled: false,
                 }],
             }),
         );
-        let st = bad_gl_plan.alloc_var_id();
-        bad_gl_plan.push_step(
+        let st = unified_gl_plan.alloc_var_id();
+        unified_gl_plan.push_step(
             Section::BeforeLoop,
             Step::Variable(VariableStep {
                 id: st,
@@ -4848,7 +4843,7 @@ mod tests {
                 }],
             }),
         );
-        bad_gl_plan.push_step(
+        unified_gl_plan.push_step(
             Section::BeforeLoop,
             Step::Action(ActionStep {
                 action: ActionCall::AddStudentToGroup {
@@ -4858,19 +4853,43 @@ mod tests {
                 },
             }),
         );
-        let bad_gl_script = generate_script(&bad_gl_plan, &sheet, &csv_read_params(b';', true))
-            .expect("script should generate");
-        let bad_gl_run = run_script(
-            &bad_gl_script,
+        let unified_gl_script =
+            generate_script(&unified_gl_plan, &sheet, &csv_read_params(b';', true))
+                .expect("script should generate");
+        let unified_gl_run = run_script(
+            &unified_gl_script,
             &[csv.to_string_lossy().into_owned()],
             Data::new(),
         );
         assert!(
-            bad_gl_run
-                .result
-                .expect_err("AddStudentToGroup on AutomaticGroups must fail with ValueError")
-                .to_string()
-                .contains("ValueError")
+            unified_gl_run.result.is_ok(),
+            "AddStudentToGroup must succeed on any unified group list: {:?}",
+            unified_gl_run.result
+        );
+        let unified_inner = unified_gl_run.data.get_inner_data();
+        let (auto_id, auto_gl) = unified_inner
+            .params
+            .group_lists
+            .group_list_map
+            .iter()
+            .next()
+            .expect("group list should exist");
+        assert_eq!(
+            auto_gl.params().group_names[0]
+                .as_ref()
+                .map(|s| s.to_string()),
+            Some(String::from("G1"))
+        );
+        let (st_id, _) = unified_inner
+            .params
+            .students
+            .student_map
+            .iter()
+            .next()
+            .expect("student should exist");
+        assert_eq!(
+            unified_inner.colloscope.group_list(auto_id),
+            Some(&std::collections::BTreeMap::from([(st_id, 0)]))
         );
     }
 
@@ -6422,7 +6441,6 @@ mod tests {
                         students_per_group_min: 2,
                         students_per_group_max: 3,
                         group_count: 8,
-                        prefilled: false,
                     },
                 },
             }),

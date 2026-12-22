@@ -12,9 +12,7 @@
 use super::*;
 
 use collomatique_state::{AppState, traits::Manager};
-use collomatique_state_colloscopes::group_lists::{
-    GroupList, GroupListFilling, GroupListParameters,
-};
+use collomatique_state_colloscopes::group_lists::{GroupList, GroupListParameters};
 use collomatique_state_colloscopes::slots::Slot;
 use collomatique_state_colloscopes::students::Student;
 use collomatique_state_colloscopes::teachers::Teacher;
@@ -137,22 +135,16 @@ fn document() -> Built {
     );
 
     let group_list = apply_new!(
-        Op::GroupList(GroupListOp::Add(
-            GroupList::new(
-                GroupListParameters {
-                    name: "Sixième année".into(),
-                    students_per_group: NonEmptyRangeInclusive::new(
-                        NonZeroU32::new(1).unwrap()..=NonZeroU32::new(3).unwrap(),
-                    )
-                    .expect("statically non-empty"),
-                    group_names: vec![Some("Gryffondor".try_into().expect("non-empty")), None,],
-                },
-                GroupListFilling::Automatic {
-                    excluded_students: BTreeSet::new(),
-                },
-            )
-            .expect("an automatic group list has nothing to check")
-        )),
+        Op::GroupList(GroupListOp::Add(GroupList::from_params(
+            GroupListParameters {
+                name: "Sixième année".into(),
+                students_per_group: NonEmptyRangeInclusive::new(
+                    NonZeroU32::new(1).unwrap()..=NonZeroU32::new(3).unwrap(),
+                )
+                .expect("statically non-empty"),
+                group_names: vec![Some("Gryffondor".try_into().expect("non-empty")), None,],
+            }
+        ))),
         NewId::GroupListId,
         "group list"
     );

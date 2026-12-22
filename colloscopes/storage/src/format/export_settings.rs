@@ -15,13 +15,9 @@ pub struct ExportSettings {
     pub global: GlobalConfig,
     pub colloscope_enabled: bool,
     pub all_groups_enabled: bool,
-    pub automatic_groups_enabled: bool,
-    pub prefilled_groups_enabled: bool,
     pub per_group_list_enabled: bool,
     pub colloscope_config: ColloscopeConfig,
     pub all_groups_config: PerStudentGroupsConfig,
-    pub automatic_groups_config: PerStudentGroupsConfig,
-    pub prefilled_groups_config: PerStudentGroupsConfig,
     pub per_group_list_config: PerGroupListConfig,
 }
 
@@ -31,24 +27,10 @@ impl Default for ExportSettings {
             global: GlobalConfig::default(),
             colloscope_enabled: true,
             all_groups_enabled: true,
-            automatic_groups_enabled: false,
-            prefilled_groups_enabled: false,
             per_group_list_enabled: true,
             colloscope_config: ColloscopeConfig::default(),
             all_groups_config: PerStudentGroupsConfig {
                 sheet_name: "Tous les groupes".to_string(),
-                orientation: None,
-                show_emails: true,
-                show_tel: false,
-            },
-            automatic_groups_config: PerStudentGroupsConfig {
-                sheet_name: "Groupes automatiques".to_string(),
-                orientation: None,
-                show_emails: true,
-                show_tel: false,
-            },
-            prefilled_groups_config: PerStudentGroupsConfig {
-                sheet_name: "Groupes préremplis".to_string(),
                 orientation: None,
                 show_emails: true,
                 show_tel: false,
@@ -132,8 +114,6 @@ mod tests {
             },
             "colloscope_enabled": true,
             "all_groups_enabled": true,
-            "automatic_groups_enabled": false,
-            "prefilled_groups_enabled": false,
             "per_group_list_enabled": true,
             "colloscope_config": {
                 "sheet_name": "Colloscope",
@@ -150,18 +130,6 @@ mod tests {
             },
             "all_groups_config": {
                 "sheet_name": "Tous les groupes",
-                "orientation": null,
-                "show_emails": true,
-                "show_tel": false
-            },
-            "automatic_groups_config": {
-                "sheet_name": "Groupes automatiques",
-                "orientation": null,
-                "show_emails": true,
-                "show_tel": false
-            },
-            "prefilled_groups_config": {
-                "sheet_name": "Groupes préremplis",
                 "orientation": null,
                 "show_emails": true,
                 "show_tel": false
@@ -268,25 +236,55 @@ mod tests {
     }
 
     #[test]
-    fn missing_per_student_groups_orientation_is_rejected() {
-        for section in [
-            "all_groups_config",
-            "automatic_groups_config",
-            "prefilled_groups_config",
+    fn removed_split_group_fields_are_rejected() {
+        for (field, extra_val) in [
+            ("automatic_groups_enabled", json!(false)),
+            ("prefilled_groups_enabled", json!(false)),
+            (
+                "automatic_groups_config",
+                json!({
+                    "sheet_name": "Groupes automatiques",
+                    "orientation": null,
+                    "show_emails": true,
+                    "show_tel": false
+                }),
+            ),
+            (
+                "prefilled_groups_config",
+                json!({
+                    "sheet_name": "Groupes préremplis",
+                    "orientation": null,
+                    "show_emails": true,
+                    "show_tel": false
+                }),
+            ),
         ] {
             let mut value = spec_default();
             value
                 .as_object_mut()
                 .unwrap()
-                .get_mut(section)
-                .unwrap()
-                .as_object_mut()
-                .unwrap()
-                .remove("orientation");
+                .insert(field.to_string(), extra_val);
             assert!(
                 serde_json::from_value::<ExportSettings>(value).is_err(),
-                "a missing orientation in {section} should be rejected"
+                "removed field {field} should be rejected by deny_unknown_fields"
             );
         }
+    }
+
+    #[test]
+    fn missing_per_student_groups_orientation_is_rejected() {
+        let mut value = spec_default();
+        value
+            .as_object_mut()
+            .unwrap()
+            .get_mut("all_groups_config")
+            .unwrap()
+            .as_object_mut()
+            .unwrap()
+            .remove("orientation");
+        assert!(
+            serde_json::from_value::<ExportSettings>(value).is_err(),
+            "a missing orientation in all_groups_config should be rejected"
+        );
     }
 }

@@ -140,16 +140,6 @@ impl From<(&display_config::DisplayConfig, &export_config::ExportConfig)> for cr
             } else {
                 None
             },
-            automatic_groups: if ec.automatic_groups_enabled {
-                Some((&ec.automatic_groups_config).into())
-            } else {
-                None
-            },
-            prefilled_groups: if ec.prefilled_groups_enabled {
-                Some((&ec.prefilled_groups_config).into())
-            } else {
-                None
-            },
             per_group_list: if ec.per_group_list_enabled {
                 let pgl = &ec.per_group_list_config;
                 Some(crate::PerGroupListConfig {
@@ -372,14 +362,10 @@ mod tests {
 
         ec.colloscope_enabled = false;
         ec.all_groups_enabled = false;
-        ec.automatic_groups_enabled = true;
-        ec.prefilled_groups_enabled = true;
         ec.per_group_list_enabled = false;
         let config_toggled = crate::Config::from((&dc, &ec));
         assert!(config_toggled.colloscope.is_none());
         assert!(config_toggled.all_groups.is_none());
-        assert!(config_toggled.automatic_groups.is_some());
-        assert!(config_toggled.prefilled_groups.is_some());
         assert!(config_toggled.per_group_list.is_none());
     }
 

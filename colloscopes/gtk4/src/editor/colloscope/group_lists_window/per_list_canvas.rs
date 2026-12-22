@@ -1065,10 +1065,7 @@ impl PerGroupListCanvas {
                     cb();
                 }
             }
-            HitTarget::VesselBody
-            | HitTarget::VesselExcludedFooter
-            | HitTarget::Header
-            | HitTarget::None => {}
+            HitTarget::VesselBody | HitTarget::Header | HitTarget::None => {}
         }
     }
 
@@ -1150,10 +1147,22 @@ impl PerGroupListCanvas {
                 student_idx,
             } => model.groups.get(group_idx).and_then(|g| {
                 g.students.get(student_idx).map(|s| {
-                    format!(
-                        "{} · {}\nGlisser vers un autre groupe ou vers « Sans groupe »\nCliquer pour choisir un groupe",
-                        s.full_name, g.full_label
-                    )
+                    if s.is_concerned {
+                        format!(
+                            "{} · {}\nGlisser vers un autre groupe ou vers « Sans groupe »\nCliquer pour choisir un groupe",
+                            s.full_name, g.full_label
+                        )
+                    } else {
+                        let notice = if model.is_associated {
+                            "Élève non inscrit dans les matières associées"
+                        } else {
+                            "Aucune matière associée à cette liste"
+                        };
+                        format!(
+                            "{} · {}\n{}\nGlisser vers « Sans groupe » ou cliquer pour le retirer",
+                            s.full_name, g.full_label, notice
+                        )
+                    }
                 })
             }),
             HitTarget::VesselStudent { idx } => model.unassigned.get(idx).map(|s| {
@@ -1162,10 +1171,6 @@ impl PerGroupListCanvas {
                     s.full_name
                 )
             }),
-            HitTarget::VesselExcludedFooter if !model.excluded_names.is_empty() => Some(format!(
-                "Élèves exclus de cette liste :\n{}",
-                model.excluded_names.join(", ")
-            )),
             HitTarget::GroupsClearButton => Some(if model.has_assignments {
                 format!("Effacer toutes les affectations de « {} »", model.list_name)
             } else {
@@ -1436,6 +1441,14 @@ impl PerGroupListCanvas {
                     let is_open_st =
                         open_target == Some(OpenPopoverTarget::Student(student.student_id));
 
+                    if !student.is_concerned {
+                        snapshot.append_color(&pal.warning.to_rgba(0.15), &st_rect);
+                        snapshot.append_color(
+                            &pal.warning.to_rgba(0.85),
+                            &graphene::Rect::new(sx as f32, ry as f32, 3.0, span.row_height as f32),
+                        );
+                    }
+
                     if is_hovered_st {
                         snapshot.append_color(&pal.accent.to_rgba(0.11), &st_rect);
                     } else if is_open_st {
@@ -1621,13 +1634,8 @@ impl PerGroupListCanvas {
             &graphene::Rect::new(0.0, 0.0, layout.groups_card.width as f32, h as f32),
         );
 
-        let kind_accent = if model.is_prefilled {
-            pal.prefilled_accent
-        } else {
-            pal.accent
-        };
         snapshot.append_color(
-            &kind_accent.to_rgba(0.85),
+            &pal.accent.to_rgba(0.85),
             &graphene::Rect::new(
                 0.0,
                 0.0,
@@ -1822,6 +1830,10 @@ impl PerGroupListCanvas {
                 "Relâcher pour retirer du groupe"
             } else if is_dragging_from_group {
                 "Déposer ici pour retirer du groupe"
+            } else if !model.is_associated {
+                "Aucune matière associée"
+            } else if model.concerned_count == 0 {
+                "Aucun élève inscrit"
             } else {
                 "Tous les élèves sont affectés"
             };
@@ -1963,43 +1975,6 @@ impl PerGroupListCanvas {
         }
 
         snapshot.pop();
-
-        // Excluded students footer (if any)
-        if let Some(footer_text) = model.excluded_footer_label() {
-            let fy = card.height - layout.vessel_footer_h;
-            let f_rect = Rect {
-                x: card.x,
-                y: fy,
-                width: card.width,
-                height: layout.vessel_footer_h,
-            };
-            snapshot.append_color(&pal.header_bg.to_rgba(1.0), &to_graphene(f_rect));
-            {
-                let cr = snapshot.append_cairo(&graphene::Rect::new(
-                    card.x as f32,
-                    fy as f32,
-                    card.width as f32,
-                    1.0,
-                ));
-                let (r, g, b) = pal.border_light.to_cairo();
-                cr.set_source_rgb(r, g, b);
-                cr.set_line_width(1.0);
-                cr.move_to(card.x, fy + 0.5);
-                cr.line_to(card.x + card.width, fy + 0.5);
-                let _ = cr.stroke();
-            }
-            self.draw_text(
-                snapshot,
-                &footer_text,
-                &fonts.small,
-                pal.header_bg.muted_text(),
-                card.x + CELL_H_PADDING,
-                fy,
-                (card.width - CELL_H_PADDING * 2.0).max(1.0),
-                layout.vessel_footer_h,
-                pango::Alignment::Center,
-            );
-        }
 
         snapshot.pop();
 

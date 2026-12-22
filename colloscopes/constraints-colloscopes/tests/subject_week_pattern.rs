@@ -18,7 +18,7 @@
 //! The document is built through the checked op path, not from a
 //! `.collomatique` fixture: the file format does not carry the field yet.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::num::NonZeroU32;
 
 use collomatique_constraints_colloscopes::{
@@ -31,7 +31,7 @@ use collomatique_state_colloscopes::{
     SlotOp, StudentOp, Subject, SubjectInterrogationParameters, SubjectOp, SubjectParameters,
     SubjectPeriodicity, TeacherOp, WeekOp, WeekPatternOp,
     colloscope_params::Parameters,
-    group_lists::{GroupList, GroupListFilling, GroupListParameters},
+    group_lists::{GroupList, GroupListParameters},
     ids::{SlotId, SubjectId, WeekPatternId},
     incompats::Incompatibility,
     slots::Slot,
@@ -237,17 +237,13 @@ fn build_document(scenario: Scenario) -> Built {
     }
 
     let group_list = apply_new!(
-        Op::GroupList(GroupListOp::Add(
-            GroupList::new(
-                GroupListParameters {
-                    name: "Groupes".into(),
-                    students_per_group: ner(nz(1)..=nz(3)),
-                    group_names: vec![None, None],
-                },
-                GroupListFilling::default(),
-            )
-            .expect("the group list should be valid"),
-        )),
+        Op::GroupList(GroupListOp::Add(GroupList::from_params(
+            GroupListParameters {
+                name: "Groupes".into(),
+                students_per_group: ner(nz(1)..=nz(3)),
+                group_names: vec![None, None],
+            },
+        ))),
         NewId::GroupListId,
         "add group list"
     );
@@ -377,7 +373,7 @@ fn nine_weeks_do_not_tile_into_blocks_of_two() {
     // The state layer accepts this document — the multiple rule is solver-side
     // blame, not a gate invariant — so the builder is where it surfaces.
     let built = build_document(Scenario::default());
-    let model = build_model(&built.params);
+    let model = build_model(&built.params, &BTreeMap::new());
 
     let infeasible = block_infeasibilities(&model);
     assert_eq!(
@@ -411,7 +407,7 @@ fn a_subject_week_pattern_makes_the_blocks_tile() {
         maths_paused: true,
         ..Default::default()
     });
-    let model = build_model(&built.params);
+    let model = build_model(&built.params, &BTreeMap::new());
 
     assert!(
         block_infeasibilities(&model).is_empty(),
@@ -435,7 +431,7 @@ fn a_paused_week_carries_no_interrogation_variable() {
         maths_paused: true,
         ..Default::default()
     });
-    let model = build_model(&built.params);
+    let model = build_model(&built.params, &BTreeMap::new());
 
     let maths_weeks = weeks_with_variables(&model, built.maths_slot);
     assert!(
@@ -467,7 +463,7 @@ fn an_exactly_periodic_subject_keeps_one_run_across_the_pause() {
         physics_paused: true,
         ..Default::default()
     });
-    let model = build_model(&built.params);
+    let model = build_model(&built.params, &BTreeMap::new());
 
     let windows = exact_count_windows(&model, built.physics);
     assert_eq!(
@@ -506,7 +502,7 @@ fn an_incompat_stops_at_a_paused_week() {
         maths_incompat: true,
         ..Default::default()
     });
-    let model = build_model(&paused.params);
+    let model = build_model(&paused.params, &BTreeMap::new());
     assert_eq!(
         incompat_saturated_weeks(&model),
         (0..WEEK_COUNT)
@@ -522,7 +518,7 @@ fn an_incompat_stops_at_a_paused_week() {
         ..Default::default()
     });
     assert_eq!(
-        incompat_saturated_weeks(&build_model(&running.params)),
+        incompat_saturated_weeks(&build_model(&running.params, &BTreeMap::new())),
         (0..WEEK_COUNT).collect::<BTreeSet<_>>(),
     );
 }

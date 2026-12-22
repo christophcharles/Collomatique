@@ -1,7 +1,7 @@
 {
   "header": {
     "file_type": "Collomatique",
-    "produced_with_version": "0.1.0-alpha.2.99",
+    "produced_with_version": "0.1.0-alpha.4.99",
     "file_content": "Colloscope"
   },
   "entries": [
@@ -1760,148 +1760,6 @@
       "minimum_spec_version": 2,
       "needed_entry": true,
       "content": {
-        "GroupLists": [
-          {
-            "id": 112,
-            "name": "Liste principale",
-            "students_per_group": {
-              "min": 2,
-              "max": 3
-            },
-            "group_names": [
-              null,
-              null,
-              null,
-              null,
-              null,
-              null,
-              null,
-              null
-            ],
-            "filling": {
-              "Prefilled": {
-                "groups": [
-                  {
-                    "students": [
-                      64,
-                      65,
-                      66
-                    ]
-                  },
-                  {
-                    "students": [
-                      72,
-                      73,
-                      74
-                    ]
-                  },
-                  {
-                    "students": [
-                      75,
-                      77,
-                      78
-                    ]
-                  },
-                  {
-                    "students": [
-                      56,
-                      58,
-                      69
-                    ]
-                  },
-                  {
-                    "students": [
-                      55,
-                      57,
-                      59
-                    ]
-                  },
-                  {
-                    "students": [
-                      60,
-                      67,
-                      68
-                    ]
-                  },
-                  {
-                    "students": [
-                      61,
-                      62,
-                      63
-                    ]
-                  },
-                  {
-                    "students": [
-                      70,
-                      71,
-                      76
-                    ]
-                  }
-                ]
-              }
-            }
-          },
-          {
-            "id": 113,
-            "name": "Divination",
-            "students_per_group": {
-              "min": 2,
-              "max": 3
-            },
-            "group_names": [
-              null,
-              null,
-              null,
-              null,
-              null
-            ],
-            "filling": {
-              "Prefilled": {
-                "groups": [
-                  {
-                    "students": [
-                      55,
-                      57
-                    ]
-                  },
-                  {
-                    "students": [
-                      60,
-                      67,
-                      68
-                    ]
-                  },
-                  {
-                    "students": [
-                      61,
-                      62,
-                      63
-                    ]
-                  },
-                  {
-                    "students": [
-                      70,
-                      71,
-                      76
-                    ]
-                  },
-                  {
-                    "students": [
-                      56,
-                      59
-                    ]
-                  }
-                ]
-              }
-            }
-          }
-        ]
-      }
-    },
-    {
-      "minimum_spec_version": 2,
-      "needed_entry": true,
-      "content": {
         "GroupListAssociations": [
           {
             "period_id": 79,
@@ -2148,6 +2006,216 @@
             }
           ]
         }
+      }
+    },
+    {
+      "minimum_spec_version": 2,
+      "needed_entry": true,
+      "content": {
+        "Colloscope": {
+          "interrogations": [],
+          "group_lists": [
+            {
+              "group_list_id": 112,
+              "students": [
+                {
+                  "student_id": 55,
+                  "group": 4
+                },
+                {
+                  "student_id": 56,
+                  "group": 3
+                },
+                {
+                  "student_id": 57,
+                  "group": 4
+                },
+                {
+                  "student_id": 58,
+                  "group": 3
+                },
+                {
+                  "student_id": 59,
+                  "group": 4
+                },
+                {
+                  "student_id": 60,
+                  "group": 5
+                },
+                {
+                  "student_id": 61,
+                  "group": 6
+                },
+                {
+                  "student_id": 62,
+                  "group": 6
+                },
+                {
+                  "student_id": 63,
+                  "group": 6
+                },
+                {
+                  "student_id": 64,
+                  "group": 0
+                },
+                {
+                  "student_id": 65,
+                  "group": 0
+                },
+                {
+                  "student_id": 66,
+                  "group": 0
+                },
+                {
+                  "student_id": 67,
+                  "group": 5
+                },
+                {
+                  "student_id": 68,
+                  "group": 5
+                },
+                {
+                  "student_id": 69,
+                  "group": 3
+                },
+                {
+                  "student_id": 70,
+                  "group": 7
+                },
+                {
+                  "student_id": 71,
+                  "group": 7
+                },
+                {
+                  "student_id": 72,
+                  "group": 1
+                },
+                {
+                  "student_id": 73,
+                  "group": 1
+                },
+                {
+                  "student_id": 74,
+                  "group": 1
+                },
+                {
+                  "student_id": 75,
+                  "group": 2
+                },
+                {
+                  "student_id": 76,
+                  "group": 7
+                },
+                {
+                  "student_id": 77,
+                  "group": 2
+                },
+                {
+                  "student_id": 78,
+                  "group": 2
+                }
+              ]
+            },
+            {
+              "group_list_id": 113,
+              "students": [
+                {
+                  "student_id": 55,
+                  "group": 0
+                },
+                {
+                  "student_id": 56,
+                  "group": 4
+                },
+                {
+                  "student_id": 57,
+                  "group": 0
+                },
+                {
+                  "student_id": 59,
+                  "group": 4
+                },
+                {
+                  "student_id": 60,
+                  "group": 1
+                },
+                {
+                  "student_id": 61,
+                  "group": 2
+                },
+                {
+                  "student_id": 62,
+                  "group": 2
+                },
+                {
+                  "student_id": 63,
+                  "group": 2
+                },
+                {
+                  "student_id": 67,
+                  "group": 1
+                },
+                {
+                  "student_id": 68,
+                  "group": 1
+                },
+                {
+                  "student_id": 70,
+                  "group": 3
+                },
+                {
+                  "student_id": 71,
+                  "group": 3
+                },
+                {
+                  "student_id": 76,
+                  "group": 3
+                }
+              ]
+            }
+          ]
+        }
+      }
+    },
+    {
+      "minimum_spec_version": 3,
+      "needed_entry": true,
+      "content": {
+        "UnifiedGroupLists": [
+          {
+            "id": 112,
+            "name": "Liste principale",
+            "students_per_group": {
+              "min": 2,
+              "max": 3
+            },
+            "group_names": [
+              null,
+              null,
+              null,
+              null,
+              null,
+              null,
+              null,
+              null
+            ]
+          },
+          {
+            "id": 113,
+            "name": "Divination",
+            "students_per_group": {
+              "min": 2,
+              "max": 3
+            },
+            "group_names": [
+              null,
+              null,
+              null,
+              null,
+              null
+            ]
+          }
+        ]
       }
     }
   ]

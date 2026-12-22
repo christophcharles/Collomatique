@@ -54,13 +54,7 @@ impl Entry {
             format!("{} à {} élèves par groupe", range.start(), range.end())
         };
 
-        let filling_part = if self.data.group_list.is_prefilled() {
-            "préremplie"
-        } else {
-            "remplissage automatique"
-        };
-
-        format!("{group_part} · {size_part} · {filling_part}")
+        format!("{group_part} · {size_part}")
     }
 
     fn generate_tooltip(&self) -> String {

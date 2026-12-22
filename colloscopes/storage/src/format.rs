@@ -39,6 +39,7 @@ pub mod students;
 pub mod subject_week_patterns;
 pub mod subjects;
 pub mod teachers;
+pub mod unified_group_lists;
 pub mod week_patterns;
 
 use serde::{Deserialize, Serialize};
@@ -74,6 +75,7 @@ pub enum Block {
     IncompatLevels(incompat_levels::IncompatLevels),
     IncompatOverrides(incompat_overrides::IncompatOverrides),
     ExportSettings(export_settings::ExportSettings),
+    UnifiedGroupLists(unified_group_lists::UnifiedGroupLists),
 }
 
 /// The name of a spec-2 block, without its payload
@@ -103,11 +105,12 @@ pub enum BlockName {
     IncompatLevels,
     IncompatOverrides,
     ExportSettings,
+    UnifiedGroupLists,
 }
 
 impl BlockName {
     /// All block names in canonical order
-    pub const ALL: [BlockName; 21] = [
+    pub const ALL: [BlockName; 22] = [
         BlockName::GeneralPlanning,
         BlockName::Subjects,
         BlockName::Teachers,
@@ -129,6 +132,7 @@ impl BlockName {
         BlockName::IncompatLevels,
         BlockName::IncompatOverrides,
         BlockName::ExportSettings,
+        BlockName::UnifiedGroupLists,
     ];
 
     /// The spec level at which this block was introduced — the canonical
@@ -142,7 +146,8 @@ impl BlockName {
             | BlockName::DisplayConfig
             | BlockName::IncompatLevels
             | BlockName::IncompatOverrides
-            | BlockName::ExportSettings => 3,
+            | BlockName::ExportSettings
+            | BlockName::UnifiedGroupLists => 3,
             _ => 2,
         }
     }
@@ -184,6 +189,7 @@ impl BlockName {
             BlockName::IncompatLevels => "IncompatLevels",
             BlockName::IncompatOverrides => "IncompatOverrides",
             BlockName::ExportSettings => "ExportSettings",
+            BlockName::UnifiedGroupLists => "UnifiedGroupLists",
         }
     }
 
@@ -221,6 +227,7 @@ impl Block {
             Block::IncompatLevels(_) => BlockName::IncompatLevels,
             Block::IncompatOverrides(_) => BlockName::IncompatOverrides,
             Block::ExportSettings(_) => BlockName::ExportSettings,
+            Block::UnifiedGroupLists(_) => BlockName::UnifiedGroupLists,
         }
     }
 }
@@ -257,6 +264,7 @@ pub struct Blocks {
     pub incompat_levels: Option<incompat_levels::IncompatLevels>,
     pub incompat_overrides: Option<incompat_overrides::IncompatOverrides>,
     pub export_settings: Option<export_settings::ExportSettings>,
+    pub unified_group_lists: Option<unified_group_lists::UnifiedGroupLists>,
 }
 
 #[cfg(test)]

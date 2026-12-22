@@ -10,7 +10,7 @@ use collomatique_state_colloscopes::{
     ColloscopeOp, Data, Fix, GroupListOp, NewId, NonEmptyRangeInclusive, Op, PeriodOp, SlotOp,
     Subject, SubjectInterrogationParameters, SubjectOp, SubjectParameters, SubjectPeriodicity,
     TeacherOp, WeekOp,
-    group_lists::{GroupList, GroupListFilling, GroupListParameters},
+    group_lists::{GroupList, GroupListParameters},
     ids::PeriodId,
     slots::Slot,
     teachers::Teacher,
@@ -130,9 +130,9 @@ fn shrinking_a_period_cleans_colloscope_on_removed_weeks() {
     // A group list associated with the subject so that group number 0 is
     // a valid assignment in an interrogation.
     let Ok(Some(NewId::GroupListId(group_list_id))) = app_state.apply(
-        Op::GroupList(GroupListOp::Add(
-            GroupList::new(GroupListParameters::default(), GroupListFilling::default()).unwrap(),
-        )),
+        Op::GroupList(GroupListOp::Add(GroupList::from_params(
+            GroupListParameters::default(),
+        ))),
         desc("Add group list"),
     ) else {
         panic!("Unexpected result after adding the group list");

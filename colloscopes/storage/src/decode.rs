@@ -270,12 +270,26 @@ impl std::fmt::Display for IdKind {
     }
 }
 
+/// Legacy spec-2 data that was ignored or merged during migration to spec 3
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum LegacyDataIgnored {
+    /// A spec-2 automatic group list carried an `excluded_students` set that
+    /// differed from the complement of the students enrolled in its associated
+    /// subjects (`All \ excluded != S(L)`).
+    GroupListExcludedStudents { group_list_name: String },
+    /// A spec-2 `ExportConfig` had `automatic_groups_enabled` and/or
+    /// `prefilled_groups_enabled` enabled; those split sheets were merged into
+    /// the unified "All groups" sheet.
+    SplitGroupExportSheets,
+}
+
 /// Caveats type
 ///
 /// A file can be successfully decoded though not all information was
 /// decoded successfully. This can happen for instance if we try to
 /// open a file from a more recent version of Collomatique that has
-/// some extra structures.
+/// some extra structures, or if a legacy file carried deprecated data
+/// that was ignored or merged during migration.
 ///
 /// This type enumerates possible caveats that were encountered while decoding.
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
@@ -295,6 +309,8 @@ pub enum Caveat {
         block_name: String,
         minimum_spec_version: u32,
     },
+    /// Legacy data from an older format was ignored or merged during migration
+    LegacyDataIgnored(LegacyDataIgnored),
 }
 
 pub(crate) fn check_header(

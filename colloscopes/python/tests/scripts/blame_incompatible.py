@@ -1,9 +1,9 @@
 import collomatique
 
 # `source` is the filled synthetic colloscope: a document written by the test,
-# with cells on several (slot, week) pairs and placements for one automatic
-# group list. Everything below is refused before an engine is ever looked for,
-# so this script runs on a machine that has none.
+# with cells on several (slot, week) pairs and placements for one group list.
+# Everything below is refused before an engine is ever looked for, so this
+# script runs on a machine that has none.
 doc = collomatique.load(source)
 model = doc.build_colloscope_model(collomatique.ColloscopeSolveConfig())
 
@@ -28,6 +28,22 @@ except ValueError as e:
     out_of_range = str(e)
 else:
     raise AssertionError("a group number the model has no group for must be refused")
+
+# A valid group number that disagrees with a fixed group list in the model:
+# the default ColloscopeSolveConfig fixes all group lists, so moving a placed
+# student to another valid group is refused before an engine is looked for.
+mismatched = doc.colloscope.to_data()
+group_count = doc.group_lists[group_list].group_count
+mismatched.group_lists[group_list][student] = (
+    mismatched.group_lists[group_list][student] + 1
+) % group_count
+
+try:
+    model.blame(mismatched)
+except ValueError as e:
+    fixed_mismatch = str(e)
+else:
+    raise AssertionError("a colloscope disagreeing with a fixed group list must be refused")
 
 # ------------------------------------------------------------ what a key may be
 

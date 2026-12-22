@@ -1,76 +1,52 @@
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 use collomatique_state_colloscopes::colloscope_params::Parameters;
 use collomatique_state_colloscopes::colloscopes::Colloscope;
 use collomatique_state_colloscopes::display_config::DisplayConfig;
-use collomatique_state_colloscopes::group_lists::{GroupList, GroupListFilling, PrefilledGroup};
+use collomatique_state_colloscopes::group_lists::GroupList;
 use collomatique_state_colloscopes::{GroupListId, StudentId};
 
 use super::super::colloscope_display::Rgb;
 
-/// Result of editing student placements in either an automatic or prefilled group list.
+/// Result of editing student placements in a group list.
 #[derive(Debug, Clone)]
-pub enum GroupListEdit {
-    Automatic(GroupListId, BTreeMap<StudentId, u32>),
-    Prefilled(GroupListId, GroupList),
+pub struct GroupListEdit {
+    pub group_list_id: GroupListId,
+    pub placements: BTreeMap<StudentId, u32>,
 }
 
-/// Extract the current `StudentId -> group_index` placement map for any group list
-/// (automatic placements come from `colloscope`; prefilled placements from `params`).
+/// Extract the current `StudentId -> group_index` placement map for any group list.
 pub(crate) fn group_list_placements(
     params: &Parameters,
     colloscope: &Colloscope,
     group_list_id: GroupListId,
 ) -> BTreeMap<StudentId, u32> {
-    let Some(group_list) = params.group_lists.group_list_map.get(&group_list_id) else {
+    if !params.group_lists.group_list_map.contains(&group_list_id) {
         return BTreeMap::new();
-    };
-    match group_list.filling() {
-        GroupListFilling::Automatic { .. } => colloscope
-            .group_list(group_list_id)
-            .cloned()
-            .unwrap_or_default(),
-        GroupListFilling::Prefilled { groups } => {
-            let mut map = BTreeMap::new();
-            for (group_idx, group) in groups.iter().enumerate() {
-                for &student_id in &group.students {
-                    map.insert(student_id, group_idx as u32);
-                }
-            }
-            map
-        }
     }
+    colloscope
+        .group_list(group_list_id)
+        .cloned()
+        .unwrap_or_default()
 }
 
-/// Convert an edited `StudentId -> group_index` placement map into the appropriate
-/// [`GroupListEdit`] while leaving `GroupListParameters` untouched for prefilled lists.
+/// Convert an edited `StudentId -> group_index` placement map into a [`GroupListEdit`],
+/// filtering out any out-of-bounds group indices.
 pub(crate) fn build_group_list_edit(
     params: &Parameters,
     group_list_id: GroupListId,
     placements: BTreeMap<StudentId, u32>,
 ) -> Option<GroupListEdit> {
     let group_list = params.group_lists.group_list_map.get(&group_list_id)?;
-    if !group_list.is_prefilled() {
-        return Some(GroupListEdit::Automatic(group_list_id, placements));
-    }
-
-    let group_count = group_list.params().group_names.len();
-    let mut groups: Vec<PrefilledGroup> = (0..group_count)
-        .map(|_| PrefilledGroup {
-            students: std::collections::BTreeSet::new(),
-        })
+    let group_count = group_list.params().group_names.len() as u32;
+    let filtered_placements: BTreeMap<StudentId, u32> = placements
+        .into_iter()
+        .filter(|&(_student_id, group_idx)| group_idx < group_count)
         .collect();
-    for (student_id, group_idx) in placements {
-        if let Some(group) = groups.get_mut(group_idx as usize) {
-            group.students.insert(student_id);
-        }
-    }
-    let updated = GroupList::new(
-        group_list.params().clone(),
-        GroupListFilling::Prefilled { groups },
-    )
-    .ok()?;
-    Some(GroupListEdit::Prefilled(group_list_id, updated))
+    Some(GroupListEdit {
+        group_list_id,
+        placements: filtered_placements,
+    })
 }
 
 /// Color palette for the groups overview canvas, derived from [`DisplayConfig`]
@@ -83,7 +59,7 @@ pub(crate) struct OverviewPalette {
     pub border_light: Rgb,
     pub border_strong: Rgb,
     pub accent: Rgb,
-    pub prefilled_accent: Rgb,
+    pub warning: Rgb,
 }
 
 impl OverviewPalette {
@@ -96,7 +72,8 @@ impl OverviewPalette {
             background
         };
 
-        let contrast_target = if background.is_dark() {
+        let is_dark = background.is_dark();
+        let contrast_target = if is_dark {
             Rgb::new(255, 255, 255)
         } else {
             Rgb::new(20, 24, 36)
@@ -105,6 +82,11 @@ impl OverviewPalette {
         let header_bg = background.blend(contrast_target, 0.045);
         let border_light = background.blend(contrast_target, 0.16);
         let border_strong = background.blend(contrast_target, 0.36);
+        let warning = if is_dark {
+            Rgb::new(255, 163, 72)
+        } else {
+            Rgb::new(230, 97, 0)
+        };
 
         Self {
             background,
@@ -113,7 +95,7 @@ impl OverviewPalette {
             border_light,
             border_strong,
             accent: Rgb::new(53, 132, 228),
-            prefilled_accent: Rgb::new(145, 65, 172),
+            warning,
         }
     }
 }
@@ -127,9 +109,9 @@ impl Default for OverviewPalette {
 /// Visual state of a single `(student, group_list)` cell.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) enum OverviewCellState {
-    /// Student is excluded from this automatic group list.
-    Excluded,
-    /// Student is eligible and currently has no assigned group.
+    /// Student is not concerned by this group list and is not placed in any group.
+    NotConcerned,
+    /// Student is concerned by this group list and currently has no assigned group.
     Unassigned,
     /// Student is assigned to a group in this list.
     Assigned {
@@ -140,6 +122,8 @@ pub(crate) enum OverviewCellState {
         full_label: String,
         /// Other students currently assigned to the same group (sorted by surname, firstname).
         other_members: Vec<String>,
+        /// Whether the student belongs to S(L) (enrolled in at least one associated subject).
+        is_concerned: bool,
     },
 }
 
@@ -152,21 +136,30 @@ pub(crate) struct OverviewCell {
 
 impl OverviewCell {
     pub fn is_clickable(&self) -> bool {
-        !matches!(self.state, OverviewCellState::Excluded)
+        !matches!(self.state, OverviewCellState::NotConcerned)
     }
 
     pub fn text(&self) -> &str {
         match &self.state {
             OverviewCellState::Assigned { label, .. } => label,
-            OverviewCellState::Unassigned | OverviewCellState::Excluded => "",
+            OverviewCellState::Unassigned | OverviewCellState::NotConcerned => "",
         }
     }
 
-    pub fn tooltip(&self, student_full_name: &str, group_list_name: &str) -> String {
+    pub fn tooltip(
+        &self,
+        student_full_name: &str,
+        group_list_name: &str,
+        is_associated: bool,
+    ) -> String {
         let header = format!("{student_full_name} · {group_list_name}");
         match &self.state {
-            OverviewCellState::Excluded => {
-                format!("{header}\nÉlève exclu de cette liste de groupes")
+            OverviewCellState::NotConcerned => {
+                if is_associated {
+                    format!("{header}\nÉlève non inscrit dans les matières associées")
+                } else {
+                    format!("{header}\nAucune matière associée à cette liste")
+                }
             }
             OverviewCellState::Unassigned => {
                 format!("{header}\nAucun groupe affecté\nCliquer pour choisir un groupe")
@@ -174,6 +167,7 @@ impl OverviewCell {
             OverviewCellState::Assigned {
                 full_label,
                 other_members,
+                is_concerned,
                 ..
             } => {
                 let peers = if other_members.is_empty() {
@@ -181,21 +175,30 @@ impl OverviewCell {
                 } else {
                     format!("Avec : {}", other_members.join(", "))
                 };
-                format!("{header}\n{full_label}\n{peers}\nCliquer pour modifier")
+                if *is_concerned {
+                    format!("{header}\n{full_label}\n{peers}\nCliquer pour modifier")
+                } else {
+                    let notice = if is_associated {
+                        "Élève non inscrit dans les matières associées"
+                    } else {
+                        "Aucune matière associée à cette liste"
+                    };
+                    format!("{header}\n{full_label}\n{notice}\n{peers}\nCliquer pour modifier")
+                }
             }
         }
     }
 }
 
-/// One column in the overview grid (one automatic or prefilled group list).
+/// One column in the overview grid (one group list).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct OverviewColumn {
     pub group_list_id: GroupListId,
     pub name: String,
-    pub is_prefilled: bool,
-    pub kind_label: &'static str,
+    pub is_associated: bool,
     pub status_label: String,
     pub unassigned_count: usize,
+    pub misplaced_count: usize,
     pub has_assignments: bool,
     pub group_count: usize,
     /// All cell display labels used in this column (used to size the column width).
@@ -209,15 +212,22 @@ impl OverviewColumn {
             1 => "1 groupe".to_string(),
             n => format!("{n} groupes"),
         };
-        let list_kind = if self.is_prefilled {
-            "Liste préremplie"
+        if self.misplaced_count > 0 {
+            let misplaced_str = if self.misplaced_count == 1 {
+                "1 élève placé non inscrit dans les matières associées".to_string()
+            } else {
+                format!(
+                    "{} élèves placés non inscrits dans les matières associées",
+                    self.misplaced_count
+                )
+            };
+            format!(
+                "{}\n{} · {}\n{}",
+                self.name, self.status_label, groups_str, misplaced_str
+            )
         } else {
-            "Liste automatique"
-        };
-        format!(
-            "{}\n{} · {} · {}",
-            self.name, list_kind, self.status_label, groups_str
-        )
+            format!("{}\n{} · {}", self.name, self.status_label, groups_str)
+        }
     }
 }
 
@@ -237,9 +247,6 @@ pub(crate) struct OverviewRow {
 pub(crate) struct OverviewModel {
     pub palette: OverviewPalette,
     pub columns: Vec<OverviewColumn>,
-    /// Index of the first prefilled column when both automatic and prefilled lists exist,
-    /// used to render a stronger vertical divider between the two blocks.
-    pub first_prefilled_col: Option<usize>,
     pub rows: Vec<OverviewRow>,
 }
 
@@ -289,52 +296,55 @@ impl OverviewModel {
             .collect();
         students.sort_by(|a, b| (&a.1, &a.2, a.0).cmp(&(&b.1, &b.2, b.0)));
 
-        let total_student_count = students.len();
-
-        // 2. Collect all group lists: automatic first, then prefilled (matching XLSX export order),
-        //    sorted alphabetically by (name, id) within each block.
+        // 2. Collect all group lists sorted uniformly by (name, id).
         let mut ordered_lists: Vec<(GroupListId, &GroupList)> =
             params.group_lists.group_list_map.iter().collect();
         ordered_lists.sort_by(|(id_a, gl_a), (id_b, gl_b)| {
-            (gl_a.is_prefilled(), &gl_a.params().name, *id_a).cmp(&(
-                gl_b.is_prefilled(),
-                &gl_b.params().name,
-                *id_b,
-            ))
+            (&gl_a.params().name, *id_a).cmp(&(&gl_b.params().name, *id_b))
         });
 
-        let has_auto = ordered_lists.iter().any(|(_, gl)| !gl.is_prefilled());
-        let first_prefilled_col = if has_auto {
-            ordered_lists.iter().position(|(_, gl)| gl.is_prefilled())
-        } else {
-            None
-        };
+        let associated_lists: BTreeSet<GroupListId> = params
+            .group_lists
+            .subjects_associations
+            .iter()
+            .map(|(_, &gl_id)| gl_id)
+            .collect();
 
-        // Precompute placements and members per (col_idx, group_index) in student sort order.
+        // Precompute placements, concerned sets, and members per (col_idx, group_index).
         let mut placements_per_col: Vec<BTreeMap<StudentId, u32>> =
+            Vec::with_capacity(ordered_lists.len());
+        let mut concerned_per_col: Vec<BTreeSet<StudentId>> =
             Vec::with_capacity(ordered_lists.len());
         let mut members_per_col_group: Vec<BTreeMap<u32, Vec<(StudentId, String)>>> =
             Vec::with_capacity(ordered_lists.len());
         let mut columns = Vec::with_capacity(ordered_lists.len());
 
         for &(gl_id, gl) in &ordered_lists {
-            let is_prefilled = gl.is_prefilled();
+            let is_associated = associated_lists.contains(&gl_id);
+            let concerned = params.concerned_students_for_group_list(gl_id);
             let placements = group_list_placements(params, colloscope, gl_id);
-            let assigned_count = placements.len();
-            let excluded = gl.filling().excluded_students();
-            let eligible_count = total_student_count.saturating_sub(excluded.len());
-            let unassigned_count = if is_prefilled {
-                0
-            } else {
-                eligible_count.saturating_sub(assigned_count)
-            };
+            let group_names = &gl.params().group_names;
+            let group_count = group_names.len();
 
-            let status_label = if is_prefilled {
-                match assigned_count {
-                    0 => "Aucun élève".to_string(),
-                    1 => "1 élève".to_string(),
-                    n => format!("{n} élèves"),
-                }
+            let assigned_concerned = concerned
+                .iter()
+                .filter(|st_id| {
+                    placements
+                        .get(st_id)
+                        .is_some_and(|&g| (g as usize) < group_count)
+                })
+                .count();
+            let unassigned_count = concerned.len().saturating_sub(assigned_concerned);
+            let misplaced_count = placements
+                .iter()
+                .filter(|&(st_id, &g)| (g as usize) < group_count && !concerned.contains(st_id))
+                .count();
+            let has_assignments = placements.values().any(|&g| (g as usize) < group_count);
+
+            let status_label = if !is_associated {
+                "Aucune matière associée".to_string()
+            } else if concerned.is_empty() {
+                "Aucun élève inscrit".to_string()
             } else {
                 match unassigned_count {
                     0 => "Complet".to_string(),
@@ -343,14 +353,15 @@ impl OverviewModel {
                 }
             };
 
-            let group_names = &gl.params().group_names;
-            let group_short_labels: Vec<String> = (0..group_names.len() as u32)
+            let group_short_labels: Vec<String> = (0..group_count as u32)
                 .map(|idx| format_group_short_label(group_names, idx))
                 .collect();
 
             let mut by_group: BTreeMap<u32, Vec<(StudentId, String)>> = BTreeMap::new();
             for &(student_id, ref surname, ref firstname) in &students {
-                if let Some(&group_idx) = placements.get(&student_id) {
+                if let Some(&group_idx) = placements.get(&student_id)
+                    && (group_idx as usize) < group_count
+                {
                     by_group
                         .entry(group_idx)
                         .or_default()
@@ -358,21 +369,18 @@ impl OverviewModel {
                 }
             }
             placements_per_col.push(placements);
+            concerned_per_col.push(concerned);
             members_per_col_group.push(by_group);
 
             columns.push(OverviewColumn {
                 group_list_id: gl_id,
                 name: gl.params().name.clone(),
-                is_prefilled,
-                kind_label: if is_prefilled {
-                    "Préremplie"
-                } else {
-                    "Automatique"
-                },
+                is_associated,
                 status_label,
                 unassigned_count,
-                has_assignments: assigned_count > 0,
-                group_count: group_names.len(),
+                misplaced_count,
+                has_assignments,
+                group_count,
                 group_short_labels,
             });
         }
@@ -389,12 +397,11 @@ impl OverviewModel {
 
             let mut cells = Vec::with_capacity(ordered_lists.len());
             for (col_idx, &(gl_id, gl)) in ordered_lists.iter().enumerate() {
-                let state = if !gl.is_prefilled()
-                    && gl.filling().excluded_students().contains(&student_id)
+                let group_names = &gl.params().group_names;
+                let is_concerned = concerned_per_col[col_idx].contains(&student_id);
+                let state = if let Some(&group_index) = placements_per_col[col_idx].get(&student_id)
+                    && (group_index as usize) < group_names.len()
                 {
-                    OverviewCellState::Excluded
-                } else if let Some(&group_index) = placements_per_col[col_idx].get(&student_id) {
-                    let group_names = &gl.params().group_names;
                     let label = format_group_short_label(group_names, group_index);
                     let full_label = format_group_full_label(group_names, group_index);
                     let other_members = members_per_col_group[col_idx]
@@ -412,9 +419,12 @@ impl OverviewModel {
                         label,
                         full_label,
                         other_members,
+                        is_concerned,
                     }
-                } else {
+                } else if is_concerned {
                     OverviewCellState::Unassigned
+                } else {
+                    OverviewCellState::NotConcerned
                 };
 
                 cells.push(OverviewCell {
@@ -437,7 +447,6 @@ impl OverviewModel {
         OverviewModel {
             palette,
             columns,
-            first_prefilled_col,
             rows,
         }
     }
@@ -461,13 +470,15 @@ mod tests {
     use std::collections::{BTreeMap, BTreeSet};
 
     use collomatique_state::InMemoryData;
-    use collomatique_state_colloscopes::group_lists::{
-        GroupList, GroupListFilling, GroupListParameters, PrefilledGroup,
-    };
-    use collomatique_state_colloscopes::ids::{NewId, StudentId};
+    use collomatique_state_colloscopes::group_lists::{GroupList, GroupListParameters};
+    use collomatique_state_colloscopes::ids::{NewId, PeriodId, StudentId, SubjectId};
     use collomatique_state_colloscopes::students::Student;
+    use collomatique_state_colloscopes::subjects::{
+        Subject, SubjectInterrogationParameters, SubjectParameters,
+    };
     use collomatique_state_colloscopes::{
-        ColloscopeOp, Data, GroupListOp, Op, PersonWithContact, StudentOp,
+        AssignmentOp, ColloscopeOp, Data, GroupListOp, Op, PeriodOp, PersonWithContact, StudentOp,
+        SubjectOp,
     };
     use non_empty_string::NonEmptyString;
 
@@ -498,69 +509,127 @@ mod tests {
         }
     }
 
+    fn add_period(data: &mut Data) -> PeriodId {
+        match apply(data, Op::Period(PeriodOp::AddFront)) {
+            Some(NewId::PeriodId(id)) => id,
+            other => panic!("expected PeriodId, got {other:?}"),
+        }
+    }
+
+    fn add_subject(data: &mut Data, name: &str) -> SubjectId {
+        match apply(
+            data,
+            Op::Subject(SubjectOp::AddAfter(
+                None,
+                Subject {
+                    parameters: SubjectParameters {
+                        name: name.into(),
+                        interrogation_parameters: Some(SubjectInterrogationParameters::default()),
+                    },
+                    excluded_periods: BTreeSet::new(),
+                    week_pattern: None,
+                },
+            )),
+        ) {
+            Some(NewId::SubjectId(id)) => id,
+            other => panic!("expected SubjectId, got {other:?}"),
+        }
+    }
+
     #[test]
-    fn builds_auto_then_prefilled_lists_with_states_and_edit_helper() {
+    fn sorts_lists_uniformly_and_tracks_concerned_unassigned_and_misplaced_students() {
         let mut data = Data::new();
+        let period = add_period(&mut data);
+        let subj_maths = add_subject(&mut data, "Maths");
+        let subj_phys = add_subject(&mut data, "Physique");
+
         let st_zola = add_student(&mut data, "Zola", "Alice");
         let st_alpha = add_student(&mut data, "Alpha", "Bob");
         let st_beta = add_student(&mut data, "Beta", "Claire");
 
-        // Prefilled list (even though "AA Prefilled" sorts before "Maths", it goes after auto lists).
-        let prefilled = GroupList::new(
-            GroupListParameters {
-                name: "AA Prefilled".into(),
-                group_names: vec![Some(NonEmptyString::new("G-A".into()).unwrap()), None],
-                ..Default::default()
-            },
-            GroupListFilling::Prefilled {
-                groups: vec![
-                    PrefilledGroup {
-                        students: BTreeSet::from([st_alpha]),
-                    },
-                    PrefilledGroup {
-                        students: BTreeSet::new(),
-                    },
-                ],
-            },
-        )
-        .unwrap();
-        let prefilled_id = match apply(&mut data, Op::GroupList(GroupListOp::Add(prefilled))) {
-            Some(NewId::GroupListId(id)) => id,
-            other => panic!("expected GroupListId, got {other:?}"),
-        };
+        // Maths: all 3 students enrolled. Physique: Alpha and Zola enrolled (Beta not enrolled).
+        apply(
+            &mut data,
+            Op::Assignment(AssignmentOp::SetRow(
+                period,
+                subj_maths,
+                BTreeSet::from([st_alpha, st_beta, st_zola]),
+            )),
+        );
+        apply(
+            &mut data,
+            Op::Assignment(AssignmentOp::SetRow(
+                period,
+                subj_phys,
+                BTreeSet::from([st_alpha, st_zola]),
+            )),
+        );
 
-        // Two automatic lists (inserted out of alphabetical order).
-        let auto_phys = GroupList::new(
-            GroupListParameters {
-                name: "Physique".into(),
-                group_names: vec![Some(NonEmptyString::new("P-A".into()).unwrap()), None],
-                ..Default::default()
-            },
-            GroupListFilling::Automatic {
-                excluded_students: BTreeSet::from([st_beta]),
-            },
-        )
-        .unwrap();
-        let phys_id = match apply(&mut data, Op::GroupList(GroupListOp::Add(auto_phys))) {
+        // Unassociated list with a name sorting first ("AA Orpheline"), with one placed student.
+        let orphan_id = match apply(
+            &mut data,
+            Op::GroupList(GroupListOp::Add(GroupList::from_params(
+                GroupListParameters {
+                    name: "AA Orpheline".into(),
+                    group_names: vec![Some(NonEmptyString::new("G-A".into()).unwrap()), None],
+                    ..Default::default()
+                },
+            ))),
+        ) {
             Some(NewId::GroupListId(id)) => id,
             other => panic!("expected GroupListId, got {other:?}"),
         };
+        apply(
+            &mut data,
+            Op::Colloscope(ColloscopeOp::SetGroupList(
+                orphan_id,
+                BTreeMap::from([(st_alpha, 0)]),
+            )),
+        );
 
-        let auto_maths = GroupList::new(
-            GroupListParameters {
-                name: "Maths".into(),
-                group_names: vec![None, None],
-                ..Default::default()
-            },
-            GroupListFilling::Automatic {
-                excluded_students: BTreeSet::new(),
-            },
-        )
-        .unwrap();
-        let maths_id = match apply(&mut data, Op::GroupList(GroupListOp::Add(auto_maths))) {
+        let phys_id = match apply(
+            &mut data,
+            Op::GroupList(GroupListOp::Add(GroupList::from_params(
+                GroupListParameters {
+                    name: "Physique".into(),
+                    group_names: vec![Some(NonEmptyString::new("P-A".into()).unwrap()), None],
+                    ..Default::default()
+                },
+            ))),
+        ) {
             Some(NewId::GroupListId(id)) => id,
             other => panic!("expected GroupListId, got {other:?}"),
         };
+        apply(
+            &mut data,
+            Op::GroupList(GroupListOp::AssignToSubject(
+                period,
+                subj_phys,
+                Some(phys_id),
+            )),
+        );
+
+        let maths_id = match apply(
+            &mut data,
+            Op::GroupList(GroupListOp::Add(GroupList::from_params(
+                GroupListParameters {
+                    name: "Maths".into(),
+                    group_names: vec![None, None],
+                    ..Default::default()
+                },
+            ))),
+        ) {
+            Some(NewId::GroupListId(id)) => id,
+            other => panic!("expected GroupListId, got {other:?}"),
+        };
+        apply(
+            &mut data,
+            Op::GroupList(GroupListOp::AssignToSubject(
+                period,
+                subj_maths,
+                Some(maths_id),
+            )),
+        );
 
         apply(
             &mut data,
@@ -581,24 +650,27 @@ mod tests {
         let model =
             OverviewModel::from_document(&inner.params, &inner.colloscope, &inner.display_config);
 
-        // Columns: auto lists first (Maths, Physique), then prefilled (AA Prefilled).
+        // Columns sorted uniformly by name: AA Orpheline, Maths, Physique.
         assert_eq!(model.columns.len(), 3);
-        assert_eq!(model.first_prefilled_col, Some(2));
-        assert_eq!(model.columns[0].name, "Maths");
-        assert!(!model.columns[0].is_prefilled);
-        assert_eq!(model.columns[0].kind_label, "Automatique");
-        assert_eq!(model.columns[0].unassigned_count, 2);
-        assert_eq!(model.columns[0].status_label, "2 sans groupe");
+        assert_eq!(model.columns[0].name, "AA Orpheline");
+        assert!(!model.columns[0].is_associated);
+        assert_eq!(model.columns[0].status_label, "Aucune matière associée");
+        assert_eq!(model.columns[0].unassigned_count, 0);
+        assert_eq!(model.columns[0].misplaced_count, 1);
         assert!(model.columns[0].has_assignments);
-        assert_eq!(model.columns[1].name, "Physique");
-        assert!(!model.columns[1].is_prefilled);
-        assert_eq!(model.columns[1].unassigned_count, 0);
-        assert_eq!(model.columns[1].status_label, "Complet");
+
+        assert_eq!(model.columns[1].name, "Maths");
+        assert!(model.columns[1].is_associated);
+        assert_eq!(model.columns[1].unassigned_count, 2);
+        assert_eq!(model.columns[1].misplaced_count, 0);
+        assert_eq!(model.columns[1].status_label, "2 sans groupe");
         assert!(model.columns[1].has_assignments);
-        assert_eq!(model.columns[2].name, "AA Prefilled");
-        assert!(model.columns[2].is_prefilled);
-        assert_eq!(model.columns[2].kind_label, "Préremplie");
-        assert_eq!(model.columns[2].status_label, "1 élève");
+
+        assert_eq!(model.columns[2].name, "Physique");
+        assert!(model.columns[2].is_associated);
+        assert_eq!(model.columns[2].unassigned_count, 0);
+        assert_eq!(model.columns[2].misplaced_count, 0);
+        assert_eq!(model.columns[2].status_label, "Complet");
         assert!(model.columns[2].has_assignments);
 
         // Rows sorted by (surname, firstname): Alpha, Beta, Zola.
@@ -607,116 +679,129 @@ mod tests {
         assert_eq!(model.rows[1].surname, "Beta");
         assert_eq!(model.rows[2].surname, "Zola");
 
-        // Alpha: Maths -> "2", Physique -> "P-A" (with Alice Zola), AA Prefilled -> "G-A"
-        assert_eq!(model.rows[0].cells[0].text(), "2");
+        // Alpha: AA Orpheline -> Assigned (is_concerned: false, clickable), Maths -> "2", Physique -> "P-A"
         assert_eq!(
-            model.rows[0].cells[1].state,
-            OverviewCellState::Assigned {
-                group_index: 0,
-                label: "P-A".into(),
-                full_label: "Groupe 1 : P-A".into(),
-                other_members: vec!["Alice Zola".into()],
-            }
-        );
-        assert_eq!(
-            model.rows[0].cells[2].state,
+            model.rows[0].cells[0].state,
             OverviewCellState::Assigned {
                 group_index: 0,
                 label: "G-A".into(),
                 full_label: "Groupe 1 : G-A".into(),
                 other_members: vec![],
+                is_concerned: false,
+            }
+        );
+        assert!(model.rows[0].cells[0].is_clickable());
+        assert_eq!(model.rows[0].cells[1].text(), "2");
+        assert_eq!(
+            model.rows[0].cells[2].state,
+            OverviewCellState::Assigned {
+                group_index: 0,
+                label: "P-A".into(),
+                full_label: "Groupe 1 : P-A".into(),
+                other_members: vec!["Alice Zola".into()],
+                is_concerned: true,
             }
         );
 
-        // Beta: Maths -> Unassigned, Physique -> Excluded, AA Prefilled -> Unassigned (clickable)
-        assert_eq!(model.rows[1].cells[0].state, OverviewCellState::Unassigned);
-        assert!(model.rows[1].cells[0].is_clickable());
-        assert_eq!(model.rows[1].cells[1].state, OverviewCellState::Excluded);
-        assert!(!model.rows[1].cells[1].is_clickable());
-        assert_eq!(model.rows[1].cells[2].state, OverviewCellState::Unassigned);
-        assert!(model.rows[1].cells[2].is_clickable());
-
-        // Zola: Maths -> Unassigned, Physique -> "P-A", AA Prefilled -> Unassigned
-        assert_eq!(model.rows[2].cells[0].state, OverviewCellState::Unassigned);
+        // Beta: AA Orpheline -> NotConcerned, Maths -> Unassigned, Physique -> NotConcerned
         assert_eq!(
-            model.rows[2].cells[1].state,
+            model.rows[1].cells[0].state,
+            OverviewCellState::NotConcerned
+        );
+        assert!(!model.rows[1].cells[0].is_clickable());
+        assert_eq!(model.rows[1].cells[1].state, OverviewCellState::Unassigned);
+        assert!(model.rows[1].cells[1].is_clickable());
+        assert_eq!(
+            model.rows[1].cells[2].state,
+            OverviewCellState::NotConcerned
+        );
+        assert!(!model.rows[1].cells[2].is_clickable());
+
+        // Zola: AA Orpheline -> NotConcerned, Maths -> Unassigned, Physique -> "P-A"
+        assert_eq!(
+            model.rows[2].cells[0].state,
+            OverviewCellState::NotConcerned
+        );
+        assert_eq!(model.rows[2].cells[1].state, OverviewCellState::Unassigned);
+        assert_eq!(
+            model.rows[2].cells[2].state,
             OverviewCellState::Assigned {
                 group_index: 0,
                 label: "P-A".into(),
                 full_label: "Groupe 1 : P-A".into(),
                 other_members: vec!["Bob Alpha".into()],
+                is_concerned: true,
             }
         );
-        assert_eq!(model.rows[2].cells[2].state, OverviewCellState::Unassigned);
 
-        // Verify build_group_list_edit preserves params and updates prefilled groups
+        // Verify build_group_list_edit filters out-of-bounds indices
         let edit = build_group_list_edit(
             &inner.params,
-            prefilled_id,
-            BTreeMap::from([(st_alpha, 0), (st_beta, 1)]),
+            orphan_id,
+            BTreeMap::from([(st_alpha, 0), (st_beta, 1), (st_zola, 5)]),
         )
         .unwrap();
-        match edit {
-            GroupListEdit::Prefilled(id, updated) => {
-                assert_eq!(id, prefilled_id);
-                assert_eq!(updated.params().name, "AA Prefilled");
-                assert_eq!(updated.params().group_names.len(), 2);
-                match updated.filling() {
-                    GroupListFilling::Prefilled { groups } => {
-                        assert_eq!(groups[0].students, BTreeSet::from([st_alpha]));
-                        assert_eq!(groups[1].students, BTreeSet::from([st_beta]));
-                    }
-                    other => panic!("expected Prefilled filling, got {other:?}"),
-                }
-            }
-            other => panic!("expected Prefilled edit, got {other:?}"),
-        }
+        assert_eq!(edit.group_list_id, orphan_id);
+        assert_eq!(
+            edit.placements,
+            BTreeMap::from([(st_alpha, 0), (st_beta, 1)])
+        );
     }
 
     #[test]
-    fn has_assignments_is_false_for_empty_auto_and_prefilled_lists() {
+    fn status_labels_cover_unassociated_and_zero_enrolled_lists() {
         let mut data = Data::new();
+        let period = add_period(&mut data);
+        let subj = add_subject(&mut data, "Info");
         let _st = add_student(&mut data, "Alpha", "Bob");
 
-        let empty_auto = GroupList::new(
-            GroupListParameters {
-                name: "Auto Vide".into(),
-                group_names: vec![None, None],
-                ..Default::default()
-            },
-            GroupListFilling::Automatic {
-                excluded_students: BTreeSet::new(),
-            },
-        )
-        .unwrap();
-        apply(&mut data, Op::GroupList(GroupListOp::Add(empty_auto)));
+        let unassoc_id = match apply(
+            &mut data,
+            Op::GroupList(GroupListOp::Add(GroupList::from_params(
+                GroupListParameters {
+                    name: "Liste A".into(),
+                    group_names: vec![None, None],
+                    ..Default::default()
+                },
+            ))),
+        ) {
+            Some(NewId::GroupListId(id)) => id,
+            other => panic!("expected GroupListId, got {other:?}"),
+        };
 
-        let empty_prefilled = GroupList::new(
-            GroupListParameters {
-                name: "Prefilled Vide".into(),
-                group_names: vec![None, None],
-                ..Default::default()
-            },
-            GroupListFilling::Prefilled {
-                groups: vec![
-                    PrefilledGroup {
-                        students: BTreeSet::new(),
-                    },
-                    PrefilledGroup {
-                        students: BTreeSet::new(),
-                    },
-                ],
-            },
-        )
-        .unwrap();
-        apply(&mut data, Op::GroupList(GroupListOp::Add(empty_prefilled)));
+        let empty_enrolled_id = match apply(
+            &mut data,
+            Op::GroupList(GroupListOp::Add(GroupList::from_params(
+                GroupListParameters {
+                    name: "Liste B".into(),
+                    group_names: vec![None, None],
+                    ..Default::default()
+                },
+            ))),
+        ) {
+            Some(NewId::GroupListId(id)) => id,
+            other => panic!("expected GroupListId, got {other:?}"),
+        };
+        apply(
+            &mut data,
+            Op::GroupList(GroupListOp::AssignToSubject(
+                period,
+                subj,
+                Some(empty_enrolled_id),
+            )),
+        );
 
         let inner = data.get_inner_data();
         let model =
             OverviewModel::from_document(&inner.params, &inner.colloscope, &inner.display_config);
 
         assert_eq!(model.columns.len(), 2);
+        assert_eq!(model.columns[0].group_list_id, unassoc_id);
+        assert_eq!(model.columns[0].status_label, "Aucune matière associée");
         assert!(!model.columns[0].has_assignments);
+
+        assert_eq!(model.columns[1].group_list_id, empty_enrolled_id);
+        assert_eq!(model.columns[1].status_label, "Aucun élève inscrit");
         assert!(!model.columns[1].has_assignments);
     }
 }

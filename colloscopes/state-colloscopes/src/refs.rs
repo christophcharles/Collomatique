@@ -36,22 +36,21 @@
 //!    (antecedent and consequent yield distinct sites)
 //! 8. slot pairings (id order) — `antecedent`, `consequent`, `excluded_periods`
 //!    (antecedent and consequent yield distinct sites)
-//! 9. group lists (id order) — filling students
-//! 10. `settings.students` keys
-//! 11. `balancing.subjects` keys
-//! 12. week patterns (id order) — `excluded_weeks` → weeks (set order)
-//! 13. sparse mirrors, in this order:
+//! 9. `settings.students` keys
+//! 10. `balancing.subjects` keys
+//! 11. week patterns (id order) — `excluded_weeks` → weeks (set order)
+//! 12. sparse mirrors, in this order:
 //!     a. `assignments.map` (per entry: key site to period then subject, then the
 //!        assigned students), in `(period, subject)` key order
 //!     b. `group_lists.subjects_associations` (per entry: period, subject, group
 //!        list), in `(period, subject)` key order
 //!     c. `incompats.overrides` (per entry: period, student, incompat), in
 //!        `(period, student, incompat)` key order
-//! 14. colloscope: interrogation rows keyed `(slot, week)` — each emits a slot
+//! 13. colloscope: interrogation rows keyed `(slot, week)` — each emits a slot
 //!     key site then a week key site, in `(slot, week)` key order — then
 //!     `group_lists` rows (group-list key site, then that list's placed
 //!     students → student)
-//! 15. `display_config`: `week_colors` keys, then `slot_orientations` keys
+//! 14. `display_config`: `week_colors` keys, then `slot_orientations` keys
 //!
 //! ## Documented exclusions
 //!
@@ -82,7 +81,6 @@ use crate::InnerData;
 use crate::colloscope_params::Parameters;
 use crate::colloscopes::Colloscope;
 use crate::display_config::DisplayConfig;
-use crate::group_lists::GroupListFilling;
 use crate::ids::{
     GroupListId, IncompatId, NewId, PairingRuleId, PeriodId, SlotId, SlotPairingRuleId, StudentId,
     SubjectId, TeacherId, WeekId, WeekPatternId,
@@ -164,10 +162,6 @@ pub enum TeacherRefSite {
 /// One place a reference to a *student* lives.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub enum StudentRefSite {
-    /// A prefilled group of the group list references a student
-    GroupListPrefilledStudent(GroupListId),
-    /// An automatic group list excludes a student
-    GroupListExcludedStudent(GroupListId),
     /// `settings.students` has a per-student entry keyed by a student
     SettingsStudentKey,
     /// A student assigned in an `assignments.map` cell `(period, subject)` — here
@@ -317,7 +311,7 @@ pub trait RefVisitor {
 }
 
 /// Walks the reference sites that live directly in [Parameters] entity families
-/// (steps 1–12 of the module walk order), in the fixed documented order.
+/// (steps 1–11 of the module walk order), in the fixed documented order.
 ///
 /// The dense-mirror and colloscope sites are walked separately;
 /// [InnerData::walk_refs] composes all three.
@@ -330,7 +324,6 @@ pub(crate) fn walk_params_refs(params: &Parameters, v: &mut impl RefVisitor) {
     walk_incompats(params, v);
     walk_pairings(params, v);
     walk_slot_pairings(params, v);
-    walk_group_lists(params, v);
     walk_settings_keys(params, v);
     walk_balancing_keys(params, v);
     walk_week_patterns(params, v);
@@ -458,22 +451,6 @@ fn walk_slot_pairings(params: &Parameters, v: &mut impl RefVisitor) {
                 }
                 _ => unreachable!("excluded_periods only references periods"),
             });
-    }
-}
-
-fn walk_group_lists(params: &Parameters, v: &mut impl RefVisitor) {
-    for (gl_id, gl) in params.group_lists.group_list_map.iter() {
-        // A group list value is exactly one filling variant, so pre-matching once
-        // picks the site constructor soundly (the two student sites are
-        // distinguished by variant, not by which student is referenced).
-        let site = match gl.filling() {
-            GroupListFilling::Prefilled { .. } => StudentRefSite::GroupListPrefilledStudent(gl_id),
-            GroupListFilling::Automatic { .. } => StudentRefSite::GroupListExcludedStudent(gl_id),
-        };
-        gl.for_each_ref(&mut |id: NewId| match id {
-            NewId::StudentId(s) => v.student_ref(s, site),
-            _ => unreachable!("GroupList only references students"),
-        });
     }
 }
 

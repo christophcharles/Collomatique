@@ -224,7 +224,7 @@ mod tests {
     use collomatique_state_colloscopes::{
         AssignmentOp, ColloscopeOp, Fix, GroupListOp, NewId, NonEmptyRangeInclusive, Op,
         PersonWithContact, SettingsOp, StudentOp,
-        group_lists::{GroupList, GroupListFilling, GroupListParameters, PrefilledGroup},
+        group_lists::{GroupList, GroupListParameters},
         ids::{GroupListId, Id, PeriodId, StudentId, SubjectId},
         students::Student,
     };
@@ -267,14 +267,31 @@ mod tests {
             .clone()
     }
 
-    fn group_list_of(data: &Data, group_list: GroupListId) -> GroupList {
+    /// The group lists holding `student` in the colloscope, in id order.
+    fn placed_lists_holding(data: &Data, student: StudentId) -> Vec<GroupListId> {
         data.get_inner_data()
-            .params
-            .group_lists
-            .group_list_map
-            .get(&group_list)
-            .expect("the fixture's group list should be live")
-            .clone()
+            .colloscope
+            .group_lists_iter()
+            .filter(|(_id, placements)| placements.contains_key(&student))
+            .map(|(id, _placements)| id)
+            .collect()
+    }
+
+    /// A colloscope placement map with `student` removed — the value the
+    /// cascade is expected to write back.
+    fn placements_without(
+        data: &Data,
+        group_list: GroupListId,
+        student: StudentId,
+    ) -> BTreeMap<StudentId, u32> {
+        let mut rebuilt = data
+            .get_inner_data()
+            .colloscope
+            .group_list(group_list)
+            .cloned()
+            .expect("the fixture's group list should carry placements");
+        rebuilt.remove(&student);
+        rebuilt
     }
 
     /// The `n`-th period in display order.
@@ -285,42 +302,6 @@ mod tests {
             .period_ids()
             .nth(index)
             .unwrap_or_else(|| panic!("the fixture should have at least {} periods", index + 1))
-    }
-
-    /// The prefilled group lists holding `student`, in id order — which is the
-    /// order the cascade meets them, the reference site carrying the list id.
-    fn prefilled_lists_holding(data: &Data, student: StudentId) -> Vec<GroupListId> {
-        data.get_inner_data()
-            .params
-            .group_lists
-            .group_list_map
-            .iter()
-            .filter(|(_id, group_list)| group_list.filling().contains_student(student))
-            .map(|(id, _group_list)| id)
-            .collect()
-    }
-
-    /// A prefilled group list with `student` taken out of the group holding
-    /// them — the value the cascade is expected to write back.
-    fn prefill_without(data: &Data, group_list: GroupListId, student: StudentId) -> GroupList {
-        let old = group_list_of(data, group_list);
-        let GroupListFilling::Prefilled { groups } = old.filling() else {
-            panic!("the fixture's group list {group_list:?} should be prefilled");
-        };
-        let groups = groups
-            .iter()
-            .map(|group| PrefilledGroup {
-                students: group
-                    .students
-                    .iter()
-                    .copied()
-                    .filter(|id| *id != student)
-                    .collect(),
-            })
-            .collect();
-
-        GroupList::new(old.params().clone(), GroupListFilling::Prefilled { groups })
-            .expect("dropping a member changes neither the group count nor the names")
     }
 
     /// Every assignments row holding `student`, in key order — which is the
@@ -455,7 +436,7 @@ mod tests {
     fn deleting_a_student_takes_every_reference_to_them_with_it() {
         let base = hogwarts();
         let hermione = student_by_name(base.get_data(), "Granger", "Hermione");
-        let lists = prefilled_lists_holding(base.get_data(), hermione);
+        let lists = placed_lists_holding(base.get_data(), hermione);
         let rows = rows_holding(base.get_data(), hermione);
         assert_eq!(
             lists,
@@ -463,7 +444,7 @@ mod tests {
                 group_list_by_name(base.get_data(), "Liste principale"),
                 group_list_by_name(base.get_data(), "Divination"),
             ],
-            "the fixture should hold Hermione in both of its prefilled lists"
+            "the fixture should hold Hermione in both of its placed lists"
         );
         assert!(
             base.get_data()
@@ -476,30 +457,8 @@ mod tests {
         );
         assert_eq!(rows.len(), 21, "seven subjects on each of three periods");
 
-        let mut expected_fixes = vec![
-            Fix::RemoveStudentFromGroupListPrefill {
-                group_list: lists[0],
-                student: hermione,
-                rebuilt: prefill_without(base.get_data(), lists[0], hermione),
-            },
-            Fix::RemoveStudentFromGroupListPrefill {
-                group_list: lists[1],
-                student: hermione,
-                rebuilt: prefill_without(base.get_data(), lists[1], hermione),
-            },
-            Fix::ClearStudentSettings { student: hermione },
-        ];
-        let mut expected_ops = vec![
-            Op::GroupList(GroupListOp::Update(
-                lists[0],
-                prefill_without(base.get_data(), lists[0], hermione),
-            )),
-            Op::GroupList(GroupListOp::Update(
-                lists[1],
-                prefill_without(base.get_data(), lists[1], hermione),
-            )),
-            Op::Settings(SettingsOp::SetStudent(hermione, None)),
-        ];
+        let mut expected_fixes = vec![Fix::ClearStudentSettings { student: hermione }];
+        let mut expected_ops = vec![Op::Settings(SettingsOp::SetStudent(hermione, None))];
         for (period, subject, rebuilt) in rows {
             expected_fixes.push(Fix::RemoveStudentFromAssignmentRow {
                 period,
@@ -510,6 +469,15 @@ mod tests {
             expected_ops.push(Op::Assignment(AssignmentOp::SetRow(
                 period, subject, rebuilt,
             )));
+        }
+        for gl_id in lists {
+            let rebuilt = placements_without(base.get_data(), gl_id, hermione);
+            expected_fixes.push(Fix::RemoveStudentColloscopePlacement {
+                group_list: gl_id,
+                student: hermione,
+                rebuilt: rebuilt.clone(),
+            });
+            expected_ops.push(Op::Colloscope(ColloscopeOp::SetGroupList(gl_id, rebuilt)));
         }
         expected_ops.push(Op::Student(StudentOp::Remove(hermione)));
 
@@ -523,18 +491,15 @@ mod tests {
         );
     }
 
-    /// The two sites hogwarts cannot show, on a document small enough to read
-    /// whole: an automatic group list that *excludes* the student, and a
-    /// colloscope row that places them in a group. Deleting them lifts the
-    /// exclusion and takes their placement out of the row — the other placed
-    /// student stays, which is what makes the rebuilt map worth asserting.
+    /// Deleting a student takes their placement out of a colloscope row — the
+    /// other placed student stays, which is what makes the rebuilt map worth
+    /// asserting.
     #[test]
-    fn deleting_a_student_lifts_their_exclusion_and_takes_their_colloscope_place() {
+    fn deleting_a_student_takes_their_colloscope_place() {
         let mut base = AppState::new(Data::default());
         let hermione = add_student(&mut base, "Granger", "Hermione");
         let ron = add_student(&mut base, "Weasley", "Ron");
-        let excluding = add_automatic_list(&mut base, "Sortilèges", BTreeSet::from([hermione]));
-        let placing = add_automatic_list(&mut base, "Astronomie", BTreeSet::new());
+        let placing = add_group_list(&mut base, "Astronomie");
         set_placements(
             &mut base,
             placing,
@@ -546,28 +511,17 @@ mod tests {
 
         assert_eq!(
             fixes(&warnings),
-            vec![
-                Fix::RemoveStudentGroupListExclusion {
-                    group_list: excluding,
-                    student: hermione,
-                    rebuilt: automatic_list("Sortilèges", BTreeSet::new()),
-                },
-                Fix::RemoveStudentColloscopePlacement {
-                    group_list: placing,
-                    student: hermione,
-                    rebuilt: BTreeMap::from([(ron, 1)]),
-                },
-            ],
+            vec![Fix::RemoveStudentColloscopePlacement {
+                group_list: placing,
+                student: hermione,
+                rebuilt: BTreeMap::from([(ron, 1)]),
+            }],
         );
         assert_eq!(
             state.get_data(),
             expected_document(
                 &base,
                 vec![
-                    Op::GroupList(GroupListOp::Update(
-                        excluding,
-                        automatic_list("Sortilèges", BTreeSet::new()),
-                    )),
                     Op::Colloscope(ColloscopeOp::SetGroupList(
                         placing,
                         BTreeMap::from([(ron, 1)]),
@@ -710,31 +664,21 @@ mod tests {
         }
     }
 
-    /// An automatic group list with two unnamed groups, excluding `excluded`.
-    fn automatic_list(name: &str, excluded: BTreeSet<StudentId>) -> GroupList {
-        GroupList::new(
-            GroupListParameters {
-                name: name.into(),
-                students_per_group: NonEmptyRangeInclusive::new(
-                    NonZeroU32::new(1).unwrap()..=NonZeroU32::new(3).unwrap(),
-                )
-                .expect("statically non-empty"),
-                group_names: vec![None, None],
-            },
-            GroupListFilling::Automatic {
-                excluded_students: excluded,
-            },
-        )
-        .expect("an automatic filling never constrains the group count")
+    /// A group list with two unnamed groups.
+    fn make_group_list(name: &str) -> GroupList {
+        GroupList::from_params(GroupListParameters {
+            name: name.into(),
+            students_per_group: NonEmptyRangeInclusive::new(
+                NonZeroU32::new(1).unwrap()..=NonZeroU32::new(3).unwrap(),
+            )
+            .expect("statically non-empty"),
+            group_names: vec![None, None],
+        })
     }
 
-    fn add_automatic_list(
-        base: &mut AppState<Data, Desc>,
-        name: &str,
-        excluded: BTreeSet<StudentId>,
-    ) -> GroupListId {
+    fn add_group_list(base: &mut AppState<Data, Desc>, name: &str) -> GroupListId {
         match base.apply(
-            Op::GroupList(GroupListOp::Add(automatic_list(name, excluded))),
+            Op::GroupList(GroupListOp::Add(make_group_list(name))),
             (OpCategory::GroupLists, "Préparation".into()),
         ) {
             Ok(Some(NewId::GroupListId(id))) => id,

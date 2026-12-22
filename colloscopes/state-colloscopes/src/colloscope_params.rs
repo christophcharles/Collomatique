@@ -186,6 +186,26 @@ impl Parameters {
             .map(|interrog_slot| interrog_slot.slot_id)
             .collect()
     }
+
+    /// Students concerned by `group_list_id`, derived from its subject
+    /// associations: the union of `assignments.students(period, subject)` over
+    /// every `(period, subject)` associated with `group_list_id`.
+    ///
+    /// Returns an empty set when the list has no associations or is unknown.
+    pub fn concerned_students_for_group_list(
+        &self,
+        group_list_id: GroupListId,
+    ) -> BTreeSet<StudentId> {
+        let mut concerned = BTreeSet::new();
+        for ((period_id, subject_id), &gl_id) in self.group_lists.subjects_associations.iter() {
+            if gl_id == group_list_id
+                && let Some(students) = self.assignments.students(period_id, subject_id)
+            {
+                concerned.extend(students.iter().copied());
+            }
+        }
+        concerned
+    }
 }
 
 impl Parameters {
@@ -856,6 +876,72 @@ mod tests {
         assert!(
             params
                 .overlapping_interrog_slots(&all, &incompat_win, st_enrolled, w_unknown)
+                .is_empty()
+        );
+    }
+
+    #[test]
+    fn concerned_students_for_group_list_is_union_over_associations() {
+        let mut params = Parameters::default();
+        let p1 = pid(1);
+        let p2 = pid(2);
+        let s1 = sid(10);
+        let s2 = sid(11);
+        let st1 = stid(20);
+        let st2 = stid(21);
+        let st3 = stid(22);
+        let gl1 = unsafe { GroupListId::new(30) };
+        let gl2 = unsafe { GroupListId::new(31) };
+        let gl_unused = unsafe { GroupListId::new(32) };
+        let gl_empty_assoc = unsafe { GroupListId::new(33) };
+
+        params
+            .assignments
+            .map
+            .insert((p1, s1), BTreeSet::from([st1, st2]));
+        params
+            .assignments
+            .map
+            .insert((p2, s2), BTreeSet::from([st2, st3]));
+        params
+            .assignments
+            .map
+            .insert((p1, s2), BTreeSet::from([st3]));
+        // (p2, s1) intentionally has no entry in `assignments`.
+
+        params
+            .group_lists
+            .subjects_associations
+            .insert((p1, s1), gl1);
+        params
+            .group_lists
+            .subjects_associations
+            .insert((p2, s2), gl1);
+        params
+            .group_lists
+            .subjects_associations
+            .insert((p1, s2), gl2);
+        params
+            .group_lists
+            .subjects_associations
+            .insert((p2, s1), gl_empty_assoc);
+
+        assert_eq!(
+            params.concerned_students_for_group_list(gl1),
+            BTreeSet::from([st1, st2, st3])
+        );
+        assert_eq!(
+            params.concerned_students_for_group_list(gl2),
+            BTreeSet::from([st3])
+        );
+        assert!(
+            params
+                .concerned_students_for_group_list(gl_unused)
+                .is_empty()
+        );
+        assert!(
+            params
+                .concerned_students_for_group_list(gl_empty_assoc)
                 .is_empty()
         );
     }

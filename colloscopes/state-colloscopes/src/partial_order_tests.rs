@@ -28,9 +28,7 @@ use crate::balancing::BalancingOptions;
 use crate::colloscopes::Colloscope;
 use crate::display_config::{Color, DisplayConfig, DisplayPalette, TextOrientation};
 use crate::export_config::ExportConfig;
-use crate::group_lists::{
-    GroupList, GroupListFilling, GroupListParameters, GroupLists, PrefilledGroup,
-};
+use crate::group_lists::{GroupList, GroupListParameters, GroupLists};
 use crate::ids::{
     GroupListId, Id, IncompatId, PeriodId, SlotId, StudentId, SubjectId, TeacherId, WeekId,
     WeekPatternId,
@@ -167,25 +165,13 @@ fn incompatibility(windows: Vec<collomatique_time::SlotWithDuration>) -> Incompa
     }
 }
 
-/// A group list whose groups are prefilled, one `group_names` entry per group
-/// (the count match is `GroupList::new`'s first value-internal invariant).
-fn prefilled(names: Vec<Option<&str>>, groups: Vec<&[u64]>) -> GroupList {
-    GroupList::new(
-        GroupListParameters {
-            name: "Liste".into(),
-            group_names: names.into_iter().map(|n| n.map(non_empty)).collect(),
-            ..Default::default()
-        },
-        GroupListFilling::Prefilled {
-            groups: groups
-                .into_iter()
-                .map(|students| PrefilledGroup {
-                    students: students.iter().map(|s| student(*s)).collect(),
-                })
-                .collect(),
-        },
-    )
-    .expect("the group count matches and no student sits in two groups")
+/// A group list with the given `group_names`.
+fn group_list(names: Vec<Option<&str>>) -> GroupList {
+    GroupList::from_params(GroupListParameters {
+        name: "Liste".into(),
+        group_names: names.into_iter().map(|n| n.map(non_empty)).collect(),
+        ..Default::default()
+    })
 }
 
 fn pairing_rule(excluded_periods: &[u64], antecedent_should_have: bool) -> PairingRule {
@@ -570,20 +556,11 @@ fn periodicity_blocks_are_one_atom() {
 // ---- Position-borne identity inside a Vec ----
 
 #[test]
-fn group_list_prefilled_minus_student_is_strictly_below() {
-    let full = prefilled(vec![None, None], vec![&[1, 2], &[3]]);
-    let minus_one = prefilled(vec![None, None], vec![&[1], &[3]]);
-
-    assert_eq!(minus_one.content_cmp(&full), Some(Ordering::Less));
-}
-
-#[test]
 fn group_list_trailing_group_removal_is_strictly_below() {
     // Adding a group is adding content, and zero groups is the minimum — so
-    // truncating the list (names *and* groups, which `GroupList::new` keeps in
-    // step) is a step down.
-    let two = prefilled(vec![None, None], vec![&[1], &[2]]);
-    let one = prefilled(vec![None], vec![&[1]]);
+    // truncating `group_names` is a step down.
+    let two = group_list(vec![None, None]);
+    let one = group_list(vec![None]);
 
     assert_eq!(one.content_cmp(&two), Some(Ordering::Less));
 }
@@ -592,47 +569,21 @@ fn group_list_trailing_group_removal_is_strictly_below() {
 fn group_list_middle_group_removal_is_incomparable() {
     // The identity shift: removing group 1 re-aims group 2 onto index 1, and
     // the colloscope's placement maps reference groups by that index.
-    let three = prefilled(vec![None, None, None], vec![&[1], &[2], &[3]]);
-    let without_middle = prefilled(vec![None, None], vec![&[1], &[3]]);
+    let three = group_list(vec![Some("A"), Some("B"), Some("C")]);
+    let without_middle = group_list(vec![Some("A"), Some("C")]);
 
     assert_eq!(without_middle.content_cmp(&three), None);
 }
 
 #[test]
 fn group_name_unset_is_strictly_below() {
-    let named = prefilled(vec![Some("Rouge"), Some("Bleu")], vec![&[1], &[2]]);
-    let half_named = prefilled(vec![None, Some("Bleu")], vec![&[1], &[2]]);
+    let named = group_list(vec![Some("Rouge"), Some("Bleu")]);
+    let half_named = group_list(vec![None, Some("Bleu")]);
     assert_eq!(half_named.content_cmp(&named), Some(Ordering::Less));
 
     // A rename is a different atom at that index, not a smaller one.
-    let renamed = prefilled(vec![Some("Vert"), Some("Bleu")], vec![&[1], &[2]]);
+    let renamed = group_list(vec![Some("Vert"), Some("Bleu")]);
     assert_eq!(named.content_cmp(&renamed), None);
-}
-
-#[test]
-fn group_list_variant_change_is_incomparable() {
-    let manual = GroupList::new(
-        GroupListParameters {
-            name: "Liste".into(),
-            group_names: Vec::new(),
-            ..Default::default()
-        },
-        GroupListFilling::Prefilled { groups: Vec::new() },
-    )
-    .expect("zero groups matches zero names");
-    let automatic = GroupList::new(
-        GroupListParameters {
-            name: "Liste".into(),
-            group_names: Vec::new(),
-            ..Default::default()
-        },
-        GroupListFilling::Automatic {
-            excluded_students: BTreeSet::new(),
-        },
-    )
-    .expect("the automatic branch has nothing to validate");
-
-    assert_eq!(manual.content_cmp(&automatic), None);
 }
 
 // ---- The colloscope ----

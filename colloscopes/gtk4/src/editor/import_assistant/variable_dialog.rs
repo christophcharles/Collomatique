@@ -380,7 +380,6 @@ enum FallbackRowInput {
     CreateGroupListMinChanged(u32),
     CreateGroupListMaxChanged(u32),
     CreateGroupListCountChanged(u32),
-    CreateGroupListPrefilledToggled(bool),
 }
 
 #[derive(Debug)]
@@ -553,21 +552,19 @@ impl FallbackRow {
         }
     }
 
-    fn create_group_list_params(&self) -> (u32, u32, u32, bool) {
+    fn create_group_list_params(&self) -> (u32, u32, u32) {
         match &self.call {
             FunctionCall::CreateGroupList {
                 students_per_group_min,
                 students_per_group_max,
                 group_count,
-                prefilled,
                 ..
             } => (
                 *students_per_group_min,
                 *students_per_group_max,
                 *group_count,
-                *prefilled,
             ),
-            _ => (2, 3, 16, false),
+            _ => (2, 3, 16),
         }
     }
 
@@ -1083,7 +1080,7 @@ impl FactoryComponent for FallbackRow {
                     },
                 },
 
-                // CreateGroupList: min, max, group_count, prefilled
+                // CreateGroupList: min, max, group_count
                 gtk::Box {
                     set_orientation: gtk::Orientation::Vertical,
                     set_spacing: 6,
@@ -1158,18 +1155,6 @@ impl FactoryComponent for FallbackRow {
                                     spin.value().round() as u32,
                                 ));
                             } @gl_count_changed,
-                        },
-                        #[name(gl_prefilled_check)]
-                        gtk::CheckButton {
-                            set_label: Some("Liste pré-remplie"),
-                            #[track(self.create_group_list_params().3 != gl_prefilled_check.is_active())]
-                            #[block_signal(gl_prefilled_toggled)]
-                            set_active: self.create_group_list_params().3,
-                            connect_toggled[sender] => move |cb| {
-                                sender.input(FallbackRowInput::CreateGroupListPrefilledToggled(
-                                    cb.is_active(),
-                                ));
-                            } @gl_prefilled_toggled,
                         },
                     },
                 },
@@ -1485,14 +1470,6 @@ impl FactoryComponent for FallbackRow {
                     && *group_count != n
                 {
                     *group_count = n;
-                    self.emit_changed(&sender);
-                }
-            }
-            FallbackRowInput::CreateGroupListPrefilledToggled(val) => {
-                if let FunctionCall::CreateGroupList { prefilled, .. } = &mut self.call
-                    && *prefilled != val
-                {
-                    *prefilled = val;
                     self.emit_changed(&sender);
                 }
             }

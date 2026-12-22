@@ -7,10 +7,11 @@ use collomatique_ops::GroupListsUpdateOp;
 
 use crate::widgets::period_selector;
 
-/// One generated list: the sealed group list and the `(period, subject)` pairs it must be
+/// One generated list: the group list, its placements, and the `(period, subject)` pairs it must be
 /// associated to — the payload `GroupListsUpdateOp::AddGeneratedGroupLists` takes.
 type GeneratedList = (
     collomatique_state_colloscopes::group_lists::GroupList,
+    std::collections::BTreeMap<collomatique_state_colloscopes::StudentId, u32>,
     std::collections::BTreeSet<(
         collomatique_state_colloscopes::PeriodId,
         collomatique_state_colloscopes::SubjectId,
@@ -25,7 +26,10 @@ mod naming_dialog;
 
 #[derive(Debug)]
 pub enum GroupListsInput {
-    Update(collomatique_state_colloscopes::colloscope_params::Parameters),
+    Update(
+        collomatique_state_colloscopes::colloscope_params::Parameters,
+        collomatique_state_colloscopes::colloscopes::Colloscope,
+    ),
     SelectPeriod(collomatique_state_colloscopes::PeriodId),
 
     EditGroupList(collomatique_state_colloscopes::GroupListId),
@@ -41,6 +45,7 @@ pub enum GroupListsInput {
     GenerationConfigAccepted(
         collomatique_greedy_groups::GenerationRequest,
         collomatique_state_colloscopes::colloscope_params::Parameters,
+        collomatique_state_colloscopes::colloscopes::Colloscope,
     ),
     GenerationConfigCancelled,
     /// The greedy answer was validated as it stands: it is the result.
@@ -70,6 +75,7 @@ pub struct GroupLists {
     /// rather than field by field because the generation dialog echoes them
     /// back to the rest of the chain (see `generate_dialog`).
     params: collomatique_state_colloscopes::colloscope_params::Parameters,
+    colloscope: collomatique_state_colloscopes::colloscopes::Colloscope,
 
     group_list_entries: FactoryVecDeque<group_lists_display::Entry>,
     selected_period: Option<collomatique_state_colloscopes::PeriodId>,
@@ -158,7 +164,7 @@ impl Component for GroupLists {
                                     #[watch]
                                     set_sensitive: !model.params.group_lists.group_list_map.is_empty(),
                                     // Not the colloscope panel's "Effacer les listes de groupes", which
-                                    // empties the placements inside automatic lists: this one removes the
+                                    // empties the placements inside group lists: this one removes the
                                     // lists themselves.
                                     #[watch]
                                     set_tooltip_text: Some(if model.params.group_lists.group_list_map.is_empty() {
@@ -383,8 +389,8 @@ impl Component for GroupLists {
             .transient_for(&root)
             .launch(())
             .forward(sender.input_sender(), |msg| match msg {
-                generate_dialog::DialogOutput::Accepted(request, params) => {
-                    GroupListsInput::GenerationConfigAccepted(request, params)
+                generate_dialog::DialogOutput::Accepted(request, params, colloscope) => {
+                    GroupListsInput::GenerationConfigAccepted(request, params, colloscope)
                 }
                 generate_dialog::DialogOutput::Cancelled => {
                     GroupListsInput::GenerationConfigCancelled
@@ -407,6 +413,7 @@ impl Component for GroupLists {
 
         let model = GroupLists {
             params: collomatique_state_colloscopes::colloscope_params::Parameters::default(),
+            colloscope: collomatique_state_colloscopes::colloscopes::Colloscope::default(),
             group_list_entries,
             selected_period: None,
             period_selector,
@@ -425,8 +432,9 @@ impl Component for GroupLists {
 
     fn update(&mut self, message: Self::Input, sender: ComponentSender<Self>, _root: &Self::Root) {
         match message {
-            GroupListsInput::Update(params) => {
+            GroupListsInput::Update(params, colloscope) => {
                 self.params = params;
+                self.colloscope = colloscope;
 
                 period_selector::reconcile_selected_period(
                     &self.params.periods,
@@ -452,16 +460,21 @@ impl Component for GroupLists {
                 // it hands them back on `Accepted`.
                 self.generate_dialog
                     .sender()
-                    .send(generate_dialog::DialogInput::Show(self.params.clone()))
+                    .send(generate_dialog::DialogInput::Show(
+                        self.params.clone(),
+                        self.colloscope.clone(),
+                    ))
                     .unwrap();
             }
-            GroupListsInput::GenerationConfigAccepted(request, params) => {
+            GroupListsInput::GenerationConfigAccepted(request, params, colloscope) => {
                 // Hand the request to the naming dialog against the parameters the config dialog
                 // echoed back, so the plan and the greedy run from exactly what the user
                 // configured against.
                 self.naming_dialog
                     .sender()
-                    .send(naming_dialog::DialogInput::Show(request, params))
+                    .send(naming_dialog::DialogInput::Show(
+                        request, params, colloscope,
+                    ))
                     .unwrap();
             }
             GroupListsInput::GenerationConfigCancelled => {
@@ -488,21 +501,10 @@ impl Component for GroupLists {
                 let group_count = max_group_count.max(1) as usize;
                 group_list_params.group_names = vec![None; group_count];
 
-                // A brand new list opens on the prefilled mode: the point of the
-                // merged dialog is to fill the groups while setting them up.
-                let group_list_filling =
-                    collomatique_state_colloscopes::group_lists::GroupListFilling::Prefilled {
-                        groups: vec![
-                            collomatique_state_colloscopes::group_lists::PrefilledGroup::default();
-                            group_count
-                        ],
-                    };
-
-                let group_list = collomatique_state_colloscopes::group_lists::GroupList::new(
-                    group_list_params,
-                    group_list_filling,
-                )
-                .expect("as many empty prefilled groups as group names");
+                let group_list =
+                    collomatique_state_colloscopes::group_lists::GroupList::from_params(
+                        group_list_params,
+                    );
 
                 self.show_edit_dialog(group_list);
             }
@@ -519,24 +521,21 @@ impl Component for GroupLists {
                 self.show_edit_dialog(group_list);
             }
             GroupListsInput::DuplicateGroupList(group_list_id) => {
-                let group_list = self
+                let mut params = self
                     .params
                     .group_lists
                     .group_list_map
                     .get(&group_list_id)
                     .expect("Group list ID should be valid")
+                    .params()
                     .clone();
 
-                // The copy is a brand new list: it inherits the parameters and the
-                // filling, but neither the subject associations nor any colloscope
-                // placement.
-                let (mut group_list_params, group_list_filling) = group_list.into_parts();
-                group_list_params.name = format!("{} (copie)", group_list_params.name);
-                let group_list = collomatique_state_colloscopes::group_lists::GroupList::new(
-                    group_list_params,
-                    group_list_filling,
-                )
-                .expect("renaming a valid group list keeps it valid");
+                // The copy is a brand new list: it inherits the structural
+                // parameters, but neither the subject associations nor any
+                // colloscope placements.
+                params.name = format!("{} (copie)", params.name);
+                let group_list =
+                    collomatique_state_colloscopes::group_lists::GroupList::from_params(params);
 
                 self.selection_reason = GroupListSelectionReason::New;
 
@@ -615,21 +614,9 @@ impl GroupLists {
     }
 
     fn show_edit_dialog(&self, group_list: collomatique_state_colloscopes::group_lists::GroupList) {
-        // Pass all students - exclusion is handled inside the dialog
-        let filtered_students = self
-            .params
-            .students
-            .student_map
-            .iter()
-            .map(|(id, student)| (id, student.clone()))
-            .collect();
-
         self.edit_dialog
             .sender()
-            .send(edit_dialog::DialogInput::Show(
-                group_list,
-                filtered_students,
-            ))
+            .send(edit_dialog::DialogInput::Show(group_list))
             .unwrap();
     }
 

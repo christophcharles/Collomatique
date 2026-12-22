@@ -20,8 +20,6 @@ pub struct ExportPanel {
     colloscope_config_dialog: Controller<colloscope_config_dialog::Dialog>,
     global_config_dialog: Controller<global_config_dialog::Dialog>,
     all_groups_config_dialog: Controller<per_student_groups_config_dialog::Dialog>,
-    prefilled_config_dialog: Controller<per_student_groups_config_dialog::Dialog>,
-    automatic_config_dialog: Controller<per_student_groups_config_dialog::Dialog>,
     per_group_list_config_dialog: Controller<per_group_list_config_dialog::Dialog>,
 }
 
@@ -36,15 +34,11 @@ pub enum ExportPanelInput {
 
     UpdateColloscopeEnabled(bool),
     UpdateAllGroupsEnabled(bool),
-    UpdatePrefilledEnabled(bool),
-    UpdateAutomaticEnabled(bool),
     UpdatePerGroupListEnabled(bool),
 
     RestoreDefaultGeneralConfigClicked,
     RestoreDefaultColloscopeConfigClicked,
     RestoreDefaultAllGroupsConfigClicked,
-    RestoreDefaultPrefilledConfigClicked,
-    RestoreDefaultAutomaticConfigClicked,
     RestoreDefaultPerGroupListConfigClicked,
 
     EditGlobalConfigClicked,
@@ -54,10 +48,6 @@ pub enum ExportPanelInput {
     ColloscopeConfigAccepted(export_config::ColloscopeConfig),
     EditAllGroupsConfigClicked,
     AllGroupsConfigAccepted(export_config::PerStudentGroupsConfig),
-    EditPrefilledConfigClicked,
-    PrefilledConfigAccepted(export_config::PerStudentGroupsConfig),
-    EditAutomaticConfigClicked,
-    AutomaticConfigAccepted(export_config::PerStudentGroupsConfig),
     EditPerGroupListConfigClicked,
     PerGroupListConfigAccepted(export_config::PerGroupListConfig),
     /// A dialog of this panel just closed. The panel hosts no window of its
@@ -399,145 +389,7 @@ impl Component for ExportPanel {
                                 },
                             },
 
-                            // 3. Groupes préremplis
-                            adw::ActionRow {
-                                set_use_markup: false,
-                                set_activatable: false,
-                                set_title: "Groupes préremplis",
-                                set_subtitle: "Groupes de colles préremplis uniquement (une ligne par élève)",
-
-                                #[name(prefilled_switch)]
-                                add_prefix = &gtk::Switch {
-                                    set_valign: gtk::Align::Center,
-                                    #[watch]
-                                    set_tooltip_text: Some(if model.export_config.prefilled_groups_enabled {
-                                        "Exclure la section de l'export"
-                                    } else {
-                                        "Inclure la section dans l'export"
-                                    }),
-                                    #[track(model.export_config.prefilled_groups_enabled != prefilled_switch.is_active())]
-                                    set_active: model.export_config.prefilled_groups_enabled,
-                                    connect_state_set[sender] => move |_widget, state| {
-                                        sender.input(ExportPanelInput::UpdatePrefilledEnabled(state));
-                                        gtk::glib::Propagation::Proceed
-                                    },
-                                },
-
-                                add_suffix = &gtk::Box {
-                                    set_orientation: gtk::Orientation::Horizontal,
-                                    set_spacing: 4,
-                                    set_valign: gtk::Align::Center,
-
-                                    gtk::Label {
-                                        add_css_class: "accent",
-                                        add_css_class: "caption-heading",
-                                        set_use_markup: false,
-                                        set_valign: gtk::Align::Center,
-                                        set_margin_end: 6,
-                                        set_label: "Personnalisé",
-                                        #[watch]
-                                        set_visible: model.export_config.prefilled_groups_enabled && model.is_prefilled_modified(),
-                                    },
-
-                                    gtk::Button {
-                                        set_icon_name: "document-edit-symbolic",
-                                        add_css_class: "flat",
-                                        add_css_class: "circular",
-                                        set_valign: gtk::Align::Center,
-                                        #[watch]
-                                        set_sensitive: model.export_config.prefilled_groups_enabled,
-                                        #[watch]
-                                        set_tooltip_text: Some(Self::sheet_edit_tooltip(model.export_config.prefilled_groups_enabled)),
-                                        connect_clicked => ExportPanelInput::EditPrefilledConfigClicked,
-                                    },
-
-                                    gtk::Button {
-                                        set_icon_name: "edit-delete-symbolic",
-                                        add_css_class: "flat",
-                                        add_css_class: "circular",
-                                        set_valign: gtk::Align::Center,
-                                        #[watch]
-                                        set_sensitive: model.export_config.prefilled_groups_enabled && model.is_prefilled_modified(),
-                                        #[watch]
-                                        set_tooltip_text: Some(Self::sheet_reset_tooltip(
-                                            model.export_config.prefilled_groups_enabled,
-                                            model.is_prefilled_modified(),
-                                        )),
-                                        connect_clicked => ExportPanelInput::RestoreDefaultPrefilledConfigClicked,
-                                    },
-                                },
-                            },
-
-                            // 4. Groupes automatiques
-                            adw::ActionRow {
-                                set_use_markup: false,
-                                set_activatable: false,
-                                set_title: "Groupes automatiques",
-                                set_subtitle: "Groupes de colles automatiques uniquement (une ligne par élève)",
-
-                                #[name(automatic_switch)]
-                                add_prefix = &gtk::Switch {
-                                    set_valign: gtk::Align::Center,
-                                    #[watch]
-                                    set_tooltip_text: Some(if model.export_config.automatic_groups_enabled {
-                                        "Exclure la section de l'export"
-                                    } else {
-                                        "Inclure la section dans l'export"
-                                    }),
-                                    #[track(model.export_config.automatic_groups_enabled != automatic_switch.is_active())]
-                                    set_active: model.export_config.automatic_groups_enabled,
-                                    connect_state_set[sender] => move |_widget, state| {
-                                        sender.input(ExportPanelInput::UpdateAutomaticEnabled(state));
-                                        gtk::glib::Propagation::Proceed
-                                    },
-                                },
-
-                                add_suffix = &gtk::Box {
-                                    set_orientation: gtk::Orientation::Horizontal,
-                                    set_spacing: 4,
-                                    set_valign: gtk::Align::Center,
-
-                                    gtk::Label {
-                                        add_css_class: "accent",
-                                        add_css_class: "caption-heading",
-                                        set_use_markup: false,
-                                        set_valign: gtk::Align::Center,
-                                        set_margin_end: 6,
-                                        set_label: "Personnalisé",
-                                        #[watch]
-                                        set_visible: model.export_config.automatic_groups_enabled && model.is_automatic_modified(),
-                                    },
-
-                                    gtk::Button {
-                                        set_icon_name: "document-edit-symbolic",
-                                        add_css_class: "flat",
-                                        add_css_class: "circular",
-                                        set_valign: gtk::Align::Center,
-                                        #[watch]
-                                        set_sensitive: model.export_config.automatic_groups_enabled,
-                                        #[watch]
-                                        set_tooltip_text: Some(Self::sheet_edit_tooltip(model.export_config.automatic_groups_enabled)),
-                                        connect_clicked => ExportPanelInput::EditAutomaticConfigClicked,
-                                    },
-
-                                    gtk::Button {
-                                        set_icon_name: "edit-delete-symbolic",
-                                        add_css_class: "flat",
-                                        add_css_class: "circular",
-                                        set_valign: gtk::Align::Center,
-                                        #[watch]
-                                        set_sensitive: model.export_config.automatic_groups_enabled && model.is_automatic_modified(),
-                                        #[watch]
-                                        set_tooltip_text: Some(Self::sheet_reset_tooltip(
-                                            model.export_config.automatic_groups_enabled,
-                                            model.is_automatic_modified(),
-                                        )),
-                                        connect_clicked => ExportPanelInput::RestoreDefaultAutomaticConfigClicked,
-                                    },
-                                },
-                            },
-
-                            // 5. Par liste de groupes
+                            // 3. Par liste de groupes
                             adw::ActionRow {
                                 set_use_markup: false,
                                 set_activatable: false,
@@ -641,30 +493,6 @@ impl Component for ExportPanel {
                 }
             });
 
-        let prefilled_config_dialog = per_student_groups_config_dialog::Dialog::builder()
-            .transient_for(&root)
-            .launch("Groupes préremplis".to_string())
-            .forward(sender.input_sender(), |msg| match msg {
-                per_student_groups_config_dialog::DialogOutput::Accepted(config) => {
-                    ExportPanelInput::PrefilledConfigAccepted(config)
-                }
-                per_student_groups_config_dialog::DialogOutput::PresentParent => {
-                    ExportPanelInput::PresentParent
-                }
-            });
-
-        let automatic_config_dialog = per_student_groups_config_dialog::Dialog::builder()
-            .transient_for(&root)
-            .launch("Groupes automatiques".to_string())
-            .forward(sender.input_sender(), |msg| match msg {
-                per_student_groups_config_dialog::DialogOutput::Accepted(config) => {
-                    ExportPanelInput::AutomaticConfigAccepted(config)
-                }
-                per_student_groups_config_dialog::DialogOutput::PresentParent => {
-                    ExportPanelInput::PresentParent
-                }
-            });
-
         let per_group_list_config_dialog = per_group_list_config_dialog::Dialog::builder()
             .transient_for(&root)
             .launch(())
@@ -696,8 +524,6 @@ impl Component for ExportPanel {
             colloscope_config_dialog,
             global_config_dialog,
             all_groups_config_dialog,
-            prefilled_config_dialog,
-            automatic_config_dialog,
             per_group_list_config_dialog,
         };
         let widgets = view_output!();
@@ -752,30 +578,6 @@ impl Component for ExportPanel {
                     ))
                     .unwrap();
             }
-            ExportPanelInput::UpdatePrefilledEnabled(enabled) => {
-                if self.export_config.prefilled_groups_enabled == enabled {
-                    return;
-                }
-                sender
-                    .output(ExportPanelOutput::UpdateExportConfig(
-                        collomatique_ops::ExportConfigUpdateOp::UpdatePrefilledGroupsEnabled(
-                            enabled,
-                        ),
-                    ))
-                    .unwrap();
-            }
-            ExportPanelInput::UpdateAutomaticEnabled(enabled) => {
-                if self.export_config.automatic_groups_enabled == enabled {
-                    return;
-                }
-                sender
-                    .output(ExportPanelOutput::UpdateExportConfig(
-                        collomatique_ops::ExportConfigUpdateOp::UpdateAutomaticGroupsEnabled(
-                            enabled,
-                        ),
-                    ))
-                    .unwrap();
-            }
             ExportPanelInput::UpdatePerGroupListEnabled(enabled) => {
                 if self.export_config.per_group_list_enabled == enabled {
                     return;
@@ -807,16 +609,6 @@ impl Component for ExportPanel {
             ExportPanelInput::RestoreDefaultAllGroupsConfigClicked => {
                 sender.output(ExportPanelOutput::UpdateExportConfig(
                     collomatique_ops::ExportConfigUpdateOp::UpdateAllGroupsConfig(collomatique_state_colloscopes::export_config::PerStudentGroupsConfig::default_all_groups())
-                )).unwrap();
-            }
-            ExportPanelInput::RestoreDefaultPrefilledConfigClicked => {
-                sender.output(ExportPanelOutput::UpdateExportConfig(
-                    collomatique_ops::ExportConfigUpdateOp::UpdatePrefilledGroupsConfig(collomatique_state_colloscopes::export_config::PerStudentGroupsConfig::default_prefilled_groups())
-                )).unwrap();
-            }
-            ExportPanelInput::RestoreDefaultAutomaticConfigClicked => {
-                sender.output(ExportPanelOutput::UpdateExportConfig(
-                    collomatique_ops::ExportConfigUpdateOp::UpdateAutomaticGroupsConfig(collomatique_state_colloscopes::export_config::PerStudentGroupsConfig::default_automatic_groups())
                 )).unwrap();
             }
             ExportPanelInput::RestoreDefaultPerGroupListConfigClicked => {
@@ -878,42 +670,6 @@ impl Component for ExportPanel {
                     ))
                     .unwrap();
             }
-            ExportPanelInput::EditPrefilledConfigClicked => {
-                self.prefilled_config_dialog
-                    .sender()
-                    .send(per_student_groups_config_dialog::DialogInput::Show(
-                        self.export_config.prefilled_groups_config.clone(),
-                    ))
-                    .unwrap();
-            }
-            ExportPanelInput::PrefilledConfigAccepted(config) => {
-                if self.export_config.prefilled_groups_config == config {
-                    return;
-                }
-                sender
-                    .output(ExportPanelOutput::UpdateExportConfig(
-                        collomatique_ops::ExportConfigUpdateOp::UpdatePrefilledGroupsConfig(config),
-                    ))
-                    .unwrap();
-            }
-            ExportPanelInput::EditAutomaticConfigClicked => {
-                self.automatic_config_dialog
-                    .sender()
-                    .send(per_student_groups_config_dialog::DialogInput::Show(
-                        self.export_config.automatic_groups_config.clone(),
-                    ))
-                    .unwrap();
-            }
-            ExportPanelInput::AutomaticConfigAccepted(config) => {
-                if self.export_config.automatic_groups_config == config {
-                    return;
-                }
-                sender
-                    .output(ExportPanelOutput::UpdateExportConfig(
-                        collomatique_ops::ExportConfigUpdateOp::UpdateAutomaticGroupsConfig(config),
-                    ))
-                    .unwrap();
-            }
             ExportPanelInput::EditPerGroupListConfigClicked => {
                 self.per_group_list_config_dialog
                     .sender()
@@ -962,8 +718,6 @@ impl ExportPanel {
         [
             self.export_config.colloscope_enabled,
             self.export_config.all_groups_enabled,
-            self.export_config.prefilled_groups_enabled,
-            self.export_config.automatic_groups_enabled,
             self.export_config.per_group_list_enabled,
         ]
         .into_iter()
@@ -992,16 +746,6 @@ impl ExportPanel {
             != export_config::PerStudentGroupsConfig::default_all_groups()
     }
 
-    fn is_prefilled_modified(&self) -> bool {
-        self.export_config.prefilled_groups_config
-            != export_config::PerStudentGroupsConfig::default_prefilled_groups()
-    }
-
-    fn is_automatic_modified(&self) -> bool {
-        self.export_config.automatic_groups_config
-            != export_config::PerStudentGroupsConfig::default_automatic_groups()
-    }
-
     fn is_per_group_list_modified(&self) -> bool {
         self.export_config.per_group_list_config != export_config::PerGroupListConfig::default()
     }
@@ -1010,8 +754,6 @@ impl ExportPanel {
         let custom_count = [
             self.export_config.colloscope_enabled && self.is_colloscope_modified(),
             self.export_config.all_groups_enabled && self.is_all_groups_modified(),
-            self.export_config.prefilled_groups_enabled && self.is_prefilled_modified(),
-            self.export_config.automatic_groups_enabled && self.is_automatic_modified(),
             self.export_config.per_group_list_enabled && self.is_per_group_list_modified(),
         ]
         .into_iter()

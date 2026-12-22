@@ -15,10 +15,9 @@ use collomatique_state_colloscopes::{GroupListId, StudentId};
 
 use super::super::colloscope_display::Rgb;
 use super::overview_layout::{
-    CELL_H_PADDING, CLEAR_BTN_GAP, CLEAR_BTN_RIGHT_INSET, CLEAR_BTN_SIZE, HEADER_KIND_HEIGHT,
-    HEADER_NAME_HEIGHT, HEADER_STATUS_HEIGHT, HEADER_TOP_STRIPE_H, HitTarget, OverviewLayout,
-    OverviewWidthHints, OverviewWidthOverrides, ROW_HEIGHT, Rect, ResizeHandle, USER_MAX_COL_W,
-    USER_MIN_COL_W,
+    CELL_H_PADDING, CLEAR_BTN_GAP, CLEAR_BTN_RIGHT_INSET, CLEAR_BTN_SIZE, HEADER_NAME_HEIGHT,
+    HEADER_STATUS_HEIGHT, HEADER_TOP_STRIPE_H, HitTarget, OverviewLayout, OverviewWidthHints,
+    OverviewWidthOverrides, ROW_HEIGHT, Rect, ResizeHandle, USER_MAX_COL_W, USER_MIN_COL_W,
 };
 use super::overview_model::{OverviewCellState, OverviewModel};
 
@@ -464,7 +463,6 @@ impl GroupsOverviewCanvas {
         let mut col_content_w = Vec::with_capacity(model.columns.len());
         for col in &model.columns {
             let mut max_w = self.measure_text_width(&col.name, &fonts.bold) + name_extra_w;
-            max_w = max_w.max(self.measure_text_width(col.kind_label, &fonts.small));
             max_w = max_w.max(self.measure_text_width(&col.status_label, &fonts.small));
             for label in &col.group_short_labels {
                 max_w = max_w.max(self.measure_text_width(label, &fonts.bold));
@@ -833,7 +831,9 @@ impl GroupsOverviewCanvas {
                 r.cells
                     .get(col)
                     .zip(model.columns.get(col))
-                    .map(|(cell, col_model)| cell.tooltip(&r.full_name, &col_model.name))
+                    .map(|(cell, col_model)| {
+                        cell.tooltip(&r.full_name, &col_model.name, col_model.is_associated)
+                    })
             }),
             HitTarget::ColHeader { col } => model.columns.get(col).map(|c| c.header_tooltip()),
             HitTarget::ColClearButton { col } => model.columns.get(col).map(|c| {
@@ -1144,8 +1144,20 @@ impl GroupsOverviewCanvas {
                 let bg = row.row_bg;
                 snapshot.append_color(&bg.to_rgba(1.0), &rect);
 
-                if matches!(cell.state, OverviewCellState::Excluded) {
+                if matches!(cell.state, OverviewCellState::NotConcerned) {
                     draw_diagonal_hatching(snapshot, cx, ry, cw, ROW_HEIGHT, bg);
+                } else if matches!(
+                    cell.state,
+                    OverviewCellState::Assigned {
+                        is_concerned: false,
+                        ..
+                    }
+                ) {
+                    snapshot.append_color(&pal.warning.to_rgba(0.15), &rect);
+                    snapshot.append_color(
+                        &pal.warning.to_rgba(0.85),
+                        &graphene::Rect::new(cx as f32, ry as f32, 3.0, ROW_HEIGHT as f32),
+                    );
                 }
 
                 let is_active_col = active_col == Some(col_idx);
@@ -1216,22 +1228,11 @@ impl GroupsOverviewCanvas {
             let cx = layout.col_x[col_idx];
             let cw = layout.col_widths[col_idx];
             if col_idx > 0 {
-                let is_kind_boundary = model.first_prefilled_col == Some(col_idx);
-                if is_kind_boundary {
-                    cr.set_line_width(2.0);
-                    let (r, g, b) = pal.border_strong.to_cairo();
-                    cr.set_source_rgb(r, g, b);
-                    cr.move_to(cx, top_y);
-                    cr.line_to(cx, bottom_y);
-                    let _ = cr.stroke();
-                    cr.set_line_width(1.0);
-                } else {
-                    let (r, g, b) = pal.border_light.to_cairo();
-                    cr.set_source_rgb(r, g, b);
-                    cr.move_to(cx + 0.5, top_y);
-                    cr.line_to(cx + 0.5, bottom_y);
-                    let _ = cr.stroke();
-                }
+                let (r, g, b) = pal.border_light.to_cairo();
+                cr.set_source_rgb(r, g, b);
+                cr.move_to(cx + 0.5, top_y);
+                cr.line_to(cx + 0.5, bottom_y);
+                let _ = cr.stroke();
             }
             if col_idx + 1 == model.columns.len() {
                 let (r, g, b) = pal.border_strong.to_cairo();
@@ -1390,11 +1391,6 @@ impl GroupsOverviewCanvas {
             let cx = layout.col_x[col_idx];
             let cw = layout.col_widths[col_idx];
             let is_active = active_col == Some(col_idx);
-            let col_accent = if col.is_prefilled {
-                pal.prefilled_accent
-            } else {
-                pal.accent
-            };
 
             let rect = graphene::Rect::new(cx as f32, 0.0, cw as f32, layout.frozen_top_h as f32);
             snapshot.append_color(&bg.to_rgba(1.0), &rect);
@@ -1402,22 +1398,15 @@ impl GroupsOverviewCanvas {
                 snapshot.append_color(&pal.accent.to_rgba(0.12), &rect);
             }
 
-            // Subtle top accent bar distinguishing automatic vs prefilled columns.
+            // Subtle top accent bar.
             snapshot.append_color(
-                &col_accent.to_rgba(0.85),
+                &pal.accent.to_rgba(0.85),
                 &graphene::Rect::new(cx as f32, 0.0, cw as f32, HEADER_TOP_STRIPE_H as f32),
             );
 
-            let kind_fg = if bg.is_dark() {
-                col_accent.blend(Rgb::new(255, 255, 255), 0.35)
-            } else {
-                col_accent.blend(Rgb::new(20, 24, 36), 0.15)
-            };
-
             let avail_w = (cw - CELL_H_PADDING * 2.0).max(1.0);
             let name_y = HEADER_TOP_STRIPE_H + 3.0;
-            let kind_y = name_y + HEADER_NAME_HEIGHT;
-            let status_y = kind_y + HEADER_KIND_HEIGHT;
+            let status_y = name_y + HEADER_NAME_HEIGHT;
             let clear_btn = layout.col_clear_button_rect(col_idx);
             let (name_x, name_avail_w) = if let Some(btn_rect) = clear_btn {
                 let right_reserved = (cx + cw) - btn_rect.x + CLEAR_BTN_GAP;
@@ -1462,17 +1451,6 @@ impl GroupsOverviewCanvas {
             }
             self.draw_text(
                 snapshot,
-                col.kind_label,
-                &fonts.small,
-                kind_fg,
-                cx + CELL_H_PADDING,
-                kind_y,
-                avail_w,
-                HEADER_KIND_HEIGHT,
-                pango::Alignment::Center,
-            );
-            self.draw_text(
-                snapshot,
                 &col.status_label,
                 &fonts.small,
                 bg.muted_text(),
@@ -1515,22 +1493,11 @@ impl GroupsOverviewCanvas {
             let cx = layout.col_x[col_idx];
             let cw = layout.col_widths[col_idx];
             if col_idx > 0 {
-                let is_kind_boundary = model.first_prefilled_col == Some(col_idx);
-                if is_kind_boundary {
-                    cr.set_line_width(2.0);
-                    let (r, g, b) = pal.border_strong.to_cairo();
-                    cr.set_source_rgb(r, g, b);
-                    cr.move_to(cx, 0.0);
-                    cr.line_to(cx, layout.frozen_top_h);
-                    let _ = cr.stroke();
-                    cr.set_line_width(1.0);
-                } else {
-                    let (r, g, b) = pal.border_light.to_cairo();
-                    cr.set_source_rgb(r, g, b);
-                    cr.move_to(cx + 0.5, 0.0);
-                    cr.line_to(cx + 0.5, layout.frozen_top_h);
-                    let _ = cr.stroke();
-                }
+                let (r, g, b) = pal.border_light.to_cairo();
+                cr.set_source_rgb(r, g, b);
+                cr.move_to(cx + 0.5, 0.0);
+                cr.line_to(cx + 0.5, layout.frozen_top_h);
+                let _ = cr.stroke();
             }
             if col_idx + 1 == model.columns.len() {
                 let (r, g, b) = pal.border_strong.to_cairo();

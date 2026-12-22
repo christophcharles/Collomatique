@@ -15,7 +15,7 @@ mod encode;
 mod format;
 mod json;
 
-pub use decode::{Caveat, DecodeError, IdKind, RowKey};
+pub use decode::{Caveat, DecodeError, IdKind, LegacyDataIgnored, RowKey};
 pub use json::{CURRENT_SPEC_VERSION, Version};
 
 use collomatique_state_colloscopes::InnerData;

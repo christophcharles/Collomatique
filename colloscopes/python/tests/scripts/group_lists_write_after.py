@@ -1,23 +1,16 @@
 import collomatique
 
 # The stage before this one undid every write it made, so the document is the
-# example again — and rust has since written four things the write surface
-# cannot reach yet. Three of them are the colloscope's, which is a later piece
-# of the mirror: the served list turned automatic, a placement row for it, and
-# one colle at a coordinate that list bounds. The fourth is the subjects', also
-# a later piece: the served subject stopped running on one period, which is
-# what makes the last refusal reachable at all.
-assert prepared_filling.warnings == []
+# example again — and rust has since written three things: a placement row for
+# the served list, one colle at a coordinate that list bounds, and the served
+# subject stopped running on one period, which is what makes the last refusal
+# reachable at all.
 assert prepared_placements.warnings == []
 assert prepared_cell.warnings == []
 
 group_lists = doc.group_lists
 
-# The list is the only automatic one, and the cell is the only colle: rust
-# cannot hand a script an id, so the script reads its own off the document.
-served = next(
-    group_list for group_list in group_lists if not group_list.is_prefilled
-)
+served = list(group_lists)[served_index]
 slot, week, groups = list(doc.colloscope.interrogations())[0]
 cell_period, cell_subject = week.period, slot.subject
 
@@ -66,25 +59,6 @@ assert served.group_count == 2
 
 doc.undo()
 assert doc.colloscope.interrogation(slot, week) == frozenset({0, 2})
-assert dict(doc.colloscope.group_list(served)) == {placed_low: 0, placed_high: 2}
-
-# A prefilled list holds its groups itself, so it has no placement row at all:
-# turning this one prefilled retires the whole row in a single repair, and not
-# one repair per student. The colles are untouched — they name group numbers,
-# and the list still has as many groups as before.
-whole = served.to_data()
-whole.filling = collomatique.PrefilledGroups(
-    [frozenset() for _name in whole.group_names]
-)
-result = group_lists.update(served, whole)
-
-assert [w.kind for w in result.warnings] == ["ClearColloscopeGroupListRow"]
-assert result.warnings[0].details == {"group_list": served.id}
-assert result.warnings[0].parent is None
-assert doc.colloscope.group_list(served) is None
-assert doc.colloscope.interrogation(slot, week) == frozenset({0, 2})
-
-doc.undo()
 assert dict(doc.colloscope.group_list(served)) == {placed_low: 0, placed_high: 2}
 
 # Taking the list away from the coordinate takes the group bound there to zero,
@@ -271,115 +245,20 @@ doc.undo()
 assert list(group_lists.associations()) == all_rows
 assert doc.colloscope.interrogation(slot, week) == frozenset({0, 2})
 
-# Clearing a prefilled list empties every group while keeping its parameters,
-# names, associations, other lists and the colloscope intact.
-other_period = next(
-    period for period in doc.periods if period != cell_period and period != gone_period
-)
-prefilled = group_lists.add(
-    collomatique.GroupListData(
-        "Maisons",
-        students_per_group=(1, 4),
-        group_names=["Gryffondor", None, "Serpentard"],
-        filling=collomatique.PrefilledGroups(
-            ({placed_low}, {placed_high}, frozenset())
-        ),
-    )
-).created
-group_lists.set_association(other_period, cell_subject, prefilled)
-
-associations_before_clear = list(group_lists.associations())
-other_lists_before = [
-    (gl.id, gl.name, gl.is_prefilled, gl.groups)
-    for gl in group_lists
-    if gl != prefilled
-]
-
-cleared = group_lists.clear_groups(prefilled)
-assert isinstance(cleared, collomatique.OpResult)
-assert not isinstance(cleared, collomatique.AddResult)
-assert not hasattr(cleared, "created")
-assert cleared.warnings == []
-
-assert prefilled.is_prefilled is True
-assert prefilled.groups == (frozenset(), frozenset(), frozenset())
-assert prefilled.group_count == 3
-assert prefilled.group_names == ("Gryffondor", None, "Serpentard")
-assert prefilled.name == "Maisons"
-assert prefilled.students_per_group == (1, 4)
-assert group_lists.association_for(other_period, cell_subject) == prefilled
-assert list(group_lists.associations()) == associations_before_clear
-assert [
-    (gl.id, gl.name, gl.is_prefilled, gl.groups)
-    for gl in group_lists
-    if gl != prefilled
-] == other_lists_before
-assert doc.colloscope.interrogation(slot, week) == frozenset({0, 2})
-assert dict(doc.colloscope.group_list(served)) == {placed_low: 0, placed_high: 2}
-
-# Undo and redo work and carry the op's own label.
-assert doc.undo_name == clear_groups_label
-doc.undo()
-assert doc.redo_name == clear_groups_label
-assert prefilled.groups == (frozenset({placed_low}), frozenset({placed_high}), frozenset())
-
-doc.redo()
-assert doc.undo_name == clear_groups_label
-assert prefilled.groups == (frozenset(), frozenset(), frozenset())
-
-# Clearing an already-empty prefilled list succeeds with empty warnings.
-again = group_lists.clear_groups(prefilled.id)
-assert isinstance(again, collomatique.OpResult)
-assert again.warnings == []
-assert prefilled.groups == (frozenset(), frozenset(), frozenset())
-assert doc.undo_name == clear_groups_label
-
-# Clearing by id also empties a populated prefilled list.
-doc.undo()
-doc.undo()
-assert prefilled.groups == (frozenset({placed_low}), frozenset({placed_high}), frozenset())
-cleared_by_id = group_lists.clear_groups(prefilled.id)
-assert isinstance(cleared_by_id, collomatique.OpResult)
-assert cleared_by_id.warnings == []
-assert prefilled.groups == (frozenset(), frozenset(), frozenset())
-assert doc.undo_name == clear_groups_label
-
-# Calling clear_groups on an automatic list refuses with GroupListsError.
-for automatic_arg in (served, served.id):
-    try:
-        group_lists.clear_groups(automatic_arg)
-    except collomatique.GroupListsError as error:
-        assert isinstance(error, collomatique.UpdateError)
-        assert isinstance(error, collomatique.Error)
-        assert str(error)
-        assert error.op == "ClearPrefilledGroupList"
-        assert error.case == "AutomaticGroupList"
-        assert error.details == (served.id,)
-    else:
-        raise AssertionError("an automatic group list has no prefilled groups to clear")
-
-assert dict(doc.colloscope.group_list(served)) == {placed_low: 0, placed_high: 2}
-
-# Undo the prefilled clear block back to the state before `remove_all`.
-doc.undo()
-doc.undo()
-doc.undo()
-assert prefilled not in group_lists
-assert len(group_lists) == count_before
-assert list(group_lists.associations()) == all_rows
-assert doc.colloscope.interrogation(slot, week) == frozenset({0, 2})
-
 # Removing every list at once is the single removal run over the whole
 # collection, so each list drags along the same material: the associations that
-# named it, the colles those associations bounded, and — for the automatic one
-# — its placement row.
+# named it, the colles those associations bounded, and every non-empty placement
+# row in `colloscope.group_lists`.
+non_empty_lists = sum(
+    1 for gl in group_lists if doc.colloscope.group_list(gl) is not None
+)
 result = group_lists.remove_all()
 assert isinstance(result, collomatique.OpResult)
 assert not hasattr(result, "created")
 
 kinds = [w.kind for w in result.warnings]
 assert kinds.count("UnassignGroupList") == len(all_rows)
-assert kinds.count("ClearColloscopeGroupListRow") == 1
+assert kinds.count("ClearColloscopeGroupListRow") == non_empty_lists
 assert kinds.count("RemoveGroupsFromInterrogationCell") == 1
 
 assert len(group_lists) == 0

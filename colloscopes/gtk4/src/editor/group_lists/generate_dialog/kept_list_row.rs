@@ -6,7 +6,7 @@ use relm4::prelude::{DynamicIndex, FactoryComponent};
 
 use collomatique_state_colloscopes::GroupListId;
 
-/// One existing prefilled list in the right panel: whether its pairings should count as
+/// One existing non-empty list in the right panel: whether its pairings should count as
 /// already-shared. Carries its own id so the parent reads the request back directly.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Data {
@@ -30,7 +30,7 @@ pub enum KeptListRowInput {
 
 #[derive(Debug)]
 pub enum KeptListRowOutput {
-    /// (prefilled-list index, new value)
+    /// (kept-list index, new value)
     Toggled(usize, bool),
 }
 

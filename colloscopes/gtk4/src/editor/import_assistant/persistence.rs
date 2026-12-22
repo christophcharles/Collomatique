@@ -1211,7 +1211,6 @@ mod tests {
                         students_per_group_min: 2,
                         students_per_group_max: 3,
                         group_count: 16,
-                        prefilled: true,
                     },
                 },
             }),

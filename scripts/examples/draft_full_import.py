@@ -412,20 +412,20 @@ def update_group_lists(doc):
         group_lists[group_list][group_name].append(student)
 
     for (group_list, groups) in group_lists.items():
-        prefilled_groups = []
+        placements = {}
         group_names = []
-        for (group_name, students) in groups.items():
-            prefilled_groups.append(set(students))
+        for group_index, (group_name, students) in enumerate(groups.items()):
             group_names.append(group_name)
+            for student in students:
+                placements[student] = group_index
 
-        # A read-modify-write again: the names and the filling change, the
-        # students per group the subjects laid down stay. The model wants
-        # exactly one name per group, which is what replaces the 255 placeholder
-        # names above.
+        # A read-modify-write again: the group names change while the
+        # students per group the subjects laid down stay. Placements are then
+        # written to the colloscope.
         group_list_data = group_list.to_data()
         group_list_data.group_names = group_names
-        group_list_data.filling = clm.PrefilledGroups(prefilled_groups)
         doc.group_lists.update(group_list, group_list_data)
+        doc.colloscope.set_group_list(group_list, placements)
 
 def main():
     doc = clm.default_document(sys.argv[1] if len(sys.argv) > 1 else None)

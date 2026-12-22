@@ -1,21 +1,100 @@
+use std::collections::{BTreeMap, BTreeSet};
+
 use crate::ids::{GlobalWeek, GroupNum};
 use crate::tools::*;
 use collomatique_state_colloscopes::colloscope_params::Parameters;
 use collomatique_state_colloscopes::ids::{GroupListId, SlotId, StudentId};
 
+static EMPTY_STUDENTS: BTreeSet<StudentId> = BTreeSet::new();
+
 #[derive(Debug, Clone)]
-pub struct VarEnv(pub Parameters);
+pub struct VarEnv {
+    pub params: Parameters,
+    pub fixed_group_lists: BTreeMap<GroupListId, BTreeMap<StudentId, u32>>,
+    concerned_students: BTreeMap<GroupListId, BTreeSet<StudentId>>,
+}
 
 impl std::ops::Deref for VarEnv {
     type Target = Parameters;
     fn deref(&self) -> &Parameters {
-        &self.0
+        &self.params
     }
 }
 
 impl VarEnv {
-    pub fn new(params: Parameters) -> VarEnv {
-        VarEnv(params)
+    pub fn new(
+        params: Parameters,
+        fixed_group_lists: BTreeMap<GroupListId, BTreeMap<StudentId, u32>>,
+    ) -> VarEnv {
+        let mut concerned_students: BTreeMap<GroupListId, BTreeSet<StudentId>> = BTreeMap::new();
+        for ((period_id, subject_id), &gl_id) in params.group_lists.subjects_associations.iter() {
+            if let Some(students) = params.assignments.students(period_id, subject_id) {
+                concerned_students
+                    .entry(gl_id)
+                    .or_default()
+                    .extend(students.iter().copied());
+            }
+        }
+        VarEnv {
+            params,
+            fixed_group_lists,
+            concerned_students,
+        }
+    }
+
+    pub fn is_group_list_fixed(&self, gl_id: GroupListId) -> bool {
+        self.fixed_group_lists.contains_key(&gl_id)
+    }
+
+    pub fn concerned_students(&self, gl_id: GroupListId) -> &BTreeSet<StudentId> {
+        self.concerned_students
+            .get(&gl_id)
+            .unwrap_or(&EMPTY_STUDENTS)
+    }
+
+    pub fn is_student_concerned(&self, gl_id: GroupListId, student: StudentId) -> bool {
+        self.concerned_students(gl_id).contains(&student)
+    }
+
+    pub fn fixed_student_group(&self, gl_id: GroupListId, student: StudentId) -> Option<usize> {
+        if !self.is_student_concerned(gl_id, student) {
+            return None;
+        }
+        self.fixed_group_lists
+            .get(&gl_id)
+            .and_then(|placements| placements.get(&student).map(|&g| g as usize))
+    }
+
+    pub fn fixed_group_has_students(&self, gl_id: GroupListId, group_index: usize) -> bool {
+        let concerned = self.concerned_students(gl_id);
+        self.fixed_group_lists
+            .get(&gl_id)
+            .is_some_and(|placements| {
+                placements
+                    .iter()
+                    .any(|(student, &g)| g as usize == group_index && concerned.contains(student))
+            })
+    }
+
+    pub fn fixed_group_has_enrolled(
+        &self,
+        gl_id: GroupListId,
+        group_index: usize,
+        enrolled: Option<&BTreeSet<StudentId>>,
+    ) -> bool {
+        let Some(enrolled) = enrolled else {
+            return false;
+        };
+        let concerned = self.concerned_students(gl_id);
+        self.fixed_group_lists
+            .get(&gl_id)
+            .is_some_and(|placements| {
+                placements.iter().any(|(student, &g)| {
+                    g as usize == group_index
+                        && enrolled.contains(student)
+                        && concerned.contains(student)
+                })
+            })
     }
 }
 
@@ -93,30 +172,23 @@ impl Var {
     }
 
     pub fn compute_group_list_range(env: &VarEnv) -> Vec<GroupListId> {
-        env.group_lists.group_list_map.keys().collect()
+        env.group_lists
+            .group_list_map
+            .keys()
+            .filter(|gl_id| !env.is_group_list_fixed(*gl_id))
+            .collect()
     }
 
     pub fn compute_student_ids(env: &VarEnv, group_list: &GroupListId) -> Vec<StudentId> {
-        let group_list_data = match env.group_lists.group_list_map.get(group_list) {
-            Some(group_list) => group_list,
-            None => return Vec::new(),
-        };
-        match group_list_data.filling() {
-            collomatique_state_colloscopes::group_lists::GroupListFilling::Automatic {
-                excluded_students,
-            } => env
-                .students
-                .student_map
-                .keys()
-                .filter(|student_id| !excluded_students.contains(student_id))
-                .collect(),
-            collomatique_state_colloscopes::group_lists::GroupListFilling::Prefilled { groups } => {
-                groups
-                    .iter()
-                    .flat_map(|g| g.students.iter().copied())
-                    .collect()
-            }
+        if !env.group_lists.group_list_map.contains(group_list)
+            || env.is_group_list_fixed(*group_list)
+        {
+            return Vec::new();
         }
+        env.concerned_students(*group_list)
+            .iter()
+            .copied()
+            .collect()
     }
 
     pub fn compute_student_range(env: &VarEnv, group_list: &GroupListId) -> Vec<StudentId> {
@@ -135,10 +207,9 @@ impl Var {
         group_list: &GroupListId,
         group: &GroupNum,
     ) -> Option<f64> {
-        let group_list_data = match env.group_lists.group_list_map.get(group_list) {
-            Some(data) => data,
-            None => return Some(0.0),
-        };
+        if !env.group_lists.group_list_map.contains(group_list) {
+            return Some(0.0);
+        }
 
         // Stale group coordinate: an out-of-range index, or an embedded shape
         // (`last_group`, `group_list`) that no longer matches the live list —
@@ -147,22 +218,16 @@ impl Var {
             return Some(0.0);
         }
 
-        if group_list_data
-            .filling()
-            .excluded_students()
-            .contains(student)
-        {
+        if !env.is_student_concerned(*group_list, *student) {
             return Some(0.0);
         }
 
-        let collomatique_state_colloscopes::group_lists::GroupListFilling::Prefilled { .. } =
-            group_list_data.filling()
-        else {
-            // Automatic list: the variable is free.
+        if !env.is_group_list_fixed(*group_list) {
+            // Free list: the variable is free.
             return None;
-        };
+        }
 
-        match group_list_data.filling().find_student_group(*student) {
+        match env.fixed_student_group(*group_list, *student) {
             Some(num) if num == group.index() => Some(1.0),
             _ => Some(0.0),
         }

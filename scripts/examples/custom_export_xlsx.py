@@ -250,8 +250,6 @@ class Settings:
     globals: GlobalSettings
     colloscope: ColloscopeSettings | None
     all_groups: StudentGroupsSettings | None
-    automatic_groups: StudentGroupsSettings | None
-    prefilled_groups: StudentGroupsSettings | None
     per_group_list: GroupListSettings | None
 
 
@@ -329,10 +327,6 @@ def resolve(config, display_config):
                     if config.colloscope_enabled else None),
         all_groups=(student_groups_settings(config.all_groups_config)
                     if config.all_groups_enabled else None),
-        automatic_groups=(student_groups_settings(config.automatic_groups_config)
-                          if config.automatic_groups_enabled else None),
-        prefilled_groups=(student_groups_settings(config.prefilled_groups_config)
-                          if config.prefilled_groups_enabled else None),
         per_group_list=(group_list_settings(config.per_group_list_config)
                         if config.per_group_list_enabled else None),
     )
@@ -410,16 +404,10 @@ def side_borders(index, count):
 
 
 def non_empty_group_lists_by_name(doc):
-    """The group lists that hold at least one student, sorted by name.
-
-    Either the solver placed students in it — `doc.colloscope.group_list`
-    answers a mapping rather than `None` — or it is prefilled and one of its
-    groups is not empty.
-    """
+    """The group lists that hold at least one student, sorted by name."""
     found = [
         group_list for group_list in doc.group_lists
         if doc.colloscope.group_list(group_list) is not None
-        or any(group for group in (group_list.groups or ()))
     ]
     found.sort(key=lambda group_list: group_list.name)
     return found
@@ -482,48 +470,13 @@ def auto_orientation(orientation, group_list_count):
 # --------------------------------------------------------- who is in what
 
 
-def automatic_memberships(doc, memberships):
-    """What the solver placed, list by list."""
+def query_all(doc):
+    """Every non-empty list and its student placements."""
+    memberships = {}
     for group_list, placements in doc.colloscope.group_lists():
         for student, group_number in placements.items():
             memberships[(group_list, student)] = group_number
-
-
-def prefilled_memberships(doc, memberships):
-    """What the parameters fix by hand — a group's number is its position."""
-    for group_list in doc.group_lists:
-        for group_number, group in enumerate(group_list.groups or ()):
-            for student in group:
-                memberships[(group_list, student)] = group_number
-
-
-def query_all(doc):
-    """Every non-empty list, however it was filled."""
-    memberships = {}
-    automatic_memberships(doc, memberships)
-    prefilled_memberships(doc, memberships)
     return non_empty_group_lists_by_name(doc), memberships
-
-
-def query_automatic(doc):
-    """The lists the solver filled."""
-    memberships = {}
-    automatic_memberships(doc, memberships)
-    group_lists = sorted((group_list
-                          for group_list, _ in doc.colloscope.group_lists()),
-                         key=lambda group_list: group_list.name)
-    return group_lists, memberships
-
-
-def query_prefilled(doc):
-    """The lists filled by hand."""
-    memberships = {}
-    prefilled_memberships(doc, memberships)
-    group_lists = sorted(
-        (group_list for group_list in doc.group_lists
-         if any(group for group in (group_list.groups or ()))),
-        key=lambda group_list: group_list.name)
-    return group_lists, memberships
 
 
 # ------------------------------------------------------------ the sheets
@@ -913,16 +866,10 @@ def build_per_group_list_sheet(worksheet, formats, doc, global_settings,
     show_emails = settings.show_emails
     show_tel = settings.show_tel
 
-    # Members come from both sources — what the solver placed, and what the
-    # parameters fix by hand. A list is one kind or the other, so the two
-    # never disagree; reading both is how one function serves both kinds.
     groups = {}
     placements = doc.colloscope.group_list(group_list)
     if placements is not None:
         for student, group_number in placements.items():
-            groups.setdefault(group_number, []).append(student)
-    for group_number, group in enumerate(group_list.groups or ()):
-        for student in group:
             groups.setdefault(group_number, []).append(student)
     for members in groups.values():
         members.sort(key=lambda student: student_sort_key(student, name_format))
@@ -1036,7 +983,7 @@ def write_group_cell(worksheet, formats, row, members, name, show_emails,
 
 def add_student_groups_sheet(workbook, formats, doc, global_settings, settings,
                              query):
-    """One of the three per-student-groups sheets, page setup and all."""
+    """The per-student-groups sheet, page setup and all."""
     group_lists, memberships = query
     worksheet = add_sheet(workbook, settings.sheet_name)
     build_per_student_groups_sheet(worksheet, formats, doc, global_settings,
@@ -1063,21 +1010,6 @@ def write_xlsx(doc, path, config, display_config=None):
     if settings.all_groups is not None:
         add_student_groups_sheet(workbook, formats, doc, settings.globals,
                                  settings.all_groups, query_all(doc))
-
-    # The automatic and prefilled sheets ask about the *lists*, not about the
-    # colloscope: a document with no automatic list at all gets no automatic
-    # sheet, but one whose lists were never filled still gets an empty one.
-    if settings.automatic_groups is not None:
-        if any(not gl.is_prefilled for gl in doc.group_lists):
-            add_student_groups_sheet(workbook, formats, doc, settings.globals,
-                                     settings.automatic_groups,
-                                     query_automatic(doc))
-
-    if settings.prefilled_groups is not None:
-        if any(gl.is_prefilled for gl in doc.group_lists):
-            add_student_groups_sheet(workbook, formats, doc, settings.globals,
-                                     settings.prefilled_groups,
-                                     query_prefilled(doc))
 
     if settings.per_group_list is not None:
         for group_list in non_empty_group_lists_by_name(doc):

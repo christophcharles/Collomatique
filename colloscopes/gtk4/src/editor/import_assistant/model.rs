@@ -684,7 +684,6 @@ pub enum FunctionCall {
         students_per_group_min: u32,
         students_per_group_max: u32,
         group_count: u32,
-        prefilled: bool,
     },
 
     /// Looks up a unique existing week pattern by `name`.
@@ -1563,7 +1562,6 @@ pub enum LookupOrCreateTarget {
         students_per_group_min: u32,
         students_per_group_max: u32,
         group_count: u32,
-        prefilled: bool,
     },
     WeekPattern {
         name: ValueInput,
@@ -3185,7 +3183,6 @@ fn expand_macro_step(
                 students_per_group_min,
                 students_per_group_max,
                 group_count,
-                prefilled,
             } => vec![Step::Variable(VariableStep {
                 id: macro_step.id,
                 name: Some(macro_step.name.clone()),
@@ -3200,7 +3197,6 @@ fn expand_macro_step(
                         students_per_group_min: *students_per_group_min,
                         students_per_group_max: *students_per_group_max,
                         group_count: *group_count,
-                        prefilled: *prefilled,
                     },
                 ],
             })],
@@ -3473,7 +3469,6 @@ fn validate_function_domain(
             students_per_group_min,
             students_per_group_max,
             group_count,
-            prefilled,
             ..
         } => {
             if *students_per_group_min < 1 {
@@ -3494,12 +3489,12 @@ fn validate_function_domain(
                     ),
                 });
             }
-            if *group_count == 0 && !*prefilled {
+            if *group_count == 0 {
                 diagnostics.push(PlanDiagnostic {
                     location: loc,
                     severity: DiagnosticSeverity::Warning,
                     message: String::from(
-                        "Une liste de groupes automatique avec 0 groupe ne pourra contenir aucun élève.",
+                        "Une liste de groupes avec 0 groupe ne pourra contenir aucun élève.",
                     ),
                 });
             }
@@ -4230,7 +4225,6 @@ pub(crate) mod tests {
                     students_per_group_min: 3,
                     students_per_group_max: 2,
                     group_count: 0,
-                    prefilled: false,
                 }],
             }),
         );
@@ -5350,7 +5344,6 @@ pub(crate) mod tests {
                         students_per_group_min: 2,
                         students_per_group_max: 4,
                         group_count: 10,
-                        prefilled: true,
                     },
                 },
             }),
@@ -5495,7 +5488,7 @@ pub(crate) mod tests {
             } if id == v_subj
         ));
 
-        // GroupList preserves min/max/count/prefilled.
+        // GroupList preserves min/max/count.
         let Step::Variable(gl_step) = &expanded.plan.per_row[10] else {
             panic!("expected VariableStep for GroupList");
         };
@@ -5506,7 +5499,6 @@ pub(crate) mod tests {
                 students_per_group_min: 2,
                 students_per_group_max: 4,
                 group_count: 10,
-                prefilled: true,
                 ..
             }
         ));

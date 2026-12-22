@@ -17,6 +17,7 @@ pub struct PopoverStudentInfo {
     /// `None` if unassigned, or the label of the group the student is currently in.
     pub current_group_label: Option<String>,
     pub in_this_group: bool,
+    pub is_concerned: bool,
 }
 
 #[derive(Debug, Clone)]
@@ -413,7 +414,11 @@ impl Popover {
             .filter_map(|id| {
                 self.students_by_id.get(id).map(|info| {
                     let subtitle = if info.in_this_group {
-                        None
+                        if info.is_concerned {
+                            None
+                        } else {
+                            Some("Non inscrit dans les matières associées".to_string())
+                        }
                     } else {
                         match &info.current_group_label {
                             Some(lbl) => Some(format!("Dans : {lbl}")),
@@ -572,24 +577,28 @@ mod tests {
                 display_name: "Alpha A".into(),
                 current_group_label: Some("Groupe 2".into()),
                 in_this_group: false,
+                is_concerned: true,
             },
             PopoverStudentInfo {
                 student_id: s2,
                 display_name: "Beta B".into(),
                 current_group_label: Some("Groupe 1".into()),
                 in_this_group: true,
+                is_concerned: true,
             },
             PopoverStudentInfo {
                 student_id: s3,
                 display_name: "Gamma C".into(),
                 current_group_label: None,
                 in_this_group: false,
+                is_concerned: true,
             },
             PopoverStudentInfo {
                 student_id: s4,
                 display_name: "Delta D".into(),
                 current_group_label: Some("Groupe 1".into()),
                 in_this_group: true,
+                is_concerned: false,
             },
         ];
 

@@ -21,8 +21,8 @@ use mem::ids::Id;
 use std::collections::BTreeSet;
 
 /// Builds the format blocks of the document written by [encode] (every block
-/// except the read-only spec-2 `ExportConfig`), which is what makes a check on
-/// them faithful.
+/// except the read-only spec-2 `GroupLists` and `ExportConfig`), which is what
+/// makes a check on them faithful.
 fn build_blocks(inner: &InnerData) -> format::Blocks {
     let params = &inner.params;
     format::Blocks {
@@ -34,7 +34,8 @@ fn build_blocks(inner: &InnerData) -> format::Blocks {
         week_patterns: Some(build_week_patterns(params)),
         slots: Some(build_slots(params)),
         incompatibilities: Some(build_incompatibilities(params)),
-        group_lists: Some(build_group_lists(params)),
+        // Superseded in spec 3 by `UnifiedGroupLists`.
+        group_lists: None,
         group_list_associations: Some(build_group_list_associations(params)),
         pairings: Some(build_pairings(params)),
         slot_pairings: Some(build_slot_pairings(params)),
@@ -48,6 +49,7 @@ fn build_blocks(inner: &InnerData) -> format::Blocks {
         incompat_levels: Some(build_incompat_levels(params)),
         incompat_overrides: Some(build_incompat_overrides(params)),
         export_settings: Some(build_export_settings(&inner.export_config)),
+        unified_group_lists: Some(build_unified_group_lists(params)),
     }
 }
 
@@ -86,7 +88,7 @@ pub fn encode(inner: &InnerData) -> Result<Spec2Document, EncodeError> {
         blocks.incompatibilities,
         Block::Incompatibilities,
     );
-    push(&mut entries, blocks.group_lists, Block::GroupLists);
+    // Spec-3 writers never emit the superseded `GroupLists` (§4.9) block.
     push(
         &mut entries,
         blocks.group_list_associations,
@@ -111,6 +113,11 @@ pub fn encode(inner: &InnerData) -> Result<Spec2Document, EncodeError> {
         Block::IncompatOverrides,
     );
     push(&mut entries, blocks.export_settings, Block::ExportSettings);
+    push(
+        &mut entries,
+        blocks.unified_group_lists,
+        Block::UnifiedGroupLists,
+    );
 
     Ok(Spec2Document {
         header: super::generate_header(),
@@ -143,7 +150,7 @@ fn check_ids(blocks: &format::Blocks) -> Result<(), EncodeError> {
 ///
 /// The block comes as the `Option` field of [format::Blocks]; the writer
 /// fills every emitted block (every field except the legacy read-only
-/// `export_config`), so `None` cannot happen here.
+/// `group_lists` and `export_config`), so `None` cannot happen here.
 fn push<B: Default + PartialEq>(
     entries: &mut Vec<Spec2Entry>,
     block: Option<B>,
@@ -468,40 +475,22 @@ fn build_incompatibilities(
     )
 }
 
-fn build_group_lists(
+fn build_unified_group_lists(
     params: &mem::colloscope_params::Parameters,
-) -> format::group_lists::GroupLists {
+) -> format::unified_group_lists::UnifiedGroupLists {
     keyed(
         params
             .group_lists
             .group_list_map
             .iter()
-            .map(|(group_list_id, group_list)| {
-                let filling = match group_list.filling() {
-                    mem::group_lists::GroupListFilling::Prefilled { groups } => {
-                        format::group_lists::Filling::Prefilled(format::group_lists::Prefilled {
-                            groups: groups
-                                .iter()
-                                .map(|group| format::group_lists::Group {
-                                    students: id_set(&group.students),
-                                })
-                                .collect(),
-                        })
-                    }
-                    mem::group_lists::GroupListFilling::Automatic { excluded_students } => {
-                        format::group_lists::Filling::Automatic(format::group_lists::Automatic {
-                            excluded_students: id_set(excluded_students),
-                        })
-                    }
-                };
-                format::group_lists::GroupList {
+            .map(
+                |(group_list_id, group_list)| format::unified_group_lists::UnifiedGroupList {
                     id: group_list_id.inner(),
                     name: group_list.params().name.clone(),
                     students_per_group: range(&group_list.params().students_per_group),
                     group_names: group_list.params().group_names.clone(),
-                    filling,
-                }
-            })
+                },
+            )
             .collect(),
     )
 }
@@ -878,8 +867,6 @@ fn build_export_settings(
         },
         colloscope_enabled: config.colloscope_enabled,
         all_groups_enabled: config.all_groups_enabled,
-        automatic_groups_enabled: config.automatic_groups_enabled,
-        prefilled_groups_enabled: config.prefilled_groups_enabled,
         per_group_list_enabled: config.per_group_list_enabled,
         colloscope_config: format::export_settings::ColloscopeConfig {
             sheet_name: config.colloscope_config.sheet_name.clone(),
@@ -895,8 +882,6 @@ fn build_export_settings(
             display_annotations: config.colloscope_config.display_annotations,
         },
         all_groups_config: per_student_groups_config(&config.all_groups_config),
-        automatic_groups_config: per_student_groups_config(&config.automatic_groups_config),
-        prefilled_groups_config: per_student_groups_config(&config.prefilled_groups_config),
         per_group_list_config: format::export_settings::PerGroupListConfig {
             orientation: orientation(&config.per_group_list_config.orientation),
             show_emails: config.per_group_list_config.show_emails,

@@ -2,9 +2,8 @@ import collomatique
 
 # `source` is the filled synthetic colloscope of the read surface's commit: a
 # document written by the test, with cells on several (slot, week) pairs and
-# placements for one automatic group list — the two shapes the example file
-# never shows, since it was never resolved. `other` is that example: the
-# document whose handles the key resolution must refuse.
+# placements for one group list. `other` is the example: the document whose
+# handles the key resolution must refuse.
 doc = collomatique.load(source)
 other = collomatique.load(other_source)
 
@@ -66,15 +65,15 @@ row_reads = [
 # two spellings of one row are the same payload — the handle form is the
 # natural one to write, and the id form is what `to_data()` hands back.
 first_slot, first_week, first_groups = next(colloscope.interrogations())
-automatic = next(gl for gl in doc.group_lists if not gl.is_prefilled)
+filled = next(gl for gl in doc.group_lists if gl.name == "Automatique")
 harry = next(student for student in doc.students if student.surname == "Potter")
 by_handles = collomatique.ColloscopeData(
     interrogations={(first_slot, first_week): set(first_groups)},
-    group_lists={automatic: {harry: 0}},
+    group_lists={filled: {harry: 0}},
 )
 by_ids = collomatique.ColloscopeData(
     interrogations={(first_slot.id, first_week.id): set(first_groups)},
-    group_lists={automatic.id: {harry.id: 0}},
+    group_lists={filled.id: {harry.id: 0}},
 )
 
 # A hand-built value need not be canonical: an empty group set and an empty
@@ -82,7 +81,7 @@ by_ids = collomatique.ColloscopeData(
 # callers.
 with_empty_rows = collomatique.ColloscopeData(
     interrogations={(first_slot.id, first_week.id): set()},
-    group_lists={automatic.id: {}},
+    group_lists={filled.id: {}},
 )
 
 # The default is the empty colloscope, what `clm.new_document()` holds.
@@ -115,9 +114,9 @@ bad_groups = collomatique.ColloscopeData(
     interrogations={(first_slot, first_week): "x"})
 bad_list_key = collomatique.ColloscopeData(group_lists={3: {}})
 bad_student_key = collomatique.ColloscopeData(
-    group_lists={automatic: {3: 0}})
+    group_lists={filled: {3: 0}})
 bad_group_number = collomatique.ColloscopeData(
-    group_lists={automatic: {harry: "x"}})
+    group_lists={filled: {harry: "x"}})
 foreign_slot = collomatique.ColloscopeData(
     interrogations={(next(iter(other.slots)), first_week): {0}})
 foreign_group_list = collomatique.ColloscopeData(
@@ -132,6 +131,6 @@ with_a_doubled_cell = collomatique.ColloscopeData(
         (first_slot.id, first_week.id): {0},
     })
 with_a_doubled_list = collomatique.ColloscopeData(
-    group_lists={automatic: {harry: 0}, automatic.id: {harry: 0}})
+    group_lists={filled: {harry: 0}, filled.id: {harry: 0}})
 with_a_doubled_student = collomatique.ColloscopeData(
-    group_lists={automatic: {harry: 0, harry.id: 0}})
+    group_lists={filled: {harry: 0, harry.id: 0}})

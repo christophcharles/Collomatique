@@ -1,9 +1,10 @@
-//! What could not be read from the file a document came from
+//! Caveats raised when opening the file a document came from
 //!
-//! A caveat means the file held something this build does not understand, and
-//! that it was dropped. `collomatique_storage::Caveat` says which; this module
-//! is its python face — one class per variant, under a common base so a script
-//! can write `isinstance(c, clm.Caveat)` without listing them.
+//! A caveat means either the file held something this build does not understand
+//! (and it was skipped), or obsolete data from an older file format was ignored
+//! or merged during migration. `collomatique_storage::Caveat` says which; this
+//! module is its python face — one class per variant, under a common base so a
+//! script can write `isinstance(c, clm.Caveat)` without listing them.
 //!
 //! These are rust classes rather than `.py` dataclasses. The reason the value
 //! classes are dataclasses is that a pyo3 getter clones the struct it hands
@@ -14,7 +15,7 @@ use pyo3::prelude::*;
 
 use collomatique_settings::Version;
 
-/// Something in the file could not be read
+/// Something in the file could not be read verbatim or was ignored on migration
 ///
 /// The base class of every caveat, so `isinstance(caveat, Caveat)` catches all
 /// of them. It has no constructor of its own: every caveat is one of the
@@ -50,6 +51,30 @@ pub struct UnknownEntry {
     #[pyo3(get)]
     minimum_spec_version: u32,
 }
+
+/// Obsolete data from an older file format was ignored on load
+///
+/// The base class of every legacy-data caveat, so
+/// `isinstance(caveat, LegacyDataIgnored)` catches all of them. It has no
+/// constructor of its own: every legacy caveat is one of the subclasses, and
+/// `collomatique.LegacyDataIgnored()` raises `TypeError`.
+#[pyclass(module = "collomatique", extends = Caveat, subclass, frozen)]
+pub struct LegacyDataIgnored;
+
+/// A spec-2 automatic group list carried explicit student exclusions that
+/// differ from the students derived from its associations
+#[pyclass(module = "collomatique", extends = LegacyDataIgnored, frozen, eq, hash)]
+#[derive(PartialEq, Eq, Hash)]
+pub struct LegacyGroupListExcludedStudents {
+    #[pyo3(get)]
+    group_list_name: String,
+}
+
+/// A spec-2 export config enabled separate automatic/prefilled group sheets
+/// that were merged into the unified groups sheet
+#[pyclass(module = "collomatique", extends = LegacyDataIgnored, frozen, eq, hash)]
+#[derive(PartialEq, Eq, Hash)]
+pub struct LegacySplitGroupExportSheets;
 
 #[pymethods]
 impl CreatedWithNewerVersion {
@@ -139,12 +164,87 @@ impl UnknownEntry {
     }
 }
 
+#[pymethods]
+impl LegacyGroupListExcludedStudents {
+    #[new]
+    fn new(group_list_name: String) -> PyClassInitializer<Self> {
+        LegacyGroupListExcludedStudents { group_list_name }.init()
+    }
+
+    #[classattr]
+    #[allow(non_upper_case_globals)]
+    const __match_args__: (&'static str,) = ("group_list_name",);
+
+    fn __repr__(&self) -> String {
+        format!(
+            "LegacyGroupListExcludedStudents(group_list_name={:?})",
+            self.group_list_name
+        )
+    }
+
+    /// The french sentence the application writes for this caveat
+    fn __str__(&self) -> String {
+        collomatique_ui_text::caveats::caveat_text(&self.to_storage())
+    }
+}
+
+impl LegacyGroupListExcludedStudents {
+    fn init(self) -> PyClassInitializer<Self> {
+        PyClassInitializer::from(Caveat)
+            .add_subclass(LegacyDataIgnored)
+            .add_subclass(self)
+    }
+
+    fn to_storage(&self) -> collomatique_storage::Caveat {
+        collomatique_storage::Caveat::LegacyDataIgnored(
+            collomatique_storage::LegacyDataIgnored::GroupListExcludedStudents {
+                group_list_name: self.group_list_name.clone(),
+            },
+        )
+    }
+}
+
+#[pymethods]
+impl LegacySplitGroupExportSheets {
+    #[new]
+    fn new() -> PyClassInitializer<Self> {
+        LegacySplitGroupExportSheets.init()
+    }
+
+    #[classattr]
+    #[allow(non_upper_case_globals)]
+    const __match_args__: () = ();
+
+    fn __repr__(&self) -> String {
+        "LegacySplitGroupExportSheets()".to_owned()
+    }
+
+    /// The french sentence the application writes for this caveat
+    fn __str__(&self) -> String {
+        collomatique_ui_text::caveats::caveat_text(&self.to_storage())
+    }
+}
+
+impl LegacySplitGroupExportSheets {
+    fn init(self) -> PyClassInitializer<Self> {
+        PyClassInitializer::from(Caveat)
+            .add_subclass(LegacyDataIgnored)
+            .add_subclass(self)
+    }
+
+    fn to_storage(&self) -> collomatique_storage::Caveat {
+        collomatique_storage::Caveat::LegacyDataIgnored(
+            collomatique_storage::LegacyDataIgnored::SplitGroupExportSheets,
+        )
+    }
+}
+
 /// Builds the python caveat for one storage caveat
 ///
 /// Written as a match on the storage enum rather than as a `From` impl per
 /// variant, so that a new variant over there is a compile error here.
 pub fn to_python(py: Python<'_>, caveat: &collomatique_storage::Caveat) -> PyResult<Py<PyAny>> {
-    use collomatique_storage::Caveat as Storage;
+    use collomatique_storage::{Caveat as Storage, LegacyDataIgnored as StorageLegacy};
     Ok(match caveat {
         Storage::CreatedWithNewerVersion { version } => Py::new(
             py,
@@ -166,6 +266,19 @@ pub fn to_python(py: Python<'_>, caveat: &collomatique_storage::Caveat) -> PyRes
             .init(),
         )?
         .into_any(),
+        Storage::LegacyDataIgnored(legacy) => match legacy {
+            StorageLegacy::GroupListExcludedStudents { group_list_name } => Py::new(
+                py,
+                LegacyGroupListExcludedStudents {
+                    group_list_name: group_list_name.clone(),
+                }
+                .init(),
+            )?
+            .into_any(),
+            StorageLegacy::SplitGroupExportSheets => {
+                Py::new(py, LegacySplitGroupExportSheets.init())?.into_any()
+            }
+        },
     })
 }
 
@@ -174,5 +287,8 @@ pub fn register(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_class::<Caveat>()?;
     m.add_class::<CreatedWithNewerVersion>()?;
     m.add_class::<UnknownEntry>()?;
+    m.add_class::<LegacyDataIgnored>()?;
+    m.add_class::<LegacyGroupListExcludedStudents>()?;
+    m.add_class::<LegacySplitGroupExportSheets>()?;
     Ok(())
 }

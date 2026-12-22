@@ -62,7 +62,7 @@ impl Origin {
         }
     }
 
-    /// What could not be read, empty for everything but a file
+    /// Load caveats (unreadable future data or ignored legacy data), empty for everything but a file
     fn caveats(&self) -> &BTreeSet<Caveat> {
         static EMPTY: BTreeSet<Caveat> = BTreeSet::new();
 
@@ -111,9 +111,9 @@ pub fn load(path: PathBuf) -> PyResult<Document> {
     // Caveats are handed back, not announced: nothing is printed and no
     // `warnings.warn` is raised. The GUI shows a modal because a human is
     // sitting in front of it; a script has nobody, and a library writing to
-    // stderr on its own is a nuisance in a cron job. What was skipped was, by
-    // construction, something this build cannot use anyway — the loss only
-    // happens when the file is written back.
+    // stderr on its own is a nuisance in a cron job. What was skipped or
+    // ignored on migration is either unknown to this build or deprecated — the
+    // loss on disk only happens when the file is written back.
     Ok(Document {
         state: SessionStack::new(data),
         origin: Origin::File { path, caveats },
@@ -488,11 +488,10 @@ impl Document {
     ///         print(group_list.group_name(number))
     /// ```
     ///
-    /// A group list is either prefilled — its groups are fixed sets of students
-    /// — or automatic, filled by the solver, whose placements live in the
-    /// colloscope. The `(period, subject) → group list` hop a colloscope cell
-    /// needs is here too: `association_for`, and `associations()` for the whole
-    /// table.
+    /// A group list defines its name, group size bounds and group names, while
+    /// student placements for every list live in `doc.colloscope`. The
+    /// `(period, subject) → group list` hop a colloscope cell needs is here
+    /// too: `association_for`, and `associations()` for the whole table.
     #[getter]
     fn group_lists(slf: Py<Self>) -> GroupLists {
         GroupLists::new(slf)
@@ -589,7 +588,7 @@ impl Document {
     /// numbers sit in which `(slot, week)` cell — numbers, because a group
     /// number names a group of the list the cell's subject uses on that
     /// week's period, the hop being `doc.group_lists.association_for` — and
-    /// how each automatic group list was filled. An absent cell is `None`,
+    /// how each group list is filled. An absent cell is `None`,
     /// the one thing an empty table and a missing one have in common;
     /// whether a cell *could* hold anything is `is_interrogation_possible`'s
     /// question, so the two reads pair.
@@ -622,7 +621,7 @@ impl Document {
     /// ```
     ///
     /// One atom of pure value data, held the way the model holds it: a global
-    /// section, four per-sheet sections, and the enabled flag that gates each
+    /// section, three per-sheet sections, and the enabled flag that gates each
     /// of them — the flags sit beside the sections, not inside them, because a
     /// flag is the interface's memory of what was chosen before a section was
     /// switched off. Nothing in it can go stale.
@@ -889,16 +888,19 @@ impl Document {
         matches!(self.origin, Origin::Hosted)
     }
 
-    /// What could not be read from the file, as a `frozenset` of [Caveat]s
+    /// Caveats raised when opening the file, as a `frozenset` of [Caveat]s
     ///
     /// Empty for a clean file and for [new_document]. It is part of the
     /// origin, so it is fixed at creation like the path is: writing a copy of
-    /// the document does not make the file it came from any more readable, so
-    /// nothing clears it. (The GUI *does* clear its `FileName::CaveatFile`
-    /// after a save, but that field is a save *target*, which is a different
-    /// thing from an origin.)
+    /// the document does not make the file it came from any more readable or
+    /// less legacy, so nothing clears it. (The GUI *does* clear its
+    /// `FileName::CaveatFile` after a save, but that field is a save *target*,
+    /// which is a different thing from an origin.)
     ///
-    /// Each element says what was dropped; `str()` on one is a french sentence,
+    /// Each element says what was skipped (`CreatedWithNewerVersion`,
+    /// `UnknownEntry`) or what obsolete legacy data was ignored or merged on
+    /// migration (`LegacyDataIgnored`: `LegacyGroupListExcludedStudents`,
+    /// `LegacySplitGroupExportSheets`). `str()` on one is a french sentence,
     /// the same one the application's caveat dialog writes, and the classes
     /// are in the module, so a script can test for the caveat it knows how to
     /// handle:
@@ -1040,8 +1042,9 @@ impl Document {
     /// not move — `save(other)` does not re-target a later `save()`.
     ///
     /// Writing back over a file that was loaded with caveats raises
-    /// `CaveatedOverwrite` instead, because whatever could not be read is
-    /// dropped by the rewrite. The four forms are:
+    /// `CaveatedOverwrite` instead, because whatever could not be read — or
+    /// obsolete data ignored during migration — would be dropped by the
+    /// rewrite. The four forms are:
     ///
     /// ```python
     /// doc.save()                      # raises, when doc.caveats is non-empty
@@ -1075,10 +1078,34 @@ impl Document {
                 }
                 Origin::File { path, caveats } => {
                     if !ignore_caveats && !caveats.is_empty() {
+                        let has_newer = caveats.iter().any(|c| {
+                            matches!(
+                                c,
+                                collomatique_storage::Caveat::CreatedWithNewerVersion { .. }
+                                    | collomatique_storage::Caveat::UnknownEntry { .. }
+                            )
+                        });
+                        let has_legacy = caveats.iter().any(|c| {
+                            matches!(c, collomatique_storage::Caveat::LegacyDataIgnored(_))
+                        });
+                        let reason = match (has_newer, has_legacy) {
+                            (true, true) => {
+                                "this file was loaded with caveats: part of it could not be read \
+                                 and obsolete data was ignored, so writing back would drop both"
+                            }
+                            (true, false) => {
+                                "this file was loaded with caveats, so part of it could not be \
+                                 read and writing back would drop it"
+                            }
+                            (false, true) => {
+                                "this file was loaded with caveats: obsolete data from an older \
+                                 format was ignored, so writing back would permanently drop it"
+                            }
+                            (false, false) => unreachable!("caveats is non-empty"),
+                        };
                         return Err(CaveatedOverwrite::new_err(format!(
-                            "{}: this file was loaded with caveats, so part of it could not be \
-                             read and writing back would drop it ({}); pass a path to write \
-                             elsewhere, or ignore_caveats=True to overwrite it anyway",
+                            "{}: {reason} ({}); pass a path to write elsewhere, or \
+                             ignore_caveats=True to overwrite it anyway",
                             path.display(),
                             caveats
                                 .iter()
@@ -1254,6 +1281,8 @@ impl Document {
             });
         };
 
+        let fixed_group_lists = config.fixed_group_lists(&inner.params, &inner.colloscope);
+
         // Released for the duration: building the model of a whole colloscope
         // is the longest thing this module does, and a script that watches it
         // through `on_log` is watching a build that is really running.
@@ -1270,7 +1299,7 @@ impl Document {
         // a solution is read against, and `inner` is this call's own copy — the
         // borrow that made it ended long ago, so moving them out is free.
         built
-            .map(|model| ColloscopeModel::new(model, inner.params))
+            .map(|model| ColloscopeModel::new(model, inner.params, fixed_group_lists))
             .map_err(ModelBuildError::new_err)
     }
 
@@ -1284,10 +1313,10 @@ impl Document {
     /// `rebuild` holds every `(period, subject)` pair that could take a group
     /// list and has none — the subject runs interrogations, it is not excluded
     /// from the period, and nothing is associated to the pair yet — and
-    /// `kept_lists` holds every prefilled list, as a stability anchor. It is
-    /// built by the same function the application's generation dialog fills
-    /// its own switches from, so a script and a click start from one
-    /// selection.
+    /// `kept_lists` holds every non-empty list (one with at least one placement
+    /// in the colloscope), as a stability anchor. It is built by the same
+    /// function the application's generation dialog fills its own switches
+    /// from, so a script and a click start from one selection.
     ///
     /// A plain `GroupListsGenerationRequest`, fresh every call and holding
     /// ids: edit it, or ignore it and build one from nothing.
@@ -1304,9 +1333,8 @@ impl Document {
 
         let request = {
             let doc = slf.borrow(py);
-            collomatique_greedy_groups::default_generation_request(
-                &doc.data().get_inner_data().params,
-            )
+            let inner = doc.data().get_inner_data();
+            collomatique_greedy_groups::default_generation_request(&inner.params, &inner.colloscope)
         };
 
         // Built after the borrow ended: making the value calls back into
@@ -1346,12 +1374,11 @@ impl Document {
     /// A request that asks for a pair nobody is registered for is not an
     /// error: no list is built for it, and the pair comes back in
     /// `result.skipped`. What *is* refused, with `GroupListsGenerationError`:
-    /// a pair whose subject runs no interrogations, a kept list that is not
-    /// prefilled, and a pair whose students the subject's group sizes cannot
-    /// split — this last one reachable straight from
-    /// `default_generation_request()`, which offers it exactly as the dialog
-    /// does. A reference to something the document does not hold is refused
-    /// earlier still, with `StaleHandleError`.
+    /// a pair whose subject runs no interrogations, a kept list that is empty,
+    /// and a pair whose students the subject's group sizes cannot split — this
+    /// last one reachable straight from `default_generation_request()`, which
+    /// offers it exactly as the dialog does. A reference to something the
+    /// document does not hold is refused earlier still, with `StaleHandleError`.
     #[pyo3(signature = (request, *, on_log=None))]
     fn generate_group_lists(
         slf: Py<Self>,
@@ -1369,13 +1396,15 @@ impl Document {
         // Copied out of the borrow: the generator runs with the GIL released,
         // and it must not hold the document while another thread could be
         // handed it.
-        let params = {
+        let (params, colloscope) = {
             let doc = slf.borrow(py);
-            doc.data().get_inner_data().params.clone()
+            let inner = doc.data().get_inner_data();
+            (inner.params.clone(), inner.colloscope.clone())
         };
 
-        let plan = collomatique_greedy_groups::build_generation_plan(&params, &request)
-            .map_err(|e| GroupListsGenerationError::new_err(e.to_string()))?;
+        let plan =
+            collomatique_greedy_groups::build_generation_plan(&params, &colloscope, &request)
+                .map_err(|e| GroupListsGenerationError::new_err(e.to_string()))?;
 
         // The coverage labels, which is what the application's naming dialog
         // seeds its rows with — so the lists a script lands unrenamed are

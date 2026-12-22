@@ -9,13 +9,11 @@ config = doc.export_config
 assert isinstance(config, collomatique.ExportConfig)
 assert repr(config) == "<collomatique.ExportConfig>"
 
-# The five flags, sitting beside the sections they gate — the model's memory
+# The three flags, sitting beside the sections they gate — the model's memory
 # of what was chosen before a section was switched off.
 flags = (
     config.colloscope_enabled,
     config.all_groups_enabled,
-    config.automatic_groups_enabled,
-    config.prefilled_groups_enabled,
     config.per_group_list_enabled,
 )
 
@@ -103,9 +101,8 @@ assert str(collomatique.Orientation.LANDSCAPE) == "Paysage"
 assert collomatique.Orientation.PORTRAIT != collomatique.Orientation.LANDSCAPE
 assert collomatique.Orientation.PORTRAIT == collomatique.Orientation.PORTRAIT
 
-# The three per-student-groups sections: one class, three instances, told
-# apart by the kind — and the auto-detected orientation reads as `None`, not
-# as an orientation of its own.
+# The per-student-groups section — and the auto-detected orientation reads as
+# `None`, not as an orientation of its own.
 def reading(section):
     orientation = section.orientation
     return (
@@ -117,23 +114,10 @@ def reading(section):
 
 
 all_groups = config.all_groups_config
-automatic = config.automatic_groups_config
-prefilled = config.prefilled_groups_config
-for section in (all_groups, automatic, prefilled):
-    assert isinstance(section, collomatique.ExportStudentGroupsConfig)
-assert repr(all_groups) == "<collomatique.ExportStudentGroupsConfig all_groups>"
-assert repr(automatic) == "<collomatique.ExportStudentGroupsConfig automatic_groups>"
-assert repr(prefilled) == "<collomatique.ExportStudentGroupsConfig prefilled_groups>"
+assert isinstance(all_groups, collomatique.ExportStudentGroupsConfig)
+assert repr(all_groups) == "<collomatique.ExportStudentGroupsConfig>"
 assert all_groups == config.all_groups_config
-assert automatic == config.automatic_groups_config
-assert prefilled == config.prefilled_groups_config
-assert all_groups != automatic
-assert automatic != prefilled
-student_groups_readings = (
-    reading(all_groups),
-    reading(automatic),
-    reading(prefilled),
-)
+all_groups_reading = reading(all_groups)
 
 # The per-group-list section.
 group_list_config = config.per_group_list_config

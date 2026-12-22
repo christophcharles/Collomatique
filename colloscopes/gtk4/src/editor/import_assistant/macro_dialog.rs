@@ -407,7 +407,6 @@ pub enum MacroDialogInput {
     GroupListMinChanged(u32),
     GroupListMaxChanged(u32),
     GroupListCountChanged(u32),
-    GroupListPrefilledToggled(bool),
     InputChanged(usize, ValueInput),
     Ignore,
 }
@@ -637,7 +636,7 @@ impl MacroDialog {
         )
     }
 
-    fn group_list_params(&self) -> (u32, u32, u32, bool) {
+    fn group_list_params(&self) -> (u32, u32, u32) {
         match &self.kind {
             MacroKind::LookupOrCreate {
                 target:
@@ -645,16 +644,14 @@ impl MacroDialog {
                         students_per_group_min,
                         students_per_group_max,
                         group_count,
-                        prefilled,
                         ..
                     },
             } => (
                 *students_per_group_min,
                 *students_per_group_max,
                 *group_count,
-                *prefilled,
             ),
-            _ => (2, 3, 16, false),
+            _ => (2, 3, 16),
         }
     }
 
@@ -1157,7 +1154,7 @@ impl SimpleComponent for MacroDialog {
                                     },
                                 },
 
-                                // GroupList: min, max, group_count, prefilled
+                                // GroupList: min, max, group_count
                                 gtk::Box {
                                     set_orientation: gtk::Orientation::Vertical,
                                     set_spacing: 8,
@@ -1246,24 +1243,6 @@ impl SimpleComponent for MacroDialog {
                                                     ),
                                                 );
                                             } @gl_count_changed,
-                                        },
-
-                                        #[name(gl_prefilled_check)]
-                                        gtk::CheckButton {
-                                            set_label: Some("Pré-remplie"),
-                                            #[track(
-                                                model.group_list_params().3
-                                                    != gl_prefilled_check.is_active()
-                                            )]
-                                            #[block_signal(gl_prefilled_toggled)]
-                                            set_active: model.group_list_params().3,
-                                            connect_toggled[sender] => move |cb| {
-                                                sender.input(
-                                                    MacroDialogInput::GroupListPrefilledToggled(
-                                                        cb.is_active(),
-                                                    ),
-                                                );
-                                            } @gl_prefilled_toggled,
                                         },
                                     },
                                 },
@@ -1621,14 +1600,6 @@ impl SimpleComponent for MacroDialog {
                     *group_count = n;
                 }
             }
-            MacroDialogInput::GroupListPrefilledToggled(val) => {
-                if let MacroKind::LookupOrCreate {
-                    target: LookupOrCreateTarget::GroupList { prefilled, .. },
-                } = &mut self.kind
-                {
-                    *prefilled = val;
-                }
-            }
             // Deliberately does NOT push `Update` back into `InputPickerRow` so
             // we avoid update bounce loops while keeping the type badge and
             // validation live.
@@ -1815,7 +1786,6 @@ mod tests {
                 students_per_group_min: 0,
                 students_per_group_max: 3,
                 group_count: 16,
-                prefilled: false,
             },
         };
         assert!(accept_disabled_reason_for("gl", &gl_min_zero, &[], &var_types).is_some());
@@ -1827,7 +1797,6 @@ mod tests {
                 students_per_group_min: 4,
                 students_per_group_max: 3,
                 group_count: 16,
-                prefilled: false,
             },
         };
         assert!(accept_disabled_reason_for("gl", &gl_min_gt_max, &[], &var_types).is_some());
@@ -1839,7 +1808,6 @@ mod tests {
                 students_per_group_min: 2,
                 students_per_group_max: 3,
                 group_count: 16,
-                prefilled: false,
             },
         };
         assert!(accept_disabled_reason_for("gl", &gl_valid, &[], &var_types).is_none());

@@ -17,8 +17,6 @@ assert issubclass(collomatique.ExportError, collomatique.Error)
 with doc.transaction("Cut the export down"):
     doc.export_config.set_colloscope_enabled(True)
     doc.export_config.set_all_groups_enabled(False)
-    doc.export_config.set_automatic_groups_enabled(False)
-    doc.export_config.set_prefilled_groups_enabled(False)
     doc.export_config.set_per_group_list_enabled(False)
 
 doc.export_xlsx(own_target)

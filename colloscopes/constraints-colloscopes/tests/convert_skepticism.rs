@@ -6,6 +6,7 @@
 //! there. A colloscope built outside — the Python `model.blame` — is another matter,
 //! and the conversion is the place that knows enough to judge it.
 
+use collomatique_constraints_colloscopes::Var;
 use collomatique_constraints_colloscopes::convert::{ConvertError, build_complete_config};
 use collomatique_constraints_colloscopes::tools;
 use collomatique_state_colloscopes::colloscope_params::Parameters;
@@ -55,7 +56,46 @@ fn an_intact_colloscope_converts() {
     let (inner, _caveats) = deserialize_data(FIXTURE).expect("fixture should decode");
     let colloscope = intact_colloscope(&inner.params);
 
-    assert!(build_complete_config(&inner.params, &colloscope).is_ok());
+    assert!(build_complete_config(&inner.params, &colloscope, &BTreeSet::new()).is_ok());
+}
+
+#[test]
+fn a_fixed_group_list_emits_no_student_in_group_vars_and_still_validates_bounds() {
+    let (inner, _caveats) = deserialize_data(FIXTURE).expect("fixture should decode");
+    let (_slot_id, _week_id, group_list_id) = a_real_cell(&inner.params);
+    let fixed = BTreeSet::from([group_list_id]);
+
+    let colloscope = intact_colloscope(&inner.params);
+    let config = build_complete_config(&inner.params, &colloscope, &fixed)
+        .expect("intact colloscope converts when group list is fixed");
+    assert!(
+        !config.get_values().keys().any(
+            |v| matches!(v, Var::StudentInGroup { group_list, .. } if *group_list == group_list_id)
+        ),
+        "fixed group list must not emit StudentInGroup variables"
+    );
+
+    // Out-of-range group number must still be rejected even when the list is fixed.
+    let mut bad_group = intact_colloscope(&inner.params);
+    bad_group.set_group_list(
+        group_list_id,
+        BTreeMap::from([(a_student(&inner.params), 9999)]),
+    );
+    assert_eq!(
+        build_complete_config(&inner.params, &bad_group, &fixed).err(),
+        Some(ConvertError::ColloscopeNotCompatibleWithParams)
+    );
+
+    // Unknown student must still be rejected even when the list is fixed.
+    let mut bad_student = intact_colloscope(&inner.params);
+    bad_student.set_group_list(
+        group_list_id,
+        BTreeMap::from([(unsafe { StudentId::new(u64::MAX) }, 0)]),
+    );
+    assert_eq!(
+        build_complete_config(&inner.params, &bad_student, &fixed).err(),
+        Some(ConvertError::ColloscopeNotCompatibleWithParams)
+    );
 }
 
 #[test]
@@ -72,7 +112,7 @@ fn an_out_of_range_group_number_is_refused() {
     );
 
     assert_eq!(
-        build_complete_config(&inner.params, &colloscope).err(),
+        build_complete_config(&inner.params, &colloscope, &BTreeSet::new()).err(),
         Some(ConvertError::ColloscopeNotCompatibleWithParams)
     );
 }
@@ -92,7 +132,7 @@ fn an_unknown_week_is_refused() {
     );
 
     assert_eq!(
-        build_complete_config(&inner.params, &colloscope).err(),
+        build_complete_config(&inner.params, &colloscope, &BTreeSet::new()).err(),
         Some(ConvertError::ColloscopeNotCompatibleWithParams)
     );
 }

@@ -577,9 +577,7 @@ mod tests {
     use collomatique_state_colloscopes::display_config::{
         Color as StateColor, TextOrientation as StateTextOrientation,
     };
-    use collomatique_state_colloscopes::group_lists::{
-        GroupList, GroupListFilling, GroupListParameters, PrefilledGroup,
-    };
+    use collomatique_state_colloscopes::group_lists::{GroupList, GroupListParameters};
     use collomatique_state_colloscopes::ids::{
         NewId, PeriodId, SlotId, StudentId, SubjectId, WeekId,
     };
@@ -591,7 +589,7 @@ mod tests {
     };
     use collomatique_time::WeekStart;
     use non_empty_string::NonEmptyString;
-    use std::collections::BTreeSet;
+    use std::collections::{BTreeMap, BTreeSet};
 
     fn unwrap_period(id: Option<NewId>) -> PeriodId {
         match id {
@@ -647,8 +645,6 @@ mod tests {
         let mut ec = inner.export_config.clone();
         ec.colloscope_enabled = true;
         ec.all_groups_enabled = false;
-        ec.automatic_groups_enabled = false;
-        ec.prefilled_groups_enabled = false;
         ec.per_group_list_enabled = false;
         crate::Config::from((&inner.display_config, &ec))
     }
@@ -1021,22 +1017,18 @@ mod tests {
         );
         let gl1 = unwrap_group_list(apply(
             &mut data,
-            Op::GroupList(GroupListOp::Add(
-                GroupList::new(
-                    GroupListParameters {
-                        name: "G1".into(),
-                        group_names: vec![None],
-                        ..Default::default()
-                    },
-                    GroupListFilling::Prefilled {
-                        groups: vec![PrefilledGroup {
-                            students: BTreeSet::from([st1]),
-                        }],
-                    },
-                )
-                .unwrap(),
-            )),
+            Op::GroupList(GroupListOp::Add(GroupList::from_params(
+                GroupListParameters {
+                    name: "G1".into(),
+                    group_names: vec![None],
+                    ..Default::default()
+                },
+            ))),
         ));
+        apply(
+            &mut data,
+            Op::Colloscope(ColloscopeOp::SetGroupList(gl1, BTreeMap::from([(st1, 0)]))),
+        );
         apply(
             &mut data,
             Op::GroupList(GroupListOp::AssignToSubject(p1, s1, Some(gl1))),

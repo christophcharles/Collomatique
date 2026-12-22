@@ -39,8 +39,6 @@ COORDS = {
     collomatique.WeekColorOverride: ("week",),
     collomatique.SlotOrientationOverride: ("slot",),
     collomatique.WeekPatternExcludedWeek: ("week_pattern",),
-    collomatique.GroupListPrefilledStudent: ("group_list",),
-    collomatique.GroupListExcludedStudent: ("group_list",),
     collomatique.ColloscopeInterrogation: ("slot", "week"),
     collomatique.ColloscopeGroupListRow: ("group_list",),
 }

@@ -21,10 +21,10 @@ mod tests;
 use crate::specs::GenerationPlan;
 use collomatique_state_colloscopes::group_lists::GroupList;
 use collomatique_state_colloscopes::{PeriodId, StudentId, SubjectId};
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::time::Instant;
 
-/// Builds one prefilled `GroupList` per spec of the plan, in plan order,
+/// Builds one `GroupList` (with its placements) per spec of the plan, in plan order,
 /// paired with the (period, subject) pairs it must be associated to — exactly
 /// the payload of `GroupListsUpdateOp::AddGeneratedGroupLists`.
 ///
@@ -33,10 +33,15 @@ use std::time::Instant;
 /// unconditionally. `group_names` come out all `None`.
 ///
 /// Panics if `names.len()` is not `plan.specs.len()`.
+#[allow(clippy::type_complexity)]
 pub fn greedy_group_lists(
     plan: &GenerationPlan,
     names: &[String],
-) -> Vec<(GroupList, BTreeSet<(PeriodId, SubjectId)>)> {
+) -> Vec<(
+    GroupList,
+    BTreeMap<StudentId, u32>,
+    BTreeSet<(PeriodId, SubjectId)>,
+)> {
     greedy_group_lists_with_log(plan, names, &mut |_: &str| {})
 }
 
@@ -47,11 +52,16 @@ pub fn greedy_group_lists(
 /// as whole groups, and what the joint placement then had left to decide. The
 /// pass reports coarse progress, at most ten lines whatever the class size,
 /// since it is the only part whose cost grows with the student count.
+#[allow(clippy::type_complexity)]
 pub fn greedy_group_lists_with_log(
     plan: &GenerationPlan,
     names: &[String],
     log: &mut (dyn FnMut(&str) + Send),
-) -> Vec<(GroupList, BTreeSet<(PeriodId, SubjectId)>)> {
+) -> Vec<(
+    GroupList,
+    BTreeMap<StudentId, u32>,
+    BTreeSet<(PeriodId, SubjectId)>,
+)> {
     assert_eq!(
         names.len(),
         plan.specs.len(),

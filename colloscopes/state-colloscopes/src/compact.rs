@@ -112,9 +112,7 @@ mod tests {
     use crate::balancing::{Balancing, BalancingOptions};
     use crate::colloscope_params::Parameters;
     use crate::display_config::TextOrientation;
-    use crate::group_lists::{
-        GroupList, GroupListFilling, GroupListParameters, GroupLists, PrefilledGroup,
-    };
+    use crate::group_lists::{GroupList, GroupListParameters, GroupLists};
     use crate::ids::{
         GroupListId, IncompatId, PairingRuleId, PeriodId, SlotId, SlotPairingRuleId, StudentId,
         SubjectId, TeacherId, WeekId, WeekPatternId,
@@ -371,44 +369,25 @@ mod tests {
             group_list_map: [
                 (
                     group_list_a,
-                    GroupList::new(
-                        GroupListParameters {
-                            name: "Groupes A".into(),
-                            students_per_group: NonEmptyRangeInclusive::new(
-                                NonZeroU32::new(1).unwrap()..=NonZeroU32::new(3).unwrap(),
-                            )
-                            .expect("statically non-empty"),
-                            group_names: vec![None, None],
-                        },
-                        GroupListFilling::Automatic {
-                            excluded_students: BTreeSet::from([student_c]),
-                        },
-                    )
-                    .expect("an automatic filling is always consistent"),
+                    GroupList::from_params(GroupListParameters {
+                        name: "Groupes A".into(),
+                        students_per_group: NonEmptyRangeInclusive::new(
+                            NonZeroU32::new(1).unwrap()..=NonZeroU32::new(3).unwrap(),
+                        )
+                        .expect("statically non-empty"),
+                        group_names: vec![None, None],
+                    }),
                 ),
                 (
                     group_list_b,
-                    GroupList::new(
-                        GroupListParameters {
-                            name: "Groupes B".into(),
-                            students_per_group: NonEmptyRangeInclusive::new(
-                                NonZeroU32::new(1).unwrap()..=NonZeroU32::new(3).unwrap(),
-                            )
-                            .expect("statically non-empty"),
-                            group_names: vec![None, None],
-                        },
-                        GroupListFilling::Prefilled {
-                            groups: vec![
-                                PrefilledGroup {
-                                    students: BTreeSet::from([student_a]),
-                                },
-                                PrefilledGroup {
-                                    students: BTreeSet::from([student_b]),
-                                },
-                            ],
-                        },
-                    )
-                    .expect("two groups for two names, no student twice"),
+                    GroupList::from_params(GroupListParameters {
+                        name: "Groupes B".into(),
+                        students_per_group: NonEmptyRangeInclusive::new(
+                            NonZeroU32::new(1).unwrap()..=NonZeroU32::new(3).unwrap(),
+                        )
+                        .expect("statically non-empty"),
+                        group_names: vec![None, None],
+                    }),
                 ),
             ]
             .into_iter()
@@ -488,6 +467,10 @@ mod tests {
         colloscope.set_interrogation(slot_b, week_a, BTreeSet::from([0]));
         colloscope.set_group_list(
             group_list_a,
+            BTreeMap::from([(student_a, 0), (student_b, 1)]),
+        );
+        colloscope.set_group_list(
+            group_list_b,
             BTreeMap::from([(student_a, 0), (student_b, 1)]),
         );
 
