@@ -1567,6 +1567,16 @@ impl PerGroupListCanvas {
             &graphene::Rect::new(0.0, 0.0, layout.groups_card.width as f32, h as f32),
         );
 
+        let kind_accent = if model.is_prefilled {
+            pal.prefilled_accent
+        } else {
+            pal.accent
+        };
+        snapshot.append_color(
+            &kind_accent.to_rgba(0.85),
+            &graphene::Rect::new(0.0, 0.0, layout.groups_card.width as f32, 3.0),
+        );
+
         self.draw_text(
             snapshot,
             "Groupe",

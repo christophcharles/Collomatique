@@ -617,6 +617,7 @@ mod tests {
             palette: pal.clone(),
             group_list_id: Some(unsafe { GroupListId::new(1) }),
             list_name: "Allemand".into(),
+            is_prefilled: false,
             expected_min: 2,
             expected_max: 3,
             groups: vec![

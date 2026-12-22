@@ -6,7 +6,9 @@ use collomatique_state_colloscopes::display_config::DisplayConfig;
 use collomatique_state_colloscopes::{GroupListId, StudentId};
 
 use super::super::colloscope_display::Rgb;
-use super::overview_model::{OverviewPalette, format_group_full_label, format_group_short_label};
+use super::overview_model::{
+    OverviewPalette, format_group_full_label, format_group_short_label, group_list_placements,
+};
 
 /// One student displayed either inside a group or in the floating "Sans groupe" vessel.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -51,6 +53,7 @@ pub(crate) struct PerListModel {
     pub palette: OverviewPalette,
     pub group_list_id: Option<GroupListId>,
     pub list_name: String,
+    pub is_prefilled: bool,
     pub expected_min: u32,
     pub expected_max: u32,
     pub groups: Vec<GroupBlock>,
@@ -73,13 +76,11 @@ impl PerListModel {
         group_list_id: GroupListId,
     ) -> Option<Self> {
         let group_list = params.group_lists.group_list_map.get(&group_list_id)?;
-        if group_list.is_prefilled() {
-            return None;
-        }
+        let is_prefilled = group_list.is_prefilled();
 
         let palette = OverviewPalette::from_display_config(display_config);
         let excluded = group_list.filling().excluded_students();
-        let placements = colloscope.group_list(group_list_id);
+        let placements = group_list_placements(params, colloscope, group_list_id);
         let group_names = &group_list.params().group_names;
         let expected_min = group_list.params().students_per_group.start().get();
         let expected_max = group_list.params().students_per_group.end().get();
@@ -105,11 +106,11 @@ impl PerListModel {
         let mut excluded_names = Vec::new();
 
         for entry in all_students {
-            if excluded.contains(&entry.student_id) {
+            if !is_prefilled && excluded.contains(&entry.student_id) {
                 excluded_names.push(entry.full_name);
                 continue;
             }
-            if let Some(&group_idx) = placements.and_then(|m| m.get(&entry.student_id)) {
+            if let Some(&group_idx) = placements.get(&entry.student_id) {
                 if (group_idx as usize) < group_names.len() {
                     by_group.entry(group_idx).or_default().push(entry);
                 } else {
@@ -155,6 +156,7 @@ impl PerListModel {
             palette,
             group_list_id: Some(group_list_id),
             list_name: group_list.params().name.clone(),
+            is_prefilled,
             expected_min,
             expected_max,
             groups,
@@ -298,8 +300,59 @@ mod tests {
         assert!(model.groups[1].students.is_empty());
 
         // Unassigned & excluded
+        assert!(!model.is_prefilled);
         assert_eq!(model.unassigned.len(), 1);
         assert_eq!(model.unassigned[0].student_id, st_beta);
         assert_eq!(model.excluded_names, vec!["David Gamma"]);
+    }
+
+    #[test]
+    fn builds_prefilled_list_with_unplaced_students_in_vessel() {
+        use collomatique_state_colloscopes::group_lists::PrefilledGroup;
+
+        let mut data = Data::new();
+        let st_alpha = add_student(&mut data, "Alpha", "Bob");
+        let st_beta = add_student(&mut data, "Beta", "Claire");
+
+        let gl = GroupList::new(
+            GroupListParameters {
+                name: "Maths".into(),
+                group_names: vec![None, None],
+                ..Default::default()
+            },
+            GroupListFilling::Prefilled {
+                groups: vec![
+                    PrefilledGroup {
+                        students: BTreeSet::from([st_alpha]),
+                    },
+                    PrefilledGroup {
+                        students: BTreeSet::new(),
+                    },
+                ],
+            },
+        )
+        .unwrap();
+        let gl_id = match apply(&mut data, Op::GroupList(GroupListOp::Add(gl))) {
+            Some(NewId::GroupListId(id)) => id,
+            other => panic!("expected GroupListId, got {other:?}"),
+        };
+
+        let inner = data.get_inner_data();
+        let model = PerListModel::from_document(
+            &inner.params,
+            &inner.colloscope,
+            &inner.display_config,
+            gl_id,
+        )
+        .unwrap();
+
+        assert!(model.is_prefilled);
+        assert_eq!(model.groups.len(), 2);
+        assert_eq!(model.groups[0].students.len(), 1);
+        assert_eq!(model.groups[0].students[0].student_id, st_alpha);
+        assert!(model.groups[1].students.is_empty());
+        assert_eq!(model.unassigned.len(), 1);
+        assert_eq!(model.unassigned[0].student_id, st_beta);
+        assert!(model.excluded_names.is_empty());
     }
 }

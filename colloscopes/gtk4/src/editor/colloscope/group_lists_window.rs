@@ -1,5 +1,3 @@
-use std::collections::BTreeMap;
-
 use gtk::prelude::{
     AdjustmentExt, BoxExt, ButtonExt, GtkWindowExt, ObjectExt, OrientableExt, ToggleButtonExt,
     WidgetExt,
@@ -11,10 +9,10 @@ use relm4::{
 };
 use relm4::{adw, gtk};
 
+use collomatique_state_colloscopes::GroupListId;
 use collomatique_state_colloscopes::colloscope_params::Parameters;
 use collomatique_state_colloscopes::colloscopes::Colloscope;
 use collomatique_state_colloscopes::display_config::DisplayConfig;
-use collomatique_state_colloscopes::{GroupListId, StudentId};
 
 mod group_members_popover;
 mod overview_canvas;
@@ -26,6 +24,8 @@ mod per_list_display;
 mod per_list_layout;
 mod per_list_model;
 mod student_group_popover;
+
+pub use overview_model::GroupListEdit;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ActiveTab {
@@ -43,7 +43,8 @@ pub struct Dialog {
     display_config: DisplayConfig,
     overview_display: Controller<overview_display::Display>,
     per_list_display: Controller<per_list_display::Display>,
-    tab_buttons: FactoryVecDeque<ListTabButton>,
+    auto_tab_buttons: FactoryVecDeque<ListTabButton>,
+    prefilled_tab_buttons: FactoryVecDeque<ListTabButton>,
 }
 
 #[derive(Debug)]
@@ -53,13 +54,13 @@ pub enum DialogInput {
     Update(Parameters, Colloscope, DisplayConfig),
     ToggleFreezeHeaders(bool),
     SelectTab(ActiveTab),
-    UpdateGroupList(GroupListId, BTreeMap<StudentId, u32>),
+    UpdateGroupList(GroupListEdit),
     EraseGroupListsClicked,
 }
 
 #[derive(Debug)]
 pub enum DialogOutput {
-    UpdateGroupList(GroupListId, BTreeMap<StudentId, u32>),
+    UpdateGroupList(GroupListEdit),
     EraseGroupLists,
     /// The dialog just closed: whoever owns the window underneath should bring
     /// it back to the front, because Windows will not do it on its own.
@@ -67,6 +68,10 @@ pub enum DialogOutput {
 }
 
 impl Dialog {
+    fn has_group_lists(&self) -> bool {
+        !self.params.group_lists.group_list_map.is_empty()
+    }
+
     fn has_auto_group_lists(&self) -> bool {
         self.params
             .group_lists
@@ -75,12 +80,16 @@ impl Dialog {
             .any(|(_id, group_list)| !group_list.is_prefilled())
     }
 
-    fn is_valid_auto_list(&self, id: GroupListId) -> bool {
+    fn has_prefilled_group_lists(&self) -> bool {
         self.params
             .group_lists
             .group_list_map
-            .get(&id)
-            .is_some_and(|gl| !gl.is_prefilled())
+            .iter()
+            .any(|(_id, group_list)| group_list.is_prefilled())
+    }
+
+    fn is_valid_group_list(&self, id: GroupListId) -> bool {
+        self.params.group_lists.group_list_map.contains(&id)
     }
 
     fn has_students(&self) -> bool {
@@ -89,13 +98,26 @@ impl Dialog {
 
     fn show_freeze_button(&self) -> bool {
         match self.active_tab {
-            ActiveTab::Overview => self.has_auto_group_lists() && self.has_students(),
+            ActiveTab::Overview => self.has_group_lists() && self.has_students(),
             ActiveTab::GroupList(id) => self
                 .params
                 .group_lists
                 .group_list_map
                 .get(&id)
                 .is_some_and(|gl| !gl.params().group_names.is_empty()),
+        }
+    }
+
+    fn window_subtitle(&self) -> String {
+        match self.active_tab {
+            ActiveTab::Overview => String::new(),
+            ActiveTab::GroupList(id) => match self.params.group_lists.group_list_map.get(&id) {
+                Some(gl) if gl.is_prefilled() => {
+                    format!("{} · Liste préremplie", gl.params().name)
+                }
+                Some(gl) => format!("{} · Liste automatique", gl.params().name),
+                None => String::new(),
+            },
         }
     }
 
@@ -116,13 +138,25 @@ impl Dialog {
 
     fn rebuild_tab_buttons(&mut self) {
         let total_students = self.params.students.student_map.len();
-        let mut lists: Vec<_> = self
-            .params
-            .group_lists
-            .group_list_map
-            .iter()
-            .filter(|(_id, gl)| !gl.is_prefilled())
-            .map(|(id, gl)| {
+        let mut auto_lists = Vec::new();
+        let mut prefilled_lists = Vec::new();
+
+        for (id, gl) in self.params.group_lists.group_list_map.iter() {
+            if gl.is_prefilled() {
+                let assigned = gl.filling().iter_students().count();
+                let status = match assigned {
+                    0 => "Aucun élève".to_string(),
+                    1 => "1 élève".to_string(),
+                    n => format!("{n} élèves"),
+                };
+                prefilled_lists.push(ListTabData {
+                    group_list_id: id,
+                    name: gl.params().name.clone(),
+                    is_prefilled: true,
+                    tooltip: format!("{} · Liste préremplie · {}", gl.params().name, status),
+                    active: self.active_tab == ActiveTab::GroupList(id),
+                });
+            } else {
                 let excluded = gl.filling().excluded_students().len();
                 let assigned = self.colloscope.group_list(id).map_or(0, |m| m.len());
                 let unassigned = total_students
@@ -133,19 +167,27 @@ impl Dialog {
                     1 => "1 sans groupe".to_string(),
                     n => format!("{n} sans groupe"),
                 };
-                ListTabData {
+                auto_lists.push(ListTabData {
                     group_list_id: id,
                     name: gl.params().name.clone(),
-                    tooltip: format!("{} · {}", gl.params().name, status),
+                    is_prefilled: false,
+                    tooltip: format!("{} · Liste automatique · {}", gl.params().name, status),
                     active: self.active_tab == ActiveTab::GroupList(id),
-                }
-            })
-            .collect();
-        lists.sort_by(|a, b| (&a.name, a.group_list_id).cmp(&(&b.name, b.group_list_id)));
+                });
+            }
+        }
+
+        auto_lists.sort_by(|a, b| (&a.name, a.group_list_id).cmp(&(&b.name, b.group_list_id)));
+        prefilled_lists.sort_by(|a, b| (&a.name, a.group_list_id).cmp(&(&b.name, b.group_list_id)));
 
         crate::tools::factories::update_vec_deque(
-            &mut self.tab_buttons,
-            lists.into_iter(),
+            &mut self.auto_tab_buttons,
+            auto_lists.into_iter(),
+            ListTabInput::UpdateData,
+        );
+        crate::tools::factories::update_vec_deque(
+            &mut self.prefilled_tab_buttons,
+            prefilled_lists.into_iter(),
             ListTabInput::UpdateData,
         );
     }
@@ -186,7 +228,7 @@ impl SimpleComponent for Dialog {
             set_resizable: true,
             #[watch]
             set_visible: !model.hidden,
-            set_title: Some("Groupes à répartir"),
+            set_title: Some("Groupes de colle"),
             set_default_size: (760, 580),
             set_size_request: (440, 340),
             connect_close_request[sender] => move |_| {
@@ -200,7 +242,9 @@ impl SimpleComponent for Dialog {
                     set_show_end_title_buttons: false,
                     #[wrap(Some)]
                     set_title_widget = &adw::WindowTitle {
-                        set_title: "Groupes à répartir",
+                        set_title: "Groupes de colle",
+                        #[watch]
+                        set_subtitle: &model.window_subtitle(),
                     },
                     pack_start = &gtk::Button {
                         #[watch]
@@ -273,13 +317,13 @@ impl SimpleComponent for Dialog {
                     set_orientation: gtk::Orientation::Horizontal,
                     set_spacing: 6,
                     #[watch]
-                    set_visible: model.has_auto_group_lists(),
+                    set_visible: model.has_group_lists(),
 
                     #[name(overview_tab_btn)]
                     gtk::ToggleButton {
                         add_css_class: "flat",
                         set_label: "Vue générale",
-                        set_tooltip_text: Some("Tableau de toutes les listes de groupes automatiques"),
+                        set_tooltip_text: Some("Tableau de toutes les listes de groupes"),
                         #[track(overview_tab_btn.is_active() != (model.active_tab == ActiveTab::Overview))]
                         #[block_signal(overview_toggled)]
                         set_active: model.active_tab == ActiveTab::Overview,
@@ -303,10 +347,31 @@ impl SimpleComponent for Dialog {
                         set_propagate_natural_height: true,
                         set_policy: (gtk::PolicyType::Automatic, gtk::PolicyType::Never),
 
-                        #[local_ref]
-                        tab_buttons_box -> gtk::Box {
+                        gtk::Box {
                             set_orientation: gtk::Orientation::Horizontal,
-                            set_spacing: 4,
+                            set_spacing: 6,
+
+                            #[local_ref]
+                            auto_tab_buttons_box -> gtk::Box {
+                                set_orientation: gtk::Orientation::Horizontal,
+                                set_spacing: 4,
+                                #[watch]
+                                set_visible: model.has_auto_group_lists(),
+                            },
+
+                            gtk::Separator {
+                                set_orientation: gtk::Orientation::Vertical,
+                                #[watch]
+                                set_visible: model.has_auto_group_lists() && model.has_prefilled_group_lists(),
+                            },
+
+                            #[local_ref]
+                            prefilled_tab_buttons_box -> gtk::Box {
+                                set_orientation: gtk::Orientation::Horizontal,
+                                set_spacing: 4,
+                                #[watch]
+                                set_visible: model.has_prefilled_group_lists(),
+                            },
                         },
                     },
                 },
@@ -323,8 +388,8 @@ impl SimpleComponent for Dialog {
             overview_display::Display::builder()
                 .launch(())
                 .forward(sender.input_sender(), |msg| match msg {
-                    overview_display::DisplayOutput::UpdateGroupList(id, groups) => {
-                        DialogInput::UpdateGroupList(id, groups)
+                    overview_display::DisplayOutput::UpdateGroupList(edit) => {
+                        DialogInput::UpdateGroupList(edit)
                     }
                 });
 
@@ -332,12 +397,18 @@ impl SimpleComponent for Dialog {
             per_list_display::Display::builder()
                 .launch(())
                 .forward(sender.input_sender(), |msg| match msg {
-                    per_list_display::DisplayOutput::UpdateGroupList(id, groups) => {
-                        DialogInput::UpdateGroupList(id, groups)
+                    per_list_display::DisplayOutput::UpdateGroupList(edit) => {
+                        DialogInput::UpdateGroupList(edit)
                     }
                 });
 
-        let tab_buttons = FactoryVecDeque::builder()
+        let auto_tab_buttons = FactoryVecDeque::builder()
+            .launch(gtk::Box::default())
+            .forward(sender.input_sender(), |msg| match msg {
+                ListTabOutput::Selected(id) => DialogInput::SelectTab(ActiveTab::GroupList(id)),
+            });
+
+        let prefilled_tab_buttons = FactoryVecDeque::builder()
             .launch(gtk::Box::default())
             .forward(sender.input_sender(), |msg| match msg {
                 ListTabOutput::Selected(id) => DialogInput::SelectTab(ActiveTab::GroupList(id)),
@@ -353,12 +424,14 @@ impl SimpleComponent for Dialog {
             display_config: DisplayConfig::default(),
             overview_display,
             per_list_display,
-            tab_buttons,
+            auto_tab_buttons,
+            prefilled_tab_buttons,
         };
 
         let overview_display_box = model.overview_display.widget();
         let per_list_display_box = model.per_list_display.widget();
-        let tab_buttons_box = model.tab_buttons.widget();
+        let auto_tab_buttons_box = model.auto_tab_buttons.widget();
+        let prefilled_tab_buttons_box = model.prefilled_tab_buttons.widget();
         let widgets = view_output!();
 
         // Allow plain vertical wheel scrolling over the bottom tab strip to scroll horizontally.
@@ -389,10 +462,8 @@ impl SimpleComponent for Dialog {
         self.move_front = false;
         match msg {
             DialogInput::Show => {
-                if self.has_auto_group_lists() {
-                    self.hidden = false;
-                    self.move_front = true;
-                }
+                self.hidden = false;
+                self.move_front = true;
             }
             DialogInput::Close => {
                 if !self.hidden {
@@ -407,7 +478,7 @@ impl SimpleComponent for Dialog {
                 self.display_config = display_config;
 
                 if let ActiveTab::GroupList(id) = self.active_tab
-                    && !self.is_valid_auto_list(id)
+                    && !self.is_valid_group_list(id)
                 {
                     self.active_tab = ActiveTab::Overview;
                 }
@@ -422,12 +493,6 @@ impl SimpleComponent for Dialog {
                     ))
                     .unwrap();
                 self.push_per_list_update();
-
-                if !self.has_auto_group_lists() && !self.hidden {
-                    self.dismiss_all_popovers();
-                    self.hidden = true;
-                    sender.output(DialogOutput::PresentParent).unwrap();
-                }
             }
             DialogInput::ToggleFreezeHeaders(frozen) => {
                 self.freeze_headers = frozen;
@@ -449,13 +514,8 @@ impl SimpleComponent for Dialog {
                 self.rebuild_tab_buttons();
                 self.push_per_list_update();
             }
-            DialogInput::UpdateGroupList(group_list_id, groups_for_students) => {
-                sender
-                    .output(DialogOutput::UpdateGroupList(
-                        group_list_id,
-                        groups_for_students,
-                    ))
-                    .unwrap();
+            DialogInput::UpdateGroupList(edit) => {
+                sender.output(DialogOutput::UpdateGroupList(edit)).unwrap();
             }
             DialogInput::EraseGroupListsClicked => {
                 self.dismiss_all_popovers();
@@ -475,6 +535,7 @@ impl SimpleComponent for Dialog {
 struct ListTabData {
     group_list_id: GroupListId,
     name: String,
+    is_prefilled: bool,
     tooltip: String,
     active: bool,
 }
@@ -508,8 +569,6 @@ impl FactoryComponent for ListTabButton {
         tab_btn = gtk::ToggleButton {
             add_css_class: "flat",
             #[watch]
-            set_label: &self.data.name,
-            #[watch]
             set_tooltip_text: Some(&self.data.tooltip),
             #[track(tab_btn.is_active() != self.data.active)]
             #[block_signal(toggled_handler)]
@@ -517,6 +576,29 @@ impl FactoryComponent for ListTabButton {
             connect_toggled[sender] => move |btn| {
                 sender.input(ListTabInput::Toggled(btn.is_active()));
             } @ toggled_handler,
+
+            gtk::Box {
+                set_orientation: gtk::Orientation::Horizontal,
+                set_spacing: 6,
+                set_valign: gtk::Align::Center,
+
+                gtk::Image {
+                    set_pixel_size: 14,
+                    add_css_class: "dimmed",
+                    #[watch]
+                    set_icon_name: Some(if self.data.is_prefilled {
+                        "document-edit-symbolic"
+                    } else {
+                        "system-run-symbolic"
+                    }),
+                },
+
+                gtk::Label {
+                    set_use_markup: false,
+                    #[watch]
+                    set_label: &self.data.name,
+                },
+            },
         }
     }
 

@@ -5,9 +5,12 @@ use collomatique_state_colloscopes::GroupListId;
 
 use super::overview_model::OverviewModel;
 
-pub(crate) const HEADER_NAME_HEIGHT: f64 = 24.0;
-pub(crate) const HEADER_STATUS_HEIGHT: f64 = 18.0;
-pub(crate) const HEADER_HEIGHT: f64 = HEADER_NAME_HEIGHT + HEADER_STATUS_HEIGHT + 6.0;
+pub(crate) const HEADER_TOP_STRIPE_H: f64 = 3.0;
+pub(crate) const HEADER_NAME_HEIGHT: f64 = 22.0;
+pub(crate) const HEADER_KIND_HEIGHT: f64 = 15.0;
+pub(crate) const HEADER_STATUS_HEIGHT: f64 = 16.0;
+pub(crate) const HEADER_HEIGHT: f64 =
+    HEADER_TOP_STRIPE_H + HEADER_NAME_HEIGHT + HEADER_KIND_HEIGHT + HEADER_STATUS_HEIGHT + 6.0;
 pub(crate) const ROW_HEIGHT: f64 = 32.0;
 
 pub(crate) const MIN_SURNAME_COL_W: f64 = 100.0;
@@ -446,6 +449,8 @@ mod tests {
             .map(|c| OverviewColumn {
                 group_list_id: unsafe { GroupListId::new((c + 1) as u64) },
                 name: format!("Liste {c}"),
+                is_prefilled: false,
+                kind_label: "Automatique",
                 status_label: "Complet".into(),
                 unassigned_count: 0,
                 group_count: 3,
@@ -475,6 +480,7 @@ mod tests {
         OverviewModel {
             palette,
             columns,
+            first_prefilled_col: None,
             rows,
         }
     }

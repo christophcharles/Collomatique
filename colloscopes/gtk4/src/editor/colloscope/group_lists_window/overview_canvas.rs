@@ -15,9 +15,9 @@ use collomatique_state_colloscopes::{GroupListId, StudentId};
 
 use super::super::colloscope_display::Rgb;
 use super::overview_layout::{
-    CELL_H_PADDING, HEADER_NAME_HEIGHT, HEADER_STATUS_HEIGHT, HitTarget, OverviewLayout,
-    OverviewWidthHints, OverviewWidthOverrides, ROW_HEIGHT, Rect, ResizeHandle, USER_MAX_COL_W,
-    USER_MIN_COL_W,
+    CELL_H_PADDING, HEADER_KIND_HEIGHT, HEADER_NAME_HEIGHT, HEADER_STATUS_HEIGHT,
+    HEADER_TOP_STRIPE_H, HitTarget, OverviewLayout, OverviewWidthHints, OverviewWidthOverrides,
+    ROW_HEIGHT, Rect, ResizeHandle, USER_MAX_COL_W, USER_MIN_COL_W,
 };
 use super::overview_model::{OverviewCellState, OverviewModel};
 
@@ -446,6 +446,7 @@ impl GroupsOverviewCanvas {
         let mut col_content_w = Vec::with_capacity(model.columns.len());
         for col in &model.columns {
             let mut max_w = self.measure_text_width(&col.name, &fonts.bold);
+            max_w = max_w.max(self.measure_text_width(col.kind_label, &fonts.small));
             max_w = max_w.max(self.measure_text_width(&col.status_label, &fonts.small));
             for label in &col.group_short_labels {
                 max_w = max_w.max(self.measure_text_width(label, &fonts.bold));
@@ -1143,11 +1144,22 @@ impl GroupsOverviewCanvas {
             let cx = layout.col_x[col_idx];
             let cw = layout.col_widths[col_idx];
             if col_idx > 0 {
-                let (r, g, b) = pal.border_light.to_cairo();
-                cr.set_source_rgb(r, g, b);
-                cr.move_to(cx + 0.5, top_y);
-                cr.line_to(cx + 0.5, bottom_y);
-                let _ = cr.stroke();
+                let is_kind_boundary = model.first_prefilled_col == Some(col_idx);
+                if is_kind_boundary {
+                    cr.set_line_width(2.0);
+                    let (r, g, b) = pal.border_strong.to_cairo();
+                    cr.set_source_rgb(r, g, b);
+                    cr.move_to(cx, top_y);
+                    cr.line_to(cx, bottom_y);
+                    let _ = cr.stroke();
+                    cr.set_line_width(1.0);
+                } else {
+                    let (r, g, b) = pal.border_light.to_cairo();
+                    cr.set_source_rgb(r, g, b);
+                    cr.move_to(cx + 0.5, top_y);
+                    cr.line_to(cx + 0.5, bottom_y);
+                    let _ = cr.stroke();
+                }
             }
             if col_idx + 1 == model.columns.len() {
                 let (r, g, b) = pal.border_strong.to_cairo();
@@ -1304,6 +1316,11 @@ impl GroupsOverviewCanvas {
             let cx = layout.col_x[col_idx];
             let cw = layout.col_widths[col_idx];
             let is_active = active_col == Some(col_idx);
+            let col_accent = if col.is_prefilled {
+                pal.prefilled_accent
+            } else {
+                pal.accent
+            };
 
             let rect = graphene::Rect::new(cx as f32, 0.0, cw as f32, layout.frozen_top_h as f32);
             snapshot.append_color(&bg.to_rgba(1.0), &rect);
@@ -1311,16 +1328,42 @@ impl GroupsOverviewCanvas {
                 snapshot.append_color(&pal.accent.to_rgba(0.12), &rect);
             }
 
+            // Subtle top accent bar distinguishing automatic vs prefilled columns.
+            snapshot.append_color(
+                &col_accent.to_rgba(0.85),
+                &graphene::Rect::new(cx as f32, 0.0, cw as f32, HEADER_TOP_STRIPE_H as f32),
+            );
+
+            let kind_fg = if bg.is_dark() {
+                col_accent.blend(Rgb::new(255, 255, 255), 0.35)
+            } else {
+                col_accent.blend(Rgb::new(20, 24, 36), 0.15)
+            };
+
             let avail_w = (cw - CELL_H_PADDING * 2.0).max(1.0);
+            let name_y = HEADER_TOP_STRIPE_H + 3.0;
+            let kind_y = name_y + HEADER_NAME_HEIGHT;
+            let status_y = kind_y + HEADER_KIND_HEIGHT;
             self.draw_text(
                 snapshot,
                 &col.name,
                 &fonts.bold,
                 bg.contrasting_text(),
                 cx + CELL_H_PADDING,
-                3.0,
+                name_y,
                 avail_w,
                 HEADER_NAME_HEIGHT,
+                pango::Alignment::Center,
+            );
+            self.draw_text(
+                snapshot,
+                col.kind_label,
+                &fonts.small,
+                kind_fg,
+                cx + CELL_H_PADDING,
+                kind_y,
+                avail_w,
+                HEADER_KIND_HEIGHT,
                 pango::Alignment::Center,
             );
             self.draw_text(
@@ -1329,7 +1372,7 @@ impl GroupsOverviewCanvas {
                 &fonts.small,
                 bg.muted_text(),
                 cx + CELL_H_PADDING,
-                3.0 + HEADER_NAME_HEIGHT,
+                status_y,
                 avail_w,
                 HEADER_STATUS_HEIGHT,
                 pango::Alignment::Center,
@@ -1367,11 +1410,22 @@ impl GroupsOverviewCanvas {
             let cx = layout.col_x[col_idx];
             let cw = layout.col_widths[col_idx];
             if col_idx > 0 {
-                let (r, g, b) = pal.border_light.to_cairo();
-                cr.set_source_rgb(r, g, b);
-                cr.move_to(cx + 0.5, 0.0);
-                cr.line_to(cx + 0.5, layout.frozen_top_h);
-                let _ = cr.stroke();
+                let is_kind_boundary = model.first_prefilled_col == Some(col_idx);
+                if is_kind_boundary {
+                    cr.set_line_width(2.0);
+                    let (r, g, b) = pal.border_strong.to_cairo();
+                    cr.set_source_rgb(r, g, b);
+                    cr.move_to(cx, 0.0);
+                    cr.line_to(cx, layout.frozen_top_h);
+                    let _ = cr.stroke();
+                    cr.set_line_width(1.0);
+                } else {
+                    let (r, g, b) = pal.border_light.to_cairo();
+                    cr.set_source_rgb(r, g, b);
+                    cr.move_to(cx + 0.5, 0.0);
+                    cr.line_to(cx + 0.5, layout.frozen_top_h);
+                    let _ = cr.stroke();
+                }
             }
             if col_idx + 1 == model.columns.len() {
                 let (r, g, b) = pal.border_strong.to_cairo();

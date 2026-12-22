@@ -14,7 +14,10 @@ use collomatique_state_colloscopes::display_config::DisplayConfig;
 use collomatique_state_colloscopes::{GroupListId, StudentId};
 
 use super::overview_canvas::GroupsOverviewCanvas;
-use super::overview_model::{OverviewModel, format_group_full_label};
+use super::overview_model::{
+    GroupListEdit, OverviewModel, build_group_list_edit, format_group_full_label,
+    group_list_placements,
+};
 use super::student_group_popover::{
     self, PopoverGroupOption, PopoverInput, PopoverOpenData, PopoverSyncData,
 };
@@ -35,13 +38,13 @@ pub enum DisplayInput {
 
 #[derive(Debug)]
 pub enum DisplayOutput {
-    UpdateGroupList(GroupListId, BTreeMap<StudentId, u32>),
+    UpdateGroupList(GroupListEdit),
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum EmptyReason {
     NoStudents,
-    NoAutoGroupLists,
+    NoGroupLists,
 }
 
 pub struct Display {
@@ -187,7 +190,7 @@ impl Component for Display {
             params: Parameters::default(),
             colloscope: Colloscope::default(),
             display_config: DisplayConfig::default(),
-            empty_reason: Some(EmptyReason::NoAutoGroupLists),
+            empty_reason: Some(EmptyReason::NoGroupLists),
             overview_model: OverviewModel::default(),
             canvas,
             popover,
@@ -283,7 +286,7 @@ impl Component for Display {
                     &self.display_config,
                 );
                 self.empty_reason = if self.overview_model.columns.is_empty() {
-                    Some(EmptyReason::NoAutoGroupLists)
+                    Some(EmptyReason::NoGroupLists)
                 } else if self.overview_model.rows.is_empty() {
                     Some(EmptyReason::NoStudents)
                 } else {
@@ -318,11 +321,8 @@ impl Component for Display {
                 self.close_open_popover();
             }
             DisplayInput::PopoverSelectGroup(student_id, group_list_id, chosen) => {
-                let mut groups_for_students = self
-                    .colloscope
-                    .group_list(group_list_id)
-                    .cloned()
-                    .unwrap_or_default();
+                let mut groups_for_students =
+                    group_list_placements(&self.params, &self.colloscope, group_list_id);
                 if groups_for_students.get(&student_id).copied() == chosen {
                     return;
                 }
@@ -334,12 +334,11 @@ impl Component for Display {
                         groups_for_students.remove(&student_id);
                     }
                 }
-                sender
-                    .output(DisplayOutput::UpdateGroupList(
-                        group_list_id,
-                        groups_for_students,
-                    ))
-                    .unwrap();
+                if let Some(edit) =
+                    build_group_list_edit(&self.params, group_list_id, groups_for_students)
+                {
+                    sender.output(DisplayOutput::UpdateGroupList(edit)).unwrap();
+                }
             }
             DisplayInput::PopoverClosed => {
                 self.open_cell = None;
@@ -372,7 +371,7 @@ impl Display {
     fn empty_title(&self) -> &'static str {
         match self.empty_reason {
             Some(EmptyReason::NoStudents) => "Aucun élève enregistré",
-            Some(EmptyReason::NoAutoGroupLists) => "Aucune liste de groupes à répartir",
+            Some(EmptyReason::NoGroupLists) => "Aucune liste de groupes définie",
             None => "",
         }
     }
@@ -382,8 +381,8 @@ impl Display {
             Some(EmptyReason::NoStudents) => {
                 "Ajoutez des élèves dans le panneau « Élèves » pour répartir les groupes."
             }
-            Some(EmptyReason::NoAutoGroupLists) => {
-                "Configurez une liste de groupes automatique dans « Listes de groupes »."
+            Some(EmptyReason::NoGroupLists) => {
+                "Ajoutez une liste de groupes dans le panneau « Listes de groupes »."
             }
             None => "",
         }
@@ -396,8 +395,8 @@ impl Display {
     ) -> Option<PopoverSyncData> {
         let student = self.params.students.student_map.get(&student_id)?;
         let group_list = self.params.group_lists.group_list_map.get(&group_list_id)?;
-        if group_list.is_prefilled()
-            || group_list
+        if !group_list.is_prefilled()
+            && group_list
                 .filling()
                 .excluded_students()
                 .contains(&student_id)
@@ -405,22 +404,20 @@ impl Display {
             return None;
         }
 
-        let placements = self.colloscope.group_list(group_list_id);
-        let selected_group = placements.and_then(|map| map.get(&student_id).copied());
+        let placements = group_list_placements(&self.params, &self.colloscope, group_list_id);
+        let selected_group = placements.get(&student_id).copied();
 
         let mut members_by_group: BTreeMap<u32, Vec<(String, String, StudentId)>> = BTreeMap::new();
-        if let Some(map) = placements {
-            for (&other_id, &group_idx) in map {
-                if other_id == student_id {
-                    continue;
-                }
-                if let Some(other) = self.params.students.student_map.get(&other_id) {
-                    members_by_group.entry(group_idx).or_default().push((
-                        other.desc.surname.clone(),
-                        other.desc.firstname.clone(),
-                        other_id,
-                    ));
-                }
+        for (&other_id, &group_idx) in &placements {
+            if other_id == student_id {
+                continue;
+            }
+            if let Some(other) = self.params.students.student_map.get(&other_id) {
+                members_by_group.entry(group_idx).or_default().push((
+                    other.desc.surname.clone(),
+                    other.desc.firstname.clone(),
+                    other_id,
+                ));
             }
         }
         for members in members_by_group.values_mut() {
@@ -444,9 +441,15 @@ impl Display {
             })
             .collect();
 
+        let kind_label = if group_list.is_prefilled() {
+            "Préremplie"
+        } else {
+            "Automatique"
+        };
+
         Some(PopoverSyncData {
             title: format!("{} {}", student.desc.firstname, student.desc.surname),
-            subtitle: group_list.params().name.clone(),
+            subtitle: format!("{} · {}", group_list.params().name, kind_label),
             groups,
             selected_group,
         })

@@ -1,5 +1,4 @@
 use std::cell::Cell;
-use std::collections::BTreeMap;
 
 use gtk::prelude::{
     BoxExt, Cast, CastNone, EventControllerExt, GestureSingleExt, GtkWindowExt, ObjectExt,
@@ -17,7 +16,9 @@ use super::group_members_popover::{
     self, GroupPopoverInput, GroupPopoverOpenData, GroupPopoverOutput, GroupPopoverSyncData,
     PopoverStudentInfo,
 };
-use super::overview_model::format_group_full_label;
+use super::overview_model::{
+    GroupListEdit, build_group_list_edit, format_group_full_label, group_list_placements,
+};
 use super::per_list_canvas::{OpenPopoverTarget, PerGroupListCanvas};
 use super::per_list_model::{DropTarget, PerListModel};
 use super::student_group_popover::{
@@ -56,7 +57,7 @@ pub enum DisplayInput {
 
 #[derive(Debug)]
 pub enum DisplayOutput {
-    UpdateGroupList(GroupListId, BTreeMap<StudentId, u32>),
+    UpdateGroupList(GroupListEdit),
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -374,11 +375,7 @@ impl Component for Display {
                 let Some(group_list_id) = self.group_list_id else {
                     return;
                 };
-                let mut map = self
-                    .colloscope
-                    .group_list(group_list_id)
-                    .cloned()
-                    .unwrap_or_default();
+                let mut map = group_list_placements(&self.params, &self.colloscope, group_list_id);
                 let changed = if checked {
                     map.insert(student_id, group_index) != Some(group_index)
                 } else if map.get(&student_id).copied() == Some(group_index) {
@@ -387,10 +384,10 @@ impl Component for Display {
                 } else {
                     false
                 };
-                if changed {
-                    sender
-                        .output(DisplayOutput::UpdateGroupList(group_list_id, map))
-                        .unwrap();
+                if changed
+                    && let Some(edit) = build_group_list_edit(&self.params, group_list_id, map)
+                {
+                    sender.output(DisplayOutput::UpdateGroupList(edit)).unwrap();
                 }
             }
             DisplayInput::PopoverClosed(kind) => {
@@ -432,11 +429,7 @@ impl Display {
         chosen: Option<u32>,
         sender: &ComponentSender<Self>,
     ) {
-        let mut map = self
-            .colloscope
-            .group_list(group_list_id)
-            .cloned()
-            .unwrap_or_default();
+        let mut map = group_list_placements(&self.params, &self.colloscope, group_list_id);
         if map.get(&student_id).copied() == chosen {
             return;
         }
@@ -448,9 +441,9 @@ impl Display {
                 map.remove(&student_id);
             }
         }
-        sender
-            .output(DisplayOutput::UpdateGroupList(group_list_id, map))
-            .unwrap();
+        if let Some(edit) = build_group_list_edit(&self.params, group_list_id, map) {
+            sender.output(DisplayOutput::UpdateGroupList(edit)).unwrap();
+        }
     }
 
     fn build_student_popover_sync(&self, student_id: StudentId) -> Option<PopoverSyncData> {
@@ -479,9 +472,15 @@ impl Display {
             })
             .collect();
 
+        let kind_label = if self.model_data.is_prefilled {
+            "Préremplie"
+        } else {
+            "Automatique"
+        };
+
         Some(PopoverSyncData {
             title: student.full_name.clone(),
-            subtitle: self.model_data.list_name.clone(),
+            subtitle: format!("{} · {}", self.model_data.list_name, kind_label),
             groups,
             selected_group,
         })
@@ -502,9 +501,14 @@ impl Display {
                 self.model_data.expected_min, self.model_data.expected_max
             )
         };
+        let kind_label = if self.model_data.is_prefilled {
+            "Préremplie"
+        } else {
+            "Automatique"
+        };
         let subtitle = format!(
-            "{} · {} · attendu : {}",
-            self.model_data.list_name, group.count_label, range
+            "{} · {} · {} · attendu : {}",
+            self.model_data.list_name, kind_label, group.count_label, range
         );
 
         let mut all_entries: Vec<(String, String, StudentId, Option<String>, bool)> = Vec::new();
