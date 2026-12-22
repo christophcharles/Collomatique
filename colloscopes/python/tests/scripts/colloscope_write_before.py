@@ -332,27 +332,18 @@ assert second_auto not in group_lists
 assert colloscope.interrogation(cell_slot, cell_week) == frozenset({0, 2})
 assert dict(colloscope.group_list(automatic)) == {harry: 0, ron: 2}
 
-# The two erases are halves: the cells go and the placements stand, and then
-# the other way about. Each is one operation however many rows it emptied.
+# Erasing the colloscope empties the cells and leaves the placements standing.
+# It is one operation however many rows it emptied.
 erased = colloscope.erase()
 assert erased.warnings == []
 assert list(colloscope.interrogations()) == []
 assert colloscope.interrogation(cell_slot, cell_week) is None
 assert dict(colloscope.group_list(automatic)) == {harry: 0, ron: 2}
 
-erased_lists = colloscope.erase_group_lists()
-assert erased_lists.warnings == []
-assert list(colloscope.group_lists()) == []
-assert colloscope.group_list(automatic) is None
-
 # Each accepted call was its own undo slot, named by the operation itself.
-assert doc.undo_name == erase_group_lists_label
-doc.undo()
-assert doc.redo_name == erase_group_lists_label
-assert dict(colloscope.group_list(automatic)) == {harry: 0, ron: 2}
-
 assert doc.undo_name == erase_label
 doc.undo()
+assert doc.redo_name == erase_label
 assert colloscope.interrogation(cell_slot, cell_week) == frozenset({0, 2})
 
 assert doc.undo_name == set_group_list_label

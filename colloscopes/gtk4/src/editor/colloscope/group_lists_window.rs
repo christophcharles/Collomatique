@@ -56,14 +56,12 @@ pub enum DialogInput {
     SelectTab(ActiveTab),
     UpdateGroupList(GroupListEdit),
     ClearGroupList(GroupListId),
-    EraseGroupListsClicked,
 }
 
 #[derive(Debug)]
 pub enum DialogOutput {
     UpdateGroupList(GroupListEdit),
     ClearGroupList(GroupListId),
-    EraseGroupLists,
     /// The dialog just closed: whoever owns the window underneath should bring
     /// it back to the front, because Windows will not do it on its own.
     PresentParent,
@@ -120,14 +118,6 @@ impl Dialog {
                 Some(gl) => format!("{} · Liste automatique", gl.params().name),
                 None => String::new(),
             },
-        }
-    }
-
-    fn erase_tooltip(&self) -> &'static str {
-        if self.colloscope.are_group_lists_empty() {
-            "Aucune répartition de groupes à effacer"
-        } else {
-            "Effacer toutes les répartitions automatiques"
         }
     }
 
@@ -247,17 +237,6 @@ impl SimpleComponent for Dialog {
                         set_title: "Groupes de colle",
                         #[watch]
                         set_subtitle: &model.window_subtitle(),
-                    },
-                    pack_start = &gtk::Button {
-                        #[watch]
-                        set_sensitive: !model.colloscope.are_group_lists_empty(),
-                        set_icon_name: "edit-delete-symbolic",
-                        add_css_class: "flat",
-                        add_css_class: "circular",
-                        set_valign: gtk::Align::Center,
-                        #[watch]
-                        set_tooltip_text: Some(model.erase_tooltip()),
-                        connect_clicked => DialogInput::EraseGroupListsClicked,
                     },
                     pack_start = &gtk::ToggleButton {
                         set_active: true,
@@ -528,10 +507,6 @@ impl SimpleComponent for Dialog {
             DialogInput::ClearGroupList(id) => {
                 self.dismiss_all_popovers();
                 sender.output(DialogOutput::ClearGroupList(id)).unwrap();
-            }
-            DialogInput::EraseGroupListsClicked => {
-                self.dismiss_all_popovers();
-                sender.output(DialogOutput::EraseGroupLists).unwrap();
             }
         }
     }

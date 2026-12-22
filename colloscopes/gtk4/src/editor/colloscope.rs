@@ -109,7 +109,6 @@ pub enum ColloscopeInput {
     /// can come from it.
     SolverClosed(SolveId),
     EraseColloscopeClicked,
-    EraseGroupListsClicked,
 
     ShowBlamedConstraints,
     /// Text for the debug view. *Every* debug line goes through here — phase
@@ -759,9 +758,6 @@ impl Component for Colloscope {
                 group_lists_window::DialogOutput::ClearGroupList(id) => {
                     ColloscopeInput::ClearGroupList(id)
                 }
-                group_lists_window::DialogOutput::EraseGroupLists => {
-                    ColloscopeInput::EraseGroupListsClicked
-                }
                 group_lists_window::DialogOutput::PresentParent => ColloscopeInput::PresentParent,
             });
 
@@ -995,13 +991,6 @@ impl Component for Colloscope {
                 sender
                     .output(ColloscopeOutput::UpdateOp(
                         ColloscopeUpdateOp::EraseColloscope,
-                    ))
-                    .unwrap();
-            }
-            ColloscopeInput::EraseGroupListsClicked => {
-                sender
-                    .output(ColloscopeOutput::UpdateOp(
-                        ColloscopeUpdateOp::EraseGroupLists,
                     ))
                     .unwrap();
             }

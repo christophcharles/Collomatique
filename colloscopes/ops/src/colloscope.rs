@@ -70,7 +70,6 @@ pub enum ColloscopeUpdateOp {
         BTreeSet<u32>,
     ),
     EraseColloscope,
-    EraseGroupLists,
     EraseGroupList(collomatique_state_colloscopes::GroupListId),
     /// Replaces the colloscope wholesale: afterwards the document holds the
     /// payload's rows and no others. This is the solver's landing door and the
@@ -428,33 +427,6 @@ impl ColloscopeUpdateOp {
 
                 Ok(())
             }
-            Self::EraseGroupLists => {
-                // Only non-empty group lists need clearing.
-                let group_list_ids: Vec<_> = session
-                    .get_data()
-                    .get_inner_data()
-                    .colloscope
-                    .group_lists_iter()
-                    .map(|(group_list_id, _placements)| group_list_id)
-                    .collect();
-                for group_list_id in group_list_ids {
-                    let result = session
-                        .apply(
-                            collomatique_state_colloscopes::Op::Colloscope(
-                                collomatique_state_colloscopes::ColloscopeOp::SetGroupList(
-                                    group_list_id,
-                                    BTreeMap::new(),
-                                ),
-                            ),
-                            self.get_desc(),
-                        )
-                        .expect("No error possible for erasing");
-
-                    assert!(result.is_none());
-                }
-
-                Ok(())
-            }
             Self::EraseGroupList(group_list_id) => {
                 // Check explicitly against the group-list table: an empty
                 // `SetGroupList` drops the row without triggering
@@ -691,9 +663,6 @@ impl ColloscopeUpdateOp {
                     "Mettre à jour une interrogation du colloscope".into()
                 }
                 ColloscopeUpdateOp::EraseColloscope => "Effacer le colloscope".into(),
-                ColloscopeUpdateOp::EraseGroupLists => {
-                    "Effacer les listes de groupes automatiques".into()
-                }
                 ColloscopeUpdateOp::EraseGroupList(_id) => {
                     "Effacer les affectations d'une liste de groupes".into()
                 }
@@ -1282,13 +1251,13 @@ mod tests {
         assert_eq!(session.get_data(), base.get_data());
     }
 
-    /// The two erase composites, on a document carrying both kinds of content:
-    /// two cells and one group-list row. Each erases its own half and leaves
-    /// the other one standing, and neither can make the cascade repair
-    /// anything — they only ever remove, and an absent row contradicts
+    /// `EraseColloscope` on a document carrying both kinds of content: two
+    /// cells and one group-list row. It erases the interrogation cells and
+    /// leaves the group-list row standing, and it cannot make the cascade
+    /// repair anything — it only ever removes, and an absent row contradicts
     /// nothing.
     #[test]
-    fn the_erasers_clear_their_own_half_and_warn_about_nothing() {
+    fn erase_colloscope_clears_interrogations_and_warns_about_nothing() {
         let (mut base, list) = hogwarts_with_an_automatic_list();
         let metamorphose = subject_by_name(base.get_data(), "Métamorphose");
         let slots = slots_of_subject(base.get_data(), metamorphose);
@@ -1335,22 +1304,6 @@ mod tests {
             )
             .get_data(),
             "the cells go and the group-list row stays",
-        );
-
-        let op = ColloscopeUpdateOp::EraseGroupLists;
-        let (state, warnings) = apply_alone(&base, &op);
-        assert!(warnings.is_empty(), "nothing to repair: {warnings:?}");
-        assert_eq!(
-            state.get_data(),
-            expected_document(
-                &base,
-                vec![Op::Colloscope(ColloscopeOp::SetGroupList(
-                    list,
-                    BTreeMap::new(),
-                ))],
-            )
-            .get_data(),
-            "the group-list row goes and the cells stay",
         );
     }
 
@@ -1516,7 +1469,7 @@ mod tests {
 
     /// The empty payload is the other extreme: every row cleared, nothing
     /// written, and the document left where `EraseColloscope` followed by
-    /// `EraseGroupLists` would have left it.
+    /// `EraseGroupList` on every automatic list would have left it.
     #[test]
     fn installing_an_empty_payload_clears_the_whole_colloscope() {
         let (base, lists) = hogwarts_with_automatic_lists(2);

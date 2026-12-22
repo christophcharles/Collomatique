@@ -8990,9 +8990,10 @@ fn group_lists_are_added_rewritten_associated_and_removed() {
 /// in it
 ///
 /// The thirteenth family of the ops mirror: `doc.colloscope` gains
-/// `set_interrogation` and `set_group_list` for its two sparse tables, and
-/// `erase` and `erase_group_lists` for emptying them. The family's fifth op,
-/// `install`, stays gated out — it is the solver's landing door.
+/// `set_interrogation` and `set_group_list` for its two sparse tables,
+/// `erase` for emptying the interrogations, and `erase_group_list` for
+/// emptying one automatic list. The family's fifth op, `install`, stays gated
+/// out — it is the solver's landing door.
 ///
 /// Nothing in the document points at a colloscope row, so no write here can
 /// break anything: every result the script reads carries an empty `warnings`,
@@ -9128,7 +9129,6 @@ fn the_colloscope_is_written_row_by_row_and_erased() {
         BTreeMap::new(),
     ));
     let erase_label = label(ColloscopeUpdateOp::EraseColloscope);
-    let erase_group_lists_label = label(ColloscopeUpdateOp::EraseGroupLists);
     let erase_group_list_label = label(ColloscopeUpdateOp::EraseGroupList(cell_list));
     let add_group_list_label = GroupListsUpdateOp::AddNewGroupList(
         params
@@ -9158,7 +9158,6 @@ fn the_colloscope_is_written_row_by_row_and_erased() {
             globals.set_item("set_interrogation_label", &set_interrogation_label)?;
             globals.set_item("set_group_list_label", &set_group_list_label)?;
             globals.set_item("erase_label", &erase_label)?;
-            globals.set_item("erase_group_lists_label", &erase_group_lists_label)?;
             globals.set_item("erase_group_list_label", &erase_group_list_label)?;
             globals.set_item("add_group_list_label", &add_group_list_label)?;
             globals.set_item("exclusion_label", &exclusion_label)?;

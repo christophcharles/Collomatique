@@ -1233,7 +1233,7 @@ fn gen_colloscope(
 
     match weighted(
         rng,
-        &[group_list_w, interrogation_w, 1, 1, erase_group_list_w, 3],
+        &[group_list_w, interrogation_w, 1, erase_group_list_w, 3],
     ) {
         0 => {
             let group_list_id = pick(rng, &pools.group_list_ids);
@@ -1262,8 +1262,7 @@ fn gen_colloscope(
             ColloscopeUpdateOp::UpdateColloscopeInterrogation(slot_id, week_id, assigned_groups)
         }
         2 => ColloscopeUpdateOp::EraseColloscope,
-        3 => ColloscopeUpdateOp::EraseGroupLists,
-        4 => ColloscopeUpdateOp::EraseGroupList(pick(rng, &pools.group_list_ids)),
+        3 => ColloscopeUpdateOp::EraseGroupList(pick(rng, &pools.group_list_ids)),
         _ => ColloscopeUpdateOp::InstallColloscope(gen_install_colloscope(rng, inner, pools)),
     }
 }
