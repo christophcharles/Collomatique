@@ -168,17 +168,6 @@ pub(crate) fn render(params: &Parameters, fix: &Fix) -> Result<String, MissingId
                 render_slot(&params.subjects, &params.teachers, &params.slots, *slot)?
             )
         }
-        Fix::RemoveStudentGroupListExclusion {
-            group_list,
-            student,
-            ..
-        } => {
-            format!(
-                "{} : l'exclusion de la liste « {} » sera levée",
-                render_student(&params.students, *student)?,
-                render_group_list(&params.group_lists, *group_list)?,
-            )
-        }
         Fix::ClearStudentSettings { student } => {
             format!(
                 "Les paramètres de {} prendront les valeurs par défaut",

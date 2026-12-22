@@ -9,8 +9,9 @@
 
 /// The sentence a caveat is shown as
 ///
-/// `L'entrée « … » n'a pas pu être décodée …` for a skipped block, and
-/// `Fichier généré avec la version … de Collomatique…` for a newer writer.
+/// `L'entrée « … » n'a pas pu être décodée …` for a skipped block,
+/// `Fichier généré avec la version … de Collomatique…` for a newer writer, and
+/// a migration explanation for legacy data ignored or merged on load.
 pub fn caveat_text(caveat: &collomatique_storage::Caveat) -> String {
     match caveat {
         collomatique_storage::Caveat::UnknownEntry {
@@ -25,13 +26,36 @@ pub fn caveat_text(caveat: &collomatique_storage::Caveat) -> String {
              d'utiliser une version plus récente de Collomatique.",
             version
         ),
+        collomatique_storage::Caveat::LegacyDataIgnored(legacy) => match legacy {
+            collomatique_storage::LegacyDataIgnored::GroupListExcludedStudents {
+                group_list_name,
+            } => {
+                if group_list_name.trim().is_empty() {
+                    "Les exclusions manuelles d'élèves d'une liste de groupes sans nom ont été \
+                     ignorées (les élèves concernés sont désormais déterminés automatiquement à \
+                     partir des matières associées)."
+                        .to_string()
+                } else {
+                    format!(
+                        "Les exclusions manuelles d'élèves de la liste de groupes \
+                         « {group_list_name} » ont été ignorées (les élèves concernés sont \
+                         désormais déterminés automatiquement à partir des matières associées)."
+                    )
+                }
+            }
+            collomatique_storage::LegacyDataIgnored::SplitGroupExportSheets => {
+                "Les feuilles d'export séparées « Groupes automatiques » et « Groupes préremplis » \
+                 ont été fusionnées dans la feuille « Tous les groupes »."
+                    .to_string()
+            }
+        },
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::caveat_text;
-    use collomatique_storage::Caveat;
+    use collomatique_storage::{Caveat, LegacyDataIgnored};
 
     #[test]
     fn unknown_entry_names_the_block_and_the_spec_version() {
@@ -55,5 +79,46 @@ mod tests {
             "names the version: {text}"
         );
         assert!(!text.contains('\n'), "a single line: {text}");
+    }
+
+    #[test]
+    fn legacy_group_list_excluded_students_named_and_unnamed() {
+        let named = caveat_text(&Caveat::LegacyDataIgnored(
+            LegacyDataIgnored::GroupListExcludedStudents {
+                group_list_name: "Groupes de maths".to_string(),
+            },
+        ));
+        assert!(
+            named.contains("« Groupes de maths »"),
+            "names the group list: {named}"
+        );
+        assert!(!named.contains('\n'), "a single line: {named}");
+        assert!(!named.contains('—') && !named.contains('―'));
+
+        let unnamed = caveat_text(&Caveat::LegacyDataIgnored(
+            LegacyDataIgnored::GroupListExcludedStudents {
+                group_list_name: "   ".to_string(),
+            },
+        ));
+        assert!(
+            unnamed.contains("sans nom"),
+            "handles unnamed list cleanly: {unnamed}"
+        );
+        assert!(!unnamed.contains("«"), "no empty guillemets: {unnamed}");
+        assert!(!unnamed.contains('\n'), "a single line: {unnamed}");
+        assert!(!unnamed.contains('—') && !unnamed.contains('―'));
+    }
+
+    #[test]
+    fn legacy_split_group_export_sheets_is_single_line() {
+        let text = caveat_text(&Caveat::LegacyDataIgnored(
+            LegacyDataIgnored::SplitGroupExportSheets,
+        ));
+        assert!(
+            text.contains("Tous les groupes"),
+            "mentions target sheet: {text}"
+        );
+        assert!(!text.contains('\n'), "a single line: {text}");
+        assert!(!text.contains('—') && !text.contains('―'));
     }
 }

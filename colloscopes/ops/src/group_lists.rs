@@ -4,21 +4,13 @@ use super::*;
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub enum GroupListsUpdateOp {
-    // Transitional until Step 8: the placements payload is kept while legacy
-    // callers still create prefilled lists with initial placements in one op.
-    AddNewGroupList(
-        collomatique_state_colloscopes::group_lists::GroupList,
-        BTreeMap<collomatique_state_colloscopes::StudentId, u32>,
-    ),
-    /// Replaces a whole group list, optionally also replacing its colloscope
-    /// placements (`Some(placements)` overwrites placements silently; `None`
-    /// leaves existing placements for the cascade to validate/trim).
-    // Transitional until Step 8: the optional placements payload is kept while
-    // legacy callers still update prefilled lists and their placements together.
+    AddNewGroupList(collomatique_state_colloscopes::group_lists::GroupList),
+    /// Replaces a whole group list's definition; any existing colloscope
+    /// placements or interrogation cells left out of range are repaired by the
+    /// cascade.
     UpdateGroupList(
         collomatique_state_colloscopes::GroupListId,
         collomatique_state_colloscopes::group_lists::GroupList,
-        Option<BTreeMap<collomatique_state_colloscopes::StudentId, u32>>,
     ),
     DeleteGroupList(collomatique_state_colloscopes::GroupListId),
     AssignGroupListToSubject(
@@ -56,8 +48,6 @@ pub enum GroupListsUpdateOp {
 #[derive(Clone, Debug, Error, Serialize, Deserialize, PartialEq, Eq)]
 pub enum GroupListsUpdateError {
     #[error(transparent)]
-    AddNewGroupList(#[from] AddNewGroupListError),
-    #[error(transparent)]
     UpdateGroupList(#[from] UpdateGroupListError),
     #[error(transparent)]
     DeleteGroupList(#[from] DeleteGroupListError),
@@ -71,30 +61,10 @@ pub enum GroupListsUpdateError {
     AddGeneratedGroupLists(#[from] AddGeneratedGroupListsError),
 }
 
-/// The payload carries a filling, which can name students, so adding a list
-/// can fail on a dangling student id.
-#[derive(Clone, Debug, Error, Serialize, Deserialize, PartialEq, Eq)]
-pub enum AddNewGroupListError {
-    #[error("Student id ({0:?}) is invalid")]
-    InvalidStudentId(collomatique_state_colloscopes::StudentId),
-    #[error("Group number {1} is out of bounds for student {0:?}")]
-    GroupNumOutOfBounds(collomatique_state_colloscopes::StudentId, u32),
-    // Transitional until Step 8: removed with legacy_excluded_students.
-    #[error("Student {0:?} is excluded from the group list and cannot be placed")]
-    ExcludedStudentInPlacements(collomatique_state_colloscopes::StudentId),
-}
-
 #[derive(Clone, Debug, Error, Serialize, Deserialize, PartialEq, Eq)]
 pub enum UpdateGroupListError {
     #[error("Group list id ({0:?}) is invalid")]
     InvalidGroupListId(collomatique_state_colloscopes::GroupListId),
-    #[error("Student id ({0:?}) is invalid")]
-    InvalidStudentId(collomatique_state_colloscopes::StudentId),
-    #[error("Group number {1} is out of bounds for student {0:?}")]
-    GroupNumOutOfBounds(collomatique_state_colloscopes::StudentId, u32),
-    // Transitional until Step 8: removed with legacy_excluded_students.
-    #[error("Student {0:?} is excluded from the group list and cannot be placed")]
-    ExcludedStudentInPlacements(collomatique_state_colloscopes::StudentId),
 }
 
 #[derive(Clone, Debug, Error, Serialize, Deserialize, PartialEq, Eq)]
@@ -140,8 +110,8 @@ pub enum ClearPeriodAssociationsError {
     InvalidPeriodId(collomatique_state_colloscopes::PeriodId),
 }
 
-/// The five ways the generated payload can be wrong, all of them address
-/// facts: a filling naming a student the document does not have, or a coverage
+/// The ways the generated payload can be wrong: a placement naming a student
+/// the document does not have or an out-of-bounds group number, or a coverage
 /// pair naming a coordinate no association can be written at.
 ///
 /// There is no `InvalidGroupListId` arm: every association the composite writes
@@ -153,9 +123,6 @@ pub enum AddGeneratedGroupListsError {
     InvalidStudentId(collomatique_state_colloscopes::StudentId),
     #[error("Group number {1} is out of bounds for student {0:?}")]
     GroupNumOutOfBounds(collomatique_state_colloscopes::StudentId, u32),
-    // Transitional until Step 8: removed with legacy_excluded_students.
-    #[error("Student {0:?} is excluded from the group list and cannot be placed")]
-    ExcludedStudentInPlacements(collomatique_state_colloscopes::StudentId),
     #[error("Subject ID {0:?} is invalid")]
     InvalidSubjectId(collomatique_state_colloscopes::SubjectId),
     #[error("Period ID {0:?} is invalid")]
@@ -169,45 +136,6 @@ pub enum AddGeneratedGroupListsError {
     ),
 }
 
-/// Every student id named by a group list and its optional placement map.
-// Transitional until Step 8: simplified once legacy_excluded_students and
-// placement payloads on GroupListsUpdateOp are removed.
-fn students_of<'a>(
-    group_list: &'a collomatique_state_colloscopes::group_lists::GroupList,
-    placements: Option<&'a BTreeMap<collomatique_state_colloscopes::StudentId, u32>>,
-) -> impl Iterator<Item = collomatique_state_colloscopes::StudentId> + 'a {
-    placements
-        .into_iter()
-        .flat_map(|p| p.keys().copied())
-        .chain(group_list.excluded_students().iter().copied())
-}
-
-enum PlacementValidationError {
-    GroupNumOutOfBounds(collomatique_state_colloscopes::StudentId, u32),
-    // Transitional until Step 8: removed with legacy_excluded_students.
-    ExcludedStudentInPlacements(collomatique_state_colloscopes::StudentId),
-}
-
-fn validate_placements(
-    group_list: &collomatique_state_colloscopes::group_lists::GroupList,
-    placements: &BTreeMap<collomatique_state_colloscopes::StudentId, u32>,
-) -> Result<(), PlacementValidationError> {
-    let group_count = group_list.params().group_names.len();
-    for (&student_id, &group_num) in placements {
-        if (group_num as usize) >= group_count {
-            return Err(PlacementValidationError::GroupNumOutOfBounds(
-                student_id, group_num,
-            ));
-        }
-        if group_list.excluded_students().contains(&student_id) {
-            return Err(PlacementValidationError::ExcludedStudentInPlacements(
-                student_id,
-            ));
-        }
-    }
-    Ok(())
-}
-
 impl GroupListsUpdateOp {
     pub(crate) fn apply_to_session<
         T: collomatique_state::traits::Manager<Data = Data, Desc = Desc>,
@@ -216,30 +144,7 @@ impl GroupListsUpdateOp {
         session: &mut CascadeSession<T>,
     ) -> Result<Option<collomatique_state_colloscopes::GroupListId>, GroupListsUpdateError> {
         match self {
-            Self::AddNewGroupList(group_list, placements) => {
-                for student_id in students_of(group_list, Some(placements)) {
-                    if !session
-                        .get_data()
-                        .get_inner_data()
-                        .params
-                        .students
-                        .student_map
-                        .contains(&student_id)
-                    {
-                        return Err(AddNewGroupListError::InvalidStudentId(student_id).into());
-                    }
-                }
-                if let Err(err) = validate_placements(group_list, placements) {
-                    return Err(match err {
-                        PlacementValidationError::GroupNumOutOfBounds(student_id, group_num) => {
-                            AddNewGroupListError::GroupNumOutOfBounds(student_id, group_num).into()
-                        }
-                        PlacementValidationError::ExcludedStudentInPlacements(student_id) => {
-                            AddNewGroupListError::ExcludedStudentInPlacements(student_id).into()
-                        }
-                    });
-                }
-
+            Self::AddNewGroupList(group_list) => {
                 let result = session
                     .apply(
                         collomatique_state_colloscopes::Op::GroupList(
@@ -252,139 +157,32 @@ impl GroupListsUpdateOp {
                 else {
                     panic!("Unexpected result from GroupListOp::Add");
                 };
-                if !placements.is_empty() {
-                    let result = session
-                        .apply(
-                            collomatique_state_colloscopes::Op::Colloscope(
-                                collomatique_state_colloscopes::ColloscopeOp::SetGroupList(
-                                    new_id,
-                                    placements.clone(),
-                                ),
-                            ),
-                            self.get_desc(),
-                        )
-                        .expect("placements on a fresh list should be valid");
-                    assert!(result.is_none());
-                }
                 Ok(Some(new_id))
             }
-            Self::UpdateGroupList(group_list_id, group_list, placements_opt) => {
-                let Some(old_group_list) = session
+            Self::UpdateGroupList(group_list_id, group_list) => {
+                if !session
                     .get_data()
                     .get_inner_data()
                     .params
                     .group_lists
                     .group_list_map
-                    .get(group_list_id)
-                    .cloned()
-                else {
+                    .contains(group_list_id)
+                {
                     return Err(UpdateGroupListError::InvalidGroupListId(*group_list_id).into());
-                };
-
-                for student_id in students_of(group_list, placements_opt.as_ref()) {
-                    if !session
-                        .get_data()
-                        .get_inner_data()
-                        .params
-                        .students
-                        .student_map
-                        .contains(&student_id)
-                    {
-                        return Err(UpdateGroupListError::InvalidStudentId(student_id).into());
-                    }
                 }
 
-                if let Some(placements) = placements_opt {
-                    if let Err(err) = validate_placements(group_list, placements) {
-                        return Err(match err {
-                            PlacementValidationError::GroupNumOutOfBounds(
-                                student_id,
-                                group_num,
-                            ) => UpdateGroupListError::GroupNumOutOfBounds(student_id, group_num)
-                                .into(),
-                            PlacementValidationError::ExcludedStudentInPlacements(student_id) => {
-                                UpdateGroupListError::ExcludedStudentInPlacements(student_id).into()
-                            }
-                        });
-                    }
-
-                    if old_group_list != *group_list {
-                        let new_group_count = group_list.params().group_names.len();
-                        let old_conflicts = session
-                            .get_data()
-                            .get_inner_data()
-                            .colloscope
-                            .group_list(*group_list_id)
-                            .is_some_and(|old| {
-                                old.iter().any(|(s, &g)| {
-                                    (g as usize) >= new_group_count
-                                        || group_list.excluded_students().contains(s)
-                                })
-                            });
-                        if old_conflicts {
-                            let result = session
-                                .apply(
-                                    collomatique_state_colloscopes::Op::Colloscope(
-                                        collomatique_state_colloscopes::ColloscopeOp::SetGroupList(
-                                            *group_list_id,
-                                            BTreeMap::new(),
-                                        ),
-                                    ),
-                                    self.get_desc(),
-                                )
-                                .expect("clearing placements contradicts nothing");
-                            assert!(result.is_none());
-                        }
-
-                        let result = session
-                            .apply(
-                                collomatique_state_colloscopes::Op::GroupList(
-                                    collomatique_state_colloscopes::GroupListOp::Update(
-                                        *group_list_id,
-                                        group_list.clone(),
-                                    ),
-                                ),
-                                self.get_desc(),
-                            )
-                            .expect("the cascade repairs whatever a new payload contradicts");
-                        assert!(result.is_none());
-                    }
-
-                    let current = session
-                        .get_data()
-                        .get_inner_data()
-                        .colloscope
-                        .group_list(*group_list_id)
-                        .cloned()
-                        .unwrap_or_default();
-                    if current != *placements {
-                        let result = session
-                            .apply(
-                                collomatique_state_colloscopes::Op::Colloscope(
-                                    collomatique_state_colloscopes::ColloscopeOp::SetGroupList(
-                                        *group_list_id,
-                                        placements.clone(),
-                                    ),
-                                ),
-                                self.get_desc(),
-                            )
-                            .expect("updated placements should be valid");
-                        assert!(result.is_none());
-                    }
-                } else {
-                    let result = session
-                        .apply(
-                            collomatique_state_colloscopes::Op::GroupList(
-                                collomatique_state_colloscopes::GroupListOp::Update(
-                                    *group_list_id,
-                                    group_list.clone(),
-                                ),
+                let result = session
+                    .apply(
+                        collomatique_state_colloscopes::Op::GroupList(
+                            collomatique_state_colloscopes::GroupListOp::Update(
+                                *group_list_id,
+                                group_list.clone(),
                             ),
-                            self.get_desc(),
-                        )
-                        .expect("the cascade repairs whatever a new payload contradicts");
-                    assert!(result.is_none());
-                }
+                        ),
+                        self.get_desc(),
+                    )
+                    .expect("the cascade repairs whatever a new payload contradicts");
+                assert!(result.is_none());
 
                 Ok(None)
             }
@@ -681,7 +479,8 @@ impl GroupListsUpdateOp {
                 // subjects or periods, and the only cascade an association can
                 // trigger trims colles at its own coordinate.
                 for (group_list, placements, coverage) in entries {
-                    for student_id in students_of(group_list, Some(placements)) {
+                    let group_count = group_list.params().group_names.len();
+                    for (&student_id, &group_num) in placements {
                         if !session
                             .get_data()
                             .get_inner_data()
@@ -694,22 +493,12 @@ impl GroupListsUpdateOp {
                                 AddGeneratedGroupListsError::InvalidStudentId(student_id).into()
                             );
                         }
-                    }
-
-                    if let Err(err) = validate_placements(group_list, placements) {
-                        return Err(match err {
-                            PlacementValidationError::GroupNumOutOfBounds(
-                                student_id,
-                                group_num,
-                            ) => AddGeneratedGroupListsError::GroupNumOutOfBounds(
+                        if (group_num as usize) >= group_count {
+                            return Err(AddGeneratedGroupListsError::GroupNumOutOfBounds(
                                 student_id, group_num,
                             )
-                            .into(),
-                            PlacementValidationError::ExcludedStudentInPlacements(student_id) => {
-                                AddGeneratedGroupListsError::ExcludedStudentInPlacements(student_id)
-                                    .into()
-                            }
-                        });
+                            .into());
+                        }
                     }
 
                     for (period_id, subject_id) in coverage {
@@ -814,10 +603,10 @@ impl GroupListsUpdateOp {
         (
             OpCategory::GroupLists,
             match self {
-                GroupListsUpdateOp::AddNewGroupList(_group_list, _placements) => {
+                GroupListsUpdateOp::AddNewGroupList(_group_list) => {
                     "Ajouter une liste de groupes".into()
                 }
-                GroupListsUpdateOp::UpdateGroupList(_id, _group_list, _placements) => {
+                GroupListsUpdateOp::UpdateGroupList(_id, _group_list) => {
                     "Modifier une liste de groupes".into()
                 }
                 GroupListsUpdateOp::DeleteGroupList(_id) => "Supprimer une liste de groupes".into(),
@@ -1009,15 +798,11 @@ mod tests {
         }
     }
 
-    fn automatic_list(name: &str, count: usize, excluded: BTreeSet<StudentId>) -> GroupList {
-        GroupList {
-            params: list_params(name, count),
-            legacy_prefilled: false,
-            legacy_excluded_students: excluded,
-        }
+    fn make_group_list(name: &str, count: usize) -> GroupList {
+        GroupList::from_params(list_params(name, count))
     }
 
-    fn prefilled_list(
+    fn group_list_with_placements(
         name: &str,
         groups: Vec<BTreeSet<StudentId>>,
     ) -> (GroupList, BTreeMap<StudentId, u32>) {
@@ -1027,11 +812,7 @@ mod tests {
                 placements.insert(student_id, group_idx as u32);
             }
         }
-        let gl = GroupList {
-            params: list_params(name, groups.len()),
-            legacy_prefilled: true,
-            legacy_excluded_students: BTreeSet::new(),
-        };
+        let gl = GroupList::from_params(list_params(name, groups.len()));
         (gl, placements)
     }
 
@@ -1112,10 +893,9 @@ mod tests {
         let ron = student_by_name(base.get_data(), "Weasley", "Ron");
 
         let list = match base.apply(
-            Op::GroupList(GroupListOp::Add(automatic_list(
+            Op::GroupList(GroupListOp::Add(make_group_list(
                 "Liste automatique",
                 AUTOMATIC_GROUPS,
-                BTreeSet::new(),
             ))),
             (OpCategory::GroupLists, "Préparation".into()),
         ) {
@@ -1157,25 +937,16 @@ mod tests {
         }
     }
 
-    /// A list nothing names yet cannot cost anything: the id comes back, the
-    /// log stays empty, and the filling the caller described lands untouched —
-    /// which is the whole point of the widened payload, the old op having
-    /// forced every new list to be automatic.
     #[test]
-    fn adding_a_list_lands_its_filling_verbatim_and_warns_about_nothing() {
+    fn adding_a_list_lands_verbatim_and_warns_about_nothing() {
         let base = hogwarts();
-        let harry = student_by_name(base.get_data(), "Potter", "Harry");
-        let ron = student_by_name(base.get_data(), "Weasley", "Ron");
-        let (payload, placements) = prefilled_list(
-            "Liste de rattrapage",
-            vec![BTreeSet::from([harry]), BTreeSet::from([ron])],
-        );
+        let payload = make_group_list("Liste de rattrapage", 2);
 
         let mut session = CascadeSession::new(base.clone());
-        let op = GroupListsUpdateOp::AddNewGroupList(payload.clone(), placements.clone());
+        let op = GroupListsUpdateOp::AddNewGroupList(payload.clone());
         let new_id = op
             .apply_to_session(&mut session)
-            .expect("a fresh list names nothing but its students");
+            .expect("adding a fresh list is infallible");
         let (state, warnings) = session.commit(op.get_desc());
 
         let new_id = new_id.expect("adding a group list returns the id it issued");
@@ -1187,68 +958,20 @@ mod tests {
                 .get_inner_data()
                 .colloscope
                 .group_list(new_id),
-            Some(&placements),
+            None,
         );
     }
 
     #[test]
-    fn both_writing_ops_report_a_dead_id_whichever_part_of_the_payload_names_it() {
+    fn updating_or_deleting_a_dead_list_reports_its_id() {
         let base = hogwarts();
-        let harry = student_by_name(base.get_data(), "Potter", "Harry");
         let live = group_list_by_name(base.get_data(), "Divination");
         let mut session = CascadeSession::new(base.clone());
 
-        let (dead_prefill_gl, dead_prefill_pl) =
-            prefilled_list("Liste", vec![BTreeSet::from([dangling_student()])]);
-        assert_eq!(
-            GroupListsUpdateOp::AddNewGroupList(dead_prefill_gl.clone(), dead_prefill_pl.clone())
-                .apply_to_session(&mut session)
-                .unwrap_err(),
-            GroupListsUpdateError::AddNewGroupList(AddNewGroupListError::InvalidStudentId(
-                dangling_student()
-            )),
-        );
-        assert_eq!(
-            GroupListsUpdateOp::AddNewGroupList(
-                automatic_list("Liste", 2, BTreeSet::from([dangling_student()])),
-                BTreeMap::new(),
-            )
-            .apply_to_session(&mut session)
-            .unwrap_err(),
-            GroupListsUpdateError::AddNewGroupList(AddNewGroupListError::InvalidStudentId(
-                dangling_student()
-            )),
-        );
-        assert_eq!(
-            GroupListsUpdateOp::UpdateGroupList(
-                live,
-                dead_prefill_gl.clone(),
-                Some(dead_prefill_pl.clone()),
-            )
-            .apply_to_session(&mut session)
-            .unwrap_err(),
-            GroupListsUpdateError::UpdateGroupList(UpdateGroupListError::InvalidStudentId(
-                dangling_student()
-            )),
-        );
-        assert_eq!(
-            GroupListsUpdateOp::UpdateGroupList(
-                live,
-                automatic_list("Liste", 2, BTreeSet::from([dangling_student()])),
-                None,
-            )
-            .apply_to_session(&mut session)
-            .unwrap_err(),
-            GroupListsUpdateError::UpdateGroupList(UpdateGroupListError::InvalidStudentId(
-                dangling_student()
-            )),
-        );
-        // A payload naming a dead student, aimed at a dead list: the list wins.
         assert_eq!(
             GroupListsUpdateOp::UpdateGroupList(
                 dangling_group_list(),
-                dead_prefill_gl,
-                Some(dead_prefill_pl),
+                make_group_list("Liste", 2),
             )
             .apply_to_session(&mut session)
             .unwrap_err(),
@@ -1256,7 +979,6 @@ mod tests {
                 dangling_group_list()
             )),
         );
-        // And a removal, whose only way of being wrong is that one.
         assert_eq!(
             GroupListsUpdateOp::DeleteGroupList(dangling_group_list())
                 .apply_to_session(&mut session)
@@ -1265,74 +987,17 @@ mod tests {
                 dangling_group_list()
             )),
         );
-        // A live list with a live filling still passes both sweeps.
-        GroupListsUpdateOp::UpdateGroupList(
-            live,
-            automatic_list("Liste", 2, BTreeSet::from([harry])),
-            Some(BTreeMap::new()),
-        )
-        .apply_to_session(&mut session)
-        .expect("a live list and a live student are all the sweeps ask for");
-    }
-
-    #[test]
-    fn replacing_a_list_lands_verbatim_and_says_nothing_about_what_the_caller_dropped() {
-        let base = hogwarts();
-        let list = group_list_by_name(base.get_data(), "Divination");
-        let old = list_of(base.get_data(), list);
-        assert_eq!(
-            old.params().group_names.len(),
-            5,
-            "the fixture's list should hold five groups"
-        );
-        let old_placements = base
-            .get_data()
-            .get_inner_data()
-            .colloscope
-            .group_list(list)
-            .cloned()
-            .expect("the fixture's Divination list should have placements");
-
-        // One group less, and the students in group 4 simply absent from the new placements.
-        let new_placements: BTreeMap<StudentId, u32> =
-            old_placements.into_iter().filter(|(_, g)| *g < 4).collect();
-        let payload = GroupList {
-            params: GroupListParameters {
-                group_names: old.params.group_names[..4].to_vec(),
-                ..old.params
-            },
-            legacy_prefilled: true,
-            legacy_excluded_students: BTreeSet::new(),
-        };
-
-        let op = GroupListsUpdateOp::UpdateGroupList(
-            list,
-            payload.clone(),
-            Some(new_placements.clone()),
-        );
-        let (state, warnings) = apply_alone(&base, &op);
-
-        assert!(warnings.is_empty(), "nothing to repair: {warnings:?}");
-        assert_eq!(
-            state.get_data(),
-            expected_document(
-                &base,
-                vec![
-                    Op::Colloscope(ColloscopeOp::SetGroupList(list, BTreeMap::new())),
-                    Op::GroupList(GroupListOp::Update(list, payload)),
-                    Op::Colloscope(ColloscopeOp::SetGroupList(list, new_placements)),
-                ],
-            )
-            .get_data(),
-        );
+        GroupListsUpdateOp::UpdateGroupList(live, make_group_list("Liste", 2))
+            .apply_to_session(&mut session)
+            .expect("updating a live list succeeds");
     }
 
     #[test]
     fn shrinking_a_list_trims_the_colles_and_the_placements_the_dropped_groups_held() {
         let placed = placed_list();
-        let payload = automatic_list("Liste automatique", 1, BTreeSet::new());
+        let payload = make_group_list("Liste automatique", 1);
 
-        let op = GroupListsUpdateOp::UpdateGroupList(placed.list, payload.clone(), None);
+        let op = GroupListsUpdateOp::UpdateGroupList(placed.list, payload.clone());
         let (state, warnings) = apply_alone(&placed.base, &op);
 
         assert_eq!(
@@ -1369,80 +1034,6 @@ mod tests {
                 ],
             )
             .get_data(),
-        );
-    }
-
-    #[test]
-    fn excluding_a_placed_student_takes_their_placement_out_of_the_colloscope() {
-        let placed = placed_list();
-        let payload = automatic_list(
-            "Liste automatique",
-            AUTOMATIC_GROUPS,
-            BTreeSet::from([placed.ron]),
-        );
-
-        let op = GroupListsUpdateOp::UpdateGroupList(placed.list, payload.clone(), None);
-        let (state, warnings) = apply_alone(&placed.base, &op);
-
-        assert_eq!(
-            fixes(&warnings),
-            vec![Fix::RemoveStudentColloscopePlacement {
-                group_list: placed.list,
-                student: placed.ron,
-                rebuilt: BTreeMap::from([(placed.harry, 0)]),
-            }],
-        );
-        assert_eq!(
-            state.get_data(),
-            expected_document(
-                &placed.base,
-                vec![
-                    Op::Colloscope(ColloscopeOp::SetGroupList(
-                        placed.list,
-                        BTreeMap::from([(placed.harry, 0)]),
-                    )),
-                    Op::GroupList(GroupListOp::Update(placed.list, payload)),
-                ],
-            )
-            .get_data(),
-        );
-    }
-
-    #[test]
-    fn turning_a_placed_list_prefilled_writes_its_new_placements_without_warnings() {
-        let placed = placed_list();
-        let (payload, placements) = prefilled_list(
-            "Liste automatique",
-            vec![
-                BTreeSet::from([placed.harry]),
-                BTreeSet::from([placed.ron]),
-                BTreeSet::new(),
-            ],
-        );
-
-        let op = GroupListsUpdateOp::UpdateGroupList(
-            placed.list,
-            payload.clone(),
-            Some(placements.clone()),
-        );
-        let (state, warnings) = apply_alone(&placed.base, &op);
-
-        assert!(warnings.is_empty(), "nothing to repair: {warnings:?}");
-        assert_eq!(
-            state.get_data(),
-            expected_document(
-                &placed.base,
-                vec![Op::GroupList(GroupListOp::Update(placed.list, payload)),],
-            )
-            .get_data(),
-        );
-        assert_eq!(
-            state
-                .get_data()
-                .get_inner_data()
-                .colloscope
-                .group_list(placed.list),
-            Some(&placements),
         );
     }
 
@@ -1552,11 +1143,7 @@ mod tests {
         let placed = placed_list();
         let mut base = placed.base;
         let short = match base.apply(
-            Op::GroupList(GroupListOp::Add(automatic_list(
-                "Petite liste",
-                2,
-                BTreeSet::new(),
-            ))),
+            Op::GroupList(GroupListOp::Add(make_group_list("Petite liste", 2))),
             (OpCategory::GroupLists, "Préparation".into()),
         ) {
             Ok(Some(NewId::GroupListId(id))) => id,
@@ -2104,12 +1691,12 @@ mod tests {
             "the fixture's Divination list should serve its subject on all three periods",
         );
 
-        let (for_potions, potions_placements) = prefilled_list(
+        let (for_potions, potions_placements) = group_list_with_placements(
             "Potions (générée)",
             vec![BTreeSet::from([harry]), BTreeSet::from([ron])],
         );
         let (for_divination, divination_placements) =
-            prefilled_list("Divination (générée)", vec![BTreeSet::from([harry, ron])]);
+            group_list_with_placements("Divination (générée)", vec![BTreeSet::from([harry, ron])]);
         let potions_coverage = [(first, potions), (second, potions)];
         let divination_coverage = [
             (first, divination),
@@ -2164,7 +1751,7 @@ mod tests {
     #[test]
     fn generated_lists_trim_the_colles_their_new_bound_leaves_out_of_range() {
         let placed = placed_list();
-        let (payload, placements) = prefilled_list(
+        let (payload, placements) = group_list_with_placements(
             "Liste générée",
             vec![BTreeSet::from([placed.harry]), BTreeSet::from([placed.ron])],
         );
@@ -2250,14 +1837,10 @@ mod tests {
             Op::Subject(SubjectOp::Update(divination, excluding)),
         );
 
-        let sound = || {
-            (
-                automatic_list("Liste générée", 2, BTreeSet::new()),
-                BTreeMap::new(),
-            )
+        let sound = || (make_group_list("Liste générée", 2), BTreeMap::new());
+        let with_dead_student = || {
+            group_list_with_placements("Liste générée", vec![BTreeSet::from([dangling_student()])])
         };
-        let with_dead_student =
-            || prefilled_list("Liste générée", vec![BTreeSet::from([dangling_student()])]);
 
         let mut session = CascadeSession::new(base.clone());
         for (op, expected) in [
@@ -2367,7 +1950,7 @@ mod tests {
         assert!(warnings.is_empty(), "nothing to repair: {warnings:?}");
         assert_eq!(state.get_data(), base.get_data());
 
-        let payload = automatic_list("Liste orpheline", 2, BTreeSet::new());
+        let payload = make_group_list("Liste orpheline", 2);
         let op = GroupListsUpdateOp::AddGeneratedGroupLists(vec![(
             payload.clone(),
             BTreeMap::new(),
@@ -2392,81 +1975,16 @@ mod tests {
             .keys()
             .next()
             .expect("the example has students");
-        let existing_list = inner
-            .params
-            .group_lists
-            .group_list_map
-            .keys()
-            .next()
-            .expect("the example has a group list");
 
-        let two_groups = GroupList {
-            params: GroupListParameters {
-                name: "Test".into(),
-                group_names: vec![None, None],
-                ..Default::default()
-            },
-            legacy_prefilled: true,
-            legacy_excluded_students: BTreeSet::new(),
-        };
-        let excluded_list = GroupList {
-            params: GroupListParameters {
-                name: "Test".into(),
-                group_names: vec![None, None],
-                ..Default::default()
-            },
-            legacy_prefilled: false,
-            legacy_excluded_students: BTreeSet::from([student]),
-        };
+        let two_groups = GroupList::from_params(GroupListParameters {
+            name: "Test".into(),
+            group_names: vec![None, None],
+            ..Default::default()
+        });
 
         let out_of_bounds = BTreeMap::from([(student, 2)]);
-        let placed_excluded = BTreeMap::from([(student, 0)]);
 
         let mut session = CascadeSession::new(base.clone());
-
-        // AddNewGroupList
-        assert_eq!(
-            GroupListsUpdateOp::AddNewGroupList(two_groups.clone(), out_of_bounds.clone())
-                .apply_to_session(&mut session)
-                .unwrap_err(),
-            GroupListsUpdateError::AddNewGroupList(AddNewGroupListError::GroupNumOutOfBounds(
-                student, 2
-            )),
-        );
-        assert_eq!(
-            GroupListsUpdateOp::AddNewGroupList(excluded_list.clone(), placed_excluded.clone())
-                .apply_to_session(&mut session)
-                .unwrap_err(),
-            GroupListsUpdateError::AddNewGroupList(
-                AddNewGroupListError::ExcludedStudentInPlacements(student),
-            ),
-        );
-
-        // UpdateGroupList
-        assert_eq!(
-            GroupListsUpdateOp::UpdateGroupList(
-                existing_list,
-                two_groups.clone(),
-                Some(out_of_bounds.clone()),
-            )
-            .apply_to_session(&mut session)
-            .unwrap_err(),
-            GroupListsUpdateError::UpdateGroupList(UpdateGroupListError::GroupNumOutOfBounds(
-                student, 2
-            )),
-        );
-        assert_eq!(
-            GroupListsUpdateOp::UpdateGroupList(
-                existing_list,
-                excluded_list.clone(),
-                Some(placed_excluded.clone()),
-            )
-            .apply_to_session(&mut session)
-            .unwrap_err(),
-            GroupListsUpdateError::UpdateGroupList(
-                UpdateGroupListError::ExcludedStudentInPlacements(student),
-            ),
-        );
 
         // AddGeneratedGroupLists
         assert_eq!(
@@ -2479,18 +1997,6 @@ mod tests {
             .unwrap_err(),
             GroupListsUpdateError::AddGeneratedGroupLists(
                 AddGeneratedGroupListsError::GroupNumOutOfBounds(student, 2),
-            ),
-        );
-        assert_eq!(
-            GroupListsUpdateOp::AddGeneratedGroupLists(vec![(
-                excluded_list,
-                placed_excluded,
-                BTreeSet::new(),
-            )])
-            .apply_to_session(&mut session)
-            .unwrap_err(),
-            GroupListsUpdateError::AddGeneratedGroupLists(
-                AddGeneratedGroupListsError::ExcludedStudentInPlacements(student),
             ),
         );
 

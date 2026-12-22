@@ -279,21 +279,6 @@ const SPEC_COMPLETE_EXAMPLE: &str = r#"{
       "minimum_spec_version": 2,
       "needed_entry": true,
       "content": {
-        "GroupLists": [
-          {
-            "id": 8,
-            "name": "Groupes de maths",
-            "students_per_group": { "min": 1, "max": 2 },
-            "group_names": ["Groupe 1", null],
-            "filling": { "Automatic": { "excluded_students": [] } }
-          }
-        ]
-      }
-    },
-    {
-      "minimum_spec_version": 2,
-      "needed_entry": true,
-      "content": {
         "GroupListAssociations": [
           { "period_id": 1, "subject_id": 2, "group_list_id": 8 }
         ]
@@ -331,6 +316,20 @@ const SPEC_COMPLETE_EXAMPLE: &str = r#"{
             }
           ]
         }
+      }
+    },
+    {
+      "minimum_spec_version": 3,
+      "needed_entry": true,
+      "content": {
+        "UnifiedGroupLists": [
+          {
+            "id": 8,
+            "name": "Groupes de maths",
+            "students_per_group": { "min": 1, "max": 2 },
+            "group_names": ["Groupe 1", null]
+          }
+        ]
       }
     }
   ]
@@ -552,8 +551,6 @@ fn known_block_with_non_canonical_envelope_values_is_rejected() {
         },
         "colloscope_enabled": true,
         "all_groups_enabled": true,
-        "automatic_groups_enabled": false,
-        "prefilled_groups_enabled": false,
         "per_group_list_enabled": true,
         "colloscope_config": {
             "sheet_name": "Colloscope",
@@ -574,18 +571,6 @@ fn known_block_with_non_canonical_envelope_values_is_rejected() {
             "show_emails": true,
             "show_tel": false
         },
-        "automatic_groups_config": {
-            "sheet_name": "Groupes automatiques",
-            "orientation": null,
-            "show_emails": true,
-            "show_tel": false
-        },
-        "prefilled_groups_config": {
-            "sheet_name": "Groupes préremplis",
-            "orientation": null,
-            "show_emails": true,
-            "show_tel": false
-        },
         "per_group_list_config": {
             "orientation": "Portrait",
             "show_emails": true,
@@ -602,6 +587,25 @@ fn known_block_with_non_canonical_envelope_values_is_rejected() {
     assert_eq!(
         expect_decode_error(&export_settings_needed),
         DecodeError::MismatchedSpecRequirementInEntry("ExportSettings")
+    );
+
+    const UNIFIED_GROUP_LISTS_BLOCK: &str = r#"{ "UnifiedGroupLists": [
+        {
+            "id": 8,
+            "name": "Liste A",
+            "students_per_group": { "min": 2, "max": 3 },
+            "group_names": [null]
+        }
+    ] }"#;
+    let unified_gl_spec_2 = document(&[entry_at(2, true, UNIFIED_GROUP_LISTS_BLOCK)]);
+    assert_eq!(
+        expect_decode_error(&unified_gl_spec_2),
+        DecodeError::MismatchedSpecRequirementInEntry("UnifiedGroupLists")
+    );
+    let unified_gl_not_needed = document(&[entry_at(3, false, UNIFIED_GROUP_LISTS_BLOCK)]);
+    assert_eq!(
+        expect_decode_error(&unified_gl_not_needed),
+        DecodeError::MismatchedSpecRequirementInEntry("UnifiedGroupLists")
     );
 
     let legacy_export_spec_3 = document(&[entry_at(3, true, LEGACY_DEFAULT_EXPORT_CONFIG_BLOCK)]);
@@ -3013,7 +3017,14 @@ fn document_with_all_references_resolving_decodes() {
 
     let (inner, caveats) =
         deserialize_data(&content).expect("Document with resolving references should decode");
-    assert!(caveats.is_empty());
+    assert_eq!(
+        caveats,
+        std::collections::BTreeSet::from([Caveat::LegacyDataIgnored(
+            collomatique_storage::LegacyDataIgnored::GroupListExcludedStudents {
+                group_list_name: "Groupes de maths".to_string(),
+            }
+        )])
+    );
     let _data = gate(inner);
 }
 
@@ -3596,8 +3607,6 @@ const DEFAULT_EXPORT_SETTINGS_BLOCK: &str = r#"{ "ExportSettings": {
     },
     "colloscope_enabled": true,
     "all_groups_enabled": true,
-    "automatic_groups_enabled": false,
-    "prefilled_groups_enabled": false,
     "per_group_list_enabled": true,
     "colloscope_config": {
         "sheet_name": "Colloscope",
@@ -3614,18 +3623,6 @@ const DEFAULT_EXPORT_SETTINGS_BLOCK: &str = r#"{ "ExportSettings": {
     },
     "all_groups_config": {
         "sheet_name": "Tous les groupes",
-        "orientation": null,
-        "show_emails": true,
-        "show_tel": false
-    },
-    "automatic_groups_config": {
-        "sheet_name": "Groupes automatiques",
-        "orientation": null,
-        "show_emails": true,
-        "show_tel": false
-    },
-    "prefilled_groups_config": {
-        "sheet_name": "Groupes préremplis",
         "orientation": null,
         "show_emails": true,
         "show_tel": false
@@ -3703,8 +3700,6 @@ fn export_settings_round_trips_with_canonical_envelope() {
             },
             "colloscope_enabled": false,
             "all_groups_enabled": true,
-            "automatic_groups_enabled": true,
-            "prefilled_groups_enabled": false,
             "per_group_list_enabled": false,
             "colloscope_config": {
                 "sheet_name": "Feuille colles",
@@ -3724,18 +3719,6 @@ fn export_settings_round_trips_with_canonical_envelope() {
                 "orientation": "Landscape",
                 "show_emails": false,
                 "show_tel": true
-            },
-            "automatic_groups_config": {
-                "sheet_name": "Auto",
-                "orientation": "Portrait",
-                "show_emails": true,
-                "show_tel": true
-            },
-            "prefilled_groups_config": {
-                "sheet_name": "Fixes",
-                "orientation": null,
-                "show_emails": false,
-                "show_tel": false
             },
             "per_group_list_config": {
                 "orientation": "Landscape",
@@ -3759,7 +3742,7 @@ fn export_settings_round_trips_with_canonical_envelope() {
         collomatique_state_colloscopes::export_config::StudentNameFormat::FirstnameOnly
     );
     assert!(!ec.colloscope_enabled);
-    assert!(ec.automatic_groups_enabled);
+    assert!(ec.all_groups_enabled);
     assert!(!ec.colloscope_config.display_periods);
     assert_eq!(ec.colloscope_config.sheet_name, "Feuille colles");
     assert!(ec.per_group_list_config.center_vertically);
@@ -3942,7 +3925,12 @@ fn legacy_spec2_export_config_migrates_fully_and_reserializes_to_spec3() {
     ]);
 
     let (inner, caveats) = deserialize_data(&content).expect("Legacy spec-2 file should decode");
-    assert!(caveats.is_empty());
+    assert_eq!(
+        caveats,
+        std::collections::BTreeSet::from([Caveat::LegacyDataIgnored(
+            collomatique_storage::LegacyDataIgnored::SplitGroupExportSheets
+        )])
+    );
     let data = gate(inner);
     let inner = data.get_inner_data();
 
@@ -4027,7 +4015,8 @@ fn legacy_spec2_export_config_migrates_fully_and_reserializes_to_spec3() {
         StudentNameFormat::SurnameAndFirstname
     );
     assert!(!inner.export_config.colloscope_enabled);
-    assert!(inner.export_config.automatic_groups_enabled);
+    assert!(inner.export_config.all_groups_enabled);
+    assert_eq!(inner.export_config.all_groups_config.sheet_name, "Groupes");
     assert_eq!(
         inner.export_config.colloscope_config.sheet_name,
         "Colloscope 2025"
@@ -4178,5 +4167,429 @@ fn legacy_export_config_conflicts_with_display_config_and_export_settings_in_any
                 second: "DisplayConfig",
             }
         );
+    }
+}
+
+#[test]
+fn unified_group_lists_round_trips_with_canonical_envelope() {
+    let content = document(&[
+        entry(
+            r#"{ "Students": [
+                { "id": 5, "surname": "Potter", "firstname": "Harry", "tel": null, "email": null, "excluded_periods": [] },
+                { "id": 6, "surname": "Granger", "firstname": "Hermione", "tel": null, "email": null, "excluded_periods": [] }
+            ] }"#,
+        ),
+        entry_at(
+            3,
+            true,
+            r#"{ "UnifiedGroupLists": [
+                {
+                    "id": 10,
+                    "name": "Groupes de maths",
+                    "students_per_group": { "min": 2, "max": 3 },
+                    "group_names": ["Gryffondor", null]
+                },
+                {
+                    "id": 11,
+                    "name": "Groupes de physique",
+                    "students_per_group": { "min": 1, "max": 2 },
+                    "group_names": [null, null]
+                }
+            ] }"#,
+        ),
+        entry(
+            r#"{ "Colloscope": {
+                "interrogations": [],
+                "group_lists": [
+                    { "group_list_id": 10, "students": [{ "student_id": 5, "group": 0 }, { "student_id": 6, "group": 1 }] },
+                    { "group_list_id": 11, "students": [{ "student_id": 5, "group": 1 }] }
+                ]
+            } }"#,
+        ),
+    ]);
+
+    let (inner, caveats) = deserialize_data(&content).expect("UnifiedGroupLists should decode");
+    assert!(caveats.is_empty());
+    let data = gate(inner);
+    assert_eq!(
+        data.get_inner_data()
+            .params
+            .group_lists
+            .group_list_map
+            .len(),
+        2
+    );
+
+    let reserialized =
+        serialize_data(data.get_inner_data()).expect("The document should be writable");
+    let value: serde_json::Value = serde_json::from_str(&reserialized).unwrap();
+    let entries = value["entries"].as_array().unwrap();
+    assert!(
+        entries
+            .iter()
+            .all(|e| e["content"].get("GroupLists").is_none()),
+        "spec-3 writer must never emit legacy GroupLists"
+    );
+    let unified_entry = entries
+        .iter()
+        .find(|e| e["content"].get("UnifiedGroupLists").is_some())
+        .expect("UnifiedGroupLists block should be present");
+    assert_eq!(unified_entry["minimum_spec_version"], serde_json::json!(3));
+    assert_eq!(unified_entry["needed_entry"], serde_json::json!(true));
+
+    let (decoded_again, caveats_again) =
+        deserialize_data(&reserialized).expect("Reserialized document should decode");
+    assert!(caveats_again.is_empty());
+    assert_eq!(gate(decoded_again), data);
+    assert_eq!(
+        serialize_data(data.get_inner_data()).expect("still writable"),
+        reserialized
+    );
+}
+
+#[test]
+fn unified_group_lists_is_omitted_when_empty() {
+    let explicit_empty = document(&[entry_at(3, true, r#"{ "UnifiedGroupLists": [] }"#)]);
+    let (inner, caveats) = deserialize_data(&explicit_empty).expect("Empty block should decode");
+    assert!(caveats.is_empty());
+    let data = gate(inner);
+    let reserialized = serialize_data(data.get_inner_data()).expect("Should be writable");
+    let value: serde_json::Value = serde_json::from_str(&reserialized).unwrap();
+    assert_eq!(value["entries"], serde_json::json!([]));
+}
+
+#[test]
+fn unified_group_lists_rejects_missing_and_unknown_fields_including_filling() {
+    let with_filling = document(&[entry_at(
+        3,
+        true,
+        r#"{ "UnifiedGroupLists": [{
+            "id": 10,
+            "name": "Liste",
+            "students_per_group": { "min": 1, "max": 2 },
+            "group_names": [],
+            "filling": { "Automatic": { "excluded_students": [] } }
+        }] }"#,
+    )]);
+    let DecodeError::IllformedBlock { block, .. } = expect_decode_error(&with_filling) else {
+        panic!("expected IllformedBlock");
+    };
+    assert_eq!(block, "UnifiedGroupLists");
+
+    let missing_group_names = document(&[entry_at(
+        3,
+        true,
+        r#"{ "UnifiedGroupLists": [{
+            "id": 10,
+            "name": "Liste",
+            "students_per_group": { "min": 1, "max": 2 }
+        }] }"#,
+    )]);
+    let DecodeError::IllformedBlock { block, .. } = expect_decode_error(&missing_group_names)
+    else {
+        panic!("expected IllformedBlock");
+    };
+    assert_eq!(block, "UnifiedGroupLists");
+}
+
+#[test]
+fn legacy_group_lists_and_unified_group_lists_conflict_in_any_order() {
+    let legacy = entry(r#"{ "GroupLists": [] }"#);
+    let unified = entry_at(3, true, r#"{ "UnifiedGroupLists": [] }"#);
+    for entries in [vec![legacy.clone(), unified.clone()], vec![unified, legacy]] {
+        assert_eq!(
+            expect_decode_error(&document(&entries)),
+            DecodeError::ConflictingBlocks {
+                first: "GroupLists",
+                second: "UnifiedGroupLists",
+            }
+        );
+    }
+}
+
+#[test]
+fn legacy_spec2_prefilled_group_list_migrates_without_caveat_and_moves_placements_to_colloscope() {
+    let content = document(&[
+        entry(
+            r#"{ "Students": [
+                { "id": 5, "surname": "Potter", "firstname": "Harry", "tel": null, "email": null, "excluded_periods": [] },
+                { "id": 6, "surname": "Granger", "firstname": "Hermione", "tel": null, "email": null, "excluded_periods": [] }
+            ] }"#,
+        ),
+        entry(
+            r#"{ "GroupLists": [{
+                "id": 10,
+                "name": "Préremplie",
+                "students_per_group": { "min": 1, "max": 2 },
+                "group_names": ["A", "B"],
+                "filling": {
+                    "Prefilled": {
+                        "groups": [
+                            { "students": [5] },
+                            { "students": [6] }
+                        ]
+                    }
+                }
+            }] }"#,
+        ),
+    ]);
+
+    let (inner, caveats) = deserialize_data(&content).expect("Legacy prefilled should decode");
+    assert!(caveats.is_empty(), "prefilled migration must emit 0 caveat");
+    let data = gate(inner);
+
+    let placements: Vec<(u64, u32)> = data
+        .get_inner_data()
+        .colloscope
+        .group_lists_iter()
+        .flat_map(|(_gl, map)| map.iter().map(|(s, &g)| (s.inner(), g)))
+        .collect();
+    assert_eq!(placements, vec![(5, 0), (6, 1)]);
+
+    let reserialized = serialize_data(data.get_inner_data()).expect("Should write spec 3");
+    let value: serde_json::Value = serde_json::from_str(&reserialized).unwrap();
+    let entries = value["entries"].as_array().unwrap();
+    assert!(
+        entries
+            .iter()
+            .any(|e| e["content"].get("UnifiedGroupLists").is_some())
+    );
+    assert!(
+        entries
+            .iter()
+            .any(|e| e["content"].get("Colloscope").is_some())
+    );
+    assert!(
+        entries
+            .iter()
+            .all(|e| e["content"].get("GroupLists").is_none())
+    );
+
+    let (reloaded, reloaded_caveats) = deserialize_data(&reserialized).expect("Should reload");
+    assert!(reloaded_caveats.is_empty());
+    assert_eq!(gate(reloaded), data);
+}
+
+#[test]
+fn legacy_spec2_automatic_group_list_caveat_depends_on_concerned_students_match() {
+    use collomatique_storage::LegacyDataIgnored;
+
+    let base_entries = vec![
+        entry(
+            r#"{ "GeneralPlanning": {
+                "first_week": null,
+                "periods": [{ "id": 1, "weeks": [{ "id": 2, "interrogations": true, "annotation": null }] }]
+            } }"#,
+        ),
+        entry(
+            r#"{ "Subjects": [{
+                "id": 3,
+                "name": "Maths",
+                "interrogation_parameters": {
+                    "students_per_group": { "min": 1, "max": 2 },
+                    "groups_per_interrogation": { "min": 1, "max": 1 },
+                    "duration_minutes": 60,
+                    "take_duration_into_account": true,
+                    "periodicity": { "ExactlyPeriodic": { "periodicity_in_weeks": 1 } }
+                },
+                "excluded_periods": []
+            }] }"#,
+        ),
+        entry(
+            r#"{ "Students": [
+                { "id": 5, "surname": "Potter", "firstname": "Harry", "tel": null, "email": null, "excluded_periods": [] },
+                { "id": 6, "surname": "Granger", "firstname": "Hermione", "tel": null, "email": null, "excluded_periods": [] }
+            ] }"#,
+        ),
+        // Only student 5 is enrolled in Maths on period 1 => S(L) = {5}.
+        entry(r#"{ "Assignments": [{ "period_id": 1, "subject_id": 3, "students": [5] }] }"#),
+        entry(
+            r#"{ "GroupListAssociations": [{ "period_id": 1, "subject_id": 3, "group_list_id": 10 }] }"#,
+        ),
+    ];
+
+    // Case 1: excluded_students = [6] => All \ {6} = {5} == S(L) => NO caveat.
+    let mut matching_entries = base_entries.clone();
+    matching_entries.push(entry(
+        r#"{ "GroupLists": [{
+            "id": 10,
+            "name": "Maths auto",
+            "students_per_group": { "min": 1, "max": 2 },
+            "group_names": [null],
+            "filling": { "Automatic": { "excluded_students": [6] } }
+        }] }"#,
+    ));
+    let (inner_match, caveats_match) =
+        deserialize_data(&document(&matching_entries)).expect("Matching legacy should decode");
+    let _ = gate(inner_match);
+    assert!(
+        caveats_match.is_empty(),
+        "no caveat when (All \\ excluded) == S(L), got {caveats_match:?}"
+    );
+
+    // Case 2: excluded_students = [] => All \ {} = {5, 6} != {5} == S(L) => caveat!
+    let mut mismatch_entries = base_entries;
+    mismatch_entries.push(entry(
+        r#"{ "GroupLists": [{
+            "id": 10,
+            "name": "Maths auto",
+            "students_per_group": { "min": 1, "max": 2 },
+            "group_names": [null],
+            "filling": { "Automatic": { "excluded_students": [] } }
+        }] }"#,
+    ));
+    let (inner_mismatch, caveats_mismatch) =
+        deserialize_data(&document(&mismatch_entries)).expect("Mismatch legacy should decode");
+    let data = gate(inner_mismatch);
+    assert_eq!(
+        caveats_mismatch,
+        std::collections::BTreeSet::from([Caveat::LegacyDataIgnored(
+            LegacyDataIgnored::GroupListExcludedStudents {
+                group_list_name: "Maths auto".to_string(),
+            }
+        )])
+    );
+
+    // Re-serializing into spec 3 drops the caveat on reload.
+    let reserialized = serialize_data(data.get_inner_data()).expect("Should serialize to spec 3");
+    let (reloaded, caveats_reloaded) =
+        deserialize_data(&reserialized).expect("Reserialized should decode");
+    assert!(caveats_reloaded.is_empty());
+    assert_eq!(gate(reloaded), data);
+}
+
+#[test]
+fn legacy_spec2_export_config_split_sheets_migration_priority_and_caveats() {
+    use collomatique_storage::LegacyDataIgnored;
+
+    let make_legacy = |all: bool, auto: bool, prefilled: bool| {
+        document(&[entry(&format!(
+            r#"{{ "ExportConfig": {{
+                "global": {{
+                    "background_color": {{ "red": 255, "green": 255, "blue": 255 }},
+                    "stripes_color_enabled": true,
+                    "stripes_color": {{ "red": 220, "green": 220, "blue": 230 }}
+                }},
+                "colloscope_enabled": true,
+                "all_groups_enabled": {all},
+                "automatic_groups_enabled": {auto},
+                "prefilled_groups_enabled": {prefilled},
+                "per_group_list_enabled": true,
+                "colloscope_config": {{
+                    "sheet_name": "Colloscope",
+                    "extra_info_column_enabled": true,
+                    "extra_info_column_name": "Info",
+                    "teacher_email_enabled": true,
+                    "teacher_email": "Contact",
+                    "teacher_tel_enabled": false,
+                    "teacher_tel": "",
+                    "orientation": "Landscape",
+                    "display_week_dates": true,
+                    "display_annotations": true,
+                    "no_interrogation_color": {{ "red": 140, "green": 140, "blue": 140 }},
+                    "annotation_color_enabled": true,
+                    "annotation_color": {{ "red": 255, "green": 255, "blue": 0 }},
+                    "extra_colors": []
+                }},
+                "all_groups_config": {{
+                    "sheet_name": "Feuille Tous",
+                    "orientation": null,
+                    "show_emails": true,
+                    "show_tel": false
+                }},
+                "automatic_groups_config": {{
+                    "sheet_name": "Feuille Auto",
+                    "orientation": "Portrait",
+                    "show_emails": false,
+                    "show_tel": true
+                }},
+                "prefilled_groups_config": {{
+                    "sheet_name": "Feuille Prefilled",
+                    "orientation": "Landscape",
+                    "show_emails": true,
+                    "show_tel": true
+                }},
+                "per_group_list_config": {{
+                    "orientation": "Portrait",
+                    "show_emails": true,
+                    "show_tel": false,
+                    "center_vertically": false
+                }}
+            }} }}"#
+        ))])
+    };
+
+    // 1. Neither split enabled -> no caveat, all_groups_enabled preserved.
+    let (inner, caveats) = deserialize_data(&make_legacy(false, false, false)).unwrap();
+    assert!(caveats.is_empty());
+    assert!(!inner.export_config.all_groups_enabled);
+    assert_eq!(
+        inner.export_config.all_groups_config.sheet_name,
+        "Feuille Tous"
+    );
+
+    // 2. all_groups_enabled + prefilled -> keeps all_groups_config + caveat.
+    let (inner, caveats) = deserialize_data(&make_legacy(true, false, true)).unwrap();
+    assert_eq!(
+        caveats,
+        std::collections::BTreeSet::from([Caveat::LegacyDataIgnored(
+            LegacyDataIgnored::SplitGroupExportSheets
+        )])
+    );
+    assert!(inner.export_config.all_groups_enabled);
+    assert_eq!(
+        inner.export_config.all_groups_config.sheet_name,
+        "Feuille Tous"
+    );
+
+    // 3. all_groups_enabled=false, only automatic -> takes automatic_groups_config + caveat.
+    let (inner, caveats) = deserialize_data(&make_legacy(false, true, false)).unwrap();
+    assert_eq!(
+        caveats,
+        std::collections::BTreeSet::from([Caveat::LegacyDataIgnored(
+            LegacyDataIgnored::SplitGroupExportSheets
+        )])
+    );
+    assert!(inner.export_config.all_groups_enabled);
+    assert_eq!(
+        inner.export_config.all_groups_config.sheet_name,
+        "Feuille Auto"
+    );
+
+    // 4. all_groups_enabled=false, both prefilled & automatic -> prefilled wins + caveat.
+    let (inner, caveats) = deserialize_data(&make_legacy(false, true, true)).unwrap();
+    assert_eq!(
+        caveats,
+        std::collections::BTreeSet::from([Caveat::LegacyDataIgnored(
+            LegacyDataIgnored::SplitGroupExportSheets
+        )])
+    );
+    assert!(inner.export_config.all_groups_enabled);
+    assert_eq!(
+        inner.export_config.all_groups_config.sheet_name,
+        "Feuille Prefilled"
+    );
+}
+
+#[test]
+fn export_settings_rejects_removed_split_group_fields() {
+    for extra in [
+        r#""automatic_groups_enabled": false,"#,
+        r#""prefilled_groups_enabled": false,"#,
+        r#""automatic_groups_config": { "sheet_name": "A", "orientation": null, "show_emails": true, "show_tel": false },"#,
+        r#""prefilled_groups_config": { "sheet_name": "P", "orientation": null, "show_emails": true, "show_tel": false },"#,
+    ] {
+        let content = document(&[entry_at(
+            3,
+            false,
+            &DEFAULT_EXPORT_SETTINGS_BLOCK.replace(
+                r#""colloscope_enabled": true,"#,
+                &format!(r#""colloscope_enabled": true, {extra}"#),
+            ),
+        )]);
+        let DecodeError::IllformedBlock { block, .. } = expect_decode_error(&content) else {
+            panic!("expected IllformedBlock for {extra}");
+        };
+        assert_eq!(block, "ExportSettings");
     }
 }

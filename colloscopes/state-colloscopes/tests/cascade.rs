@@ -228,34 +228,13 @@ fn slot_pairing_rule(
     .expect("the two parts name distinct slots")
 }
 
-/// A group list with `groups` unnamed groups and optional legacy exclusions.
-fn automatic_group_list(
-    name: &str,
-    groups: usize,
-    excluded_students: BTreeSet<StudentId>,
-) -> GroupList {
-    GroupList {
-        params: GroupListParameters {
-            name: name.into(),
-            group_names: vec![None; groups],
-            ..Default::default()
-        },
-        legacy_prefilled: false,
-        legacy_excluded_students: excluded_students,
-    }
-}
-
-/// A legacy-prefilled group list with `groups` unnamed groups.
-fn prefilled_group_list(name: &str, groups: usize) -> GroupList {
-    GroupList {
-        params: GroupListParameters {
-            name: name.into(),
-            group_names: vec![None; groups],
-            ..Default::default()
-        },
-        legacy_prefilled: true,
-        legacy_excluded_students: BTreeSet::new(),
-    }
+/// A group list with `groups` unnamed groups.
+fn make_group_list(name: &str, groups: usize) -> GroupList {
+    GroupList::from_params(GroupListParameters {
+        name: name.into(),
+        group_names: vec![None; groups],
+        ..Default::default()
+    })
 }
 
 /// The meaning of every landed fix, in order. The target is not a fix, so it
@@ -469,11 +448,7 @@ fn fixture_1b_a_fix_of_a_fix_of_the_target_lands_in_order() {
     // and the cell below cannot be filled at all (see the note above).
     let group_list: GroupListId = apply_new!(
         app,
-        Op::GroupList(GroupListOp::Add(automatic_group_list(
-            "Liste",
-            2,
-            BTreeSet::new()
-        ))),
+        Op::GroupList(GroupListOp::Add(make_group_list("Liste", 2))),
         NewId::GroupListId,
         "adding a group list"
     );
@@ -713,11 +688,7 @@ fn build_period_document(app: &mut AppState<Data, String>, depth: bool) -> Perio
 
     let group_list: GroupListId = apply_new!(
         app,
-        Op::GroupList(GroupListOp::Add(automatic_group_list(
-            "Liste",
-            2,
-            BTreeSet::new()
-        ))),
+        Op::GroupList(GroupListOp::Add(make_group_list("Liste", 2))),
         NewId::GroupListId,
         "adding a group list"
     );
@@ -903,24 +874,14 @@ fn fixture_1c_all_seven_period_sites_are_repaired() {
     );
 }
 
-/// Fixture `1d` — **confluence on one op**. Two different broken invariants
-/// whose arms emit the *same* fix.
+/// Fixture `1d` — shrinking `group_names` removes out-of-bounds placements.
 ///
-/// `invariants.rs` runs two independent `if`s over the same placement with no
-/// `else`, so one `GroupListOp::Update` that both shrinks `group_names` **and**
-/// adds a student to `excluded_students` makes both
-/// `ColloscopeStudentExcluded(gl, st)` and
+/// One `GroupListOp::Update` that shrinks `group_names` from 2 to 1 makes
 /// `ColloscopeStudentGroupOutOfBounds(gl, st, 1)` fire against a live
-/// colloscope row placing `st` at group 1. Both arms answer the same
-/// [Fix::RemoveStudentColloscopePlacement] — the collapse the vocabulary makes
-/// explicit.
-///
-/// The point of the fixture is the *second* half: whichever break is picked,
-/// the one fix kills both, the retry succeeds, and no second fix is ever
-/// requested. A redundant second fix would apply as a perfect no-op and the
-/// engine would panic — so "exactly one fix landed" is the real assertion here.
+/// colloscope row placing `st` at group 1. The cascade resolves it via
+/// [Fix::RemoveStudentColloscopePlacement], then retries the update cleanly.
 #[test]
-fn fixture_1d_two_invariants_resolved_by_one_fix() {
+fn fixture_1d_shrinking_group_list_removes_out_of_bounds_placement() {
     let mut app = AppState::<Data, String>::new(Data::new());
 
     let student: StudentId = apply_new!(
@@ -931,11 +892,7 @@ fn fixture_1d_two_invariants_resolved_by_one_fix() {
     );
     let group_list: GroupListId = apply_new!(
         app,
-        Op::GroupList(GroupListOp::Add(automatic_group_list(
-            "Liste",
-            2,
-            BTreeSet::new()
-        ))),
+        Op::GroupList(GroupListOp::Add(make_group_list("Liste", 2))),
         NewId::GroupListId,
         "adding a two-group list"
     );
@@ -948,8 +905,8 @@ fn fixture_1d_two_invariants_resolved_by_one_fix() {
         "placing the student in the second group",
     );
 
-    // One group left (so group 1 is out of bounds) *and* the student excluded.
-    let shrunk = automatic_group_list("Liste", 1, BTreeSet::from([student]));
+    // One group left (so group 1 is out of bounds).
+    let shrunk = make_group_list("Liste", 1);
 
     let mut data = app.get_data().clone();
     let (target, _new_info) = data.annotate(Op::GroupList(GroupListOp::Update(
@@ -1227,11 +1184,7 @@ fn fixture_2_teacher_removal_fans_out_below_the_root() {
     // on `(period, subject)` the bound is 0 and no cell can be filled at all.
     let group_list: GroupListId = apply_new!(
         app,
-        Op::GroupList(GroupListOp::Add(automatic_group_list(
-            "Liste",
-            2,
-            BTreeSet::new()
-        ))),
+        Op::GroupList(GroupListOp::Add(make_group_list("Liste", 2))),
         NewId::GroupListId,
         "adding a group list"
     );
@@ -1425,11 +1378,7 @@ fn fixture_3_a_rejected_fix_cascades_through_convergence_breaks() {
     );
     let group_list: GroupListId = apply_new!(
         app,
-        Op::GroupList(GroupListOp::Add(automatic_group_list(
-            "Liste",
-            2,
-            BTreeSet::new()
-        ))),
+        Op::GroupList(GroupListOp::Add(make_group_list("Liste", 2))),
         NewId::GroupListId,
         "adding a group list"
     );
@@ -1548,49 +1497,18 @@ fn fixture_3_a_rejected_fix_cascades_through_convergence_breaks() {
     );
 }
 
-/// Fixture `4` — **full site coverage for the student**, and the only fixture
-/// that reaches a group list at all.
+/// Fixture `4` — **full site coverage for the student**.
 ///
-/// `StudentRefSite` has five variants (`refs.rs:154-169`) and this document
-/// holds all five at once, so `StudentOp::Remove(st)` breaks five references in
-/// a single round and every fix hangs flat off the target. Five fixes land,
-/// then the target.
+/// Covers every `StudentRefSite` repaired on `StudentOp::Remove(st)`:
+/// - `gl1` and `gl3` carrying colloscope rows placing `st` →
+///   `ColloscopeGroupListStudent`;
+/// - a per-student settings override (`SettingsStudentKey`);
+/// - an assignments row holding `st` (`AssignmentsStudent { period, subject }`).
 ///
-/// Covering the five needs **three** group lists, because a filling is either
-/// `Prefilled` or `Automatic` and one list cannot play two of the roles:
-///
-/// - `gl1`, **prefilled**, one of whose groups holds `st` →
-///   `GroupListPrefilledStudent`;
-/// - `gl2`, **automatic**, excluding `st` → `GroupListExcludedStudent`;
-/// - `gl3`, **automatic**, *not* excluding `st`, carrying a colloscope row that
-///   places them → `ColloscopeGroupListStudent`. It has to be a third list:
-///   placing `st` in `gl2` would break `ColloscopeStudentExcluded`, and in `gl1`
-///   would break `ColloscopeGroupListPrefilled`, so either would be testing
-///   something else by accident;
-///
-/// plus a per-student settings override (`SettingsStudentKey`) and an
-/// assignments row holding `st` (`AssignmentsStudent { period, subject }`).
-///
-/// **Why the fixture is worth its weight: `gl1` and `gl2`.** Their two arms are
-/// the sealed `GroupList::new` rebuilds, each carrying an `.expect`. The
-/// innocent-state tests reach only their `None` branch, and no other fixture in
-/// this file reaches a group list at all — so without this one those two
-/// `.expect`s are never executed by any test in the suite. (`1c` covers the
-/// other two sealed rebuilds, `PairingRule` and `SlotPairingRule`.) It is also
-/// the only fixture exercising `SettingsOp::SetStudent`.
-///
-/// **A second student `st2`**, sitting in the *same* prefilled group, the *same*
-/// assignments row and the *same* colloscope row. Three of the five fixes carry
-/// a rebuilt collection, and the fixes are compared whole, so `st2` still being
-/// in each of them is what separates "the offending element left" from "the
-/// collection was cleared". The other two fixes need no bystander: the settings
-/// fix names its key, and `gl2`'s excluded set has only `st` in it by
-/// construction.
-///
-/// Content, not sequence: five simultaneous breaks means the engine genuinely
-/// picks, and pinning that pick is `1a`'s job.
+/// **A second student `st2`** sits in the *same* assignments row and *same*
+/// colloscope rows so that the rebuilt collections must retain `st2`.
 #[test]
-fn fixture_4_student_removal_covers_all_five_student_sites() {
+fn fixture_4_student_removal_covers_student_sites() {
     let mut app = AppState::<Data, String>::new(Data::new());
 
     let period: PeriodId = apply_new!(
@@ -1621,13 +1539,13 @@ fn fixture_4_student_removal_covers_all_five_student_sites() {
         "adding the innocent student"
     );
 
-    // Site 1: a legacy-prefilled list whose colloscope row holds the student —
+    // Site 1: first group list whose colloscope row holds the student —
     // and the bystander with them, so the rebuilt map has something to keep.
     let gl1: GroupListId = apply_new!(
         app,
-        Op::GroupList(GroupListOp::Add(prefilled_group_list("Prérempli", 2))),
+        Op::GroupList(GroupListOp::Add(make_group_list("Liste 1", 2))),
         NewId::GroupListId,
-        "adding the prefilled group list"
+        "adding the first group list"
     );
     apply_ok(
         &mut app,
@@ -1635,30 +1553,14 @@ fn fixture_4_student_removal_covers_all_five_student_sites() {
             gl1,
             BTreeMap::from([(student, 0), (other_student, 0)]),
         )),
-        "placing both students in the prefilled group list",
+        "placing both students in the first group list",
     );
-    // Site 2: an automatic list excluding the student.
-    let gl2: GroupListId = apply_new!(
-        app,
-        Op::GroupList(GroupListOp::Add(automatic_group_list(
-            "Exclusions",
-            2,
-            BTreeSet::from([student])
-        ))),
-        NewId::GroupListId,
-        "adding the excluding group list"
-    );
-    // Site 5: an automatic list that excludes nobody, so it can carry a
-    // colloscope row placing the student.
+    // Site 2: second group list carrying a colloscope row placing the student.
     let gl3: GroupListId = apply_new!(
         app,
-        Op::GroupList(GroupListOp::Add(automatic_group_list(
-            "Colloscope",
-            2,
-            BTreeSet::new()
-        ))),
+        Op::GroupList(GroupListOp::Add(make_group_list("Colloscope", 2))),
         NewId::GroupListId,
-        "adding the placed group list"
+        "adding the second group list"
     );
     apply_ok(
         &mut app,
@@ -1718,14 +1620,9 @@ fn fixture_4_student_removal_covers_all_five_student_sites() {
     let mut data = app.get_data().clone();
     let (target, _new_info) = data.annotate(Op::Student(StudentOp::Remove(student)));
 
-    let receipt = apply_cascade(&mut data, target).expect("the cascade repairs all five sites");
+    let receipt = apply_cascade(&mut data, target).expect("the cascade repairs all sites");
 
     let expected = vec![
-        Fix::RemoveStudentGroupListExclusion {
-            group_list: gl2,
-            student,
-            rebuilt: automatic_group_list("Exclusions", 2, BTreeSet::new()),
-        },
         Fix::ClearStudentSettings { student },
         Fix::RemoveStudentFromAssignmentRow {
             period,
@@ -1755,12 +1652,7 @@ fn fixture_4_student_removal_covers_all_five_student_sites() {
     assert_eq!(
         inner.colloscope.group_list(gl1),
         Some(&BTreeMap::from([(other_student, 0)])),
-        "the legacy-prefilled colloscope row lost the student and kept the other one"
-    );
-    assert_eq!(
-        inner.params.group_lists.group_list_map.get(&gl2),
-        Some(&automatic_group_list("Exclusions", 2, BTreeSet::new())),
-        "the excluding list no longer excludes them"
+        "the first colloscope row lost the student and kept the other one"
     );
     assert!(
         inner.params.settings.students.get(&student).is_none(),
@@ -1960,11 +1852,7 @@ fn build_week_pattern_document(app: &mut AppState<Data, String>) -> WeekPatternD
     // on `(period, subject)` the bound is 0 and no cell can be filled at all.
     let group_list: GroupListId = apply_new!(
         app,
-        Op::GroupList(GroupListOp::Add(automatic_group_list(
-            "Liste",
-            2,
-            BTreeSet::new()
-        ))),
+        Op::GroupList(GroupListOp::Add(make_group_list("Liste", 2))),
         NewId::GroupListId,
         "adding a group list"
     );
@@ -2845,11 +2733,7 @@ fn rejection_3_an_out_of_bounds_group_convicts_the_interrogation() {
     );
     let group_list: GroupListId = apply_new!(
         app,
-        Op::GroupList(GroupListOp::Add(automatic_group_list(
-            "Liste",
-            3,
-            BTreeSet::new()
-        ))),
+        Op::GroupList(GroupListOp::Add(make_group_list("Liste", 3))),
         NewId::GroupListId,
         "adding the group list of three groups"
     );

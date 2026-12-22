@@ -72,13 +72,9 @@ pub struct ExportConfig {
     pub global: GlobalConfig,
     pub colloscope_enabled: bool,
     pub all_groups_enabled: bool,
-    pub automatic_groups_enabled: bool,
-    pub prefilled_groups_enabled: bool,
     pub per_group_list_enabled: bool,
     pub colloscope_config: ColloscopeConfig,
     pub all_groups_config: PerStudentGroupsConfig,
-    pub automatic_groups_config: PerStudentGroupsConfig,
-    pub prefilled_groups_config: PerStudentGroupsConfig,
     pub per_group_list_config: PerGroupListConfig,
 }
 
@@ -135,24 +131,6 @@ impl PerStudentGroupsConfig {
             show_tel: false,
         }
     }
-
-    pub fn default_automatic_groups() -> Self {
-        Self {
-            sheet_name: "Groupes automatiques".into(),
-            orientation: None,
-            show_emails: true,
-            show_tel: false,
-        }
-    }
-
-    pub fn default_prefilled_groups() -> Self {
-        Self {
-            sheet_name: "Groupes préremplis".into(),
-            orientation: None,
-            show_emails: true,
-            show_tel: false,
-        }
-    }
 }
 
 impl Default for ExportConfig {
@@ -161,13 +139,9 @@ impl Default for ExportConfig {
             global: GlobalConfig::default(),
             colloscope_enabled: true,
             all_groups_enabled: true,
-            automatic_groups_enabled: false,
-            prefilled_groups_enabled: false,
             per_group_list_enabled: true,
             colloscope_config: ColloscopeConfig::default(),
             all_groups_config: PerStudentGroupsConfig::default_all_groups(),
-            automatic_groups_config: PerStudentGroupsConfig::default_automatic_groups(),
-            prefilled_groups_config: PerStudentGroupsConfig::default_prefilled_groups(),
             per_group_list_config: PerGroupListConfig::default(),
         }
     }
@@ -212,8 +186,6 @@ mod tests {
             },
             colloscope_enabled: false,
             all_groups_enabled: false,
-            automatic_groups_enabled: true,
-            prefilled_groups_enabled: true,
             per_group_list_enabled: false,
             colloscope_config: ColloscopeConfig {
                 sheet_name: "Feuille".into(),
@@ -230,18 +202,6 @@ mod tests {
             },
             all_groups_config: PerStudentGroupsConfig {
                 sheet_name: "Tous".into(),
-                orientation: Some(PageOrientation::Landscape),
-                show_emails: false,
-                show_tel: true,
-            },
-            automatic_groups_config: PerStudentGroupsConfig {
-                sheet_name: "Auto".into(),
-                orientation: Some(PageOrientation::Portrait),
-                show_emails: false,
-                show_tel: true,
-            },
-            prefilled_groups_config: PerStudentGroupsConfig {
-                sheet_name: "Prérempli".into(),
                 orientation: Some(PageOrientation::Landscape),
                 show_emails: false,
                 show_tel: true,

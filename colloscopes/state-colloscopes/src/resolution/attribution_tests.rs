@@ -32,8 +32,8 @@ use collomatique_state::{FixOp, Fixable, InMemoryData};
 
 use super::Fix;
 use super::innocent_tests::{
-    automatic_group_list, build_valid_document, dress_subject_in_pattern, make_slot, pairing_rule,
-    plain_student, plain_subject, slot_pairing_rule,
+    build_valid_document, dress_subject_in_pattern, make_slot, pairing_rule, plain_student,
+    plain_subject, slot_pairing_rule,
 };
 use crate::Data;
 use crate::incompats::{IncompatLevel, Incompatibility};
@@ -507,26 +507,6 @@ fn a_doomed_forced_display_orientation_answers_clear_slot_orientation() {
 }
 
 #[test]
-fn a_dying_student_a_list_excludes_answers_remove_student_group_list_exclusion() {
-    let (data, doc) = build_valid_document();
-    let rebuilt = automatic_group_list("Exclusions", 2, BTreeSet::new());
-
-    assert_fix(
-        &data,
-        dangling(Reference::Student {
-            target: doc.excluded_student,
-            site: StudentRefSite::GroupListExcludedStudent(doc.excluding_group_list),
-        }),
-        Fix::RemoveStudentGroupListExclusion {
-            group_list: doc.excluding_group_list,
-            student: doc.excluded_student,
-            rebuilt: rebuilt.clone(),
-        },
-        AnnotatedGroupListOp::Update(doc.excluding_group_list, rebuilt).into(),
-    );
-}
-
-#[test]
 fn a_dying_students_own_limits_answer_clear_student_settings() {
     let (data, doc) = build_valid_document();
 
@@ -588,10 +568,6 @@ fn a_student_who_must_leave_a_colloscope_row_answers_remove_student_colloscope_p
                 target: doc.student,
                 site: StudentRefSite::ColloscopeGroupListStudent(doc.group_list),
             }),
-            convergence(Convergence::ColloscopeStudentExcluded(
-                doc.group_list,
-                doc.student,
-            )),
             // The group number is the one the student actually holds — the arm
             // compares it before removing the placement.
             convergence(Convergence::ColloscopeStudentGroupOutOfBounds(

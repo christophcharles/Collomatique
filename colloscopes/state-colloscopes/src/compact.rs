@@ -369,33 +369,25 @@ mod tests {
             group_list_map: [
                 (
                     group_list_a,
-                    GroupList {
-                        params: GroupListParameters {
-                            name: "Groupes A".into(),
-                            students_per_group: NonEmptyRangeInclusive::new(
-                                NonZeroU32::new(1).unwrap()..=NonZeroU32::new(3).unwrap(),
-                            )
-                            .expect("statically non-empty"),
-                            group_names: vec![None, None],
-                        },
-                        legacy_prefilled: false,
-                        legacy_excluded_students: BTreeSet::from([student_c]),
-                    },
+                    GroupList::from_params(GroupListParameters {
+                        name: "Groupes A".into(),
+                        students_per_group: NonEmptyRangeInclusive::new(
+                            NonZeroU32::new(1).unwrap()..=NonZeroU32::new(3).unwrap(),
+                        )
+                        .expect("statically non-empty"),
+                        group_names: vec![None, None],
+                    }),
                 ),
                 (
                     group_list_b,
-                    GroupList {
-                        params: GroupListParameters {
-                            name: "Groupes B".into(),
-                            students_per_group: NonEmptyRangeInclusive::new(
-                                NonZeroU32::new(1).unwrap()..=NonZeroU32::new(3).unwrap(),
-                            )
-                            .expect("statically non-empty"),
-                            group_names: vec![None, None],
-                        },
-                        legacy_prefilled: true,
-                        legacy_excluded_students: BTreeSet::new(),
-                    },
+                    GroupList::from_params(GroupListParameters {
+                        name: "Groupes B".into(),
+                        students_per_group: NonEmptyRangeInclusive::new(
+                            NonZeroU32::new(1).unwrap()..=NonZeroU32::new(3).unwrap(),
+                        )
+                        .expect("statically non-empty"),
+                        group_names: vec![None, None],
+                    }),
                 ),
             ]
             .into_iter()

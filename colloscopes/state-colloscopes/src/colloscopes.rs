@@ -188,9 +188,8 @@ impl Colloscope {
 /// indexed by group number `0..group_names.len()`.
 ///
 /// Reads placements from `colloscope.group_list(group_list_id)`: only live
-/// students in `params.students.student_map` are included, students in
-/// `group_list.legacy_excluded_students` are omitted, and out-of-range group
-/// numbers are ignored.
+/// students in `params.students.student_map` are included, and out-of-range
+/// group numbers are ignored.
 fn members_by_group(
     params: &Parameters,
     colloscope: &Colloscope,
@@ -202,9 +201,7 @@ fn members_by_group(
 
     if let Some(placements) = colloscope.group_list(group_list_id) {
         for (&student_id, &group_num) in placements {
-            if !params.students.student_map.contains(&student_id)
-                || group_list.legacy_excluded_students.contains(&student_id)
-            {
+            if !params.students.student_map.contains(&student_id) {
                 continue;
             }
             if let Some(bucket) = by_group.get_mut(group_num as usize) {
@@ -293,14 +290,10 @@ fn student_sits_at_interrogation(
     };
     let group_count = group_list.params().group_names.len();
 
-    let student_group = if group_list.legacy_excluded_students.contains(&student) {
-        None
-    } else {
-        colloscope
-            .group_list(group_list_id)
-            .and_then(|placements| placements.get(&student).copied())
-            .filter(|&group_num| (group_num as usize) < group_count)
-    };
+    let student_group = colloscope
+        .group_list(group_list_id)
+        .and_then(|placements| placements.get(&student).copied())
+        .filter(|&group_num| (group_num as usize) < group_count);
 
     student_group.is_some_and(|group_num| assigned_groups.contains(&group_num))
 }
@@ -602,7 +595,7 @@ impl crate::Data {
                     return Err(ColloscopePrecheckError::InvalidGroupListId(*group_list_id));
                 }
 
-                // stripped: is_prefilled guard + validate_group_list_placements
+                // stripped: validate_group_list_placements
 
                 // Read the prior placements for the reverse op, then write.
                 let old_placements = self
@@ -1636,20 +1629,16 @@ mod incompat_violations_tests {
         ])
         .unwrap();
 
-        // Prefilled group list shared between subj_a and subj_b with both students in group 0.
-        let prefilled = GroupList {
-            params: GroupListParameters {
-                name: "Prefilled shared".into(),
-                group_names: vec![None, None],
-                ..GroupListParameters::default()
-            },
-            legacy_prefilled: true,
-            legacy_excluded_students: BTreeSet::new(),
-        };
+        // Shared group list between subj_a and subj_b with both students in group 0.
+        let shared = GroupList::from_params(GroupListParameters {
+            name: "Shared".into(),
+            group_names: vec![None, None],
+            ..GroupListParameters::default()
+        });
         data.params
             .group_lists
             .group_list_map
-            .insert(gl_prefilled, prefilled);
+            .insert(gl_prefilled, shared);
         data.colloscope
             .set_group_list(gl_prefilled, BTreeMap::from([(st_both, 0), (st_only_a, 0)]));
         data.params

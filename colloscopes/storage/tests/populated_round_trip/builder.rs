@@ -616,8 +616,8 @@ pub fn build_rich_data() -> Data {
         IncompatId
     );
 
-    // Group lists: a prefilled one (mixed named/unnamed groups) and an
-    // automatic one (with an excluded student), both associated to subjects
+    // Group lists: two unified lists with mixed named/unnamed groups, both
+    // associated to subjects and populated in the colloscope
     let maths_params = GroupListParameters {
         name: "Groupes de maths".to_string(),
         students_per_group: ner(nz(2)..=nz(3)),
@@ -625,11 +625,7 @@ pub fn build_rich_data() -> Data {
     };
     let group_list_maths = apply_new_id!(
         &mut state,
-        Op::GroupList(GroupListOp::Add(GroupList {
-            params: maths_params,
-            legacy_prefilled: true,
-            legacy_excluded_students: BTreeSet::new(),
-        })),
+        Op::GroupList(GroupListOp::Add(GroupList::from_params(maths_params))),
         "group list maths",
         GroupListId
     );
@@ -639,7 +635,7 @@ pub fn build_rich_data() -> Data {
             group_list_maths,
             BTreeMap::from([(student1, 0), (student2, 0), (student3, 1)]),
         )),
-        "prefill group list maths",
+        "fill group list maths",
     );
     let physics_params = GroupListParameters {
         name: "Groupes de physique".to_string(),
@@ -648,11 +644,7 @@ pub fn build_rich_data() -> Data {
     };
     let group_list_physics = apply_new_id!(
         &mut state,
-        Op::GroupList(GroupListOp::Add(GroupList {
-            params: physics_params,
-            legacy_prefilled: false,
-            legacy_excluded_students: BTreeSet::from([student4]),
-        })),
+        Op::GroupList(GroupListOp::Add(GroupList::from_params(physics_params))),
         "group list physics",
         GroupListId
     );
@@ -859,8 +851,6 @@ pub fn build_rich_data() -> Data {
             },
             colloscope_enabled: false,
             all_groups_enabled: true,
-            automatic_groups_enabled: false,
-            prefilled_groups_enabled: true,
             per_group_list_enabled: true,
             colloscope_config: export_config::ColloscopeConfig {
                 sheet_name: "Colloscope 2026".to_string(),
@@ -881,10 +871,6 @@ pub fn build_rich_data() -> Data {
                 show_emails: true,
                 show_tel: false,
             },
-            automatic_groups_config:
-                export_config::PerStudentGroupsConfig::default_automatic_groups(),
-            prefilled_groups_config:
-                export_config::PerStudentGroupsConfig::default_prefilled_groups(),
             per_group_list_config: export_config::PerGroupListConfig {
                 orientation: export_config::PageOrientation::Landscape,
                 show_emails: false,
@@ -1093,20 +1079,7 @@ fn check_all_sections_populated(data: &Data) {
             .any(|&level| level == IncompatLevel::NotEnforced)
     );
 
-    assert!(
-        params
-            .group_lists
-            .group_list_map
-            .values()
-            .any(|group_list| group_list.is_prefilled())
-    );
-    assert!(
-        params
-            .group_lists
-            .group_list_map
-            .values()
-            .any(|group_list| !group_list.is_prefilled())
-    );
+    assert!(params.group_lists.group_list_map.len() >= 2);
     assert!(!params.group_lists.subjects_associations.is_empty());
 
     assert!(!params.settings.students.is_empty());

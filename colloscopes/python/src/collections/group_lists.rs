@@ -33,8 +33,6 @@
 //! group-list generation: `doc.generate_group_lists` builds the lists and writes
 //! nothing, and this door lands what it built as one undo slot.
 
-use std::collections::BTreeMap;
-
 use pyo3::exceptions::PyIndexError;
 use pyo3::prelude::*;
 use pyo3::types::{PyAny, PyFrozenSet, PyTuple};
@@ -196,10 +194,7 @@ impl GroupLists {
         crate::results::created::<GroupList>(
             py,
             &self.doc,
-            UpdateOp::GroupLists(GroupListsUpdateOp::AddNewGroupList(
-                group_list,
-                BTreeMap::new(),
-            )),
+            UpdateOp::GroupLists(GroupListsUpdateOp::AddNewGroupList(group_list)),
             |new_id| match new_id {
                 NewId::GroupListId(id) => Some(id),
                 _ => None,
@@ -231,7 +226,7 @@ impl GroupLists {
 
         self.write(
             py,
-            UpdateOp::GroupLists(GroupListsUpdateOp::UpdateGroupList(id, group_list, None)),
+            UpdateOp::GroupLists(GroupListsUpdateOp::UpdateGroupList(id, group_list)),
         )
     }
 

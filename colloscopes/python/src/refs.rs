@@ -636,12 +636,6 @@ single_site! {
     WeekPatternExcludedWeek, one week_pattern: WeekPattern;
 }
 
-// Transitional until Step 8: removed when legacy_excluded_students is dropped from state-colloscopes.
-single_site! {
-    /// A student an automatic list's exclusion set names
-    GroupListExcludedStudent, one group_list: GroupList;
-}
-
 double_site! {
     /// A colloscope interrogation cell
     ///
@@ -894,14 +888,6 @@ pub(crate) fn student_sites(
     sites
         .iter()
         .map(|site| match site {
-            StudentRefSite::GroupListExcludedStudent(group_list) => build(
-                py,
-                GroupListExcludedStudent {
-                    doc: doc(),
-                    group_list: *group_list,
-                }
-                .init(),
-            ),
             StudentRefSite::SettingsStudentKey => build(
                 py,
                 SettingsOverride {
@@ -1190,7 +1176,6 @@ pub fn register(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_class::<WeekColorOverride>()?;
     m.add_class::<SlotOrientationOverride>()?;
     m.add_class::<WeekPatternExcludedWeek>()?;
-    m.add_class::<GroupListExcludedStudent>()?;
     m.add_class::<ColloscopeInterrogation>()?;
     m.add_class::<ColloscopeGroupListRow>()?;
     Ok(())

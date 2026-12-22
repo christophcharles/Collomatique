@@ -19,7 +19,7 @@ use collomatique_state_colloscopes::{
     teachers::Teacher,
     weeks::WeekDesc,
 };
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeSet;
 use std::num::NonZeroU32;
 
 /// Creates a front period with `weeks` trivially-active weeks, spliced in one
@@ -96,86 +96,6 @@ fn remove_student_with_settings_is_rejected() {
         "Remove student".into(),
     ) else {
         panic!("Removing the student should succeed once its settings entry is gone");
-    };
-}
-
-/// An automatic→automatic `GroupListOp::Update` (which swaps the filling
-/// while keeping the params — the ex-`SetFilling` move) must check the new
-/// `excluded_students` against students already placed in the colloscope
-/// entry of the list, exactly like the prefilled↔automatic transitions do.
-/// Before the fix, the op succeeded and left an excluded-but-placed student,
-/// panicking the internal invariant check (`ExcludedStudentInGroupList`).
-#[test]
-fn set_filling_excluding_placed_student_is_rejected() {
-    let mut app_state = AppState::<_, String>::new(Data::new());
-
-    let Ok(Some(NewId::StudentId(placed_student))) = app_state.apply(
-        Op::Student(StudentOp::Add(Student::default())),
-        "Add first student".into(),
-    ) else {
-        panic!("Unexpected result after adding the first student");
-    };
-    let Ok(Some(NewId::StudentId(other_student))) = app_state.apply(
-        Op::Student(StudentOp::Add(Student::default())),
-        "Add second student".into(),
-    ) else {
-        panic!("Unexpected result after adding the second student");
-    };
-
-    // Automatic (default) filling: the list has a colloscope entry
-    let Ok(Some(NewId::GroupListId(group_list_id))) = app_state.apply(
-        Op::GroupList(GroupListOp::Add(GroupList::default())),
-        "Add group list".into(),
-    ) else {
-        panic!("Unexpected result after adding the group list");
-    };
-
-    // Place the first student in group 0 of the colloscope entry
-    let Ok(None) = app_state.apply(
-        Op::Colloscope(ColloscopeOp::SetGroupList(
-            group_list_id,
-            BTreeMap::from([(placed_student, 0)]),
-        )),
-        "Place student in colloscope".into(),
-    ) else {
-        panic!("Unexpected result after placing the student");
-    };
-
-    // Excluding the placed student must fail (whole-value update keeping params)
-    let result = app_state.apply(
-        Op::GroupList(GroupListOp::Update(
-            group_list_id,
-            GroupList {
-                params: GroupListParameters::default(),
-                legacy_prefilled: false,
-                legacy_excluded_students: BTreeSet::from([placed_student]),
-            },
-        )),
-        "Exclude placed student".into(),
-    );
-    assert_eq!(
-        result,
-        Err(Error::BrokenInvariants(BTreeSet::from([
-            FixableInvariant::Convergence(Convergence::ColloscopeStudentExcluded(
-                group_list_id,
-                placed_student,
-            ))
-        ]))),
-    );
-
-    // Excluding a student that is not placed still works
-    let Ok(None) = app_state.apply(
-        Op::GroupList(GroupListOp::Update(
-            group_list_id,
-            GroupList {
-                params: GroupListParameters::default(),
-                legacy_prefilled: false,
-                legacy_excluded_students: BTreeSet::from([other_student]),
-            },
-        )),
-        "Exclude non-placed student".into(),
-    ) else {
-        panic!("Excluding a non-placed student should succeed");
     };
 }
 
@@ -346,9 +266,9 @@ fn update_shrinking_group_names_below_assigned_group_is_rejected() {
 }
 
 /// The reverse of a `GroupListOp::Remove` must restore the group list
-/// exactly, including its `legacy_prefilled` flag.
+/// exactly.
 #[test]
-fn remove_prefilled_group_list_round_trips_on_reverse() {
+fn remove_group_list_round_trips_on_reverse() {
     use collomatique_state::InMemoryData;
 
     let mut app_state = AppState::<_, String>::new(Data::new());
@@ -359,19 +279,6 @@ fn remove_prefilled_group_list_round_trips_on_reverse() {
     ) else {
         panic!("Unexpected result after adding the group list");
     };
-    let Ok(None) = app_state.apply(
-        Op::GroupList(GroupListOp::Update(
-            group_list_id,
-            GroupList {
-                params: GroupListParameters::default(),
-                legacy_prefilled: true,
-                legacy_excluded_students: BTreeSet::new(),
-            },
-        )),
-        "Make the group list prefilled".into(),
-    ) else {
-        panic!("Unexpected result after setting legacy_prefilled");
-    };
 
     // Same annotate → apply order as Manager::apply
     let mut data: Data = app_state.get_data().clone();
@@ -380,13 +287,13 @@ fn remove_prefilled_group_list_round_trips_on_reverse() {
     let (annotated, _new_id) = data.annotate(Op::GroupList(GroupListOp::Remove(group_list_id)));
     let rev = data
         .apply(&annotated)
-        .expect("removing an empty prefilled group list should succeed");
+        .expect("removing an empty group list should succeed");
     data.apply(&rev)
         .expect("the reverse of a successfully applied op must apply");
 
     assert!(
         data == before,
-        "undoing the removal must restore the prefilled filling \
+        "undoing the removal must restore the group list \
          and must not register a colloscope entry",
     );
 }

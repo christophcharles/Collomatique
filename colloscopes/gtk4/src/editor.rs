@@ -38,7 +38,7 @@ pub const DEFAULT_FILE_STEM: &str = "FichierSansNom";
 #[derive(Debug)]
 pub enum FileName {
     OkFile(PathBuf),
-    CaveatFile(PathBuf),
+    CaveatFile(PathBuf, BTreeSet<collomatique_storage::Caveat>),
     NewFile,
 }
 
@@ -49,7 +49,7 @@ impl FileName {
     /// and `None` for [FileName::NewFile].
     pub fn path(&self) -> Option<&PathBuf> {
         match self {
-            FileName::OkFile(path) | FileName::CaveatFile(path) => Some(path),
+            FileName::OkFile(path) | FileName::CaveatFile(path, _) => Some(path),
             FileName::NewFile => None,
         }
     }
@@ -595,15 +595,36 @@ impl EditorPanel {
     /// Tooltip for the "Enregistrer" button.
     ///
     /// Only caveat-loaded files get an explanation: saving them will ask for a
-    /// new location rather than overwriting the suspect original in place.
+    /// new location rather than overwriting the original in place.
     fn save_button_tooltip(&self) -> Option<String> {
-        match self.file_name {
-            FileName::CaveatFile(_) => Some(
+        let FileName::CaveatFile(_, caveats) = &self.file_name else {
+            return None;
+        };
+        let has_newer = caveats.iter().any(|c| {
+            matches!(
+                c,
+                collomatique_storage::Caveat::CreatedWithNewerVersion { .. }
+                    | collomatique_storage::Caveat::UnknownEntry { .. }
+            )
+        });
+        let has_legacy = caveats
+            .iter()
+            .any(|c| matches!(c, collomatique_storage::Caveat::LegacyDataIgnored(_)));
+        let msg = match (has_newer, has_legacy) {
+            (true, true) => {
+                "Ce fichier provient d'une version plus récente et contient d'anciennes données ignorées lors de la migration : « Enregistrer » demandera un nouvel emplacement."
+            }
+            (true, false) => {
                 "Ce fichier utilise un format qui n'est pas entièrement pris en charge (il provient probablement d'une version plus récente) : « Enregistrer » demandera un nouvel emplacement."
-                    .into(),
-            ),
-            FileName::OkFile(_) | FileName::NewFile => None,
-        }
+            }
+            (false, true) => {
+                "Ce fichier provient d'un ancien format et certaines données obsolètes ont été ignorées ou fusionnées à l'ouverture : « Enregistrer » demandera un nouvel emplacement."
+            }
+            (false, false) => {
+                "Ce fichier a été ouvert avec des avertissements : « Enregistrer » demandera un nouvel emplacement."
+            }
+        };
+        Some(msg.into())
     }
 
     fn send_msg_for_interface_update(&self, sender: ComponentSender<Self>) {
@@ -1760,7 +1781,7 @@ impl Component for EditorPanel {
                 FileName::OkFile(path) => {
                     sender.input(EditorInput::SaveCurrentFileAs(path.clone()));
                 }
-                FileName::CaveatFile(_) | FileName::NewFile => {
+                FileName::CaveatFile(_, _) | FileName::NewFile => {
                     sender.input(EditorInput::SaveAsClicked);
                 }
             },

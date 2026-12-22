@@ -340,11 +340,6 @@ pub fn prefilled_placements(
     placements
 }
 
-/// Builds a random set of legacy excluded students.
-pub fn excluded_students(rng: &mut ChaCha8Rng, student_ids: &[StudentId]) -> BTreeSet<StudentId> {
-    subset(rng, student_ids, 0.2).into_iter().collect()
-}
-
 pub fn limits(rng: &mut ChaCha8Rng) -> Limits {
     Limits {
         interrogations_per_week_min: if rng.random_bool(0.4) {
@@ -552,13 +547,9 @@ pub fn export_config(rng: &mut ChaCha8Rng) -> export_config::ExportConfig {
         global: global_config(rng),
         colloscope_enabled: rng.random_bool(0.5),
         all_groups_enabled: rng.random_bool(0.5),
-        automatic_groups_enabled: rng.random_bool(0.5),
-        prefilled_groups_enabled: rng.random_bool(0.5),
         per_group_list_enabled: rng.random_bool(0.5),
         colloscope_config: colloscope_config(rng),
         all_groups_config: per_student_groups_config(rng),
-        automatic_groups_config: per_student_groups_config(rng),
-        prefilled_groups_config: per_student_groups_config(rng),
         per_group_list_config: per_group_list_config(rng),
     }
 }

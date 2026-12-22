@@ -109,7 +109,6 @@ use serde::Serialize;
 use collomatique_state::{FixOp, Fixable};
 
 use crate::Data;
-use crate::group_lists::GroupList;
 use crate::ids::{
     GroupListId, IncompatId, PairingRuleId, PeriodId, SlotId, SlotPairingRuleId, StudentId,
     SubjectId, TeacherId, WeekId, WeekPatternId,
@@ -236,12 +235,6 @@ pub enum Fix {
     /// A slot loses its forced display text orientation and falls back to its
     /// subject's default.
     ClearSlotOrientation { slot: SlotId },
-    /// A group list stops excluding a student.
-    RemoveStudentGroupListExclusion {
-        group_list: GroupListId,
-        student: StudentId,
-        rebuilt: GroupList,
-    },
     /// A student loses their own limits and falls back to the global ones.
     ClearStudentSettings { student: StudentId },
     /// One student is unenrolled from a subject on a period; the others stay.
@@ -343,11 +336,6 @@ impl FixOp for Fix {
             Fix::ClearSlotOrientation { slot } => {
                 AnnotatedDisplayConfigOp::SetSlotOrientation(*slot, None).into()
             }
-            Fix::RemoveStudentGroupListExclusion {
-                group_list,
-                rebuilt,
-                ..
-            } => AnnotatedGroupListOp::Update(*group_list, rebuilt.clone()).into(),
             Fix::ClearStudentSettings { student } => {
                 AnnotatedSettingsOp::SetStudent(*student, None).into()
             }
@@ -685,19 +673,6 @@ impl Data {
     fn fix_student_ref(&self, student: StudentId, site: StudentRefSite) -> Option<Fix> {
         let params = &self.inner_data.params;
         match site {
-            StudentRefSite::GroupListExcludedStudent(group_list_id) => {
-                let group_list = params.group_lists.group_list_map.get(&group_list_id)?;
-                if !group_list.legacy_excluded_students.contains(&student) {
-                    return None;
-                }
-                let mut rebuilt = group_list.clone();
-                rebuilt.legacy_excluded_students.remove(&student);
-                Some(Fix::RemoveStudentGroupListExclusion {
-                    group_list: group_list_id,
-                    student,
-                    rebuilt,
-                })
-            }
             StudentRefSite::SettingsStudentKey => {
                 if !params.settings.students.contains(&student) {
                     return None;
@@ -1056,23 +1031,6 @@ impl Data {
                     slot: *slot,
                     week: *week,
                     groups: groups.clone(),
-                    rebuilt,
-                })
-            }
-            Convergence::ColloscopeStudentExcluded(group_list, student) => {
-                // The excluded set is likewise not read: adding a student to
-                // it must clean the placement, while placing an already-
-                // excluded student must be rejected. The presence test gives
-                // both.
-                let placements = colloscope.group_list(*group_list)?;
-                if !placements.contains_key(student) {
-                    return None;
-                }
-                let mut rebuilt = placements.clone();
-                rebuilt.remove(student);
-                Some(Fix::RemoveStudentColloscopePlacement {
-                    group_list: *group_list,
-                    student: *student,
                     rebuilt,
                 })
             }

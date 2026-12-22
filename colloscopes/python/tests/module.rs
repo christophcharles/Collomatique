@@ -522,6 +522,164 @@ fn caveated_file() -> (String, collomatique_settings::Version, u32) {
     (content, newer, spec)
 }
 
+const LEGACY_GROUP_LIST_NAME: &str = "Groupes de maths";
+
+/// A spec-2 document that triggers both `LegacyDataIgnored` caveats on load:
+/// an automatic group list whose `excluded_students` disagrees with its
+/// associated students, and an `ExportConfig` with split group sheets enabled.
+fn legacy_caveated_file() -> String {
+    let version = collomatique_settings::current_version();
+    format!(
+        r#"{{
+    "header": {{
+        "file_type": "Collomatique",
+        "produced_with_version": "{version}",
+        "file_content": "Colloscope"
+    }},
+    "entries": [
+        {{
+            "minimum_spec_version": 2,
+            "needed_entry": true,
+            "content": {{
+                "GeneralPlanning": {{
+                    "first_week": null,
+                    "periods": [
+                        {{
+                            "id": 1,
+                            "weeks": [
+                                {{ "id": 10, "interrogations": true, "annotation": null }}
+                            ]
+                        }}
+                    ]
+                }}
+            }}
+        }},
+        {{
+            "minimum_spec_version": 2,
+            "needed_entry": true,
+            "content": {{
+                "Subjects": [
+                    {{
+                        "id": 2,
+                        "name": "Mathématiques",
+                        "interrogation_parameters": {{
+                            "students_per_group": {{ "min": 1, "max": 3 }},
+                            "groups_per_interrogation": {{ "min": 1, "max": 1 }},
+                            "duration_minutes": 60,
+                            "take_duration_into_account": true,
+                            "periodicity": {{ "ExactlyPeriodic": {{ "periodicity_in_weeks": 2 }} }}
+                        }},
+                        "excluded_periods": []
+                    }}
+                ]
+            }}
+        }},
+        {{
+            "minimum_spec_version": 2,
+            "needed_entry": true,
+            "content": {{
+                "Students": [
+                    {{ "id": 4, "surname": "Potter", "firstname": "Harry", "tel": null, "email": null, "excluded_periods": [] }},
+                    {{ "id": 5, "surname": "Granger", "firstname": "Hermione", "tel": null, "email": null, "excluded_periods": [] }}
+                ]
+            }}
+        }},
+        {{
+            "minimum_spec_version": 2,
+            "needed_entry": true,
+            "content": {{
+                "Assignments": [
+                    {{ "period_id": 1, "subject_id": 2, "students": [4, 5] }}
+                ]
+            }}
+        }},
+        {{
+            "minimum_spec_version": 2,
+            "needed_entry": true,
+            "content": {{
+                "GroupLists": [
+                    {{
+                        "id": 8,
+                        "name": "{LEGACY_GROUP_LIST_NAME}",
+                        "students_per_group": {{ "min": 1, "max": 3 }},
+                        "group_names": [null, null],
+                        "filling": {{ "Automatic": {{ "excluded_students": [5] }} }}
+                    }}
+                ]
+            }}
+        }},
+        {{
+            "minimum_spec_version": 2,
+            "needed_entry": true,
+            "content": {{
+                "GroupListAssociations": [
+                    {{ "period_id": 1, "subject_id": 2, "group_list_id": 8 }}
+                ]
+            }}
+        }},
+        {{
+            "minimum_spec_version": 2,
+            "needed_entry": true,
+            "content": {{
+                "ExportConfig": {{
+                    "global": {{
+                        "background_color": {{ "red": 255, "green": 255, "blue": 255 }},
+                        "stripes_color_enabled": true,
+                        "stripes_color": {{ "red": 220, "green": 220, "blue": 230 }}
+                    }},
+                    "colloscope_enabled": true,
+                    "all_groups_enabled": false,
+                    "automatic_groups_enabled": false,
+                    "prefilled_groups_enabled": true,
+                    "per_group_list_enabled": true,
+                    "colloscope_config": {{
+                        "sheet_name": "Colloscope",
+                        "extra_info_column_enabled": true,
+                        "extra_info_column_name": "Info",
+                        "teacher_email_enabled": true,
+                        "teacher_email": "Contact",
+                        "teacher_tel_enabled": false,
+                        "teacher_tel": "",
+                        "orientation": "Landscape",
+                        "display_week_dates": true,
+                        "display_annotations": true,
+                        "no_interrogation_color": {{ "red": 140, "green": 140, "blue": 140 }},
+                        "annotation_color_enabled": true,
+                        "annotation_color": {{ "red": 255, "green": 255, "blue": 0 }},
+                        "extra_colors": []
+                    }},
+                    "all_groups_config": {{
+                        "sheet_name": "Groupes",
+                        "orientation": null,
+                        "show_emails": true,
+                        "show_tel": false
+                    }},
+                    "automatic_groups_config": {{
+                        "sheet_name": "Groupes auto",
+                        "orientation": null,
+                        "show_emails": true,
+                        "show_tel": false
+                    }},
+                    "prefilled_groups_config": {{
+                        "sheet_name": "Groupes pré-remplis",
+                        "orientation": "Portrait",
+                        "show_emails": false,
+                        "show_tel": true
+                    }},
+                    "per_group_list_config": {{
+                        "orientation": "Portrait",
+                        "show_emails": true,
+                        "show_tel": false,
+                        "center_vertically": false
+                    }}
+                }}
+            }}
+        }}
+    ]
+}}"#
+    )
+}
+
 /// The date the colles start goes in from python and comes out on disk
 ///
 /// The one write this api has so far, so it is also what says the write door
@@ -1220,6 +1378,36 @@ fn a_caveated_file_says_what_it_could_not_read() {
     assert!(caveats.is_empty());
 
     // The copy written elsewhere is the same document, so the same bytes.
+    let copy = std::fs::read_to_string(&target).expect("save(target) wrote the copy");
+    assert_eq!(copy, rewritten);
+
+    std::fs::remove_dir_all(&dir).expect("the temporary directory should be removable");
+}
+
+#[test]
+fn a_legacy_caveated_file_reports_ignored_data() {
+    let dir = workspace("caveats-legacy");
+    let source = dir.join("legacy.collomatique");
+    let target = dir.join("migrated.collomatique");
+
+    let content = legacy_caveated_file();
+    std::fs::write(&source, &content).expect("the legacy fixture should be writable");
+
+    run(include_str!("scripts/caveats_legacy.py"), |globals| {
+        globals.set_item("source", &source)?;
+        globals.set_item("target", &target)?;
+        globals.set_item("group_list_name", LEGACY_GROUP_LIST_NAME)?;
+        Ok(())
+    });
+
+    let rewritten = std::fs::read_to_string(&source).expect("the script rewrote its origin");
+    assert!(rewritten.contains("\"UnifiedGroupLists\""));
+    assert!(!rewritten.contains("\"GroupLists\""));
+    assert!(!rewritten.contains("\"ExportConfig\""));
+    let (_inner, caveats) = collomatique_storage::deserialize_data(&rewritten)
+        .expect("the rewritten spec-3 file should decode");
+    assert!(caveats.is_empty());
+
     let copy = std::fs::read_to_string(&target).expect("save(target) wrote the copy");
     assert_eq!(copy, rewritten);
 
@@ -8628,11 +8816,8 @@ fn group_lists_are_added_rewritten_associated_and_removed() {
         .get(&served)
         .expect("the list was just read off the table")
         .clone();
-    let add_label = label(GroupListsUpdateOp::AddNewGroupList(
-        blank.clone(),
-        BTreeMap::new(),
-    ));
-    let update_label = label(GroupListsUpdateOp::UpdateGroupList(served, blank, None));
+    let add_label = label(GroupListsUpdateOp::AddNewGroupList(blank.clone()));
+    let update_label = label(GroupListsUpdateOp::UpdateGroupList(served, blank));
     let remove_label = label(GroupListsUpdateOp::DeleteGroupList(served));
     let assign_label = label(GroupListsUpdateOp::AssignGroupListToSubject(
         cell_period,
@@ -8894,7 +9079,6 @@ fn the_colloscope_is_written_row_by_row_and_erased() {
             .get(&cell_list)
             .expect("the list was just read off the table")
             .clone(),
-        BTreeMap::new(),
     )
     .get_desc()
     .1;
@@ -12819,17 +13003,11 @@ fn refs_document(path: &Path) {
             .try_into()
             .expect("the fixture's group names are not empty")
     };
-    // Transitional until Step 8: keeps `legacy_excluded_students` populated so
-    // `refs.py` continues to exercise `GroupListExcludedStudent`.
-    let automatic = GroupList {
-        params: GroupListParameters {
-            name: "Automatique".to_owned(),
-            students_per_group: nonzero_range((1, 2)),
-            group_names: vec![None, None, None],
-        },
-        legacy_prefilled: false,
-        legacy_excluded_students: BTreeSet::from([student(33)]),
-    };
+    let automatic = GroupList::from_params(GroupListParameters {
+        name: "Automatique".to_owned(),
+        students_per_group: nonzero_range((1, 2)),
+        group_names: vec![None, None, None],
+    });
 
     let prefilled = GroupList::from_params(GroupListParameters {
         name: "Maisons".to_owned(),
@@ -13227,10 +13405,6 @@ fn what_points_at_an_entity() {
                 .references_to_student(id)
                 .iter()
                 .map(|site| match site {
-                    StudentRefSite::GroupListExcludedStudent(group_list) => (
-                        "GroupListExcludedStudent",
-                        vec![position(&group_list_ids, group_list)],
-                    ),
                     StudentRefSite::SettingsStudentKey => {
                         ("SettingsOverride", vec![position(&student_ids, &id)])
                     }
@@ -13367,7 +13541,7 @@ fn what_points_at_an_entity() {
 
     assert_eq!(
         seen.len(),
-        27,
+        26,
         "the fixture holds at least one edge of every site class"
     );
     assert!(global::<bool>(&globals, "never_referenced"));

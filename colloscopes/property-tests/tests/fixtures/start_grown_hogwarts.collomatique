@@ -1,7 +1,7 @@
 {
   "header": {
     "file_type": "Collomatique",
-    "produced_with_version": "0.1.0-alpha.2.99",
+    "produced_with_version": "0.1.0-alpha.4.99",
     "file_content": "Colloscope"
   },
   "entries": [
@@ -13,14 +13,10 @@
           "first_week": "1995-09-04",
           "periods": [
             {
-              "id": 124,
-              "weeks": []
-            },
-            {
               "id": 79,
               "weeks": [
                 {
-                  "id": 119,
+                  "id": 20,
                   "interrogations": true,
                   "annotation": null
                 },
@@ -30,9 +26,9 @@
                   "annotation": "Rentrée"
                 },
                 {
-                  "id": 42,
-                  "interrogations": false,
-                  "annotation": "Préparation aux BUSE (concours blancs)"
+                  "id": 125,
+                  "interrogations": true,
+                  "annotation": null
                 },
                 {
                   "id": 6,
@@ -52,7 +48,7 @@
               ]
             },
             {
-              "id": 117,
+              "id": 115,
               "weeks": [
                 {
                   "id": 9,
@@ -60,9 +56,9 @@
                   "annotation": null
                 },
                 {
-                  "id": 20,
+                  "id": 123,
                   "interrogations": true,
-                  "annotation": null
+                  "annotation": "week note"
                 },
                 {
                   "id": 21,
@@ -127,8 +123,18 @@
               ]
             },
             {
-              "id": 118,
+              "id": 116,
               "weeks": [
+                {
+                  "id": 129,
+                  "interrogations": true,
+                  "annotation": null
+                },
+                {
+                  "id": 126,
+                  "interrogations": true,
+                  "annotation": null
+                },
                 {
                   "id": 33,
                   "interrogations": true,
@@ -170,14 +176,14 @@
                   "annotation": "Vacances d'Hiver"
                 },
                 {
-                  "id": 130,
-                  "interrogations": true,
-                  "annotation": null
-                },
-                {
                   "id": 41,
                   "interrogations": false,
                   "annotation": "Vacances d'Hiver"
+                },
+                {
+                  "id": 42,
+                  "interrogations": false,
+                  "annotation": "Préparation aux BUSE (concours blancs)"
                 },
                 {
                   "id": 43,
@@ -225,14 +231,14 @@
                   "annotation": "Semaines banalisées"
                 },
                 {
-                  "id": 131,
-                  "interrogations": true,
-                  "annotation": null
-                },
-                {
                   "id": 52,
                   "interrogations": false,
                   "annotation": "Semaines banalisées"
+                },
+                {
+                  "id": 134,
+                  "interrogations": true,
+                  "annotation": null
                 },
                 {
                   "id": 53,
@@ -256,26 +262,9 @@
       "content": {
         "Subjects": [
           {
-            "id": 128,
-            "name": "Subject67670",
-            "interrogation_parameters": {
-              "students_per_group": {
-                "min": 2,
-                "max": 3
-              },
-              "groups_per_interrogation": {
-                "min": 2,
-                "max": 2
-              },
-              "duration_minutes": 60,
-              "take_duration_into_account": true,
-              "periodicity": {
-                "OnceForEveryBlockOfWeeks": {
-                  "weeks_per_block": 3,
-                  "minimum_week_separation": 2
-                }
-              }
-            },
+            "id": 120,
+            "name": "Subject29103",
+            "interrogation_parameters": null,
             "excluded_periods": []
           },
           {
@@ -302,47 +291,21 @@
           },
           {
             "id": 1,
-            "name": "Subject35410",
+            "name": "Potions",
             "interrogation_parameters": {
               "students_per_group": {
-                "min": 3,
-                "max": 3
-              },
-              "groups_per_interrogation": {
                 "min": 2,
                 "max": 3
               },
-              "duration_minutes": 30,
-              "take_duration_into_account": false,
+              "groups_per_interrogation": {
+                "min": 1,
+                "max": 1
+              },
+              "duration_minutes": 60,
+              "take_duration_into_account": true,
               "periodicity": {
-                "AmountForEveryArbitraryBlock": {
-                  "blocks": [
-                    {
-                      "delay_in_weeks": 0,
-                      "size_in_weeks": 3,
-                      "interrogation_count_in_block": {
-                        "min": 1,
-                        "max": 2
-                      }
-                    },
-                    {
-                      "delay_in_weeks": 1,
-                      "size_in_weeks": 1,
-                      "interrogation_count_in_block": {
-                        "min": 1,
-                        "max": 1
-                      }
-                    },
-                    {
-                      "delay_in_weeks": 0,
-                      "size_in_weeks": 1,
-                      "interrogation_count_in_block": {
-                        "min": 0,
-                        "max": 1
-                      }
-                    }
-                  ],
-                  "minimum_week_separation": 1
+                "ExactlyPeriodic": {
+                  "periodicity_in_weeks": 2
                 }
               }
             },
@@ -372,6 +335,14 @@
             "excluded_periods": []
           },
           {
+            "id": 130,
+            "name": "Subject59306",
+            "interrogation_parameters": null,
+            "excluded_periods": [
+              116
+            ]
+          },
+          {
             "id": 3,
             "name": "Métamorphose",
             "interrogation_parameters": {
@@ -394,57 +365,8 @@
             "excluded_periods": []
           },
           {
-            "id": 134,
-            "name": "Subject70250",
-            "interrogation_parameters": {
-              "students_per_group": {
-                "min": 3,
-                "max": 3
-              },
-              "groups_per_interrogation": {
-                "min": 1,
-                "max": 1
-              },
-              "duration_minutes": 30,
-              "take_duration_into_account": false,
-              "periodicity": {
-                "AmountInYear": {
-                  "interrogation_count_in_year": {
-                    "min": 0,
-                    "max": 1
-                  },
-                  "minimum_week_separation": 0
-                }
-              }
-            },
-            "excluded_periods": []
-          },
-          {
             "id": 4,
-            "name": "Subject38444",
-            "interrogation_parameters": {
-              "students_per_group": {
-                "min": 3,
-                "max": 5
-              },
-              "groups_per_interrogation": {
-                "min": 1,
-                "max": 1
-              },
-              "duration_minutes": 30,
-              "take_duration_into_account": true,
-              "periodicity": {
-                "OnceForEveryBlockOfWeeks": {
-                  "weeks_per_block": 3,
-                  "minimum_week_separation": 2
-                }
-              }
-            },
-            "excluded_periods": []
-          },
-          {
-            "id": 5,
-            "name": "Divination",
+            "name": "Arithmancie",
             "interrogation_parameters": {
               "students_per_group": {
                 "min": 2,
@@ -457,17 +379,39 @@
               "duration_minutes": 60,
               "take_duration_into_account": true,
               "periodicity": {
-                "OnceForEveryBlockOfWeeks": {
-                  "weeks_per_block": 2,
-                  "minimum_week_separation": 1
+                "ExactlyPeriodic": {
+                  "periodicity_in_weeks": 2
                 }
               }
             },
             "excluded_periods": []
           },
           {
-            "id": 110,
+            "id": 5,
             "name": "Subject32216",
+            "interrogation_parameters": {
+              "students_per_group": {
+                "min": 2,
+                "max": 4
+              },
+              "groups_per_interrogation": {
+                "min": 2,
+                "max": 2
+              },
+              "duration_minutes": 30,
+              "take_duration_into_account": true,
+              "periodicity": {
+                "AmountForEveryArbitraryBlock": {
+                  "blocks": [],
+                  "minimum_week_separation": 2
+                }
+              }
+            },
+            "excluded_periods": []
+          },
+          {
+            "id": 108,
+            "name": "Subject35898",
             "interrogation_parameters": null,
             "excluded_periods": []
           },
@@ -498,12 +442,17 @@
           },
           {
             "id": 11,
-            "surname": "Lupin",
-            "firstname": "Remus",
+            "surname": "Surname70181",
+            "firstname": "Firstname70181",
             "tel": null,
-            "email": "lupin@poudlard.fr",
+            "email": null,
             "subjects": [
-              2
+              1,
+              2,
+              3,
+              4,
+              5,
+              80
             ]
           },
           {
@@ -518,17 +467,12 @@
           },
           {
             "id": 13,
-            "surname": "Surname85800",
-            "firstname": "Firstname85800",
+            "surname": "Flitwick",
+            "firstname": "Filius",
             "tel": null,
-            "email": "person85800@example.com",
+            "email": "flitwick@poudlard.fr",
             "subjects": [
-              1,
-              3,
-              4,
-              80,
-              128,
-              134
+              3
             ]
           },
           {
@@ -590,6 +534,18 @@
             "subjects": [
               5
             ]
+          },
+          {
+            "id": 122,
+            "surname": "Surname37167",
+            "firstname": "Firstname37167",
+            "tel": null,
+            "email": null,
+            "subjects": [
+              1,
+              3,
+              5
+            ]
           }
         ]
       }
@@ -609,18 +565,18 @@
           },
           {
             "id": 56,
-            "surname": "Surname69950",
-            "firstname": "Firstname69950",
-            "tel": "0600069950",
-            "email": null,
+            "surname": "Granger",
+            "firstname": "Hermione",
+            "tel": "0605060708",
+            "email": "hermione.granger@poudlard.fr",
             "excluded_periods": []
           },
           {
             "id": 57,
-            "surname": "Surname93492",
-            "firstname": "Firstname93492",
+            "surname": "Weasley",
+            "firstname": "Ron",
             "tel": null,
-            "email": null,
+            "email": "ron.weasley@poudlard.fr",
             "excluded_periods": []
           },
           {
@@ -657,10 +613,10 @@
           },
           {
             "id": 62,
-            "surname": "Surname88755",
-            "firstname": "Firstname88755",
+            "surname": "Patil",
+            "firstname": "Parvati",
             "tel": null,
-            "email": "person88755@example.com",
+            "email": "parvati.patil@poudlard.fr",
             "excluded_periods": []
           },
           {
@@ -689,18 +645,18 @@
           },
           {
             "id": 66,
-            "surname": "Parkinson",
-            "firstname": "Pansy",
+            "surname": "Surname30054",
+            "firstname": "Firstname30054",
             "tel": null,
-            "email": "pansy.parkinson@poudlard.fr",
+            "email": null,
             "excluded_periods": []
           },
           {
             "id": 67,
-            "surname": "Surname13500",
-            "firstname": "Firstname13500",
+            "surname": "Crabbe",
+            "firstname": "Vincent",
             "tel": null,
-            "email": null,
+            "email": "vincent.crabbe@poudlard.fr",
             "excluded_periods": []
           },
           {
@@ -745,6 +701,22 @@
           },
           {
             "id": 73,
+            "surname": "Goldstein",
+            "firstname": "Anthony",
+            "tel": null,
+            "email": "anthony.goldstein@poudlard.fr",
+            "excluded_periods": []
+          },
+          {
+            "id": 74,
+            "surname": "Surname23894",
+            "firstname": "Firstname23894",
+            "tel": "0600023894",
+            "email": null,
+            "excluded_periods": []
+          },
+          {
+            "id": 75,
             "surname": "Surname63491",
             "firstname": "Firstname63491",
             "tel": null,
@@ -752,27 +724,11 @@
             "excluded_periods": []
           },
           {
-            "id": 74,
-            "surname": "Patil",
-            "firstname": "Padma",
-            "tel": null,
-            "email": "padma.patil@poudlard.fr",
-            "excluded_periods": []
-          },
-          {
-            "id": 75,
-            "surname": "Diggory",
-            "firstname": "Cedric",
-            "tel": null,
-            "email": "cedric.diggory@poudlard.fr",
-            "excluded_periods": []
-          },
-          {
             "id": 76,
-            "surname": "Surname49454",
-            "firstname": "Firstname49454",
+            "surname": "Abbott",
+            "firstname": "Hannah",
             "tel": null,
-            "email": null,
+            "email": "hannah.abbott@poudlard.fr",
             "excluded_periods": []
           },
           {
@@ -792,10 +748,18 @@
             "excluded_periods": []
           },
           {
-            "id": 127,
-            "surname": "Surname65703",
-            "firstname": "Firstname65703",
+            "id": 118,
+            "surname": "Surname26043",
+            "firstname": "Firstname26043",
             "tel": null,
+            "email": null,
+            "excluded_periods": []
+          },
+          {
+            "id": 121,
+            "surname": "Surname33852",
+            "firstname": "Firstname33852",
+            "tel": "0600033852",
             "email": null,
             "excluded_periods": []
           }
@@ -835,7 +799,7 @@
               76,
               77,
               78,
-              127
+              121
             ]
           },
           {
@@ -874,7 +838,6 @@
             "students": [
               55,
               56,
-              57,
               58,
               59,
               60,
@@ -904,6 +867,7 @@
             "students": [
               56,
               58,
+              63,
               64,
               65,
               66,
@@ -997,7 +961,7 @@
           },
           {
             "period_id": 79,
-            "subject_id": 110,
+            "subject_id": 108,
             "students": [
               55,
               57,
@@ -1008,7 +972,14 @@
             ]
           },
           {
-            "period_id": 117,
+            "period_id": 79,
+            "subject_id": 120,
+            "students": [
+              118
+            ]
+          },
+          {
+            "period_id": 115,
             "subject_id": 1,
             "students": [
               55,
@@ -1038,7 +1009,7 @@
             ]
           },
           {
-            "period_id": 117,
+            "period_id": 115,
             "subject_id": 2,
             "students": [
               55,
@@ -1068,7 +1039,7 @@
             ]
           },
           {
-            "period_id": 117,
+            "period_id": 115,
             "subject_id": 3,
             "students": [
               55,
@@ -1098,13 +1069,14 @@
             ]
           },
           {
-            "period_id": 117,
+            "period_id": 115,
             "subject_id": 4,
             "students": [
               56,
               58,
               64,
               65,
+              66,
               69,
               72,
               73,
@@ -1115,7 +1087,7 @@
             ]
           },
           {
-            "period_id": 117,
+            "period_id": 115,
             "subject_id": 5,
             "students": [
               55,
@@ -1134,7 +1106,7 @@
             ]
           },
           {
-            "period_id": 117,
+            "period_id": 115,
             "subject_id": 80,
             "students": [
               55,
@@ -1147,6 +1119,7 @@
               62,
               63,
               64,
+              65,
               66,
               67,
               68,
@@ -1163,7 +1136,7 @@
             ]
           },
           {
-            "period_id": 117,
+            "period_id": 115,
             "subject_id": 81,
             "students": [
               55,
@@ -1193,8 +1166,8 @@
             ]
           },
           {
-            "period_id": 117,
-            "subject_id": 110,
+            "period_id": 115,
+            "subject_id": 108,
             "students": [
               55,
               57,
@@ -1205,7 +1178,7 @@
             ]
           },
           {
-            "period_id": 118,
+            "period_id": 116,
             "subject_id": 1,
             "students": [
               55,
@@ -1235,7 +1208,7 @@
             ]
           },
           {
-            "period_id": 118,
+            "period_id": 116,
             "subject_id": 2,
             "students": [
               55,
@@ -1265,7 +1238,7 @@
             ]
           },
           {
-            "period_id": 118,
+            "period_id": 116,
             "subject_id": 3,
             "students": [
               55,
@@ -1295,10 +1268,11 @@
             ]
           },
           {
-            "period_id": 118,
+            "period_id": 116,
             "subject_id": 4,
             "students": [
               56,
+              58,
               64,
               65,
               66,
@@ -1312,7 +1286,7 @@
             ]
           },
           {
-            "period_id": 118,
+            "period_id": 116,
             "subject_id": 5,
             "students": [
               55,
@@ -1326,11 +1300,12 @@
               67,
               68,
               70,
+              71,
               76
             ]
           },
           {
-            "period_id": 118,
+            "period_id": 116,
             "subject_id": 80,
             "students": [
               55,
@@ -1360,7 +1335,7 @@
             ]
           },
           {
-            "period_id": 118,
+            "period_id": 116,
             "subject_id": 81,
             "students": [
               55,
@@ -1390,8 +1365,8 @@
             ]
           },
           {
-            "period_id": 118,
-            "subject_id": 110,
+            "period_id": 116,
+            "subject_id": 108,
             "students": [
               55,
               57,
@@ -1399,14 +1374,6 @@
               64,
               71,
               75
-            ]
-          },
-          {
-            "period_id": 124,
-            "subject_id": 81,
-            "students": [
-              59,
-              69
             ]
           }
         ]
@@ -1468,6 +1435,29 @@
               51,
               53
             ]
+          },
+          {
+            "id": 131,
+            "name": "Pattern85391",
+            "excluded_weeks": [
+              6,
+              8,
+              9,
+              21,
+              23,
+              24,
+              30,
+              34,
+              36,
+              39,
+              41,
+              47,
+              50,
+              51,
+              53,
+              125,
+              126
+            ]
           }
         ]
       }
@@ -1481,40 +1471,18 @@
             "subject_id": 1,
             "slots": [
               {
-                "id": 125,
+                "id": 99,
                 "teacher_id": 10,
                 "start": {
-                  "day": "monday",
-                  "time": "08:45"
+                  "day": "thursday",
+                  "time": "13:00"
                 },
                 "extra_info": "",
-                "week_pattern_id": 82,
-                "cost": 3
-              },
-              {
-                "id": 121,
-                "teacher_id": 10,
-                "start": {
-                  "day": "tuesday",
-                  "time": "14:15"
-                },
-                "extra_info": "",
-                "week_pattern_id": 82,
-                "cost": 4
-              },
-              {
-                "id": 100,
-                "teacher_id": 10,
-                "start": {
-                  "day": "sunday",
-                  "time": "10:15"
-                },
-                "extra_info": "Room 344",
-                "week_pattern_id": 83,
+                "week_pattern_id": null,
                 "cost": 0
               },
               {
-                "id": 97,
+                "id": 96,
                 "teacher_id": 10,
                 "start": {
                   "day": "thursday",
@@ -1525,18 +1493,18 @@
                 "cost": 0
               },
               {
-                "id": 98,
-                "teacher_id": 10,
+                "id": 97,
+                "teacher_id": 11,
                 "start": {
-                  "day": "thursday",
-                  "time": "19:00"
+                  "day": "monday",
+                  "time": "08:00"
                 },
-                "extra_info": "",
+                "extra_info": "Room 146",
                 "week_pattern_id": null,
-                "cost": 0
+                "cost": -2
               },
               {
-                "id": 99,
+                "id": 98,
                 "teacher_id": 10,
                 "start": {
                   "day": "friday",
@@ -1552,7 +1520,7 @@
             "subject_id": 2,
             "slots": [
               {
-                "id": 89,
+                "id": 88,
                 "teacher_id": 11,
                 "start": {
                   "day": "monday",
@@ -1563,7 +1531,7 @@
                 "cost": 0
               },
               {
-                "id": 90,
+                "id": 89,
                 "teacher_id": 11,
                 "start": {
                   "day": "monday",
@@ -1574,7 +1542,7 @@
                 "cost": 0
               },
               {
-                "id": 91,
+                "id": 90,
                 "teacher_id": 11,
                 "start": {
                   "day": "tuesday",
@@ -1585,7 +1553,7 @@
                 "cost": 0
               },
               {
-                "id": 92,
+                "id": 91,
                 "teacher_id": 11,
                 "start": {
                   "day": "tuesday",
@@ -1596,7 +1564,7 @@
                 "cost": 0
               },
               {
-                "id": 93,
+                "id": 92,
                 "teacher_id": 11,
                 "start": {
                   "day": "tuesday",
@@ -1612,7 +1580,7 @@
             "subject_id": 3,
             "slots": [
               {
-                "id": 94,
+                "id": 93,
                 "teacher_id": 12,
                 "start": {
                   "day": "wednesday",
@@ -1623,18 +1591,18 @@
                 "cost": 0
               },
               {
-                "id": 95,
-                "teacher_id": 14,
+                "id": 94,
+                "teacher_id": 15,
                 "start": {
-                  "day": "monday",
-                  "time": "13:25"
+                  "day": "thursday",
+                  "time": "12:00"
                 },
                 "extra_info": "",
-                "week_pattern_id": 83,
-                "cost": 4
+                "week_pattern_id": null,
+                "cost": 0
               },
               {
-                "id": 96,
+                "id": 95,
                 "teacher_id": 15,
                 "start": {
                   "day": "friday",
@@ -1645,19 +1613,8 @@
                 "cost": 0
               },
               {
-                "id": 101,
+                "id": 100,
                 "teacher_id": 14,
-                "start": {
-                  "day": "thursday",
-                  "time": "17:00"
-                },
-                "extra_info": "",
-                "week_pattern_id": null,
-                "cost": 0
-              },
-              {
-                "id": 102,
-                "teacher_id": 13,
                 "start": {
                   "day": "thursday",
                   "time": "17:00"
@@ -1672,18 +1629,18 @@
             "subject_id": 4,
             "slots": [
               {
-                "id": 103,
-                "teacher_id": 16,
+                "id": 101,
+                "teacher_id": 17,
                 "start": {
-                  "day": "tuesday",
-                  "time": "18:00"
+                  "day": "sunday",
+                  "time": "11:00"
                 },
                 "extra_info": "",
-                "week_pattern_id": null,
-                "cost": 0
+                "week_pattern_id": 82,
+                "cost": 4
               },
               {
-                "id": 104,
+                "id": 102,
                 "teacher_id": 17,
                 "start": {
                   "day": "wednesday",
@@ -1694,7 +1651,7 @@
                 "cost": 0
               },
               {
-                "id": 105,
+                "id": 103,
                 "teacher_id": 17,
                 "start": {
                   "day": "wednesday",
@@ -1710,7 +1667,7 @@
             "subject_id": 5,
             "slots": [
               {
-                "id": 106,
+                "id": 104,
                 "teacher_id": 18,
                 "start": {
                   "day": "tuesday",
@@ -1721,7 +1678,7 @@
                 "cost": 0
               },
               {
-                "id": 114,
+                "id": 112,
                 "teacher_id": 18,
                 "start": {
                   "day": "tuesday",
@@ -1732,7 +1689,18 @@
                 "cost": 50
               },
               {
-                "id": 107,
+                "id": 132,
+                "teacher_id": 18,
+                "start": {
+                  "day": "sunday",
+                  "time": "15:10"
+                },
+                "extra_info": "Room 356",
+                "week_pattern_id": 131,
+                "cost": 2
+              },
+              {
+                "id": 105,
                 "teacher_id": 19,
                 "start": {
                   "day": "wednesday",
@@ -1748,7 +1716,18 @@
             "subject_id": 80,
             "slots": [
               {
-                "id": 108,
+                "id": 119,
+                "teacher_id": 10,
+                "start": {
+                  "day": "monday",
+                  "time": "15:10"
+                },
+                "extra_info": "Room 147",
+                "week_pattern_id": 82,
+                "cost": -1
+              },
+              {
+                "id": 106,
                 "teacher_id": 10,
                 "start": {
                   "day": "thursday",
@@ -1759,7 +1738,7 @@
                 "cost": 0
               },
               {
-                "id": 109,
+                "id": 107,
                 "teacher_id": 10,
                 "start": {
                   "day": "thursday",
@@ -1781,17 +1760,17 @@
         "Incompatibilities": [
           {
             "id": 84,
-            "subject_id": 81,
-            "name": "Lundi Midi",
+            "subject_id": 120,
+            "name": "Incompat77373",
             "slots": [
               {
-                "day": "monday",
-                "time": "12:00",
+                "day": "friday",
+                "time": "09:40",
                 "duration_minutes": 60
               },
               {
-                "day": "monday",
-                "time": "13:00",
+                "day": "tuesday",
+                "time": "10:35",
                 "duration_minutes": 60
               }
             ],
@@ -1856,27 +1835,8 @@
             "week_pattern_id": null
           },
           {
-            "id": 88,
-            "subject_id": 81,
-            "name": "Vendredi Midi",
-            "slots": [
-              {
-                "day": "friday",
-                "time": "12:00",
-                "duration_minutes": 60
-              },
-              {
-                "day": "friday",
-                "time": "13:00",
-                "duration_minutes": 60
-              }
-            ],
-            "minimum_free_slots": 1,
-            "week_pattern_id": null
-          },
-          {
-            "id": 111,
-            "subject_id": 110,
+            "id": 109,
+            "subject_id": 108,
             "name": "Entrainement",
             "slots": [
               {
@@ -1889,19 +1849,14 @@
             "week_pattern_id": null
           },
           {
-            "id": 132,
-            "subject_id": 3,
-            "name": "Incompat59651",
+            "id": 127,
+            "subject_id": 108,
+            "name": "Incompat42349",
             "slots": [
               {
                 "day": "friday",
-                "time": "08:40",
+                "time": "11:45",
                 "duration_minutes": 60
-              },
-              {
-                "day": "saturday",
-                "time": "16:00",
-                "duration_minutes": 30
               }
             ],
             "minimum_free_slots": 1,
@@ -1914,255 +1869,91 @@
       "minimum_spec_version": 2,
       "needed_entry": true,
       "content": {
-        "GroupLists": [
-          {
-            "id": 112,
-            "name": "Liste principale",
-            "students_per_group": {
-              "min": 2,
-              "max": 3
-            },
-            "group_names": [
-              null,
-              null,
-              null,
-              null,
-              null,
-              null,
-              null,
-              null
-            ],
-            "filling": {
-              "Prefilled": {
-                "groups": [
-                  {
-                    "students": [
-                      64,
-                      65,
-                      66
-                    ]
-                  },
-                  {
-                    "students": [
-                      72,
-                      73,
-                      74
-                    ]
-                  },
-                  {
-                    "students": [
-                      75,
-                      77,
-                      78
-                    ]
-                  },
-                  {
-                    "students": [
-                      56,
-                      58,
-                      69
-                    ]
-                  },
-                  {
-                    "students": [
-                      55,
-                      57,
-                      59
-                    ]
-                  },
-                  {
-                    "students": [
-                      60,
-                      67,
-                      68
-                    ]
-                  },
-                  {
-                    "students": [
-                      61,
-                      62,
-                      63
-                    ]
-                  },
-                  {
-                    "students": [
-                      70,
-                      71,
-                      76
-                    ]
-                  }
-                ]
-              }
-            }
-          },
-          {
-            "id": 113,
-            "name": "Divination",
-            "students_per_group": {
-              "min": 2,
-              "max": 3
-            },
-            "group_names": [
-              null,
-              null,
-              null,
-              null,
-              null
-            ],
-            "filling": {
-              "Automatic": {
-                "excluded_students": [
-                  61,
-                  65,
-                  68,
-                  71,
-                  75,
-                  77
-                ]
-              }
-            }
-          },
-          {
-            "id": 129,
-            "name": "List42041",
-            "students_per_group": {
-              "min": 3,
-              "max": 4
-            },
-            "group_names": [
-              "Group 0",
-              null,
-              "Group 2",
-              "Group 3",
-              null
-            ],
-            "filling": {
-              "Automatic": {
-                "excluded_students": []
-              }
-            }
-          },
-          {
-            "id": 133,
-            "name": "List54127",
-            "students_per_group": {
-              "min": 1,
-              "max": 3
-            },
-            "group_names": [
-              "Group 0",
-              null,
-              "Group 2",
-              "Group 3"
-            ],
-            "filling": {
-              "Automatic": {
-                "excluded_students": []
-              }
-            }
-          }
-        ]
-      }
-    },
-    {
-      "minimum_spec_version": 2,
-      "needed_entry": true,
-      "content": {
         "GroupListAssociations": [
           {
             "period_id": 79,
             "subject_id": 1,
-            "group_list_id": 112
+            "group_list_id": 110
           },
           {
             "period_id": 79,
             "subject_id": 2,
-            "group_list_id": 112
+            "group_list_id": 110
           },
           {
             "period_id": 79,
             "subject_id": 3,
-            "group_list_id": 112
+            "group_list_id": 110
           },
           {
             "period_id": 79,
             "subject_id": 4,
-            "group_list_id": 112
+            "group_list_id": 110
           },
           {
             "period_id": 79,
             "subject_id": 5,
-            "group_list_id": 113
+            "group_list_id": 111
           },
           {
             "period_id": 79,
             "subject_id": 80,
-            "group_list_id": 112
+            "group_list_id": 110
           },
           {
-            "period_id": 117,
+            "period_id": 115,
             "subject_id": 1,
-            "group_list_id": 112
+            "group_list_id": 110
           },
           {
-            "period_id": 117,
+            "period_id": 115,
             "subject_id": 2,
-            "group_list_id": 112
+            "group_list_id": 110
           },
           {
-            "period_id": 117,
+            "period_id": 115,
             "subject_id": 3,
-            "group_list_id": 112
+            "group_list_id": 111
           },
           {
-            "period_id": 117,
+            "period_id": 115,
             "subject_id": 4,
-            "group_list_id": 112
+            "group_list_id": 110
           },
           {
-            "period_id": 117,
+            "period_id": 115,
             "subject_id": 5,
-            "group_list_id": 113
+            "group_list_id": 111
           },
           {
-            "period_id": 117,
+            "period_id": 115,
             "subject_id": 80,
-            "group_list_id": 112
+            "group_list_id": 110
           },
           {
-            "period_id": 118,
-            "subject_id": 1,
-            "group_list_id": 112
-          },
-          {
-            "period_id": 118,
+            "period_id": 116,
             "subject_id": 2,
-            "group_list_id": 112
+            "group_list_id": 110
           },
           {
-            "period_id": 118,
+            "period_id": 116,
             "subject_id": 3,
-            "group_list_id": 112
+            "group_list_id": 110
           },
           {
-            "period_id": 118,
+            "period_id": 116,
             "subject_id": 4,
-            "group_list_id": 112
+            "group_list_id": 110
           },
           {
-            "period_id": 118,
+            "period_id": 116,
             "subject_id": 5,
-            "group_list_id": 113
+            "group_list_id": 111
           },
           {
-            "period_id": 118,
+            "period_id": 116,
             "subject_id": 80,
-            "group_list_id": 112
-          },
-          {
-            "period_id": 124,
-            "subject_id": 4,
-            "group_list_id": 113
+            "group_list_id": 110
           }
         ]
       }
@@ -2173,73 +1964,17 @@
       "content": {
         "Pairings": [
           {
-            "id": 120,
+            "id": 117,
             "antecedent": {
-              "subject_id": 5,
-              "should_have": true
-            },
-            "consequent": {
               "subject_id": 2,
               "should_have": true
             },
-            "excluded_periods": [],
-            "soft": true
-          },
-          {
-            "id": 122,
-            "antecedent": {
-              "subject_id": 80,
-              "should_have": true
-            },
             "consequent": {
-              "subject_id": 2,
-              "should_have": true
-            },
-            "excluded_periods": [],
-            "soft": false
-          },
-          {
-            "id": 123,
-            "antecedent": {
               "subject_id": 5,
               "should_have": false
             },
-            "consequent": {
-              "subject_id": 2,
-              "should_have": false
-            },
-            "excluded_periods": [
-              118
-            ],
-            "soft": true
-          },
-          {
-            "id": 126,
-            "antecedent": {
-              "subject_id": 3,
-              "should_have": true
-            },
-            "consequent": {
-              "subject_id": 2,
-              "should_have": true
-            },
             "excluded_periods": [],
             "soft": true
-          },
-          {
-            "id": 135,
-            "antecedent": {
-              "subject_id": 134,
-              "should_have": true
-            },
-            "consequent": {
-              "subject_id": 2,
-              "should_have": true
-            },
-            "excluded_periods": [
-              79
-            ],
-            "soft": false
           }
         ]
       }
@@ -2250,30 +1985,58 @@
       "content": {
         "SlotPairings": [
           {
-            "id": 115,
+            "id": 113,
             "antecedent": {
-              "slot_id": 95,
+              "slot_id": 99,
+              "should_have": false
+            },
+            "consequent": {
+              "slot_id": 97,
+              "should_have": true
+            },
+            "excluded_periods": [],
+            "soft": false
+          },
+          {
+            "id": 114,
+            "antecedent": {
+              "slot_id": 102,
               "should_have": true
             },
             "consequent": {
-              "slot_id": 96,
+              "slot_id": 103,
               "should_have": false
             },
             "excluded_periods": [],
             "soft": false
           },
           {
-            "id": 116,
+            "id": 124,
             "antecedent": {
-              "slot_id": 104,
+              "slot_id": 92,
               "should_have": true
             },
             "consequent": {
-              "slot_id": 105,
+              "slot_id": 91,
+              "should_have": true
+            },
+            "excluded_periods": [
+              116
+            ],
+            "soft": true
+          },
+          {
+            "id": 133,
+            "antecedent": {
+              "slot_id": 132,
               "should_have": false
             },
+            "consequent": {
+              "slot_id": 112,
+              "should_have": true
+            },
             "excluded_periods": [],
-            "soft": false
+            "soft": true
           }
         ]
       }
@@ -2290,9 +2053,12 @@
             },
             "interrogations_per_week_max": {
               "soft": false,
-              "value": 5
+              "value": 2
             },
-            "max_interrogations_per_day": null
+            "max_interrogations_per_day": {
+              "soft": false,
+              "value": 1
+            }
           },
           "students": [
             {
@@ -2378,29 +2144,29 @@
               }
             },
             {
-              "subject_id": 80,
+              "subject_id": 4,
               "options": {
                 "teacher_rotation": null,
                 "slot_rotation": null,
                 "avoid_twice_in_a_row": {
-                  "soft": false
+                  "soft": true
                 },
                 "year_teacher_rotation": false,
                 "period_teacher_rotation": false
               }
             },
             {
-              "subject_id": 128,
+              "subject_id": 80,
               "options": {
-                "teacher_rotation": null,
+                "teacher_rotation": {
+                  "soft": true
+                },
                 "slot_rotation": {
                   "soft": false
                 },
-                "avoid_twice_in_a_row": {
-                  "soft": false
-                },
+                "avoid_twice_in_a_row": null,
                 "year_teacher_rotation": false,
-                "period_teacher_rotation": true
+                "period_teacher_rotation": false
               }
             }
           ]
@@ -2414,126 +2180,177 @@
         "Colloscope": {
           "interrogations": [
             {
-              "slot_id": 100,
-              "week_id": 44,
+              "slot_id": 90,
+              "week_id": 7,
               "assigned_groups": [
-                0,
-                4
+                3
               ]
             },
             {
-              "slot_id": 102,
-              "week_id": 26,
+              "slot_id": 93,
+              "week_id": 129,
               "assigned_groups": [
-                3,
-                4
+                1,
+                5
               ]
             }
           ],
           "group_lists": [
             {
-              "group_list_id": 129,
+              "group_list_id": 110,
               "students": [
                 {
+                  "student_id": 55,
+                  "group": 4
+                },
+                {
                   "student_id": 56,
-                  "group": 4
-                },
-                {
-                  "student_id": 59,
-                  "group": 0
-                },
-                {
-                  "student_id": 61,
-                  "group": 0
-                },
-                {
-                  "student_id": 62,
-                  "group": 4
-                },
-                {
-                  "student_id": 64,
-                  "group": 1
-                },
-                {
-                  "student_id": 65,
-                  "group": 2
-                },
-                {
-                  "student_id": 66,
                   "group": 3
                 },
                 {
+                  "student_id": 57,
+                  "group": 4
+                },
+                {
+                  "student_id": 58,
+                  "group": 3
+                },
+                {
+                  "student_id": 59,
+                  "group": 4
+                },
+                {
+                  "student_id": 60,
+                  "group": 5
+                },
+                {
+                  "student_id": 61,
+                  "group": 6
+                },
+                {
+                  "student_id": 62,
+                  "group": 6
+                },
+                {
+                  "student_id": 63,
+                  "group": 6
+                },
+                {
+                  "student_id": 64,
+                  "group": 0
+                },
+                {
+                  "student_id": 65,
+                  "group": 0
+                },
+                {
+                  "student_id": 66,
+                  "group": 0
+                },
+                {
+                  "student_id": 67,
+                  "group": 5
+                },
+                {
+                  "student_id": 68,
+                  "group": 5
+                },
+                {
+                  "student_id": 69,
+                  "group": 3
+                },
+                {
+                  "student_id": 70,
+                  "group": 7
+                },
+                {
+                  "student_id": 71,
+                  "group": 7
+                },
+                {
                   "student_id": 72,
+                  "group": 1
+                },
+                {
+                  "student_id": 73,
+                  "group": 1
+                },
+                {
+                  "student_id": 74,
+                  "group": 1
+                },
+                {
+                  "student_id": 75,
                   "group": 2
                 },
                 {
                   "student_id": 76,
-                  "group": 0
+                  "group": 7
                 },
                 {
-                  "student_id": 127,
-                  "group": 1
+                  "student_id": 77,
+                  "group": 2
+                },
+                {
+                  "student_id": 78,
+                  "group": 2
                 }
               ]
             },
             {
-              "group_list_id": 133,
+              "group_list_id": 111,
               "students": [
                 {
                   "student_id": 55,
-                  "group": 3
+                  "group": 0
                 },
                 {
-                  "student_id": 59,
+                  "student_id": 56,
+                  "group": 1
+                },
+                {
+                  "student_id": 57,
                   "group": 2
                 },
                 {
-                  "student_id": 60,
-                  "group": 0
-                },
-                {
                   "student_id": 61,
-                  "group": 0
+                  "group": 2
                 },
                 {
-                  "student_id": 62,
-                  "group": 0
-                },
-                {
-                  "student_id": 63,
-                  "group": 1
-                },
-                {
-                  "student_id": 68,
+                  "student_id": 64,
                   "group": 3
                 },
                 {
-                  "student_id": 69,
-                  "group": 0
+                  "student_id": 65,
+                  "group": 3
                 },
                 {
-                  "student_id": 71,
-                  "group": 1
+                  "student_id": 66,
+                  "group": 2
+                },
+                {
+                  "student_id": 67,
+                  "group": 4
+                },
+                {
+                  "student_id": 69,
+                  "group": 4
+                },
+                {
+                  "student_id": 72,
+                  "group": 4
+                },
+                {
+                  "student_id": 73,
+                  "group": 0
                 },
                 {
                   "student_id": 75,
                   "group": 1
                 },
                 {
-                  "student_id": 76,
-                  "group": 0
-                },
-                {
-                  "student_id": 77,
-                  "group": 3
-                },
-                {
-                  "student_id": 78,
-                  "group": 0
-                },
-                {
-                  "student_id": 127,
-                  "group": 2
+                  "student_id": 121,
+                  "group": 4
                 }
               ]
             }
@@ -2542,77 +2359,169 @@
       }
     },
     {
-      "minimum_spec_version": 2,
+      "minimum_spec_version": 3,
+      "needed_entry": false,
+      "content": {
+        "DisplayConfig": {
+          "background_color": {
+            "red": 1,
+            "green": 176,
+            "blue": 55
+          },
+          "stripes_color_enabled": false,
+          "stripes_color": {
+            "red": 209,
+            "green": 152,
+            "blue": 210
+          },
+          "no_interrogation_color": {
+            "red": 146,
+            "green": 88,
+            "blue": 129
+          },
+          "annotation_color_enabled": true,
+          "annotation_color": {
+            "red": 215,
+            "green": 23,
+            "blue": 118
+          },
+          "incompat_violation_color_enabled": false,
+          "incompat_violation_color": {
+            "red": 226,
+            "green": 128,
+            "blue": 167
+          },
+          "week_colors": [],
+          "slot_orientations": [
+            {
+              "slot_id": 88,
+              "orientation": "Horizontal"
+            },
+            {
+              "slot_id": 112,
+              "orientation": "Vertical"
+            }
+          ]
+        }
+      }
+    },
+    {
+      "minimum_spec_version": 3,
       "needed_entry": true,
       "content": {
-        "ExportConfig": {
+        "IncompatLevels": [
+          {
+            "incompat_id": 127,
+            "level": "not_enforced"
+          }
+        ]
+      }
+    },
+    {
+      "minimum_spec_version": 3,
+      "needed_entry": true,
+      "content": {
+        "IncompatOverrides": [
+          {
+            "period_id": 79,
+            "student_id": 70,
+            "incompat_id": 86,
+            "level": "soft"
+          }
+        ]
+      }
+    },
+    {
+      "minimum_spec_version": 3,
+      "needed_entry": false,
+      "content": {
+        "ExportSettings": {
           "global": {
-            "background_color": {
-              "red": 38,
-              "green": 158,
-              "blue": 91
-            },
-            "stripes_color_enabled": true,
-            "stripes_color": {
-              "red": 200,
-              "green": 62,
-              "blue": 162
-            }
+            "teacher_name_format": "InitialSurname",
+            "student_name_format": "FirstnameOnly"
           },
-          "colloscope_enabled": true,
-          "all_groups_enabled": false,
-          "automatic_groups_enabled": true,
-          "prefilled_groups_enabled": true,
+          "colloscope_enabled": false,
+          "all_groups_enabled": true,
           "per_group_list_enabled": false,
           "colloscope_config": {
-            "sheet_name": "Sheet360",
-            "extra_info_column_enabled": false,
+            "sheet_name": "Sheet941",
+            "extra_info_column_enabled": true,
             "extra_info_column_name": "Info",
             "teacher_email_enabled": true,
             "teacher_email": "Contact",
-            "teacher_tel_enabled": true,
+            "teacher_tel_enabled": false,
             "teacher_tel": "",
             "orientation": "Landscape",
+            "display_periods": true,
             "display_week_dates": true,
-            "display_annotations": true,
-            "no_interrogation_color": {
-              "red": 155,
-              "green": 124,
-              "blue": 178
-            },
-            "annotation_color_enabled": true,
-            "annotation_color": {
-              "red": 37,
-              "green": 60,
-              "blue": 49
-            },
-            "extra_colors": []
+            "display_annotations": true
           },
           "all_groups_config": {
-            "sheet_name": "Groups103",
+            "sheet_name": "Groups698",
             "orientation": "Portrait",
-            "show_emails": true,
-            "show_tel": true
-          },
-          "automatic_groups_config": {
-            "sheet_name": "Groups183",
-            "orientation": "Portrait",
-            "show_emails": false,
-            "show_tel": true
-          },
-          "prefilled_groups_config": {
-            "sheet_name": "Groups10",
-            "orientation": "Landscape",
             "show_emails": true,
             "show_tel": false
           },
           "per_group_list_config": {
-            "orientation": "Portrait",
+            "orientation": "Landscape",
             "show_emails": true,
             "show_tel": false,
-            "center_vertically": true
+            "center_vertically": false
           }
         }
+      }
+    },
+    {
+      "minimum_spec_version": 3,
+      "needed_entry": true,
+      "content": {
+        "UnifiedGroupLists": [
+          {
+            "id": 110,
+            "name": "Liste principale",
+            "students_per_group": {
+              "min": 2,
+              "max": 3
+            },
+            "group_names": [
+              null,
+              null,
+              null,
+              null,
+              null,
+              null,
+              null,
+              null
+            ]
+          },
+          {
+            "id": 111,
+            "name": "Divination",
+            "students_per_group": {
+              "min": 2,
+              "max": 3
+            },
+            "group_names": [
+              null,
+              null,
+              null,
+              null,
+              null
+            ]
+          },
+          {
+            "id": 128,
+            "name": "List23331",
+            "students_per_group": {
+              "min": 3,
+              "max": 5
+            },
+            "group_names": [
+              "Group 0",
+              null
+            ]
+          }
+        ]
       }
     }
   ]

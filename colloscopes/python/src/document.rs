@@ -1074,10 +1074,34 @@ impl Document {
                 }
                 Origin::File { path, caveats } => {
                     if !ignore_caveats && !caveats.is_empty() {
+                        let has_newer = caveats.iter().any(|c| {
+                            matches!(
+                                c,
+                                collomatique_storage::Caveat::CreatedWithNewerVersion { .. }
+                                    | collomatique_storage::Caveat::UnknownEntry { .. }
+                            )
+                        });
+                        let has_legacy = caveats.iter().any(|c| {
+                            matches!(c, collomatique_storage::Caveat::LegacyDataIgnored(_))
+                        });
+                        let reason = match (has_newer, has_legacy) {
+                            (true, true) => {
+                                "this file was loaded with caveats: part of it could not be read \
+                                 and obsolete data was ignored, so writing back would drop both"
+                            }
+                            (true, false) => {
+                                "this file was loaded with caveats, so part of it could not be \
+                                 read and writing back would drop it"
+                            }
+                            (false, true) => {
+                                "this file was loaded with caveats: obsolete data from an older \
+                                 format was ignored, so writing back would permanently drop it"
+                            }
+                            (false, false) => unreachable!("caveats is non-empty"),
+                        };
                         return Err(CaveatedOverwrite::new_err(format!(
-                            "{}: this file was loaded with caveats, so part of it could not be \
-                             read and writing back would drop it ({}); pass a path to write \
-                             elsewhere, or ignore_caveats=True to overwrite it anyway",
+                            "{}: {reason} ({}); pass a path to write elsewhere, or \
+                             ignore_caveats=True to overwrite it anyway",
                             path.display(),
                             caveats
                                 .iter()

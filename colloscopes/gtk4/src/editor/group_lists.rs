@@ -559,17 +559,14 @@ impl Component for GroupLists {
                 GroupListSelectionReason::New => {
                     sender
                         .output(GroupListsOutput::UpdateOp(
-                            GroupListsUpdateOp::AddNewGroupList(
-                                group_list,
-                                std::collections::BTreeMap::new(),
-                            ),
+                            GroupListsUpdateOp::AddNewGroupList(group_list),
                         ))
                         .unwrap();
                 }
                 GroupListSelectionReason::Edit(group_list_id) => {
                     sender
                         .output(GroupListsOutput::UpdateOp(
-                            GroupListsUpdateOp::UpdateGroupList(group_list_id, group_list, None),
+                            GroupListsUpdateOp::UpdateGroupList(group_list_id, group_list),
                         ))
                         .unwrap();
                 }

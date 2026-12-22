@@ -107,12 +107,6 @@ pub enum UpdateColloscopeGroupListError {
     InvalidStudentId(collomatique_state_colloscopes::StudentId),
     #[error("invalid group list id ({0:?})")]
     InvalidGroupListId(collomatique_state_colloscopes::GroupListId),
-    // Transitional until Step 8: removed with legacy_excluded_students and Convergence::ColloscopeStudentExcluded.
-    #[error("excluded student in group list")]
-    ExcludedStudentInGroupList(
-        collomatique_state_colloscopes::GroupListId,
-        collomatique_state_colloscopes::StudentId,
-    ),
     #[error("Invalid group number for student")]
     InvalidGroupNumForStudentInGroupList(
         collomatique_state_colloscopes::GroupListId,
@@ -158,12 +152,6 @@ pub enum InstallColloscopeError {
     InvalidGroupListId(collomatique_state_colloscopes::GroupListId),
     #[error("invalid student id ({0:?})")]
     InvalidStudentId(collomatique_state_colloscopes::StudentId),
-    // Transitional until Step 8: removed with legacy_excluded_students and Convergence::ColloscopeStudentExcluded.
-    #[error("excluded student in group list")]
-    ExcludedStudentInGroupList(
-        collomatique_state_colloscopes::GroupListId,
-        collomatique_state_colloscopes::StudentId,
-    ),
     #[error("Invalid group number for student")]
     InvalidGroupNumForStudentInGroupList(
         collomatique_state_colloscopes::GroupListId,
@@ -228,18 +216,6 @@ impl ColloscopeUpdateOp {
                                 ),
                             },
                             Error::BrokenInvariants(set) => {
-                                // Transitional until Step 8: removed with legacy_excluded_students
-                                // and Convergence::ColloscopeStudentExcluded.
-                                for inv in set {
-                                    if let FixableInvariant::Convergence(
-                                        Convergence::ColloscopeStudentExcluded(group_list, student),
-                                    ) = inv
-                                    {
-                                        return UpdateColloscopeGroupListError::ExcludedStudentInGroupList(
-                                            *group_list, *student,
-                                        );
-                                    }
-                                }
                                 for inv in set {
                                     if let FixableInvariant::DanglingFk(Reference::Student {
                                         target,
@@ -452,19 +428,6 @@ impl ColloscopeUpdateOp {
                             }) = inv
                             {
                                 return InstallColloscopeError::InvalidGroupListId(*target);
-                            }
-                        }
-                        // Transitional until Step 8: removed with legacy_excluded_students and
-                        // Convergence::ColloscopeStudentExcluded.
-                        for inv in set {
-                            if let FixableInvariant::Convergence(
-                                Convergence::ColloscopeStudentExcluded(group_list, student),
-                            ) = inv
-                            {
-                                return InstallColloscopeError::ExcludedStudentInGroupList(
-                                    *group_list,
-                                    *student,
-                                );
                             }
                         }
                         for inv in set {
@@ -719,31 +682,23 @@ mod tests {
     /// placement in it has to fit under.
     const AUTOMATIC_GROUPS: usize = 3;
 
-    /// Hogwarts plus `count` automatic group lists of [AUTOMATIC_GROUPS]
-    /// unnamed groups each, all excluding Drago Malefoy. The base's own two
-    /// lists are prefilled, and a prefilled list may hold no colloscope row at
-    /// all, so this is the one shape the group-list writing op can legitimately
-    /// aim at.
+    /// Hogwarts plus `count` extra group lists of [AUTOMATIC_GROUPS] unnamed
+    /// groups each.
     ///
     /// The ids come back in ascending order, so a fixture naming `lists[0]` and
     /// `lists[1]` names two distinct lists whichever way its payload is read.
     fn hogwarts_with_automatic_lists(count: usize) -> (AppState<Data, Desc>, Vec<GroupListId>) {
         let mut base = hogwarts();
-        let malefoy = student_by_name(base.get_data(), "Malefoy", "Drago");
         let mut ids = Vec::with_capacity(count);
         for i in 0..count {
-            let list = GroupList {
-                params: GroupListParameters {
-                    name: format!("Liste automatique {i}"),
-                    students_per_group: NonEmptyRangeInclusive::new(
-                        NonZeroU32::new(2).unwrap()..=NonZeroU32::new(3).unwrap(),
-                    )
-                    .expect("statically non-empty"),
-                    group_names: vec![None; AUTOMATIC_GROUPS],
-                },
-                legacy_prefilled: false,
-                legacy_excluded_students: BTreeSet::from([malefoy]),
-            };
+            let list = GroupList::from_params(GroupListParameters {
+                name: format!("Liste {i}"),
+                students_per_group: NonEmptyRangeInclusive::new(
+                    NonZeroU32::new(2).unwrap()..=NonZeroU32::new(3).unwrap(),
+                )
+                .expect("statically non-empty"),
+                group_names: vec![None; AUTOMATIC_GROUPS],
+            });
 
             let id = match base.apply(
                 Op::GroupList(GroupListOp::Add(list)),
@@ -891,7 +846,6 @@ mod tests {
     fn the_group_list_row_reports_every_way_its_placements_can_be_wrong() {
         let (base, list) = hogwarts_with_an_automatic_list();
         let harry = student_by_name(base.get_data(), "Potter", "Harry");
-        let malefoy = student_by_name(base.get_data(), "Malefoy", "Drago");
         let past_the_end = AUTOMATIC_GROUPS as u32;
 
         let mut session = CascadeSession::new(base.clone());
@@ -905,14 +859,6 @@ mod tests {
             .unwrap_err(),
             ColloscopeUpdateError::UpdateColloscopeGroupList(
                 UpdateColloscopeGroupListError::InvalidGroupListId(dangling_group_list()),
-            ),
-        );
-        assert_eq!(
-            ColloscopeUpdateOp::UpdateColloscopeGroupList(list, BTreeMap::from([(malefoy, 0)]))
-                .apply_to_session(&mut session)
-                .unwrap_err(),
-            ColloscopeUpdateError::UpdateColloscopeGroupList(
-                UpdateColloscopeGroupListError::ExcludedStudentInGroupList(list, malefoy),
             ),
         );
         assert_eq!(
@@ -939,22 +885,8 @@ mod tests {
         );
 
         // Which break wins when a payload carries several is public API, so
-        // the order is pinned rather than left to the set's own: a row placing
-        // an excluded student, a student who does not exist and a student past
-        // the last group reports the excluded one.
-        assert_eq!(
-            ColloscopeUpdateOp::UpdateColloscopeGroupList(
-                list,
-                BTreeMap::from([(malefoy, 0), (dangling_student(), 0), (harry, past_the_end)]),
-            )
-            .apply_to_session(&mut session)
-            .unwrap_err(),
-            ColloscopeUpdateError::UpdateColloscopeGroupList(
-                UpdateColloscopeGroupListError::ExcludedStudentInGroupList(list, malefoy),
-            ),
-        );
-        // And the student who does not exist is reported before the group
-        // number, one rank down the same order.
+        // the order is pinned rather than left to the set's own: a student who
+        // does not exist is reported before an out-of-bounds group number.
         assert_eq!(
             ColloscopeUpdateOp::UpdateColloscopeGroupList(
                 list,
@@ -970,11 +902,11 @@ mod tests {
         assert_eq!(session.get_data(), base.get_data());
     }
 
-    /// A legacy prefilled group list stores its placements in the colloscope
-    /// like any other list, so `UpdateColloscopeGroupList` updates its row
-    /// cleanly and emits no warnings.
+    /// Any group list stores its placements in the colloscope, so
+    /// `UpdateColloscopeGroupList` updates its row cleanly and emits no
+    /// warnings.
     #[test]
-    fn writing_a_group_list_row_succeeds_on_a_legacy_prefilled_list() {
+    fn writing_a_group_list_row_succeeds_on_a_populated_list() {
         let base = hogwarts();
         let prefilled = group_list_by_name(base.get_data(), "Liste principale");
         let harry = student_by_name(base.get_data(), "Potter", "Harry");
@@ -1472,7 +1404,6 @@ mod tests {
     fn the_install_reports_every_way_a_group_list_row_can_be_wrong() {
         let (base, list) = hogwarts_with_an_automatic_list();
         let harry = student_by_name(base.get_data(), "Potter", "Harry");
-        let malefoy = student_by_name(base.get_data(), "Malefoy", "Drago");
         let past_the_end = AUTOMATIC_GROUPS as u32;
 
         let install_group_list = |group_list, placements| {
@@ -1491,14 +1422,6 @@ mod tests {
             ColloscopeUpdateError::InstallColloscope(InstallColloscopeError::InvalidGroupListId(
                 dangling_group_list()
             )),
-        );
-        assert_eq!(
-            install_group_list(list, BTreeMap::from([(malefoy, 0)]))
-                .apply_to_session(&mut session)
-                .unwrap_err(),
-            ColloscopeUpdateError::InstallColloscope(
-                InstallColloscopeError::ExcludedStudentInGroupList(list, malefoy),
-            ),
         );
         assert_eq!(
             install_group_list(list, BTreeMap::from([(dangling_student(), 0)]))
@@ -1520,10 +1443,10 @@ mod tests {
         assert_eq!(session.get_data(), base.get_data());
     }
 
-    /// `InstallColloscope` accepts writing and modifying a legacy prefilled
-    /// group list row cleanly, with no warnings.
+    /// `InstallColloscope` accepts writing and modifying a group list row
+    /// cleanly, with no warnings.
     #[test]
-    fn installing_accepts_writing_a_legacy_prefilled_group_list_row() {
+    fn installing_accepts_writing_a_group_list_row() {
         let base = hogwarts();
         let prefilled = group_list_by_name(base.get_data(), "Liste principale");
         let harry = student_by_name(base.get_data(), "Potter", "Harry");
@@ -1620,7 +1543,6 @@ mod tests {
     fn the_install_reports_the_group_list_half_before_the_interrogation_half() {
         let (base, list) = hogwarts_with_an_automatic_list();
         let slots = install_slots(base.get_data());
-        let malefoy = student_by_name(base.get_data(), "Malefoy", "Drago");
         // The first two weeks of the school year run no interrogations at all.
         let inactive = week_at(base.get_data(), 0);
 
@@ -1628,14 +1550,14 @@ mod tests {
 
         assert_eq!(
             ColloscopeUpdateOp::InstallColloscope(ColloscopeContents {
-                group_lists: BTreeMap::from([(list, BTreeMap::from([(malefoy, 0)]))]),
+                group_lists: BTreeMap::from([(list, BTreeMap::from([(dangling_student(), 0)]))]),
                 interrogations: BTreeMap::from([((slots[0], inactive), BTreeSet::from([0]))]),
             })
             .apply_to_session(&mut session)
             .unwrap_err(),
-            ColloscopeUpdateError::InstallColloscope(
-                InstallColloscopeError::ExcludedStudentInGroupList(list, malefoy),
-            ),
+            ColloscopeUpdateError::InstallColloscope(InstallColloscopeError::InvalidStudentId(
+                dangling_student()
+            )),
         );
 
         assert_eq!(session.get_data(), base.get_data());
@@ -1829,10 +1751,10 @@ mod tests {
         assert_eq!(session.get_data(), base.get_data());
     }
 
-    /// Erasing a legacy prefilled group list clears its placements in the
-    /// colloscope, leaves other lists untouched, and emits no warnings.
+    /// Erasing a group list clears its placements in the colloscope, leaves
+    /// other lists untouched, and emits no warnings.
     #[test]
-    fn erasing_a_legacy_prefilled_group_list_clears_its_placements_and_warns_about_nothing() {
+    fn erasing_a_group_list_clears_its_placements_and_warns_about_nothing() {
         let base = hogwarts();
         let main = group_list_by_name(base.get_data(), "Liste principale");
         let divination = group_list_by_name(base.get_data(), "Divination");

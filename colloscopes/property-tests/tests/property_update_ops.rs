@@ -132,7 +132,7 @@ const FAMILIES: [&str; 17] = [
 /// variant the walk renders that is on neither this list nor
 /// [`OPS_UNREACHABLE_FIX_VARIANTS`] fails it too (the vocabulary grew and this
 /// guard has to be told). Names as [`Fix`]'s own `Debug` prints them.
-const FIX_VARIANTS: [&str; 27] = [
+const FIX_VARIANTS: [&str; 26] = [
     "RemoveSubjectPeriodExclusion",
     "RemoveStudentPeriodExclusion",
     "RemovePairingRulePeriodExclusion",
@@ -149,7 +149,6 @@ const FIX_VARIANTS: [&str; 27] = [
     "ClearSubjectBalancing",
     "ClearWeekColor",
     "ClearSlotOrientation",
-    "RemoveStudentGroupListExclusion",
     "ClearStudentSettings",
     "RemoveStudentFromAssignmentRow",
     "RemoveStudentColloscopePlacement",
@@ -1009,7 +1008,6 @@ fn gen_group_lists(
             _ => GroupListsUpdateOp::UpdateGroupList(
                 ghost,
                 GroupList::from_params(synth::group_list_parameters(rng, 2)),
-                None,
             ),
         };
     }
@@ -1050,75 +1048,26 @@ fn gen_group_lists(
         0 => {
             let group_count = rng.random_range(2..=5);
             let params = synth::group_list_parameters(rng, group_count);
-            if rng.random_bool(0.5) {
-                let placements = synth::prefilled_placements(rng, group_count, &pools.student_ids);
-                GroupListsUpdateOp::AddNewGroupList(
-                    GroupList {
-                        params,
-                        legacy_prefilled: true,
-                        legacy_excluded_students: BTreeSet::new(),
-                    },
-                    placements,
-                )
-            } else {
-                let excluded = synth::excluded_students(rng, &pools.student_ids);
-                GroupListsUpdateOp::AddNewGroupList(
-                    GroupList {
-                        params,
-                        legacy_prefilled: false,
-                        legacy_excluded_students: excluded,
-                    },
-                    BTreeMap::new(),
-                )
-            }
+            GroupListsUpdateOp::AddNewGroupList(GroupList::from_params(params))
         }
         1 => {
             let group_list_id = pick(rng, &pools.group_list_ids);
-            let current = inner
+            let cur_len = inner
                 .params
                 .group_lists
                 .group_list_map
                 .get(&group_list_id)
-                .expect("the group list id comes from the live pool");
-            let cur_len = current.params().group_names.len();
-            let group_count = if current.is_prefilled() {
-                if rng.random_bool(0.4) {
-                    rng.random_range(1..=cur_len.max(1))
-                } else {
-                    cur_len
-                }
+                .expect("the group list id comes from the live pool")
+                .params()
+                .group_names
+                .len();
+            let group_count = if rng.random_bool(0.4) {
+                rng.random_range(1..=cur_len.max(1))
             } else {
                 rng.random_range(1..=5)
             };
             let params = synth::group_list_parameters(rng, group_count);
-            if rng.random_bool(0.5) {
-                let placements = synth::prefilled_placements(rng, group_count, &pools.student_ids);
-                GroupListsUpdateOp::UpdateGroupList(
-                    group_list_id,
-                    GroupList {
-                        params,
-                        legacy_prefilled: true,
-                        legacy_excluded_students: BTreeSet::new(),
-                    },
-                    Some(placements),
-                )
-            } else {
-                let excluded = synth::excluded_students(rng, &pools.student_ids);
-                let placements_opt = if current.is_prefilled() {
-                    Some(BTreeMap::new())
-                } else {
-                    None
-                };
-                GroupListsUpdateOp::UpdateGroupList(
-                    group_list_id,
-                    GroupList {
-                        params,
-                        legacy_prefilled: false,
-                        legacy_excluded_students: excluded,
-                    },
-                    placements_opt,
-                )
-            }
+            GroupListsUpdateOp::UpdateGroupList(group_list_id, GroupList::from_params(params))
         }
         2 => GroupListsUpdateOp::AssignGroupListToSubject(
             pick(rng, &pools.period_ids),
@@ -1139,27 +1088,10 @@ fn gen_group_lists(
                 .map(|_| {
                     let group_count = rng.random_range(2..=5);
                     let params = synth::group_list_parameters(rng, group_count);
-                    let (group_list, placements) = if rng.random_bool(0.5) {
-                        (
-                            GroupList {
-                                params,
-                                legacy_prefilled: true,
-                                legacy_excluded_students: BTreeSet::new(),
-                            },
-                            synth::prefilled_placements(rng, group_count, &pools.student_ids),
-                        )
+                    let placements = if rng.random_bool(0.5) {
+                        synth::prefilled_placements(rng, group_count, &pools.student_ids)
                     } else {
-                        (
-                            GroupList {
-                                params,
-                                legacy_prefilled: false,
-                                legacy_excluded_students: synth::excluded_students(
-                                    rng,
-                                    &pools.student_ids,
-                                ),
-                            },
-                            BTreeMap::new(),
-                        )
+                        BTreeMap::new()
                     };
                     let coverage = (0..rng.random_range(0..=2))
                         .map(|_| {
@@ -1169,7 +1101,7 @@ fn gen_group_lists(
                             )
                         })
                         .collect();
-                    (group_list, placements, coverage)
+                    (GroupList::from_params(params), placements, coverage)
                 })
                 .collect();
             GroupListsUpdateOp::AddGeneratedGroupLists(entries)
@@ -1455,21 +1387,13 @@ fn gen_display_config(
 }
 
 fn gen_export_config(rng: &mut ChaCha8Rng) -> ExportConfigUpdateOp {
-    match rng.random_range(0..11) {
+    match rng.random_range(0..7) {
         0 => ExportConfigUpdateOp::UpdateGlobalConfig(synth::global_config(rng)),
         1 => ExportConfigUpdateOp::UpdateColloscopeEnabled(rng.random_bool(0.5)),
         2 => ExportConfigUpdateOp::UpdateAllGroupsEnabled(rng.random_bool(0.5)),
-        3 => ExportConfigUpdateOp::UpdatePrefilledGroupsEnabled(rng.random_bool(0.5)),
-        4 => ExportConfigUpdateOp::UpdateAutomaticGroupsEnabled(rng.random_bool(0.5)),
-        5 => ExportConfigUpdateOp::UpdatePerGroupListEnabled(rng.random_bool(0.5)),
-        6 => ExportConfigUpdateOp::UpdateColloscopeConfig(synth::colloscope_config(rng)),
-        7 => ExportConfigUpdateOp::UpdateAllGroupsConfig(synth::per_student_groups_config(rng)),
-        8 => {
-            ExportConfigUpdateOp::UpdatePrefilledGroupsConfig(synth::per_student_groups_config(rng))
-        }
-        9 => {
-            ExportConfigUpdateOp::UpdateAutomaticGroupsConfig(synth::per_student_groups_config(rng))
-        }
+        3 => ExportConfigUpdateOp::UpdatePerGroupListEnabled(rng.random_bool(0.5)),
+        4 => ExportConfigUpdateOp::UpdateColloscopeConfig(synth::colloscope_config(rng)),
+        5 => ExportConfigUpdateOp::UpdateAllGroupsConfig(synth::per_student_groups_config(rng)),
         _ => ExportConfigUpdateOp::UpdatePerGroupListConfig(synth::per_group_list_config(rng)),
     }
 }

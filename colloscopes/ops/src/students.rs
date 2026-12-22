@@ -491,18 +491,15 @@ mod tests {
         );
     }
 
-    /// The two sites hogwarts cannot show, on a document small enough to read
-    /// whole: an automatic group list that *excludes* the student, and a
-    /// colloscope row that places them in a group. Deleting them lifts the
-    /// exclusion and takes their placement out of the row — the other placed
-    /// student stays, which is what makes the rebuilt map worth asserting.
+    /// Deleting a student takes their placement out of a colloscope row — the
+    /// other placed student stays, which is what makes the rebuilt map worth
+    /// asserting.
     #[test]
-    fn deleting_a_student_lifts_their_exclusion_and_takes_their_colloscope_place() {
+    fn deleting_a_student_takes_their_colloscope_place() {
         let mut base = AppState::new(Data::default());
         let hermione = add_student(&mut base, "Granger", "Hermione");
         let ron = add_student(&mut base, "Weasley", "Ron");
-        let excluding = add_automatic_list(&mut base, "Sortilèges", BTreeSet::from([hermione]));
-        let placing = add_automatic_list(&mut base, "Astronomie", BTreeSet::new());
+        let placing = add_group_list(&mut base, "Astronomie");
         set_placements(
             &mut base,
             placing,
@@ -514,28 +511,17 @@ mod tests {
 
         assert_eq!(
             fixes(&warnings),
-            vec![
-                Fix::RemoveStudentGroupListExclusion {
-                    group_list: excluding,
-                    student: hermione,
-                    rebuilt: automatic_list("Sortilèges", BTreeSet::new()),
-                },
-                Fix::RemoveStudentColloscopePlacement {
-                    group_list: placing,
-                    student: hermione,
-                    rebuilt: BTreeMap::from([(ron, 1)]),
-                },
-            ],
+            vec![Fix::RemoveStudentColloscopePlacement {
+                group_list: placing,
+                student: hermione,
+                rebuilt: BTreeMap::from([(ron, 1)]),
+            }],
         );
         assert_eq!(
             state.get_data(),
             expected_document(
                 &base,
                 vec![
-                    Op::GroupList(GroupListOp::Update(
-                        excluding,
-                        automatic_list("Sortilèges", BTreeSet::new()),
-                    )),
                     Op::Colloscope(ColloscopeOp::SetGroupList(
                         placing,
                         BTreeMap::from([(ron, 1)]),
@@ -678,29 +664,21 @@ mod tests {
         }
     }
 
-    /// An automatic group list with two unnamed groups, excluding `excluded`.
-    fn automatic_list(name: &str, excluded: BTreeSet<StudentId>) -> GroupList {
-        GroupList {
-            params: GroupListParameters {
-                name: name.into(),
-                students_per_group: NonEmptyRangeInclusive::new(
-                    NonZeroU32::new(1).unwrap()..=NonZeroU32::new(3).unwrap(),
-                )
-                .expect("statically non-empty"),
-                group_names: vec![None, None],
-            },
-            legacy_prefilled: false,
-            legacy_excluded_students: excluded,
-        }
+    /// A group list with two unnamed groups.
+    fn make_group_list(name: &str) -> GroupList {
+        GroupList::from_params(GroupListParameters {
+            name: name.into(),
+            students_per_group: NonEmptyRangeInclusive::new(
+                NonZeroU32::new(1).unwrap()..=NonZeroU32::new(3).unwrap(),
+            )
+            .expect("statically non-empty"),
+            group_names: vec![None, None],
+        })
     }
 
-    fn add_automatic_list(
-        base: &mut AppState<Data, Desc>,
-        name: &str,
-        excluded: BTreeSet<StudentId>,
-    ) -> GroupListId {
+    fn add_group_list(base: &mut AppState<Data, Desc>, name: &str) -> GroupListId {
         match base.apply(
-            Op::GroupList(GroupListOp::Add(automatic_list(name, excluded))),
+            Op::GroupList(GroupListOp::Add(make_group_list(name))),
             (OpCategory::GroupLists, "Préparation".into()),
         ) {
             Ok(Some(NewId::GroupListId(id))) => id,

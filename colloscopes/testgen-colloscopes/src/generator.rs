@@ -832,8 +832,7 @@ fn gen_group_list(rng: &mut ChaCha8Rng, inner: &InnerData, pools: &Pools, invali
     }
     let n = pools.group_list_ids.len();
     let add_w = if n < 4 { 5 } else { 2 };
-    let update_w = if n > 0 { 2 } else { 0 };
-    let filling_w = if n > 0 { 3 } else { 0 };
+    let update_w = if n > 0 { 4 } else { 0 };
     let assign_w =
         if n > 0 && !pools.period_ids.is_empty() && !pools.interrogation_subject_ids.is_empty() {
             3
@@ -841,7 +840,7 @@ fn gen_group_list(rng: &mut ChaCha8Rng, inner: &InnerData, pools: &Pools, invali
             0
         };
     let remove_w = if n > 0 { 2 } else { 0 };
-    let op = match weighted(rng, &[add_w, update_w, filling_w, assign_w, remove_w]) {
+    let op = match weighted(rng, &[add_w, update_w, assign_w, remove_w]) {
         0 => {
             let group_count = rng.random_range(2..=5);
             let params = synth::group_list_parameters(rng, group_count);
@@ -849,50 +848,11 @@ fn gen_group_list(rng: &mut ChaCha8Rng, inner: &InnerData, pools: &Pools, invali
         }
         1 => {
             let group_list_id = pick(rng, &pools.group_list_ids);
-            let current = inner
-                .params
-                .group_lists
-                .group_list_map
-                .get(&group_list_id)
-                .expect("group list id from pool");
             let group_count = rng.random_range(2..=5);
             let params = synth::group_list_parameters(rng, group_count);
-            GroupListOp::Update(
-                group_list_id,
-                GroupList {
-                    params,
-                    legacy_prefilled: current.legacy_prefilled,
-                    legacy_excluded_students: current.legacy_excluded_students.clone(),
-                },
-            )
+            GroupListOp::Update(group_list_id, GroupList::from_params(params))
         }
         2 => {
-            // Toggle legacy_prefilled / excluded_students while keeping parameters.
-            let group_list_id = pick(rng, &pools.group_list_ids);
-            let params = inner
-                .params
-                .group_lists
-                .group_list_map
-                .get(&group_list_id)
-                .expect("group list id from pool")
-                .params()
-                .clone();
-            let group_list = if rng.random_bool(0.5) {
-                GroupList {
-                    params,
-                    legacy_prefilled: true,
-                    legacy_excluded_students: BTreeSet::new(),
-                }
-            } else {
-                GroupList {
-                    params,
-                    legacy_prefilled: false,
-                    legacy_excluded_students: synth::excluded_students(rng, &pools.student_ids),
-                }
-            };
-            GroupListOp::Update(group_list_id, group_list)
-        }
-        3 => {
             let period_id = pick(rng, &pools.period_ids);
             // Interrogation subjects that actually run on the chosen period
             let eligible_subjects: Vec<SubjectId> = inner
@@ -1180,15 +1140,9 @@ fn gen_colloscope_row(
             .get(&group_list_id)
             .expect("group list id from pool");
         let group_count = group_list.params().group_names.len() as u32;
-        let allowed_students: Vec<StudentId> = pools
-            .student_ids
-            .iter()
-            .copied()
-            .filter(|id| !group_list.excluded_students().contains(id))
-            .collect();
         let mut groups_for_students: BTreeMap<StudentId, u32> = BTreeMap::new();
         if group_count > 0 {
-            for student_id in synth::subset(rng, &allowed_students, 0.5) {
+            for student_id in synth::subset(rng, &pools.student_ids, 0.5) {
                 groups_for_students.insert(student_id, rng.random_range(0..group_count));
             }
         }
@@ -1565,25 +1519,6 @@ fn gen_force_retarget(rng: &mut ChaCha8Rng, inner: &InnerData, pools: &Pools) ->
         slot.week_pattern = Some(unsafe { WeekPatternId::new(dangling(rng)) });
         candidates.push(Op::Slot(SlotOp::Update(slot_id, slot)));
     }
-    if !pools.group_list_ids.is_empty() {
-        // A dangling student id inside `legacy_excluded_students`.
-        let group_list_id = pick(rng, &pools.group_list_ids);
-        let mut group_list = inner
-            .params
-            .group_lists
-            .group_list_map
-            .get(&group_list_id)
-            .expect("group list id from live pool")
-            .clone();
-        group_list.legacy_prefilled = false;
-        group_list
-            .legacy_excluded_students
-            .insert(unsafe { StudentId::new(dangling(rng)) });
-        candidates.push(Op::GroupList(GroupListOp::Update(
-            group_list_id,
-            group_list,
-        )));
-    }
 
     if candidates.is_empty() {
         return None;
@@ -1601,7 +1536,6 @@ fn retargetable_present(_inner: &InnerData, pools: &Pools) -> bool {
         || !pools.teacher_ids.is_empty()
         || !pools.incompat_ids.is_empty()
         || !pools.slot_ids.is_empty()
-        || !pools.group_list_ids.is_empty()
 }
 
 /// A ForceSemantic recipe whose material is present in the current state.

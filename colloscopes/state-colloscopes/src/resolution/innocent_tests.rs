@@ -176,21 +176,13 @@ pub(super) fn make_slot(
     }
 }
 
-/// A group list with `groups` unnamed groups and optional legacy exclusions.
-pub(super) fn automatic_group_list(
-    name: &str,
-    groups: usize,
-    excluded_students: BTreeSet<StudentId>,
-) -> GroupList {
-    GroupList {
-        params: GroupListParameters {
-            name: name.into(),
-            group_names: vec![None; groups],
-            ..Default::default()
-        },
-        legacy_prefilled: false,
-        legacy_excluded_students: excluded_students,
-    }
+/// A group list with `groups` unnamed groups.
+pub(super) fn automatic_group_list(name: &str, groups: usize) -> GroupList {
+    GroupList::from_params(GroupListParameters {
+        name: name.into(),
+        group_names: vec![None; groups],
+        ..Default::default()
+    })
 }
 
 pub(super) fn pairing_rule(
@@ -566,23 +558,15 @@ pub(super) fn build_valid_document() -> (Data, ValidDocument) {
 
     let group_list = apply_new!(
         data,
-        Op::GroupList(GroupListOp::Add(automatic_group_list(
-            "Liste",
-            2,
-            BTreeSet::new()
-        ))),
+        Op::GroupList(GroupListOp::Add(automatic_group_list("Liste", 2))),
         NewId::GroupListId,
         "adding the associated group list"
     );
     let excluding_group_list = apply_new!(
         data,
-        Op::GroupList(GroupListOp::Add(automatic_group_list(
-            "Exclusions",
-            2,
-            BTreeSet::from([excluded_student])
-        ))),
+        Op::GroupList(GroupListOp::Add(automatic_group_list("Exclusions", 2))),
         NewId::GroupListId,
-        "adding the excluding group list"
+        "adding the second group list"
     );
     apply(
         &mut data,
@@ -635,13 +619,7 @@ pub(super) fn build_valid_document() -> (Data, ValidDocument) {
         )),
         "placing the students in the colloscope group list",
     );
-    // A second placements row, on the list that excludes `excluded_student`.
-    // `ColloscopeStudentExcluded`'s twin adds her to *this* row, so the row has
-    // to exist first:
-    // the arm looks the list up and then tests membership, and only a successful
-    // lookup leaves the membership test as the thing under test. The two
-    // students placed here are the ones the list does not exclude, so the row is
-    // ordinary data.
+    // A second placements row, on the second group list.
     apply(
         &mut data,
         Op::Colloscope(ColloscopeOp::SetGroupList(
@@ -865,11 +843,7 @@ pub(super) fn build_valid_document() -> (Data, ValidDocument) {
     );
     let dead_group_list = apply_new!(
         data,
-        Op::GroupList(GroupListOp::Add(automatic_group_list(
-            "Éphémère",
-            2,
-            BTreeSet::new()
-        ))),
+        Op::GroupList(GroupListOp::Add(automatic_group_list("Éphémère", 2))),
         NewId::GroupListId,
         "adding the soon-dead group list"
     );
@@ -1747,46 +1721,6 @@ fn association_entry_arm_spares_an_entry_on_another_subject() {
 // of each kind, so an arm that forgot which it was looking at has something to
 // trip over.
 
-/// `StudentRefSite::GroupListExcludedStudent`.
-///
-/// The corruption swaps the excluded student for the dead one rather than adding
-/// it, keeping the set a singleton — the same choice the two
-/// `*ExcludedPeriods` arms above make, and for the same reason: a singleton is
-/// the surgical edit. The valid document's counterpart is still a list that
-/// excludes *somebody*, so the arm cannot pass by finding an empty set.
-///
-/// **Exactly one break**: nothing in `convergence_breaks` reads an excluded
-/// set except through a colloscope row, and this list has none.
-#[test]
-fn group_list_excluded_student_arm_spares_a_list_excluding_a_live_student() {
-    let (valid, doc) = build_valid_document();
-
-    let mut corrupt = valid.get_inner_data().clone();
-    let mut group_list = corrupt
-        .params
-        .group_lists
-        .group_list_map
-        .get(&doc.excluding_group_list)
-        .expect("the fixture's excluding group list is there")
-        .clone();
-    group_list.legacy_excluded_students = BTreeSet::from([doc.dead_student]);
-    corrupt
-        .params
-        .group_lists
-        .group_list_map
-        .insert(doc.excluding_group_list, group_list);
-
-    assert_arm_finds_nothing(
-        &valid,
-        &corrupt,
-        FixableInvariant::DanglingFk(Reference::Student {
-            target: doc.dead_student,
-            site: StudentRefSite::GroupListExcludedStudent(doc.excluding_group_list),
-        }),
-        "the live list excludes a live student, so the arm has no element to drop",
-    );
-}
-
 /// `StudentRefSite::SettingsStudentKey` — a pure key site, the student twin of
 /// `BalancingSubjectKey`. The op names the student, so a wrong target is not
 /// expressible; what the arm needs, and what this pins, is the *presence* test.
@@ -1870,9 +1804,8 @@ fn assignments_student_arm_spares_a_row_of_live_students() {
 ///
 /// The corruption places the dead student in the fixture's colloscope row, in
 /// group 0. The group number matters: the row's list has two groups, so 0 is in
-/// bounds and `ColloscopeStudentGroupOutOfBounds` stays quiet, and the list is
-/// automatic with an empty excluded set, so `ColloscopeStudentExcluded` does
-/// too. **Exactly one break.**
+/// bounds and `ColloscopeStudentGroupOutOfBounds` stays quiet. **Exactly one
+/// break.**
 ///
 /// The arm answers `None` on three counts, and this test pins the third: a
 /// missing row, a live row that does not place the student, and — the one under
@@ -3330,51 +3263,6 @@ fn interrogation_group_out_of_bounds_arm_spares_a_cell_of_in_bounds_groups() {
     );
 }
 
-/// `Convergence::ColloscopeStudentExcluded`.
-///
-/// The twin adds `excluded_student` to the placements of
-/// `excluding_group_list`, which is the list that excludes her. The row already
-/// exists in the fixture — that is what it was added for — so the arm's lookup
-/// **succeeds** on the valid document and finds real placements. Only the
-/// membership test stands between an innocent student and being silently
-/// unplaced.
-///
-/// The excluded set is left alone, and must be: adding a student to it is the
-/// legitimate cascade route, and on that route the live document really does
-/// hold the offending placement. That is also why the arm never reads the
-/// excluded set — the presence test has to serve both routes, cleaning the
-/// placement on one and rejecting the op on the other.
-///
-///  **Exactly one break**: the list is automatic, so
-///  `ColloscopeGroupListPrefilled` stays quiet, and it has two groups, so group
-///  0 is in bounds and `ColloscopeStudentGroupOutOfBounds` does too.
-#[test]
-fn colloscope_student_excluded_arm_spares_a_row_of_included_students() {
-    let (valid, doc) = build_valid_document();
-
-    let mut corrupt = valid.get_inner_data().clone();
-    // Every live placement is carried across, so the edit really is "one student
-    // added" rather than a rewritten row.
-    corrupt.colloscope.set_group_list(
-        doc.excluding_group_list,
-        BTreeMap::from([
-            (doc.student, 0),
-            (doc.other_student, 1),
-            (doc.excluded_student, 0),
-        ]),
-    );
-
-    assert_arm_finds_nothing(
-        &valid,
-        &corrupt,
-        FixableInvariant::Convergence(Convergence::ColloscopeStudentExcluded(
-            doc.excluding_group_list,
-            doc.excluded_student,
-        )),
-        "the live row does not place the named student, so the arm has nobody to unplace",
-    );
-}
-
 /// `Convergence::ColloscopeStudentGroupOutOfBounds` — **group
 /// half**.
 ///
@@ -3392,9 +3280,7 @@ fn colloscope_student_excluded_arm_spares_a_row_of_included_students() {
 /// list is the legitimate route, and on it the live document really does hold
 /// the offending placement.
 ///
-///  **Exactly one break**: `group_list` excludes nobody, so
-///  `ColloscopeStudentExcluded` stays quiet, and it is automatic, so
-///  `ColloscopeGroupListPrefilled` does. The colloscope cells are unaffected —
+///  **Exactly one break**: the colloscope cells are unaffected —
 ///  their bound is the list's group count, which the twin does not touch.
 #[test]
 fn colloscope_student_group_out_of_bounds_arm_spares_a_student_placed_elsewhere() {
@@ -3430,9 +3316,7 @@ fn colloscope_student_group_out_of_bounds_arm_spares_a_student_placed_elsewhere(
 /// which is a perfect no-op, and the engine answers a no-op fix with a panic in
 /// front of the user.
 ///
-///  **Exactly one break**: `group_list` excludes nobody, so
-///  `ColloscopeStudentExcluded` stays quiet even though the student added is
-///  the one another list excludes.
+///  **Exactly one break**.
 #[test]
 fn colloscope_student_group_out_of_bounds_arm_spares_a_row_that_places_somebody_else() {
     let (valid, doc) = build_valid_document();

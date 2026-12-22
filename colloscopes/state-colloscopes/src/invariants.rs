@@ -253,9 +253,6 @@ pub enum Convergence {
     /// A slot pairing rule whose two slots are on different subjects
     #[error("slot pairing rule {0:?} pairs slots {1:?} and {2:?} of different subjects")]
     PairedSlotsNotInSameSubject(SlotPairingRuleId, SlotId, SlotId),
-    /// A placed student who is in the legacy excluded set
-    #[error("colloscope group list {0:?} places excluded student {1:?}")]
-    ColloscopeStudentExcluded(GroupListId, StudentId),
     /// A placed student with a group number ≥ the list's group count —
     /// the third field is that offending group number
     #[error("colloscope group list {0:?} places student {1:?} in out-of-bounds group {2}")]
@@ -721,22 +718,14 @@ impl crate::InnerData {
             }
         }
 
-        // ---- Colloscope group-list rows. Every placement must name a
-        // non-excluded student in an in-bounds group (placements are valid for
-        // all group lists, including `legacy_prefilled: true`).
+        // ---- Colloscope group-list rows. Every placement must name an
+        // in-bounds group.
         for (group_list_id, placements) in self.colloscope.group_lists_iter() {
             let Some(group_list) = params.group_lists.group_list_map.get(&group_list_id) else {
                 continue;
             };
-            let excluded = &group_list.legacy_excluded_students;
             let bound = group_list.params().group_names.len() as u32;
             for (&student_id, &group_num) in placements {
-                if excluded.contains(&student_id) {
-                    out.insert(Convergence::ColloscopeStudentExcluded(
-                        group_list_id,
-                        student_id,
-                    ));
-                }
                 if group_num >= bound {
                     out.insert(Convergence::ColloscopeStudentGroupOutOfBounds(
                         group_list_id,
@@ -1260,7 +1249,6 @@ pub(crate) mod tests {
                 subject,
             ),
             Convergence::PairedSlotsNotInSameSubject(slot_pairing_rule, slot, slot),
-            Convergence::ColloscopeStudentExcluded(group_list, student),
             Convergence::ColloscopeStudentGroupOutOfBounds(group_list, student, group),
             Convergence::IncompatOverrideStudentNotAssigned {
                 period,
@@ -1300,10 +1288,12 @@ pub(crate) mod tests {
             target: unsafe { GroupListId::new(1) },
             site: GroupListRefSite::ColloscopeGroupListKey,
         });
-        let convergence = FixableInvariant::Convergence(Convergence::ColloscopeStudentExcluded(
-            unsafe { GroupListId::new(1) },
-            unsafe { StudentId::new(2) },
-        ));
+        let convergence =
+            FixableInvariant::Convergence(Convergence::ColloscopeStudentGroupOutOfBounds(
+                unsafe { GroupListId::new(1) },
+                unsafe { StudentId::new(2) },
+                5,
+            ));
         let mut set = BTreeSet::new();
         set.insert(convergence);
         set.insert(dangling);
@@ -2456,21 +2446,17 @@ pub(crate) mod tests {
     }
 
     #[test]
-    fn colloscope_group_list_legacy_prefilled_row_is_valid_and_checks_bounds_and_dangling_fk() {
+    fn colloscope_group_list_row_is_valid_and_checks_bounds_and_dangling_fk() {
         let mut data = InnerData::default();
         let group_list = unsafe { GroupListId::new(1) };
         let student = unsafe { StudentId::new(2) };
         let dangling_student = unsafe { StudentId::new(3) };
         data.params.group_lists.group_list_map.insert(
             group_list,
-            GroupList {
-                params: GroupListParameters {
-                    group_names: vec![None],
-                    ..Default::default()
-                },
-                legacy_prefilled: true,
-                legacy_excluded_students: BTreeSet::new(),
-            },
+            GroupList::from_params(GroupListParameters {
+                group_names: vec![None],
+                ..Default::default()
+            }),
         );
         data.params
             .students
@@ -2480,7 +2466,7 @@ pub(crate) mod tests {
             .set_group_list(group_list, BTreeMap::from([(student, 0)]));
         assert_eq!(broken_invariants(&data), Ok(BTreeSet::new()));
 
-        // Out-of-bounds group and dangling student are still detected on a legacy_prefilled list.
+        // Out-of-bounds group and dangling student are detected.
         data.colloscope.set_group_list(
             group_list,
             BTreeMap::from([(student, 3), (dangling_student, 0)]),
@@ -2496,36 +2482,6 @@ pub(crate) mod tests {
                     group_list, student, 3
                 )),
             ]))
-        );
-    }
-
-    #[test]
-    fn colloscope_student_excluded() {
-        let mut data = InnerData::default();
-        let group_list = unsafe { GroupListId::new(1) };
-        let student = unsafe { StudentId::new(2) };
-        data.params.group_lists.group_list_map.insert(
-            group_list,
-            GroupList {
-                params: GroupListParameters {
-                    group_names: vec![None, None],
-                    ..Default::default()
-                },
-                legacy_prefilled: false,
-                legacy_excluded_students: BTreeSet::from([student]),
-            },
-        );
-        data.params
-            .students
-            .student_map
-            .insert(student, Student::default());
-        data.colloscope
-            .set_group_list(group_list, BTreeMap::from([(student, 0)]));
-        assert_eq!(
-            broken_invariants(&data),
-            Ok(BTreeSet::from([FixableInvariant::Convergence(
-                Convergence::ColloscopeStudentExcluded(group_list, student)
-            )]))
         );
     }
 
@@ -3159,31 +3115,6 @@ pub(crate) mod tests {
             Reference::GroupList {
                 target: group_list,
                 site: GroupListRefSite::AssociationEntry { period, subject },
-            },
-        );
-    }
-
-    #[test]
-    fn dangling_student_in_excluded_set_is_reported() {
-        let mut data = InnerData::default();
-        let group_list = unsafe { GroupListId::new(1) };
-        let student = unsafe { StudentId::new(2) };
-        data.params.group_lists.group_list_map.insert(
-            group_list,
-            GroupList {
-                params: GroupListParameters {
-                    group_names: vec![None, None],
-                    ..Default::default()
-                },
-                legacy_prefilled: false,
-                legacy_excluded_students: BTreeSet::from([student]),
-            },
-        );
-        assert_single_dangling_fk(
-            &data,
-            Reference::Student {
-                target: student,
-                site: StudentRefSite::GroupListExcludedStudent(group_list),
             },
         );
     }

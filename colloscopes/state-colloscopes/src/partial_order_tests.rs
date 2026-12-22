@@ -165,17 +165,13 @@ fn incompatibility(windows: Vec<collomatique_time::SlotWithDuration>) -> Incompa
     }
 }
 
-/// A group list with the given `group_names` and legacy excluded students.
-fn group_list(names: Vec<Option<&str>>, excluded: &[u64], legacy_prefilled: bool) -> GroupList {
-    GroupList {
-        params: GroupListParameters {
-            name: "Liste".into(),
-            group_names: names.into_iter().map(|n| n.map(non_empty)).collect(),
-            ..Default::default()
-        },
-        legacy_prefilled,
-        legacy_excluded_students: excluded.iter().map(|s| student(*s)).collect(),
-    }
+/// A group list with the given `group_names`.
+fn group_list(names: Vec<Option<&str>>) -> GroupList {
+    GroupList::from_params(GroupListParameters {
+        name: "Liste".into(),
+        group_names: names.into_iter().map(|n| n.map(non_empty)).collect(),
+        ..Default::default()
+    })
 }
 
 fn pairing_rule(excluded_periods: &[u64], antecedent_should_have: bool) -> PairingRule {
@@ -560,19 +556,11 @@ fn periodicity_blocks_are_one_atom() {
 // ---- Position-borne identity inside a Vec ----
 
 #[test]
-fn group_list_excluded_drop_is_strictly_below() {
-    let full = group_list(vec![None, None], &[1, 2], false);
-    let minus_one = group_list(vec![None, None], &[1], false);
-
-    assert_eq!(minus_one.content_cmp(&full), Some(Ordering::Less));
-}
-
-#[test]
 fn group_list_trailing_group_removal_is_strictly_below() {
     // Adding a group is adding content, and zero groups is the minimum — so
     // truncating `group_names` is a step down.
-    let two = group_list(vec![None, None], &[], false);
-    let one = group_list(vec![None], &[], false);
+    let two = group_list(vec![None, None]);
+    let one = group_list(vec![None]);
 
     assert_eq!(one.content_cmp(&two), Some(Ordering::Less));
 }
@@ -581,29 +569,21 @@ fn group_list_trailing_group_removal_is_strictly_below() {
 fn group_list_middle_group_removal_is_incomparable() {
     // The identity shift: removing group 1 re-aims group 2 onto index 1, and
     // the colloscope's placement maps reference groups by that index.
-    let three = group_list(vec![Some("A"), Some("B"), Some("C")], &[], false);
-    let without_middle = group_list(vec![Some("A"), Some("C")], &[], false);
+    let three = group_list(vec![Some("A"), Some("B"), Some("C")]);
+    let without_middle = group_list(vec![Some("A"), Some("C")]);
 
     assert_eq!(without_middle.content_cmp(&three), None);
 }
 
 #[test]
 fn group_name_unset_is_strictly_below() {
-    let named = group_list(vec![Some("Rouge"), Some("Bleu")], &[], false);
-    let half_named = group_list(vec![None, Some("Bleu")], &[], false);
+    let named = group_list(vec![Some("Rouge"), Some("Bleu")]);
+    let half_named = group_list(vec![None, Some("Bleu")]);
     assert_eq!(half_named.content_cmp(&named), Some(Ordering::Less));
 
     // A rename is a different atom at that index, not a smaller one.
-    let renamed = group_list(vec![Some("Vert"), Some("Bleu")], &[], false);
+    let renamed = group_list(vec![Some("Vert"), Some("Bleu")]);
     assert_eq!(named.content_cmp(&renamed), None);
-}
-
-#[test]
-fn group_list_legacy_prefilled_change_is_incomparable() {
-    let manual = group_list(Vec::new(), &[], true);
-    let automatic = group_list(Vec::new(), &[], false);
-
-    assert_eq!(manual.content_cmp(&automatic), None);
 }
 
 // ---- The colloscope ----

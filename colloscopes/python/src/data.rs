@@ -2198,8 +2198,6 @@ impl Value for ExportConfigData {
                 site.inside("per_group_list_config"),
                 &per_group_list,
             )?,
-            // Transitional until Step 8
-            ..RawExportConfig::default()
         })
     }
 

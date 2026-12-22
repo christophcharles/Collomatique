@@ -1675,17 +1675,15 @@ fn non_saturated_soft_with_excluded_student_no_group_list_and_paused_week() {
         );
         let gl = apply_new!(
             app,
-            Op::GroupList(GroupListOp::Add(GroupList {
-                params: GroupListParameters {
+            Op::GroupList(GroupListOp::Add(GroupList::from_params(
+                GroupListParameters {
                     name: "G".into(),
                     students_per_group: ner(nz(1)..=nz(3)),
                     group_names: vec![None],
-                },
-                legacy_prefilled: false,
-                legacy_excluded_students: BTreeSet::from([student]),
-            })),
+                }
+            ))),
             NewId::GroupListId,
-            "add group list with excluded student"
+            "add group list"
         );
         apply_ok!(
             app,

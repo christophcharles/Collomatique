@@ -851,14 +851,6 @@ fn merge_minimal_blame_deduplicates_group_implications_and_matches_free_ilp_end_
 #[test]
 fn solve_config_sanitize_includes_all_group_lists_with_default_fixed() {
     let mut fx = build_base_fixture(1, 2, 1, 2, 1, 2, 2);
-    // Mark gl_main as legacy_prefilled = true to verify sanitize no longer skips it.
-    fx.inner
-        .params
-        .group_lists
-        .group_list_map
-        .get_mut(&fx.gl_main)
-        .unwrap()
-        .legacy_prefilled = true;
 
     let stale_id = unsafe { GroupListId::new(999_999) };
     let mut cfg = SolveConfig::default();
@@ -881,7 +873,7 @@ fn solve_config_sanitize_includes_all_group_lists_with_default_fixed() {
             .copied()
             .collect::<BTreeSet<_>>(),
         BTreeSet::from([fx.gl_main, fx.gl_unused]),
-        "sanitize must retain all live lists (including legacy_prefilled) and drop stale ids"
+        "sanitize must retain all live lists and drop stale ids"
     );
     assert_eq!(
         sanitized.group_lists[&fx.gl_main].recompute,

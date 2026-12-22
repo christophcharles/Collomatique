@@ -8,11 +8,11 @@ use std::num::NonZeroU32;
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
+use collomatique_state::ContentOrd;
 use collomatique_state::partial_order::{option_lift_discrete, prefix_pointwise};
-use collomatique_state::{ContentOrd, References};
 
 use crate::Table;
-use crate::ids::{GroupListId, PeriodId, StudentId, SubjectId};
+use crate::ids::{GroupListId, PeriodId, SubjectId};
 use crate::non_empty_range::NonEmptyRangeInclusive;
 use crate::ops::AnnotatedGroupListOp;
 
@@ -34,34 +34,21 @@ pub struct GroupLists {
 
 /// Description of a single group list
 ///
-/// Placements for all group lists (both legacy-prefilled and legacy-automatic)
-/// live in [`crate::colloscopes::Colloscope`]. The `legacy_*` fields are
-/// transitional spec-2 metadata preserved until Phase C.
-#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize, References, ContentOrd)]
+/// Placements for all group lists live in [`crate::colloscopes::Colloscope`].
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize, ContentOrd)]
 pub struct GroupList {
     /// Structural parameters for the group list
     pub params: GroupListParameters,
-    /// Transitional (spec 2): whether this list was stored as `Prefilled`.
-    /// Removed in Phase C (Step 8).
-    pub legacy_prefilled: bool,
-    /// Transitional (spec 2): excluded students of an `Automatic` list.
-    /// Removed in Phase C (Step 8).
-    #[fk]
-    pub legacy_excluded_students: BTreeSet<StudentId>,
 }
 
 // The container's half of the dense renumbering walk (see [crate::compact]).
 // The two methods must visit exactly the same id occurrences — here the group
-// lists themselves (including any legacy excluded students), and the
-// association mirror whose *value* is an id too.
+// lists themselves, and the association mirror whose *value* is an id too.
 impl GroupLists {
     pub(crate) fn collect_ids(&self, ids: &mut BTreeSet<u64>) {
         use crate::ids::Id as _;
-        for (group_list_id, group_list) in self.group_list_map.iter() {
+        for group_list_id in self.group_list_map.keys() {
             ids.insert(group_list_id.inner());
-            for student_id in &group_list.legacy_excluded_students {
-                ids.insert(student_id.inner());
-            }
         }
         for ((period_id, subject_id), group_list_id) in self.subjects_associations.iter() {
             ids.insert(period_id.inner());
@@ -76,24 +63,7 @@ impl GroupLists {
             group_list_map: self
                 .group_list_map
                 .into_iter()
-                .map(|(group_list_id, group_list)| {
-                    let GroupList {
-                        params,
-                        legacy_prefilled,
-                        legacy_excluded_students,
-                    } = group_list;
-                    (
-                        remap(map, group_list_id),
-                        GroupList {
-                            params,
-                            legacy_prefilled,
-                            legacy_excluded_students: legacy_excluded_students
-                                .into_iter()
-                                .map(|student_id| remap(map, student_id))
-                                .collect(),
-                        },
-                    )
-                })
+                .map(|(group_list_id, group_list)| (remap(map, group_list_id), group_list))
                 .collect(),
             subjects_associations: self
                 .subjects_associations
@@ -140,28 +110,14 @@ impl Default for GroupListParameters {
 }
 
 impl GroupList {
-    /// Builds a group list from structural parameters (non-prefilled, no legacy exclusions).
+    /// Builds a group list from structural parameters.
     pub fn from_params(params: GroupListParameters) -> Self {
-        GroupList {
-            params,
-            legacy_prefilled: false,
-            legacy_excluded_students: BTreeSet::new(),
-        }
+        GroupList { params }
     }
 
     /// Read access to the parameters.
     pub fn params(&self) -> &GroupListParameters {
         &self.params
-    }
-
-    /// Transitional (spec 2): checks whether the group list was stored as `Prefilled`.
-    pub fn is_prefilled(&self) -> bool {
-        self.legacy_prefilled
-    }
-
-    /// Transitional (spec 2): returns the legacy excluded students set.
-    pub fn excluded_students(&self) -> &BTreeSet<StudentId> {
-        &self.legacy_excluded_students
     }
 }
 

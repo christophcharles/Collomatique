@@ -34,7 +34,7 @@ fn builds_without_group_list_association() {
 #[test]
 fn builds_with_a_student_excluded_from_the_automatic_group_list() {
     // Regression: legacy fixture decoded with an automatic group list whose
-    // `legacy_excluded_students` contained enrolled students. With the unified
+    // `excluded_students` contained enrolled students. With the unified
     // $S(L)$ model, `build_model` must build cleanly in both free and fixed modes.
     let (inner, _caveats) = deserialize_data(EXCLUDED_STUDENT).expect("fixture should decode");
     let _ = build_model(&inner.params, &BTreeMap::new());

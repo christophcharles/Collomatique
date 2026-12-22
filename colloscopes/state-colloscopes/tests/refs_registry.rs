@@ -302,24 +302,20 @@ fn walk_covers_every_site_in_order() {
         "add slot pairing"
     );
 
-    // Legacy-prefilled group list (unreferenced: placements live in colloscope).
+    // Unreferenced group list.
     let gl_pre = apply_new!(
-        Op::GroupList(GroupListOp::Add(GroupList {
-            params: one_group_params("Prefilled"),
-            legacy_prefilled: true,
-            legacy_excluded_students: BTreeSet::new(),
-        })),
+        Op::GroupList(GroupListOp::Add(GroupList::from_params(one_group_params(
+            "Prefilled"
+        )))),
         NewId::GroupListId,
         "add prefilled group list"
     );
 
-    // Automatic group list excluding st1.
+    // Group list used in associations and colloscope.
     let gl_auto = apply_new!(
-        Op::GroupList(GroupListOp::Add(GroupList {
-            params: one_group_params("Automatic"),
-            legacy_prefilled: false,
-            legacy_excluded_students: BTreeSet::from([st1]),
-        })),
+        Op::GroupList(GroupListOp::Add(GroupList::from_params(one_group_params(
+            "Automatic"
+        )))),
         NewId::GroupListId,
         "add automatic group list"
     );
@@ -512,7 +508,6 @@ fn walk_covers_every_site_in_order() {
         c.student,
         vec![
             // families
-            (st1, StudentRefSite::GroupListExcludedStudent(gl_auto)),
             (st2, StudentRefSite::SettingsStudentKey),
             // assignments mirror
             (
@@ -522,7 +517,7 @@ fn walk_covers_every_site_in_order() {
                     subject: math,
                 },
             ),
-            // incompatibility override mirror (step 13c precedes step 14 colloscope)
+            // incompatibility override mirror (step 12c precedes step 13 colloscope)
             (st2, override_student_site),
             // colloscope group list
             (st2, StudentRefSite::ColloscopeGroupListStudent(gl_auto)),
@@ -626,10 +621,7 @@ fn walk_covers_every_site_in_order() {
         ],
     );
 
-    assert_eq!(
-        inner.references_to_student(st1),
-        vec![StudentRefSite::GroupListExcludedStudent(gl_auto)],
-    );
+    assert_eq!(inner.references_to_student(st1), vec![]);
     assert_eq!(
         inner.references_to_student(st2),
         vec![
