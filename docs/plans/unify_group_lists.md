@@ -46,22 +46,25 @@ Aujourd'hui, `extras.rs` (`build_student_at_interrogation`, `build_group_has_stu
 
 ### 2.2. Vérificateur programmatique unifié des listes de groupes
 
-Puisque les listes `Fixed` n'embarquent pas les contraintes pures de remplissage dans le modèle ILP, un vérificateur programmatique direct en $O(N)$ dans `constraints-colloscopes` (ex. `check_group_lists(params, colloscope)` / `check_group_list(params, colloscope, gl_id)`) évalue en quelques microsecondes toutes les contraintes de remplissage et renvoie des `ConstraintDesc` standard :
-- `Level1(StructuralConstraint::StudentNotConcernedByGroupList { student, group_list })` *(nouvelle variante)* : **jamais émise par le modèle ILP**, émise uniquement par le vérificateur programmatique lorsqu'un élève $s \notin S(L)$ est placé dans un groupe de $L$. Niveau maximal (structural / `Level1`).
-- `Level1(StructuralConstraint::StudentHasGroup { student, group_list })` : élève $s \in S(L)$ sans groupe.
-- `Level2(QualityConstraint::StudentsPerGroupMax { ... })` et `StudentsPerGroupForSubjectMax { ... }` : dépassement de l'effectif max d'un groupe non vide (en ne comptant que les élèves concernés $s \in S(L)$ / inscrits à la matière).
-- `Level3(ProgressiveConstraint::StudentsPerGroupMin { ... })` et `StudentsPerGroupForSubjectMin { ... }` : sous-effectif d'un groupe non vide.
-- `Level4(PreferenceConstraint::GroupFilledByAscendingOrder { ... })` : trou dans la numérotation des groupes remplis.
+Puisque les listes `Fixed` n'embarquent pas les contraintes pures de remplissage dans le modèle ILP, un vérificateur programmatique direct en $O(N)$ dans `constraints-colloscopes` (`check_group_lists(params, colloscope)` et `check_group_list(params, colloscope, gl_id)`) évalue en quelques microsecondes toutes les contraintes de remplissage.
 
-**Système unifié de violations :**
-- La vérification du colloscope fusionne les violations programmatiques des listes de groupes avec celles issues de `sol.minimal_blame()` (via `MinimalBlame` / `ViolationImplication`, afin que les implications comme `StudentsPerGroupForSubjectMax` $\Rightarrow$ `StudentsPerGroupMax` continuent de se dédupliquer proprement).
-- Toute la chaîne aval (`user_readable`, `ui-text`, `blame_dialog`, et future mise en évidence des erreurs dans le colloscope) manipule un seul type `ConstraintDesc` unifié.
+Pour éviter d'obliger les appelants spécialisés (`config_dialog`, et à terme `group_lists_window`) à filtrer le gros enum `ConstraintDesc` avec un `_ =>` fragile, le vérificateur renvoie un **enum dédié et exhaustif `GroupListViolation`** muni d'un `impl From<GroupListViolation> for ConstraintDesc` :
+- `StudentHasGroup { student, group_list }` → `Level1(StructuralConstraint::StudentHasGroup { ... })` : élève $s \in S(L)$ sans groupe.
+- `StudentNotConcerned { student, group_list }` → `Level2(QualityConstraint::StudentNotConcernedByGroupList { ... })` *(nouvelle variante)* : **jamais émise par le modèle ILP**, émise uniquement par le vérificateur programmatique lorsqu'un élève $s \notin S(L)$ est placé dans un groupe de $L$. Niveau `Level2` (`Quality` : même affichage d'erreur rouge que `Level1`, mais trié après les collisions structurelles puisqu'un élève non inscrit ne perturbe pas les colles).
+- `StudentsPerGroupMax { ... }` / `StudentsPerGroupForSubjectMax { ... }` → `Level2(QualityConstraint::...)` : dépassement de l'effectif max d'un groupe non vide (en ne comptant que les élèves concernés $s \in S(L)$ / inscrits à la matière).
+- `StudentsPerGroupMin { ... }` / `StudentsPerGroupForSubjectMin { ... }` → `Level3(ProgressiveConstraint::...)` : sous-effectif d'un groupe non vide.
+- `GroupFilledByAscendingOrder { ... }` → `Level4(PreferenceConstraint::...)` : trou dans la numérotation des groupes remplis.
+
+**Système unifié de violations et filtrage minimal sur l'union :**
+- Pour la vérification globale du colloscope, on convertit les `GroupListViolation` via `.into()` en `ConstraintDesc`, puis on rassemble dans un **unique `MinimalBlame<ConstraintDesc>`** les éléments issus de `sol.minimal_blame()` et ceux issus de `check_group_lists(params, colloscope)`.
+- Par réflexivité et transitivité de `violation_implies`, filtrer dans un `MinimalBlame` sur $\min(A) \cup B$ produit exactement l'ensemble minimal de l'union complète $\min(A \cup B)$ : les implications intra-groupes (ex. `StudentsPerGroupForSubjectMax` $\Rightarrow$ `StudentsPerGroupMax`) sont dédupliquées, et d'éventuelles futures implications croisées entre erreurs programmatiques et erreurs ILP fonctionneront sans changer le pipeline.
+- Toute la chaîne aval (`user_readable`, `ui-text`, `blame_dialog`, et future mise en évidence des erreurs dans le colloscope) manipule ainsi un seul type `ConstraintDesc` unifié.
 
 ### 2.3. Pré-cochage intelligent dans le dialogue de résolution (`SolveConfig` / `config_dialog`)
 
 Plus d'affinité stockée dans le document :
 - Par défaut, dans `SolveConfig` / `config_dialog`, les listes de groupes sont **figées** (`recompute: None`).
-- À l'ouverture du dialogue de résolution, on lance le vérificateur programmatique `check_group_list` sur chaque liste :
+- À l'ouverture du dialogue de résolution, on lance `check_group_list` sur chaque liste et on inspecte directement les `GroupListViolation` par un `match` exhaustif :
   - Si une liste est **valide** (ou sans erreur bloquante — voir §5 pour le seuil de sévérité), elle est **décochée** (« ne pas recalculer ») par défaut.
   - Si une liste présente des **erreurs de remplissage** (ex. liste vide, élèves manquants, élèves en trop, effectifs invalides), elle est **pré-cochée** (« recalculer ») par défaut, avec un court sous-texte explicatif dans la ligne du dialogue (ex. « Recalcul proposé : 3 élèves sans groupe » ou « Recalcul proposé : liste incomplète ou incohérente »).
 - L'utilisateur reste libre de cocher ou décocher n'importe quelle liste (y compris de demander le recalcul d'une liste déjà remplie, éventuellement avec ancrage sur les valeurs actuelles).
@@ -143,11 +146,12 @@ Pour éviter un big bang impossible à relire et garder des commits qui compilen
 ### Phase B : Migration des consommateurs
 
 - **Étape 2 — `constraints-colloscopes` : modèle paramétré (listes fixées vs libres), $S(L)$ et vérificateur programmatique**
-  - Ajouter `StructuralConstraint::StudentNotConcernedByGroupList { student, group_list }` dans `types.rs` + `user_readable.rs` + `colloscopes/ui-text/src/solver/`.
+  - Ajouter `QualityConstraint::StudentNotConcernedByGroupList { student, group_list }` (`Level2`) dans `types.rs` + `user_readable.rs` + `colloscopes/ui-text/src/solver/`.
+  - Définir l'enum exhaustif `GroupListViolation` + `impl From<GroupListViolation> for ConstraintDesc`.
   - Paramétrer `VarEnv` / `build_model` par les listes fixées (`BTreeMap<GroupListId, BTreeMap<StudentId, u32>>` ou équivalent) ; basculer `students_for_group_list` sur `params.concerned_students_for_group_list(gl_id)` (plus de dépendance à `legacy_prefilled` / `legacy_excluded_students`).
-  - Implémenter `check_group_lists(params, colloscope)` / `check_group_list(params, colloscope, gl_id)` retournant les violations `ConstraintDesc` (y compris `StudentNotConcernedByGroupList`, `StudentHasGroup`, `StudentsPerGroup*`, `GroupFilledByAscendingOrder`).
+  - Implémenter `check_group_lists(params, colloscope)` / `check_group_list(params, colloscope, gl_id)` retournant des `GroupListViolation`, ainsi qu'un helper de fusion dans un unique `MinimalBlame<ConstraintDesc>` (`sol.minimal_blame()` + `check_group_lists(...).into_iter().map(ConstraintDesc::from)`).
   - Mettre à jour `SolveConfig::sanitize` (toutes les listes, par défaut `recompute: None`) et `SolveConfig::build_model` (passe les listes `recompute: None` en mode fixé dès la construction du modèle ILP).
-  - Ajouter des tests dédiés : absence de variables `StudentAtInterrogationInGroup` pour listes fixées, détection de `StudentNotConcernedByGroupList`, équivalence vérificateur programmatique vs ILP.
+  - Ajouter des tests dédiés : absence de variables `StudentAtInterrogationInGroup` pour listes fixées, détection de `StudentNotConcernedByGroupList`, équivalence vérificateur programmatique vs ILP, et filtrage minimal sur l'union.
   - *Validation* : `cargo test -p collomatique-constraints-colloscopes -p collomatique-ui-text`.
 
 - **Étape 3 — `greedy-groups` : lecture/écriture unifiée via `Colloscope.group_lists`**
@@ -208,7 +212,7 @@ Pour éviter un big bang impossible à relire et garder des commits qui compilen
    - `GroupListDefinitions` ? `GroupListsV2` ? `UnifiedGroupLists` ? (Pour info, les autres blocs spec 3 s'appellent `SubjectWeekPatterns`, `DisplayConfig`, `IncompatLevels`, `IncompatOverrides`, `ExportSettings` — plutôt des noms métier sans suffixe `V2`.)
 2. **Critère de pré-cochage « Recalculer » dans `config_dialog`** :
    - Pré-cocher une liste dès qu'elle a au moins une erreur de niveau 1, 2 ou 3 (`StudentHasGroup`, `StudentNotConcernedByGroupList`, `StudentsPerGroupMin/Max`, `StudentsPerGroupForSubjectMin/Max`), en ignorant le niveau 4 (`GroupFilledByAscendingOrder`) ? Ou inclure le niveau 4 aussi ?
-   - Et si une liste n'est associée à aucune matière ($S(L) = \emptyset$) et est vide : elle n'a aucune erreur, donc décochée par défaut (logique). Si elle a des élèves placés hors $S(L)$, elle a des erreurs `Level1` (`StudentNotConcernedByGroupList`), donc pré-cochée (et recalculer la videra) — est-ce le comportement voulu ?
+   - Et si une liste n'est associée à aucune matière ($S(L) = \emptyset$) et est vide : elle n'a aucune erreur, donc décochée par défaut (logique). Si elle a des élèves placés hors $S(L)$, elle a des erreurs `Level2` (`StudentNotConcernedByGroupList`), donc pré-cochée (et recalculer la videra) — est-ce le comportement voulu ?
 3. **Critères exacts des `Caveat`s lors de la migration d'un fichier spec 2** :
    - Pour `GroupLists` (spec 2) :
      - Ancienne liste `Prefilled` : aucune perte (les placements migrent dans `Colloscope.group_lists`) → **aucun caveat**.
@@ -219,4 +223,4 @@ Pour éviter un big bang impossible à relire et garder des commits qui compilen
      - Si l'un (ou les deux) était `true` : quelle règle de priorité exacte pour choisir les réglages (`sheet_name`, `orientation`, `show_emails`, `show_tel`) de la feuille unique `all_groups` ?
        - Proposition : si `all_groups_enabled` était `true`, garder `all_groups_config` ; sinon si `automatic_groups_enabled` seul, prendre `automatic_groups_config` ; sinon si `prefilled_groups_enabled` seul, prendre `prefilled_groups_config` ; sinon (les deux à `true`, `all_groups` à `false`), garder `all_groups_config` par défaut (ou `automatic_groups_config`) — et dans tous ces cas émettre un `Caveat`.
 4. **Règle de `StudentsPerGroupMin/Max` quand un élève hors $S(L)$ est placé** :
-   - Dans le vérificateur programmatique, doit-on compter uniquement les élèves de $S(L)$ pour la taille d'un groupe (cohérent avec l'ILP), sachant que l'élève hors $S(L)$ déclenche déjà sa propre erreur `Level1(StudentNotConcernedByGroupList)` ?
+   - Dans le vérificateur programmatique, doit-on compter uniquement les élèves de $S(L)$ pour la taille d'un groupe (cohérent avec l'ILP), sachant que l'élève hors $S(L)$ déclenche déjà sa propre erreur `Level2(StudentNotConcernedByGroupList)` ?
