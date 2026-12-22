@@ -82,21 +82,16 @@ pub enum UpdateWeekAnnotationError {
 }
 
 impl GeneralPlanningUpdateOp {
-    pub(crate) fn apply_to_session<
-        T: collomatique_state::traits::Manager<Data = Data, Desc = Desc>,
-    >(
+    pub(crate) fn apply_to_session<T: collomatique_state::traits::Manager<Data = Data>>(
         &self,
         session: &mut CascadeSession<T>,
     ) -> Result<Option<collomatique_state_colloscopes::PeriodId>, GeneralPlanningUpdateError> {
         match self {
             GeneralPlanningUpdateOp::DeleteFirstWeek => {
                 let result = session
-                    .apply(
-                        collomatique_state_colloscopes::Op::Period(
-                            collomatique_state_colloscopes::PeriodOp::ChangeStartDate(None),
-                        ),
-                        self.get_desc(),
-                    )
+                    .apply(collomatique_state_colloscopes::Op::Period(
+                        collomatique_state_colloscopes::PeriodOp::ChangeStartDate(None),
+                    ))
                     // The calendar's start date is a field nothing else in the
                     // document reads: no reference site holds it and no
                     // convergence predicate mentions it. There is no precheck
@@ -109,14 +104,11 @@ impl GeneralPlanningUpdateOp {
             }
             GeneralPlanningUpdateOp::UpdateFirstWeek(date) => {
                 let result = session
-                    .apply(
-                        collomatique_state_colloscopes::Op::Period(
-                            collomatique_state_colloscopes::PeriodOp::ChangeStartDate(Some(
-                                date.clone(),
-                            )),
-                        ),
-                        self.get_desc(),
-                    )
+                    .apply(collomatique_state_colloscopes::Op::Period(
+                        collomatique_state_colloscopes::PeriodOp::ChangeStartDate(Some(
+                            date.clone(),
+                        )),
+                    ))
                     // Same as above: setting the date contradicts as little as
                     // clearing it.
                     .expect("the start date contradicts nothing");
@@ -137,13 +129,12 @@ impl GeneralPlanningUpdateOp {
                     .last();
 
                 let result = session
-                    .apply(
-                        collomatique_state_colloscopes::Op::Period(match last_period {
+                    .apply(collomatique_state_colloscopes::Op::Period(
+                        match last_period {
                             Some(id) => collomatique_state_colloscopes::PeriodOp::AddAfter(id),
                             None => collomatique_state_colloscopes::PeriodOp::AddFront,
-                        }),
-                        self.get_desc(),
-                    )
+                        },
+                    ))
                     // A brand new period is empty and nobody names it yet: no
                     // week belongs to it, no exclusion set mentions it, no
                     // assignment row and no association is keyed on it. The
@@ -165,10 +156,7 @@ impl GeneralPlanningUpdateOp {
                         }
                     };
                     let result = session
-                        .apply(
-                            collomatique_state_colloscopes::Op::Week(week_op),
-                            self.get_desc(),
-                        )
+                        .apply(collomatique_state_colloscopes::Op::Week(week_op))
                         // The period was created one moment ago and the anchor
                         // week by the previous turn of this loop, so both ids
                         // are live; and a fresh week carries no colle, so no
@@ -238,10 +226,7 @@ impl GeneralPlanningUpdateOp {
                             ),
                         };
                         let result = session
-                            .apply(
-                                collomatique_state_colloscopes::Op::Week(week_op),
-                                self.get_desc(),
-                            )
+                            .apply(collomatique_state_colloscopes::Op::Week(week_op))
                             // As in `AddNewPeriod`: the period is checked just
                             // above, the anchor week comes out of the document
                             // (or out of the previous turn), and a week nobody
@@ -269,12 +254,9 @@ impl GeneralPlanningUpdateOp {
                             .week_id_at(*period_id, pos)
                             .expect("position in range");
                         let result = session
-                            .apply(
-                                collomatique_state_colloscopes::Op::Week(
-                                    collomatique_state_colloscopes::WeekOp::Remove(week_id),
-                                ),
-                                self.get_desc(),
-                            )
+                            .apply(collomatique_state_colloscopes::Op::Week(
+                                collomatique_state_colloscopes::WeekOp::Remove(week_id),
+                            ))
                             .expect("the cascade resolves everything a week removal breaks");
                         if result.is_some() {
                             panic!("Unexpected result! {:?}", result);
@@ -310,12 +292,9 @@ impl GeneralPlanningUpdateOp {
                             .week_id_at(*period_id, pos)
                             .expect("position in range");
                         let result = session
-                            .apply(
-                                collomatique_state_colloscopes::Op::Week(
-                                    collomatique_state_colloscopes::WeekOp::Remove(week_id),
-                                ),
-                                self.get_desc(),
-                            )
+                            .apply(collomatique_state_colloscopes::Op::Week(
+                                collomatique_state_colloscopes::WeekOp::Remove(week_id),
+                            ))
                             .expect("the cascade resolves everything a week removal breaks");
                         if result.is_some() {
                             panic!("Unexpected result! {:?}", result);
@@ -324,12 +303,9 @@ impl GeneralPlanningUpdateOp {
                 }
 
                 let result = session
-                    .apply(
-                        collomatique_state_colloscopes::Op::Period(
-                            collomatique_state_colloscopes::PeriodOp::Remove(*period_id),
-                        ),
-                        self.get_desc(),
-                    )
+                    .apply(collomatique_state_colloscopes::Op::Period(
+                        collomatique_state_colloscopes::PeriodOp::Remove(*period_id),
+                    ))
                     // A dead period id used to die on an `.expect` here,
                     // reachable straight from the Python API — the error
                     // variant existed and was never constructed. Everything
@@ -395,12 +371,9 @@ impl GeneralPlanningUpdateOp {
                 // below. Content (colloscope cells + week-pattern bits) travels
                 // with each week, so no save/clean/restore dance is needed.
                 let result = session
-                    .apply(
-                        collomatique_state_colloscopes::Op::Period(
-                            collomatique_state_colloscopes::PeriodOp::AddAfter(*period_id),
-                        ),
-                        self.get_desc(),
-                    )
+                    .apply(collomatique_state_colloscopes::Op::Period(
+                        collomatique_state_colloscopes::PeriodOp::AddAfter(*period_id),
+                    ))
                     // The anchor is checked just above, and an empty period
                     // nobody names yet contradicts nothing.
                     .expect("a period nothing names yet contradicts nothing");
@@ -429,15 +402,12 @@ impl GeneralPlanningUpdateOp {
                         let mut new_subject = subject.clone();
                         new_subject.excluded_periods.insert(new_id);
                         let result = session
-                            .apply(
-                                collomatique_state_colloscopes::Op::Subject(
-                                    collomatique_state_colloscopes::SubjectOp::Update(
-                                        subject_id,
-                                        new_subject,
-                                    ),
+                            .apply(collomatique_state_colloscopes::Op::Subject(
+                                collomatique_state_colloscopes::SubjectOp::Update(
+                                    subject_id,
+                                    new_subject,
                                 ),
-                                self.get_desc(),
-                            )
+                            ))
                             // The only thing the payload changes is one more
                             // period in the excluded set, and that period is
                             // one nothing points at yet: it holds no week, no
@@ -463,15 +433,12 @@ impl GeneralPlanningUpdateOp {
                         let mut new_student = student.clone();
                         new_student.excluded_periods.insert(new_id);
                         let result = session
-                            .apply(
-                                collomatique_state_colloscopes::Op::Student(
-                                    collomatique_state_colloscopes::StudentOp::Update(
-                                        student_id,
-                                        new_student,
-                                    ),
+                            .apply(collomatique_state_colloscopes::Op::Student(
+                                collomatique_state_colloscopes::StudentOp::Update(
+                                    student_id,
+                                    new_student,
                                 ),
-                                self.get_desc(),
-                            )
+                            ))
                             // Same argument: the new period holds no assignment
                             // row yet, so the one predicate reading a student
                             // exclusion has no row to find them in.
@@ -507,12 +474,9 @@ impl GeneralPlanningUpdateOp {
                     )
                     .expect("adding an excluded period cannot make the parts share a subject");
                     let result = session
-                        .apply(
-                            collomatique_state_colloscopes::Op::Pairing(
-                                collomatique_state_colloscopes::PairingOp::Update(rule_id, rebuilt),
-                            ),
-                            self.get_desc(),
-                        )
+                        .apply(collomatique_state_colloscopes::Op::Pairing(
+                            collomatique_state_colloscopes::PairingOp::Update(rule_id, rebuilt),
+                        ))
                         // A pairing rule's excluded periods are named by no
                         // convergence predicate at all — only by the reference
                         // sweep, and the period was created a few lines above.
@@ -544,14 +508,9 @@ impl GeneralPlanningUpdateOp {
                         )
                         .expect("adding an excluded period cannot make the parts share a slot");
                     let result = session
-                        .apply(
-                            collomatique_state_colloscopes::Op::SlotPairing(
-                                collomatique_state_colloscopes::SlotPairingOp::Update(
-                                    rule_id, rebuilt,
-                                ),
-                            ),
-                            self.get_desc(),
-                        )
+                        .apply(collomatique_state_colloscopes::Op::SlotPairing(
+                            collomatique_state_colloscopes::SlotPairingOp::Update(rule_id, rebuilt),
+                        ))
                         // Same argument.
                         .expect("a slot pairing rule's excluded periods contradict nothing");
                     if result.is_some() {
@@ -570,16 +529,13 @@ impl GeneralPlanningUpdateOp {
 
                 for (subject_id, assigned_students) in period_assignments {
                     let result = session
-                        .apply(
-                            collomatique_state_colloscopes::Op::Assignment(
-                                collomatique_state_colloscopes::AssignmentOp::SetRow(
-                                    new_id,
-                                    subject_id,
-                                    assigned_students,
-                                ),
+                        .apply(collomatique_state_colloscopes::Op::Assignment(
+                            collomatique_state_colloscopes::AssignmentOp::SetRow(
+                                new_id,
+                                subject_id,
+                                assigned_students,
                             ),
-                            self.get_desc(),
-                        )
+                        ))
                         // The row is a copy of a live one, and the two
                         // predicates reading a row — the subject must run on the
                         // period, every listed student must be present for it —
@@ -606,16 +562,13 @@ impl GeneralPlanningUpdateOp {
                     .collect();
                 for (subject_id, group_list_id) in period_associations {
                     let result = session
-                        .apply(
-                            collomatique_state_colloscopes::Op::GroupList(
-                                collomatique_state_colloscopes::GroupListOp::AssignToSubject(
-                                    new_id,
-                                    subject_id,
-                                    Some(group_list_id),
-                                ),
+                        .apply(collomatique_state_colloscopes::Op::GroupList(
+                            collomatique_state_colloscopes::GroupListOp::AssignToSubject(
+                                new_id,
+                                subject_id,
+                                Some(group_list_id),
                             ),
-                            self.get_desc(),
-                        )
+                        ))
                         // Likewise a copy of a live entry: the subject holds
                         // interrogations and runs on the new period for the same
                         // reason it does on the old one. And the colles the new
@@ -646,14 +599,9 @@ impl GeneralPlanningUpdateOp {
                     .collect();
                 for (dest_pos, week_id) in tail_week_ids.into_iter().enumerate() {
                     let result = session
-                        .apply(
-                            collomatique_state_colloscopes::Op::Week(
-                                collomatique_state_colloscopes::WeekOp::Move(
-                                    week_id, new_id, dest_pos,
-                                ),
-                            ),
-                            self.get_desc(),
-                        )
+                        .apply(collomatique_state_colloscopes::Op::Week(
+                            collomatique_state_colloscopes::WeekOp::Move(week_id, new_id, dest_pos),
+                        ))
                         // The destination is the period created above and the
                         // position is the loop's own counter, so the two
                         // prechecks hold. What the move rewrites is the week's
@@ -727,16 +675,13 @@ impl GeneralPlanningUpdateOp {
                     .collect();
                 for (offset, week_id) in week_ids.into_iter().enumerate() {
                     let result = session
-                        .apply(
-                            collomatique_state_colloscopes::Op::Week(
-                                collomatique_state_colloscopes::WeekOp::Move(
-                                    week_id,
-                                    previous_id,
-                                    append_start + offset,
-                                ),
+                        .apply(collomatique_state_colloscopes::Op::Week(
+                            collomatique_state_colloscopes::WeekOp::Move(
+                                week_id,
+                                previous_id,
+                                append_start + offset,
                             ),
-                            self.get_desc(),
-                        )
+                        ))
                         // The destination is read off the period list and the
                         // position is the append point plus the loop's counter,
                         // so the two prechecks hold. Everything else a move can
@@ -759,7 +704,7 @@ impl GeneralPlanningUpdateOp {
                 // drop changes what the merged document says — so the entries
                 // the surviving period repeats are dropped here instead,
                 // silently. See the helper for why this cannot run any earlier.
-                self.drop_material_the_previous_period_repeats(session, previous_id, *period_id);
+                Self::drop_material_the_previous_period_repeats(session, previous_id, *period_id);
 
                 // The emptied period goes, and with it everything that was keyed
                 // on it *and not repeated by the period it merged into*: the six
@@ -812,12 +757,9 @@ impl GeneralPlanningUpdateOp {
                 new_desc.interrogations = *state;
 
                 let result = session
-                    .apply(
-                        collomatique_state_colloscopes::Op::Week(
-                            collomatique_state_colloscopes::WeekOp::Update(week_id, new_desc),
-                        ),
-                        self.get_desc(),
-                    )
+                    .apply(collomatique_state_colloscopes::Op::Week(
+                        collomatique_state_colloscopes::WeekOp::Update(week_id, new_desc),
+                    ))
                     // Turning the colles off on a week contradicts the colles
                     // already written there — the checker's
                     // `InterrogationOnInactiveWeek` — and those cells were
@@ -863,12 +805,9 @@ impl GeneralPlanningUpdateOp {
                 new_desc.annotation = annotation.clone();
 
                 let result = session
-                    .apply(
-                        collomatique_state_colloscopes::Op::Week(
-                            collomatique_state_colloscopes::WeekOp::Update(week_id, new_desc),
-                        ),
-                        self.get_desc(),
-                    )
+                    .apply(collomatique_state_colloscopes::Op::Week(
+                        collomatique_state_colloscopes::WeekOp::Update(week_id, new_desc),
+                    ))
                     // A week's annotation is free text nothing else reads.
                     .expect("an annotation contradicts nothing");
                 if result.is_some() {
@@ -904,9 +843,8 @@ impl GeneralPlanningUpdateOp {
     /// Once the period is empty, nothing reads its material and none of these
     /// ops cascades anything.
     fn drop_material_the_previous_period_repeats<
-        T: collomatique_state::traits::Manager<Data = Data, Desc = Desc>,
+        T: collomatique_state::traits::Manager<Data = Data>,
     >(
-        &self,
         session: &mut CascadeSession<T>,
         previous: collomatique_state_colloscopes::PeriodId,
         merged: collomatique_state_colloscopes::PeriodId,
@@ -933,10 +871,7 @@ impl GeneralPlanningUpdateOp {
             let mut rebuilt = subject;
             rebuilt.excluded_periods.remove(&merged);
             let result = session
-                .apply(
-                    Op::Subject(SubjectOp::Update(subject_id, rebuilt)),
-                    self.get_desc(),
-                )
+                .apply(Op::Subject(SubjectOp::Update(subject_id, rebuilt)))
                 // Lifting an exclusion only ever permits more: each of the three
                 // predicates that read a subject's excluded periods — its
                 // assignment rows, its associations, the colles on its slots —
@@ -965,10 +900,7 @@ impl GeneralPlanningUpdateOp {
             let mut rebuilt = student;
             rebuilt.excluded_periods.remove(&merged);
             let result = session
-                .apply(
-                    Op::Student(StudentOp::Update(student_id, rebuilt)),
-                    self.get_desc(),
-                )
+                .apply(Op::Student(StudentOp::Update(student_id, rebuilt)))
                 // Same argument: the one predicate reading a student's excluded
                 // periods asks whether an assignment row lists them on a period
                 // they skip, which lifting the exclusion can only settle.
@@ -1006,10 +938,7 @@ impl GeneralPlanningUpdateOp {
             )
             .expect("removing an excluded period cannot make the parts share a subject");
             let result = session
-                .apply(
-                    Op::Pairing(PairingOp::Update(rule_id, rebuilt)),
-                    self.get_desc(),
-                )
+                .apply(Op::Pairing(PairingOp::Update(rule_id, rebuilt)))
                 // A pairing rule's excluded periods are named by no convergence
                 // predicate at all — only by the reference sweep, and the period
                 // they name is still there.
@@ -1044,10 +973,7 @@ impl GeneralPlanningUpdateOp {
             )
             .expect("removing an excluded period cannot make the parts share a slot");
             let result = session
-                .apply(
-                    Op::SlotPairing(SlotPairingOp::Update(rule_id, rebuilt)),
-                    self.get_desc(),
-                )
+                .apply(Op::SlotPairing(SlotPairingOp::Update(rule_id, rebuilt)))
                 .expect("a slot pairing rule's excluded periods contradict nothing");
             if result.is_some() {
                 panic!("Unexpected result! {:?}", result);
@@ -1072,14 +998,11 @@ impl GeneralPlanningUpdateOp {
         };
         for subject_id in rows {
             let result = session
-                .apply(
-                    Op::Assignment(AssignmentOp::SetRow(
-                        merged,
-                        subject_id,
-                        std::collections::BTreeSet::new(),
-                    )),
-                    self.get_desc(),
-                )
+                .apply(Op::Assignment(AssignmentOp::SetRow(
+                    merged,
+                    subject_id,
+                    std::collections::BTreeSet::new(),
+                )))
                 // Rows are canonical-absent, so an empty set removes this one.
                 // Both predicates that read a row need the row to be there.
                 .expect("clearing an assignment row contradicts nothing");
@@ -1107,10 +1030,9 @@ impl GeneralPlanningUpdateOp {
         };
         for subject_id in associations {
             let result = session
-                .apply(
-                    Op::GroupList(GroupListOp::AssignToSubject(merged, subject_id, None)),
-                    self.get_desc(),
-                )
+                .apply(Op::GroupList(GroupListOp::AssignToSubject(
+                    merged, subject_id, None,
+                )))
                 // The one thing an association bounds is the colles on its
                 // period's weeks — and this period has none left.
                 .expect("unassigning on a period with no week left contradicts nothing");

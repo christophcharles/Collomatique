@@ -84,9 +84,7 @@ pub enum UpdatePeriodStatusError {
 }
 
 impl SubjectsUpdateOp {
-    pub(crate) fn apply_to_session<
-        T: collomatique_state::traits::Manager<Data = Data, Desc = Desc>,
-    >(
+    pub(crate) fn apply_to_session<T: collomatique_state::traits::Manager<Data = Data>>(
         &self,
         session: &mut CascadeSession<T>,
     ) -> Result<Option<collomatique_state_colloscopes::SubjectId>, SubjectsUpdateError> {
@@ -103,19 +101,16 @@ impl SubjectsUpdateOp {
                     .map(|(id, _)| id);
 
                 let result = session
-                    .apply(
-                        collomatique_state_colloscopes::Op::Subject(
-                            collomatique_state_colloscopes::SubjectOp::AddAfter(
-                                last_subject,
-                                collomatique_state_colloscopes::Subject {
-                                    parameters: params.clone(),
-                                    excluded_periods: BTreeSet::new(),
-                                    week_pattern: *week_pattern,
-                                },
-                            ),
+                    .apply(collomatique_state_colloscopes::Op::Subject(
+                        collomatique_state_colloscopes::SubjectOp::AddAfter(
+                            last_subject,
+                            collomatique_state_colloscopes::Subject {
+                                parameters: params.clone(),
+                                excluded_periods: BTreeSet::new(),
+                                week_pattern: *week_pattern,
+                            },
                         ),
-                        self.get_desc(),
-                    )
+                    ))
                     .map_err(|e| {
                         use collomatique_state_colloscopes::{
                             Error, FixableInvariant, Reference, WeekPatternRefSite,
@@ -166,19 +161,16 @@ impl SubjectsUpdateOp {
                     .clone();
 
                 let result = session
-                    .apply(
-                        collomatique_state_colloscopes::Op::Subject(
-                            collomatique_state_colloscopes::SubjectOp::Update(
-                                *subject_id,
-                                collomatique_state_colloscopes::Subject {
-                                    parameters: params.clone(),
-                                    excluded_periods,
-                                    week_pattern: *week_pattern,
-                                },
-                            ),
+                    .apply(collomatique_state_colloscopes::Op::Subject(
+                        collomatique_state_colloscopes::SubjectOp::Update(
+                            *subject_id,
+                            collomatique_state_colloscopes::Subject {
+                                parameters: params.clone(),
+                                excluded_periods,
+                                week_pattern: *week_pattern,
+                            },
                         ),
-                        self.get_desc(),
-                    )
+                    ))
                     .map_err(|e| {
                         use collomatique_state_colloscopes::{
                             Error, FixableInvariant, Reference, WeekPatternRefSite,
@@ -224,12 +216,9 @@ impl SubjectsUpdateOp {
             }
             Self::DeleteSubject(subject_id) => {
                 let result = session
-                    .apply(
-                        collomatique_state_colloscopes::Op::Subject(
-                            collomatique_state_colloscopes::SubjectOp::Remove(*subject_id),
-                        ),
-                        self.get_desc(),
-                    )
+                    .apply(collomatique_state_colloscopes::Op::Subject(
+                        collomatique_state_colloscopes::SubjectOp::Remove(*subject_id),
+                    ))
                     .map_err(|e| {
                         use collomatique_state_colloscopes::{
                             Error, InvalidOp, PrecheckError, SubjectPrecheckError,
@@ -275,15 +264,12 @@ impl SubjectsUpdateOp {
                 }
 
                 let result = session
-                    .apply(
-                        collomatique_state_colloscopes::Op::Subject(
-                            collomatique_state_colloscopes::SubjectOp::ChangePosition(
-                                *subject_id,
-                                current_position - 1,
-                            ),
+                    .apply(collomatique_state_colloscopes::Op::Subject(
+                        collomatique_state_colloscopes::SubjectOp::ChangePosition(
+                            *subject_id,
+                            current_position - 1,
                         ),
-                        self.get_desc(),
-                    )
+                    ))
                     // The list order is presentation: nothing in the document
                     // depends on where a subject sits in it. Both the id and the
                     // target position are checked just above.
@@ -316,15 +302,12 @@ impl SubjectsUpdateOp {
                 }
 
                 let result = session
-                    .apply(
-                        collomatique_state_colloscopes::Op::Subject(
-                            collomatique_state_colloscopes::SubjectOp::ChangePosition(
-                                *subject_id,
-                                current_position + 1,
-                            ),
+                    .apply(collomatique_state_colloscopes::Op::Subject(
+                        collomatique_state_colloscopes::SubjectOp::ChangePosition(
+                            *subject_id,
+                            current_position + 1,
                         ),
-                        self.get_desc(),
-                    )
+                    ))
                     .expect("moving a subject in the list contradicts nothing");
 
                 assert!(result.is_none());
@@ -362,12 +345,9 @@ impl SubjectsUpdateOp {
                 }
 
                 let result = session
-                    .apply(
-                        collomatique_state_colloscopes::Op::Subject(
-                            collomatique_state_colloscopes::SubjectOp::Update(*subject_id, subject),
-                        ),
-                        self.get_desc(),
-                    )
+                    .apply(collomatique_state_colloscopes::Op::Subject(
+                        collomatique_state_colloscopes::SubjectOp::Update(*subject_id, subject),
+                    ))
                     // Taking the subject off a period cannot be refused: the
                     // enrolments, the colles and the group-list association it
                     // holds there are all pre-existing material, and the cascade

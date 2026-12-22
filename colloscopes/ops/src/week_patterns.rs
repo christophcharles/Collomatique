@@ -41,9 +41,7 @@ pub enum DeleteWeekPatternError {
 }
 
 impl WeekPatternsUpdateOp {
-    pub(crate) fn apply_to_session<
-        T: collomatique_state::traits::Manager<Data = Data, Desc = Desc>,
-    >(
+    pub(crate) fn apply_to_session<T: collomatique_state::traits::Manager<Data = Data>>(
         &self,
         session: &mut CascadeSession<T>,
     ) -> Result<Option<collomatique_state_colloscopes::WeekPatternId>, WeekPatternsUpdateError>
@@ -51,14 +49,9 @@ impl WeekPatternsUpdateOp {
         match self {
             Self::AddNewWeekPattern(week_pattern) => {
                 let result = session
-                    .apply(
-                        collomatique_state_colloscopes::Op::WeekPattern(
-                            collomatique_state_colloscopes::WeekPatternOp::Add(
-                                week_pattern.clone(),
-                            ),
-                        ),
-                        self.get_desc(),
-                    )
+                    .apply(collomatique_state_colloscopes::Op::WeekPattern(
+                        collomatique_state_colloscopes::WeekPatternOp::Add(week_pattern.clone()),
+                    ))
                     .map_err(|e| {
                         use collomatique_state_colloscopes::{
                             Error, FixableInvariant, Reference, WeekRefSite,
@@ -94,15 +87,12 @@ impl WeekPatternsUpdateOp {
             }
             Self::UpdateWeekPattern(week_pattern_id, week_pattern) => {
                 let result = session
-                    .apply(
-                        collomatique_state_colloscopes::Op::WeekPattern(
-                            collomatique_state_colloscopes::WeekPatternOp::Update(
-                                *week_pattern_id,
-                                week_pattern.clone(),
-                            ),
+                    .apply(collomatique_state_colloscopes::Op::WeekPattern(
+                        collomatique_state_colloscopes::WeekPatternOp::Update(
+                            *week_pattern_id,
+                            week_pattern.clone(),
                         ),
-                        self.get_desc(),
-                    )
+                    ))
                     .map_err(|e| {
                         use collomatique_state_colloscopes::{
                             Error, FixableInvariant, InvalidOp, PrecheckError, Reference,
@@ -150,12 +140,9 @@ impl WeekPatternsUpdateOp {
             }
             Self::DeleteWeekPattern(week_pattern_id) => {
                 let result = session
-                    .apply(
-                        collomatique_state_colloscopes::Op::WeekPattern(
-                            collomatique_state_colloscopes::WeekPatternOp::Remove(*week_pattern_id),
-                        ),
-                        self.get_desc(),
-                    )
+                    .apply(collomatique_state_colloscopes::Op::WeekPattern(
+                        collomatique_state_colloscopes::WeekPatternOp::Remove(*week_pattern_id),
+                    ))
                     .map_err(|e| {
                         use collomatique_state_colloscopes::{
                             Error, InvalidOp, PrecheckError, WeekPatternPrecheckError,

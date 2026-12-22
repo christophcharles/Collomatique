@@ -55,9 +55,7 @@ pub enum UpdateSlotPairingRuleError {
 }
 
 impl SlotPairingsUpdateOp {
-    pub(crate) fn apply_to_session<
-        T: collomatique_state::traits::Manager<Data = Data, Desc = Desc>,
-    >(
+    pub(crate) fn apply_to_session<T: collomatique_state::traits::Manager<Data = Data>>(
         &self,
         session: &mut CascadeSession<T>,
     ) -> Result<Option<collomatique_state_colloscopes::SlotPairingRuleId>, SlotPairingsUpdateError>
@@ -65,12 +63,9 @@ impl SlotPairingsUpdateOp {
         match self {
             Self::AddNewSlotPairingRule(rule) => {
                 let result = session
-                    .apply(
-                        collomatique_state_colloscopes::Op::SlotPairing(
-                            collomatique_state_colloscopes::SlotPairingOp::Add(rule.clone()),
-                        ),
-                        self.get_desc(),
-                    )
+                    .apply(collomatique_state_colloscopes::Op::SlotPairing(
+                        collomatique_state_colloscopes::SlotPairingOp::Add(rule.clone()),
+                    ))
                     .map_err(|e| {
                         use collomatique_state_colloscopes::{
                             Convergence, Error, FixableInvariant, PeriodRefSite, Reference,
@@ -159,12 +154,9 @@ impl SlotPairingsUpdateOp {
             }
             Self::DeleteSlotPairingRule(rule_id) => {
                 let result = session
-                    .apply(
-                        collomatique_state_colloscopes::Op::SlotPairing(
-                            collomatique_state_colloscopes::SlotPairingOp::Remove(*rule_id),
-                        ),
-                        self.get_desc(),
-                    )
+                    .apply(collomatique_state_colloscopes::Op::SlotPairing(
+                        collomatique_state_colloscopes::SlotPairingOp::Remove(*rule_id),
+                    ))
                     .map_err(|e| {
                         use collomatique_state_colloscopes::{
                             Error, InvalidOp, PrecheckError, SlotPairingPrecheckError,
@@ -197,15 +189,12 @@ impl SlotPairingsUpdateOp {
             }
             Self::UpdateSlotPairingRule(rule_id, rule) => {
                 let result = session
-                    .apply(
-                        collomatique_state_colloscopes::Op::SlotPairing(
-                            collomatique_state_colloscopes::SlotPairingOp::Update(
-                                *rule_id,
-                                rule.clone(),
-                            ),
+                    .apply(collomatique_state_colloscopes::Op::SlotPairing(
+                        collomatique_state_colloscopes::SlotPairingOp::Update(
+                            *rule_id,
+                            rule.clone(),
                         ),
-                        self.get_desc(),
-                    )
+                    ))
                     .map_err(|e| {
                         use collomatique_state_colloscopes::{
                             Convergence, Error, FixableInvariant, InvalidOp, PeriodRefSite,

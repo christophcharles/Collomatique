@@ -41,21 +41,16 @@ pub enum DeleteStudentError {
 }
 
 impl StudentsUpdateOp {
-    pub(crate) fn apply_to_session<
-        T: collomatique_state::traits::Manager<Data = Data, Desc = Desc>,
-    >(
+    pub(crate) fn apply_to_session<T: collomatique_state::traits::Manager<Data = Data>>(
         &self,
         session: &mut CascadeSession<T>,
     ) -> Result<Option<collomatique_state_colloscopes::StudentId>, StudentsUpdateError> {
         match self {
             Self::AddNewStudent(student) => {
                 let result = session
-                    .apply(
-                        collomatique_state_colloscopes::Op::Student(
-                            collomatique_state_colloscopes::StudentOp::Add(student.clone()),
-                        ),
-                        self.get_desc(),
-                    )
+                    .apply(collomatique_state_colloscopes::Op::Student(
+                        collomatique_state_colloscopes::StudentOp::Add(student.clone()),
+                    ))
                     .map_err(|e| {
                         use collomatique_state_colloscopes::{
                             Error, FixableInvariant, PeriodRefSite, Reference,
@@ -90,15 +85,12 @@ impl StudentsUpdateOp {
             }
             Self::UpdateStudent(student_id, student) => {
                 let result = session
-                    .apply(
-                        collomatique_state_colloscopes::Op::Student(
-                            collomatique_state_colloscopes::StudentOp::Update(
-                                *student_id,
-                                student.clone(),
-                            ),
+                    .apply(collomatique_state_colloscopes::Op::Student(
+                        collomatique_state_colloscopes::StudentOp::Update(
+                            *student_id,
+                            student.clone(),
                         ),
-                        self.get_desc(),
-                    )
+                    ))
                     .map_err(|e| {
                         use collomatique_state_colloscopes::{
                             Error, FixableInvariant, InvalidOp, PeriodRefSite, PrecheckError,
@@ -147,12 +139,9 @@ impl StudentsUpdateOp {
             }
             Self::DeleteStudent(student_id) => {
                 let result = session
-                    .apply(
-                        collomatique_state_colloscopes::Op::Student(
-                            collomatique_state_colloscopes::StudentOp::Remove(*student_id),
-                        ),
-                        self.get_desc(),
-                    )
+                    .apply(collomatique_state_colloscopes::Op::Student(
+                        collomatique_state_colloscopes::StudentOp::Remove(*student_id),
+                    ))
                     .map_err(|e| {
                         use collomatique_state_colloscopes::{
                             Error, InvalidOp, PrecheckError, StudentPrecheckError,

@@ -51,21 +51,16 @@ pub enum DeleteTeacherError {
 }
 
 impl TeachersUpdateOp {
-    pub(crate) fn apply_to_session<
-        T: collomatique_state::traits::Manager<Data = Data, Desc = Desc>,
-    >(
+    pub(crate) fn apply_to_session<T: collomatique_state::traits::Manager<Data = Data>>(
         &self,
         session: &mut CascadeSession<T>,
     ) -> Result<Option<collomatique_state_colloscopes::TeacherId>, TeachersUpdateError> {
         match self {
             Self::AddNewTeacher(teacher) => {
                 let result = session
-                    .apply(
-                        collomatique_state_colloscopes::Op::Teacher(
-                            collomatique_state_colloscopes::TeacherOp::Add(teacher.clone()),
-                        ),
-                        self.get_desc(),
-                    )
+                    .apply(collomatique_state_colloscopes::Op::Teacher(
+                        collomatique_state_colloscopes::TeacherOp::Add(teacher.clone()),
+                    ))
                     .map_err(|e| {
                         use collomatique_state_colloscopes::{
                             Convergence, Error, FixableInvariant, Reference, SubjectRefSite,
@@ -121,15 +116,12 @@ impl TeachersUpdateOp {
             }
             Self::UpdateTeacher(teacher_id, teacher) => {
                 let result = session
-                    .apply(
-                        collomatique_state_colloscopes::Op::Teacher(
-                            collomatique_state_colloscopes::TeacherOp::Update(
-                                *teacher_id,
-                                teacher.clone(),
-                            ),
+                    .apply(collomatique_state_colloscopes::Op::Teacher(
+                        collomatique_state_colloscopes::TeacherOp::Update(
+                            *teacher_id,
+                            teacher.clone(),
                         ),
-                        self.get_desc(),
-                    )
+                    ))
                     .map_err(|e| {
                         use collomatique_state_colloscopes::{
                             Convergence, Error, FixableInvariant, InvalidOp, PrecheckError,
@@ -196,12 +188,9 @@ impl TeachersUpdateOp {
             }
             Self::DeleteTeacher(teacher_id) => {
                 let result = session
-                    .apply(
-                        collomatique_state_colloscopes::Op::Teacher(
-                            collomatique_state_colloscopes::TeacherOp::Remove(*teacher_id),
-                        ),
-                        self.get_desc(),
-                    )
+                    .apply(collomatique_state_colloscopes::Op::Teacher(
+                        collomatique_state_colloscopes::TeacherOp::Remove(*teacher_id),
+                    ))
                     .map_err(|e| {
                         use collomatique_state_colloscopes::{
                             Error, InvalidOp, PrecheckError, TeacherPrecheckError,

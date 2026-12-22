@@ -90,9 +90,7 @@ pub enum MoveSlotDownError {
 }
 
 impl SlotsUpdateOp {
-    pub(crate) fn apply_to_session<
-        T: collomatique_state::traits::Manager<Data = Data, Desc = Desc>,
-    >(
+    pub(crate) fn apply_to_session<T: collomatique_state::traits::Manager<Data = Data>>(
         &self,
         session: &mut CascadeSession<T>,
     ) -> Result<Option<collomatique_state_colloscopes::SlotId>, SlotsUpdateError> {
@@ -134,12 +132,9 @@ impl SlotsUpdateOp {
                 slot.subject_id = *subject_id;
 
                 let result = session
-                    .apply(
-                        collomatique_state_colloscopes::Op::Slot(
-                            collomatique_state_colloscopes::SlotOp::AddAfter(last_slot_id, slot),
-                        ),
-                        self.get_desc(),
-                    )
+                    .apply(collomatique_state_colloscopes::Op::Slot(
+                        collomatique_state_colloscopes::SlotOp::AddAfter(last_slot_id, slot),
+                    ))
                     .map_err(|e| {
                         use collomatique_state_colloscopes::{
                             Convergence, Error, FixableInvariant, Reference, TeacherRefSite,
@@ -228,12 +223,9 @@ impl SlotsUpdateOp {
                 }
 
                 let result = session
-                    .apply(
-                        collomatique_state_colloscopes::Op::Slot(
-                            collomatique_state_colloscopes::SlotOp::Update(*slot_id, slot),
-                        ),
-                        self.get_desc(),
-                    )
+                    .apply(collomatique_state_colloscopes::Op::Slot(
+                        collomatique_state_colloscopes::SlotOp::Update(*slot_id, slot),
+                    ))
                     .map_err(|e| {
                         use collomatique_state_colloscopes::{
                             Convergence, Error, FixableInvariant, InvalidOp, PrecheckError,
@@ -340,12 +332,9 @@ impl SlotsUpdateOp {
             }
             Self::DeleteSlot(slot_id) => {
                 let result = session
-                    .apply(
-                        collomatique_state_colloscopes::Op::Slot(
-                            collomatique_state_colloscopes::SlotOp::Remove(*slot_id),
-                        ),
-                        self.get_desc(),
-                    )
+                    .apply(collomatique_state_colloscopes::Op::Slot(
+                        collomatique_state_colloscopes::SlotOp::Remove(*slot_id),
+                    ))
                     .map_err(|e| {
                         use collomatique_state_colloscopes::{
                             Error, InvalidOp, PrecheckError, SlotPrecheckError,
@@ -393,15 +382,12 @@ impl SlotsUpdateOp {
                 }
 
                 let result = session
-                    .apply(
-                        collomatique_state_colloscopes::Op::Slot(
-                            collomatique_state_colloscopes::SlotOp::ChangePosition(
-                                *slot_id,
-                                current_position - 1,
-                            ),
+                    .apply(collomatique_state_colloscopes::Op::Slot(
+                        collomatique_state_colloscopes::SlotOp::ChangePosition(
+                            *slot_id,
+                            current_position - 1,
                         ),
-                        self.get_desc(),
-                    )
+                    ))
                     .expect("No error should be possible at this point");
 
                 assert!(result.is_none());
@@ -431,15 +417,12 @@ impl SlotsUpdateOp {
                 }
 
                 let result = session
-                    .apply(
-                        collomatique_state_colloscopes::Op::Slot(
-                            collomatique_state_colloscopes::SlotOp::ChangePosition(
-                                *slot_id,
-                                current_position + 1,
-                            ),
+                    .apply(collomatique_state_colloscopes::Op::Slot(
+                        collomatique_state_colloscopes::SlotOp::ChangePosition(
+                            *slot_id,
+                            current_position + 1,
                         ),
-                        self.get_desc(),
-                    )
+                    ))
                     .expect("No error should be possible at this point");
 
                 assert!(result.is_none());

@@ -49,21 +49,16 @@ pub enum UpdatePairingRuleError {
 }
 
 impl PairingsUpdateOp {
-    pub(crate) fn apply_to_session<
-        T: collomatique_state::traits::Manager<Data = Data, Desc = Desc>,
-    >(
+    pub(crate) fn apply_to_session<T: collomatique_state::traits::Manager<Data = Data>>(
         &self,
         session: &mut CascadeSession<T>,
     ) -> Result<Option<collomatique_state_colloscopes::PairingRuleId>, PairingsUpdateError> {
         match self {
             Self::AddNewPairingRule(rule) => {
                 let result = session
-                    .apply(
-                        collomatique_state_colloscopes::Op::Pairing(
-                            collomatique_state_colloscopes::PairingOp::Add(rule.clone()),
-                        ),
-                        self.get_desc(),
-                    )
+                    .apply(collomatique_state_colloscopes::Op::Pairing(
+                        collomatique_state_colloscopes::PairingOp::Add(rule.clone()),
+                    ))
                     .map_err(|e| {
                         use collomatique_state_colloscopes::{
                             Convergence, Error, FixableInvariant, PeriodRefSite, Reference,
@@ -160,12 +155,9 @@ impl PairingsUpdateOp {
             }
             Self::DeletePairingRule(rule_id) => {
                 let result = session
-                    .apply(
-                        collomatique_state_colloscopes::Op::Pairing(
-                            collomatique_state_colloscopes::PairingOp::Remove(*rule_id),
-                        ),
-                        self.get_desc(),
-                    )
+                    .apply(collomatique_state_colloscopes::Op::Pairing(
+                        collomatique_state_colloscopes::PairingOp::Remove(*rule_id),
+                    ))
                     .map_err(|e| {
                         use collomatique_state_colloscopes::{
                             Error, InvalidOp, PairingPrecheckError, PrecheckError,
@@ -196,15 +188,9 @@ impl PairingsUpdateOp {
             }
             Self::UpdatePairingRule(rule_id, rule) => {
                 let result = session
-                    .apply(
-                        collomatique_state_colloscopes::Op::Pairing(
-                            collomatique_state_colloscopes::PairingOp::Update(
-                                *rule_id,
-                                rule.clone(),
-                            ),
-                        ),
-                        self.get_desc(),
-                    )
+                    .apply(collomatique_state_colloscopes::Op::Pairing(
+                        collomatique_state_colloscopes::PairingOp::Update(*rule_id, rule.clone()),
+                    ))
                     .map_err(|e| {
                         use collomatique_state_colloscopes::{
                             Convergence, Error, FixableInvariant, InvalidOp, PairingPrecheckError,

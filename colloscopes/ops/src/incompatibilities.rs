@@ -80,9 +80,7 @@ pub enum DuplicatePreviousPeriodOverridesError {
 }
 
 impl IncompatibilitiesUpdateOp {
-    pub(crate) fn apply_to_session<
-        T: collomatique_state::traits::Manager<Data = Data, Desc = Desc>,
-    >(
+    pub(crate) fn apply_to_session<T: collomatique_state::traits::Manager<Data = Data>>(
         &self,
         session: &mut CascadeSession<T>,
     ) -> Result<Option<collomatique_state_colloscopes::IncompatId>, IncompatibilitiesUpdateError>
@@ -90,12 +88,9 @@ impl IncompatibilitiesUpdateOp {
         match self {
             Self::AddNewIncompat(incompat) => {
                 let result = session
-                    .apply(
-                        collomatique_state_colloscopes::Op::Incompat(
-                            collomatique_state_colloscopes::IncompatOp::Add(incompat.clone()),
-                        ),
-                        self.get_desc(),
-                    )
+                    .apply(collomatique_state_colloscopes::Op::Incompat(
+                        collomatique_state_colloscopes::IncompatOp::Add(incompat.clone()),
+                    ))
                     .map_err(|e| {
                         use collomatique_state_colloscopes::{
                             Error, FixableInvariant, Reference, SubjectRefSite, WeekPatternRefSite,
@@ -149,15 +144,12 @@ impl IncompatibilitiesUpdateOp {
             }
             Self::UpdateIncompat(incompat_id, incompat) => {
                 let result = session
-                    .apply(
-                        collomatique_state_colloscopes::Op::Incompat(
-                            collomatique_state_colloscopes::IncompatOp::Update(
-                                *incompat_id,
-                                incompat.clone(),
-                            ),
+                    .apply(collomatique_state_colloscopes::Op::Incompat(
+                        collomatique_state_colloscopes::IncompatOp::Update(
+                            *incompat_id,
+                            incompat.clone(),
                         ),
-                        self.get_desc(),
-                    )
+                    ))
                     .map_err(|e| {
                         use collomatique_state_colloscopes::{
                             Error, FixableInvariant, IncompatPrecheckError, InvalidOp,
@@ -214,12 +206,9 @@ impl IncompatibilitiesUpdateOp {
             }
             Self::DeleteIncompat(incompat_id) => {
                 let result = session
-                    .apply(
-                        collomatique_state_colloscopes::Op::Incompat(
-                            collomatique_state_colloscopes::IncompatOp::Remove(*incompat_id),
-                        ),
-                        self.get_desc(),
-                    )
+                    .apply(collomatique_state_colloscopes::Op::Incompat(
+                        collomatique_state_colloscopes::IncompatOp::Remove(*incompat_id),
+                    ))
                     .map_err(|e| {
                         use collomatique_state_colloscopes::{
                             Error, IncompatPrecheckError, InvalidOp, PrecheckError,
@@ -274,17 +263,14 @@ impl IncompatibilitiesUpdateOp {
                 }
 
                 let result = session
-                    .apply(
-                        collomatique_state_colloscopes::Op::Incompat(
-                            collomatique_state_colloscopes::IncompatOp::SetOverride(
-                                *period_id,
-                                *student_id,
-                                *incompat_id,
-                                *level,
-                            ),
+                    .apply(collomatique_state_colloscopes::Op::Incompat(
+                        collomatique_state_colloscopes::IncompatOp::SetOverride(
+                            *period_id,
+                            *student_id,
+                            *incompat_id,
+                            *level,
                         ),
-                        self.get_desc(),
-                    )
+                    ))
                     .unwrap_or_else(|e| panic!("Unexpected error during SetStudentLevel: {e:?}"));
 
                 assert!(result.is_none());
@@ -348,17 +334,14 @@ impl IncompatibilitiesUpdateOp {
                 for &(student_id, incompat_id) in current.keys() {
                     if !desired.contains_key(&(student_id, incompat_id)) {
                         let result = session
-                            .apply(
-                                collomatique_state_colloscopes::Op::Incompat(
-                                    collomatique_state_colloscopes::IncompatOp::SetOverride(
-                                        *period_id,
-                                        student_id,
-                                        incompat_id,
-                                        None,
-                                    ),
+                            .apply(collomatique_state_colloscopes::Op::Incompat(
+                                collomatique_state_colloscopes::IncompatOp::SetOverride(
+                                    *period_id,
+                                    student_id,
+                                    incompat_id,
+                                    None,
                                 ),
-                                self.get_desc(),
-                            )
+                            ))
                             .unwrap_or_else(|e| {
                                 panic!(
                                     "Unexpected error clearing override during DuplicatePreviousPeriodOverrides: {e:?}"
@@ -371,17 +354,14 @@ impl IncompatibilitiesUpdateOp {
                 for (&(student_id, incompat_id), &level) in &desired {
                     if current.get(&(student_id, incompat_id)) != Some(&level) {
                         let result = session
-                            .apply(
-                                collomatique_state_colloscopes::Op::Incompat(
-                                    collomatique_state_colloscopes::IncompatOp::SetOverride(
-                                        *period_id,
-                                        student_id,
-                                        incompat_id,
-                                        Some(level),
-                                    ),
+                            .apply(collomatique_state_colloscopes::Op::Incompat(
+                                collomatique_state_colloscopes::IncompatOp::SetOverride(
+                                    *period_id,
+                                    student_id,
+                                    incompat_id,
+                                    Some(level),
                                 ),
-                                self.get_desc(),
-                            )
+                            ))
                             .unwrap_or_else(|e| {
                                 panic!(
                                     "Unexpected error setting override during DuplicatePreviousPeriodOverrides: {e:?}"

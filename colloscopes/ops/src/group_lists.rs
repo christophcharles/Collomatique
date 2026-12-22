@@ -137,21 +137,16 @@ pub enum AddGeneratedGroupListsError {
 }
 
 impl GroupListsUpdateOp {
-    pub(crate) fn apply_to_session<
-        T: collomatique_state::traits::Manager<Data = Data, Desc = Desc>,
-    >(
+    pub(crate) fn apply_to_session<T: collomatique_state::traits::Manager<Data = Data>>(
         &self,
         session: &mut CascadeSession<T>,
     ) -> Result<Option<collomatique_state_colloscopes::GroupListId>, GroupListsUpdateError> {
         match self {
             Self::AddNewGroupList(group_list) => {
                 let result = session
-                    .apply(
-                        collomatique_state_colloscopes::Op::GroupList(
-                            collomatique_state_colloscopes::GroupListOp::Add(group_list.clone()),
-                        ),
-                        self.get_desc(),
-                    )
+                    .apply(collomatique_state_colloscopes::Op::GroupList(
+                        collomatique_state_colloscopes::GroupListOp::Add(group_list.clone()),
+                    ))
                     .expect("a list nothing names yet contradicts nothing");
                 let Some(collomatique_state_colloscopes::NewId::GroupListId(new_id)) = result
                 else {
@@ -172,15 +167,12 @@ impl GroupListsUpdateOp {
                 }
 
                 let result = session
-                    .apply(
-                        collomatique_state_colloscopes::Op::GroupList(
-                            collomatique_state_colloscopes::GroupListOp::Update(
-                                *group_list_id,
-                                group_list.clone(),
-                            ),
+                    .apply(collomatique_state_colloscopes::Op::GroupList(
+                        collomatique_state_colloscopes::GroupListOp::Update(
+                            *group_list_id,
+                            group_list.clone(),
                         ),
-                        self.get_desc(),
-                    )
+                    ))
                     .expect("the cascade repairs whatever a new payload contradicts");
                 assert!(result.is_none());
 
@@ -199,12 +191,9 @@ impl GroupListsUpdateOp {
                 };
 
                 let result = session
-                    .apply(
-                        collomatique_state_colloscopes::Op::GroupList(
-                            collomatique_state_colloscopes::GroupListOp::Remove(*group_list_id),
-                        ),
-                        self.get_desc(),
-                    )
+                    .apply(collomatique_state_colloscopes::Op::GroupList(
+                        collomatique_state_colloscopes::GroupListOp::Remove(*group_list_id),
+                    ))
                     // The old body panicked here when a subject association
                     // still named the list — five cleaning scans were supposed
                     // to have emptied the way, three of them undoing the doomed
@@ -271,16 +260,13 @@ impl GroupListsUpdateOp {
                 }
 
                 let result = session
-                    .apply(
-                        collomatique_state_colloscopes::Op::GroupList(
-                            collomatique_state_colloscopes::GroupListOp::AssignToSubject(
-                                *period_id,
-                                *subject_id,
-                                *group_list_id_opt,
-                            ),
+                    .apply(collomatique_state_colloscopes::Op::GroupList(
+                        collomatique_state_colloscopes::GroupListOp::AssignToSubject(
+                            *period_id,
+                            *subject_id,
+                            *group_list_id_opt,
                         ),
-                        self.get_desc(),
-                    )
+                    ))
                     // The three ids the entry carries are checked just above,
                     // and the two predicates watching an association — a
                     // subject with no interrogations, a subject that does not
@@ -366,16 +352,13 @@ impl GroupListsUpdateOp {
                         previous_period_assignments.get(subject_id).cloned();
 
                     let result = session
-                        .apply(
-                            collomatique_state_colloscopes::Op::GroupList(
-                                collomatique_state_colloscopes::GroupListOp::AssignToSubject(
-                                    *period_id,
-                                    *subject_id,
-                                    previous_group_list_id,
-                                ),
+                        .apply(collomatique_state_colloscopes::Op::GroupList(
+                            collomatique_state_colloscopes::GroupListOp::AssignToSubject(
+                                *period_id,
+                                *subject_id,
+                                previous_group_list_id,
                             ),
-                            self.get_desc(),
-                        )
+                        ))
                         // The same reasoning as the single assignment above,
                         // with the three prechecks replaced by the loop's own
                         // filters: the subject runs on both periods and holds
@@ -406,12 +389,9 @@ impl GroupListsUpdateOp {
 
                 for group_list_id in group_list_ids {
                     let result = session
-                        .apply(
-                            collomatique_state_colloscopes::Op::GroupList(
-                                collomatique_state_colloscopes::GroupListOp::Remove(group_list_id),
-                            ),
-                            self.get_desc(),
-                        )
+                        .apply(collomatique_state_colloscopes::Op::GroupList(
+                            collomatique_state_colloscopes::GroupListOp::Remove(group_list_id),
+                        ))
                         // The same reasoning as the single removal above: both
                         // sites a removal leaves dangling are the cascade's.
                         .expect("the cascade repairs everything a removed list leaves behind");
@@ -450,14 +430,11 @@ impl GroupListsUpdateOp {
 
                 for subject_id in subject_ids {
                     let result = session
-                        .apply(
-                            collomatique_state_colloscopes::Op::GroupList(
-                                collomatique_state_colloscopes::GroupListOp::AssignToSubject(
-                                    *period_id, subject_id, None,
-                                ),
+                        .apply(collomatique_state_colloscopes::Op::GroupList(
+                            collomatique_state_colloscopes::GroupListOp::AssignToSubject(
+                                *period_id, subject_id, None,
                             ),
-                            self.get_desc(),
-                        )
+                        ))
                         // The two predicates watching an association — a
                         // subject with no interrogations, a subject that does
                         // not run on the period — are implied by there being an
@@ -546,14 +523,9 @@ impl GroupListsUpdateOp {
 
                 for (group_list, placements, coverage) in entries {
                     let result = session
-                        .apply(
-                            collomatique_state_colloscopes::Op::GroupList(
-                                collomatique_state_colloscopes::GroupListOp::Add(
-                                    group_list.clone(),
-                                ),
-                            ),
-                            self.get_desc(),
-                        )
+                        .apply(collomatique_state_colloscopes::Op::GroupList(
+                            collomatique_state_colloscopes::GroupListOp::Add(group_list.clone()),
+                        ))
                         .expect("a list nothing names yet contradicts nothing");
                     let Some(collomatique_state_colloscopes::NewId::GroupListId(new_id)) = result
                     else {
@@ -562,31 +534,25 @@ impl GroupListsUpdateOp {
 
                     if !placements.is_empty() {
                         let result = session
-                            .apply(
-                                collomatique_state_colloscopes::Op::Colloscope(
-                                    collomatique_state_colloscopes::ColloscopeOp::SetGroupList(
-                                        new_id,
-                                        placements.clone(),
-                                    ),
+                            .apply(collomatique_state_colloscopes::Op::Colloscope(
+                                collomatique_state_colloscopes::ColloscopeOp::SetGroupList(
+                                    new_id,
+                                    placements.clone(),
                                 ),
-                                self.get_desc(),
-                            )
+                            ))
                             .expect("generated placements should be valid");
                         assert!(result.is_none());
                     }
 
                     for (period_id, subject_id) in coverage {
                         let result = session
-                            .apply(
-                                collomatique_state_colloscopes::Op::GroupList(
-                                    collomatique_state_colloscopes::GroupListOp::AssignToSubject(
-                                        *period_id,
-                                        *subject_id,
-                                        Some(new_id),
-                                    ),
+                            .apply(collomatique_state_colloscopes::Op::GroupList(
+                                collomatique_state_colloscopes::GroupListOp::AssignToSubject(
+                                    *period_id,
+                                    *subject_id,
+                                    Some(new_id),
                                 ),
-                                self.get_desc(),
-                            )
+                            ))
                             .expect(
                                 "the cascade trims whatever colles the new bound leaves out of range",
                             );

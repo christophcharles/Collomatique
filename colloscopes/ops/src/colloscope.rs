@@ -179,24 +179,19 @@ pub enum InstallColloscopeError {
 }
 
 impl ColloscopeUpdateOp {
-    pub(crate) fn apply_to_session<
-        T: collomatique_state::traits::Manager<Data = Data, Desc = Desc>,
-    >(
+    pub(crate) fn apply_to_session<T: collomatique_state::traits::Manager<Data = Data>>(
         &self,
         session: &mut CascadeSession<T>,
     ) -> Result<(), ColloscopeUpdateError> {
         match self {
             Self::UpdateColloscopeGroupList(group_list_id, placements) => {
                 let result = session
-                    .apply(
-                        collomatique_state_colloscopes::Op::Colloscope(
-                            collomatique_state_colloscopes::ColloscopeOp::SetGroupList(
-                                *group_list_id,
-                                placements.clone(),
-                            )
+                    .apply(collomatique_state_colloscopes::Op::Colloscope(
+                        collomatique_state_colloscopes::ColloscopeOp::SetGroupList(
+                            *group_list_id,
+                            placements.clone(),
                         ),
-                        self.get_desc()
-                    )
+                    ))
                     .map_err(|e| {
                         use collomatique_state_colloscopes::{
                             Error, ColloscopePrecheckError, Convergence, FixableInvariant,
@@ -249,16 +244,13 @@ impl ColloscopeUpdateOp {
             }
             Self::UpdateColloscopeInterrogation(slot_id, week_id, assigned_groups) => {
                 let result = session
-                    .apply(
-                        collomatique_state_colloscopes::Op::Colloscope(
-                            collomatique_state_colloscopes::ColloscopeOp::SetInterrogation(
-                                *slot_id,
-                                *week_id,
-                                assigned_groups.clone(),
-                            ),
+                    .apply(collomatique_state_colloscopes::Op::Colloscope(
+                        collomatique_state_colloscopes::ColloscopeOp::SetInterrogation(
+                            *slot_id,
+                            *week_id,
+                            assigned_groups.clone(),
                         ),
-                        self.get_desc(),
-                    )
+                    ))
                     .map_err(|e| {
                         use collomatique_state_colloscopes::{
                             Error, ColloscopePrecheckError, Convergence, FixableInvariant,
@@ -338,16 +330,13 @@ impl ColloscopeUpdateOp {
                     // an empty row is absent, and an absent row contradicts
                     // nothing. The cascade stays quiet all the way through.
                     let result = session
-                        .apply(
-                            collomatique_state_colloscopes::Op::Colloscope(
-                                collomatique_state_colloscopes::ColloscopeOp::SetInterrogation(
-                                    slot_id,
-                                    week_id,
-                                    BTreeSet::new(),
-                                ),
+                        .apply(collomatique_state_colloscopes::Op::Colloscope(
+                            collomatique_state_colloscopes::ColloscopeOp::SetInterrogation(
+                                slot_id,
+                                week_id,
+                                BTreeSet::new(),
                             ),
-                            self.get_desc(),
-                        )
+                        ))
                         .expect("No error possible for erasing");
 
                     assert!(result.is_none());
@@ -377,15 +366,12 @@ impl ColloscopeUpdateOp {
                     .is_some()
                 {
                     let result = session
-                        .apply(
-                            collomatique_state_colloscopes::Op::Colloscope(
-                                collomatique_state_colloscopes::ColloscopeOp::SetGroupList(
-                                    *group_list_id,
-                                    BTreeMap::new(),
-                                ),
+                        .apply(collomatique_state_colloscopes::Op::Colloscope(
+                            collomatique_state_colloscopes::ColloscopeOp::SetGroupList(
+                                *group_list_id,
+                                BTreeMap::new(),
                             ),
-                            self.get_desc(),
-                        )
+                        ))
                         .expect("No error possible for erasing");
 
                     assert!(result.is_none());
@@ -405,12 +391,9 @@ impl ColloscopeUpdateOp {
                 }
 
                 let result = session
-                    .apply(
-                        collomatique_state_colloscopes::Op::Colloscope(
-                            collomatique_state_colloscopes::ColloscopeOp::SetAll(new_colloscope),
-                        ),
-                        self.get_desc(),
-                    )
+                    .apply(collomatique_state_colloscopes::Op::Colloscope(
+                        collomatique_state_colloscopes::ColloscopeOp::SetAll(new_colloscope),
+                    ))
                     .map_err(|e| {
                         use collomatique_state_colloscopes::{
                             Convergence, Error, FixableInvariant, GroupListRefSite, Reference,

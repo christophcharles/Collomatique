@@ -85,9 +85,7 @@ pub enum DuplicatePreviousPeriodError {
 }
 
 impl AssignmentsUpdateOp {
-    pub(crate) fn apply_to_session<
-        T: collomatique_state::traits::Manager<Data = Data, Desc = Desc>,
-    >(
+    pub(crate) fn apply_to_session<T: collomatique_state::traits::Manager<Data = Data>>(
         &self,
         session: &mut CascadeSession<T>,
     ) -> Result<(), AssignmentsUpdateError> {
@@ -113,16 +111,13 @@ impl AssignmentsUpdateOp {
                 }
 
                 let result = session
-                    .apply(
-                        collomatique_state_colloscopes::Op::Assignment(
-                            collomatique_state_colloscopes::AssignmentOp::SetRow(
-                                *period_id,
-                                *subject_id,
-                                new_row,
-                            ),
+                    .apply(collomatique_state_colloscopes::Op::Assignment(
+                        collomatique_state_colloscopes::AssignmentOp::SetRow(
+                            *period_id,
+                            *subject_id,
+                            new_row,
                         ),
-                        self.get_desc(),
-                    )
+                    ))
                     .map_err(|e| {
                         use collomatique_state_colloscopes::{
                             AssignmentPrecheckError, Convergence, Error, FixableInvariant,
@@ -322,16 +317,13 @@ impl AssignmentsUpdateOp {
                     // live and, by the exclusion test above, present for the
                     // period.
                     session
-                        .apply(
-                            collomatique_state_colloscopes::Op::Assignment(
-                                collomatique_state_colloscopes::AssignmentOp::SetRow(
-                                    *period_id,
-                                    *subject_id,
-                                    new_row,
-                                ),
+                        .apply(collomatique_state_colloscopes::Op::Assignment(
+                            collomatique_state_colloscopes::AssignmentOp::SetRow(
+                                *period_id,
+                                *subject_id,
+                                new_row,
                             ),
-                            self.get_desc(),
-                        )
+                        ))
                         .expect("a copied row names only live, present students");
                 }
 
@@ -389,16 +381,13 @@ impl AssignmentsUpdateOp {
                 // names are live and present for the period — the filter is
                 // what makes the second half true.
                 let result = session
-                    .apply(
-                        collomatique_state_colloscopes::Op::Assignment(
-                            collomatique_state_colloscopes::AssignmentOp::SetRow(
-                                *period_id,
-                                *subject_id,
-                                new_row,
-                            ),
+                    .apply(collomatique_state_colloscopes::Op::Assignment(
+                        collomatique_state_colloscopes::AssignmentOp::SetRow(
+                            *period_id,
+                            *subject_id,
+                            new_row,
                         ),
-                        self.get_desc(),
-                    )
+                    ))
                     .expect("the row names only live students present for the period");
 
                 assert!(result.is_none());

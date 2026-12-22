@@ -199,9 +199,7 @@ impl NameSampler {
 }
 
 impl AnonymizeUpdateOp {
-    pub(crate) fn apply_to_session<
-        T: collomatique_state::traits::Manager<Data = Data, Desc = Desc>,
-    >(
+    pub(crate) fn apply_to_session<T: collomatique_state::traits::Manager<Data = Data>>(
         &self,
         session: &mut CascadeSession<T>,
     ) -> Result<(), AnonymizeUpdateError> {
@@ -230,12 +228,9 @@ impl AnonymizeUpdateOp {
             };
 
             let result = session
-                .apply(
-                    collomatique_state_colloscopes::Op::Student(
-                        collomatique_state_colloscopes::StudentOp::Update(student_id, new_student),
-                    ),
-                    self.get_desc(),
-                )
+                .apply(collomatique_state_colloscopes::Op::Student(
+                    collomatique_state_colloscopes::StudentOp::Update(student_id, new_student),
+                ))
                 // `desc` is the one field of a student no foreign key and no
                 // convergence predicate reads: the document cannot notice the
                 // rename, so there is nothing for it to reject or repair.
@@ -261,12 +256,9 @@ impl AnonymizeUpdateOp {
             };
 
             let result = session
-                .apply(
-                    collomatique_state_colloscopes::Op::Teacher(
-                        collomatique_state_colloscopes::TeacherOp::Update(teacher_id, new_teacher),
-                    ),
-                    self.get_desc(),
-                )
+                .apply(collomatique_state_colloscopes::Op::Teacher(
+                    collomatique_state_colloscopes::TeacherOp::Update(teacher_id, new_teacher),
+                ))
                 // Same argument as the students: only `desc` moves.
                 .expect("renaming a live teacher contradicts nothing");
             assert!(result.is_none());

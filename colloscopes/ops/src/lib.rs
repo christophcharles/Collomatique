@@ -158,7 +158,7 @@ impl UpdateOp {
     /// The id the op created, if any, comes back widened to a
     /// [collomatique_state_colloscopes::NewId] — the families answer with their
     /// own id type.
-    fn apply_to_session<T: collomatique_state::traits::Manager<Data = Data, Desc = Desc>>(
+    fn apply_to_session<T: collomatique_state::traits::Manager<Data = Data>>(
         &self,
         session: &mut CascadeSession<T>,
     ) -> Result<Option<collomatique_state_colloscopes::NewId>, UpdateError> {
@@ -289,13 +289,27 @@ impl UpdateOp {
         data: &T,
         category_override: Option<OpCategory>,
     ) -> Result<CascadeResult<T>, UpdateError> {
+        let tag = category_override.unwrap_or_else(|| self.get_desc().0);
+        self.dry_apply_with_tag(data, tag)
+    }
+
+    /// Like [UpdateOp::dry_apply], but records an arbitrary caller-supplied
+    /// `tag` alongside the op's description label in the history slot
+    /// (`Desc = (Tag, String)`).
+    pub fn dry_apply_with_tag<
+        Tag,
+        T: collomatique_state::traits::Manager<Data = Data, Desc = (Tag, String)>,
+    >(
+        &self,
+        data: &T,
+        tag: Tag,
+    ) -> Result<CascadeResult<T>, UpdateError> {
         let mut session = CascadeSession::new(data.clone());
 
         let new_id = self.apply_to_session(&mut session)?;
 
-        let (default_cat, label) = self.get_desc();
-        let desc = (category_override.unwrap_or(default_cat), label);
-        let (new_state, warnings) = session.commit(desc);
+        let (_default_cat, label) = self.get_desc();
+        let (new_state, warnings) = session.commit((tag, label));
 
         Ok(CascadeResult {
             warnings,
@@ -312,6 +326,24 @@ impl UpdateOp {
         data: &mut T,
     ) -> Result<Option<collomatique_state_colloscopes::NewId>, UpdateError> {
         let result = self.dry_apply(data)?;
+
+        *data = result.new_state;
+
+        Ok(result.new_id)
+    }
+
+    /// Like [UpdateOp::apply], but records an arbitrary caller-supplied `tag`
+    /// alongside the op's description label in the history slot
+    /// (`Desc = (Tag, String)`).
+    pub fn apply_with_tag<
+        Tag,
+        T: collomatique_state::traits::Manager<Data = Data, Desc = (Tag, String)>,
+    >(
+        &self,
+        data: &mut T,
+        tag: Tag,
+    ) -> Result<Option<collomatique_state_colloscopes::NewId>, UpdateError> {
+        let result = self.dry_apply_with_tag(data, tag)?;
 
         *data = result.new_state;
 
@@ -352,5 +384,44 @@ mod tests {
         let (override_cat, override_label) = override_res.new_state.get_undo_name().unwrap();
         assert!(matches!(override_cat, OpCategory::Colloscope));
         assert_eq!(override_label, default_label);
+    }
+
+    #[test]
+    fn dry_apply_and_apply_with_tag_record_custom_tag() {
+        #[derive(Debug, Clone, PartialEq, Eq)]
+        enum CustomTag {
+            Planning,
+            Annotation,
+        }
+
+        let mut state = AppState::<Data, (CustomTag, String)>::new(Data::default());
+        let add_period = UpdateOp::GeneralPlanning(GeneralPlanningUpdateOp::AddNewPeriod(1));
+        let Some(collomatique_state_colloscopes::NewId::PeriodId(period_id)) = add_period
+            .apply_with_tag(&mut state, CustomTag::Planning)
+            .unwrap()
+        else {
+            panic!("expected period id");
+        };
+
+        let (recorded_tag, recorded_label) = state.get_undo_name().unwrap();
+        assert_eq!(*recorded_tag, CustomTag::Planning);
+        assert_eq!(*recorded_label, add_period.get_desc().1);
+
+        let annotate = UpdateOp::GeneralPlanning(GeneralPlanningUpdateOp::UpdateWeekAnnotation(
+            period_id,
+            0,
+            Some(non_empty_string::NonEmptyString::new("DS".into()).unwrap()),
+        ));
+        let res = annotate
+            .dry_apply_with_tag(&state, CustomTag::Annotation)
+            .unwrap();
+        assert!(res.warnings.is_empty());
+        assert!(res.new_id.is_none());
+
+        let (dry_tag, dry_label) = res.new_state.get_undo_name().unwrap();
+        assert_eq!(*dry_tag, CustomTag::Annotation);
+        assert_eq!(*dry_label, annotate.get_desc().1);
+        // `dry_apply_with_tag` leaves the original state untouched.
+        assert_eq!(state.get_undo_name().unwrap().0, CustomTag::Planning);
     }
 }

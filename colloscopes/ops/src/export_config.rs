@@ -15,9 +15,7 @@ pub enum ExportConfigUpdateOp {
 pub enum ExportConfigUpdateError {}
 
 impl ExportConfigUpdateOp {
-    pub(crate) fn apply_to_session<
-        T: collomatique_state::traits::Manager<Data = Data, Desc = Desc>,
-    >(
+    pub(crate) fn apply_to_session<T: collomatique_state::traits::Manager<Data = Data>>(
         &self,
         session: &mut CascadeSession<T>,
     ) -> Result<(), ExportConfigUpdateError> {
@@ -45,12 +43,9 @@ impl ExportConfigUpdateOp {
         // Export config is pure presentation data: it references no entity, so
         // it can neither be rejected nor make the cascade repair anything.
         let result = session
-            .apply(
-                collomatique_state_colloscopes::Op::ExportConfig(ExportConfigOp::Update(
-                    new_config,
-                )),
-                self.get_desc(),
-            )
+            .apply(collomatique_state_colloscopes::Op::ExportConfig(
+                ExportConfigOp::Update(new_config),
+            ))
             .expect("ExportConfigOp::Update should never fail");
         assert!(result.is_none());
 

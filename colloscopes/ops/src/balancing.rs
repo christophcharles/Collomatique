@@ -38,9 +38,7 @@ pub enum RemoveSubjectOptionsError {
 }
 
 impl BalancingUpdateOp {
-    pub(crate) fn apply_to_session<
-        T: collomatique_state::traits::Manager<Data = Data, Desc = Desc>,
-    >(
+    pub(crate) fn apply_to_session<T: collomatique_state::traits::Manager<Data = Data>>(
         &self,
         session: &mut CascadeSession<T>,
     ) -> Result<(), BalancingUpdateError> {
@@ -49,12 +47,9 @@ impl BalancingUpdateOp {
                 // The global options name no entity, so this op can neither be
                 // rejected nor make the cascade repair anything.
                 let result = session
-                    .apply(
-                        collomatique_state_colloscopes::Op::Balancing(
-                            collomatique_state_colloscopes::BalancingOp::SetGlobal(options.clone()),
-                        ),
-                        self.get_desc(),
-                    )
+                    .apply(collomatique_state_colloscopes::Op::Balancing(
+                        collomatique_state_colloscopes::BalancingOp::SetGlobal(options.clone()),
+                    ))
                     .expect("BalancingOp::SetGlobal should never fail");
 
                 assert!(result.is_none());
@@ -93,15 +88,12 @@ impl BalancingUpdateOp {
                 }
 
                 let result = session
-                    .apply(
-                        collomatique_state_colloscopes::Op::Balancing(
-                            collomatique_state_colloscopes::BalancingOp::SetSubject(
-                                *subject_id,
-                                Some(options.clone()),
-                            ),
+                    .apply(collomatique_state_colloscopes::Op::Balancing(
+                        collomatique_state_colloscopes::BalancingOp::SetSubject(
+                            *subject_id,
+                            Some(options.clone()),
                         ),
-                        self.get_desc(),
-                    )
+                    ))
                     .expect("BalancingOp::SetSubject should not fail on a checked subject id");
 
                 assert!(result.is_none());
@@ -137,15 +129,9 @@ impl BalancingUpdateOp {
                 // Dropping an override cannot break anything either: the entry
                 // it removes is the balancing table's only reference.
                 let result = session
-                    .apply(
-                        collomatique_state_colloscopes::Op::Balancing(
-                            collomatique_state_colloscopes::BalancingOp::SetSubject(
-                                *subject_id,
-                                None,
-                            ),
-                        ),
-                        self.get_desc(),
-                    )
+                    .apply(collomatique_state_colloscopes::Op::Balancing(
+                        collomatique_state_colloscopes::BalancingOp::SetSubject(*subject_id, None),
+                    ))
                     .expect("BalancingOp::SetSubject should not fail on a checked subject id");
 
                 assert!(result.is_none());

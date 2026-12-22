@@ -33,9 +33,7 @@ pub enum RemoveStudentLimitsError {
 }
 
 impl SettingsUpdateOp {
-    pub(crate) fn apply_to_session<
-        T: collomatique_state::traits::Manager<Data = Data, Desc = Desc>,
-    >(
+    pub(crate) fn apply_to_session<T: collomatique_state::traits::Manager<Data = Data>>(
         &self,
         session: &mut CascadeSession<T>,
     ) -> Result<(), SettingsUpdateError> {
@@ -44,12 +42,9 @@ impl SettingsUpdateOp {
                 // The global limits name no entity, so this op can neither be
                 // rejected nor make the cascade repair anything.
                 let result = session
-                    .apply(
-                        collomatique_state_colloscopes::Op::Settings(
-                            collomatique_state_colloscopes::SettingsOp::SetGlobal(limits.clone()),
-                        ),
-                        self.get_desc(),
-                    )
+                    .apply(collomatique_state_colloscopes::Op::Settings(
+                        collomatique_state_colloscopes::SettingsOp::SetGlobal(limits.clone()),
+                    ))
                     .expect("SettingsOp::SetGlobal should never fail");
 
                 assert!(result.is_none());
@@ -75,15 +70,12 @@ impl SettingsUpdateOp {
                 // either: the settings table's only reference is the student
                 // key, and it names the student just checked.
                 let result = session
-                    .apply(
-                        collomatique_state_colloscopes::Op::Settings(
-                            collomatique_state_colloscopes::SettingsOp::SetStudent(
-                                *student_id,
-                                Some(limits.clone()),
-                            ),
+                    .apply(collomatique_state_colloscopes::Op::Settings(
+                        collomatique_state_colloscopes::SettingsOp::SetStudent(
+                            *student_id,
+                            Some(limits.clone()),
                         ),
-                        self.get_desc(),
-                    )
+                    ))
                     .expect("SettingsOp::SetStudent should not fail on a checked student id");
 
                 assert!(result.is_none());
@@ -117,15 +109,9 @@ impl SettingsUpdateOp {
                 }
 
                 let result = session
-                    .apply(
-                        collomatique_state_colloscopes::Op::Settings(
-                            collomatique_state_colloscopes::SettingsOp::SetStudent(
-                                *student_id,
-                                None,
-                            ),
-                        ),
-                        self.get_desc(),
-                    )
+                    .apply(collomatique_state_colloscopes::Op::Settings(
+                        collomatique_state_colloscopes::SettingsOp::SetStudent(*student_id, None),
+                    ))
                     .expect("SettingsOp::SetStudent should not fail on a checked student id");
 
                 assert!(result.is_none());
