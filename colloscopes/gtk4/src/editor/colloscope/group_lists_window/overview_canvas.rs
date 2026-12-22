@@ -1,0 +1,1583 @@
+use std::cell::{Cell, RefCell};
+
+use gtk::gdk;
+use gtk::glib;
+use gtk::graphene;
+use gtk::pango;
+use gtk::prelude::{
+    AdjustmentExt, EventControllerExt, GestureDragExt, GestureExt, GestureSingleExt, SnapshotExt,
+    WidgetExt,
+};
+use gtk::subclass::prelude::*;
+use relm4::gtk;
+
+use collomatique_state_colloscopes::{GroupListId, StudentId};
+
+use super::super::colloscope_display::Rgb;
+use super::overview_layout::{
+    CELL_H_PADDING, HEADER_NAME_HEIGHT, HEADER_STATUS_HEIGHT, HitTarget, OverviewLayout,
+    OverviewWidthHints, OverviewWidthOverrides, ROW_HEIGHT, Rect, ResizeHandle, USER_MAX_COL_W,
+    USER_MIN_COL_W,
+};
+use super::overview_model::{OverviewCellState, OverviewModel};
+
+const WHEEL_SCROLL_STEP_PX: f64 = 48.0;
+const FREEZE_SHADOW_SIZE: f64 = 6.0;
+
+type CellClickCallback = Box<dyn Fn(StudentId, GroupListId, gdk::Rectangle)>;
+type ScrolledCallback = Box<dyn Fn()>;
+
+mod imp {
+    use super::*;
+
+    pub struct GroupsOverviewCanvas {
+        pub(super) model: RefCell<OverviewModel>,
+        pub(super) layout: RefCell<OverviewLayout>,
+        pub(super) width_hints: RefCell<OverviewWidthHints>,
+        pub(super) width_overrides: RefCell<OverviewWidthOverrides>,
+        pub(super) frozen: Cell<bool>,
+        pub(super) scroll_x: Cell<f64>,
+        pub(super) scroll_y: Cell<f64>,
+        pub(super) viewport_w: Cell<f64>,
+        pub(super) viewport_h: Cell<f64>,
+        pub(super) hovered: Cell<HitTarget>,
+        pub(super) hovered_resize: Cell<Option<ResizeHandle>>,
+        pub(super) active_resize: Cell<Option<(ResizeHandle, f64)>>,
+        pub(super) suppress_click: Cell<bool>,
+        pub(super) open_cell: Cell<Option<(usize, usize)>>,
+        pub(super) hadj: gtk::Adjustment,
+        pub(super) vadj: gtk::Adjustment,
+        pub(super) syncing_adj: Cell<bool>,
+        pub(super) on_cell_clicked: RefCell<Option<CellClickCallback>>,
+        pub(super) on_scrolled: RefCell<Option<ScrolledCallback>>,
+    }
+
+    impl Default for GroupsOverviewCanvas {
+        fn default() -> Self {
+            Self {
+                model: RefCell::new(OverviewModel::default()),
+                layout: RefCell::new(OverviewLayout::default()),
+                width_hints: RefCell::new(OverviewWidthHints::default()),
+                width_overrides: RefCell::new(OverviewWidthOverrides::default()),
+                frozen: Cell::new(true),
+                scroll_x: Cell::new(0.0),
+                scroll_y: Cell::new(0.0),
+                viewport_w: Cell::new(0.0),
+                viewport_h: Cell::new(0.0),
+                hovered: Cell::new(HitTarget::None),
+                hovered_resize: Cell::new(None),
+                active_resize: Cell::new(None),
+                suppress_click: Cell::new(false),
+                open_cell: Cell::new(None),
+                hadj: gtk::Adjustment::new(0.0, 0.0, 0.0, 48.0, 200.0, 0.0),
+                vadj: gtk::Adjustment::new(0.0, 0.0, 0.0, 32.0, 160.0, 0.0),
+                syncing_adj: Cell::new(false),
+                on_cell_clicked: RefCell::new(None),
+                on_scrolled: RefCell::new(None),
+            }
+        }
+    }
+
+    #[glib::object_subclass]
+    impl ObjectSubclass for GroupsOverviewCanvas {
+        const NAME: &'static str = "CollomatiqueGroupsOverviewCanvas";
+        type Type = super::GroupsOverviewCanvas;
+        type ParentType = gtk::Widget;
+    }
+
+    impl ObjectImpl for GroupsOverviewCanvas {
+        fn constructed(&self) {
+            self.parent_constructed();
+            let obj = self.obj();
+            obj.set_hexpand(true);
+            obj.set_vexpand(true);
+            obj.set_focusable(true);
+            obj.set_overflow(gtk::Overflow::Hidden);
+            obj.set_has_tooltip(true);
+
+            // Sync scrollbars -> canvas
+            {
+                let obj_weak = obj.downgrade();
+                self.hadj.connect_value_changed(move |adj| {
+                    let Some(obj) = obj_weak.upgrade() else {
+                        return;
+                    };
+                    let imp = obj.imp();
+                    if imp.syncing_adj.get() {
+                        return;
+                    }
+                    let new_x = adj.value();
+                    if (new_x - imp.scroll_x.get()).abs() > 0.01 {
+                        imp.scroll_x.set(new_x);
+                        obj.notify_scrolled();
+                        obj.queue_draw();
+                    }
+                });
+            }
+            {
+                let obj_weak = obj.downgrade();
+                self.vadj.connect_value_changed(move |adj| {
+                    let Some(obj) = obj_weak.upgrade() else {
+                        return;
+                    };
+                    let imp = obj.imp();
+                    if imp.syncing_adj.get() {
+                        return;
+                    }
+                    let new_y = adj.value();
+                    if (new_y - imp.scroll_y.get()).abs() > 0.01 {
+                        imp.scroll_y.set(new_y);
+                        obj.notify_scrolled();
+                        obj.queue_draw();
+                    }
+                });
+            }
+
+            // Motion controller: hover highlight & cursor
+            let motion = gtk::EventControllerMotion::new();
+            {
+                let obj_weak = obj.downgrade();
+                motion.connect_motion(move |_, x, y| {
+                    if let Some(obj) = obj_weak.upgrade() {
+                        obj.handle_motion(x, y);
+                    }
+                });
+            }
+            {
+                let obj_weak = obj.downgrade();
+                motion.connect_leave(move |_| {
+                    if let Some(obj) = obj_weak.upgrade() {
+                        obj.handle_leave();
+                    }
+                });
+            }
+            obj.add_controller(motion);
+
+            // Drag gesture: resize column dividers
+            let drag = gtk::GestureDrag::new();
+            drag.set_button(gdk::BUTTON_PRIMARY);
+            {
+                let obj_weak = obj.downgrade();
+                drag.connect_drag_begin(move |_, start_x, start_y| {
+                    if let Some(obj) = obj_weak.upgrade() {
+                        obj.handle_resize_drag_begin(start_x, start_y);
+                    }
+                });
+            }
+            {
+                let obj_weak = obj.downgrade();
+                drag.connect_drag_update(move |_, offset_x, _offset_y| {
+                    if let Some(obj) = obj_weak.upgrade() {
+                        obj.handle_resize_drag_update(offset_x);
+                    }
+                });
+            }
+            {
+                let obj_weak = obj.downgrade();
+                drag.connect_drag_end(move |_, _offset_x, _offset_y| {
+                    if let Some(obj) = obj_weak.upgrade() {
+                        obj.handle_resize_drag_end();
+                    }
+                });
+            }
+            {
+                let obj_weak = obj.downgrade();
+                drag.connect_cancel(move |_, _| {
+                    if let Some(obj) = obj_weak.upgrade() {
+                        obj.handle_resize_drag_end();
+                    }
+                });
+            }
+            obj.add_controller(drag);
+
+            // Click gesture: double-click divider reset & open cell popover
+            let click = gtk::GestureClick::new();
+            click.set_button(gdk::BUTTON_PRIMARY);
+            {
+                let obj_weak = obj.downgrade();
+                click.connect_pressed(move |gesture, n_press, x, y| {
+                    if let Some(obj) = obj_weak.upgrade() {
+                        obj.handle_click_pressed(gesture, n_press, x, y);
+                    }
+                });
+            }
+            {
+                let obj_weak = obj.downgrade();
+                click.connect_released(move |_, _n_press, x, y| {
+                    if let Some(obj) = obj_weak.upgrade() {
+                        obj.handle_click_released(x, y);
+                    }
+                });
+            }
+            obj.add_controller(click);
+
+            // Scroll controller: 2D touchpad + wheel (+ Shift-wheel horizontal)
+            let scroll =
+                gtk::EventControllerScroll::new(gtk::EventControllerScrollFlags::BOTH_AXES);
+            {
+                let obj_weak = obj.downgrade();
+                scroll.connect_scroll(move |ctrl, dx, dy| {
+                    let Some(obj) = obj_weak.upgrade() else {
+                        return glib::Propagation::Proceed;
+                    };
+                    obj.handle_scroll(ctrl, dx, dy)
+                });
+            }
+            obj.add_controller(scroll);
+
+            // Dynamic tooltips
+            obj.connect_query_tooltip(|widget, x, y, _keyboard_mode, tooltip| {
+                widget.handle_query_tooltip(x as f64, y as f64, tooltip)
+            });
+        }
+    }
+
+    impl WidgetImpl for GroupsOverviewCanvas {
+        fn size_allocate(&self, width: i32, height: i32, baseline: i32) {
+            self.parent_size_allocate(width, height, baseline);
+            let vw = width.max(0) as f64;
+            let vh = height.max(0) as f64;
+            self.viewport_w.set(vw);
+            self.viewport_h.set(vh);
+
+            let (clamped_x, clamped_y) = {
+                let layout = self.layout.borrow();
+                layout.clamp_scroll(self.scroll_x.get(), self.scroll_y.get(), vw, vh)
+            };
+            self.scroll_x.set(clamped_x);
+            self.scroll_y.set(clamped_y);
+
+            let obj = self.obj().clone();
+            glib::idle_add_local_once(move || {
+                obj.sync_adjustments();
+            });
+        }
+
+        fn snapshot(&self, snapshot: &gtk::Snapshot) {
+            self.obj().draw_snapshot(snapshot);
+        }
+    }
+}
+
+glib::wrapper! {
+    pub struct GroupsOverviewCanvas(ObjectSubclass<imp::GroupsOverviewCanvas>)
+        @extends gtk::Widget,
+        @implements gtk::Accessible, gtk::Buildable, gtk::ConstraintTarget;
+}
+
+impl Default for GroupsOverviewCanvas {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl GroupsOverviewCanvas {
+    pub fn new() -> Self {
+        glib::Object::new()
+    }
+
+    pub fn hadjustment(&self) -> gtk::Adjustment {
+        self.imp().hadj.clone()
+    }
+
+    pub fn vadjustment(&self) -> gtk::Adjustment {
+        self.imp().vadj.clone()
+    }
+
+    pub fn set_on_cell_clicked<F>(&self, f: F)
+    where
+        F: Fn(StudentId, GroupListId, gdk::Rectangle) + 'static,
+    {
+        *self.imp().on_cell_clicked.borrow_mut() = Some(Box::new(f));
+    }
+
+    pub fn set_on_scrolled<F>(&self, f: F)
+    where
+        F: Fn() + 'static,
+    {
+        *self.imp().on_scrolled.borrow_mut() = Some(Box::new(f));
+    }
+
+    fn recompute_layout(&self) {
+        let imp = self.imp();
+        let layout = OverviewLayout::compute(
+            &imp.model.borrow(),
+            &imp.width_hints.borrow(),
+            &imp.width_overrides.borrow(),
+        );
+        *imp.layout.borrow_mut() = layout;
+
+        let vw = imp.viewport_w.get();
+        let vh = imp.viewport_h.get();
+        let (sx, sy) =
+            imp.layout
+                .borrow()
+                .clamp_scroll(imp.scroll_x.get(), imp.scroll_y.get(), vw, vh);
+        imp.scroll_x.set(sx);
+        imp.scroll_y.set(sy);
+
+        self.sync_adjustments();
+        self.queue_draw();
+    }
+
+    pub(super) fn set_model(&self, model: OverviewModel) {
+        let hints = self.measure_width_hints(&model);
+
+        let imp = self.imp();
+        *imp.width_hints.borrow_mut() = hints;
+        *imp.model.borrow_mut() = model;
+
+        if imp.active_resize.get().is_none() {
+            imp.hovered.set(HitTarget::None);
+            imp.hovered_resize.set(None);
+            self.set_cursor_from_name(None);
+        }
+
+        self.recompute_layout();
+    }
+
+    pub fn set_frozen(&self, frozen: bool) {
+        let imp = self.imp();
+        if imp.frozen.get() != frozen {
+            imp.frozen.set(frozen);
+            imp.hovered.set(HitTarget::None);
+            if imp.active_resize.get().is_none() {
+                imp.hovered_resize.set(None);
+                self.set_cursor_from_name(None);
+            }
+            self.queue_draw();
+        }
+    }
+
+    pub(super) fn set_open_cell(&self, target: Option<(StudentId, GroupListId)>) {
+        let imp = self.imp();
+        let coords = target.and_then(|(student_id, group_list_id)| {
+            imp.model.borrow().find_cell(student_id, group_list_id)
+        });
+        if imp.open_cell.get() != coords {
+            imp.open_cell.set(coords);
+            self.queue_draw();
+        }
+    }
+
+    fn notify_scrolled(&self) {
+        if let Some(cb) = self.imp().on_scrolled.borrow().as_ref() {
+            cb();
+        }
+    }
+
+    fn sync_adjustments(&self) {
+        let imp = self.imp();
+        let layout = imp.layout.borrow();
+        let vw = imp.viewport_w.get();
+        let vh = imp.viewport_h.get();
+        let sx = imp.scroll_x.get();
+        let sy = imp.scroll_y.get();
+
+        imp.syncing_adj.set(true);
+        Self::configure_adjustment_if_changed(
+            &imp.hadj,
+            sx,
+            layout.total_width.max(vw),
+            64.0,
+            (vw * 0.85).max(80.0),
+            vw,
+        );
+        Self::configure_adjustment_if_changed(
+            &imp.vadj,
+            sy,
+            layout.total_height.max(vh),
+            ROW_HEIGHT,
+            (vh * 0.85).max(80.0),
+            vh,
+        );
+        imp.syncing_adj.set(false);
+    }
+
+    fn configure_adjustment_if_changed(
+        adj: &gtk::Adjustment,
+        value: f64,
+        upper: f64,
+        step: f64,
+        page_inc: f64,
+        page_size: f64,
+    ) {
+        if (adj.value() - value).abs() > 0.01
+            || (adj.upper() - upper).abs() > 0.01
+            || (adj.page_size() - page_size).abs() > 0.01
+            || (adj.step_increment() - step).abs() > 0.01
+            || (adj.page_increment() - page_inc).abs() > 0.01
+        {
+            adj.configure(value, 0.0, upper, step, page_inc, page_size);
+        }
+    }
+
+    fn base_font(&self) -> pango::FontDescription {
+        let mut desc = self.pango_context().font_description().unwrap_or_else(|| {
+            let mut d = pango::FontDescription::new();
+            d.set_family("Sans");
+            d.set_size(10 * pango::SCALE);
+            d
+        });
+        if desc.size() <= 0 {
+            desc.set_size(10 * pango::SCALE);
+        }
+        desc
+    }
+
+    fn measure_text_width(&self, text: &str, font: &pango::FontDescription) -> f64 {
+        let layout = self.create_pango_layout(Some(text));
+        layout.set_font_description(Some(font));
+        layout.pixel_size().0 as f64
+    }
+
+    fn measure_width_hints(&self, model: &OverviewModel) -> OverviewWidthHints {
+        let fonts = Fonts::from_base(self.base_font());
+
+        let mut max_surname_w = self.measure_text_width("Nom", &fonts.bold);
+        let mut max_firstname_w = self.measure_text_width("Prénom", &fonts.bold);
+        for row in &model.rows {
+            max_surname_w =
+                max_surname_w.max(self.measure_text_width(&row.surname, &fonts.regular));
+            max_firstname_w =
+                max_firstname_w.max(self.measure_text_width(&row.firstname, &fonts.regular));
+        }
+
+        let mut col_content_w = Vec::with_capacity(model.columns.len());
+        for col in &model.columns {
+            let mut max_w = self.measure_text_width(&col.name, &fonts.bold);
+            max_w = max_w.max(self.measure_text_width(&col.status_label, &fonts.small));
+            for label in &col.group_short_labels {
+                max_w = max_w.max(self.measure_text_width(label, &fonts.bold));
+            }
+            col_content_w.push(max_w);
+        }
+
+        OverviewWidthHints {
+            max_surname_w,
+            max_firstname_w,
+            col_content_w,
+        }
+    }
+
+    // === Input Handling ===
+
+    fn handle_motion(&self, x: f64, y: f64) {
+        let imp = self.imp();
+        if imp.active_resize.get().is_some() {
+            return;
+        }
+
+        let sx = imp.scroll_x.get();
+        let sy = imp.scroll_y.get();
+        let vw = imp.viewport_w.get();
+        let vh = imp.viewport_h.get();
+        let frozen = imp.frozen.get();
+
+        let resize = imp
+            .layout
+            .borrow()
+            .hit_test_resize_handle(x, y, sx, sy, vw, vh, frozen);
+        if resize.is_some() {
+            let changed =
+                imp.hovered_resize.get() != resize || imp.hovered.get() != HitTarget::None;
+            imp.hovered_resize.set(resize);
+            imp.hovered.set(HitTarget::None);
+            self.set_cursor_from_name(Some("col-resize"));
+            if changed {
+                self.queue_draw();
+            }
+            return;
+        }
+
+        let had_resize = imp.hovered_resize.replace(None).is_some();
+        let target = imp.layout.borrow().hit_test(x, y, sx, sy, vw, vh, frozen);
+
+        let is_clickable = match target {
+            HitTarget::Cell { row, col } => imp
+                .model
+                .borrow()
+                .rows
+                .get(row)
+                .and_then(|r| r.cells.get(col))
+                .is_some_and(|c| c.is_clickable()),
+            _ => false,
+        };
+        self.set_cursor_from_name(is_clickable.then_some("pointer"));
+
+        if imp.hovered.get() != target || had_resize {
+            imp.hovered.set(target);
+            self.queue_draw();
+        }
+    }
+
+    fn handle_leave(&self) {
+        let imp = self.imp();
+        if imp.active_resize.get().is_some() {
+            return;
+        }
+        let changed = imp.hovered.replace(HitTarget::None) != HitTarget::None
+            || imp.hovered_resize.take().is_some();
+        self.set_cursor_from_name(None);
+        if changed {
+            self.queue_draw();
+        }
+    }
+
+    fn handle_resize_drag_begin(&self, start_x: f64, start_y: f64) {
+        let imp = self.imp();
+        let handle = imp.layout.borrow().hit_test_resize_handle(
+            start_x,
+            start_y,
+            imp.scroll_x.get(),
+            imp.scroll_y.get(),
+            imp.viewport_w.get(),
+            imp.viewport_h.get(),
+            imp.frozen.get(),
+        );
+        let Some(handle) = handle else {
+            return;
+        };
+
+        let start_width = {
+            let layout = imp.layout.borrow();
+            match handle {
+                ResizeHandle::Surname => layout.surname_col_w,
+                ResizeHandle::Firstname => layout.firstname_col_w,
+                ResizeHandle::GroupList { col } => match layout.col_widths.get(col) {
+                    Some(&w) => w,
+                    None => return,
+                },
+            }
+        };
+
+        imp.active_resize.set(Some((handle, start_width)));
+        imp.hovered_resize.set(Some(handle));
+        imp.hovered.set(HitTarget::None);
+        imp.suppress_click.set(true);
+        self.set_cursor_from_name(Some("col-resize"));
+        self.notify_scrolled();
+        self.queue_draw();
+    }
+
+    fn handle_resize_drag_update(&self, offset_x: f64) {
+        let imp = self.imp();
+        let Some((handle, start_w)) = imp.active_resize.get() else {
+            return;
+        };
+
+        let new_w = (start_w + offset_x)
+            .clamp(USER_MIN_COL_W, USER_MAX_COL_W)
+            .round();
+
+        let mut changed = false;
+        {
+            let mut overrides = imp.width_overrides.borrow_mut();
+            match handle {
+                ResizeHandle::Surname => {
+                    if overrides.surname_col_w != Some(new_w) {
+                        overrides.surname_col_w = Some(new_w);
+                        changed = true;
+                    }
+                }
+                ResizeHandle::Firstname => {
+                    if overrides.firstname_col_w != Some(new_w) {
+                        overrides.firstname_col_w = Some(new_w);
+                        changed = true;
+                    }
+                }
+                ResizeHandle::GroupList { col } => {
+                    if let Some(gl_id) =
+                        imp.model.borrow().columns.get(col).map(|c| c.group_list_id)
+                        && overrides.group_list_col_w.get(&gl_id).copied() != Some(new_w)
+                    {
+                        overrides.group_list_col_w.insert(gl_id, new_w);
+                        changed = true;
+                    }
+                }
+            }
+        }
+
+        if changed {
+            self.recompute_layout();
+        }
+    }
+
+    fn handle_resize_drag_end(&self) {
+        let imp = self.imp();
+        if imp.active_resize.take().is_some() {
+            imp.hovered_resize.set(None);
+            self.set_cursor_from_name(None);
+            self.queue_draw();
+        }
+    }
+
+    fn handle_click_pressed(&self, gesture: &gtk::GestureClick, n_press: i32, x: f64, y: f64) {
+        let imp = self.imp();
+        let handle = imp.layout.borrow().hit_test_resize_handle(
+            x,
+            y,
+            imp.scroll_x.get(),
+            imp.scroll_y.get(),
+            imp.viewport_w.get(),
+            imp.viewport_h.get(),
+            imp.frozen.get(),
+        );
+        if let Some(handle) = handle {
+            imp.suppress_click.set(true);
+            if n_press == 2 {
+                imp.active_resize.set(None);
+                imp.hovered_resize.set(None);
+                self.set_cursor_from_name(None);
+                {
+                    let mut overrides = imp.width_overrides.borrow_mut();
+                    match handle {
+                        ResizeHandle::Surname => overrides.surname_col_w = None,
+                        ResizeHandle::Firstname => overrides.firstname_col_w = None,
+                        ResizeHandle::GroupList { col } => {
+                            if let Some(gl_id) =
+                                imp.model.borrow().columns.get(col).map(|c| c.group_list_id)
+                            {
+                                overrides.group_list_col_w.remove(&gl_id);
+                            }
+                        }
+                    }
+                }
+                self.notify_scrolled();
+                self.recompute_layout();
+                gesture.set_state(gtk::EventSequenceState::Claimed);
+            }
+        } else {
+            imp.suppress_click.set(false);
+        }
+    }
+
+    fn handle_click_released(&self, x: f64, y: f64) {
+        let imp = self.imp();
+        if imp.suppress_click.replace(false) || imp.active_resize.get().is_some() {
+            return;
+        }
+        self.handle_click(x, y);
+    }
+
+    fn handle_click(&self, x: f64, y: f64) {
+        let imp = self.imp();
+        let vw = imp.viewport_w.get();
+        let vh = imp.viewport_h.get();
+        let sx = imp.scroll_x.get();
+        let sy = imp.scroll_y.get();
+        let frozen = imp.frozen.get();
+
+        let target = imp.layout.borrow().hit_test(x, y, sx, sy, vw, vh, frozen);
+        if let HitTarget::Cell { row, col } = target {
+            let clicked = {
+                let model = imp.model.borrow();
+                model
+                    .rows
+                    .get(row)
+                    .and_then(|r| r.cells.get(col))
+                    .and_then(|c| c.is_clickable().then_some((c.student_id, c.group_list_id)))
+            };
+            let Some((student_id, group_list_id)) = clicked else {
+                return;
+            };
+            let Some(rect) = imp
+                .layout
+                .borrow()
+                .cell_viewport_rect(row, col, sx, sy, vw, vh, frozen)
+            else {
+                return;
+            };
+            if let Some(cb) = imp.on_cell_clicked.borrow().as_ref() {
+                cb(student_id, group_list_id, rect_to_gdk(rect));
+            }
+        }
+    }
+
+    fn handle_scroll(
+        &self,
+        ctrl: &gtk::EventControllerScroll,
+        dx: f64,
+        dy: f64,
+    ) -> glib::Propagation {
+        let imp = self.imp();
+        let vw = imp.viewport_w.get();
+        let vh = imp.viewport_h.get();
+        let old_x = imp.scroll_x.get();
+        let old_y = imp.scroll_y.get();
+
+        let scale = match ctrl.unit() {
+            gdk::ScrollUnit::Surface => 1.0,
+            _ => WHEEL_SCROLL_STEP_PX,
+        };
+
+        let shift_held = ctrl
+            .current_event_state()
+            .contains(gdk::ModifierType::SHIFT_MASK);
+
+        let (eff_dx, eff_dy) = {
+            let layout = imp.layout.borrow();
+            let no_vertical_overflow = layout.max_scroll_y(vh) <= 0.5;
+            if (shift_held || no_vertical_overflow) && dx.abs() < 1e-6 {
+                (dy * scale, 0.0)
+            } else {
+                (dx * scale, dy * scale)
+            }
+        };
+
+        let (new_x, new_y) =
+            imp.layout
+                .borrow()
+                .clamp_scroll(old_x + eff_dx, old_y + eff_dy, vw, vh);
+
+        if (new_x - old_x).abs() > 0.01 || (new_y - old_y).abs() > 0.01 {
+            imp.scroll_x.set(new_x);
+            imp.scroll_y.set(new_y);
+            self.sync_adjustments();
+            self.notify_scrolled();
+            self.queue_draw();
+            glib::Propagation::Stop
+        } else {
+            glib::Propagation::Proceed
+        }
+    }
+
+    fn handle_query_tooltip(&self, x: f64, y: f64, tooltip: &gtk::Tooltip) -> bool {
+        let imp = self.imp();
+        if imp.active_resize.get().is_some() {
+            return false;
+        }
+
+        let sx = imp.scroll_x.get();
+        let sy = imp.scroll_y.get();
+        let vw = imp.viewport_w.get();
+        let vh = imp.viewport_h.get();
+        let frozen = imp.frozen.get();
+
+        if imp
+            .layout
+            .borrow()
+            .hit_test_resize_handle(x, y, sx, sy, vw, vh, frozen)
+            .is_some()
+        {
+            tooltip.set_text(Some(
+                "Glisser pour redimensionner · Double-cliquer pour réinitialiser",
+            ));
+            return true;
+        }
+
+        let target = imp.layout.borrow().hit_test(x, y, sx, sy, vw, vh, frozen);
+        let model = imp.model.borrow();
+        let text: Option<String> = match target {
+            HitTarget::Cell { row, col } => model.rows.get(row).and_then(|r| {
+                r.cells
+                    .get(col)
+                    .zip(model.columns.get(col))
+                    .map(|(cell, col_model)| cell.tooltip(&r.full_name, &col_model.name))
+            }),
+            HitTarget::ColHeader { col } => model.columns.get(col).map(|c| c.header_tooltip()),
+            HitTarget::RowHeader { row } => model.rows.get(row).map(|r| r.full_name.clone()),
+            HitTarget::CornerHeader | HitTarget::None => None,
+        };
+
+        if let Some(t) = text {
+            tooltip.set_text(Some(&t));
+            true
+        } else {
+            false
+        }
+    }
+
+    // === Snapshot Rendering ===
+
+    fn draw_snapshot(&self, snapshot: &gtk::Snapshot) {
+        let imp = self.imp();
+        let vw = imp.viewport_w.get();
+        let vh = imp.viewport_h.get();
+        if vw <= 0.0 || vh <= 0.0 {
+            return;
+        }
+
+        let model = imp.model.borrow();
+        let layout = imp.layout.borrow();
+        if model.columns.is_empty() || model.rows.is_empty() {
+            return;
+        }
+
+        let scroll_x = imp.scroll_x.get();
+        let scroll_y = imp.scroll_y.get();
+        let frozen = imp.frozen.get();
+        let freeze_left = layout.effective_freeze_left(vw, frozen);
+        let freeze_top = layout.effective_freeze_top(vh, frozen);
+
+        let eff_left = if freeze_left {
+            layout.frozen_left_w
+        } else {
+            0.0
+        };
+        let eff_top = if freeze_top { layout.frozen_top_h } else { 0.0 };
+
+        let hovered = imp.hovered.get();
+        let open_cell = imp.open_cell.get();
+
+        let hovered_row = match hovered {
+            HitTarget::Cell { row, .. } | HitTarget::RowHeader { row } => Some(row),
+            _ => None,
+        };
+        let hovered_col = match hovered {
+            HitTarget::Cell { col, .. } | HitTarget::ColHeader { col } => Some(col),
+            _ => None,
+        };
+        let active_row = hovered_row.or(open_cell.map(|(r, _)| r));
+        let active_col = hovered_col.or(open_cell.map(|(_, c)| c));
+
+        // Base canvas background
+        let pal = &model.palette;
+        snapshot.append_color(
+            &pal.background.to_rgba(1.0),
+            &graphene::Rect::new(0.0, 0.0, vw as f32, vh as f32),
+        );
+
+        let fonts = Fonts::from_base(self.base_font());
+        let vis_cols = layout.visible_col_range(scroll_x, vw, freeze_left);
+        let vis_rows = layout.visible_row_range(scroll_y, vh, freeze_top);
+
+        // 1. Body pane (cells)
+        let body_clip = graphene::Rect::new(
+            eff_left as f32,
+            eff_top as f32,
+            (vw - eff_left).max(0.0) as f32,
+            (vh - eff_top).max(0.0) as f32,
+        );
+        snapshot.push_clip(&body_clip);
+        snapshot.save();
+        snapshot.translate(&graphene::Point::new(-scroll_x as f32, -scroll_y as f32));
+        self.draw_body(
+            snapshot, &model, &layout, &fonts, &vis_rows, &vis_cols, hovered, open_cell,
+            active_row, active_col,
+        );
+        if !freeze_left {
+            self.draw_left_columns(snapshot, &model, &layout, &fonts, &vis_rows, active_row);
+        }
+        if !freeze_top {
+            self.draw_top_headers(snapshot, &model, &layout, &fonts, &vis_cols, active_col);
+        }
+        if !freeze_left && !freeze_top {
+            self.draw_corner_header(snapshot, &model, &layout, &fonts);
+        }
+        snapshot.restore();
+        snapshot.pop();
+
+        // 2. Frozen left columns (Nom / Prénom)
+        if freeze_left {
+            let left_clip = graphene::Rect::new(
+                0.0,
+                eff_top as f32,
+                eff_left as f32,
+                (vh - eff_top).max(0.0) as f32,
+            );
+            snapshot.push_clip(&left_clip);
+            snapshot.save();
+            snapshot.translate(&graphene::Point::new(0.0, -scroll_y as f32));
+            self.draw_left_columns(snapshot, &model, &layout, &fonts, &vis_rows, active_row);
+            snapshot.restore();
+            snapshot.pop();
+        }
+
+        // 3. Frozen top headers (Group lists)
+        if freeze_top {
+            let top_clip = graphene::Rect::new(
+                eff_left as f32,
+                0.0,
+                (vw - eff_left).max(0.0) as f32,
+                eff_top as f32,
+            );
+            snapshot.push_clip(&top_clip);
+            snapshot.save();
+            snapshot.translate(&graphene::Point::new(-scroll_x as f32, 0.0));
+            self.draw_top_headers(snapshot, &model, &layout, &fonts, &vis_cols, active_col);
+            snapshot.restore();
+            snapshot.pop();
+        }
+
+        // 4. Corner header
+        if freeze_left || freeze_top {
+            let corner_x = if freeze_left { 0.0 } else { -scroll_x };
+            let corner_y = if freeze_top { 0.0 } else { -scroll_y };
+            let corner_clip = graphene::Rect::new(
+                0.0,
+                0.0,
+                if freeze_left { eff_left } else { vw } as f32,
+                if freeze_top { eff_top } else { vh } as f32,
+            );
+            snapshot.push_clip(&corner_clip);
+            snapshot.save();
+            snapshot.translate(&graphene::Point::new(corner_x as f32, corner_y as f32));
+            self.draw_corner_header(snapshot, &model, &layout, &fonts);
+            snapshot.restore();
+            snapshot.pop();
+        }
+
+        // 5. Subtle drop shadows along active freeze lines when scrolled
+        if freeze_left && scroll_x > 0.5 {
+            draw_vertical_shadow(
+                snapshot,
+                eff_left,
+                0.0,
+                FREEZE_SHADOW_SIZE,
+                vh.min(layout.total_height),
+            );
+        }
+        if freeze_top && scroll_y > 0.5 {
+            draw_horizontal_shadow(
+                snapshot,
+                0.0,
+                eff_top,
+                vw.min(layout.total_width),
+                FREEZE_SHADOW_SIZE,
+            );
+        }
+
+        // 6. Visual indicator for hovered / active column resize handle
+        let active_handle = imp.active_resize.get().map(|(h, _)| h);
+        if let Some(handle) = active_handle.or(imp.hovered_resize.get()) {
+            self.draw_resize_indicator(
+                snapshot,
+                &layout,
+                pal.accent,
+                handle,
+                active_handle.is_some(),
+                scroll_x,
+                scroll_y,
+                vw,
+                vh,
+                freeze_left,
+                freeze_top,
+                eff_left,
+            );
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn draw_resize_indicator(
+        &self,
+        snapshot: &gtk::Snapshot,
+        layout: &OverviewLayout,
+        accent: Rgb,
+        handle: ResizeHandle,
+        is_active: bool,
+        scroll_x: f64,
+        scroll_y: f64,
+        vw: f64,
+        vh: f64,
+        freeze_left: bool,
+        freeze_top: bool,
+        eff_left: f64,
+    ) {
+        let color = accent.to_rgba(if is_active { 0.9 } else { 0.55 });
+        let visible_table_bot = if freeze_top {
+            (layout.total_height - scroll_y).clamp(layout.frozen_top_h.min(vh), vh)
+        } else {
+            (layout.total_height - scroll_y).clamp(0.0, vh)
+        };
+        let y_top = if freeze_top {
+            0.0
+        } else {
+            (-scroll_y).max(0.0)
+        };
+        if visible_table_bot <= y_top {
+            return;
+        }
+
+        let wx = match handle {
+            ResizeHandle::Surname => {
+                if freeze_left {
+                    layout.surname_col_w
+                } else {
+                    layout.surname_col_w - scroll_x
+                }
+            }
+            ResizeHandle::Firstname => {
+                if freeze_left {
+                    layout.frozen_left_w
+                } else {
+                    layout.frozen_left_w - scroll_x
+                }
+            }
+            ResizeHandle::GroupList { col } => {
+                let (Some(&cx), Some(&cw)) = (layout.col_x.get(col), layout.col_widths.get(col))
+                else {
+                    return;
+                };
+                let x = cx + cw - scroll_x;
+                if x < eff_left || x > vw {
+                    return;
+                }
+                x
+            }
+        };
+
+        if wx < 0.0 || wx > vw {
+            return;
+        }
+        snapshot.append_color(
+            &color,
+            &graphene::Rect::new(
+                (wx - 1.0) as f32,
+                y_top as f32,
+                2.0,
+                (visible_table_bot - y_top) as f32,
+            ),
+        );
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn draw_body(
+        &self,
+        snapshot: &gtk::Snapshot,
+        model: &OverviewModel,
+        layout: &OverviewLayout,
+        fonts: &Fonts,
+        vis_rows: &std::ops::Range<usize>,
+        vis_cols: &std::ops::Range<usize>,
+        hovered: HitTarget,
+        open_cell: Option<(usize, usize)>,
+        active_row: Option<usize>,
+        active_col: Option<usize>,
+    ) {
+        if vis_rows.is_empty() || vis_cols.is_empty() {
+            return;
+        }
+
+        let pal = &model.palette;
+        let first_x = layout.col_x[vis_cols.start];
+        let last_col = vis_cols.end - 1;
+        let last_x = layout.col_x[last_col] + layout.col_widths[last_col];
+        let top_y = layout.row_y(vis_rows.start);
+        let bottom_y = layout.row_y(vis_rows.end - 1) + ROW_HEIGHT;
+
+        // Cell fills, hatching, hover veil, and text
+        for row_idx in vis_rows.clone() {
+            let row = &model.rows[row_idx];
+            let ry = layout.row_y(row_idx);
+            let is_active_row = active_row == Some(row_idx);
+
+            for col_idx in vis_cols.clone() {
+                let cell = &row.cells[col_idx];
+                let cx = layout.col_x[col_idx];
+                let cw = layout.col_widths[col_idx];
+                let rect = graphene::Rect::new(cx as f32, ry as f32, cw as f32, ROW_HEIGHT as f32);
+
+                let bg = row.row_bg;
+                snapshot.append_color(&bg.to_rgba(1.0), &rect);
+
+                if matches!(cell.state, OverviewCellState::Excluded) {
+                    draw_diagonal_hatching(snapshot, cx, ry, cw, ROW_HEIGHT, bg);
+                }
+
+                let is_active_col = active_col == Some(col_idx);
+                if is_active_row {
+                    snapshot.append_color(&pal.accent.to_rgba(0.08), &rect);
+                }
+                if is_active_col && !is_active_row {
+                    snapshot.append_color(&pal.accent.to_rgba(0.045), &rect);
+                }
+
+                let is_open = open_cell == Some((row_idx, col_idx));
+                let is_hovered_cell = hovered
+                    == HitTarget::Cell {
+                        row: row_idx,
+                        col: col_idx,
+                    }
+                    && cell.is_clickable();
+                if is_hovered_cell {
+                    snapshot.append_color(&pal.accent.to_rgba(0.11), &rect);
+                } else if is_open {
+                    snapshot.append_color(&pal.accent.to_rgba(0.14), &rect);
+                }
+
+                let text = cell.text();
+                if !text.is_empty() {
+                    self.draw_text(
+                        snapshot,
+                        text,
+                        &fonts.bold,
+                        bg.contrasting_text(),
+                        cx + CELL_H_PADDING,
+                        ry,
+                        (cw - CELL_H_PADDING * 2.0).max(1.0),
+                        ROW_HEIGHT,
+                        pango::Alignment::Center,
+                    );
+                }
+            }
+        }
+
+        // Grid borders
+        let cr = snapshot.append_cairo(&graphene::Rect::new(
+            (first_x - 1.0) as f32,
+            (top_y - 1.0) as f32,
+            (last_x - first_x + 2.0) as f32,
+            (bottom_y - top_y + 2.0) as f32,
+        ));
+        cr.set_line_width(1.0);
+
+        // Horizontal borders
+        for row_idx in vis_rows.clone() {
+            let ry = layout.row_y(row_idx);
+            let is_last = row_idx + 1 == model.rows.len();
+            let color = if is_last {
+                pal.border_strong
+            } else {
+                pal.border_light
+            };
+            let (r, g, b) = color.to_cairo();
+            cr.set_source_rgb(r, g, b);
+            cr.move_to(first_x, ry + ROW_HEIGHT - 0.5);
+            cr.line_to(last_x, ry + ROW_HEIGHT - 0.5);
+            let _ = cr.stroke();
+        }
+
+        // Vertical borders
+        for col_idx in vis_cols.clone() {
+            let cx = layout.col_x[col_idx];
+            let cw = layout.col_widths[col_idx];
+            if col_idx > 0 {
+                let (r, g, b) = pal.border_light.to_cairo();
+                cr.set_source_rgb(r, g, b);
+                cr.move_to(cx + 0.5, top_y);
+                cr.line_to(cx + 0.5, bottom_y);
+                let _ = cr.stroke();
+            }
+            if col_idx + 1 == model.columns.len() {
+                let (r, g, b) = pal.border_strong.to_cairo();
+                cr.set_source_rgb(r, g, b);
+                cr.move_to(cx + cw - 0.5, top_y);
+                cr.line_to(cx + cw - 0.5, bottom_y);
+                let _ = cr.stroke();
+            }
+        }
+
+        // Hovered / open cell outline on top of grid lines
+        for row_idx in vis_rows.clone() {
+            let row = &model.rows[row_idx];
+            let ry = layout.row_y(row_idx);
+            for col_idx in vis_cols.clone() {
+                let cell = &row.cells[col_idx];
+                let is_open = open_cell == Some((row_idx, col_idx));
+                let is_hovered_cell = hovered
+                    == HitTarget::Cell {
+                        row: row_idx,
+                        col: col_idx,
+                    }
+                    && cell.is_clickable();
+                if is_open || is_hovered_cell {
+                    let cx = layout.col_x[col_idx];
+                    let cw = layout.col_widths[col_idx];
+                    let width = if is_open { 2.0 } else { 1.5 };
+                    draw_cell_outline(snapshot, cx, ry, cw, ROW_HEIGHT, pal.accent, width);
+                }
+            }
+        }
+    }
+
+    fn draw_left_columns(
+        &self,
+        snapshot: &gtk::Snapshot,
+        model: &OverviewModel,
+        layout: &OverviewLayout,
+        fonts: &Fonts,
+        vis_rows: &std::ops::Range<usize>,
+        active_row: Option<usize>,
+    ) {
+        if vis_rows.is_empty() {
+            return;
+        }
+        let pal = &model.palette;
+        let top_y = layout.row_y(vis_rows.start);
+        let bottom_y = layout.row_y(vis_rows.end - 1) + ROW_HEIGHT;
+        let fx = layout.surname_col_w;
+
+        for row_idx in vis_rows.clone() {
+            let row = &model.rows[row_idx];
+            let ry = layout.row_y(row_idx);
+            let is_active = active_row == Some(row_idx);
+            let bg = row.row_bg;
+
+            let rect = graphene::Rect::new(
+                0.0,
+                ry as f32,
+                layout.frozen_left_w as f32,
+                ROW_HEIGHT as f32,
+            );
+            snapshot.append_color(&bg.to_rgba(1.0), &rect);
+            if is_active {
+                snapshot.append_color(&pal.accent.to_rgba(0.11), &rect);
+                snapshot.append_color(
+                    &pal.accent.to_rgba(0.9),
+                    &graphene::Rect::new(0.0, ry as f32, 3.0, ROW_HEIGHT as f32),
+                );
+            }
+
+            let fg = bg.contrasting_text();
+            self.draw_text(
+                snapshot,
+                &row.surname,
+                &fonts.regular,
+                fg,
+                CELL_H_PADDING,
+                ry,
+                (layout.surname_col_w - CELL_H_PADDING * 2.0).max(1.0),
+                ROW_HEIGHT,
+                pango::Alignment::Left,
+            );
+            self.draw_text(
+                snapshot,
+                &row.firstname,
+                &fonts.regular,
+                fg,
+                fx + CELL_H_PADDING,
+                ry,
+                (layout.firstname_col_w - CELL_H_PADDING * 2.0).max(1.0),
+                ROW_HEIGHT,
+                pango::Alignment::Left,
+            );
+        }
+
+        // Borders in left columns
+        let cr = snapshot.append_cairo(&graphene::Rect::new(
+            0.0,
+            (top_y - 1.0) as f32,
+            (layout.frozen_left_w + 1.0) as f32,
+            (bottom_y - top_y + 2.0) as f32,
+        ));
+        cr.set_line_width(1.0);
+
+        for row_idx in vis_rows.clone() {
+            let ry = layout.row_y(row_idx);
+            let is_last = row_idx + 1 == model.rows.len();
+            let color = if is_last {
+                pal.border_strong
+            } else {
+                pal.border_light
+            };
+            let (r, g, b) = color.to_cairo();
+            cr.set_source_rgb(r, g, b);
+            cr.move_to(0.0, ry + ROW_HEIGHT - 0.5);
+            cr.line_to(layout.frozen_left_w, ry + ROW_HEIGHT - 0.5);
+            let _ = cr.stroke();
+        }
+
+        let (r, g, b) = pal.border_light.to_cairo();
+        cr.set_source_rgb(r, g, b);
+        cr.move_to(fx + 0.5, top_y);
+        cr.line_to(fx + 0.5, bottom_y);
+        let _ = cr.stroke();
+
+        let (r, g, b) = pal.border_strong.to_cairo();
+        cr.set_source_rgb(r, g, b);
+        cr.move_to(layout.frozen_left_w - 0.5, top_y);
+        cr.line_to(layout.frozen_left_w - 0.5, bottom_y);
+        let _ = cr.stroke();
+    }
+
+    fn draw_top_headers(
+        &self,
+        snapshot: &gtk::Snapshot,
+        model: &OverviewModel,
+        layout: &OverviewLayout,
+        fonts: &Fonts,
+        vis_cols: &std::ops::Range<usize>,
+        active_col: Option<usize>,
+    ) {
+        if vis_cols.is_empty() {
+            return;
+        }
+        let pal = &model.palette;
+        let first_x = layout.col_x[vis_cols.start];
+        let last_col = vis_cols.end - 1;
+        let last_x = layout.col_x[last_col] + layout.col_widths[last_col];
+        let bg = pal.header_bg;
+
+        for col_idx in vis_cols.clone() {
+            let col = &model.columns[col_idx];
+            let cx = layout.col_x[col_idx];
+            let cw = layout.col_widths[col_idx];
+            let is_active = active_col == Some(col_idx);
+
+            let rect = graphene::Rect::new(cx as f32, 0.0, cw as f32, layout.frozen_top_h as f32);
+            snapshot.append_color(&bg.to_rgba(1.0), &rect);
+            if is_active {
+                snapshot.append_color(&pal.accent.to_rgba(0.12), &rect);
+            }
+
+            let avail_w = (cw - CELL_H_PADDING * 2.0).max(1.0);
+            self.draw_text(
+                snapshot,
+                &col.name,
+                &fonts.bold,
+                bg.contrasting_text(),
+                cx + CELL_H_PADDING,
+                3.0,
+                avail_w,
+                HEADER_NAME_HEIGHT,
+                pango::Alignment::Center,
+            );
+            self.draw_text(
+                snapshot,
+                &col.status_label,
+                &fonts.small,
+                bg.muted_text(),
+                cx + CELL_H_PADDING,
+                3.0 + HEADER_NAME_HEIGHT,
+                avail_w,
+                HEADER_STATUS_HEIGHT,
+                pango::Alignment::Center,
+            );
+
+            if is_active {
+                snapshot.append_color(
+                    &pal.accent.to_rgba(0.9),
+                    &graphene::Rect::new(
+                        cx as f32,
+                        (layout.frozen_top_h - 2.0) as f32,
+                        cw as f32,
+                        2.0,
+                    ),
+                );
+            }
+        }
+
+        // Header borders
+        let cr = snapshot.append_cairo(&graphene::Rect::new(
+            (first_x - 1.0) as f32,
+            0.0,
+            (last_x - first_x + 2.0) as f32,
+            (layout.frozen_top_h + 1.0) as f32,
+        ));
+        cr.set_line_width(1.0);
+
+        let (r, g, b) = pal.border_strong.to_cairo();
+        cr.set_source_rgb(r, g, b);
+        cr.move_to(first_x, layout.frozen_top_h - 0.5);
+        cr.line_to(last_x, layout.frozen_top_h - 0.5);
+        let _ = cr.stroke();
+
+        for col_idx in vis_cols.clone() {
+            let cx = layout.col_x[col_idx];
+            let cw = layout.col_widths[col_idx];
+            if col_idx > 0 {
+                let (r, g, b) = pal.border_light.to_cairo();
+                cr.set_source_rgb(r, g, b);
+                cr.move_to(cx + 0.5, 0.0);
+                cr.line_to(cx + 0.5, layout.frozen_top_h);
+                let _ = cr.stroke();
+            }
+            if col_idx + 1 == model.columns.len() {
+                let (r, g, b) = pal.border_strong.to_cairo();
+                cr.set_source_rgb(r, g, b);
+                cr.move_to(cx + cw - 0.5, 0.0);
+                cr.line_to(cx + cw - 0.5, layout.frozen_top_h);
+                let _ = cr.stroke();
+            }
+        }
+    }
+
+    fn draw_corner_header(
+        &self,
+        snapshot: &gtk::Snapshot,
+        model: &OverviewModel,
+        layout: &OverviewLayout,
+        fonts: &Fonts,
+    ) {
+        let pal = &model.palette;
+        let bg = pal.header_bg;
+
+        snapshot.append_color(
+            &bg.to_rgba(1.0),
+            &graphene::Rect::new(
+                0.0,
+                0.0,
+                layout.frozen_left_w as f32,
+                layout.frozen_top_h as f32,
+            ),
+        );
+
+        let fg = bg.contrasting_text();
+        let fx = layout.surname_col_w;
+
+        self.draw_text(
+            snapshot,
+            "Nom",
+            &fonts.bold,
+            fg,
+            CELL_H_PADDING,
+            0.0,
+            (layout.surname_col_w - CELL_H_PADDING * 2.0).max(1.0),
+            layout.frozen_top_h,
+            pango::Alignment::Left,
+        );
+        self.draw_text(
+            snapshot,
+            "Prénom",
+            &fonts.bold,
+            fg,
+            fx + CELL_H_PADDING,
+            0.0,
+            (layout.firstname_col_w - CELL_H_PADDING * 2.0).max(1.0),
+            layout.frozen_top_h,
+            pango::Alignment::Left,
+        );
+
+        let cr = snapshot.append_cairo(&graphene::Rect::new(
+            0.0,
+            0.0,
+            (layout.frozen_left_w + 1.0) as f32,
+            (layout.frozen_top_h + 1.0) as f32,
+        ));
+        cr.set_line_width(1.0);
+
+        let (r, g, b) = pal.border_light.to_cairo();
+        cr.set_source_rgb(r, g, b);
+        cr.move_to(fx + 0.5, 0.0);
+        cr.line_to(fx + 0.5, layout.frozen_top_h);
+        let _ = cr.stroke();
+
+        let (r, g, b) = pal.border_strong.to_cairo();
+        cr.set_source_rgb(r, g, b);
+        cr.move_to(0.0, layout.frozen_top_h - 0.5);
+        cr.line_to(layout.frozen_left_w, layout.frozen_top_h - 0.5);
+        cr.move_to(layout.frozen_left_w - 0.5, 0.0);
+        cr.line_to(layout.frozen_left_w - 0.5, layout.frozen_top_h);
+        let _ = cr.stroke();
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn draw_text(
+        &self,
+        snapshot: &gtk::Snapshot,
+        text: &str,
+        font: &pango::FontDescription,
+        color: Rgb,
+        x: f64,
+        y: f64,
+        width: f64,
+        height: f64,
+        alignment: pango::Alignment,
+    ) {
+        let pango_layout = self.create_pango_layout(Some(text));
+        pango_layout.set_font_description(Some(font));
+        pango_layout.set_single_paragraph_mode(true);
+        pango_layout.set_ellipsize(pango::EllipsizeMode::End);
+        pango_layout.set_alignment(alignment);
+        pango_layout.set_width((width * pango::SCALE as f64).round() as i32);
+
+        let (_tw, th) = pango_layout.pixel_size();
+        let text_y = y + (height - th as f64) / 2.0;
+
+        snapshot.save();
+        snapshot.translate(&graphene::Point::new(x as f32, text_y as f32));
+        snapshot.append_layout(&pango_layout, &color.to_rgba(1.0));
+        snapshot.restore();
+    }
+}
+
+struct Fonts {
+    regular: pango::FontDescription,
+    bold: pango::FontDescription,
+    small: pango::FontDescription,
+}
+
+impl Fonts {
+    fn from_base(base: pango::FontDescription) -> Self {
+        let base_size = base.size();
+        let small_size = ((base_size as f64) * 0.86).round() as i32;
+
+        let mut bold = base.clone();
+        bold.set_weight(pango::Weight::Semibold);
+
+        let mut small = base.clone();
+        small.set_size(small_size);
+
+        Self {
+            regular: base,
+            bold,
+            small,
+        }
+    }
+}
+
+fn rect_to_gdk(rect: Rect) -> gdk::Rectangle {
+    gdk::Rectangle::new(
+        rect.x.round() as i32,
+        rect.y.round() as i32,
+        rect.width.round().max(1.0) as i32,
+        rect.height.round().max(1.0) as i32,
+    )
+}
+
+fn draw_diagonal_hatching(snapshot: &gtk::Snapshot, x: f64, y: f64, w: f64, h: f64, bg: Rgb) {
+    let cr = snapshot.append_cairo(&graphene::Rect::new(x as f32, y as f32, w as f32, h as f32));
+    cr.rectangle(x, y, w, h);
+    cr.clip();
+
+    let (r, g, b) = if bg.is_dark() {
+        (1.0, 1.0, 1.0)
+    } else {
+        (0.15, 0.17, 0.22)
+    };
+    cr.set_source_rgba(r, g, b, 0.18);
+    cr.set_line_width(1.0);
+
+    let spacing = 7.0;
+    let mut offset = -h;
+    while offset < w + h {
+        cr.move_to(x + offset, y + h);
+        cr.line_to(x + offset + h, y);
+        offset += spacing;
+    }
+    let _ = cr.stroke();
+}
+
+fn draw_cell_outline(
+    snapshot: &gtk::Snapshot,
+    x: f64,
+    y: f64,
+    w: f64,
+    h: f64,
+    color: Rgb,
+    line_width: f64,
+) {
+    let cr = snapshot.append_cairo(&graphene::Rect::new(x as f32, y as f32, w as f32, h as f32));
+    let (r, g, b) = color.to_cairo();
+    cr.set_source_rgb(r, g, b);
+    cr.set_line_width(line_width);
+    let inset = line_width / 2.0 + 0.5;
+    cr.rectangle(
+        x + inset,
+        y + inset,
+        (w - inset * 2.0).max(0.0),
+        (h - inset * 2.0).max(0.0),
+    );
+    let _ = cr.stroke();
+}
+
+fn draw_vertical_shadow(snapshot: &gtk::Snapshot, x: f64, y: f64, w: f64, h: f64) {
+    let cr = snapshot.append_cairo(&graphene::Rect::new(x as f32, y as f32, w as f32, h as f32));
+    let grad = gtk::cairo::LinearGradient::new(x, y, x + w, y);
+    grad.add_color_stop_rgba(0.0, 0.0, 0.0, 0.0, 0.12);
+    grad.add_color_stop_rgba(1.0, 0.0, 0.0, 0.0, 0.0);
+    let _ = cr.set_source(&grad);
+    cr.rectangle(x, y, w, h);
+    let _ = cr.fill();
+}
+
+fn draw_horizontal_shadow(snapshot: &gtk::Snapshot, x: f64, y: f64, w: f64, h: f64) {
+    let cr = snapshot.append_cairo(&graphene::Rect::new(x as f32, y as f32, w as f32, h as f32));
+    let grad = gtk::cairo::LinearGradient::new(x, y, x, y + h);
+    grad.add_color_stop_rgba(0.0, 0.0, 0.0, 0.0, 0.12);
+    grad.add_color_stop_rgba(1.0, 0.0, 0.0, 0.0, 0.0);
+    let _ = cr.set_source(&grad);
+    cr.rectangle(x, y, w, h);
+    let _ = cr.fill();
+}

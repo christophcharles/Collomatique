@@ -39,8 +39,6 @@ type ConfigDialog = config_dialog::Dialog<run_solver::strategy_extension::Extens
 mod appearance_dialog;
 mod blame_dialog;
 mod colloscope_display;
-mod group_list_dialog;
-mod group_lists_display;
 mod group_lists_window;
 mod interrogation_popover;
 mod slot_orientation_popover;
@@ -887,17 +885,18 @@ impl Component for Colloscope {
                         self.launch_debounce(sender.clone());
                     }
 
+                    self.notify_children(&sender);
+                }
+
+                if display_changed {
                     self.group_lists_window
                         .sender()
                         .send(group_lists_window::DialogInput::Update(
                             self.params.clone(),
                             self.colloscope.clone(),
+                            self.display_config.clone(),
                         ))
                         .unwrap();
-                    self.notify_children(&sender);
-                }
-
-                if display_changed {
                     self.update_colloscope_display();
                 }
             }

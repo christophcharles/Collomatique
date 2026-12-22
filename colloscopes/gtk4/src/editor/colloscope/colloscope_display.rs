@@ -28,6 +28,7 @@ mod grid_model;
 
 use grid_canvas::{ColloscopeGridCanvas, OpenPopoverTarget};
 use grid_model::GridModel;
+pub(super) use grid_model::Rgb;
 
 const SCROLLBAR_SHOW_HYSTERESIS_PX: f64 = 16.0;
 

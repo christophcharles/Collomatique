@@ -1,7 +1,6 @@
 use std::collections::BTreeMap;
 
-use gtk::prelude::{ButtonExt, GtkWindowExt, OrientableExt, WidgetExt};
-use relm4::prelude::FactoryVecDeque;
+use gtk::prelude::{ButtonExt, GtkWindowExt, OrientableExt, ToggleButtonExt, WidgetExt};
 use relm4::{
     Component, ComponentController, ComponentParts, ComponentSender, Controller, SimpleComponent,
 };
@@ -9,29 +8,33 @@ use relm4::{adw, gtk};
 
 use collomatique_state_colloscopes::colloscope_params::Parameters;
 use collomatique_state_colloscopes::colloscopes::Colloscope;
+use collomatique_state_colloscopes::display_config::DisplayConfig;
 use collomatique_state_colloscopes::{GroupListId, StudentId};
 
-use super::{group_list_dialog, group_lists_display};
+mod overview_canvas;
+mod overview_display;
+mod overview_layout;
+mod overview_model;
+mod student_group_popover;
 
 pub struct Dialog {
     hidden: bool,
     move_front: bool,
+    freeze_headers: bool,
     params: Parameters,
     colloscope: Colloscope,
-    group_list_entries: FactoryVecDeque<group_lists_display::Entry>,
-    group_list_dialog: Controller<group_list_dialog::Dialog>,
-    edited_group_list: Option<GroupListId>,
+    display_config: DisplayConfig,
+    overview_display: Controller<overview_display::Display>,
 }
 
 #[derive(Debug)]
 pub enum DialogInput {
     Show,
     Close,
-    Update(Parameters, Colloscope),
-    EditGroupList(GroupListId),
-    GroupListAccepted(BTreeMap<StudentId, u32>),
+    Update(Parameters, Colloscope, DisplayConfig),
+    ToggleFreezeHeaders(bool),
+    UpdateGroupList(GroupListId, BTreeMap<StudentId, u32>),
     EraseGroupListsClicked,
-    PresentSelf,
 }
 
 #[derive(Debug)]
@@ -52,36 +55,16 @@ impl Dialog {
             .any(|(_id, group_list)| !group_list.is_prefilled())
     }
 
+    fn has_students(&self) -> bool {
+        !self.params.students.student_map.is_empty()
+    }
+
     fn erase_tooltip(&self) -> &'static str {
         if self.colloscope.are_group_lists_empty() {
             "Aucune répartition de groupes à effacer"
         } else {
             "Effacer les listes de groupes"
         }
-    }
-
-    fn update_group_list_entries(&mut self) {
-        let mut group_lists_vec: Vec<_> = self
-            .params
-            .group_lists
-            .group_list_map
-            .iter()
-            .filter(|(_id, group_list)| !group_list.is_prefilled())
-            .map(|(id, group_list)| group_lists_display::EntryData {
-                id,
-                group_list: group_list.clone(),
-                groups_for_students: self.colloscope.group_list(id).cloned().unwrap_or_default(),
-                total_student_count: self.params.students.student_map.len(),
-            })
-            .collect();
-
-        group_lists_vec.sort_by_key(|data| (data.group_list.params().name.clone(), data.id));
-
-        crate::tools::factories::update_vec_deque(
-            &mut self.group_list_entries,
-            group_lists_vec.into_iter(),
-            group_lists_display::EntryInput::UpdateData,
-        );
     }
 }
 
@@ -98,8 +81,8 @@ impl SimpleComponent for Dialog {
             #[watch]
             set_visible: !model.hidden,
             set_title: Some("Groupes à répartir"),
-            set_default_size: (460, 420),
-            set_size_request: (360, 260),
+            set_default_size: (740, 560),
+            set_size_request: (420, 320),
             connect_close_request[sender] => move |_| {
                 sender.input(DialogInput::Close);
                 gtk::glib::Propagation::Stop
@@ -124,6 +107,29 @@ impl SimpleComponent for Dialog {
                         set_tooltip_text: Some(model.erase_tooltip()),
                         connect_clicked => DialogInput::EraseGroupListsClicked,
                     },
+                    pack_start = &gtk::ToggleButton {
+                        set_active: true,
+                        add_css_class: "flat",
+                        add_css_class: "circular",
+                        set_valign: gtk::Align::Center,
+                        #[watch]
+                        set_visible: model.has_auto_group_lists() && model.has_students(),
+                        #[watch]
+                        set_icon_name: if model.freeze_headers {
+                            "changes-prevent-symbolic"
+                        } else {
+                            "changes-allow-symbolic"
+                        },
+                        #[watch]
+                        set_tooltip_text: Some(if model.freeze_headers {
+                            "Volets figés : cliquer pour déverrouiller les en-têtes et les colonnes de gauche"
+                        } else {
+                            "Volets libres : cliquer pour figer les en-têtes et les colonnes de gauche"
+                        }),
+                        connect_toggled[sender] => move |btn| {
+                            sender.input(DialogInput::ToggleFreezeHeaders(btn.is_active()));
+                        },
+                    },
                     pack_end = &gtk::Button {
                         set_label: "Fermer",
                         add_css_class: "suggested-action",
@@ -131,24 +137,19 @@ impl SimpleComponent for Dialog {
                     },
                 },
                 #[wrap(Some)]
-                set_content = &gtk::ScrolledWindow {
+                set_content = &gtk::Box {
+                    set_orientation: gtk::Orientation::Vertical,
                     set_hexpand: true,
                     set_vexpand: true,
-                    set_policy: (gtk::PolicyType::Never, gtk::PolicyType::Automatic),
-                    gtk::Box {
+                    set_margin_top: 12,
+                    set_margin_bottom: 12,
+                    set_margin_start: 12,
+                    set_margin_end: 12,
+
+                    #[local_ref]
+                    overview_display_box -> gtk::Box {
                         set_hexpand: true,
-                        set_orientation: gtk::Orientation::Vertical,
-                        set_valign: gtk::Align::Start,
-                        set_margin_top: 16,
-                        set_margin_bottom: 20,
-                        set_margin_start: 16,
-                        set_margin_end: 16,
-                        #[local_ref]
-                        list_box -> gtk::ListBox {
-                            set_hexpand: true,
-                            add_css_class: "boxed-list",
-                            set_selection_mode: gtk::SelectionMode::None,
-                        },
+                        set_vexpand: true,
                     },
                 },
             }
@@ -160,35 +161,26 @@ impl SimpleComponent for Dialog {
         root: Self::Root,
         sender: ComponentSender<Self>,
     ) -> ComponentParts<Self> {
-        let group_list_entries = FactoryVecDeque::builder()
-            .launch(gtk::ListBox::default())
-            .forward(sender.input_sender(), |msg| match msg {
-                group_lists_display::EntryOutput::EditGroupList(id) => {
-                    DialogInput::EditGroupList(id)
-                }
-            });
-
-        let group_list_dialog = group_list_dialog::Dialog::builder()
-            .transient_for(&root)
-            .launch(())
-            .forward(sender.input_sender(), |msg| match msg {
-                group_list_dialog::DialogOutput::Accepted(collo_group_list) => {
-                    DialogInput::GroupListAccepted(collo_group_list)
-                }
-                group_list_dialog::DialogOutput::PresentParent => DialogInput::PresentSelf,
-            });
+        let overview_display =
+            overview_display::Display::builder()
+                .launch(())
+                .forward(sender.input_sender(), |msg| match msg {
+                    overview_display::DisplayOutput::UpdateGroupList(id, groups) => {
+                        DialogInput::UpdateGroupList(id, groups)
+                    }
+                });
 
         let model = Dialog {
             hidden: true,
             move_front: false,
+            freeze_headers: true,
             params: Parameters::default(),
             colloscope: Colloscope::default(),
-            group_list_entries,
-            group_list_dialog,
-            edited_group_list: None,
+            display_config: DisplayConfig::default(),
+            overview_display,
         };
 
-        let list_box = model.group_list_entries.widget();
+        let overview_display_box = model.overview_display.widget();
         let widgets = view_output!();
 
         ComponentParts { model, widgets }
@@ -205,46 +197,43 @@ impl SimpleComponent for Dialog {
             }
             DialogInput::Close => {
                 if !self.hidden {
+                    self.overview_display
+                        .sender()
+                        .send(overview_display::DisplayInput::DismissPopover)
+                        .unwrap();
                     self.hidden = true;
                     sender.output(DialogOutput::PresentParent).unwrap();
                 }
             }
-            DialogInput::Update(params, colloscope) => {
+            DialogInput::Update(params, colloscope, display_config) => {
                 self.params = params;
                 self.colloscope = colloscope;
-                self.update_group_list_entries();
+                self.display_config = display_config;
+                self.overview_display
+                    .sender()
+                    .send(overview_display::DisplayInput::Update(
+                        self.params.clone(),
+                        self.colloscope.clone(),
+                        self.display_config.clone(),
+                    ))
+                    .unwrap();
                 if !self.has_auto_group_lists() && !self.hidden {
+                    self.overview_display
+                        .sender()
+                        .send(overview_display::DisplayInput::DismissPopover)
+                        .unwrap();
                     self.hidden = true;
                     sender.output(DialogOutput::PresentParent).unwrap();
                 }
             }
-            DialogInput::EditGroupList(group_list_id) => {
-                let Some(group_list) = self
-                    .params
-                    .group_lists
-                    .group_list_map
-                    .get(&group_list_id)
-                    .cloned()
-                else {
-                    return;
-                };
-                self.edited_group_list = Some(group_list_id);
-                self.group_list_dialog
+            DialogInput::ToggleFreezeHeaders(frozen) => {
+                self.freeze_headers = frozen;
+                self.overview_display
                     .sender()
-                    .send(group_list_dialog::DialogInput::Show(
-                        self.params.students.clone(),
-                        group_list,
-                        self.colloscope
-                            .group_list(group_list_id)
-                            .cloned()
-                            .unwrap_or_default(),
-                    ))
+                    .send(overview_display::DisplayInput::SetFrozen(frozen))
                     .unwrap();
             }
-            DialogInput::GroupListAccepted(groups_for_students) => {
-                let Some(group_list_id) = self.edited_group_list.take() else {
-                    return;
-                };
+            DialogInput::UpdateGroupList(group_list_id, groups_for_students) => {
                 sender
                     .output(DialogOutput::UpdateGroupList(
                         group_list_id,
@@ -253,12 +242,11 @@ impl SimpleComponent for Dialog {
                     .unwrap();
             }
             DialogInput::EraseGroupListsClicked => {
+                self.overview_display
+                    .sender()
+                    .send(overview_display::DisplayInput::DismissPopover)
+                    .unwrap();
                 sender.output(DialogOutput::EraseGroupLists).unwrap();
-            }
-            DialogInput::PresentSelf => {
-                if !self.hidden {
-                    self.move_front = true;
-                }
             }
         }
     }
