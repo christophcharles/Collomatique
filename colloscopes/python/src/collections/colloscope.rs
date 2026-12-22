@@ -27,8 +27,9 @@
 //! — a group list, a slot or a subject changing is what trims the colloscope —
 //! and those repairs come back on *their* families' results.
 //!
-//! Both writes measure what they are given against the document, and each
-//! refusal reaches a script as `ColloscopeError`. A cell must name a
+//! The single-row writes measure what they are given against the document (and
+//! `erase_group_list` refuses a prefilled list the same way), and each refusal
+//! reaches a script as `ColloscopeError`. A cell must name a
 //! coordinate a colle can really sit on — the slot's subject must run on the
 //! week's period, and the week must be active for the slot — and its group
 //! numbers must fit the list that coordinate uses. A placement row belongs to

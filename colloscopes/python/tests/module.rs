@@ -8823,7 +8823,7 @@ fn group_lists_are_added_rewritten_associated_and_removed() {
         .find(|period| **period != cell_period)
         .expect("the example has more than one period");
 
-    // The french labels the eight operations carry, so that the script's undo
+    // The french labels these operations carry, so that the script's undo
     // assertions pin the operations' own names and not merely some strings.
     // Only the variant — and, for the association, whether it names a list — is
     // read, so the payloads below are the nearest ones to hand.

@@ -1,6 +1,7 @@
 use super::per_list_model::{DropTarget, PerListModel};
 
 pub(crate) const HEADER_HEIGHT: f64 = 36.0;
+pub(crate) const HEADER_TOP_STRIPE_H: f64 = 3.0;
 pub(crate) const STUDENT_ROW_HEIGHT: f64 = 30.0;
 pub(crate) const MIN_GROUP_BLOCK_HEIGHT: f64 = 40.0;
 pub(crate) const VESSEL_ROW_HEIGHT: f64 = 30.0;
@@ -20,9 +21,9 @@ pub(crate) const RESIZE_HANDLE_HALF_W: f64 = 5.0;
 pub(crate) const MIN_VESSEL_W: f64 = 160.0;
 pub(crate) const MAX_VESSEL_W: f64 = 280.0;
 pub(crate) const DEFAULT_VESSEL_RATIO: f64 = 0.34;
-pub(crate) const VESSEL_CLEAR_BTN_SIZE: f64 = 22.0;
-pub(crate) const VESSEL_CLEAR_BTN_RIGHT_INSET: f64 = 7.0;
-pub(crate) const VESSEL_CLEAR_BTN_GAP: f64 = 4.0;
+pub(crate) const GROUPS_CLEAR_BTN_SIZE: f64 = 20.0;
+pub(crate) const GROUPS_CLEAR_BTN_RIGHT_INSET: f64 = 6.0;
+pub(crate) const GROUPS_CLEAR_BTN_GAP: f64 = 4.0;
 
 #[derive(Debug, Clone, Copy, Default, PartialEq)]
 pub(crate) struct Rect {
@@ -94,8 +95,8 @@ pub(crate) enum HitTarget {
     VesselBody,
     /// Hovered over the excluded-students footer inside the vessel.
     VesselExcludedFooter,
-    /// Clear button on the right side of the "Sans groupe" vessel header.
-    VesselClearButton,
+    /// Clear button on the right side of the "Groupes" column header.
+    GroupsClearButton,
     /// Header of the groups table or vessel.
     Header,
 }
@@ -431,6 +432,13 @@ impl PerListLayout {
                 wy + groups_scroll_y < self.groups_header_h
             };
             if in_top {
+                let header_y = if freeze_top { wy } else { wy + groups_scroll_y };
+                if self
+                    .groups_clear_button_rect()
+                    .is_some_and(|r| r.contains(wx, header_y))
+                {
+                    return HitTarget::GroupsClearButton;
+                }
                 return HitTarget::Header;
             }
             let content_y = wy + groups_scroll_y;
@@ -458,12 +466,6 @@ impl PerListLayout {
         // Right pane: floating vessel
         if self.vessel_card.contains(wx, wy) {
             if wy < self.vessel_header_h {
-                if self
-                    .vessel_clear_button_rect()
-                    .is_some_and(|r| r.contains(wx, wy))
-                {
-                    return HitTarget::VesselClearButton;
-                }
                 return HitTarget::Header;
             }
             if self.vessel_footer_h > 0.0 && wy >= self.viewport_h - self.vessel_footer_h {
@@ -593,21 +595,23 @@ impl PerListLayout {
         })
     }
 
-    /// Bounding rect of the clear button on the right side of the "Sans groupe" vessel header.
-    pub fn vessel_clear_button_rect(&self) -> Option<Rect> {
-        let min_needed = VESSEL_CLEAR_BTN_SIZE + VESSEL_CLEAR_BTN_RIGHT_INSET * 2.0;
-        if self.vessel_card.width < min_needed || self.vessel_header_h < VESSEL_CLEAR_BTN_SIZE {
+    /// Bounding rect of the clear button on the right side of the "Groupes" column header,
+    /// in groups-card content coordinates (y = 0 at top of the header).
+    ///
+    /// Inset past `RESIZE_HANDLE_HALF_W` (`5.0`) so it never overlaps the `GroupCol` resize handle.
+    pub fn groups_clear_button_rect(&self) -> Option<Rect> {
+        let min_w = GROUPS_CLEAR_BTN_SIZE + GROUPS_CLEAR_BTN_RIGHT_INSET * 2.0;
+        let avail_h = self.groups_header_h - HEADER_TOP_STRIPE_H;
+        if self.group_col_w < min_w || avail_h < GROUPS_CLEAR_BTN_SIZE {
             return None;
         }
-        let x = self.vessel_card.x + self.vessel_card.width
-            - VESSEL_CLEAR_BTN_RIGHT_INSET
-            - VESSEL_CLEAR_BTN_SIZE;
-        let y = self.vessel_card.y + (self.vessel_header_h - VESSEL_CLEAR_BTN_SIZE) / 2.0;
+        let x = self.group_col_w - GROUPS_CLEAR_BTN_RIGHT_INSET - GROUPS_CLEAR_BTN_SIZE;
+        let y = HEADER_TOP_STRIPE_H + (avail_h - GROUPS_CLEAR_BTN_SIZE) / 2.0;
         Some(Rect {
             x,
             y,
-            width: VESSEL_CLEAR_BTN_SIZE,
-            height: VESSEL_CLEAR_BTN_SIZE,
+            width: GROUPS_CLEAR_BTN_SIZE,
+            height: GROUPS_CLEAR_BTN_SIZE,
         })
     }
 
@@ -743,7 +747,7 @@ mod tests {
     }
 
     #[test]
-    fn vessel_clear_button_hit_test_and_non_overlap_with_resize_handle() {
+    fn groups_clear_button_hit_test_and_non_overlap_with_resize_handle() {
         let model = sample_model();
         let layout = PerListLayout::compute(
             &model,
@@ -754,28 +758,75 @@ mod tests {
         );
 
         let btn = layout
-            .vessel_clear_button_rect()
-            .expect("vessel clear button rect should exist");
+            .groups_clear_button_rect()
+            .expect("groups clear button rect should exist");
 
-        // Positioned inside the vessel header, inset from the right edge, away from the pane split.
-        assert!(btn.y >= layout.vessel_card.y);
-        assert!(btn.y + btn.height <= layout.vessel_header_h);
-        assert!(btn.x > layout.vessel_card.x + 2.0);
-        assert!(btn.x + btn.width <= layout.vessel_card.x + layout.vessel_card.width);
+        // Positioned inside the Groupes header cell below the top stripe, clear of the GroupCol resize handle.
+        assert!(btn.y >= HEADER_TOP_STRIPE_H);
+        assert!(btn.y + btn.height <= layout.groups_header_h);
+        assert!(btn.x >= 0.0);
+        assert!(btn.x + btn.width <= layout.group_col_w - RESIZE_HANDLE_HALF_W);
 
         let bx = btn.x + btn.width / 2.0;
         let by = btn.y + btn.height / 2.0;
         assert_eq!(
             layout.hit_test(bx, by, 0.0, 0.0, true, &model),
-            HitTarget::VesselClearButton
+            HitTarget::GroupsClearButton
         );
         assert_eq!(layout.hit_test_resize_handle(bx, by, 0.0, true), None);
         assert_eq!(layout.hit_test_scrollbar(bx, by, true), None);
 
-        // Left side of vessel header still resolves to Header.
+        // Unfrozen and scrolled vertically: button shifts up with the header.
+        let scroll_y = 6.0;
         assert_eq!(
-            layout.hit_test(layout.vessel_card.x + 12.0, by, 0.0, 0.0, true, &model),
+            layout.hit_test(bx, by - scroll_y, scroll_y, 0.0, false, &model),
+            HitTarget::GroupsClearButton
+        );
+        assert_eq!(
+            layout.hit_test(bx, by, 40.0, 0.0, false, &model),
+            HitTarget::GroupCell { group_idx: 0 }
+        );
+
+        // Left side of Groupes header and vessel header resolve to Header.
+        assert_eq!(
+            layout.hit_test(10.0, by, 0.0, 0.0, true, &model),
             HitTarget::Header
+        );
+        assert_eq!(
+            layout.hit_test(
+                layout.vessel_card.x + layout.vessel_card.width - 14.0,
+                by,
+                0.0,
+                0.0,
+                true,
+                &model
+            ),
+            HitTarget::Header
+        );
+
+        // Even at minimum user-resized column width, button stays disjoint from the resize handle.
+        let narrow = PerListLayout::compute(
+            &model,
+            &PerListWidthHints::default(),
+            &PerListWidthOverrides {
+                group_col_w: Some(USER_MIN_COL_W),
+                ..Default::default()
+            },
+            700.0,
+            400.0,
+        );
+        let narrow_btn = narrow
+            .groups_clear_button_rect()
+            .expect("narrow groups clear button should still exist");
+        assert!(narrow_btn.x + narrow_btn.width <= narrow.group_col_w - RESIZE_HANDLE_HALF_W);
+        assert_eq!(
+            narrow.hit_test_resize_handle(
+                narrow_btn.x + narrow_btn.width - 0.5,
+                narrow_btn.y + narrow_btn.height / 2.0,
+                0.0,
+                true
+            ),
+            None
         );
     }
 }

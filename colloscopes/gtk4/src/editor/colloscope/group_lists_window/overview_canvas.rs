@@ -46,6 +46,7 @@ mod imp {
         pub(super) hovered_resize: Cell<Option<ResizeHandle>>,
         pub(super) active_resize: Cell<Option<(ResizeHandle, f64)>>,
         pub(super) suppress_click: Cell<bool>,
+        pub(super) pressed_clear_col: Cell<Option<usize>>,
         pub(super) open_cell: Cell<Option<(usize, usize)>>,
         pub(super) hadj: gtk::Adjustment,
         pub(super) vadj: gtk::Adjustment,
@@ -71,6 +72,7 @@ mod imp {
                 hovered_resize: Cell::new(None),
                 active_resize: Cell::new(None),
                 suppress_click: Cell::new(false),
+                pressed_clear_col: Cell::new(None),
                 open_cell: Cell::new(None),
                 hadj: gtk::Adjustment::new(0.0, 0.0, 0.0, 48.0, 200.0, 0.0),
                 vadj: gtk::Adjustment::new(0.0, 0.0, 0.0, 32.0, 160.0, 0.0),
@@ -341,6 +343,7 @@ impl GroupsOverviewCanvas {
         if imp.active_resize.get().is_none() {
             imp.hovered.set(HitTarget::None);
             imp.hovered_resize.set(None);
+            imp.pressed_clear_col.set(None);
             self.set_cursor_from_name(None);
         }
 
@@ -352,6 +355,7 @@ impl GroupsOverviewCanvas {
         if imp.frozen.get() != frozen {
             imp.frozen.set(frozen);
             imp.hovered.set(HitTarget::None);
+            imp.pressed_clear_col.set(None);
             if imp.active_resize.get().is_none() {
                 imp.hovered_resize.set(None);
                 self.set_cursor_from_name(None);
@@ -646,6 +650,7 @@ impl GroupsOverviewCanvas {
         );
         if let Some(handle) = handle {
             imp.suppress_click.set(true);
+            imp.pressed_clear_col.set(None);
             if n_press == 2 {
                 imp.active_resize.set(None);
                 imp.hovered_resize.set(None);
@@ -670,18 +675,32 @@ impl GroupsOverviewCanvas {
             }
         } else {
             imp.suppress_click.set(false);
+            let target = imp.layout.borrow().hit_test(
+                x,
+                y,
+                imp.scroll_x.get(),
+                imp.scroll_y.get(),
+                imp.viewport_w.get(),
+                imp.viewport_h.get(),
+                imp.frozen.get(),
+            );
+            imp.pressed_clear_col.set(match target {
+                HitTarget::ColClearButton { col } => Some(col),
+                _ => None,
+            });
         }
     }
 
     fn handle_click_released(&self, x: f64, y: f64) {
         let imp = self.imp();
+        let pressed_clear_col = imp.pressed_clear_col.take();
         if imp.suppress_click.replace(false) || imp.active_resize.get().is_some() {
             return;
         }
-        self.handle_click(x, y);
+        self.handle_click(x, y, pressed_clear_col);
     }
 
-    fn handle_click(&self, x: f64, y: f64) {
+    fn handle_click(&self, x: f64, y: f64, pressed_clear_col: Option<usize>) {
         let imp = self.imp();
         let vw = imp.viewport_w.get();
         let vh = imp.viewport_h.get();
@@ -715,6 +734,9 @@ impl GroupsOverviewCanvas {
                 }
             }
             HitTarget::ColClearButton { col } => {
+                if pressed_clear_col != Some(col) {
+                    return;
+                }
                 let group_list_id = {
                     let model = imp.model.borrow();
                     model

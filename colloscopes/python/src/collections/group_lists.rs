@@ -38,9 +38,9 @@
 //! ([crate::handles::argument]), and a filling naming a student the document
 //! does not hold is the value boundary's.
 //!
-//! The family's eighth op, `add_generated`, is the landing door of group-list
-//! generation: `doc.generate_group_lists` builds the lists and writes nothing,
-//! and this door lands what it built as one undo slot.
+//! The family's bulk landing op, `add_generated`, is the landing door of
+//! group-list generation: `doc.generate_group_lists` builds the lists and writes
+//! nothing, and this door lands what it built as one undo slot.
 
 use pyo3::exceptions::PyIndexError;
 use pyo3::prelude::*;
