@@ -15,7 +15,7 @@ fn build_for_group(
     min_students: u32,
     max_students: u32,
 ) -> MyBundle {
-    let students = students_for_group_list(env, gl);
+    let students = students_for_group_list(env, group_list, gl);
 
     let count: IntLinExpr<V> = students
         .iter()

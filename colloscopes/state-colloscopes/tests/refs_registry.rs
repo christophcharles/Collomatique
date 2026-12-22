@@ -19,7 +19,7 @@ use collomatique_state_colloscopes::{
     TextOrientation, WeekOp, WeekPatternOp, WeekPatternRefSite, WeekRefSite,
     balancing::BalancingOptions,
     display_config::Color,
-    group_lists::{GroupList, GroupListFilling, GroupListParameters, PrefilledGroup},
+    group_lists::{GroupList, GroupListParameters},
     ids::{
         GroupListId, IncompatId, PeriodId, SlotId, StudentId, SubjectId, TeacherId, WeekId,
         WeekPatternId,
@@ -302,50 +302,26 @@ fn walk_covers_every_site_in_order() {
         "add slot pairing"
     );
 
-    // Prefilled group list referencing st2.
+    // Legacy-prefilled group list (unreferenced: placements live in colloscope).
     let gl_pre = apply_new!(
-        Op::GroupList(GroupListOp::Add(
-            GroupList::new(one_group_params("Prefilled"), GroupListFilling::default()).unwrap(),
-        )),
+        Op::GroupList(GroupListOp::Add(GroupList {
+            params: one_group_params("Prefilled"),
+            legacy_prefilled: true,
+            legacy_excluded_students: BTreeSet::new(),
+        })),
         NewId::GroupListId,
         "add prefilled group list"
-    );
-    apply_none!(
-        Op::GroupList(GroupListOp::Update(
-            gl_pre,
-            GroupList::new(
-                one_group_params("Prefilled"),
-                GroupListFilling::Prefilled {
-                    groups: vec![PrefilledGroup {
-                        students: BTreeSet::from([st2]),
-                    }],
-                },
-            )
-            .unwrap(),
-        )),
-        "prefill group list"
     );
 
     // Automatic group list excluding st1.
     let gl_auto = apply_new!(
-        Op::GroupList(GroupListOp::Add(
-            GroupList::new(one_group_params("Automatic"), GroupListFilling::default()).unwrap(),
-        )),
+        Op::GroupList(GroupListOp::Add(GroupList {
+            params: one_group_params("Automatic"),
+            legacy_prefilled: false,
+            legacy_excluded_students: BTreeSet::from([st1]),
+        })),
         NewId::GroupListId,
         "add automatic group list"
-    );
-    apply_none!(
-        Op::GroupList(GroupListOp::Update(
-            gl_auto,
-            GroupList::new(
-                one_group_params("Automatic"),
-                GroupListFilling::Automatic {
-                    excluded_students: BTreeSet::from([st1]),
-                },
-            )
-            .unwrap(),
-        )),
-        "set automatic exclusion"
     );
 
     // Per-student settings entry for st2.
@@ -536,7 +512,6 @@ fn walk_covers_every_site_in_order() {
         c.student,
         vec![
             // families
-            (st2, StudentRefSite::GroupListPrefilledStudent(gl_pre)),
             (st1, StudentRefSite::GroupListExcludedStudent(gl_auto)),
             (st2, StudentRefSite::SettingsStudentKey),
             // assignments mirror
@@ -658,7 +633,6 @@ fn walk_covers_every_site_in_order() {
     assert_eq!(
         inner.references_to_student(st2),
         vec![
-            StudentRefSite::GroupListPrefilledStudent(gl_pre),
             StudentRefSite::SettingsStudentKey,
             StudentRefSite::AssignmentsStudent {
                 period: p0,
@@ -696,8 +670,7 @@ fn walk_covers_every_site_in_order() {
         inner.references_to_group_list(gl_auto),
         vec![assoc_group_list_site, collo_gl_site],
     );
-    // The prefilled group list is never *referenced* (its students show up as
-    // `GroupListPrefilledStudent` student refs, not group-list refs).
+    // The unassociated, unplaced group list is never referenced.
     assert_eq!(inner.references_to_group_list(gl_pre), vec![]);
 
     assert_eq!(

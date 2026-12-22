@@ -637,14 +637,6 @@ single_site! {
 }
 
 single_site! {
-    /// A student inside a prefilled group
-    ///
-    /// One site per student per group: a student in two groups of the same
-    /// list yields the same-shaped site twice.
-    GroupListPrefilledStudent, one group_list: GroupList;
-}
-
-single_site! {
     /// A student an automatic list's exclusion set names
     GroupListExcludedStudent, one group_list: GroupList;
 }
@@ -901,14 +893,6 @@ pub(crate) fn student_sites(
     sites
         .iter()
         .map(|site| match site {
-            StudentRefSite::GroupListPrefilledStudent(group_list) => build(
-                py,
-                GroupListPrefilledStudent {
-                    doc: doc(),
-                    group_list: *group_list,
-                }
-                .init(),
-            ),
             StudentRefSite::GroupListExcludedStudent(group_list) => build(
                 py,
                 GroupListExcludedStudent {
@@ -1205,7 +1189,6 @@ pub fn register(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_class::<WeekColorOverride>()?;
     m.add_class::<SlotOrientationOverride>()?;
     m.add_class::<WeekPatternExcludedWeek>()?;
-    m.add_class::<GroupListPrefilledStudent>()?;
     m.add_class::<GroupListExcludedStudent>()?;
     m.add_class::<ColloscopeInterrogation>()?;
     m.add_class::<ColloscopeGroupListRow>()?;

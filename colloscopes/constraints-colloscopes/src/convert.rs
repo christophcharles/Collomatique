@@ -26,12 +26,21 @@ pub fn build_config(
 ) -> Result<ConfigData<Var>, ConvertError> {
     let mut config_data = ConfigData::new();
 
-    // The colloscope only ever holds non-prefilled group lists (validated), so
-    // the historical prefilled skip is dead here.
+    // Transitional (Step 1): `legacy_prefilled` lists are fixed in `VarEnv`
+    // rather than represented as free `StudentInGroup` variables, though their
+    // placement group numbers are still checked for compatibility.
     for (group_list_id, placements) in colloscope.group_lists_iter() {
+        let group_list = env
+            .group_lists
+            .group_list_map
+            .get(&group_list_id)
+            .ok_or(ConvertError::ColloscopeNotCompatibleWithParams)?;
         for (student_id, group) in placements {
             let group = GroupNum::new(env, group_list_id, *group as usize)
                 .ok_or(ConvertError::ColloscopeNotCompatibleWithParams)?;
+            if group_list.is_prefilled() {
+                continue;
+            }
             config_data = config_data.set(
                 Var::StudentInGroup {
                     student: *student_id,
@@ -86,11 +95,7 @@ pub fn build_complete_config(
             continue;
         }
         for student_id in env.students.student_map.keys() {
-            if group_list
-                .filling()
-                .excluded_students()
-                .contains(&student_id)
-            {
+            if group_list.excluded_students().contains(&student_id) {
                 continue;
             }
             for group in GroupNum::enumerate(env, group_list_id) {

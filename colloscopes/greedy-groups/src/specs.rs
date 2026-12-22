@@ -2,7 +2,7 @@
 //! user's request to the deduplicated list specs the model is built from.
 
 use collomatique_state_colloscopes::colloscope_params::Parameters;
-use collomatique_state_colloscopes::group_lists::GroupListFilling;
+use collomatique_state_colloscopes::colloscopes::Colloscope;
 use collomatique_state_colloscopes::{
     GroupListId, NonEmptyRangeInclusive, PeriodId, StudentId, SubjectId,
 };
@@ -192,6 +192,7 @@ pub enum GenerationPlanError {
 /// lists whose groupings already put mass on the objective.
 pub fn build_generation_plan(
     params: &Parameters,
+    colloscope: &Colloscope,
     request: &GenerationRequest,
 ) -> Result<GenerationPlan, GenerationPlanError> {
     for list_id in &request.kept_lists {
@@ -258,16 +259,22 @@ pub fn build_generation_plan(
             .group_list_map
             .get(list_id)
             .expect("kept lists were validated above");
-        let GroupListFilling::Prefilled { groups } = list.filling() else {
-            unreachable!("kept lists were validated to be prefilled above");
-        };
+        let group_count = list.params().group_names.len();
+        let mut groups = vec![BTreeSet::new(); group_count];
+        if let Some(placements) = colloscope.group_list(*list_id) {
+            for (&student_id, &group_num) in placements {
+                if let Some(bucket) = groups.get_mut(group_num as usize) {
+                    bucket.insert(student_id);
+                }
+            }
+        }
         // Recorded faithfully, zero uses included: dropping the inert ones
         // is the generators' business, not the plan builder's. The list's own
         // size range is not recorded at all — the mass of a kept meeting comes
         // from the *actual* group sizes, since a user-made list may be
         // unbalanced.
         kept_lists.push(KeptList {
-            groups: groups.iter().map(|group| group.students.clone()).collect(),
+            groups,
             use_count: use_counts.get(list_id).copied().unwrap_or(0),
         });
     }
@@ -282,9 +289,7 @@ pub fn build_generation_plan(
 #[cfg(test)]
 pub(crate) mod tests {
     use super::*;
-    use collomatique_state_colloscopes::group_lists::{
-        GroupList, GroupListParameters, PrefilledGroup,
-    };
+    use collomatique_state_colloscopes::group_lists::{GroupList, GroupListParameters};
     use collomatique_state_colloscopes::ids::Id;
     use collomatique_state_colloscopes::{
         Subject, SubjectInterrogationParameters, SubjectParameters,
@@ -383,7 +388,7 @@ pub(crate) mod tests {
 
     /// A prefilled list with the given groups, unnamed, at the range of
     /// subjects 1 and 2 — so its pins land in the class those subjects build.
-    pub(crate) fn prefilled_list(groups: &[&[u64]]) -> GroupList {
+    pub(crate) fn prefilled_list(groups: &[&[u64]]) -> (GroupList, BTreeMap<StudentId, u32>) {
         prefilled_list_with_range(groups, range(2, 3))
     }
 
@@ -430,22 +435,23 @@ pub(crate) mod tests {
     pub(crate) fn prefilled_list_with_range(
         groups: &[&[u64]],
         students_per_group: NonEmptyRangeInclusive<NonZeroU32>,
-    ) -> GroupList {
-        let groups: Vec<PrefilledGroup> = groups
-            .iter()
-            .map(|students| PrefilledGroup {
-                students: set(students),
-            })
-            .collect();
-        GroupList::new(
-            GroupListParameters {
+    ) -> (GroupList, BTreeMap<StudentId, u32>) {
+        let mut placements = BTreeMap::new();
+        for (group_idx, students) in groups.iter().enumerate() {
+            for &s in *students {
+                placements.insert(student(s), group_idx as u32);
+            }
+        }
+        let gl = GroupList {
+            params: GroupListParameters {
                 name: "Kept".to_string(),
                 students_per_group,
                 group_names: vec![None; groups.len()],
             },
-            GroupListFilling::Prefilled { groups },
-        )
-        .expect("consistent prefilled list")
+            legacy_prefilled: true,
+            legacy_excluded_students: BTreeSet::new(),
+        };
+        (gl, placements)
     }
 
     #[test]
@@ -491,10 +497,11 @@ pub(crate) mod tests {
     #[test]
     fn unsatisfiable_sizes_error() {
         let params = base_params();
+        let colloscope = Colloscope::default();
         // Subject 5 wants groups of 5 to 6 students out of the four
         // registered ones.
         assert_eq!(
-            build_generation_plan(&params, &request(&[(1, 5)], &[])),
+            build_generation_plan(&params, &colloscope, &request(&[(1, 5)], &[])),
             Err(GenerationPlanError::InvalidSpec(
                 period_id(1),
                 subject_id(5),
@@ -510,7 +517,8 @@ pub(crate) mod tests {
     #[test]
     fn identical_pairs_dedup_into_one_spec() {
         let params = base_params();
-        let plan = build_generation_plan(&params, &request(&[(1, 1), (1, 2)], &[]))
+        let colloscope = Colloscope::default();
+        let plan = build_generation_plan(&params, &colloscope, &request(&[(1, 1), (1, 2)], &[]))
             .expect("well-formed request");
 
         assert_eq!(plan.specs.len(), 1);
@@ -527,8 +535,9 @@ pub(crate) mod tests {
     #[test]
     fn different_ranges_stay_separate() {
         let params = base_params();
+        let colloscope = Colloscope::default();
         // Same student set, different students-per-group range.
-        let plan = build_generation_plan(&params, &request(&[(1, 1), (1, 3)], &[]))
+        let plan = build_generation_plan(&params, &colloscope, &request(&[(1, 1), (1, 3)], &[]))
             .expect("well-formed request");
 
         assert_eq!(plan.specs.len(), 2);
@@ -542,9 +551,10 @@ pub(crate) mod tests {
     #[test]
     fn missing_assignment_row_is_skipped() {
         let params = base_params();
+        let colloscope = Colloscope::default();
         // Period 2 exists but carries no assignment row at all.
-        let plan =
-            build_generation_plan(&params, &request(&[(2, 1)], &[])).expect("well-formed request");
+        let plan = build_generation_plan(&params, &colloscope, &request(&[(2, 1)], &[]))
+            .expect("well-formed request");
 
         assert!(plan.specs.is_empty());
         assert_eq!(
@@ -556,8 +566,9 @@ pub(crate) mod tests {
     #[test]
     fn unknown_period_errors() {
         let params = base_params();
+        let colloscope = Colloscope::default();
         assert_eq!(
-            build_generation_plan(&params, &request(&[(9, 1)], &[])),
+            build_generation_plan(&params, &colloscope, &request(&[(9, 1)], &[])),
             Err(GenerationPlanError::UnknownPeriod(period_id(9)))
         );
     }
@@ -565,8 +576,9 @@ pub(crate) mod tests {
     #[test]
     fn unknown_subject_errors() {
         let params = base_params();
+        let colloscope = Colloscope::default();
         assert_eq!(
-            build_generation_plan(&params, &request(&[(1, 9)], &[])),
+            build_generation_plan(&params, &colloscope, &request(&[(1, 9)], &[])),
             Err(GenerationPlanError::UnknownSubject(subject_id(9)))
         );
     }
@@ -574,8 +586,9 @@ pub(crate) mod tests {
     #[test]
     fn no_interrogations_errors() {
         let params = base_params();
+        let colloscope = Colloscope::default();
         assert_eq!(
-            build_generation_plan(&params, &request(&[(1, 4)], &[])),
+            build_generation_plan(&params, &colloscope, &request(&[(1, 4)], &[])),
             Err(GenerationPlanError::SubjectWithoutInterrogations(
                 subject_id(4)
             ))
@@ -585,8 +598,9 @@ pub(crate) mod tests {
     #[test]
     fn kept_list_validation_errors() {
         let mut params = base_params();
+        let colloscope = Colloscope::default();
         assert_eq!(
-            build_generation_plan(&params, &request(&[], &[7])),
+            build_generation_plan(&params, &colloscope, &request(&[], &[7])),
             Err(GenerationPlanError::UnknownKeptList(group_list_id(7)))
         );
 
@@ -596,7 +610,7 @@ pub(crate) mod tests {
             .group_list_map
             .insert(group_list_id(7), GroupList::default());
         assert_eq!(
-            build_generation_plan(&params, &request(&[], &[7])),
+            build_generation_plan(&params, &colloscope, &request(&[], &[7])),
             Err(GenerationPlanError::KeptListNotPrefilled(group_list_id(7)))
         );
     }
@@ -604,14 +618,19 @@ pub(crate) mod tests {
     #[test]
     fn kept_lists_carry_their_groups_and_use_counts() {
         let mut params = base_params();
+        let mut colloscope = Colloscope::default();
+        let (gl7, pl7) = prefilled_list(&[&[1, 2], &[3, 4]]);
+        let (gl8, pl8) = prefilled_list(&[&[1, 3], &[2, 4]]);
         params
             .group_lists
             .group_list_map
-            .insert(group_list_id(7), prefilled_list(&[&[1, 2], &[3, 4]]));
+            .insert(group_list_id(7), gl7);
+        colloscope.set_group_list(group_list_id(7), pl7);
         params
             .group_lists
             .group_list_map
-            .insert(group_list_id(8), prefilled_list(&[&[1, 3], &[2, 4]]));
+            .insert(group_list_id(8), gl8);
+        colloscope.set_group_list(group_list_id(8), pl8);
         // List 7 serves two pairs; list 8 is stored but associated to none.
         params
             .group_lists
@@ -622,7 +641,7 @@ pub(crate) mod tests {
             .subjects_associations
             .insert((period_id(1), subject_id(2)), group_list_id(7));
 
-        let plan = build_generation_plan(&params, &request(&[(1, 1)], &[7, 8]))
+        let plan = build_generation_plan(&params, &colloscope, &request(&[(1, 1)], &[7, 8]))
             .expect("well-formed request");
 
         // Ascending id order, actual groups, honest use counts.
@@ -644,8 +663,9 @@ pub(crate) mod tests {
     #[test]
     fn no_kept_lists_means_no_kept_list_descriptions() {
         let params = base_params();
-        let plan =
-            build_generation_plan(&params, &request(&[(1, 1)], &[])).expect("well-formed request");
+        let colloscope = Colloscope::default();
+        let plan = build_generation_plan(&params, &colloscope, &request(&[(1, 1)], &[]))
+            .expect("well-formed request");
         assert!(plan.kept_lists.is_empty());
     }
 
@@ -682,10 +702,11 @@ pub(crate) mod tests {
     #[test]
     fn default_request_leaves_out_pairs_that_already_have_a_list() {
         let mut params = base_params();
+        let (gl7, _) = prefilled_list(&[&[1, 2], &[3, 4]]);
         params
             .group_lists
             .group_list_map
-            .insert(group_list_id(7), prefilled_list(&[&[1, 2], &[3, 4]]));
+            .insert(group_list_id(7), gl7);
         params
             .group_lists
             .subjects_associations
@@ -719,10 +740,11 @@ pub(crate) mod tests {
     #[test]
     fn default_request_keeps_the_prefilled_lists_only() {
         let mut params = base_params();
+        let (gl7, _) = prefilled_list(&[&[1, 2], &[3, 4]]);
         params
             .group_lists
             .group_list_map
-            .insert(group_list_id(7), prefilled_list(&[&[1, 2], &[3, 4]]));
+            .insert(group_list_id(7), gl7);
         // An automatic list is the default filling, and is no anchor.
         params
             .group_lists

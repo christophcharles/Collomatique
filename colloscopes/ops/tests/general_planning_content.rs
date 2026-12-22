@@ -23,7 +23,7 @@ use collomatique_state_colloscopes::{
     ColloscopeOp, Data, Fix, GroupListOp, NewId, NonEmptyRangeInclusive, Op, PeriodOp, SlotOp,
     Subject, SubjectInterrogationParameters, SubjectOp, SubjectParameters, SubjectPeriodicity,
     TeacherOp, WeekOp, WeekPatternOp,
-    group_lists::{GroupList, GroupListFilling, GroupListParameters},
+    group_lists::{GroupList, GroupListParameters},
     ids::{GroupListId, PeriodId, SlotId, SubjectId, WeekId, WeekPatternId},
     slots::Slot,
     teachers::Teacher,
@@ -163,9 +163,9 @@ fn build_document() -> (AppState<Data, Desc>, Document) {
     };
 
     let Ok(Some(NewId::GroupListId(group_list_id))) = app_state.apply(
-        Op::GroupList(GroupListOp::Add(
-            GroupList::new(GroupListParameters::default(), GroupListFilling::default()).unwrap(),
-        )),
+        Op::GroupList(GroupListOp::Add(GroupList::from_params(
+            GroupListParameters::default(),
+        ))),
         desc("Add group list"),
     ) else {
         panic!("Unexpected result after adding the group list");

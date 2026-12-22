@@ -1,7 +1,7 @@
 mod result_display;
 mod spec_row;
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 
 use adw::prelude::PreferencesGroupExt;
 use gtk::prelude::{
@@ -15,14 +15,19 @@ use collomatique_greedy_groups::{
     GenerationRequest, build_generation_plan, greedy_group_lists_with_log,
 };
 use collomatique_state_colloscopes::colloscope_params::Parameters;
+use collomatique_state_colloscopes::colloscopes::Colloscope;
 use collomatique_state_colloscopes::group_lists::GroupList;
-use collomatique_state_colloscopes::{PeriodId, SubjectId};
+use collomatique_state_colloscopes::{PeriodId, StudentId, SubjectId};
 
 use crate::widgets::debug_view::{DebugView, DebugViewInput};
 
-/// One generated list: the sealed group list and the `(period, subject)` pairs it must be
+/// One generated list: the group list, its placements, and the `(period, subject)` pairs it must be
 /// associated to — the payload `GroupListsUpdateOp::AddGeneratedGroupLists` takes.
-type GeneratedList = (GroupList, BTreeSet<(PeriodId, SubjectId)>);
+type GeneratedList = (
+    GroupList,
+    BTreeMap<StudentId, u32>,
+    BTreeSet<(PeriodId, SubjectId)>,
+);
 
 /// Modal naming dialog: the second step of the generation chain, and the one that actually
 /// generates. It turns the configured request into a
@@ -78,7 +83,7 @@ impl Dialog {
 #[derive(Debug)]
 pub enum DialogInput {
     /// Open the dialog for this request, against the parameters the config dialog echoed back.
-    Show(GenerationRequest, Parameters),
+    Show(GenerationRequest, Parameters, Colloscope),
     Cancel,
     Accept,
     /// One log line, streamed from the off-thread greedy.
@@ -145,42 +150,33 @@ fn result_data(
     generated
         .iter()
         .zip(coverages)
-        .map(|((list, _covered), coverage)| {
-            let groups: Vec<result_display::GroupData> = match list.filling() {
-                collomatique_state_colloscopes::group_lists::GroupListFilling::Prefilled {
-                    groups,
-                } => groups
-                    .iter()
-                    .enumerate()
-                    .map(|(index, group)| {
-                        let mut students: Vec<String> = group
-                            .students
-                            .iter()
-                            .map(|&id| {
-                                collomatique_ui_text::rendering::render_student(
-                                    &params.students,
-                                    id,
-                                )
-                                .expect(
-                                    "the student comes from a plan built against these parameters",
-                                )
-                            })
-                            .collect();
-                        // Set order is by id, which is meaningless to the reader.
-                        students.sort();
-                        result_display::GroupData {
-                            title: format!("Groupe {}", index + 1),
-                            students: students.join(", "),
-                        }
-                    })
-                    .collect(),
-                // The generator only ever produces prefilled lists.
-                collomatique_state_colloscopes::group_lists::GroupListFilling::Automatic {
-                    ..
-                } => Vec::new(),
-            };
+        .map(|((list, placements, _covered), coverage)| {
+            let group_count = list.params().group_names.len();
+            let mut buckets: Vec<Vec<String>> = vec![Vec::new(); group_count];
+            for (&student_id, &group_idx) in placements {
+                if let Some(bucket) = buckets.get_mut(group_idx as usize) {
+                    bucket.push(
+                        collomatique_ui_text::rendering::render_student(
+                            &params.students,
+                            student_id,
+                        )
+                        .expect("the student comes from a plan built against these parameters"),
+                    );
+                }
+            }
+            let groups: Vec<result_display::GroupData> = buckets
+                .into_iter()
+                .enumerate()
+                .map(|(index, mut students)| {
+                    students.sort();
+                    result_display::GroupData {
+                        title: format!("Groupe {}", index + 1),
+                        students: students.join(", "),
+                    }
+                })
+                .collect();
 
-            let students = list.filling().iter_students().count();
+            let students = placements.len();
             let subtitle = format!(
                 "{} groupe{} · {} élève{}",
                 groups.len(),
@@ -198,18 +194,15 @@ fn result_data(
         .collect()
 }
 
-/// The generated lists with the user's names on them. Only the name changes, so the prefilled
-/// invariants — which do not mention it — still hold.
+/// The generated lists with the user's names on them.
 fn rename(generated: &[GeneratedList], names: &[String]) -> Vec<GeneratedList> {
     generated
         .iter()
         .zip(names)
-        .map(|((list, covered), name)| {
-            let (mut params, filling) = list.clone().into_parts();
-            params.name = name.clone();
-            let list =
-                GroupList::new(params, filling).expect("renaming a valid list leaves it valid");
-            (list, covered.clone())
+        .map(|((list, placements, covered), name)| {
+            let mut renamed = list.clone();
+            renamed.params.name = name.clone();
+            (renamed, placements.clone(), covered.clone())
         })
         .collect()
 }
@@ -418,7 +411,7 @@ impl Component for Dialog {
     fn update(&mut self, msg: Self::Input, sender: ComponentSender<Self>, _root: &Self::Root) {
         self.move_front = false;
         match msg {
-            DialogInput::Show(request, params) => {
+            DialogInput::Show(request, params, colloscope) => {
                 self.hidden = false;
                 self.move_front = true;
                 self.show_debug = false;
@@ -433,7 +426,7 @@ impl Component for Dialog {
                 // The config dialog only offers valid choices, and both dialogs are modal, so
                 // the document cannot have changed in between: a plan error here is a caller
                 // bug (that is exactly what `GenerationPlanError` documents).
-                let plan = build_generation_plan(&self.params, &request)
+                let plan = build_generation_plan(&self.params, &colloscope, &request)
                     .expect("the config dialog assembled the request against these parameters");
 
                 self.skipped_text = skipped_label(&self.params, &plan.skipped);

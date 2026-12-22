@@ -15,14 +15,14 @@ use crate::ids::GroupNum;
 use crate::types::StructuralConstraint;
 use crate::vars::{Var, VarEnv};
 use collomatique_ilp::int_linexpr::IntLinExpr;
-use collomatique_state_colloscopes::group_lists::GroupListFilling;
 
 pub(super) fn build(env: &VarEnv) -> MyBundle {
     let mut bundle = MyBundle::new();
     for (group_list, gl) in env.group_lists.group_list_map.iter() {
-        let GroupListFilling::Automatic { excluded_students } = gl.filling() else {
+        if gl.is_prefilled() {
             continue;
-        };
+        }
+        let excluded_students = gl.excluded_students();
         let groups: Vec<GroupNum> = GroupNum::enumerate(env, group_list).collect();
         for student in env.students.student_map.keys() {
             if excluded_students.contains(&student) {

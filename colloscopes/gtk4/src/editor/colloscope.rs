@@ -121,11 +121,34 @@ pub enum ColloscopeInput {
     PresentParent,
 }
 
+type PrefilledPlacements = std::collections::BTreeMap<
+    collomatique_state_colloscopes::GroupListId,
+    std::collections::BTreeMap<collomatique_state_colloscopes::StudentId, u32>,
+>;
+
+fn extract_prefilled_placements(
+    params: &collomatique_state_colloscopes::colloscope_params::Parameters,
+    colloscope: &collomatique_state_colloscopes::colloscopes::Colloscope,
+) -> PrefilledPlacements {
+    params
+        .group_lists
+        .group_list_map
+        .iter()
+        .filter(|(_id, gl)| gl.is_prefilled())
+        .filter_map(|(id, _gl)| {
+            colloscope
+                .group_list(id)
+                .map(|placements| (id, placements.clone()))
+        })
+        .collect()
+}
+
 #[derive(Debug)]
 pub enum ColloscopeCommandOutput {
     DebounceElapsed,
     IlpProblemComputed {
         env: collomatique_state_colloscopes::colloscope_params::Parameters,
+        prefilled_placements: PrefilledPlacements,
         result: Result<collomatique_constraints_colloscopes::ColloscopeModel, String>,
     },
     /// `None` when the reconstruction was killed because its data went stale:
@@ -155,6 +178,7 @@ pub enum ColloscopeOutput {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct IlpProblem {
     env: collomatique_state_colloscopes::colloscope_params::Parameters,
+    prefilled_placements: PrefilledPlacements,
     problem: collomatique_constraints_colloscopes::ColloscopeModel,
 }
 
@@ -215,6 +239,7 @@ impl ReprControl {
 pub enum ComputationArtifact {
     BuildFailed {
         env: collomatique_state_colloscopes::colloscope_params::Parameters,
+        prefilled_placements: PrefilledPlacements,
         message: String,
     },
     Built {
@@ -232,6 +257,17 @@ impl ComputationArtifact {
         match self {
             ComputationArtifact::BuildFailed { env, .. } => env,
             ComputationArtifact::Built { ilp_problem, .. } => &ilp_problem.env,
+        }
+    }
+
+    /// The prefilled placements this artifact was computed from.
+    fn prefilled_placements(&self) -> &PrefilledPlacements {
+        match self {
+            ComputationArtifact::BuildFailed {
+                prefilled_placements,
+                ..
+            } => prefilled_placements,
+            ComputationArtifact::Built { ilp_problem, .. } => &ilp_problem.prefilled_placements,
         }
     }
 }
@@ -387,9 +423,13 @@ impl Colloscope {
     /// canonical sparse form, so plain equality is the precise criterion.
     fn push_import_redundancy(
         instance: &SolveInstance,
+        params: &collomatique_state_colloscopes::colloscope_params::Parameters,
         colloscope: &collomatique_state_colloscopes::colloscopes::Colloscope,
     ) {
-        let redundant = instance.incumbent.as_ref() == Some(colloscope);
+        let redundant = instance.incumbent.as_ref().is_some_and(|incumbent| {
+            collomatique_ops::ColloscopeContents::automatic_from(params, incumbent)
+                == collomatique_ops::ColloscopeContents::automatic_from(params, colloscope)
+        });
         instance
             .dialog
             .sender()
@@ -868,7 +908,7 @@ impl Component for Colloscope {
                     // flag is already `false` — `Run` reset it, or the last push said so.)
                     for instance in self.solves.values() {
                         if instance.incumbent.is_some() {
-                            Self::push_import_redundancy(instance, &self.colloscope);
+                            Self::push_import_redundancy(instance, &self.params, &self.colloscope);
                         }
                     }
 
@@ -949,10 +989,18 @@ impl Component for Colloscope {
                         ))
                         .unwrap();
                 }
-                group_lists_window::GroupListEdit::Prefilled(group_list_id, group_list) => {
+                group_lists_window::GroupListEdit::Prefilled(
+                    group_list_id,
+                    group_list,
+                    placements,
+                ) => {
                     sender
                         .output(ColloscopeOutput::UpdateGroupLists(
-                            GroupListsUpdateOp::UpdateGroupList(group_list_id, group_list),
+                            GroupListsUpdateOp::UpdateGroupList(
+                                group_list_id,
+                                group_list,
+                                Some(placements),
+                            ),
                         ))
                         .unwrap();
                 }
@@ -1128,7 +1176,7 @@ impl Component for Colloscope {
                     "a solver window emits NewConfig and NewIncumbent before Closed, never after",
                 );
                 instance.incumbent = Self::decode_solver_config(&instance.env, config_data);
-                Self::push_import_redundancy(instance, &self.colloscope);
+                Self::push_import_redundancy(instance, &self.params, &self.colloscope);
             }
             ColloscopeInput::SolverInstallOutcome(id, outcome) => {
                 // The window may have closed while the editor's answer was in flight (an
@@ -1191,17 +1239,32 @@ impl Component for Colloscope {
             ColloscopeCommandOutput::DebounceElapsed => {
                 self.inflight_cmd.debouncing = false;
             }
-            ColloscopeCommandOutput::IlpProblemComputed { env, result } => {
+            ColloscopeCommandOutput::IlpProblemComputed {
+                env,
+                prefilled_placements,
+                result,
+            } => {
                 self.inflight_cmd.computation = InflightComputation::None;
                 // Keep the result only if it still matches the latest `Update`;
                 // otherwise discard it (the choke point will rebuild as needed).
-                if env == self.params {
+                if env == self.params
+                    && prefilled_placements
+                        == extract_prefilled_placements(&self.params, &self.colloscope)
+                {
                     self.computation_artifact = Some(match result {
                         Ok(problem) => ComputationArtifact::Built {
-                            ilp_problem: std::sync::Arc::new(IlpProblem { env, problem }),
+                            ilp_problem: std::sync::Arc::new(IlpProblem {
+                                env,
+                                prefilled_placements,
+                                problem,
+                            }),
                             ilp_repr: None,
                         },
-                        Err(message) => ComputationArtifact::BuildFailed { env, message },
+                        Err(message) => ComputationArtifact::BuildFailed {
+                            env,
+                            prefilled_placements,
+                            message,
+                        },
                     });
                 }
             }
@@ -1219,6 +1282,8 @@ impl Component for Colloscope {
                         ilp_repr: slot,
                     }) = &mut self.computation_artifact
                     && ilp_problem.env == self.params
+                    && ilp_problem.prefilled_placements
+                        == extract_prefilled_placements(&self.params, &self.colloscope)
                 {
                     *slot = Some(ilp_repr);
                 }
@@ -1281,6 +1346,8 @@ impl Colloscope {
         ));
 
         let params = self.params.clone();
+        let colloscope = self.colloscope.clone();
+        let prefilled_placements = extract_prefilled_placements(&params, &colloscope);
         let input_sender = sender.input_sender().clone();
 
         sender.spawn_oneshot_command(move || {
@@ -1289,12 +1356,16 @@ impl Colloscope {
             let mut log = |line: &str| {
                 input_sender.emit(ColloscopeInput::DebugLog(format!("{line}\n")));
             };
-            let result: Result<collomatique_constraints_colloscopes::ColloscopeModel, String> = Ok(
-                collomatique_constraints_colloscopes::build_model_with_log(&params, &mut log),
-            );
+            let result: Result<collomatique_constraints_colloscopes::ColloscopeModel, String> =
+                Ok(collomatique_constraints_colloscopes::build_model_with_log(
+                    &params,
+                    &colloscope,
+                    &mut log,
+                ));
 
             ColloscopeCommandOutput::IlpProblemComputed {
                 env: params,
+                prefilled_placements,
                 result,
             }
         });
@@ -1555,9 +1626,15 @@ impl Colloscope {
             Nothing,
         }
 
+        let current_prefilled = extract_prefilled_placements(&self.params, &self.colloscope);
         let next = match &self.computation_artifact {
             None => Next::BuildProblem,
-            Some(artifact) if *artifact.env() != self.params => Next::BuildProblem,
+            Some(artifact)
+                if *artifact.env() != self.params
+                    || *artifact.prefilled_placements() != current_prefilled =>
+            {
+                Next::BuildProblem
+            }
             Some(ComputationArtifact::BuildFailed { .. }) => Next::Nothing,
             Some(ComputationArtifact::Built { ilp_repr: None, .. }) => Next::BuildRepr,
             Some(ComputationArtifact::Built {

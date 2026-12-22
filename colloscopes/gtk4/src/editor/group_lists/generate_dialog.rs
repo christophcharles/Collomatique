@@ -10,6 +10,7 @@ use collomatique_greedy_groups::{
     GenerationRequest, GroupListSpec, GroupListSpecError, default_generation_request,
 };
 use collomatique_state_colloscopes::colloscope_params::Parameters;
+use collomatique_state_colloscopes::colloscopes::Colloscope;
 
 /// First step of the generation chain: *what* to generate. The solver's own settings are no
 /// longer part of it — the greedy that runs next needs none, and the optional ILP polish
@@ -20,6 +21,8 @@ pub struct Dialog {
     /// The parameters the request is assembled against, set on `Show` and echoed back on
     /// `Accepted` so the rest of the chain builds its plan from exactly these.
     params: Parameters,
+    /// The colloscope matching `params`, carrying prefilled group placements.
+    colloscope: Colloscope,
     /// One titled [`adw::PreferencesGroup`] per period, shown in the left panel.
     periods_list: FactoryVecDeque<period_group::PeriodGroup>,
     /// One switch row per existing prefilled list, shown in the right panel.
@@ -33,7 +36,7 @@ pub struct Dialog {
 
 #[derive(Debug)]
 pub enum DialogInput {
-    Show(Parameters),
+    Show(Parameters, Colloscope),
     Cancel,
     Accept,
     /// (period index, subject index within that period, new value)
@@ -53,7 +56,7 @@ pub enum DialogInput {
 #[derive(Debug)]
 pub enum DialogOutput {
     Cancelled,
-    Accepted(GenerationRequest, Parameters),
+    Accepted(GenerationRequest, Parameters, Colloscope),
     /// This window just closed: whoever owns the window underneath should bring
     /// it back to the front, because Windows will not do it on its own.
     PresentParent,
@@ -223,7 +226,7 @@ impl Dialog {
                     id,
                     list.params().name.clone(),
                     list.params().group_names.len(),
-                    list.filling().iter_students().count(),
+                    self.colloscope.group_list(id).map_or(0, |m| m.len()),
                 )
             })
             .collect();
@@ -568,6 +571,7 @@ impl SimpleComponent for Dialog {
             hidden: true,
             move_front: false,
             params: Parameters::default(),
+            colloscope: Colloscope::default(),
             periods_list,
             kept_lists_list,
             periods_data: Vec::new(),
@@ -585,10 +589,11 @@ impl SimpleComponent for Dialog {
     fn update(&mut self, msg: Self::Input, sender: ComponentSender<Self>) {
         self.move_front = false;
         match msg {
-            DialogInput::Show(params) => {
+            DialogInput::Show(params, colloscope) => {
                 self.hidden = false;
                 self.move_front = true;
                 self.params = params;
+                self.colloscope = colloscope;
                 self.set_data_from_params();
 
                 self.refresh_periods_list();
@@ -652,6 +657,7 @@ impl SimpleComponent for Dialog {
                         .output(DialogOutput::Accepted(
                             self.request_from_data(),
                             self.params.clone(),
+                            self.colloscope.clone(),
                         ))
                         .unwrap();
                 }

@@ -15,7 +15,7 @@ use collomatique_state_colloscopes::{
     AssignmentOp, BalancingOp, ColloscopeOp, DisplayConfigOp, ExportConfigOp, GroupListOp,
     IncompatOp, InnerData, Op, PairingOp, PeriodOp, SettingsOp, SlotOp, SlotPairingOp, StudentOp,
     SubjectOp, TeacherOp, WeekOp, WeekPatternOp,
-    group_lists::{GroupList, GroupListFilling, PrefilledGroup},
+    group_lists::GroupList,
     ids::{
         GroupListId, Id, IncompatId, PairingRuleId, PeriodId, SlotId, SlotPairingRuleId, StudentId,
         SubjectId, TeacherId, WeekId, WeekPatternId,
@@ -187,13 +187,7 @@ impl Pools {
             group_list_ids: params.group_lists.group_list_map.keys().collect(),
             pairing_rule_ids: params.pairings.pairing_rule_map.keys().collect(),
             slot_pairing_rule_ids: params.slot_pairings.slot_pairing_rule_map.keys().collect(),
-            colloscope_group_list_ids: params
-                .group_lists
-                .group_list_map
-                .iter()
-                .filter(|(_id, group_list)| !group_list.is_prefilled())
-                .map(|(id, _)| id)
-                .collect(),
+            colloscope_group_list_ids: params.group_lists.group_list_map.keys().collect(),
             colloscope_targets,
         }
     }
@@ -849,14 +843,9 @@ fn gen_group_list(rng: &mut ChaCha8Rng, inner: &InnerData, pools: &Pools, invali
     let remove_w = if n > 0 { 2 } else { 0 };
     let op = match weighted(rng, &[add_w, update_w, filling_w, assign_w, remove_w]) {
         0 => {
-            // A new list is always automatic (the default filling), which is
-            // trivially consistent with any parameters.
             let group_count = rng.random_range(2..=5);
             let params = synth::group_list_parameters(rng, group_count);
-            GroupListOp::Add(
-                GroupList::new(params, GroupListFilling::default())
-                    .expect("automatic filling is always consistent"),
-            )
+            GroupListOp::Add(GroupList::from_params(params))
         }
         1 => {
             let group_list_id = pick(rng, &pools.group_list_ids);
@@ -866,32 +855,19 @@ fn gen_group_list(rng: &mut ChaCha8Rng, inner: &InnerData, pools: &Pools, invali
                 .group_list_map
                 .get(&group_list_id)
                 .expect("group list id from pool");
-            // Keep the group count stable for prefilled lists so the reshaped
-            // filling stays consistent with the new parameters; the whole value
-            // is carried by the consolidated `Update` op.
-            let (group_count, new_filling) = match current.filling() {
-                GroupListFilling::Prefilled { groups } => (
-                    groups.len(),
-                    GroupListFilling::Prefilled {
-                        groups: groups.clone(),
-                    },
-                ),
-                GroupListFilling::Automatic { excluded_students } => (
-                    rng.random_range(2..=5),
-                    GroupListFilling::Automatic {
-                        excluded_students: excluded_students.clone(),
-                    },
-                ),
-            };
+            let group_count = rng.random_range(2..=5);
             let params = synth::group_list_parameters(rng, group_count);
             GroupListOp::Update(
                 group_list_id,
-                GroupList::new(params, new_filling).expect("group count kept in sync"),
+                GroupList {
+                    params,
+                    legacy_prefilled: current.legacy_prefilled,
+                    legacy_excluded_students: current.legacy_excluded_students.clone(),
+                },
             )
         }
         2 => {
-            // Swap the filling while keeping the parameters — the ex-`SetFilling`
-            // move, now expressed as a whole-value `Update`.
+            // Toggle legacy_prefilled / excluded_students while keeping parameters.
             let group_list_id = pick(rng, &pools.group_list_ids);
             let params = inner
                 .params
@@ -901,16 +877,20 @@ fn gen_group_list(rng: &mut ChaCha8Rng, inner: &InnerData, pools: &Pools, invali
                 .expect("group list id from pool")
                 .params()
                 .clone();
-            let group_names_len = params.group_names.len();
-            let filling = if rng.random_bool(0.5) {
-                synth::prefilled_filling(rng, group_names_len, &pools.student_ids)
+            let group_list = if rng.random_bool(0.5) {
+                GroupList {
+                    params,
+                    legacy_prefilled: true,
+                    legacy_excluded_students: BTreeSet::new(),
+                }
             } else {
-                synth::automatic_filling(rng, &pools.student_ids)
+                GroupList {
+                    params,
+                    legacy_prefilled: false,
+                    legacy_excluded_students: synth::excluded_students(rng, &pools.student_ids),
+                }
             };
-            GroupListOp::Update(
-                group_list_id,
-                GroupList::new(params, filling).expect("prefilled count matches group_names"),
-            )
+            GroupListOp::Update(group_list_id, group_list)
         }
         3 => {
             let period_id = pick(rng, &pools.period_ids);
@@ -1204,7 +1184,7 @@ fn gen_colloscope_row(
             .student_ids
             .iter()
             .copied()
-            .filter(|id| !group_list.filling().excluded_students().contains(id))
+            .filter(|id| !group_list.excluded_students().contains(id))
             .collect();
         let mut groups_for_students: BTreeMap<StudentId, u32> = BTreeMap::new();
         if group_count > 0 {
@@ -1585,37 +1565,24 @@ fn gen_force_retarget(rng: &mut ChaCha8Rng, inner: &InnerData, pools: &Pools) ->
         slot.week_pattern = Some(unsafe { WeekPatternId::new(dangling(rng)) });
         candidates.push(Op::Slot(SlotOp::Update(slot_id, slot)));
     }
-    {
-        // A dangling student id buried inside a prefilled group. The rebuilt
-        // filling keeps `group_names.len()` groups so `GroupList::new` accepts it
-        // (count matches, the single student is not duplicated); force's stripped
-        // `validate_group_list` reference scan is what lets the dangling FK land.
-        // Needs a list with at least one group to hold it.
-        let lists = group_lists_with_min_groups(inner, 1);
-        if !lists.is_empty() {
-            let group_list_id = pick(rng, &lists);
-            let params = inner
-                .params
-                .group_lists
-                .group_list_map
-                .get(&group_list_id)
-                .expect("group list id from live pool")
-                .params()
-                .clone();
-            let group_count = params.group_names.len();
-            let mut groups: Vec<PrefilledGroup> = (0..group_count)
-                .map(|_| PrefilledGroup::default())
-                .collect();
-            groups[0]
-                .students
-                .insert(unsafe { StudentId::new(dangling(rng)) });
-            let group_list = GroupList::new(params, GroupListFilling::Prefilled { groups })
-                .expect("count matches group_names and the lone student is not duplicated");
-            candidates.push(Op::GroupList(GroupListOp::Update(
-                group_list_id,
-                group_list,
-            )));
-        }
+    if !pools.group_list_ids.is_empty() {
+        // A dangling student id inside `legacy_excluded_students`.
+        let group_list_id = pick(rng, &pools.group_list_ids);
+        let mut group_list = inner
+            .params
+            .group_lists
+            .group_list_map
+            .get(&group_list_id)
+            .expect("group list id from live pool")
+            .clone();
+        group_list.legacy_prefilled = false;
+        group_list
+            .legacy_excluded_students
+            .insert(unsafe { StudentId::new(dangling(rng)) });
+        candidates.push(Op::GroupList(GroupListOp::Update(
+            group_list_id,
+            group_list,
+        )));
     }
 
     if candidates.is_empty() {
@@ -1628,26 +1595,13 @@ fn gen_force_retarget(rng: &mut ChaCha8Rng, inner: &InnerData, pools: &Pools) ->
 /// Whether any [gen_force_retarget] candidate has material in the current
 /// state. Mirrors that function's pool gates, the way [removable_present]
 /// mirrors [gen_force_remove]'s.
-fn retargetable_present(inner: &InnerData, pools: &Pools) -> bool {
+fn retargetable_present(_inner: &InnerData, pools: &Pools) -> bool {
     !pools.student_ids.is_empty()
         || !pools.subject_ids.is_empty()
         || !pools.teacher_ids.is_empty()
         || !pools.incompat_ids.is_empty()
         || !pools.slot_ids.is_empty()
-        || !group_lists_with_min_groups(inner, 1).is_empty()
-}
-
-/// Live group lists whose `group_names` count is at least `min`. Used to gate
-/// the prefilled-filling recipes, which need enough groups to place students in.
-fn group_lists_with_min_groups(inner: &InnerData, min: usize) -> Vec<GroupListId> {
-    inner
-        .params
-        .group_lists
-        .group_list_map
-        .iter()
-        .filter(|(_, group_list)| group_list.params().group_names.len() >= min)
-        .map(|(id, _)| id)
-        .collect()
+        || !pools.group_list_ids.is_empty()
 }
 
 /// A ForceSemantic recipe whose material is present in the current state.

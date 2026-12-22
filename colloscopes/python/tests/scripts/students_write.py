@@ -202,7 +202,7 @@ assert {
 assert {
     w.details["group_list"]
     for w in warnings
-    if w.kind == "RemoveStudentFromGroupListPrefill"
+    if w.kind == "RemoveStudentColloscopePlacement"
 } == doomed_lists
 assert [w.kind for w in warnings].count("ClearStudentSettings") == 1
 

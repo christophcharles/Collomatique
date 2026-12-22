@@ -82,7 +82,7 @@ fn all_examples_build() {
         let params = &inner.params;
 
         let request = maximal_request(params);
-        let plan = build_generation_plan(params, &request)
+        let plan = build_generation_plan(params, &inner.colloscope, &request)
             .unwrap_or_else(|e| panic!("plan build failed for {name}: {e}"));
         // The greedy must produce structurally valid lists on every example.
         let names: Vec<String> = (0..plan.specs.len())
@@ -94,9 +94,9 @@ fn all_examples_build() {
             plan.specs.len(),
             "one list per spec for {name}"
         );
-        for ((list, _covered), (spec, _)) in lists.iter().zip(plan.specs.iter()) {
+        for ((_list, placements, _covered), (spec, _)) in lists.iter().zip(plan.specs.iter()) {
             assert_eq!(
-                list.filling().iter_students().count(),
+                placements.len(),
                 spec.students().len(),
                 "every student placed exactly once in {name}",
             );

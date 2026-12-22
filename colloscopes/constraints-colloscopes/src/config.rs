@@ -315,7 +315,7 @@ impl SolveConfig {
         log("--- Building initial model (1/3) ---");
         log("");
 
-        let base = crate::build_model_with_log(&data.params, log);
+        let base = crate::build_model_with_log(&data.params, &data.colloscope, log);
 
         let params = &data.params;
         let colloscope = &data.colloscope;

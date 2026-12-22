@@ -110,11 +110,18 @@ impl Colloscope {
         })
     }
 
-    /// The stored placements rows, as a snapshot of their contents
+    /// The stored placements rows of automatic lists, as a snapshot of their contents
     fn placements(&self, py: Python<'_>) -> Vec<(RawGroupListId, BTreeMap<RawStudentId, u32>)> {
         self.with_data(py, |data| {
             data.colloscope
                 .group_lists_iter()
+                .filter(|(group_list, _)| {
+                    data.params
+                        .group_lists
+                        .group_list_map
+                        .get(group_list)
+                        .is_some_and(|gl| !gl.is_prefilled())
+                })
                 .map(|(group_list, placements)| (group_list, placements.clone()))
                 .collect()
         })
@@ -190,6 +197,10 @@ impl Colloscope {
         let group_list_id = argument::<GroupList>(&self.doc, group_list)?;
 
         let placements = self.with_data(py, |data| {
+            let gl = data.params.group_lists.group_list_map.get(&group_list_id)?;
+            if gl.is_prefilled() {
+                return None;
+            }
             data.colloscope.group_list(group_list_id).cloned()
         });
         placements
@@ -218,7 +229,9 @@ impl Colloscope {
         // Copied out of the borrow before anything python-facing happens:
         // building the value calls into python, and doing that under the
         // document's borrow is how a nested borrow becomes a `PanicException`.
-        let contents = self.with_data(py, |data| ColloscopeContents::from(&data.colloscope));
+        let contents = self.with_data(py, |data| {
+            ColloscopeContents::automatic_from(&data.params, &data.colloscope)
+        });
 
         ColloscopeData::to_py(py, &contents)
     }

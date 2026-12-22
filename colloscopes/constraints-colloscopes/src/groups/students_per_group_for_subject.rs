@@ -6,7 +6,6 @@ use crate::ids::GroupNum;
 use crate::types::{ExtraVarName, ProgressiveConstraint, QualityConstraint};
 use crate::vars::{Var, VarEnv};
 use collomatique_ilp::int_linexpr::{IntConstraint, IntLinExpr};
-use collomatique_state_colloscopes::group_lists::GroupListFilling;
 
 pub(super) fn build(env: &VarEnv) -> MyBundle {
     let mut bundle = MyBundle::new();
@@ -24,7 +23,8 @@ pub(super) fn build(env: &VarEnv) -> MyBundle {
         for group in GroupNum::enumerate(env, group_list) {
             bundle = add_reification(env, bundle, group_list, gl, group, subject, period);
 
-            let students = students_for_subject_period_group_list(env, gl, subject, period);
+            let students =
+                students_for_subject_period_group_list(env, group_list, gl, subject, period);
 
             let count: IntLinExpr<V> = students
                 .iter()
@@ -89,43 +89,36 @@ fn add_reification(
         period,
     };
 
-    match gl.filling() {
-        GroupListFilling::Prefilled { groups } => {
-            let enrolled = env.assignments.students(period, subject);
-            let has_students = groups.get(group.index()).is_some_and(|g| {
-                g.students
-                    .iter()
-                    .any(|s| enrolled.is_some_and(|e| e.contains(s)))
-            });
-            if has_students {
-                bundle
-                    .and_reified(var, move || {
-                        vec![IntLinExpr::constant(0).leq(&IntLinExpr::constant(0))]
-                    })
-                    .expect("no duplicate extras")
-            } else {
-                bundle
-                    .and_reified(var, move || vec![IntConstraint::infeasible()])
-                    .expect("no duplicate extras")
-            }
-        }
-        GroupListFilling::Automatic { .. } => {
-            let students = students_for_subject_period_group_list(env, gl, subject, period);
+    if gl.is_prefilled() {
+        let enrolled = env.assignments.students(period, subject);
+        let has_students = env.prefilled_group_has_enrolled(group_list, group.index(), enrolled);
+        if has_students {
             bundle
                 .and_reified(var, move || {
-                    let sum: IntLinExpr<V> = students
-                        .iter()
-                        .map(|&student| {
-                            IntLinExpr::var(base_var(Var::StudentInGroup {
-                                student,
-                                group_list,
-                                group,
-                            }))
-                        })
-                        .sum();
-                    vec![sum.geq(&IntLinExpr::constant(1))]
+                    vec![IntLinExpr::constant(0).leq(&IntLinExpr::constant(0))]
                 })
                 .expect("no duplicate extras")
+        } else {
+            bundle
+                .and_reified(var, move || vec![IntConstraint::infeasible()])
+                .expect("no duplicate extras")
         }
+    } else {
+        let students = students_for_subject_period_group_list(env, group_list, gl, subject, period);
+        bundle
+            .and_reified(var, move || {
+                let sum: IntLinExpr<V> = students
+                    .iter()
+                    .map(|&student| {
+                        IntLinExpr::var(base_var(Var::StudentInGroup {
+                            student,
+                            group_list,
+                            group,
+                        }))
+                    })
+                    .sum();
+                vec![sum.geq(&IntLinExpr::constant(1))]
+            })
+            .expect("no duplicate extras")
     }
 }

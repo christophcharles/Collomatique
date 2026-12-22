@@ -1033,9 +1033,7 @@ mod tests {
 
     #[test]
     fn grid_model_respects_incompat_violation_toggle_while_keeping_tooltip() {
-        use collomatique_state_colloscopes::group_lists::{
-            GroupList, GroupListFilling, GroupListParameters, PrefilledGroup,
-        };
+        use collomatique_state_colloscopes::group_lists::{GroupList, GroupListParameters};
         use collomatique_state_colloscopes::slots::Slot;
         use collomatique_state_colloscopes::subjects::{
             SubjectInterrogationParameters, SubjectPeriodicity,
@@ -1171,19 +1169,15 @@ mod tests {
             )
             .unwrap();
 
-        let group_list = GroupList::new(
-            GroupListParameters {
+        let group_list = GroupList {
+            params: GroupListParameters {
                 name: "Groupes".into(),
                 group_names: vec![None],
                 ..GroupListParameters::default()
             },
-            GroupListFilling::Prefilled {
-                groups: vec![PrefilledGroup {
-                    students: BTreeSet::from([student_id]),
-                }],
-            },
-        )
-        .unwrap();
+            legacy_prefilled: true,
+            legacy_excluded_students: BTreeSet::new(),
+        };
         let group_list_id = match state
             .apply(Op::GroupList(GroupListOp::Add(group_list)), make_desc())
             .unwrap()
@@ -1191,6 +1185,15 @@ mod tests {
             Some(NewId::GroupListId(id)) => id,
             other => panic!("expected GroupListId, got {other:?}"),
         };
+        state
+            .apply(
+                Op::Colloscope(ColloscopeOp::SetGroupList(
+                    group_list_id,
+                    std::collections::BTreeMap::from([(student_id, 0)]),
+                )),
+                make_desc(),
+            )
+            .unwrap();
         state
             .apply(
                 Op::GroupList(GroupListOp::AssignToSubject(

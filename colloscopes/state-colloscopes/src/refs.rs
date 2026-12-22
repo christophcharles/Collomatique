@@ -82,7 +82,6 @@ use crate::InnerData;
 use crate::colloscope_params::Parameters;
 use crate::colloscopes::Colloscope;
 use crate::display_config::DisplayConfig;
-use crate::group_lists::GroupListFilling;
 use crate::ids::{
     GroupListId, IncompatId, NewId, PairingRuleId, PeriodId, SlotId, SlotPairingRuleId, StudentId,
     SubjectId, TeacherId, WeekId, WeekPatternId,
@@ -164,9 +163,7 @@ pub enum TeacherRefSite {
 /// One place a reference to a *student* lives.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub enum StudentRefSite {
-    /// A prefilled group of the group list references a student
-    GroupListPrefilledStudent(GroupListId),
-    /// An automatic group list excludes a student
+    /// A group list excludes a student (legacy spec-2 exclusion)
     GroupListExcludedStudent(GroupListId),
     /// `settings.students` has a per-student entry keyed by a student
     SettingsStudentKey,
@@ -463,15 +460,10 @@ fn walk_slot_pairings(params: &Parameters, v: &mut impl RefVisitor) {
 
 fn walk_group_lists(params: &Parameters, v: &mut impl RefVisitor) {
     for (gl_id, gl) in params.group_lists.group_list_map.iter() {
-        // A group list value is exactly one filling variant, so pre-matching once
-        // picks the site constructor soundly (the two student sites are
-        // distinguished by variant, not by which student is referenced).
-        let site = match gl.filling() {
-            GroupListFilling::Prefilled { .. } => StudentRefSite::GroupListPrefilledStudent(gl_id),
-            GroupListFilling::Automatic { .. } => StudentRefSite::GroupListExcludedStudent(gl_id),
-        };
         gl.for_each_ref(&mut |id: NewId| match id {
-            NewId::StudentId(s) => v.student_ref(s, site),
+            NewId::StudentId(s) => {
+                v.student_ref(s, StudentRefSite::GroupListExcludedStudent(gl_id))
+            }
             _ => unreachable!("GroupList only references students"),
         });
     }

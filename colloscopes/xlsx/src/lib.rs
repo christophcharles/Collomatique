@@ -243,7 +243,7 @@ pub(crate) fn build_workbook(
             .group_lists
             .group_list_map
             .values()
-            .any(|gl| !gl.filling().is_prefilled());
+            .any(|gl| !gl.is_prefilled());
 
         if has_automatic_groups {
             let groups_ws = workbook.add_worksheet();
@@ -278,7 +278,7 @@ pub(crate) fn build_workbook(
             .group_lists
             .group_list_map
             .values()
-            .any(|gl| gl.filling().is_prefilled());
+            .any(|gl| gl.is_prefilled());
 
         if has_prefilled_groups {
             let prefilled_ws = workbook.add_worksheet();
@@ -288,6 +288,7 @@ pub(crate) fn build_workbook(
             let gl_count = per_student_groups_sheet::build_prefilled(
                 prefilled_ws,
                 params,
+                colloscope,
                 &config.global,
                 prefilled_groups_config.show_emails,
                 prefilled_groups_config.show_tel,
@@ -353,8 +354,7 @@ pub fn write_xlsx(
     Ok(())
 }
 
-/// Group lists that have at least one student, either assigned by the solver
-/// (`colloscope.group_lists`) or prefilled in the parameters, sorted by name.
+/// Group lists that have at least one student in `colloscope.group_lists`, sorted by name.
 pub(crate) fn non_empty_group_lists_by_name(
     params: &Parameters,
     colloscope: &Colloscope,
@@ -363,12 +363,10 @@ pub(crate) fn non_empty_group_lists_by_name(
         .group_lists
         .group_list_map
         .iter()
-        .filter(|(gl_id, gl)| {
+        .filter(|(gl_id, _gl)| {
             // Sparse surface: `group_list` yields `Some` only for a non-empty
             // placement row.
-            let has_automatic_students = colloscope.group_list(*gl_id).is_some();
-            let has_prefilled_students = gl.filling().iter_students().next().is_some();
-            has_automatic_students || has_prefilled_students
+            colloscope.group_list(*gl_id).is_some()
         })
         .map(|(gl_id, gl)| (gl_id, gl.params().name.clone()))
         .collect();

@@ -64,7 +64,7 @@ fn per_student_override_can_disable_global_weekly_max() {
     );
     let target = overridden[0];
 
-    let model = build_model(params);
+    let model = build_model(params, &inner.colloscope);
     let mut constrained = BTreeSet::new();
     for (_constraint, source) in model.problem().get_constraints() {
         if let ConstraintSource::User(ConstraintDesc::Level4(
@@ -103,7 +103,7 @@ fn rotation_footprint(fixture: &str) -> (SubjectId, BTreeSet<SubjectId>, BTreeSe
         "fixture invariant: exactly one per-subject balancing override entry"
     );
 
-    let model = build_model(params);
+    let model = build_model(params, &inner.colloscope);
     let mut hard_constrained = BTreeSet::new();
     let mut softened = BTreeSet::new();
     for (_constraint, source) in model.problem().get_constraints() {

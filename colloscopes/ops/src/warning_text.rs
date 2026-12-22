@@ -168,17 +168,6 @@ pub(crate) fn render(params: &Parameters, fix: &Fix) -> Result<String, MissingId
                 render_slot(&params.subjects, &params.teachers, &params.slots, *slot)?
             )
         }
-        Fix::RemoveStudentFromGroupListPrefill {
-            group_list,
-            student,
-            ..
-        } => {
-            format!(
-                "{} sera retiré(e) des groupes préremplis de « {} »",
-                render_student(&params.students, *student)?,
-                render_group_list(&params.group_lists, *group_list)?,
-            )
-        }
         Fix::RemoveStudentGroupListExclusion {
             group_list,
             student,

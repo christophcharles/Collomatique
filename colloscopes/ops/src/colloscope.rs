@@ -26,6 +26,32 @@ pub struct ColloscopeContents {
     >,
 }
 
+impl ColloscopeContents {
+    /// Extracts the colloscope contents excluding `legacy_prefilled` group lists.
+    pub fn automatic_from(
+        params: &collomatique_state_colloscopes::colloscope_params::Parameters,
+        colloscope: &collomatique_state_colloscopes::colloscopes::Colloscope,
+    ) -> Self {
+        ColloscopeContents {
+            interrogations: colloscope
+                .iter()
+                .map(|(coord, groups)| (coord, groups.clone()))
+                .collect(),
+            group_lists: colloscope
+                .group_lists_iter()
+                .filter(|(id, _)| {
+                    !params
+                        .group_lists
+                        .group_list_map
+                        .get(id)
+                        .is_some_and(|gl| gl.is_prefilled())
+                })
+                .map(|(id, placements)| (id, placements.clone()))
+                .collect(),
+        }
+    }
+}
+
 impl From<&collomatique_state_colloscopes::colloscopes::Colloscope> for ColloscopeContents {
     fn from(colloscope: &collomatique_state_colloscopes::colloscopes::Colloscope) -> Self {
         ColloscopeContents {
@@ -211,6 +237,23 @@ impl ColloscopeUpdateOp {
     ) -> Result<(), ColloscopeUpdateError> {
         match self {
             Self::UpdateColloscopeGroupList(group_list_id, placements) => {
+                if let Some(group_list) = session
+                    .get_data()
+                    .get_inner_data()
+                    .params
+                    .group_lists
+                    .group_list_map
+                    .get(group_list_id)
+                    && group_list.is_prefilled()
+                {
+                    return Err(
+                        UpdateColloscopeGroupListError::PrefilledGroupListInColloscope(
+                            *group_list_id,
+                        )
+                        .into(),
+                    );
+                }
+
                 let result = session
                     .apply(
                         collomatique_state_colloscopes::Op::Colloscope(
@@ -239,40 +282,7 @@ impl ColloscopeUpdateOp {
                                     "Unexpected colloscope precheck during UpdateColloscopeGroupList: {e:?}"
                                 ),
                             },
-                            // The pre-op state was valid, so every break in the set was
-                            // introduced by this SetGroupList — and none of them is the
-                            // cascade's to repair: the row went back to its old self
-                            // with the rolled-back op, so every arm of the map that
-                            // could name it looks for the offending placement, finds
-                            // the old row innocent, and answers nothing. The engine
-                            // convicts the target and the scans below turn the break
-                            // back into the bad input it came from. Old validator order:
-                            // the prefilled target first (the old bodies' guard ran
-                            // ahead of validate_group_list_placements), then that
-                            // validator's own order — excluded student, invalid student
-                            // id, group number out of bounds.
                             Error::BrokenInvariants(set) => {
-                                // A list that fills its groups by hand has no
-                                // colloscope row, so the placements are beside
-                                // the point: the target is the wrong kind of
-                                // list. The map does know this break — it
-                                // clears such a row — but a rolled-back write
-                                // leaves no row to clear, so it answers nothing
-                                // and the target is convicted. Until this scan
-                                // the break reached the catch-all below and the
-                                // op died there; it is the guard
-                                // `force_apply_colloscope` dropped, restored
-                                // here under a name of its own.
-                                for inv in set {
-                                    if let FixableInvariant::Convergence(
-                                        Convergence::ColloscopeGroupListPrefilled(group_list),
-                                    ) = inv
-                                    {
-                                        return UpdateColloscopeGroupListError::PrefilledGroupListInColloscope(
-                                            *group_list,
-                                        );
-                                    }
-                                }
                                 for inv in set {
                                     if let FixableInvariant::Convergence(
                                         Convergence::ColloscopeStudentExcluded(group_list, student),
@@ -304,11 +314,6 @@ impl ColloscopeUpdateOp {
                                         );
                                     }
                                 }
-                                // The four scans above cover every break a
-                                // SetGroupList can cause, so this is an
-                                // instrument rather than a hole: reaching it
-                                // means the checker grew a case the vocabulary
-                                // has no word for.
                                 panic!("Unexpected invariant breaks during UpdateColloscopeGroupList: {set:?}");
                             }
                             _ => panic!("Unexpected error during UpdateColloscopeGroupList: {e:?}"),
@@ -477,11 +482,59 @@ impl ColloscopeUpdateOp {
                 Ok(())
             }
             Self::InstallColloscope(contents) => {
-                // The payload as a whole colloscope, canonicalized on the way
-                // in: an empty group set or an empty placement map means "no
-                // row", exactly as it does for the two single-row variants.
-                let new_colloscope: collomatique_state_colloscopes::colloscopes::Colloscope =
+                // Pre-check that no non-empty group-list row targets an unknown
+                // or `legacy_prefilled` list (in canonical scan order: unknown
+                // ids first, then prefilled).
+                {
+                    let group_list_map = &session
+                        .get_data()
+                        .get_inner_data()
+                        .params
+                        .group_lists
+                        .group_list_map;
+                    for (group_list_id, placements) in &contents.group_lists {
+                        if placements.is_empty() {
+                            continue;
+                        }
+                        if group_list_map.get(group_list_id).is_none() {
+                            return Err(
+                                InstallColloscopeError::InvalidGroupListId(*group_list_id).into()
+                            );
+                        }
+                    }
+                    for (group_list_id, placements) in &contents.group_lists {
+                        if placements.is_empty() {
+                            continue;
+                        }
+                        if let Some(group_list) = group_list_map.get(group_list_id)
+                            && group_list.is_prefilled()
+                        {
+                            return Err(InstallColloscopeError::PrefilledGroupListInColloscope(
+                                *group_list_id,
+                            )
+                            .into());
+                        }
+                    }
+                }
+
+                // Build the new colloscope from the automatic payload and
+                // preserve all existing `legacy_prefilled` placement rows.
+                let mut new_colloscope: collomatique_state_colloscopes::colloscopes::Colloscope =
                     contents.into();
+                {
+                    let inner = session.get_data().get_inner_data();
+                    for (group_list_id, placements) in inner.colloscope.group_lists_iter() {
+                        if inner
+                            .params
+                            .group_lists
+                            .group_list_map
+                            .get(&group_list_id)
+                            .is_some_and(|gl| gl.is_prefilled())
+                        {
+                            new_colloscope.set_group_list(group_list_id, placements.clone());
+                        }
+                    }
+                }
 
                 // A payload the document already holds costs nothing at all —
                 // no elementary op, and so no history entry. Both sides are
@@ -490,12 +543,6 @@ impl ColloscopeUpdateOp {
                     return Ok(());
                 }
 
-                // One elementary op for the whole colloscope, however many rows
-                // moved. The row-by-row diff this replaced paid a document
-                // clone and a whole-model invariant scan *per changed row*,
-                // which is quadratic in the colloscope for the case the op is
-                // really for: read a colloscope, change a handful of cells,
-                // install it back.
                 let result = session
                     .apply(
                         collomatique_state_colloscopes::Op::Colloscope(
@@ -509,29 +556,10 @@ impl ColloscopeUpdateOp {
                             SlotRefSite, StudentRefSite, WeekRefSite,
                         };
 
-                        // `SetAll` has no precheck — it names no row, so there
-                        // is no address to verify — and the state it lands on
-                        // is valid, so every break in the set was written by
-                        // this payload and none of them is the cascade's to
-                        // repair: the rolled-back colloscope is the one the
-                        // document already held, and it is innocent of all of
-                        // them. Every arm of the map that could name a break
-                        // answers nothing, the engine convicts the target, and
-                        // the scans below turn the breaks back into the bad
-                        // input they came from.
                         let Error::BrokenInvariants(set) = &e else {
                             panic!("Unexpected error during InstallColloscope: {e:?}");
                         };
 
-                        // A whole payload can be wrong in several ways at once,
-                        // and which one it reports is public api, so the order
-                        // is fixed rather than left to the set's own: the
-                        // group-list half first, then the interrogation half,
-                        // each in the order its single-row op reports — the
-                        // dead id that op prechecks, then that op's own scans.
-                        // A row whose group list does not resolve is skipped by
-                        // the convergence sweep entirely, so the first scan
-                        // covers it alone.
                         for inv in set {
                             if let FixableInvariant::DanglingFk(Reference::GroupList {
                                 target,
@@ -539,16 +567,6 @@ impl ColloscopeUpdateOp {
                             }) = inv
                             {
                                 return InstallColloscopeError::InvalidGroupListId(*target);
-                            }
-                        }
-                        for inv in set {
-                            if let FixableInvariant::Convergence(
-                                Convergence::ColloscopeGroupListPrefilled(group_list),
-                            ) = inv
-                            {
-                                return InstallColloscopeError::PrefilledGroupListInColloscope(
-                                    *group_list,
-                                );
                             }
                         }
                         for inv in set {
@@ -709,7 +727,7 @@ mod tests {
     use collomatique_state_colloscopes::{
         AnnotatedOp, AssignmentOp, ColloscopeOp, GroupListOp, NewId, NonEmptyRangeInclusive, Op,
         SubjectOp,
-        group_lists::{GroupList, GroupListFilling, GroupListParameters},
+        group_lists::{GroupList, GroupListParameters},
         ids::{GroupListId, Id, PeriodId, SlotId, StudentId, SubjectId, WeekId},
         ops::AnnotatedColloscopeOp,
         subjects::Subject,
@@ -827,8 +845,8 @@ mod tests {
         let malefoy = student_by_name(base.get_data(), "Malefoy", "Drago");
         let mut ids = Vec::with_capacity(count);
         for i in 0..count {
-            let list = GroupList::new(
-                GroupListParameters {
+            let list = GroupList {
+                params: GroupListParameters {
                     name: format!("Liste automatique {i}"),
                     students_per_group: NonEmptyRangeInclusive::new(
                         NonZeroU32::new(2).unwrap()..=NonZeroU32::new(3).unwrap(),
@@ -836,11 +854,9 @@ mod tests {
                     .expect("statically non-empty"),
                     group_names: vec![None; AUTOMATIC_GROUPS],
                 },
-                GroupListFilling::Automatic {
-                    excluded_students: BTreeSet::from([malefoy]),
-                },
-            )
-            .expect("an automatic filling never constrains the group count");
+                legacy_prefilled: false,
+                legacy_excluded_students: BTreeSet::from([malefoy]),
+            };
 
             let id = match base.apply(
                 Op::GroupList(GroupListOp::Add(list)),
@@ -915,13 +931,28 @@ mod tests {
     /// hands back: the payload read as the state layer's own sparse type, so a
     /// fixture names the colloscope it expects rather than the sequence of
     /// writes that would have built it.
-    fn set_all(contents: &ColloscopeContents) -> AnnotatedOp {
-        AnnotatedOp::Colloscope(AnnotatedColloscopeOp::SetAll(contents.into()))
+    fn set_all(base: &AppState<Data, Desc>, contents: &ColloscopeContents) -> AnnotatedOp {
+        let mut colloscope: collomatique_state_colloscopes::colloscopes::Colloscope =
+            contents.into();
+        let inner = base.get_data().get_inner_data();
+        for (gl_id, placements) in inner.colloscope.group_lists_iter() {
+            if inner
+                .params
+                .group_lists
+                .group_list_map
+                .get(&gl_id)
+                .is_some_and(|gl| gl.is_prefilled())
+            {
+                colloscope.set_group_list(gl_id, placements.clone());
+            }
+        }
+        AnnotatedOp::Colloscope(AnnotatedColloscopeOp::SetAll(colloscope))
     }
 
-    /// The document's colloscope, read back in the payload's own shape.
+    /// The document's automatic colloscope contents, read back in the payload's own shape.
     fn contents_of(state: &AppState<Data, Desc>) -> ColloscopeContents {
-        (&state.get_data().get_inner_data().colloscope).into()
+        let inner = state.get_data().get_inner_data();
+        ColloscopeContents::automatic_from(&inner.params, &inner.colloscope)
     }
 
     /// Placing live, non-excluded students in in-bounds groups of an automatic
@@ -1373,7 +1404,7 @@ mod tests {
         let (state, warnings) = apply_alone(&base, &op);
 
         assert!(warnings.is_empty(), "nothing to repair: {warnings:?}");
-        assert_eq!(landed_ops(&state), vec![set_all(&contents)]);
+        assert_eq!(landed_ops(&state), vec![set_all(&base, &contents)]);
         assert_eq!(
             contents_of(&state),
             contents,
@@ -1430,7 +1461,7 @@ mod tests {
         let (state, warnings) = apply_alone(&base, &op);
 
         assert!(warnings.is_empty(), "nothing to repair: {warnings:?}");
-        assert_eq!(landed_ops(&state), vec![set_all(&contents)]);
+        assert_eq!(landed_ops(&state), vec![set_all(&base, &contents)]);
         assert_eq!(
             contents_of(&state),
             contents,
@@ -1497,7 +1528,7 @@ mod tests {
         assert!(warnings.is_empty(), "nothing to repair: {warnings:?}");
         assert_eq!(
             landed_ops(&state),
-            vec![set_all(&ColloscopeContents::default())],
+            vec![set_all(&base, &ColloscopeContents::default())],
         );
         assert_eq!(
             state.get_data(),
@@ -1556,12 +1587,12 @@ mod tests {
         assert!(warnings.is_empty(), "nothing to repair: {warnings:?}");
         assert_eq!(
             landed_ops(&state),
-            vec![set_all(&contents)],
+            vec![set_all(&base, &contents)],
             "the four empty rows read as no rows at all",
         );
         assert_eq!(
             landed_ops(&state),
-            vec![set_all(&ColloscopeContents::default())],
+            vec![set_all(&base, &ColloscopeContents::default())],
             "and so the op carries the empty colloscope, not the four rows",
         );
         assert_eq!(contents_of(&state), ColloscopeContents::default());

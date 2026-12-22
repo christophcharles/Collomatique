@@ -49,7 +49,7 @@ use collomatique_state_colloscopes::{
     SubjectRefSite, TeacherOp, TeacherRefSite, TextOrientation, WeekOp, WeekPatternOp,
     balancing::BalancingOptions,
     display_config::Color,
-    group_lists::{GroupList, GroupListFilling, GroupListParameters, PrefilledGroup},
+    group_lists::{GroupList, GroupListParameters},
     ids::{
         GroupListId, IncompatId, PairingRuleId, PeriodId, SlotId, SlotPairingRuleId, StudentId,
         SubjectId, TeacherId, WeekId, WeekPatternId,
@@ -228,40 +228,34 @@ fn slot_pairing_rule(
     .expect("the two parts name distinct slots")
 }
 
-/// An automatically-filled group list with `groups` unnamed groups.
+/// A group list with `groups` unnamed groups and optional legacy exclusions.
 fn automatic_group_list(
     name: &str,
     groups: usize,
     excluded_students: BTreeSet<StudentId>,
 ) -> GroupList {
-    GroupList::new(
-        GroupListParameters {
+    GroupList {
+        params: GroupListParameters {
             name: name.into(),
             group_names: vec![None; groups],
             ..Default::default()
         },
-        GroupListFilling::Automatic { excluded_students },
-    )
-    .expect("`GroupList::new` validates the prefilled branch only")
+        legacy_prefilled: false,
+        legacy_excluded_students: excluded_students,
+    }
 }
 
-/// A prefilled group list holding exactly `groups`, one `group_names` entry per
-/// group (the count match is `GroupList::new`'s first value-internal invariant).
-fn prefilled_group_list(name: &str, groups: Vec<BTreeSet<StudentId>>) -> GroupList {
-    GroupList::new(
-        GroupListParameters {
+/// A legacy-prefilled group list with `groups` unnamed groups.
+fn prefilled_group_list(name: &str, groups: usize) -> GroupList {
+    GroupList {
+        params: GroupListParameters {
             name: name.into(),
-            group_names: vec![None; groups.len()],
+            group_names: vec![None; groups],
             ..Default::default()
         },
-        GroupListFilling::Prefilled {
-            groups: groups
-                .into_iter()
-                .map(|students| PrefilledGroup { students })
-                .collect(),
-        },
-    )
-    .expect("the group count matches and no student sits in two groups")
+        legacy_prefilled: true,
+        legacy_excluded_students: BTreeSet::new(),
+    }
 }
 
 /// The meaning of every landed fix, in order. The target is not a fix, so it
@@ -1627,16 +1621,21 @@ fn fixture_4_student_removal_covers_all_five_student_sites() {
         "adding the innocent student"
     );
 
-    // Site 1: a prefilled group holding the student — and the bystander with
-    // them, so the rebuilt list has something to keep.
+    // Site 1: a legacy-prefilled list whose colloscope row holds the student —
+    // and the bystander with them, so the rebuilt map has something to keep.
     let gl1: GroupListId = apply_new!(
         app,
-        Op::GroupList(GroupListOp::Add(prefilled_group_list(
-            "Prérempli",
-            vec![BTreeSet::from([student, other_student]), BTreeSet::new()]
-        ))),
+        Op::GroupList(GroupListOp::Add(prefilled_group_list("Prérempli", 2))),
         NewId::GroupListId,
         "adding the prefilled group list"
+    );
+    apply_ok(
+        &mut app,
+        Op::Colloscope(ColloscopeOp::SetGroupList(
+            gl1,
+            BTreeMap::from([(student, 0), (other_student, 0)]),
+        )),
+        "placing both students in the prefilled group list",
     );
     // Site 2: an automatic list excluding the student.
     let gl2: GroupListId = apply_new!(
@@ -1722,14 +1721,6 @@ fn fixture_4_student_removal_covers_all_five_student_sites() {
     let receipt = apply_cascade(&mut data, target).expect("the cascade repairs all five sites");
 
     let expected = vec![
-        Fix::RemoveStudentFromGroupListPrefill {
-            group_list: gl1,
-            student,
-            rebuilt: prefilled_group_list(
-                "Prérempli",
-                vec![BTreeSet::from([other_student]), BTreeSet::new()],
-            ),
-        },
         Fix::RemoveStudentGroupListExclusion {
             group_list: gl2,
             student,
@@ -1741,6 +1732,11 @@ fn fixture_4_student_removal_covers_all_five_student_sites() {
             subject,
             student,
             rebuilt: BTreeSet::from([other_student]),
+        },
+        Fix::RemoveStudentColloscopePlacement {
+            group_list: gl1,
+            student,
+            rebuilt: BTreeMap::from([(other_student, 0)]),
         },
         Fix::RemoveStudentColloscopePlacement {
             group_list: gl3,
@@ -1757,12 +1753,9 @@ fn fixture_4_student_removal_covers_all_five_student_sites() {
         "the target student is gone"
     );
     assert_eq!(
-        inner.params.group_lists.group_list_map.get(&gl1),
-        Some(&prefilled_group_list(
-            "Prérempli",
-            vec![BTreeSet::from([other_student]), BTreeSet::new()]
-        )),
-        "the prefilled group lost the student and kept the other one"
+        inner.colloscope.group_list(gl1),
+        Some(&BTreeMap::from([(other_student, 0)])),
+        "the legacy-prefilled colloscope row lost the student and kept the other one"
     );
     assert_eq!(
         inner.params.group_lists.group_list_map.get(&gl2),

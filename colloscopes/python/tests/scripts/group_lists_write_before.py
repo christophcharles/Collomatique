@@ -210,13 +210,13 @@ for call, op, case, details in (
 assert len(group_lists) == before + 1
 assert list(group_lists.associations()) == rows_before
 
-# A list nobody uses takes nothing with it: the removal is the same op the
-# cascading one is, and the answer is empty because this one was named by
-# nothing.
+# A list nobody associates still owns its placement row in `colloscope.group_lists`,
+# so removing a populated prefilled list clears that row via the cascade.
 gone = group_lists.remove(created)
 assert isinstance(gone, collomatique.OpResult)
 assert not hasattr(gone, "created")
-assert gone.warnings == []
+assert [w.kind for w in gone.warnings] == ["ClearColloscopeGroupListRow"]
+assert gone.warnings[0].details == {"group_list": created.id}
 assert created not in group_lists
 assert len(group_lists) == before
 

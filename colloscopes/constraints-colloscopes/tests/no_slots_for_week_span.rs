@@ -30,7 +30,8 @@ use collomatique_state_colloscopes::{
     StudentOp, Subject, SubjectInterrogationParameters, SubjectOp, SubjectParameters,
     SubjectPeriodicity, TeacherOp, WeekOp, WeekPatternOp,
     colloscope_params::Parameters,
-    group_lists::{GroupList, GroupListFilling, GroupListParameters},
+    colloscopes::Colloscope,
+    group_lists::{GroupList, GroupListParameters},
     ids::{SubjectId, WeekPatternId},
     slots::Slot,
     students::Student,
@@ -101,6 +102,7 @@ fn slot(
 /// What the tests need to point at, once the document is built.
 struct Built {
     params: Parameters,
+    colloscope: Colloscope,
     info: SubjectId,
     year: SubjectId,
 }
@@ -230,17 +232,13 @@ fn build_document() -> Built {
     }
 
     let group_list = apply_new!(
-        Op::GroupList(GroupListOp::Add(
-            GroupList::new(
-                GroupListParameters {
-                    name: "Groupes".into(),
-                    students_per_group: ner(nz(1)..=nz(3)),
-                    group_names: vec![None, None],
-                },
-                GroupListFilling::default(),
-            )
-            .expect("the group list should be valid"),
-        )),
+        Op::GroupList(GroupListOp::Add(GroupList::from_params(
+            GroupListParameters {
+                name: "Groupes".into(),
+                students_per_group: ner(nz(1)..=nz(3)),
+                group_names: vec![None, None],
+            },
+        ))),
         NewId::GroupListId,
         "add group list"
     );
@@ -262,6 +260,7 @@ fn build_document() -> Built {
 
     Built {
         params: app.get_data().get_inner_data().params.clone(),
+        colloscope: app.get_data().get_inner_data().colloscope.clone(),
         info,
         year,
     }
@@ -334,7 +333,7 @@ fn min_count_windows(model: &ColloscopeModel, subject: SubjectId) -> BTreeSet<(u
 #[test]
 fn empty_block_gets_a_no_slots_row() {
     let built = build_document();
-    let model = build_model(&built.params);
+    let model = build_model(&built.params, &built.colloscope);
 
     assert_eq!(
         no_slots_rows(&model, built.info),
@@ -353,7 +352,7 @@ fn empty_block_gets_a_no_slots_row() {
 #[test]
 fn slotless_year_gets_a_no_slots_row() {
     let built = build_document();
-    let model = build_model(&built.params);
+    let model = build_model(&built.params, &built.colloscope);
 
     assert_eq!(
         no_slots_rows(&model, built.year),
@@ -371,7 +370,7 @@ fn slotless_year_gets_a_no_slots_row() {
 #[test]
 fn healthy_block_keeps_its_count_row() {
     let built = build_document();
-    let model = build_model(&built.params);
+    let model = build_model(&built.params, &built.colloscope);
 
     assert!(
         exact_count_windows(&model, built.info).contains(&(0, 1)),

@@ -1369,13 +1369,15 @@ impl Document {
         // Copied out of the borrow: the generator runs with the GIL released,
         // and it must not hold the document while another thread could be
         // handed it.
-        let params = {
+        let (params, colloscope) = {
             let doc = slf.borrow(py);
-            doc.data().get_inner_data().params.clone()
+            let inner = doc.data().get_inner_data();
+            (inner.params.clone(), inner.colloscope.clone())
         };
 
-        let plan = collomatique_greedy_groups::build_generation_plan(&params, &request)
-            .map_err(|e| GroupListsGenerationError::new_err(e.to_string()))?;
+        let plan =
+            collomatique_greedy_groups::build_generation_plan(&params, &colloscope, &request)
+                .map_err(|e| GroupListsGenerationError::new_err(e.to_string()))?;
 
         // The coverage labels, which is what the application's naming dialog
         // seeds its rows with — so the lists a script lands unrenamed are

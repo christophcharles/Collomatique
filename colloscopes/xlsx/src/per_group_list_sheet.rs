@@ -4,7 +4,6 @@ use rust_xlsxwriter::{Url, Worksheet};
 
 use collomatique_state_colloscopes::colloscope_params::Parameters;
 use collomatique_state_colloscopes::colloscopes::Colloscope;
-use collomatique_state_colloscopes::group_lists::GroupListFilling;
 use collomatique_state_colloscopes::ids::{GroupListId, StudentId};
 
 use crate::Error;
@@ -33,18 +32,11 @@ pub fn build(
     // 1. Group names for this group list
     let group_names: Vec<String> = group_list.map(crate::group_names_vec).unwrap_or_default();
 
-    // 2. Students per group (both automatic and prefilled sources)
+    // 2. Students per group from the colloscope
     let mut members: Vec<(i64, StudentId)> = Vec::new();
     if let Some(placements) = colloscope.group_list(gl_id) {
         for (student_id, group_number) in placements {
             members.push((*group_number as i64, *student_id));
-        }
-    }
-    if let Some(GroupListFilling::Prefilled { groups }) = group_list.map(|gl| gl.filling()) {
-        for (group_index, group) in groups.iter().enumerate() {
-            for student_id in &group.students {
-                members.push((group_index as i64, *student_id));
-            }
         }
     }
 
@@ -231,13 +223,11 @@ pub fn build(
 
 #[cfg(test)]
 mod tests {
-    use std::collections::BTreeSet;
+    use std::collections::{BTreeMap, BTreeSet};
 
-    use collomatique_state_colloscopes::group_lists::{
-        GroupList, GroupListFilling, GroupListParameters, PrefilledGroup,
-    };
-    use collomatique_state_colloscopes::ids::{NewId, StudentId};
-    use collomatique_state_colloscopes::{Data, GroupListOp, Op, StudentOp};
+    use collomatique_state_colloscopes::group_lists::{GroupList, GroupListParameters};
+    use collomatique_state_colloscopes::ids::{GroupListId, NewId, StudentId};
+    use collomatique_state_colloscopes::{ColloscopeOp, Data, GroupListOp, Op, StudentOp};
     use non_empty_string::NonEmptyString;
 
     use crate::test_util::{apply, build_and_parse, make_student};
@@ -246,6 +236,13 @@ mod tests {
         match id {
             Some(NewId::StudentId(id)) => id,
             other => panic!("expected StudentId, got {other:?}"),
+        }
+    }
+
+    fn unwrap_group_list(id: Option<NewId>) -> GroupListId {
+        match id {
+            Some(NewId::GroupListId(id)) => id,
+            other => panic!("expected GroupListId, got {other:?}"),
         }
     }
 
@@ -280,20 +277,23 @@ mod tests {
             ))),
         ));
 
-        let gl = GroupList::new(
-            GroupListParameters {
+        let gl = GroupList {
+            params: GroupListParameters {
                 name: "Maths".into(),
                 group_names: vec![Some(NonEmptyString::new("Groupe 1".into()).unwrap())],
                 ..Default::default()
             },
-            GroupListFilling::Prefilled {
-                groups: vec![PrefilledGroup {
-                    students: BTreeSet::from([st_zola, st_alpha, st_beta]),
-                }],
-            },
-        )
-        .unwrap();
-        apply(&mut data, Op::GroupList(GroupListOp::Add(gl)));
+            legacy_prefilled: true,
+            legacy_excluded_students: BTreeSet::new(),
+        };
+        let gl_id = unwrap_group_list(apply(&mut data, Op::GroupList(GroupListOp::Add(gl))));
+        apply(
+            &mut data,
+            Op::Colloscope(ColloscopeOp::SetGroupList(
+                gl_id,
+                BTreeMap::from([(st_zola, 0), (st_alpha, 0), (st_beta, 0)]),
+            )),
+        );
         data
     }
 

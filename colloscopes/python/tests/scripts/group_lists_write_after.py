@@ -68,19 +68,17 @@ doc.undo()
 assert doc.colloscope.interrogation(slot, week) == frozenset({0, 2})
 assert dict(doc.colloscope.group_list(served)) == {placed_low: 0, placed_high: 2}
 
-# A prefilled list holds its groups itself, so it has no placement row at all:
-# turning this one prefilled retires the whole row in a single repair, and not
-# one repair per student. The colles are untouched — they name group numbers,
-# and the list still has as many groups as before.
+# Turning an automatic list prefilled replaces its placement row directly with
+# the new prefilled groups (here all empty), so no cascade warning is emitted.
+# The colles are untouched — they name group numbers, and the list still has as
+# many groups as before.
 whole = served.to_data()
 whole.filling = collomatique.PrefilledGroups(
     [frozenset() for _name in whole.group_names]
 )
 result = group_lists.update(served, whole)
 
-assert [w.kind for w in result.warnings] == ["ClearColloscopeGroupListRow"]
-assert result.warnings[0].details == {"group_list": served.id}
-assert result.warnings[0].parent is None
+assert result.warnings == []
 assert doc.colloscope.group_list(served) is None
 assert doc.colloscope.interrogation(slot, week) == frozenset({0, 2})
 
@@ -371,15 +369,21 @@ assert doc.colloscope.interrogation(slot, week) == frozenset({0, 2})
 
 # Removing every list at once is the single removal run over the whole
 # collection, so each list drags along the same material: the associations that
-# named it, the colles those associations bounded, and — for the automatic one
-# — its placement row.
+# named it, the colles those associations bounded, and every non-empty placement
+# row (both automatic and prefilled lists live in `colloscope.group_lists`).
+non_empty_lists = sum(
+    1
+    for gl in group_lists
+    if (gl.is_prefilled and any(gl.groups))
+    or (not gl.is_prefilled and doc.colloscope.group_list(gl) is not None)
+)
 result = group_lists.remove_all()
 assert isinstance(result, collomatique.OpResult)
 assert not hasattr(result, "created")
 
 kinds = [w.kind for w in result.warnings]
 assert kinds.count("UnassignGroupList") == len(all_rows)
-assert kinds.count("ClearColloscopeGroupListRow") == 1
+assert kinds.count("ClearColloscopeGroupListRow") == non_empty_lists
 assert kinds.count("RemoveGroupsFromInterrogationCell") == 1
 
 assert len(group_lists) == 0

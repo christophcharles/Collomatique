@@ -17,7 +17,7 @@ use collomatique_state_colloscopes::{
     TextOrientation, WeekOp, WeekPatternOp,
     balancing::BalancingOptions,
     display_config, export_config,
-    group_lists::{GroupList, GroupListFilling, GroupListParameters, PrefilledGroup},
+    group_lists::{GroupList, GroupListParameters},
     ids::{PeriodId, WeekId},
     incompats::Incompatibility,
     pairings::{PairingRule, RulePart},
@@ -625,30 +625,19 @@ pub fn build_rich_data() -> Data {
     };
     let group_list_maths = apply_new_id!(
         &mut state,
-        Op::GroupList(GroupListOp::Add(
-            GroupList::new(maths_params.clone(), GroupListFilling::default()).unwrap(),
-        )),
+        Op::GroupList(GroupListOp::Add(GroupList {
+            params: maths_params,
+            legacy_prefilled: true,
+            legacy_excluded_students: BTreeSet::new(),
+        })),
         "group list maths",
         GroupListId
     );
     apply(
         &mut state,
-        Op::GroupList(GroupListOp::Update(
+        Op::Colloscope(ColloscopeOp::SetGroupList(
             group_list_maths,
-            GroupList::new(
-                maths_params,
-                GroupListFilling::Prefilled {
-                    groups: vec![
-                        PrefilledGroup {
-                            students: BTreeSet::from([student1, student2]),
-                        },
-                        PrefilledGroup {
-                            students: BTreeSet::from([student3]),
-                        },
-                    ],
-                },
-            )
-            .unwrap(),
+            BTreeMap::from([(student1, 0), (student2, 0), (student3, 1)]),
         )),
         "prefill group list maths",
     );
@@ -659,25 +648,13 @@ pub fn build_rich_data() -> Data {
     };
     let group_list_physics = apply_new_id!(
         &mut state,
-        Op::GroupList(GroupListOp::Add(
-            GroupList::new(physics_params.clone(), GroupListFilling::default()).unwrap(),
-        )),
+        Op::GroupList(GroupListOp::Add(GroupList {
+            params: physics_params,
+            legacy_prefilled: false,
+            legacy_excluded_students: BTreeSet::from([student4]),
+        })),
         "group list physics",
         GroupListId
-    );
-    apply(
-        &mut state,
-        Op::GroupList(GroupListOp::Update(
-            group_list_physics,
-            GroupList::new(
-                physics_params,
-                GroupListFilling::Automatic {
-                    excluded_students: BTreeSet::from([student4]),
-                },
-            )
-            .unwrap(),
-        )),
-        "exclusions group list physics",
     );
     apply(
         &mut state,
@@ -1121,14 +1098,14 @@ fn check_all_sections_populated(data: &Data) {
             .group_lists
             .group_list_map
             .values()
-            .any(|group_list| group_list.filling().is_prefilled())
+            .any(|group_list| group_list.is_prefilled())
     );
     assert!(
         params
             .group_lists
             .group_list_map
             .values()
-            .any(|group_list| !group_list.filling().is_prefilled())
+            .any(|group_list| !group_list.is_prefilled())
     );
     assert!(!params.group_lists.subjects_associations.is_empty());
 

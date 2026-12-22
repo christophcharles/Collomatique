@@ -17,7 +17,7 @@ const EXCLUDED_STUDENT: &str =
 fn builds_with_group_list_association() {
     let (inner, _caveats) = deserialize_data(WITH_ASSOC).expect("fixture should decode");
     // Every period has a group-list association -> model builds. Passes today.
-    let _ = build_model(&inner.params);
+    let _ = build_model(&inner.params, &inner.colloscope);
 }
 
 #[test]
@@ -31,7 +31,7 @@ fn builds_without_group_list_association() {
     // extras.rs, so the build panics with
     // `UndeclaredExtra(InterrogationHasGroups { slot: SlotId(169), week: GlobalWeek(24) })`.
     let (inner, _caveats) = deserialize_data(WITHOUT_ASSOC).expect("fixture should decode");
-    let _ = build_model(&inner.params);
+    let _ = build_model(&inner.params, &inner.colloscope);
 }
 
 #[test]
@@ -52,5 +52,5 @@ fn builds_with_a_student_excluded_from_the_automatic_group_list() {
     // branch of the latter now makes an excluded student's extra infeasible, the
     // same way a `Prefilled` list with no group for them already did.
     let (inner, _caveats) = deserialize_data(EXCLUDED_STUDENT).expect("fixture should decode");
-    let _ = build_model(&inner.params);
+    let _ = build_model(&inner.params, &inner.colloscope);
 }

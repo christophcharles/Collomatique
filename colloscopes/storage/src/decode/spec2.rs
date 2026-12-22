@@ -364,7 +364,7 @@ fn reconstruct(blocks: Blocks) -> Result<InnerData, DecodeError> {
         &students,
         &assignments,
     )?;
-    let group_lists = reconstruct_group_lists(
+    let (group_lists, prefilled_placements) = reconstruct_group_lists(
         blocks.group_lists.unwrap_or_default(),
         blocks.group_list_associations.unwrap_or_default(),
         &periods,
@@ -394,7 +394,11 @@ fn reconstruct(blocks: Blocks) -> Result<InnerData, DecodeError> {
         balancing,
     };
 
-    let colloscope = reconstruct_colloscope(blocks.colloscope.unwrap_or_default(), &params)?;
+    let colloscope = reconstruct_colloscope(
+        blocks.colloscope.unwrap_or_default(),
+        &params,
+        prefilled_placements,
+    )?;
     let (display_config, export_config) = if let Some(legacy) = blocks.export_config {
         migrate_legacy_export_config(legacy, &params)
     } else {
@@ -1093,19 +1097,29 @@ fn reconstruct_incompat_overrides(
     Ok(())
 }
 
+#[allow(clippy::type_complexity)]
 fn reconstruct_group_lists(
     block: format::group_lists::GroupLists,
     associations: format::group_list_associations::GroupListAssociations,
     periods: &mem::periods::Periods,
     subjects: &mem::subjects::Subjects,
     students: &mem::students::Students,
-) -> Result<mem::group_lists::GroupLists, DecodeError> {
+) -> Result<
+    (
+        mem::group_lists::GroupLists,
+        BTreeMap<GroupListId, BTreeMap<StudentId, u32>>,
+    ),
+    DecodeError,
+> {
     let mut group_list_map = BTreeMap::new();
+    let mut prefilled_placements: BTreeMap<GroupListId, BTreeMap<StudentId, u32>> = BTreeMap::new();
     for group_list in block.into_inner() {
         let raw_id = group_list.id;
+        let group_list_id = id::<GroupListId>(raw_id);
+        let group_count = group_list.group_names.len();
         // The student ids of the filling, kept raw so they can be checked
-        // after the internal seal below (same order as the pairings block:
-        // seal first, then references).
+        // after the spec-2 prefilled consistency checks below (same order as
+        // the pairings block: internal consistency first, then references).
         let raw_students: Vec<u64> = match &group_list.filling {
             format::group_lists::Filling::Prefilled(prefilled) => prefilled
                 .groups
@@ -1116,22 +1130,28 @@ fn reconstruct_group_lists(
                 automatic.excluded_students.iter().copied().collect()
             }
         };
-        let filling = match group_list.filling {
+        let (legacy_prefilled, legacy_excluded_students, placements) = match group_list.filling {
             format::group_lists::Filling::Prefilled(prefilled) => {
-                mem::group_lists::GroupListFilling::Prefilled {
-                    groups: prefilled
-                        .groups
-                        .into_iter()
-                        .map(|group| mem::group_lists::PrefilledGroup {
-                            students: id_set(group.students),
-                        })
-                        .collect(),
+                if prefilled.groups.len() != group_count {
+                    return Err(DecodeError::InconsistentGroupList(raw_id));
                 }
+                let mut placements = BTreeMap::new();
+                for (group_idx, group) in prefilled.groups.into_iter().enumerate() {
+                    let group_num = u32::try_from(group_idx)
+                        .map_err(|_| DecodeError::InconsistentGroupList(raw_id))?;
+                    for student_raw in group.students.into_inner() {
+                        if placements
+                            .insert(id::<StudentId>(student_raw), group_num)
+                            .is_some()
+                        {
+                            return Err(DecodeError::InconsistentGroupList(raw_id));
+                        }
+                    }
+                }
+                (true, BTreeSet::new(), Some(placements))
             }
             format::group_lists::Filling::Automatic(automatic) => {
-                mem::group_lists::GroupListFilling::Automatic {
-                    excluded_students: id_set(automatic.excluded_students),
-                }
+                (false, id_set(automatic.excluded_students), None)
             }
         };
         let params = mem::group_lists::GroupListParameters {
@@ -1139,10 +1159,11 @@ fn reconstruct_group_lists(
             students_per_group: range(group_list.students_per_group),
             group_names: group_list.group_names,
         };
-        // Honest decode: an inconsistent (params, filling) pair is a hard
-        // error here rather than being caught later by layer 3.
-        let value = mem::group_lists::GroupList::new(params, filling)
-            .map_err(|_| DecodeError::InconsistentGroupList(raw_id))?;
+        let value = mem::group_lists::GroupList {
+            params,
+            legacy_prefilled,
+            legacy_excluded_students,
+        };
         for student_raw in raw_students {
             if students
                 .student_map
@@ -1157,7 +1178,12 @@ fn reconstruct_group_lists(
                 });
             }
         }
-        group_list_map.insert(id::<GroupListId>(raw_id), value);
+        if let Some(placements) = placements
+            && !placements.is_empty()
+        {
+            prefilled_placements.insert(group_list_id, placements);
+        }
+        group_list_map.insert(group_list_id, value);
     }
 
     // The associations table is sparse: one row per associated
@@ -1217,10 +1243,13 @@ fn reconstruct_group_lists(
         );
     }
 
-    Ok(mem::group_lists::GroupLists {
-        group_list_map: group_list_map.into(),
-        subjects_associations: subjects_associations.into(),
-    })
+    Ok((
+        mem::group_lists::GroupLists {
+            group_list_map: group_list_map.into(),
+            subjects_associations: subjects_associations.into(),
+        },
+        prefilled_placements,
+    ))
 }
 
 fn limits(limits: format::settings::Limits) -> mem::settings::Limits {
@@ -1441,6 +1470,7 @@ fn reconstruct_balancing(
 fn reconstruct_colloscope(
     block: format::colloscope::Colloscope,
     params: &mem::colloscope_params::Parameters,
+    prefilled_placements: BTreeMap<GroupListId, BTreeMap<StudentId, u32>>,
 ) -> Result<mem::colloscopes::Colloscope, DecodeError> {
     let interrogations = block.interrogations.into_inner();
     let filled_group_lists = block.group_lists;
@@ -1520,10 +1550,10 @@ fn reconstruct_colloscope(
             return Err(DecodeError::InvalidColloscopeGroupList(row.group_list_id));
         };
         if group_list.is_prefilled() {
-            // A prefilled list's composition lives in the GroupLists block.
+            // In spec 2, a prefilled list's composition lives in the GroupLists block.
             return Err(DecodeError::InvalidColloscopeGroupList(row.group_list_id));
         }
-        let excluded_students = group_list.filling().excluded_students();
+        let excluded_students = group_list.excluded_students();
         let group_count = group_list.params().group_names.len() as u32;
         let mut placements: BTreeMap<StudentId, u32> = BTreeMap::new();
         for placement in row.students.into_inner() {
@@ -1562,6 +1592,10 @@ fn reconstruct_colloscope(
         if !placements.is_empty() {
             colloscope.set_group_list(group_list_id, placements);
         }
+    }
+
+    for (group_list_id, placements) in prefilled_placements {
+        colloscope.set_group_list(group_list_id, placements);
     }
 
     Ok(colloscope)

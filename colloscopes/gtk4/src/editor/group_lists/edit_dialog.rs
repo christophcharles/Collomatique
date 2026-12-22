@@ -54,6 +54,7 @@ pub struct Dialog {
 pub enum DialogInput {
     Show(
         collomatique_state_colloscopes::group_lists::GroupList,
+        BTreeMap<collomatique_state_colloscopes::StudentId, u32>,
         BTreeMap<
             collomatique_state_colloscopes::StudentId,
             collomatique_state_colloscopes::students::Student,
@@ -75,7 +76,10 @@ pub enum DialogInput {
 
 #[derive(Debug)]
 pub enum DialogOutput {
-    Accepted(collomatique_state_colloscopes::group_lists::GroupList),
+    Accepted(
+        collomatique_state_colloscopes::group_lists::GroupList,
+        BTreeMap<collomatique_state_colloscopes::StudentId, u32>,
+    ),
     /// The dialog just closed: whoever owns the window underneath should bring
     /// it back to the front, because Windows will not do it on its own.
     PresentParent,
@@ -366,20 +370,17 @@ impl SimpleComponent for Dialog {
         self.should_redraw = false;
         self.move_front = false;
         match msg {
-            DialogInput::Show(group_list_data, filtered_students) => {
+            DialogInput::Show(group_list_data, placements, filtered_students) => {
                 self.hidden = false;
                 self.move_front = true;
                 self.should_redraw = true;
                 self.filtered_students = filtered_students;
-                self.prefill_mode = match group_list_data.filling() {
-                    collomatique_state_colloscopes::group_lists::GroupListFilling::Automatic {
-                        ..
-                    } => PrefillMode::Automatic,
-                    collomatique_state_colloscopes::group_lists::GroupListFilling::Prefilled {
-                        ..
-                    } => PrefillMode::Prefilled,
+                self.prefill_mode = if group_list_data.is_prefilled() {
+                    PrefillMode::Prefilled
+                } else {
+                    PrefillMode::Automatic
                 };
-                self.update_from_data(group_list_data);
+                self.update_from_data(group_list_data, placements);
 
                 self.update_ordered_students();
                 self.update_group_name_entries();
@@ -396,12 +397,10 @@ impl SimpleComponent for Dialog {
                 if !self.hidden {
                     self.hidden = true;
                     sender.output(DialogOutput::PresentParent).unwrap();
-                    let group_list = collomatique_state_colloscopes::group_lists::GroupList::new(
-                        self.generate_params(),
-                        self.generate_filling(),
-                    )
-                    .expect("dialog maintains group count and student uniqueness by construction");
-                    sender.output(DialogOutput::Accepted(group_list)).unwrap();
+                    let (group_list, placements) = self.generate_group_list_and_placements();
+                    sender
+                        .output(DialogOutput::Accepted(group_list, placements))
+                        .unwrap();
                 }
             }
             DialogInput::UpdateSelectedName(name) => {
@@ -508,7 +507,11 @@ impl Dialog {
             .sort_by_key(|(id, firstname, surname)| (surname.clone(), firstname.clone(), *id));
     }
 
-    fn update_from_data(&mut self, data: collomatique_state_colloscopes::group_lists::GroupList) {
+    fn update_from_data(
+        &mut self,
+        data: collomatique_state_colloscopes::group_lists::GroupList,
+        placements: BTreeMap<collomatique_state_colloscopes::StudentId, u32>,
+    ) {
         let params = data.params();
         self.selected_name = params.name.clone();
         self.selected_students_per_group_minimum = params.students_per_group.start().get();
@@ -526,51 +529,51 @@ impl Dialog {
 
         let group_count = self.group_count();
 
-        match data.filling() {
-            collomatique_state_colloscopes::group_lists::GroupListFilling::Automatic {
-                excluded_students,
-            } => {
-                // Load excluded students
-                self.excluded_students = excluded_students.clone();
-                // Create empty group data for prefilled mode (in case user switches)
-                self.available_students = self.filtered_students.keys().copied().collect();
-                self.group_data = (0..group_count)
-                    .map(|index| GroupEntryData {
-                        group_name: self.group_name(index),
-                        available_students: self.available_students.clone(),
-                        filtered_students: self.filtered_students.clone(),
-                        students: vec![],
-                        selected_student_count: 0,
-                    })
-                    .collect();
+        if !data.is_prefilled() {
+            // Load excluded students
+            self.excluded_students = data.excluded_students().clone();
+            // Create empty group data for prefilled mode (in case user switches)
+            self.available_students = self.filtered_students.keys().copied().collect();
+            self.group_data = (0..group_count)
+                .map(|index| GroupEntryData {
+                    group_name: self.group_name(index),
+                    available_students: self.available_students.clone(),
+                    filtered_students: self.filtered_students.clone(),
+                    students: vec![],
+                    selected_student_count: 0,
+                })
+                .collect();
+        } else {
+            // Clear excluded students for automatic mode (in case user switches)
+            self.excluded_students = BTreeSet::new();
+            // Reconstruct groups from placements
+            let mut groups = vec![BTreeSet::new(); group_count];
+            for (student_id, group_idx) in placements {
+                if let Some(slot) = groups.get_mut(group_idx as usize) {
+                    slot.insert(student_id);
+                }
             }
-            collomatique_state_colloscopes::group_lists::GroupListFilling::Prefilled { groups } => {
-                // Clear excluded students for automatic mode (in case user switches)
-                self.excluded_students = BTreeSet::new();
-                // Load prefilled groups
-                let selected_students: BTreeSet<_> = groups
-                    .iter()
-                    .flat_map(|g| g.students.iter().copied())
-                    .collect();
-                self.available_students = self
-                    .filtered_students
-                    .keys()
-                    .filter(|id| !selected_students.contains(*id))
-                    .copied()
-                    .collect();
-                // Use data from prefilled groups (should match group_names.len())
-                self.group_data = groups
-                    .iter()
-                    .enumerate()
-                    .map(|(index, group)| GroupEntryData {
-                        group_name: self.group_name(index),
-                        available_students: self.available_students.clone(),
-                        filtered_students: self.filtered_students.clone(),
-                        students: group.students.iter().map(|x| Some(*x)).collect(),
-                        selected_student_count: group.students.len() as u32,
-                    })
-                    .collect();
-            }
+            let selected_students: BTreeSet<_> = groups
+                .iter()
+                .flat_map(|students| students.iter().copied())
+                .collect();
+            self.available_students = self
+                .filtered_students
+                .keys()
+                .filter(|id| !selected_students.contains(*id))
+                .copied()
+                .collect();
+            self.group_data = groups
+                .iter()
+                .enumerate()
+                .map(|(index, students)| GroupEntryData {
+                    group_name: self.group_name(index),
+                    available_students: self.available_students.clone(),
+                    filtered_students: self.filtered_students.clone(),
+                    students: students.iter().map(|x| Some(*x)).collect(),
+                    selected_student_count: students.len() as u32,
+                })
+                .collect();
         }
     }
 
@@ -697,34 +700,46 @@ impl Dialog {
         }
     }
 
-    fn generate_filling(&self) -> collomatique_state_colloscopes::group_lists::GroupListFilling {
+    fn generate_group_list_and_placements(
+        &self,
+    ) -> (
+        collomatique_state_colloscopes::group_lists::GroupList,
+        BTreeMap<collomatique_state_colloscopes::StudentId, u32>,
+    ) {
+        let params = self.generate_params();
         match self.prefill_mode {
-            PrefillMode::Automatic => {
-                collomatique_state_colloscopes::group_lists::GroupListFilling::Automatic {
-                    excluded_students: self.excluded_students.clone(),
-                }
-            }
+            PrefillMode::Automatic => (
+                collomatique_state_colloscopes::group_lists::GroupList {
+                    params,
+                    legacy_prefilled: false,
+                    legacy_excluded_students: self.excluded_students.clone(),
+                },
+                BTreeMap::new(),
+            ),
             PrefillMode::Prefilled => {
                 let entries_count = self.group_count();
-                collomatique_state_colloscopes::group_lists::GroupListFilling::Prefilled {
-                    groups: (0..entries_count)
-                        .map(|index| {
-                            let students = match self.group_data.get(index) {
-                                Some(group) => {
-                                    let student_count = group.selected_student_count as usize;
-                                    group
-                                        .students
-                                        .iter()
-                                        .take(student_count)
-                                        .filter_map(|student| *student)
-                                        .collect()
-                                }
-                                None => BTreeSet::new(),
-                            };
-                            collomatique_state_colloscopes::group_lists::PrefilledGroup { students }
-                        })
-                        .collect(),
+                let mut placements = BTreeMap::new();
+                for index in 0..entries_count {
+                    if let Some(group) = self.group_data.get(index) {
+                        let student_count = group.selected_student_count as usize;
+                        for student_id in group
+                            .students
+                            .iter()
+                            .take(student_count)
+                            .filter_map(|student| *student)
+                        {
+                            placements.insert(student_id, index as u32);
+                        }
+                    }
                 }
+                (
+                    collomatique_state_colloscopes::group_lists::GroupList {
+                        params,
+                        legacy_prefilled: true,
+                        legacy_excluded_students: BTreeSet::new(),
+                    },
+                    placements,
+                )
             }
         }
     }

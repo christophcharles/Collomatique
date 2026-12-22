@@ -20,19 +20,20 @@
 //! half detached and half holding the document is the one shape the boundary
 //! refuses.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 
 use pyo3::exceptions::PyTypeError;
 use pyo3::prelude::*;
 use pyo3::types::{PyFrozenSet, PyList};
 
 use collomatique_state_colloscopes::PeriodId as RawPeriodId;
+use collomatique_state_colloscopes::StudentId as RawStudentId;
 use collomatique_state_colloscopes::SubjectId as RawSubjectId;
 use collomatique_state_colloscopes::group_lists::GroupList as RawGroupList;
 
 use crate::Document;
 use crate::collections::{Period, Subject};
-use crate::data::{GroupListData, Value as _};
+use crate::data::{GroupListData, GroupListWithPlacements, Value as _};
 use crate::handles::{argument, shown};
 use crate::ids::{IdClass as _, PeriodId, SubjectId};
 
@@ -111,16 +112,26 @@ impl GroupListsGenerationResult {
 /// getters afterwards only hand out references to these objects.
 pub(crate) fn build(
     py: Python<'_>,
-    entries: Vec<(RawGroupList, BTreeSet<(RawPeriodId, RawSubjectId)>)>,
+    entries: Vec<(
+        RawGroupList,
+        BTreeMap<RawStudentId, u32>,
+        BTreeSet<(RawPeriodId, RawSubjectId)>,
+    )>,
     skipped: &BTreeSet<(RawPeriodId, RawSubjectId)>,
 ) -> PyResult<Py<GroupListsGenerationResult>> {
     let counts = (entries.len(), skipped.len());
 
     let built: Vec<Bound<'_, PyAny>> = entries
-        .iter()
-        .map(|(group_list, covered)| {
-            let value = GroupListData::to_py(py, group_list)?;
-            let coverage = coverage_to_py(py, covered)?;
+        .into_iter()
+        .map(|(group_list, placements, covered)| {
+            let value = GroupListData::to_py(
+                py,
+                &GroupListWithPlacements {
+                    group_list,
+                    placements,
+                },
+            )?;
+            let coverage = coverage_to_py(py, &covered)?;
             Ok((value, coverage).into_pyobject(py)?.into_any())
         })
         .collect::<PyResult<_>>()?;
@@ -164,7 +175,13 @@ fn coverage_to_py<'py>(
 pub(crate) fn entries_from_py(
     doc: &Py<Document>,
     obj: &Bound<'_, PyAny>,
-) -> PyResult<Vec<(RawGroupList, BTreeSet<(RawPeriodId, RawSubjectId)>)>> {
+) -> PyResult<
+    Vec<(
+        RawGroupList,
+        BTreeMap<RawStudentId, u32>,
+        BTreeSet<(RawPeriodId, RawSubjectId)>,
+    )>,
+> {
     let items = obj.try_iter().map_err(|_| {
         PyTypeError::new_err(format!(
             "add_generated takes a list of (GroupListData, coverage) pairs, and {} cannot be \
@@ -185,8 +202,11 @@ pub(crate) fn entries_from_py(
                     ))
                 })?;
 
-            let group_list = GroupListData::from_py(doc, &value)?;
-            Ok((group_list, coverage_from_py(doc, &coverage)?))
+            let GroupListWithPlacements {
+                group_list,
+                placements,
+            } = GroupListData::from_py(doc, &value)?;
+            Ok((group_list, placements, coverage_from_py(doc, &coverage)?))
         })
         .collect()
 }

@@ -7,10 +7,11 @@ use collomatique_ops::GroupListsUpdateOp;
 
 use crate::widgets::period_selector;
 
-/// One generated list: the sealed group list and the `(period, subject)` pairs it must be
+/// One generated list: the group list, its placements, and the `(period, subject)` pairs it must be
 /// associated to — the payload `GroupListsUpdateOp::AddGeneratedGroupLists` takes.
 type GeneratedList = (
     collomatique_state_colloscopes::group_lists::GroupList,
+    std::collections::BTreeMap<collomatique_state_colloscopes::StudentId, u32>,
     std::collections::BTreeSet<(
         collomatique_state_colloscopes::PeriodId,
         collomatique_state_colloscopes::SubjectId,
@@ -25,7 +26,10 @@ mod naming_dialog;
 
 #[derive(Debug)]
 pub enum GroupListsInput {
-    Update(collomatique_state_colloscopes::colloscope_params::Parameters),
+    Update(
+        collomatique_state_colloscopes::colloscope_params::Parameters,
+        collomatique_state_colloscopes::colloscopes::Colloscope,
+    ),
     SelectPeriod(collomatique_state_colloscopes::PeriodId),
 
     EditGroupList(collomatique_state_colloscopes::GroupListId),
@@ -34,13 +38,17 @@ pub enum GroupListsInput {
     /// Removes every group list the document holds, in one operation.
     DeleteAllGroupLists,
     AddGroupList,
-    GroupListSelected(collomatique_state_colloscopes::group_lists::GroupList),
+    GroupListSelected(
+        collomatique_state_colloscopes::group_lists::GroupList,
+        std::collections::BTreeMap<collomatique_state_colloscopes::StudentId, u32>,
+    ),
 
     /// "Générer des listes automatiquement" was clicked.
     GenerateClicked,
     GenerationConfigAccepted(
         collomatique_greedy_groups::GenerationRequest,
         collomatique_state_colloscopes::colloscope_params::Parameters,
+        collomatique_state_colloscopes::colloscopes::Colloscope,
     ),
     GenerationConfigCancelled,
     /// The greedy answer was validated as it stands: it is the result.
@@ -70,6 +78,7 @@ pub struct GroupLists {
     /// rather than field by field because the generation dialog echoes them
     /// back to the rest of the chain (see `generate_dialog`).
     params: collomatique_state_colloscopes::colloscope_params::Parameters,
+    colloscope: collomatique_state_colloscopes::colloscopes::Colloscope,
 
     group_list_entries: FactoryVecDeque<group_lists_display::Entry>,
     selected_period: Option<collomatique_state_colloscopes::PeriodId>,
@@ -373,8 +382,8 @@ impl Component for GroupLists {
             .transient_for(&root)
             .launch(())
             .forward(sender.input_sender(), |msg| match msg {
-                edit_dialog::DialogOutput::Accepted(group_list) => {
-                    GroupListsInput::GroupListSelected(group_list)
+                edit_dialog::DialogOutput::Accepted(group_list, placements) => {
+                    GroupListsInput::GroupListSelected(group_list, placements)
                 }
                 edit_dialog::DialogOutput::PresentParent => GroupListsInput::PresentParent,
             });
@@ -383,8 +392,8 @@ impl Component for GroupLists {
             .transient_for(&root)
             .launch(())
             .forward(sender.input_sender(), |msg| match msg {
-                generate_dialog::DialogOutput::Accepted(request, params) => {
-                    GroupListsInput::GenerationConfigAccepted(request, params)
+                generate_dialog::DialogOutput::Accepted(request, params, colloscope) => {
+                    GroupListsInput::GenerationConfigAccepted(request, params, colloscope)
                 }
                 generate_dialog::DialogOutput::Cancelled => {
                     GroupListsInput::GenerationConfigCancelled
@@ -407,6 +416,7 @@ impl Component for GroupLists {
 
         let model = GroupLists {
             params: collomatique_state_colloscopes::colloscope_params::Parameters::default(),
+            colloscope: collomatique_state_colloscopes::colloscopes::Colloscope::default(),
             group_list_entries,
             selected_period: None,
             period_selector,
@@ -425,8 +435,9 @@ impl Component for GroupLists {
 
     fn update(&mut self, message: Self::Input, sender: ComponentSender<Self>, _root: &Self::Root) {
         match message {
-            GroupListsInput::Update(params) => {
+            GroupListsInput::Update(params, colloscope) => {
                 self.params = params;
+                self.colloscope = colloscope;
 
                 period_selector::reconcile_selected_period(
                     &self.params.periods,
@@ -452,16 +463,21 @@ impl Component for GroupLists {
                 // it hands them back on `Accepted`.
                 self.generate_dialog
                     .sender()
-                    .send(generate_dialog::DialogInput::Show(self.params.clone()))
+                    .send(generate_dialog::DialogInput::Show(
+                        self.params.clone(),
+                        self.colloscope.clone(),
+                    ))
                     .unwrap();
             }
-            GroupListsInput::GenerationConfigAccepted(request, params) => {
+            GroupListsInput::GenerationConfigAccepted(request, params, colloscope) => {
                 // Hand the request to the naming dialog against the parameters the config dialog
                 // echoed back, so the plan and the greedy run from exactly what the user
                 // configured against.
                 self.naming_dialog
                     .sender()
-                    .send(naming_dialog::DialogInput::Show(request, params))
+                    .send(naming_dialog::DialogInput::Show(
+                        request, params, colloscope,
+                    ))
                     .unwrap();
             }
             GroupListsInput::GenerationConfigCancelled => {
@@ -490,21 +506,13 @@ impl Component for GroupLists {
 
                 // A brand new list opens on the prefilled mode: the point of the
                 // merged dialog is to fill the groups while setting them up.
-                let group_list_filling =
-                    collomatique_state_colloscopes::group_lists::GroupListFilling::Prefilled {
-                        groups: vec![
-                            collomatique_state_colloscopes::group_lists::PrefilledGroup::default();
-                            group_count
-                        ],
-                    };
+                let group_list = collomatique_state_colloscopes::group_lists::GroupList {
+                    params: group_list_params,
+                    legacy_prefilled: true,
+                    legacy_excluded_students: std::collections::BTreeSet::new(),
+                };
 
-                let group_list = collomatique_state_colloscopes::group_lists::GroupList::new(
-                    group_list_params,
-                    group_list_filling,
-                )
-                .expect("as many empty prefilled groups as group names");
-
-                self.show_edit_dialog(group_list);
+                self.show_edit_dialog(group_list, std::collections::BTreeMap::new());
             }
             GroupListsInput::EditGroupList(group_list_id) => {
                 let group_list = self
@@ -514,12 +522,20 @@ impl Component for GroupLists {
                     .get(&group_list_id)
                     .expect("Group list ID should be valid")
                     .clone();
+                let placements = if group_list.is_prefilled() {
+                    self.colloscope
+                        .group_list(group_list_id)
+                        .cloned()
+                        .unwrap_or_default()
+                } else {
+                    std::collections::BTreeMap::new()
+                };
                 self.selection_reason = GroupListSelectionReason::Edit(group_list_id);
 
-                self.show_edit_dialog(group_list);
+                self.show_edit_dialog(group_list, placements);
             }
             GroupListsInput::DuplicateGroupList(group_list_id) => {
-                let group_list = self
+                let mut group_list = self
                     .params
                     .group_lists
                     .group_list_map
@@ -528,19 +544,21 @@ impl Component for GroupLists {
                     .clone();
 
                 // The copy is a brand new list: it inherits the parameters and the
-                // filling, but neither the subject associations nor any colloscope
-                // placement.
-                let (mut group_list_params, group_list_filling) = group_list.into_parts();
-                group_list_params.name = format!("{} (copie)", group_list_params.name);
-                let group_list = collomatique_state_colloscopes::group_lists::GroupList::new(
-                    group_list_params,
-                    group_list_filling,
-                )
-                .expect("renaming a valid group list keeps it valid");
+                // prefilled placements (if prefilled), but neither the subject
+                // associations nor any automatic colloscope placements.
+                group_list.params.name = format!("{} (copie)", group_list.params.name);
+                let placements = if group_list.is_prefilled() {
+                    self.colloscope
+                        .group_list(group_list_id)
+                        .cloned()
+                        .unwrap_or_default()
+                } else {
+                    std::collections::BTreeMap::new()
+                };
 
                 self.selection_reason = GroupListSelectionReason::New;
 
-                self.show_edit_dialog(group_list);
+                self.show_edit_dialog(group_list, placements);
             }
             GroupListsInput::DeleteGroupList(id) => {
                 sender
@@ -556,22 +574,41 @@ impl Component for GroupLists {
                     ))
                     .unwrap();
             }
-            GroupListsInput::GroupListSelected(group_list) => match self.selection_reason {
-                GroupListSelectionReason::New => {
-                    sender
-                        .output(GroupListsOutput::UpdateOp(
-                            GroupListsUpdateOp::AddNewGroupList(group_list),
-                        ))
-                        .unwrap();
+            GroupListsInput::GroupListSelected(group_list, placements) => {
+                match self.selection_reason {
+                    GroupListSelectionReason::New => {
+                        sender
+                            .output(GroupListsOutput::UpdateOp(
+                                GroupListsUpdateOp::AddNewGroupList(group_list, placements),
+                            ))
+                            .unwrap();
+                    }
+                    GroupListSelectionReason::Edit(group_list_id) => {
+                        let was_prefilled = self
+                            .params
+                            .group_lists
+                            .group_list_map
+                            .get(&group_list_id)
+                            .is_some_and(|gl| gl.is_prefilled());
+                        let placements_opt = if group_list.is_prefilled() {
+                            Some(placements)
+                        } else if was_prefilled {
+                            Some(std::collections::BTreeMap::new())
+                        } else {
+                            None
+                        };
+                        sender
+                            .output(GroupListsOutput::UpdateOp(
+                                GroupListsUpdateOp::UpdateGroupList(
+                                    group_list_id,
+                                    group_list,
+                                    placements_opt,
+                                ),
+                            ))
+                            .unwrap();
+                    }
                 }
-                GroupListSelectionReason::Edit(group_list_id) => {
-                    sender
-                        .output(GroupListsOutput::UpdateOp(
-                            GroupListsUpdateOp::UpdateGroupList(group_list_id, group_list),
-                        ))
-                        .unwrap();
-                }
-            },
+            }
             GroupListsInput::PresentParent => {
                 sender.output(GroupListsOutput::PresentParent).unwrap();
             }
@@ -614,7 +651,11 @@ impl GroupLists {
         format!("Associez une liste de groupes à chaque matière ({period_count} {word}).")
     }
 
-    fn show_edit_dialog(&self, group_list: collomatique_state_colloscopes::group_lists::GroupList) {
+    fn show_edit_dialog(
+        &self,
+        group_list: collomatique_state_colloscopes::group_lists::GroupList,
+        placements: std::collections::BTreeMap<collomatique_state_colloscopes::StudentId, u32>,
+    ) {
         // Pass all students - exclusion is handled inside the dialog
         let filtered_students = self
             .params
@@ -628,6 +669,7 @@ impl GroupLists {
             .sender()
             .send(edit_dialog::DialogInput::Show(
                 group_list,
+                placements,
                 filtered_students,
             ))
             .unwrap();

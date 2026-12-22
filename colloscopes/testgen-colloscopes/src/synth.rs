@@ -7,7 +7,7 @@
 
 use rand::Rng;
 use rand_chacha::ChaCha8Rng;
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::num::NonZeroU32;
 
 use collomatique_state_colloscopes::{
@@ -15,7 +15,7 @@ use collomatique_state_colloscopes::{
     SubjectParameters, SubjectPeriodicity,
     balancing::BalancingOptions,
     display_config, export_config,
-    group_lists::{GroupListFilling, GroupListParameters, PrefilledGroup},
+    group_lists::GroupListParameters,
     ids::{PeriodId, SlotId, StudentId, SubjectId, TeacherId, WeekId, WeekPatternId},
     incompats::{IncompatLevel, Incompatibility},
     pairings::{PairingRule, RulePart},
@@ -323,29 +323,26 @@ pub fn group_list_parameters(rng: &mut ChaCha8Rng, group_count: usize) -> GroupL
     }
 }
 
-/// Builds a prefilled filling with exactly `group_count` groups over a
-/// duplicate-free subset of `student_ids`
-pub fn prefilled_filling(
+/// Builds random student→group placements over `0..group_count` for a
+/// subset of `student_ids`.
+pub fn prefilled_placements(
     rng: &mut ChaCha8Rng,
     group_count: usize,
     student_ids: &[StudentId],
-) -> GroupListFilling {
-    let mut groups: Vec<PrefilledGroup> = (0..group_count)
-        .map(|_| PrefilledGroup::default())
-        .collect();
+) -> BTreeMap<StudentId, u32> {
+    let mut placements = BTreeMap::new();
     if group_count > 0 {
         for student_id in subset(rng, student_ids, 0.5) {
-            let group = rng.random_range(0..group_count);
-            groups[group].students.insert(student_id);
+            let group = rng.random_range(0..group_count) as u32;
+            placements.insert(student_id, group);
         }
     }
-    GroupListFilling::Prefilled { groups }
+    placements
 }
 
-pub fn automatic_filling(rng: &mut ChaCha8Rng, student_ids: &[StudentId]) -> GroupListFilling {
-    GroupListFilling::Automatic {
-        excluded_students: subset(rng, student_ids, 0.2).into_iter().collect(),
-    }
+/// Builds a random set of legacy excluded students.
+pub fn excluded_students(rng: &mut ChaCha8Rng, student_ids: &[StudentId]) -> BTreeSet<StudentId> {
+    subset(rng, student_ids, 0.2).into_iter().collect()
 }
 
 pub fn limits(rng: &mut ChaCha8Rng) -> Limits {

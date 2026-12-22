@@ -2619,7 +2619,6 @@ mod tests {
     use chrono::NaiveTime;
     use collomatique_python_runner::{Host, SendError, TakenDocument};
     use collomatique_sheets::{Cell, ColId, RowId};
-    use collomatique_state_colloscopes::group_lists::GroupListFilling;
     use collomatique_state_colloscopes::{Data, SubjectPeriodicity};
     use collomatique_time::Weekday;
 
@@ -4411,12 +4410,22 @@ mod tests {
         let s_chloe = student_id(&run1.data, "Chloé");
         let s_david = student_id(&run1.data, "David");
 
-        let GroupListFilling::Prefilled { groups } = pref_gl.filling() else {
-            panic!("expected prefilled groups");
-        };
-        assert_eq!(groups[0].students, BTreeSet::from([s_alice, s_bob]));
-        assert_eq!(groups[1].students, BTreeSet::from([s_chloe]));
-        assert_eq!(groups[2].students, BTreeSet::from([s_david]));
+        assert!(pref_gl.is_prefilled());
+        let placements = run1
+            .data
+            .get_inner_data()
+            .colloscope
+            .group_list(pref_id)
+            .expect("expected prefilled placements");
+        assert_eq!(
+            placements,
+            &std::collections::BTreeMap::from([
+                (s_alice, 0),
+                (s_bob, 0),
+                (s_chloe, 1),
+                (s_david, 2),
+            ])
+        );
 
         // Pass 2: Move Alice from G1 to G2 and keep Bob in G1 (idempotency + move!)
         let csv_pass2 = tmp.write_file(
@@ -4442,12 +4451,22 @@ mod tests {
             .group_list_map
             .get(&pref_id)
             .unwrap();
-        let GroupListFilling::Prefilled { groups: groups2 } = pref_gl2.filling() else {
-            panic!("expected prefilled groups");
-        };
-        assert_eq!(groups2[0].students, BTreeSet::from([s_bob]));
-        assert_eq!(groups2[1].students, BTreeSet::from([s_chloe, s_alice]));
-        assert_eq!(groups2[2].students, BTreeSet::from([s_david]));
+        assert!(pref_gl2.is_prefilled());
+        let placements2 = run2
+            .data
+            .get_inner_data()
+            .colloscope
+            .group_list(pref_id)
+            .expect("expected prefilled placements");
+        assert_eq!(
+            placements2,
+            &std::collections::BTreeMap::from([
+                (s_bob, 0),
+                (s_chloe, 1),
+                (s_alice, 1),
+                (s_david, 2),
+            ])
+        );
 
         // Verify error guards:
         // 1. Invalid weekday cell -> ValueError

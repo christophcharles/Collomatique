@@ -42,6 +42,8 @@
 //! group-list generation: `doc.generate_group_lists` builds the lists and writes
 //! nothing, and this door lands what it built as one undo slot.
 
+use std::collections::{BTreeMap, BTreeSet};
+
 use pyo3::exceptions::PyIndexError;
 use pyo3::prelude::*;
 use pyo3::types::{PyAny, PyFrozenSet, PyTuple};
@@ -50,14 +52,13 @@ use collomatique_ops::{GroupListsUpdateOp, UpdateOp};
 use collomatique_state_colloscopes::GroupListId as RawGroupListId;
 use collomatique_state_colloscopes::PeriodId as RawPeriodId;
 use collomatique_state_colloscopes::SubjectId as RawSubjectId;
-use collomatique_state_colloscopes::group_lists::GroupListFilling;
 use collomatique_state_colloscopes::{InnerData, NewId};
 
 use crate::Document;
 use crate::collections::periods::Period;
 use crate::collections::students::Student;
 use crate::collections::subjects::Subject;
-use crate::data::{GroupListData, Value as _};
+use crate::data::{GroupListData, GroupListWithPlacements, Value as _};
 use crate::handles::{Handle, argument, handle_iterator, named, no_such, quoted};
 use crate::ids::{GroupListId, IdClass};
 use crate::results::{AddResult, OpResult};
@@ -204,12 +205,15 @@ impl GroupLists {
     fn add(&self, py: Python<'_>, data: &Bound<'_, PyAny>) -> PyResult<Py<AddResult>> {
         // Extracted before the mutable borrow, never inside it: a value naming
         // an entity is resolved against this document, which borrows it to ask.
-        let group_list = GroupListData::from_py(&self.doc, data)?;
+        let GroupListWithPlacements {
+            group_list,
+            placements,
+        } = GroupListData::from_py(&self.doc, data)?;
 
         crate::results::created::<GroupList>(
             py,
             &self.doc,
-            UpdateOp::GroupLists(GroupListsUpdateOp::AddNewGroupList(group_list)),
+            UpdateOp::GroupLists(GroupListsUpdateOp::AddNewGroupList(group_list, placements)),
             |new_id| match new_id {
                 NewId::GroupListId(id) => Some(id),
                 _ => None,
@@ -248,11 +252,33 @@ impl GroupLists {
         data: &Bound<'_, PyAny>,
     ) -> PyResult<OpResult> {
         let id = argument::<GroupList>(&self.doc, key)?;
-        let group_list = GroupListData::from_py(&self.doc, data)?;
+        let GroupListWithPlacements {
+            group_list,
+            placements,
+        } = GroupListData::from_py(&self.doc, data)?;
+
+        let was_prefilled = self.with_data(py, |data| {
+            data.params
+                .group_lists
+                .group_list_map
+                .get(&id)
+                .is_some_and(|gl| gl.is_prefilled())
+        });
+        let placements_opt = if group_list.is_prefilled() {
+            Some(placements)
+        } else if was_prefilled {
+            Some(BTreeMap::new())
+        } else {
+            None
+        };
 
         self.write(
             py,
-            UpdateOp::GroupLists(GroupListsUpdateOp::UpdateGroupList(id, group_list)),
+            UpdateOp::GroupLists(GroupListsUpdateOp::UpdateGroupList(
+                id,
+                group_list,
+                placements_opt,
+            )),
         )
     }
 
@@ -676,14 +702,19 @@ impl GroupList {
     #[getter]
     fn groups<'py>(&self, py: Python<'py>) -> PyResult<Option<Bound<'py, PyTuple>>> {
         let groups = self.read(py, |data| {
-            data.params
-                .group_lists
-                .group_list_map
-                .get(&self.id)
-                .map(|group_list| match group_list.filling() {
-                    GroupListFilling::Prefilled { groups } => Some(groups.clone()),
-                    GroupListFilling::Automatic { .. } => None,
-                })
+            let group_list = data.params.group_lists.group_list_map.get(&self.id)?;
+            if !group_list.is_prefilled() {
+                return Some(None);
+            }
+            let mut groups = vec![BTreeSet::new(); group_list.params().group_names.len()];
+            if let Some(placements) = data.colloscope.group_list(self.id) {
+                for (&student_id, &group_num) in placements {
+                    if let Some(slot) = groups.get_mut(group_num as usize) {
+                        slot.insert(student_id);
+                    }
+                }
+            }
+            Some(Some(groups))
         })?;
 
         let Some(groups) = groups else {
@@ -691,9 +722,8 @@ impl GroupList {
         };
         let groups: Vec<Bound<'py, PyAny>> = groups
             .into_iter()
-            .map(|group| {
-                students_frozenset(py, &self.doc, group.students.into_iter())
-                    .map(|set| set.into_any())
+            .map(|students| {
+                students_frozenset(py, &self.doc, students.into_iter()).map(|set| set.into_any())
             })
             .collect::<PyResult<_>>()?;
         Ok(Some(PyTuple::new(py, groups)?))
@@ -711,11 +741,12 @@ impl GroupList {
                 .group_lists
                 .group_list_map
                 .get(&self.id)
-                .map(|group_list| match group_list.filling() {
-                    GroupListFilling::Automatic { excluded_students } => {
-                        Some(excluded_students.clone())
+                .map(|group_list| {
+                    if group_list.is_prefilled() {
+                        None
+                    } else {
+                        Some(group_list.excluded_students().clone())
                     }
-                    GroupListFilling::Prefilled { .. } => None,
                 })
         })?;
 
@@ -787,15 +818,28 @@ impl GroupList {
         // Copied out of the borrow before anything python-facing happens:
         // building the value calls into python, and doing that under the
         // document's borrow is how a nested borrow becomes a `PanicException`.
-        let group_list = self.read(py, |data| {
-            data.params
+        let item = self.read(py, |data| {
+            let group_list = data
+                .params
                 .group_lists
                 .group_list_map
-                .get(&self.id)
-                .cloned()
+                .get(&self.id)?
+                .clone();
+            let placements = if group_list.is_prefilled() {
+                data.colloscope
+                    .group_list(self.id)
+                    .cloned()
+                    .unwrap_or_default()
+            } else {
+                BTreeMap::new()
+            };
+            Some(GroupListWithPlacements {
+                group_list,
+                placements,
+            })
         })?;
 
-        crate::data::GroupListData::to_py(py, &group_list)
+        crate::data::GroupListData::to_py(py, &item)
     }
 
     /// Whether two handles name the same group list of the same document

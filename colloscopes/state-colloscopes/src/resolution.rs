@@ -109,7 +109,7 @@ use serde::Serialize;
 use collomatique_state::{FixOp, Fixable};
 
 use crate::Data;
-use crate::group_lists::{GroupList, GroupListFilling};
+use crate::group_lists::GroupList;
 use crate::ids::{
     GroupListId, IncompatId, PairingRuleId, PeriodId, SlotId, SlotPairingRuleId, StudentId,
     SubjectId, TeacherId, WeekId, WeekPatternId,
@@ -236,12 +236,6 @@ pub enum Fix {
     /// A slot loses its forced display text orientation and falls back to its
     /// subject's default.
     ClearSlotOrientation { slot: SlotId },
-    /// A student leaves the prefilled groups of a group list.
-    RemoveStudentFromGroupListPrefill {
-        group_list: GroupListId,
-        student: StudentId,
-        rebuilt: GroupList,
-    },
     /// A group list stops excluding a student.
     RemoveStudentGroupListExclusion {
         group_list: GroupListId,
@@ -349,12 +343,7 @@ impl FixOp for Fix {
             Fix::ClearSlotOrientation { slot } => {
                 AnnotatedDisplayConfigOp::SetSlotOrientation(*slot, None).into()
             }
-            Fix::RemoveStudentFromGroupListPrefill {
-                group_list,
-                rebuilt,
-                ..
-            }
-            | Fix::RemoveStudentGroupListExclusion {
+            Fix::RemoveStudentGroupListExclusion {
                 group_list,
                 rebuilt,
                 ..
@@ -696,44 +685,13 @@ impl Data {
     fn fix_student_ref(&self, student: StudentId, site: StudentRefSite) -> Option<Fix> {
         let params = &self.inner_data.params;
         match site {
-            StudentRefSite::GroupListPrefilledStudent(group_list_id) => {
-                let group_list = params.group_lists.group_list_map.get(&group_list_id)?;
-                // `contains_student` is `false` for an automatic filling, so
-                // this one test also short-circuits when the live list is of
-                // the other kind (which is what a `GroupListOp::Update` that
-                // flipped the variant leaves behind).
-                if !group_list.filling().contains_student(student) {
-                    return None;
-                }
-                let (list_params, mut filling) = group_list.clone().into_parts();
-                filling.remove_student(student);
-                let rebuilt = GroupList::new(list_params, filling).expect(
-                    "removing a member changes neither the group count \
-                     nor introduces a duplicate",
-                );
-                Some(Fix::RemoveStudentFromGroupListPrefill {
-                    group_list: group_list_id,
-                    student,
-                    rebuilt,
-                })
-            }
             StudentRefSite::GroupListExcludedStudent(group_list_id) => {
                 let group_list = params.group_lists.group_list_map.get(&group_list_id)?;
-                // Matching the variant is the other half of the presence test:
-                // a prefilled filling excludes nobody.
-                let GroupListFilling::Automatic { excluded_students } = group_list.filling() else {
-                    return None;
-                };
-                if !excluded_students.contains(&student) {
+                if !group_list.legacy_excluded_students.contains(&student) {
                     return None;
                 }
-                let mut excluded_students = excluded_students.clone();
-                excluded_students.remove(&student);
-                let rebuilt = GroupList::new(
-                    group_list.params().clone(),
-                    GroupListFilling::Automatic { excluded_students },
-                )
-                .expect("`GroupList::new` validates the prefilled branch only");
+                let mut rebuilt = group_list.clone();
+                rebuilt.legacy_excluded_students.remove(&student);
                 Some(Fix::RemoveStudentGroupListExclusion {
                     group_list: group_list_id,
                     student,
@@ -1101,26 +1059,11 @@ impl Data {
                     rebuilt,
                 })
             }
-            Convergence::ColloscopeGroupListPrefilled(group_list) => {
-                // Presence is the whole test, and prefilled-ness is
-                // deliberately *not* read from the state: the offending
-                // configuration has two routes, and on the one where the op
-                // flips the list to prefilled, the pre-op row is a real,
-                // innocent row this arm must clear. For a prefilled list there
-                // is no single element to blame — the whole row is the
-                // offending thing.
-                if colloscope.group_list(*group_list).is_none() {
-                    return None;
-                }
-                Some(Fix::ClearColloscopeGroupListRow {
-                    group_list: *group_list,
-                })
-            }
             Convergence::ColloscopeStudentExcluded(group_list, student) => {
-                // The filling's excluded set is likewise not read: adding a
-                // student to it must clean the placement, while placing an
-                // already-excluded student must be rejected. The presence test
-                // gives both.
+                // The excluded set is likewise not read: adding a student to
+                // it must clean the placement, while placing an already-
+                // excluded student must be rejected. The presence test gives
+                // both.
                 let placements = colloscope.group_list(*group_list)?;
                 if !placements.contains_key(student) {
                     return None;

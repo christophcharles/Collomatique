@@ -135,7 +135,7 @@ impl Dialog {
 
         for (id, gl) in self.params.group_lists.group_list_map.iter() {
             if gl.is_prefilled() {
-                let assigned = gl.filling().iter_students().count();
+                let assigned = self.colloscope.group_list(id).map_or(0, |m| m.len());
                 let status = match assigned {
                     0 => "Aucun élève".to_string(),
                     1 => "1 élève".to_string(),
@@ -149,7 +149,7 @@ impl Dialog {
                     active: self.active_tab == ActiveTab::GroupList(id),
                 });
             } else {
-                let excluded = gl.filling().excluded_students().len();
+                let excluded = gl.excluded_students().len();
                 let assigned = self.colloscope.group_list(id).map_or(0, |m| m.len());
                 let unassigned = total_students
                     .saturating_sub(excluded)

@@ -80,7 +80,7 @@ impl PerListModel {
         let is_prefilled = group_list.is_prefilled();
 
         let palette = OverviewPalette::from_display_config(display_config);
-        let excluded = group_list.filling().excluded_students();
+        let excluded = group_list.excluded_students();
         let placements = group_list_placements(params, colloscope, group_list_id);
         let group_names = &group_list.params().group_names;
         let expected_min = group_list.params().students_per_group.start().get();
@@ -207,9 +207,7 @@ mod tests {
     use std::collections::{BTreeMap, BTreeSet};
 
     use collomatique_state::InMemoryData;
-    use collomatique_state_colloscopes::group_lists::{
-        GroupList, GroupListFilling, GroupListParameters,
-    };
+    use collomatique_state_colloscopes::group_lists::{GroupList, GroupListParameters};
     use collomatique_state_colloscopes::ids::{NewId, StudentId};
     use collomatique_state_colloscopes::students::Student;
     use collomatique_state_colloscopes::{
@@ -251,8 +249,8 @@ mod tests {
         let st_beta = add_student(&mut data, "Beta", "Claire");
         let st_gamma = add_student(&mut data, "Gamma", "David");
 
-        let gl = GroupList::new(
-            GroupListParameters {
+        let gl = GroupList {
+            params: GroupListParameters {
                 name: "Allemand".into(),
                 group_names: vec![
                     Some(NonEmptyString::new("Binôme A".into()).unwrap()),
@@ -261,11 +259,9 @@ mod tests {
                 ],
                 ..Default::default()
             },
-            GroupListFilling::Automatic {
-                excluded_students: BTreeSet::from([st_gamma]),
-            },
-        )
-        .unwrap();
+            legacy_prefilled: false,
+            legacy_excluded_students: BTreeSet::from([st_gamma]),
+        };
         let gl_id = match apply(&mut data, Op::GroupList(GroupListOp::Add(gl))) {
             Some(NewId::GroupListId(id)) => id,
             other => panic!("expected GroupListId, got {other:?}"),
@@ -313,34 +309,30 @@ mod tests {
 
     #[test]
     fn builds_prefilled_list_with_unplaced_students_in_vessel() {
-        use collomatique_state_colloscopes::group_lists::PrefilledGroup;
-
         let mut data = Data::new();
         let st_alpha = add_student(&mut data, "Alpha", "Bob");
         let st_beta = add_student(&mut data, "Beta", "Claire");
 
-        let gl = GroupList::new(
-            GroupListParameters {
+        let gl = GroupList {
+            params: GroupListParameters {
                 name: "Maths".into(),
                 group_names: vec![None, None],
                 ..Default::default()
             },
-            GroupListFilling::Prefilled {
-                groups: vec![
-                    PrefilledGroup {
-                        students: BTreeSet::from([st_alpha]),
-                    },
-                    PrefilledGroup {
-                        students: BTreeSet::new(),
-                    },
-                ],
-            },
-        )
-        .unwrap();
+            legacy_prefilled: true,
+            legacy_excluded_students: BTreeSet::new(),
+        };
         let gl_id = match apply(&mut data, Op::GroupList(GroupListOp::Add(gl))) {
             Some(NewId::GroupListId(id)) => id,
             other => panic!("expected GroupListId, got {other:?}"),
         };
+        apply(
+            &mut data,
+            Op::Colloscope(ColloscopeOp::SetGroupList(
+                gl_id,
+                BTreeMap::from([(st_alpha, 0)]),
+            )),
+        );
 
         let inner = data.get_inner_data();
         let model = PerListModel::from_document(
@@ -364,45 +356,28 @@ mod tests {
 
     #[test]
     fn has_assignments_is_false_when_all_groups_are_empty() {
-        use collomatique_state_colloscopes::group_lists::PrefilledGroup;
-
         let mut data = Data::new();
         let _st = add_student(&mut data, "Alpha", "Bob");
 
-        let auto_gl = GroupList::new(
-            GroupListParameters {
-                name: "Auto".into(),
-                group_names: vec![None, None],
-                ..Default::default()
-            },
-            GroupListFilling::Automatic {
-                excluded_students: BTreeSet::new(),
-            },
-        )
-        .unwrap();
+        let auto_gl = GroupList::from_params(GroupListParameters {
+            name: "Auto".into(),
+            group_names: vec![None, None],
+            ..Default::default()
+        });
         let auto_id = match apply(&mut data, Op::GroupList(GroupListOp::Add(auto_gl))) {
             Some(NewId::GroupListId(id)) => id,
             other => panic!("expected GroupListId, got {other:?}"),
         };
 
-        let prefilled_gl = GroupList::new(
-            GroupListParameters {
+        let prefilled_gl = GroupList {
+            params: GroupListParameters {
                 name: "Prefilled".into(),
                 group_names: vec![None, None],
                 ..Default::default()
             },
-            GroupListFilling::Prefilled {
-                groups: vec![
-                    PrefilledGroup {
-                        students: BTreeSet::new(),
-                    },
-                    PrefilledGroup {
-                        students: BTreeSet::new(),
-                    },
-                ],
-            },
-        )
-        .unwrap();
+            legacy_prefilled: true,
+            legacy_excluded_students: BTreeSet::new(),
+        };
         let prefilled_id = match apply(&mut data, Op::GroupList(GroupListOp::Add(prefilled_gl))) {
             Some(NewId::GroupListId(id)) => id,
             other => panic!("expected GroupListId, got {other:?}"),

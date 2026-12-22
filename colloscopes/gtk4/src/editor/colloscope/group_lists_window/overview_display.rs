@@ -410,12 +410,7 @@ impl Display {
     ) -> Option<PopoverSyncData> {
         let student = self.params.students.student_map.get(&student_id)?;
         let group_list = self.params.group_lists.group_list_map.get(&group_list_id)?;
-        if !group_list.is_prefilled()
-            && group_list
-                .filling()
-                .excluded_students()
-                .contains(&student_id)
-        {
+        if !group_list.is_prefilled() && group_list.excluded_students().contains(&student_id) {
             return None;
         }
 

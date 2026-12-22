@@ -34,7 +34,7 @@ fn build_blocks(inner: &InnerData) -> format::Blocks {
         week_patterns: Some(build_week_patterns(params)),
         slots: Some(build_slots(params)),
         incompatibilities: Some(build_incompatibilities(params)),
-        group_lists: Some(build_group_lists(params)),
+        group_lists: Some(build_group_lists(inner)),
         group_list_associations: Some(build_group_list_associations(params)),
         pairings: Some(build_pairings(params)),
         slot_pairings: Some(build_slot_pairings(params)),
@@ -468,31 +468,36 @@ fn build_incompatibilities(
     )
 }
 
-fn build_group_lists(
-    params: &mem::colloscope_params::Parameters,
-) -> format::group_lists::GroupLists {
+fn build_group_lists(inner: &mem::InnerData) -> format::group_lists::GroupLists {
+    let params = &inner.params;
     keyed(
         params
             .group_lists
             .group_list_map
             .iter()
             .map(|(group_list_id, group_list)| {
-                let filling = match group_list.filling() {
-                    mem::group_lists::GroupListFilling::Prefilled { groups } => {
-                        format::group_lists::Filling::Prefilled(format::group_lists::Prefilled {
-                            groups: groups
-                                .iter()
-                                .map(|group| format::group_lists::Group {
-                                    students: id_set(&group.students),
-                                })
-                                .collect(),
-                        })
+                let filling = if group_list.is_prefilled() {
+                    let group_count = group_list.params().group_names.len();
+                    let mut groups = vec![BTreeSet::new(); group_count];
+                    if let Some(placements) = inner.colloscope.group_list(group_list_id) {
+                        for (&student_id, &group_num) in placements {
+                            if let Some(bucket) = groups.get_mut(group_num as usize) {
+                                bucket.insert(student_id);
+                            }
+                        }
                     }
-                    mem::group_lists::GroupListFilling::Automatic { excluded_students } => {
-                        format::group_lists::Filling::Automatic(format::group_lists::Automatic {
-                            excluded_students: id_set(excluded_students),
-                        })
-                    }
+                    format::group_lists::Filling::Prefilled(format::group_lists::Prefilled {
+                        groups: groups
+                            .into_iter()
+                            .map(|students| format::group_lists::Group {
+                                students: id_set(&students),
+                            })
+                            .collect(),
+                    })
+                } else {
+                    format::group_lists::Filling::Automatic(format::group_lists::Automatic {
+                        excluded_students: id_set(&group_list.legacy_excluded_students),
+                    })
                 };
                 format::group_lists::GroupList {
                     id: group_list_id.inner(),
@@ -763,6 +768,14 @@ fn build_colloscope(inner: &mem::InnerData) -> format::colloscope::Colloscope {
     let group_list_rows = inner
         .colloscope
         .group_lists_iter()
+        .filter(|(group_list_id, _)| {
+            !inner
+                .params
+                .group_lists
+                .group_list_map
+                .get(group_list_id)
+                .is_some_and(|gl| gl.is_prefilled())
+        })
         .map(
             |(group_list_id, groups_for_students)| format::colloscope::FilledGroupList {
                 group_list_id: group_list_id.inner(),

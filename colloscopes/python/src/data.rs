@@ -1029,21 +1029,29 @@ fn group_names<T: TryFrom<String>>(
         .collect()
 }
 
+/// Decoded Python filling before assembling into a `GroupList` + placements.
+enum ExtractedFilling {
+    Automatic {
+        excluded_students: BTreeSet<collomatique_state_colloscopes::StudentId>,
+    },
+    Prefilled {
+        groups: Vec<BTreeSet<collomatique_state_colloscopes::StudentId>>,
+    },
+}
+
+/// A group list paired with its placements (populated when `legacy_prefilled` is true).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct GroupListWithPlacements {
+    pub group_list: group_lists::GroupList,
+    pub placements: BTreeMap<collomatique_state_colloscopes::StudentId, u32>,
+}
+
 /// A field holding one of the two fillings of a group list
-///
-/// The sum keeps its two shapes in python — [values::AutomaticGroups] and
-/// [values::PrefilledGroups], under the [values::Filling] base — and the two
-/// are told apart by their class, the way the four periodicities are. The
-/// students inside resolve like every other entity reference: a handle or an
-/// id, against this document, so a foreign handle and a dead id are refused
-/// here. Nothing else can be refused: the group count and the duplicate check
-/// belong to the pair `{params, filling}` and stay in the model's own
-/// constructor, which the caller runs.
 fn filling(
     doc: &Py<Document>,
     site: Site<'_>,
     obj: &Bound<'_, PyAny>,
-) -> PyResult<group_lists::GroupListFilling> {
+) -> PyResult<ExtractedFilling> {
     let value = field(site, "filling", obj)?;
 
     if let Ok(filling) = value.cast::<values::AutomaticGroups>() {
@@ -1059,7 +1067,7 @@ fn filling(
             .map(|student| argument::<Student>(doc, &student?))
             .collect::<PyResult<BTreeSet<_>>>()?;
 
-        return Ok(group_lists::GroupListFilling::Automatic { excluded_students });
+        return Ok(ExtractedFilling::Automatic { excluded_students });
     }
 
     if let Ok(filling) = value.cast::<values::PrefilledGroups>() {
@@ -1084,10 +1092,10 @@ fn filling(
             let students = members
                 .map(|student| argument::<Student>(doc, &student?))
                 .collect::<PyResult<BTreeSet<_>>>()?;
-            prefilled.push(group_lists::PrefilledGroup { students });
+            prefilled.push(students);
         }
 
-        return Ok(group_lists::GroupListFilling::Prefilled { groups: prefilled });
+        return Ok(ExtractedFilling::Prefilled { groups: prefilled });
     }
 
     Err(PyTypeError::new_err(format!(
@@ -1097,46 +1105,52 @@ fn filling(
     )))
 }
 
-/// The python filling for one model filling
-///
-/// The students come out as ids, like every entity reference of a value,
-/// inside the leaf value's frozen containers.
+/// The python filling for one group list + placements
 fn filling_to_py<'py>(
     py: Python<'py>,
-    filling: &group_lists::GroupListFilling,
+    item: &GroupListWithPlacements,
 ) -> PyResult<Bound<'py, PyAny>> {
-    Ok(match filling {
-        group_lists::GroupListFilling::Automatic { excluded_students } => Py::new(
+    Ok(if item.group_list.is_prefilled() {
+        let group_count = item.group_list.params().group_names.len();
+        let mut groups = vec![BTreeSet::new(); group_count];
+        for (&student_id, &group_num) in &item.placements {
+            if let Some(slot) = groups.get_mut(group_num as usize) {
+                slot.insert(student_id);
+            }
+        }
+        let groups: Vec<Bound<'py, PyAny>> = groups
+            .iter()
+            .map(|students| {
+                PyFrozenSet::new(py, students.iter().map(|id| StudentId::wrap(*id)))
+                    .map(|set| set.into_any())
+            })
+            .collect::<PyResult<_>>()?;
+        Py::new(
+            py,
+            values::PrefilledGroups {
+                groups: PyTuple::new(py, groups)?.into(),
+            }
+            .init(),
+        )?
+        .into_bound(py)
+        .into_any()
+    } else {
+        Py::new(
             py,
             values::AutomaticGroups {
                 excluded_students: PyFrozenSet::new(
                     py,
-                    excluded_students.iter().map(|id| StudentId::wrap(*id)),
+                    item.group_list
+                        .excluded_students()
+                        .iter()
+                        .map(|id| StudentId::wrap(*id)),
                 )?
                 .into(),
             }
             .init(),
         )?
         .into_bound(py)
-        .into_any(),
-        group_lists::GroupListFilling::Prefilled { groups } => {
-            let groups: Vec<Bound<'py, PyAny>> = groups
-                .iter()
-                .map(|group| {
-                    PyFrozenSet::new(py, group.students.iter().map(|id| StudentId::wrap(*id)))
-                        .map(|set| set.into_any())
-                })
-                .collect::<PyResult<_>>()?;
-            Py::new(
-                py,
-                values::PrefilledGroups {
-                    groups: PyTuple::new(py, groups)?.into(),
-                }
-                .init(),
-            )?
-            .into_bound(py)
-            .into_any()
-        }
+        .into_any()
     })
 }
 
@@ -1517,20 +1531,13 @@ impl Value for IncompatData {
 pub struct GroupListData;
 
 impl Value for GroupListData {
-    /// The **entity**, and the op payload too: the group list ops carry the
-    /// whole sealed `GroupList`, so there is nothing more to say here.
-    type Model = group_lists::GroupList;
+    type Model = GroupListWithPlacements;
 
     const CLASS: &'static str = "GroupListData";
 
-    fn from_py(doc: &Py<Document>, obj: &Bound<'_, PyAny>) -> PyResult<group_lists::GroupList> {
+    fn from_py(doc: &Py<Document>, obj: &Bound<'_, PyAny>) -> PyResult<GroupListWithPlacements> {
         let site = Site::whole(Self::CLASS);
 
-        // The fields are read in the order they are declared in the dataclass,
-        // so the first bad one is the one a refusal names. The two value-
-        // internal invariants — a prefilled filling has exactly as many groups
-        // as `group_names`, and no student appears in two — are the model's
-        // own, and their message is the one a script meets.
         let params = group_lists::GroupListParameters {
             name: plain_text(site, "name", obj)?,
             students_per_group: nonzero_range(site, "students_per_group", obj)?,
@@ -1538,15 +1545,48 @@ impl Value for GroupListData {
         };
         let filling = filling(doc, site, obj)?;
 
-        group_lists::GroupList::new(params, filling)
-            .map_err(|e| PyValueError::new_err(e.to_string()))
+        match filling {
+            ExtractedFilling::Automatic { excluded_students } => Ok(GroupListWithPlacements {
+                group_list: group_lists::GroupList {
+                    params,
+                    legacy_prefilled: false,
+                    legacy_excluded_students: excluded_students,
+                },
+                placements: BTreeMap::new(),
+            }),
+            ExtractedFilling::Prefilled { groups } => {
+                if groups.len() != params.group_names.len() {
+                    return Err(PyValueError::new_err(format!(
+                        "prefilled group count ({}) does not match the group name count ({})",
+                        groups.len(),
+                        params.group_names.len(),
+                    )));
+                }
+                let mut placements = BTreeMap::new();
+                for (group_idx, students) in groups.into_iter().enumerate() {
+                    for student_id in students {
+                        if placements.insert(student_id, group_idx as u32).is_some() {
+                            return Err(PyValueError::new_err(format!(
+                                "student {:?} appears in two prefilled groups",
+                                student_id,
+                            )));
+                        }
+                    }
+                }
+                Ok(GroupListWithPlacements {
+                    group_list: group_lists::GroupList {
+                        params,
+                        legacy_prefilled: true,
+                        legacy_excluded_students: BTreeSet::new(),
+                    },
+                    placements,
+                })
+            }
+        }
     }
 
-    fn to_py<'py>(
-        py: Python<'py>,
-        group_list: &group_lists::GroupList,
-    ) -> PyResult<Bound<'py, PyAny>> {
-        let params = group_list.params();
+    fn to_py<'py>(py: Python<'py>, item: &GroupListWithPlacements) -> PyResult<Bound<'py, PyAny>> {
+        let params = item.group_list.params();
         let kwargs = PyDict::new(py);
         kwargs.set_item("name", &params.name)?;
         kwargs.set_item(
@@ -1563,7 +1603,7 @@ impl Value for GroupListData {
                     .map(|name| name.as_ref().map(|name| name.to_string())),
             )?,
         )?;
-        kwargs.set_item("filling", filling_to_py(py, group_list.filling())?)?;
+        kwargs.set_item("filling", filling_to_py(py, item)?)?;
 
         class(py, Self::CLASS)?.call((), Some(&kwargs))
     }
@@ -2944,7 +2984,14 @@ impl Value for DocumentData {
 
         let group_lists_value =
             entity_dict::<GroupList, GroupListData>(doc, site, "group_lists", obj)?;
-        let group_list_map = group_lists_value.into_iter().collect::<Table<_, _>>();
+        let mut prefilled_placements = Vec::new();
+        let mut group_list_map = Table::new();
+        for (id, item) in group_lists_value {
+            if item.group_list.is_prefilled() && !item.placements.is_empty() {
+                prefilled_placements.push((id, item.placements));
+            }
+            group_list_map.insert(id, item.group_list);
+        }
         let associations_value = field(site, "group_list_associations", obj)?;
         let items = associations_value.call_method0("items").map_err(|_| {
             PyTypeError::new_err(format!(
@@ -3018,7 +3065,22 @@ impl Value for DocumentData {
             colloscope.set_interrogation(*slot, *week, groups.clone());
         }
         for (group_list, placements) in &contents.group_lists {
+            if !placements.is_empty()
+                && group_lists
+                    .group_list_map
+                    .get(group_list)
+                    .is_some_and(|gl| gl.is_prefilled())
+            {
+                return Err(PyValueError::new_err(format!(
+                    "{} names prefilled group list {}",
+                    site.field("colloscope.group_lists"),
+                    GroupListId::text(*group_list),
+                )));
+            }
             colloscope.set_group_list(*group_list, placements.clone());
+        }
+        for (group_list, placements) in prefilled_placements {
+            colloscope.set_group_list(group_list, placements);
         }
 
         let display_contents =
@@ -3175,9 +3237,24 @@ impl Value for DocumentData {
 
         let group_lists = PyDict::new(py);
         for (group_list_id, group_list) in params.group_lists.group_list_map.iter() {
+            let placements = if group_list.is_prefilled() {
+                inner
+                    .colloscope
+                    .group_list(group_list_id)
+                    .cloned()
+                    .unwrap_or_default()
+            } else {
+                BTreeMap::new()
+            };
             group_lists.set_item(
                 GroupListId::wrap(group_list_id),
-                GroupListData::to_py(py, group_list)?,
+                GroupListData::to_py(
+                    py,
+                    &GroupListWithPlacements {
+                        group_list: group_list.clone(),
+                        placements,
+                    },
+                )?,
             )?;
         }
         kwargs.set_item("group_lists", group_lists)?;
@@ -3234,7 +3311,10 @@ impl Value for DocumentData {
 
         kwargs.set_item(
             "colloscope",
-            ColloscopeData::to_py(py, &ColloscopeContents::from(&inner.colloscope))?,
+            ColloscopeData::to_py(
+                py,
+                &ColloscopeContents::automatic_from(&inner.params, &inner.colloscope),
+            )?,
         )?;
         kwargs.set_item(
             "display_config",

@@ -12,7 +12,6 @@ use collomatique_ops::{DisplayConfigUpdateOp, GeneralPlanningUpdateOp};
 use collomatique_state_colloscopes::colloscope_params::Parameters;
 use collomatique_state_colloscopes::colloscopes::Colloscope;
 use collomatique_state_colloscopes::display_config::{Color, DisplayConfig};
-use collomatique_state_colloscopes::group_lists::GroupListFilling;
 use collomatique_state_colloscopes::{
     GroupListId, PeriodId, SlotId, SubjectId, TextOrientation, WeekId,
 };
@@ -888,47 +887,24 @@ fn build_popover_groups(
     let mut students_by_group: Vec<Vec<(&str, &str, collomatique_state_colloscopes::StudentId)>> =
         vec![Vec::new(); group_count];
 
-    if let Some(enrolled) = params.assignments.students(period_id, subject_id) {
-        match group_list.filling() {
-            GroupListFilling::Prefilled { groups } => {
-                for (group_idx, group) in groups.iter().enumerate() {
-                    let Some(bucket) = students_by_group.get_mut(group_idx) else {
-                        continue;
-                    };
-                    for &student_id in &group.students {
-                        if !enrolled.contains(&student_id) {
-                            continue;
-                        }
-                        if let Some(student) = params.students.student_map.get(&student_id) {
-                            bucket.push((
-                                student.desc.surname.as_str(),
-                                student.desc.firstname.as_str(),
-                                student_id,
-                            ));
-                        }
-                    }
-                }
+    if let Some(enrolled) = params.assignments.students(period_id, subject_id)
+        && let Some(placements) = colloscope.group_list(group_list_id)
+    {
+        for (&student_id, &group_num) in placements {
+            if group_list.excluded_students().contains(&student_id)
+                || !enrolled.contains(&student_id)
+            {
+                continue;
             }
-            GroupListFilling::Automatic { excluded_students } => {
-                if let Some(placements) = colloscope.group_list(group_list_id) {
-                    for (&student_id, &group_num) in placements {
-                        if excluded_students.contains(&student_id)
-                            || !enrolled.contains(&student_id)
-                        {
-                            continue;
-                        }
-                        let Some(bucket) = students_by_group.get_mut(group_num as usize) else {
-                            continue;
-                        };
-                        if let Some(student) = params.students.student_map.get(&student_id) {
-                            bucket.push((
-                                student.desc.surname.as_str(),
-                                student.desc.firstname.as_str(),
-                                student_id,
-                            ));
-                        }
-                    }
-                }
+            let Some(bucket) = students_by_group.get_mut(group_num as usize) else {
+                continue;
+            };
+            if let Some(student) = params.students.student_map.get(&student_id) {
+                bucket.push((
+                    student.desc.surname.as_str(),
+                    student.desc.firstname.as_str(),
+                    student_id,
+                ));
             }
         }
     }
@@ -967,9 +943,7 @@ mod tests {
     use super::*;
     use std::collections::BTreeMap;
 
-    use collomatique_state_colloscopes::group_lists::{
-        GroupList, GroupListParameters, PrefilledGroup,
-    };
+    use collomatique_state_colloscopes::group_lists::{GroupList, GroupListParameters};
     use collomatique_state_colloscopes::ids::Id;
     use collomatique_state_colloscopes::students::Student;
     use collomatique_state_colloscopes::{PersonWithContact, StudentId};
@@ -1050,39 +1024,29 @@ mod tests {
             ..GroupListParameters::default()
         };
 
-        let prefilled = GroupList::new(
-            gl_params.clone(),
-            GroupListFilling::Prefilled {
-                groups: vec![
-                    PrefilledGroup {
-                        students: BTreeSet::from([alice, bob, eve]),
-                    },
-                    PrefilledGroup {
-                        students: BTreeSet::from([charlie]),
-                    },
-                    PrefilledGroup {
-                        students: BTreeSet::new(),
-                    },
-                ],
-            },
-        )
-        .unwrap();
+        let prefilled = GroupList {
+            params: gl_params.clone(),
+            legacy_prefilled: true,
+            legacy_excluded_students: BTreeSet::new(),
+        };
         params
             .group_lists
             .group_list_map
             .insert(prefilled_id, prefilled);
 
         // Automatic list excludes Diane, even if present in colloscope placements.
-        let automatic = GroupList::new(
-            gl_params,
-            GroupListFilling::Automatic {
-                excluded_students: BTreeSet::from([diane]),
-            },
-        )
-        .unwrap();
+        let automatic = GroupList {
+            params: gl_params,
+            legacy_prefilled: false,
+            legacy_excluded_students: BTreeSet::from([diane]),
+        };
         params.group_lists.group_list_map.insert(auto_id, automatic);
 
         let mut colloscope = Colloscope::default();
+        colloscope.set_group_list(
+            prefilled_id,
+            BTreeMap::from([(alice, 0), (bob, 0), (eve, 0), (charlie, 1)]),
+        );
         colloscope.set_group_list(
             auto_id,
             BTreeMap::from([(alice, 1), (bob, 1), (charlie, 0), (diane, 1)]),

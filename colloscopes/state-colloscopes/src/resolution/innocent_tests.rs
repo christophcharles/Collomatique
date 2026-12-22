@@ -50,7 +50,7 @@ use collomatique_state::{ApplyError, Fixable, InMemoryData, apply_cascade};
 
 use crate::balancing::BalancingOptions;
 use crate::display_config::{Color, TextOrientation};
-use crate::group_lists::{GroupList, GroupListFilling, GroupListParameters, PrefilledGroup};
+use crate::group_lists::{GroupList, GroupListParameters};
 use crate::ids::{
     GroupListId, IncompatId, NewId, PairingRuleId, PeriodId, SlotId, SlotPairingRuleId, StudentId,
     SubjectId, TeacherId, WeekId, WeekPatternId,
@@ -176,40 +176,21 @@ pub(super) fn make_slot(
     }
 }
 
-/// An automatically-filled group list with `groups` unnamed groups.
+/// A group list with `groups` unnamed groups and optional legacy exclusions.
 pub(super) fn automatic_group_list(
     name: &str,
     groups: usize,
     excluded_students: BTreeSet<StudentId>,
 ) -> GroupList {
-    GroupList::new(
-        GroupListParameters {
+    GroupList {
+        params: GroupListParameters {
             name: name.into(),
             group_names: vec![None; groups],
             ..Default::default()
         },
-        GroupListFilling::Automatic { excluded_students },
-    )
-    .expect("`GroupList::new` validates the prefilled branch only")
-}
-
-/// A prefilled group list holding exactly `groups`, one `group_names` entry per
-/// group (the count match is `GroupList::new`'s first value-internal invariant).
-pub(super) fn prefilled_group_list(name: &str, groups: Vec<BTreeSet<StudentId>>) -> GroupList {
-    GroupList::new(
-        GroupListParameters {
-            name: name.into(),
-            group_names: vec![None; groups.len()],
-            ..Default::default()
-        },
-        GroupListFilling::Prefilled {
-            groups: groups
-                .into_iter()
-                .map(|students| PrefilledGroup { students })
-                .collect(),
-        },
-    )
-    .expect("the group count matches and no student sits in two groups")
+        legacy_prefilled: false,
+        legacy_excluded_students: excluded_students,
+    }
 }
 
 pub(super) fn pairing_rule(
@@ -329,12 +310,10 @@ pub(super) struct ValidDocument {
     /// is assigned on `period`, where she is present — the innocent witness
     /// `AssignedStudentNotPresentForPeriod` needs.
     pub(super) excluded_student: StudentId,
-    /// Automatic, associated to `(period, subject)`, and carrying the colloscope
+    /// Associated to `(period, subject)`, and carrying the colloscope
     /// placements row.
     pub(super) group_list: GroupListId,
-    /// Prefilled, holding both students.
-    pub(super) prefilled_group_list: GroupListId,
-    /// Automatic, excluding `excluded_student`.
+    /// Excluding `excluded_student`.
     pub(super) excluding_group_list: GroupListId,
 
     pub(super) dead_period: PeriodId,
@@ -594,15 +573,6 @@ pub(super) fn build_valid_document() -> (Data, ValidDocument) {
         ))),
         NewId::GroupListId,
         "adding the associated group list"
-    );
-    let prefilled_group_list_id = apply_new!(
-        data,
-        Op::GroupList(GroupListOp::Add(prefilled_group_list(
-            "Prérempli",
-            vec![BTreeSet::from([student, other_student]), BTreeSet::new()]
-        ))),
-        NewId::GroupListId,
-        "adding the prefilled group list"
     );
     let excluding_group_list = apply_new!(
         data,
@@ -987,7 +957,6 @@ pub(super) fn build_valid_document() -> (Data, ValidDocument) {
         other_student,
         excluded_student,
         group_list,
-        prefilled_group_list: prefilled_group_list_id,
         excluding_group_list,
         dead_period,
         dead_week,
@@ -1778,50 +1747,6 @@ fn association_entry_arm_spares_an_entry_on_another_subject() {
 // of each kind, so an arm that forgot which it was looking at has something to
 // trip over.
 
-/// `StudentRefSite::GroupListPrefilledStudent`.
-///
-/// The corruption puts the dead student in the prefilled list's *second* group,
-/// leaving the first exactly as built — so the valid document still holds the
-/// innocent counterpart, a prefilled list whose members are all live.
-///
-/// **Exactly one break**: no `Convergence` predicate reads `group_list_map` at
-/// all. The colloscope group-list loop is the only one that looks at group-list
-/// membership (`invariants.rs:628`), and it iterates over the *colloscope*'s
-/// rows, which this list has none of.
-#[test]
-fn group_list_prefilled_student_arm_spares_a_list_of_live_members() {
-    let (valid, doc) = build_valid_document();
-
-    let mut corrupt = valid.get_inner_data().clone();
-    let (params, filling) = corrupt
-        .params
-        .group_lists
-        .group_list_map
-        .get(&doc.prefilled_group_list)
-        .expect("the fixture's prefilled group list is there")
-        .clone()
-        .into_parts();
-    let GroupListFilling::Prefilled { mut groups } = filling else {
-        panic!("the fixture's prefilled group list is prefilled");
-    };
-    groups[1].students.insert(doc.dead_student);
-    corrupt.params.group_lists.group_list_map.insert(
-        doc.prefilled_group_list,
-        GroupList::new(params, GroupListFilling::Prefilled { groups })
-            .expect("the group count is unchanged and the dead student sits in one group only"),
-    );
-
-    assert_arm_finds_nothing(
-        &valid,
-        &corrupt,
-        FixableInvariant::DanglingFk(Reference::Student {
-            target: doc.dead_student,
-            site: StudentRefSite::GroupListPrefilledStudent(doc.prefilled_group_list),
-        }),
-        "the live list holds only live students, so the arm has no member to drop",
-    );
-}
-
 /// `StudentRefSite::GroupListExcludedStudent`.
 ///
 /// The corruption swaps the excluded student for the dead one rather than adding
@@ -1830,32 +1755,26 @@ fn group_list_prefilled_student_arm_spares_a_list_of_live_members() {
 /// the surgical edit. The valid document's counterpart is still a list that
 /// excludes *somebody*, so the arm cannot pass by finding an empty set.
 ///
-/// **Exactly one break**, for the same reason as the arm above: nothing in
-/// `convergence_breaks` reads an excluded set except through a colloscope row,
-/// and this list has none.
+/// **Exactly one break**: nothing in `convergence_breaks` reads an excluded
+/// set except through a colloscope row, and this list has none.
 #[test]
 fn group_list_excluded_student_arm_spares_a_list_excluding_a_live_student() {
     let (valid, doc) = build_valid_document();
 
     let mut corrupt = valid.get_inner_data().clone();
-    let (params, _filling) = corrupt
+    let mut group_list = corrupt
         .params
         .group_lists
         .group_list_map
         .get(&doc.excluding_group_list)
         .expect("the fixture's excluding group list is there")
-        .clone()
-        .into_parts();
-    corrupt.params.group_lists.group_list_map.insert(
-        doc.excluding_group_list,
-        GroupList::new(
-            params,
-            GroupListFilling::Automatic {
-                excluded_students: BTreeSet::from([doc.dead_student]),
-            },
-        )
-        .expect("`GroupList::new` validates the prefilled branch only"),
-    );
+        .clone();
+    group_list.legacy_excluded_students = BTreeSet::from([doc.dead_student]);
+    corrupt
+        .params
+        .group_lists
+        .group_list_map
+        .insert(doc.excluding_group_list, group_list);
 
     assert_arm_finds_nothing(
         &valid,
@@ -3408,44 +3327,6 @@ fn interrogation_group_out_of_bounds_arm_spares_a_cell_of_in_bounds_groups() {
             BTreeSet::from([2]),
         )),
         "the live cell does not hold the named group, so the arm has nothing to trim",
-    );
-}
-
-/// `Convergence::ColloscopeGroupListPrefilled`, a pure key site:
-/// the group list *is* the coordinate, `SetGroupList(gl, ∅)` carries it, and the
-/// arm's whole content is one lookup. For a prefilled list there is no single
-/// element to blame — the offending thing is the whole row.
-///
-/// The twin puts a placements row on `prefilled_group_list`. The direction is
-/// forced twice over: by the block-1 rule, and by the argument above that
-/// reading prefilled-ness from `self` would be wrong.
-///
-/// The valid document is not innocent by being empty: it carries a colloscope
-/// row for `group_list`, so an arm asking "are there any colloscope group-list
-/// rows at all" would find one, answer `Some`, and emit
-/// `SetGroupList(prefilled_group_list, ∅)` against a state with no such row — a
-/// perfect no-op, which the engine answers with a panic.
-///
-///  **Exactly one break**: a prefilled filling reports an empty excluded set
-///  (`group_lists.rs:152-162`), so `ColloscopeStudentExcluded` stays quiet, and
-///  the list has two groups, so group 0 is in bounds and
-///  `ColloscopeStudentGroupOutOfBounds` does too.
-#[test]
-fn colloscope_group_list_prefilled_arm_spares_a_missing_row() {
-    let (valid, doc) = build_valid_document();
-
-    let mut corrupt = valid.get_inner_data().clone();
-    corrupt
-        .colloscope
-        .set_group_list(doc.prefilled_group_list, BTreeMap::from([(doc.student, 0)]));
-
-    assert_arm_finds_nothing(
-        &valid,
-        &corrupt,
-        FixableInvariant::Convergence(Convergence::ColloscopeGroupListPrefilled(
-            doc.prefilled_group_list,
-        )),
-        "the live document has no colloscope row for that list, so the arm has nothing to clear",
     );
 }
 

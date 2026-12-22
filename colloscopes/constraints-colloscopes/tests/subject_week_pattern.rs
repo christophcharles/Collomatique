@@ -31,7 +31,8 @@ use collomatique_state_colloscopes::{
     SlotOp, StudentOp, Subject, SubjectInterrogationParameters, SubjectOp, SubjectParameters,
     SubjectPeriodicity, TeacherOp, WeekOp, WeekPatternOp,
     colloscope_params::Parameters,
-    group_lists::{GroupList, GroupListFilling, GroupListParameters},
+    colloscopes::Colloscope,
+    group_lists::{GroupList, GroupListParameters},
     ids::{SlotId, SubjectId, WeekPatternId},
     incompats::Incompatibility,
     slots::Slot,
@@ -101,6 +102,7 @@ fn slot(
 /// What the tests need to point at, once the document is built.
 struct Built {
     params: Parameters,
+    colloscope: Colloscope,
     maths: SubjectId,
     physics: SubjectId,
     maths_slot: SlotId,
@@ -237,17 +239,13 @@ fn build_document(scenario: Scenario) -> Built {
     }
 
     let group_list = apply_new!(
-        Op::GroupList(GroupListOp::Add(
-            GroupList::new(
-                GroupListParameters {
-                    name: "Groupes".into(),
-                    students_per_group: ner(nz(1)..=nz(3)),
-                    group_names: vec![None, None],
-                },
-                GroupListFilling::default(),
-            )
-            .expect("the group list should be valid"),
-        )),
+        Op::GroupList(GroupListOp::Add(GroupList::from_params(
+            GroupListParameters {
+                name: "Groupes".into(),
+                students_per_group: ner(nz(1)..=nz(3)),
+                group_names: vec![None, None],
+            },
+        ))),
         NewId::GroupListId,
         "add group list"
     );
@@ -292,6 +290,7 @@ fn build_document(scenario: Scenario) -> Built {
 
     Built {
         params: app.get_data().get_inner_data().params.clone(),
+        colloscope: app.get_data().get_inner_data().colloscope.clone(),
         maths,
         physics,
         maths_slot,
@@ -377,7 +376,7 @@ fn nine_weeks_do_not_tile_into_blocks_of_two() {
     // The state layer accepts this document — the multiple rule is solver-side
     // blame, not a gate invariant — so the builder is where it surfaces.
     let built = build_document(Scenario::default());
-    let model = build_model(&built.params);
+    let model = build_model(&built.params, &built.colloscope);
 
     let infeasible = block_infeasibilities(&model);
     assert_eq!(
@@ -411,7 +410,7 @@ fn a_subject_week_pattern_makes_the_blocks_tile() {
         maths_paused: true,
         ..Default::default()
     });
-    let model = build_model(&built.params);
+    let model = build_model(&built.params, &built.colloscope);
 
     assert!(
         block_infeasibilities(&model).is_empty(),
@@ -435,7 +434,7 @@ fn a_paused_week_carries_no_interrogation_variable() {
         maths_paused: true,
         ..Default::default()
     });
-    let model = build_model(&built.params);
+    let model = build_model(&built.params, &built.colloscope);
 
     let maths_weeks = weeks_with_variables(&model, built.maths_slot);
     assert!(
@@ -467,7 +466,7 @@ fn an_exactly_periodic_subject_keeps_one_run_across_the_pause() {
         physics_paused: true,
         ..Default::default()
     });
-    let model = build_model(&built.params);
+    let model = build_model(&built.params, &built.colloscope);
 
     let windows = exact_count_windows(&model, built.physics);
     assert_eq!(
@@ -506,7 +505,7 @@ fn an_incompat_stops_at_a_paused_week() {
         maths_incompat: true,
         ..Default::default()
     });
-    let model = build_model(&paused.params);
+    let model = build_model(&paused.params, &paused.colloscope);
     assert_eq!(
         incompat_saturated_weeks(&model),
         (0..WEEK_COUNT)
@@ -522,7 +521,7 @@ fn an_incompat_stops_at_a_paused_week() {
         ..Default::default()
     });
     assert_eq!(
-        incompat_saturated_weeks(&build_model(&running.params)),
+        incompat_saturated_weeks(&build_model(&running.params, &running.colloscope)),
         (0..WEEK_COUNT).collect::<BTreeSet<_>>(),
     );
 }

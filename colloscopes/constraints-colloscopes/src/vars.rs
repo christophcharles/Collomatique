@@ -1,21 +1,79 @@
+use std::collections::{BTreeMap, BTreeSet};
+
 use crate::ids::{GlobalWeek, GroupNum};
 use crate::tools::*;
 use collomatique_state_colloscopes::colloscope_params::Parameters;
+use collomatique_state_colloscopes::colloscopes::Colloscope;
 use collomatique_state_colloscopes::ids::{GroupListId, SlotId, StudentId};
 
 #[derive(Debug, Clone)]
-pub struct VarEnv(pub Parameters);
+pub struct VarEnv {
+    pub params: Parameters,
+    pub prefilled_placements: BTreeMap<GroupListId, BTreeMap<StudentId, u32>>,
+}
 
 impl std::ops::Deref for VarEnv {
     type Target = Parameters;
     fn deref(&self) -> &Parameters {
-        &self.0
+        &self.params
     }
 }
 
 impl VarEnv {
-    pub fn new(params: Parameters) -> VarEnv {
-        VarEnv(params)
+    pub fn new(params: Parameters, colloscope: &Colloscope) -> VarEnv {
+        let prefilled_placements = params
+            .group_lists
+            .group_list_map
+            .iter()
+            .filter(|(_, gl)| gl.is_prefilled())
+            .map(|(gl_id, _)| {
+                (
+                    gl_id,
+                    colloscope.group_list(gl_id).cloned().unwrap_or_default(),
+                )
+            })
+            .collect();
+        VarEnv {
+            params,
+            prefilled_placements,
+        }
+    }
+
+    pub fn prefilled_students(&self, gl_id: GroupListId) -> Vec<StudentId> {
+        self.prefilled_placements
+            .get(&gl_id)
+            .map(|placements| placements.keys().copied().collect())
+            .unwrap_or_default()
+    }
+
+    pub fn prefilled_student_group(&self, gl_id: GroupListId, student: StudentId) -> Option<usize> {
+        self.prefilled_placements
+            .get(&gl_id)
+            .and_then(|placements| placements.get(&student).map(|&g| g as usize))
+    }
+
+    pub fn prefilled_group_has_students(&self, gl_id: GroupListId, group_index: usize) -> bool {
+        self.prefilled_placements
+            .get(&gl_id)
+            .is_some_and(|placements| placements.values().any(|&g| g as usize == group_index))
+    }
+
+    pub fn prefilled_group_has_enrolled(
+        &self,
+        gl_id: GroupListId,
+        group_index: usize,
+        enrolled: Option<&BTreeSet<StudentId>>,
+    ) -> bool {
+        let Some(enrolled) = enrolled else {
+            return false;
+        };
+        self.prefilled_placements
+            .get(&gl_id)
+            .is_some_and(|placements| {
+                placements
+                    .iter()
+                    .any(|(student, &g)| g as usize == group_index && enrolled.contains(student))
+            })
     }
 }
 
@@ -101,21 +159,15 @@ impl Var {
             Some(group_list) => group_list,
             None => return Vec::new(),
         };
-        match group_list_data.filling() {
-            collomatique_state_colloscopes::group_lists::GroupListFilling::Automatic {
-                excluded_students,
-            } => env
-                .students
+        if group_list_data.is_prefilled() {
+            env.prefilled_students(*group_list)
+        } else {
+            let excluded_students = group_list_data.excluded_students();
+            env.students
                 .student_map
                 .keys()
                 .filter(|student_id| !excluded_students.contains(student_id))
-                .collect(),
-            collomatique_state_colloscopes::group_lists::GroupListFilling::Prefilled { groups } => {
-                groups
-                    .iter()
-                    .flat_map(|g| g.students.iter().copied())
-                    .collect()
-            }
+                .collect()
         }
     }
 
@@ -147,22 +199,16 @@ impl Var {
             return Some(0.0);
         }
 
-        if group_list_data
-            .filling()
-            .excluded_students()
-            .contains(student)
-        {
+        if group_list_data.excluded_students().contains(student) {
             return Some(0.0);
         }
 
-        let collomatique_state_colloscopes::group_lists::GroupListFilling::Prefilled { .. } =
-            group_list_data.filling()
-        else {
+        if !group_list_data.is_prefilled() {
             // Automatic list: the variable is free.
             return None;
-        };
+        }
 
-        match group_list_data.filling().find_student_group(*student) {
+        match env.prefilled_student_group(*group_list, *student) {
             Some(num) if num == group.index() => Some(1.0),
             _ => Some(0.0),
         }

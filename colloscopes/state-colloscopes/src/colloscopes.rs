@@ -10,7 +10,6 @@ use collomatique_state::ContentOrd;
 
 use crate::Table;
 use crate::colloscope_params::{InterrogSlot, Parameters};
-use crate::group_lists::GroupListFilling;
 use crate::ids::{GroupListId, PeriodId, SlotId, StudentId, SubjectId, WeekId};
 use crate::incompats::IncompatViolation;
 use crate::ops::AnnotatedColloscopeOp;
@@ -27,8 +26,8 @@ pub struct Colloscope {
     /// Assigned groups per `(slot, week)`. A row is present exactly when the
     /// group set is non-empty.
     interrogations: Table<(SlotId, WeekId), BTreeSet<u32>>,
-    /// Student→group placements per non-prefilled group list. A row is present
-    /// exactly when the placement map is non-empty.
+    /// Student→group placements per group list. A row is present exactly when
+    /// the placement map is non-empty.
     group_lists: Table<GroupListId, BTreeMap<StudentId, u32>>,
 }
 
@@ -188,10 +187,10 @@ impl Colloscope {
 /// Resolves the live student members of each group in `group_list_id`,
 /// indexed by group number `0..group_names.len()`.
 ///
-/// Handles both [`GroupListFilling::Prefilled`] and [`GroupListFilling::Automatic`]:
-/// only live students in `params.students.student_map` are included, excluded
-/// students on automatic lists are omitted, and out-of-range group numbers are
-/// ignored.
+/// Reads placements from `colloscope.group_list(group_list_id)`: only live
+/// students in `params.students.student_map` are included, students in
+/// `group_list.legacy_excluded_students` are omitted, and out-of-range group
+/// numbers are ignored.
 fn members_by_group(
     params: &Parameters,
     colloscope: &Colloscope,
@@ -201,31 +200,15 @@ fn members_by_group(
     let group_count = group_list.params().group_names.len();
     let mut by_group = vec![Vec::new(); group_count];
 
-    match group_list.filling() {
-        GroupListFilling::Prefilled { groups } => {
-            for (group_idx, prefilled_group) in groups.iter().enumerate() {
-                let Some(bucket) = by_group.get_mut(group_idx) else {
-                    continue;
-                };
-                for &student_id in &prefilled_group.students {
-                    if params.students.student_map.contains(&student_id) {
-                        bucket.push(student_id);
-                    }
-                }
+    if let Some(placements) = colloscope.group_list(group_list_id) {
+        for (&student_id, &group_num) in placements {
+            if !params.students.student_map.contains(&student_id)
+                || group_list.legacy_excluded_students.contains(&student_id)
+            {
+                continue;
             }
-        }
-        GroupListFilling::Automatic { excluded_students } => {
-            if let Some(placements) = colloscope.group_list(group_list_id) {
-                for (&student_id, &group_num) in placements {
-                    if !params.students.student_map.contains(&student_id)
-                        || excluded_students.contains(&student_id)
-                    {
-                        continue;
-                    }
-                    if let Some(bucket) = by_group.get_mut(group_num as usize) {
-                        bucket.push(student_id);
-                    }
-                }
+            if let Some(bucket) = by_group.get_mut(group_num as usize) {
+                bucket.push(student_id);
             }
         }
     }
@@ -264,8 +247,7 @@ fn students_from_groups(
 /// Requires a non-empty group assignment on `(slot, week)`, a possible
 /// interrogation, a live period and student, enrollment of `student` in
 /// `(period_id, subject_id)`, and membership of `student` in one of the
-/// assigned groups of the subject's associated group list (both `Prefilled`
-/// and `Automatic`).
+/// assigned groups of the subject's associated group list.
 fn student_sits_at_interrogation(
     params: &Parameters,
     colloscope: &Colloscope,
@@ -311,24 +293,13 @@ fn student_sits_at_interrogation(
     };
     let group_count = group_list.params().group_names.len();
 
-    let student_group = match group_list.filling() {
-        GroupListFilling::Prefilled { groups } => {
-            groups.iter().enumerate().find_map(|(idx, group)| {
-                (idx < group_count && group.students.contains(&student))
-                    .then(|| u32::try_from(idx).ok())
-                    .flatten()
-            })
-        }
-        GroupListFilling::Automatic { excluded_students } => {
-            if excluded_students.contains(&student) {
-                None
-            } else {
-                colloscope
-                    .group_list(group_list_id)
-                    .and_then(|placements| placements.get(&student).copied())
-                    .filter(|&group_num| (group_num as usize) < group_count)
-            }
-        }
+    let student_group = if group_list.legacy_excluded_students.contains(&student) {
+        None
+    } else {
+        colloscope
+            .group_list(group_list_id)
+            .and_then(|placements| placements.get(&student).copied())
+            .filter(|&group_num| (group_num as usize) < group_count)
     };
 
     student_group.is_some_and(|group_num| assigned_groups.contains(&group_num))
@@ -776,7 +747,7 @@ mod tests {
 mod incompat_violations_tests {
     use super::*;
     use crate::InnerData;
-    use crate::group_lists::{GroupList, GroupListParameters, PrefilledGroup};
+    use crate::group_lists::{GroupList, GroupListParameters};
     use crate::ids::{Id, IncompatId, TeacherId, WeekPatternId};
     use crate::incompats::{IncompatLevel, Incompatibility};
     use crate::periods::Periods;
@@ -875,17 +846,11 @@ mod incompat_violations_tests {
     }
 
     fn make_auto_group_list(group_count: usize) -> GroupList {
-        GroupList::new(
-            GroupListParameters {
-                name: "Auto".into(),
-                group_names: vec![None; group_count],
-                ..GroupListParameters::default()
-            },
-            GroupListFilling::Automatic {
-                excluded_students: BTreeSet::new(),
-            },
-        )
-        .unwrap()
+        GroupList::from_params(GroupListParameters {
+            name: "Auto".into(),
+            group_names: vec![None; group_count],
+            ..GroupListParameters::default()
+        })
     }
 
     fn assert_batch_matches_per_cell(data: &InnerData, slots: &[SlotId], weeks: &[WeekId]) {
@@ -1672,26 +1637,21 @@ mod incompat_violations_tests {
         .unwrap();
 
         // Prefilled group list shared between subj_a and subj_b with both students in group 0.
-        let prefilled = GroupList::new(
-            GroupListParameters {
+        let prefilled = GroupList {
+            params: GroupListParameters {
                 name: "Prefilled shared".into(),
                 group_names: vec![None, None],
                 ..GroupListParameters::default()
             },
-            GroupListFilling::Prefilled {
-                groups: vec![
-                    PrefilledGroup {
-                        students: BTreeSet::from([st_both, st_only_a]),
-                    },
-                    PrefilledGroup::default(),
-                ],
-            },
-        )
-        .unwrap();
+            legacy_prefilled: true,
+            legacy_excluded_students: BTreeSet::new(),
+        };
         data.params
             .group_lists
             .group_list_map
             .insert(gl_prefilled, prefilled);
+        data.colloscope
+            .set_group_list(gl_prefilled, BTreeMap::from([(st_both, 0), (st_only_a, 0)]));
         data.params
             .group_lists
             .subjects_associations

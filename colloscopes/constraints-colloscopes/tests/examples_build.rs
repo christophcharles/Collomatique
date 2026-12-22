@@ -42,6 +42,6 @@ fn all_examples_build() {
         let (inner, _caveats) =
             deserialize_data(&content).unwrap_or_else(|e| panic!("failed to load {name}: {e}"));
         // Panics on internal inconsistency; building without a panic is the check.
-        let _ = build_model(&inner.params);
+        let _ = build_model(&inner.params, &inner.colloscope);
     }
 }

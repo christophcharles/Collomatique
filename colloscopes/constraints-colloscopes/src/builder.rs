@@ -7,21 +7,23 @@ use crate::vars::{Var, VarEnv};
 use collomatique_ilp_modeler::Modeler;
 use collomatique_ilp_modeler::bundle::ReifyError;
 use collomatique_state_colloscopes::colloscope_params::Parameters;
+use collomatique_state_colloscopes::colloscopes::Colloscope;
 
 pub(crate) type MyModeler<'m> =
     Modeler<'m, Var, ExtraVarName, ConstraintDesc, VarEnv, ReifyError<Var, ExtraVarName>>;
 
-pub fn build_model(params: &Parameters) -> ColloscopeModel {
-    build_model_with_log(params, &mut |_: &str| {})
+pub fn build_model(params: &Parameters, colloscope: &Colloscope) -> ColloscopeModel {
+    build_model_with_log(params, colloscope, &mut |_: &str| {})
 }
 
 pub fn build_model_with_log(
     params: &Parameters,
+    colloscope: &Colloscope,
     log: &mut (dyn FnMut(&str) + Send),
 ) -> ColloscopeModel {
     let t_total = Instant::now();
 
-    let env = VarEnv::new(params.clone());
+    let env = VarEnv::new(params.clone(), colloscope);
 
     let mut modeler: MyModeler<'_> = Modeler::from_described(&env);
 

@@ -35,7 +35,7 @@ use collomatique_state_colloscopes::{
     ColloscopeOp, Data, Fix, GroupListOp, NewId, NonEmptyRangeInclusive, Op, PeriodOp, SlotOp,
     StudentOp, Subject, SubjectInterrogationParameters, SubjectOp, SubjectParameters,
     SubjectPeriodicity, TeacherOp, WeekOp,
-    group_lists::{GroupList, GroupListFilling, GroupListParameters, PrefilledGroup},
+    group_lists::{GroupList, GroupListParameters},
     slots::Slot,
     teachers::Teacher,
     weeks::WeekDesc,
@@ -71,7 +71,7 @@ fn dead_student_id(app: &mut AppState<Data, Desc>) -> StudentId {
 
 /// Same trick for a group list: add one, then take it away.
 fn dead_group_list_id(app: &mut AppState<Data, Desc>) -> GroupListId {
-    let id = add_group_list(app, params(1), GroupListFilling::default());
+    let id = add_group_list(app, GroupList::from_params(params(1)), BTreeMap::new());
     app.apply(
         Op::GroupList(GroupListOp::Remove(id)),
         desc("Remove group list"),
@@ -92,34 +92,49 @@ fn params(count: usize) -> GroupListParameters {
     }
 }
 
-fn prefilled(groups: impl IntoIterator<Item = BTreeSet<StudentId>>) -> GroupListFilling {
-    GroupListFilling::Prefilled {
-        groups: groups
-            .into_iter()
-            .map(|students| PrefilledGroup { students })
-            .collect(),
+fn prefilled(
+    groups: impl IntoIterator<Item = BTreeSet<StudentId>>,
+) -> (GroupList, BTreeMap<StudentId, u32>) {
+    let mut count = 0usize;
+    let mut placements = BTreeMap::new();
+    for (idx, students) in groups.into_iter().enumerate() {
+        count += 1;
+        for s in students {
+            placements.insert(s, idx as u32);
+        }
     }
+    let gl = GroupList {
+        params: params(count),
+        legacy_prefilled: true,
+        legacy_excluded_students: BTreeSet::new(),
+    };
+    (gl, placements)
 }
 
-fn automatic(excluded: impl IntoIterator<Item = StudentId>) -> GroupListFilling {
-    GroupListFilling::Automatic {
-        excluded_students: excluded.into_iter().collect(),
+fn automatic(count: usize, excluded: impl IntoIterator<Item = StudentId>) -> GroupList {
+    GroupList {
+        params: params(count),
+        legacy_prefilled: false,
+        legacy_excluded_students: excluded.into_iter().collect(),
     }
 }
 
 fn add_group_list(
     app: &mut AppState<Data, Desc>,
-    params: GroupListParameters,
-    filling: GroupListFilling,
+    group_list: GroupList,
+    placements: BTreeMap<StudentId, u32>,
 ) -> GroupListId {
-    let group_list = GroupList::new(params, filling).expect("test fixture is consistent");
-    match app.apply(
+    let id = match app.apply(
         Op::GroupList(GroupListOp::Add(group_list)),
         desc("Add list"),
     ) {
         Ok(Some(NewId::GroupListId(id))) => id,
         other => panic!("adding a group list should return a group list id, got {other:?}"),
+    };
+    if !placements.is_empty() {
+        set_placements(app, id, placements);
     }
+    id
 }
 
 fn set_placements(
@@ -131,7 +146,7 @@ fn set_placements(
         Op::Colloscope(ColloscopeOp::SetGroupList(id, placements)),
         desc("Place students"),
     )
-    .expect("placing students in a live automatic group list succeeds");
+    .expect("placing students in a live group list succeeds");
 }
 
 /// Runs `UpdateGroupList` and returns the error it produced, failing the test
@@ -140,8 +155,11 @@ fn update_err(
     app: &AppState<Data, Desc>,
     id: GroupListId,
     group_list: GroupList,
+    placements: Option<BTreeMap<StudentId, u32>>,
 ) -> UpdateGroupListError {
-    let op = UpdateOp::GroupLists(GroupListsUpdateOp::UpdateGroupList(id, group_list));
+    let op = UpdateOp::GroupLists(GroupListsUpdateOp::UpdateGroupList(
+        id, group_list, placements,
+    ));
     match op.dry_apply(app).map(|_| ()) {
         Err(UpdateError::GroupLists(GroupListsUpdateError::UpdateGroupList(e))) => e,
         other => panic!("expected an UpdateGroupList error, got {other:?}"),
@@ -160,11 +178,7 @@ fn replacing_a_group_list_that_does_not_exist_reports_the_id() {
     let dead = dead_group_list_id(&mut app);
 
     assert_eq!(
-        update_err(
-            &app,
-            dead,
-            GroupList::new(params(2), GroupListFilling::default()).unwrap(),
-        ),
+        update_err(&app, dead, GroupList::from_params(params(2)), None),
         UpdateGroupListError::InvalidGroupListId(dead),
     );
 }
@@ -172,19 +186,12 @@ fn replacing_a_group_list_that_does_not_exist_reports_the_id() {
 #[test]
 fn a_prefilled_payload_naming_a_dead_student_reports_the_student() {
     let mut app = AppState::<Data, Desc>::new(Data::new());
-    let id = add_group_list(&mut app, params(2), GroupListFilling::default());
+    let id = add_group_list(&mut app, GroupList::from_params(params(2)), BTreeMap::new());
     let dead = dead_student_id(&mut app);
 
+    let (gl, pl) = prefilled([BTreeSet::from([dead]), BTreeSet::new()]);
     assert_eq!(
-        update_err(
-            &app,
-            id,
-            GroupList::new(
-                params(2),
-                prefilled([BTreeSet::from([dead]), BTreeSet::new()]),
-            )
-            .unwrap(),
-        ),
+        update_err(&app, id, gl, Some(pl)),
         UpdateGroupListError::InvalidStudentId(dead),
     );
 }
@@ -192,18 +199,11 @@ fn a_prefilled_payload_naming_a_dead_student_reports_the_student() {
 #[test]
 fn an_automatic_payload_excluding_a_dead_student_reports_the_student() {
     let mut app = AppState::<Data, Desc>::new(Data::new());
-    let id = add_group_list(&mut app, params(2), GroupListFilling::default());
+    let id = add_group_list(&mut app, GroupList::from_params(params(2)), BTreeMap::new());
     let dead = dead_student_id(&mut app);
 
-    // The other half of the sweep: `GroupListFilling::iter_students` covers the
-    // prefilled groups only, so an excluded set that is never walked would let
-    // a dangling id reach the state layer.
     assert_eq!(
-        update_err(
-            &app,
-            id,
-            GroupList::new(params(2), automatic([dead])).unwrap(),
-        ),
+        update_err(&app, id, automatic(2, [dead]), None),
         UpdateGroupListError::InvalidStudentId(dead),
     );
 }
@@ -214,29 +214,21 @@ fn shrinking_a_prefilled_list_lands_verbatim_and_says_nothing() {
     let s0 = add_student(&mut app);
     let s1 = add_student(&mut app);
     let s2 = add_student(&mut app);
-    let id = add_group_list(
-        &mut app,
-        params(3),
-        prefilled([
-            BTreeSet::from([s0]),
-            BTreeSet::from([s1]),
-            BTreeSet::from([s2]),
-        ]),
-    );
+    let (init_gl, init_pl) = prefilled([
+        BTreeSet::from([s0]),
+        BTreeSet::from([s1]),
+        BTreeSet::from([s2]),
+    ]);
+    let id = add_group_list(&mut app, init_gl, init_pl);
 
-    // Two groups instead of three, and the third group's student is simply not
-    // in the payload. The split ops warned here, because a parameters-only
-    // shrink had to guess what became of a filling its caller could not touch.
-    // One payload ends that guessing: dropping the group *is* the caller's
-    // edit, so there is nothing to tell them they did not already say.
-    let payload = GroupList::new(
-        params(2),
-        prefilled([BTreeSet::from([s0]), BTreeSet::from([s1])]),
-    )
-    .unwrap();
-    let outcome = UpdateOp::GroupLists(GroupListsUpdateOp::UpdateGroupList(id, payload.clone()))
-        .dry_apply(&app)
-        .expect("shrinking a prefilled list must succeed");
+    let (payload, new_pl) = prefilled([BTreeSet::from([s0]), BTreeSet::from([s1])]);
+    let outcome = UpdateOp::GroupLists(GroupListsUpdateOp::UpdateGroupList(
+        id,
+        payload.clone(),
+        Some(new_pl.clone()),
+    ))
+    .dry_apply(&app)
+    .expect("shrinking a prefilled list must succeed");
 
     assert_eq!(fixes(&outcome.warnings), Vec::new());
 
@@ -251,6 +243,15 @@ fn shrinking_a_prefilled_list_lands_verbatim_and_says_nothing() {
         .expect("the list is still there")
         .clone();
     assert_eq!(stored, payload);
+    assert_eq!(
+        outcome
+            .new_state
+            .get_data()
+            .get_inner_data()
+            .colloscope
+            .group_list(id),
+        Some(&new_pl),
+    );
 }
 
 #[test]
@@ -258,11 +259,11 @@ fn shrinking_removes_the_placements_of_groups_that_disappear() {
     let mut app = AppState::<Data, Desc>::new(Data::new());
     let s0 = add_student(&mut app);
     let s1 = add_student(&mut app);
-    let id = add_group_list(&mut app, params(3), GroupListFilling::default());
+    let id = add_group_list(&mut app, GroupList::from_params(params(3)), BTreeMap::new());
     set_placements(&mut app, id, BTreeMap::from([(s0, 0), (s1, 2)]));
 
-    let payload = GroupList::new(params(2), GroupListFilling::default()).unwrap();
-    let outcome = UpdateOp::GroupLists(GroupListsUpdateOp::UpdateGroupList(id, payload))
+    let payload = GroupList::from_params(params(2));
+    let outcome = UpdateOp::GroupLists(GroupListsUpdateOp::UpdateGroupList(id, payload, None))
         .dry_apply(&app)
         .expect("shrinking past a placement must auto-clean, not fail");
 
@@ -290,11 +291,11 @@ fn excluding_a_placed_student_removes_the_placement() {
     let mut app = AppState::<Data, Desc>::new(Data::new());
     let s0 = add_student(&mut app);
     let s1 = add_student(&mut app);
-    let id = add_group_list(&mut app, params(2), GroupListFilling::default());
+    let id = add_group_list(&mut app, GroupList::from_params(params(2)), BTreeMap::new());
     set_placements(&mut app, id, BTreeMap::from([(s0, 0), (s1, 1)]));
 
-    let payload = GroupList::new(params(2), automatic([s1])).unwrap();
-    let outcome = UpdateOp::GroupLists(GroupListsUpdateOp::UpdateGroupList(id, payload))
+    let payload = automatic(2, [s1]);
+    let outcome = UpdateOp::GroupLists(GroupListsUpdateOp::UpdateGroupList(id, payload, None))
         .dry_apply(&app)
         .expect("excluding a placed student must auto-clean, not fail");
 
@@ -318,30 +319,23 @@ fn excluding_a_placed_student_removes_the_placement() {
 }
 
 #[test]
-fn becoming_prefilled_empties_the_colloscope_placement_row() {
+fn becoming_prefilled_replaces_the_colloscope_placement_row() {
     let mut app = AppState::<Data, Desc>::new(Data::new());
     let s0 = add_student(&mut app);
     let s1 = add_student(&mut app);
-    let id = add_group_list(&mut app, params(2), GroupListFilling::default());
+    let id = add_group_list(&mut app, GroupList::from_params(params(2)), BTreeMap::new());
     set_placements(&mut app, id, BTreeMap::from([(s0, 0), (s1, 1)]));
 
-    // A prefilled list holds no colloscope row at all, so the whole row goes at
-    // once: for a prefilled list there is no single element to blame, so the
-    // cascade clears the row and says so in one sentence (the old cleaning path
-    // took the students out one at a time and warned once per student).
-    let payload = GroupList::new(
-        params(2),
-        prefilled([BTreeSet::from([s0]), BTreeSet::from([s1])]),
-    )
-    .unwrap();
-    let outcome = UpdateOp::GroupLists(GroupListsUpdateOp::UpdateGroupList(id, payload))
-        .dry_apply(&app)
-        .expect("prefilling a placed list must auto-clean, not fail");
+    let (payload, new_pl) = prefilled([BTreeSet::from([s0]), BTreeSet::from([s1])]);
+    let outcome = UpdateOp::GroupLists(GroupListsUpdateOp::UpdateGroupList(
+        id,
+        payload,
+        Some(new_pl.clone()),
+    ))
+    .dry_apply(&app)
+    .expect("prefilling a placed list must succeed");
 
-    assert_eq!(
-        fixes(&outcome.warnings),
-        vec![Fix::ClearColloscopeGroupListRow { group_list: id }],
-    );
+    assert_eq!(fixes(&outcome.warnings), Vec::new());
     assert_eq!(
         outcome
             .new_state
@@ -349,7 +343,7 @@ fn becoming_prefilled_empties_the_colloscope_placement_row() {
             .get_inner_data()
             .colloscope
             .group_list(id),
-        None,
+        Some(&new_pl),
     );
 }
 
@@ -443,7 +437,7 @@ fn shrinking_trims_out_of_range_interrogation_groups() {
         panic!("Unexpected result after adding the slot");
     };
 
-    let id = add_group_list(&mut app, params(3), GroupListFilling::default());
+    let id = add_group_list(&mut app, GroupList::from_params(params(3)), BTreeMap::new());
     app.apply(
         Op::GroupList(GroupListOp::AssignToSubject(period, subject_id, Some(id))),
         desc("Assign group list to subject"),
@@ -469,8 +463,8 @@ fn shrinking_trims_out_of_range_interrogation_groups() {
 
     // Down to two groups: group 2 no longer exists, so the interrogation cell
     // that names it has to be trimmed before the replacement lands.
-    let payload = GroupList::new(params(2), GroupListFilling::default()).unwrap();
-    let outcome = UpdateOp::GroupLists(GroupListsUpdateOp::UpdateGroupList(id, payload))
+    let payload = GroupList::from_params(params(2));
+    let outcome = UpdateOp::GroupLists(GroupListsUpdateOp::UpdateGroupList(id, payload, None))
         .dry_apply(&app)
         .expect("shrinking past an interrogation group must auto-clean, not fail");
 
@@ -499,15 +493,8 @@ fn adding_a_list_whose_filling_names_a_dead_student_reports_the_student() {
     let mut app = AppState::<Data, Desc>::new(Data::new());
     let dead = dead_student_id(&mut app);
 
-    // `AddNewGroupList` could not fail at all while its payload was the
-    // parameters only. Without this sweep the dangling id would reach the state
-    // layer and blow up the translator's `.expect`.
-    let payload = GroupList::new(
-        params(2),
-        prefilled([BTreeSet::from([dead]), BTreeSet::new()]),
-    )
-    .unwrap();
-    let op = UpdateOp::GroupLists(GroupListsUpdateOp::AddNewGroupList(payload));
+    let (payload, pl) = prefilled([BTreeSet::from([dead]), BTreeSet::new()]);
+    let op = UpdateOp::GroupLists(GroupListsUpdateOp::AddNewGroupList(payload, pl));
     match op.dry_apply(&app).map(|_| ()) {
         Err(UpdateError::GroupLists(GroupListsUpdateError::AddNewGroupList(e))) => {
             assert_eq!(e, AddNewGroupListError::InvalidStudentId(dead))
@@ -522,14 +509,13 @@ fn adding_a_list_keeps_the_prefilled_filling_it_was_given() {
     let s0 = add_student(&mut app);
     let s1 = add_student(&mut app);
 
-    let payload = GroupList::new(
-        params(2),
-        prefilled([BTreeSet::from([s0]), BTreeSet::from([s1])]),
-    )
-    .unwrap();
-    let outcome = UpdateOp::GroupLists(GroupListsUpdateOp::AddNewGroupList(payload.clone()))
-        .dry_apply(&app)
-        .expect("adding a prefilled list must succeed");
+    let (payload, pl) = prefilled([BTreeSet::from([s0]), BTreeSet::from([s1])]);
+    let outcome = UpdateOp::GroupLists(GroupListsUpdateOp::AddNewGroupList(
+        payload.clone(),
+        pl.clone(),
+    ))
+    .dry_apply(&app)
+    .expect("adding a prefilled list must succeed");
 
     let Some(NewId::GroupListId(new_id)) = outcome.new_id else {
         panic!(
@@ -537,8 +523,6 @@ fn adding_a_list_keeps_the_prefilled_filling_it_was_given() {
             outcome.new_id
         );
     };
-    // The point of the widened payload: the filling survives the trip, where
-    // the old op forced every new list to be automatic.
     assert_eq!(
         outcome
             .new_state
@@ -549,5 +533,14 @@ fn adding_a_list_keeps_the_prefilled_filling_it_was_given() {
             .group_list_map
             .get(&new_id),
         Some(&payload),
+    );
+    assert_eq!(
+        outcome
+            .new_state
+            .get_data()
+            .get_inner_data()
+            .colloscope
+            .group_list(new_id),
+        Some(&pl),
     );
 }

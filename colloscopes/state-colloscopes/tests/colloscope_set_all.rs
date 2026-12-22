@@ -18,7 +18,7 @@ use collomatique_state_colloscopes::{
     StudentRefSite, Subject, SubjectInterrogationParameters, SubjectOp, SubjectParameters,
     SubjectPeriodicity, TeacherOp, WeekOp, WeekRefSite,
     colloscopes::Colloscope,
-    group_lists::{GroupList, GroupListFilling, GroupListParameters},
+    group_lists::{GroupList, GroupListParameters},
     ids::{GroupListId, Id, SlotId, StudentId, WeekId},
     slots::Slot,
     students::Student,
@@ -141,20 +141,16 @@ fn build_document(app: &mut AppState<Data, String>) -> Built {
     );
 
     let group_list = apply_new!(
-        Op::GroupList(GroupListOp::Add(
-            GroupList::new(
-                GroupListParameters {
-                    name: "GL".into(),
-                    students_per_group: NonEmptyRangeInclusive::new(
-                        NonZeroU32::new(1).unwrap()..=NonZeroU32::new(3).unwrap(),
-                    )
-                    .expect("statically non-empty"),
-                    group_names: vec![None, None],
-                },
-                GroupListFilling::default(),
-            )
-            .expect("a two-group list with an empty filling is valid"),
-        )),
+        Op::GroupList(GroupListOp::Add(GroupList::from_params(
+            GroupListParameters {
+                name: "GL".into(),
+                students_per_group: NonEmptyRangeInclusive::new(
+                    NonZeroU32::new(1).unwrap()..=NonZeroU32::new(3).unwrap(),
+                )
+                .expect("statically non-empty"),
+                group_names: vec![None, None],
+            },
+        ))),
         NewId::GroupListId,
         "add the group list"
     );

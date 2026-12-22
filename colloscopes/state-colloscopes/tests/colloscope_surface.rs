@@ -13,7 +13,7 @@ use collomatique_state_colloscopes::{
     SubjectInterrogationParameters, SubjectOp, SubjectParameters, SubjectPeriodicity, TeacherOp,
     WeekOp, WeekPatternOp,
     colloscopes::Colloscope,
-    group_lists::{GroupList, GroupListFilling, GroupListParameters},
+    group_lists::{GroupList, GroupListParameters},
     ids::{Id, PeriodId, SlotId, StudentId, SubjectId, TeacherId, WeekId, WeekPatternId},
     slots::Slot,
     students::Student,
@@ -236,9 +236,9 @@ fn build_document(app: &mut AppState<Data, String>) -> Built {
     );
 
     let group_list = apply_new!(
-        Op::GroupList(GroupListOp::Add(
-            GroupList::new(one_group_params("GL"), GroupListFilling::default()).unwrap(),
-        )),
+        Op::GroupList(GroupListOp::Add(GroupList::from_params(one_group_params(
+            "GL"
+        )))),
         NewId::GroupListId,
         "add group list"
     );

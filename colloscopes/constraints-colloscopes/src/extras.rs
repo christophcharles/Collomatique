@@ -84,27 +84,26 @@ pub(crate) fn weeks_for_slot(env: &VarEnv, slot: &Slot, subject: &Subject) -> Ve
         .collect()
 }
 
-pub(crate) fn students_for_group_list(env: &VarEnv, gl: &GroupList) -> Vec<StudentId> {
-    match gl.filling() {
-        collomatique_state_colloscopes::group_lists::GroupListFilling::Automatic {
-            excluded_students,
-        } => env
-            .students
+pub(crate) fn students_for_group_list(
+    env: &VarEnv,
+    group_list: GroupListId,
+    gl: &GroupList,
+) -> Vec<StudentId> {
+    if gl.is_prefilled() {
+        env.prefilled_students(group_list)
+    } else {
+        let excluded_students = gl.excluded_students();
+        env.students
             .student_map
             .keys()
             .filter(|s| !excluded_students.contains(s))
-            .collect(),
-        collomatique_state_colloscopes::group_lists::GroupListFilling::Prefilled { groups } => {
-            groups
-                .iter()
-                .flat_map(|g| g.students.iter().copied())
-                .collect()
-        }
+            .collect()
     }
 }
 
 pub(crate) fn students_for_subject_period_group_list(
     env: &VarEnv,
+    group_list: GroupListId,
     gl: &GroupList,
     subject: SubjectId,
     period: PeriodId,
@@ -113,7 +112,7 @@ pub(crate) fn students_for_subject_period_group_list(
     let Some(enrolled) = enrolled else {
         return vec![];
     };
-    students_for_group_list(env, gl)
+    students_for_group_list(env, group_list, gl)
         .into_iter()
         .filter(|s| enrolled.contains(s))
         .collect()
@@ -257,52 +256,46 @@ fn build_interrogation_has_groups(env: &VarEnv) -> MyBundle {
 }
 
 fn build_group_has_students(env: &VarEnv) -> MyBundle {
-    use collomatique_state_colloscopes::group_lists::GroupListFilling;
-
     let mut bundle = MyBundle::new();
     for (group_list, gl) in env.group_lists.group_list_map.iter() {
         for group in GroupNum::enumerate(env, group_list) {
             let var = ExtraVarName::GroupHasStudents { group_list, group };
-            match gl.filling() {
-                GroupListFilling::Prefilled { groups } => {
-                    let has_students = groups
-                        .get(group.index())
-                        .is_some_and(|g| !g.students.is_empty());
-                    if has_students {
-                        bundle = bundle
-                            .and_reified(var, move || {
-                                vec![IntLinExpr::constant(0).leq(&IntLinExpr::constant(0))]
-                            })
-                            .expect("no duplicate extras");
-                    } else {
-                        bundle = bundle
-                            .and_reified(var, move || vec![IntConstraint::infeasible()])
-                            .expect("no duplicate extras");
-                    }
-                }
-                GroupListFilling::Automatic { excluded_students } => {
-                    let students: Vec<StudentId> = env
-                        .students
-                        .student_map
-                        .keys()
-                        .filter(|s| !excluded_students.contains(s))
-                        .collect();
+            if gl.is_prefilled() {
+                let has_students = env.prefilled_group_has_students(group_list, group.index());
+                if has_students {
                     bundle = bundle
                         .and_reified(var, move || {
-                            let sum: IntLinExpr<V> = students
-                                .iter()
-                                .map(|&student| {
-                                    IntLinExpr::var(base_var(Var::StudentInGroup {
-                                        student,
-                                        group_list,
-                                        group,
-                                    }))
-                                })
-                                .sum();
-                            vec![sum.geq(&IntLinExpr::constant(1))]
+                            vec![IntLinExpr::constant(0).leq(&IntLinExpr::constant(0))]
                         })
                         .expect("no duplicate extras");
+                } else {
+                    bundle = bundle
+                        .and_reified(var, move || vec![IntConstraint::infeasible()])
+                        .expect("no duplicate extras");
                 }
+            } else {
+                let excluded_students = gl.excluded_students();
+                let students: Vec<StudentId> = env
+                    .students
+                    .student_map
+                    .keys()
+                    .filter(|s| !excluded_students.contains(s))
+                    .collect();
+                bundle = bundle
+                    .and_reified(var, move || {
+                        let sum: IntLinExpr<V> = students
+                            .iter()
+                            .map(|&student| {
+                                IntLinExpr::var(base_var(Var::StudentInGroup {
+                                    student,
+                                    group_list,
+                                    group,
+                                }))
+                            })
+                            .sum();
+                        vec![sum.geq(&IntLinExpr::constant(1))]
+                    })
+                    .expect("no duplicate extras");
             }
         }
     }
@@ -329,7 +322,7 @@ fn build_student_at_interrogation_in_group(env: &VarEnv) -> MyBundle {
                 let Some(gl) = env.group_lists.group_list_map.get(&group_list) else {
                     continue;
                 };
-                let students = students_for_group_list(env, gl);
+                let students = students_for_group_list(env, group_list, gl);
                 for &student in &students {
                     for group in GroupNum::enumerate(env, group_list) {
                         let var = ExtraVarName::StudentAtInterrogationInGroup {
@@ -365,8 +358,6 @@ fn build_student_at_interrogation_in_group(env: &VarEnv) -> MyBundle {
 }
 
 fn build_student_at_interrogation(env: &VarEnv) -> MyBundle {
-    use collomatique_state_colloscopes::group_lists::GroupListFilling;
-
     let mut bundle = MyBundle::new();
     for subject_id in env.slots.subjects_with_slots() {
         let Some(subject) = env.subjects.find_subject(subject_id) else {
@@ -406,16 +397,14 @@ fn build_student_at_interrogation(env: &VarEnv) -> MyBundle {
                         continue;
                     };
 
-                    match gl.filling() {
-                        GroupListFilling::Prefilled { groups } => {
-                            let group = groups.iter().enumerate().find_map(|(i, g)| {
-                                g.students.contains(&student).then(|| {
-                                    GroupNum::new(env, group_list, i).expect("valid group index")
-                                })
-                            });
-                            match group {
-                                Some(group) => {
-                                    bundle = bundle
+                    if gl.is_prefilled() {
+                        let group = env
+                            .prefilled_student_group(group_list, student)
+                            .and_then(|i| GroupNum::new(env, group_list, i));
+                        match group {
+                            Some(group) => {
+                                bundle =
+                                    bundle
                                         .and_reified(var, move || {
                                             let expr = IntLinExpr::var(base_var(
                                                 Var::GroupInInterrogation { slot, week, group },
@@ -423,48 +412,45 @@ fn build_student_at_interrogation(env: &VarEnv) -> MyBundle {
                                             vec![expr.geq(&IntLinExpr::constant(1))]
                                         })
                                         .expect("no duplicate extras");
-                                }
-                                None => {
-                                    bundle = bundle
-                                        .and_reified(var, move || vec![IntConstraint::infeasible()])
-                                        .expect("no duplicate extras");
-                                }
                             }
-                        }
-                        GroupListFilling::Automatic { excluded_students } => {
-                            // An excluded student sits in no group of this list
-                            // — `StudentInGroup` is not even declared for them
-                            // (`Var::compute_student_ids`), so this extra gets
-                            // the same treatment as an enrolled student absent
-                            // from a `Prefilled` list, just above.
-                            if excluded_students.contains(&student) {
+                            None => {
                                 bundle = bundle
                                     .and_reified(var, move || vec![IntConstraint::infeasible()])
                                     .expect("no duplicate extras");
-                                continue;
                             }
-                            let groups: Vec<GroupNum> =
-                                GroupNum::enumerate(env, group_list).collect();
-                            bundle = bundle
-                                .and_reified(var, move || {
-                                    let sum: IntLinExpr<V> = groups
-                                        .iter()
-                                        .map(|&group| {
-                                            IntLinExpr::var(extra_var(
-                                                ExtraVarName::StudentAtInterrogationInGroup {
-                                                    student,
-                                                    slot,
-                                                    week,
-                                                    group_list,
-                                                    group,
-                                                },
-                                            ))
-                                        })
-                                        .sum();
-                                    vec![sum.geq(&IntLinExpr::constant(1))]
-                                })
-                                .expect("no duplicate extras");
                         }
+                    } else {
+                        // An excluded student sits in no group of this list
+                        // — `StudentInGroup` is not even declared for them
+                        // (`Var::compute_student_ids`), so this extra gets
+                        // the same treatment as an enrolled student absent
+                        // from a `Prefilled` list, just above.
+                        if gl.excluded_students().contains(&student) {
+                            bundle = bundle
+                                .and_reified(var, move || vec![IntConstraint::infeasible()])
+                                .expect("no duplicate extras");
+                            continue;
+                        }
+                        let groups: Vec<GroupNum> = GroupNum::enumerate(env, group_list).collect();
+                        bundle = bundle
+                            .and_reified(var, move || {
+                                let sum: IntLinExpr<V> = groups
+                                    .iter()
+                                    .map(|&group| {
+                                        IntLinExpr::var(extra_var(
+                                            ExtraVarName::StudentAtInterrogationInGroup {
+                                                student,
+                                                slot,
+                                                week,
+                                                group_list,
+                                                group,
+                                            },
+                                        ))
+                                    })
+                                    .sum();
+                                vec![sum.geq(&IntLinExpr::constant(1))]
+                            })
+                            .expect("no duplicate extras");
                     }
                 }
             }

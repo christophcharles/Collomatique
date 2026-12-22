@@ -19,13 +19,13 @@
 //! the binary reproduces the exact walk.
 
 use std::cell::Cell;
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 
 use collomatique_testgen_colloscopes::rand::Rng;
 use collomatique_testgen_colloscopes::{ChaCha8Rng, generator, harness};
 
 use collomatique_state::traits::Manager;
-use collomatique_state_colloscopes::group_lists::{GroupList, GroupListFilling};
+use collomatique_state_colloscopes::group_lists::GroupList;
 use collomatique_state_colloscopes::{InnerData, PeriodId, StudentId, SubjectId};
 
 use collomatique_greedy_groups::{build_generation_plan, greedy_group_lists};
@@ -55,23 +55,27 @@ const CONFIG: RunConfig = RunConfig {
 };
 
 /// One list's groups, as student sets in group order.
-fn groups_of(list: &GroupList) -> Vec<BTreeSet<StudentId>> {
-    match list.filling() {
-        GroupListFilling::Prefilled { groups } => {
-            groups.iter().map(|group| group.students.clone()).collect()
-        }
-        GroupListFilling::Automatic { .. } => panic!("the greedy only emits prefilled lists"),
+fn groups_of(list: &GroupList, placements: &BTreeMap<StudentId, u32>) -> Vec<BTreeSet<StudentId>> {
+    assert!(list.is_prefilled(), "the greedy only emits prefilled lists");
+    let mut groups = vec![BTreeSet::new(); list.params().group_names.len()];
+    for (&student_id, &group_idx) in placements {
+        groups[group_idx as usize].insert(student_id);
     }
+    groups
 }
 
 /// The comparable form of a whole output: `GroupList` also carries names,
 /// which say nothing about the placement.
 fn memberships(
-    lists: &[(GroupList, BTreeSet<(PeriodId, SubjectId)>)],
+    lists: &[(
+        GroupList,
+        BTreeMap<StudentId, u32>,
+        BTreeSet<(PeriodId, SubjectId)>,
+    )],
 ) -> Vec<Vec<BTreeSet<StudentId>>> {
     lists
         .iter()
-        .map(|(list, _covered)| groups_of(list))
+        .map(|(list, placements, _covered)| groups_of(list, placements))
         .collect()
 }
 
@@ -127,7 +131,7 @@ impl Coverage {
 /// One probe: synthesize a request, plan it, and run the greedy twice.
 fn greedy_check(rng: &mut ChaCha8Rng, inner: &InnerData, coverage: &Coverage) {
     let request = gen_generation_request(rng, &inner.params);
-    let plan = build_generation_plan(&inner.params, &request)
+    let plan = build_generation_plan(&inner.params, &inner.colloscope, &request)
         .expect("a request drawn from valid state must produce a plan");
 
     let names: Vec<String> = (0..plan.specs.len())
@@ -143,13 +147,15 @@ fn greedy_check(rng: &mut ChaCha8Rng, inner: &InnerData, coverage: &Coverage) {
     );
 
     assert_eq!(lists.len(), plan.specs.len(), "one list per spec");
-    for ((group_list, covered), (spec, spec_covered)) in lists.iter().zip(plan.specs.iter()) {
+    for ((group_list, placements, covered), (spec, spec_covered)) in
+        lists.iter().zip(plan.specs.iter())
+    {
         assert_eq!(
             covered, spec_covered,
             "the covered pairs are carried through"
         );
 
-        let groups = groups_of(group_list);
+        let groups = groups_of(group_list, placements);
         Coverage::bump(&coverage.specs);
         if groups.len() >= 2 {
             Coverage::bump(&coverage.multi_group);
@@ -179,7 +185,7 @@ fn greedy_check(rng: &mut ChaCha8Rng, inner: &InnerData, coverage: &Coverage) {
 
         // Every student of the spec exactly once, and nobody else.
         assert_eq!(
-            group_list.filling().iter_students().count(),
+            placements.len(),
             n,
             "every student placed exactly once by the greedy",
         );
