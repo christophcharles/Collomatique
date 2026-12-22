@@ -1326,6 +1326,10 @@ impl Component for EditorPanel {
                     ColloscopeOutput::UpdateDisplayConfig(op) => {
                         EditorInput::UpdateOp(collomatique_ops::UpdateOp::DisplayConfig(op))
                     }
+                    ColloscopeOutput::UpdateGroupLists(op) => EditorInput::UpdateOpWithCategory(
+                        collomatique_ops::UpdateOp::GroupLists(op),
+                        collomatique_ops::OpCategory::Colloscope,
+                    ),
                     ColloscopeOutput::NewColloscope(id, colloscope) => {
                         EditorInput::InstallSolverColloscope(id, colloscope)
                     }

@@ -14,7 +14,8 @@
 //! question, so the two reads pair.
 //!
 //! Written one row at a time, through `set_interrogation` and `set_group_list`,
-//! and emptied wholesale through `erase` and `erase_group_lists`. The sparse
+//! emptied one automatic list at a time through `erase_group_list`, and emptied
+//! wholesale on the interrogation side through `erase`. The sparse
 //! shape holds on the write exactly as it does on the read: an empty set of
 //! groups and an empty placement mapping are the absent row, which is what
 //! clears one — there is no `remove` here, because there is nothing to remove
@@ -26,8 +27,9 @@
 //! — a group list, a slot or a subject changing is what trims the colloscope —
 //! and those repairs come back on *their* families' results.
 //!
-//! Both writes measure what they are given against the document, and each
-//! refusal reaches a script as `ColloscopeError`. A cell must name a
+//! The single-row writes measure what they are given against the document (and
+//! `erase_group_list` refuses a prefilled list the same way), and each refusal
+//! reaches a script as `ColloscopeError`. A cell must name a
 //! coordinate a colle can really sit on — the slot's subject must run on the
 //! week's period, and the week must be active for the slot — and its group
 //! numbers must fit the list that coordinate uses. A placement row belongs to
@@ -313,9 +315,9 @@ impl Colloscope {
     /// Empties the interrogation table
     ///
     /// Every cell goes, and nothing else does: the placements stand, since how
-    /// an automatic list was filled is not a colle. `erase_group_lists` is the
-    /// other half, and calling both leaves the colloscope of a document that
-    /// never had one.
+    /// an automatic list was filled is not a colle. `erase_group_list` is the
+    /// per-list counterpart for automatic lists, and `install` with an empty
+    /// `ColloscopeData` empties both tables at once.
     ///
     /// One operation, and so one undo slot, however many cells it emptied.
     /// Clearing only ever removes, and an absent row contradicts nothing, so
@@ -327,18 +329,36 @@ impl Colloscope {
         )
     }
 
-    /// Empties the placements table
+    /// Empties the placements row of one automatic group list
     ///
-    /// Every automatic list loses the row saying how it was filled, and the
-    /// colles stand: a cell names group *numbers*, and the numbers mean what
-    /// the list says they mean whether or not anybody has been placed in it.
+    /// ```python
+    /// doc.colloscope.erase_group_list(gl)
+    /// ```
     ///
-    /// One operation, and so one undo slot, however many rows it emptied.
-    /// `warnings` is empty, for the reason `erase` gives.
-    fn erase_group_lists(&self, py: Python<'_>) -> PyResult<OpResult> {
+    /// Only that list's placement row goes: other automatic lists keep their
+    /// placements, and the colles stand — a cell names group *numbers*, and
+    /// the numbers mean what the list says they mean whether or not anybody
+    /// has been placed in it.
+    ///
+    /// The list takes a handle or an id, and a dead or foreign one raises
+    /// `StaleHandleError` rather than reaching the model. A prefilled list
+    /// holds its groups itself and has no row here, so naming one raises
+    /// `ColloscopeError` — use `doc.group_lists.clear_groups` to empty a
+    /// prefilled list. An automatic list that already holds no placements is
+    /// not a refusal: clearing it succeeds with nothing to change.
+    ///
+    /// Clearing only ever removes, and an absent row contradicts nothing, so
+    /// `warnings` is empty.
+    fn erase_group_list(
+        &self,
+        py: Python<'_>,
+        group_list: &Bound<'_, PyAny>,
+    ) -> PyResult<OpResult> {
+        let group_list_id = argument::<GroupList>(&self.doc, group_list)?;
+
         self.write(
             py,
-            UpdateOp::Colloscope(ColloscopeUpdateOp::EraseGroupLists),
+            UpdateOp::Colloscope(ColloscopeUpdateOp::EraseGroupList(group_list_id)),
         )
     }
 

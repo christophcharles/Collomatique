@@ -271,6 +271,104 @@ doc.undo()
 assert list(group_lists.associations()) == all_rows
 assert doc.colloscope.interrogation(slot, week) == frozenset({0, 2})
 
+# Clearing a prefilled list empties every group while keeping its parameters,
+# names, associations, other lists and the colloscope intact.
+other_period = next(
+    period for period in doc.periods if period != cell_period and period != gone_period
+)
+prefilled = group_lists.add(
+    collomatique.GroupListData(
+        "Maisons",
+        students_per_group=(1, 4),
+        group_names=["Gryffondor", None, "Serpentard"],
+        filling=collomatique.PrefilledGroups(
+            ({placed_low}, {placed_high}, frozenset())
+        ),
+    )
+).created
+group_lists.set_association(other_period, cell_subject, prefilled)
+
+associations_before_clear = list(group_lists.associations())
+other_lists_before = [
+    (gl.id, gl.name, gl.is_prefilled, gl.groups)
+    for gl in group_lists
+    if gl != prefilled
+]
+
+cleared = group_lists.clear_groups(prefilled)
+assert isinstance(cleared, collomatique.OpResult)
+assert not isinstance(cleared, collomatique.AddResult)
+assert not hasattr(cleared, "created")
+assert cleared.warnings == []
+
+assert prefilled.is_prefilled is True
+assert prefilled.groups == (frozenset(), frozenset(), frozenset())
+assert prefilled.group_count == 3
+assert prefilled.group_names == ("Gryffondor", None, "Serpentard")
+assert prefilled.name == "Maisons"
+assert prefilled.students_per_group == (1, 4)
+assert group_lists.association_for(other_period, cell_subject) == prefilled
+assert list(group_lists.associations()) == associations_before_clear
+assert [
+    (gl.id, gl.name, gl.is_prefilled, gl.groups)
+    for gl in group_lists
+    if gl != prefilled
+] == other_lists_before
+assert doc.colloscope.interrogation(slot, week) == frozenset({0, 2})
+assert dict(doc.colloscope.group_list(served)) == {placed_low: 0, placed_high: 2}
+
+# Undo and redo work and carry the op's own label.
+assert doc.undo_name == clear_groups_label
+doc.undo()
+assert doc.redo_name == clear_groups_label
+assert prefilled.groups == (frozenset({placed_low}), frozenset({placed_high}), frozenset())
+
+doc.redo()
+assert doc.undo_name == clear_groups_label
+assert prefilled.groups == (frozenset(), frozenset(), frozenset())
+
+# Clearing an already-empty prefilled list succeeds with empty warnings.
+again = group_lists.clear_groups(prefilled.id)
+assert isinstance(again, collomatique.OpResult)
+assert again.warnings == []
+assert prefilled.groups == (frozenset(), frozenset(), frozenset())
+assert doc.undo_name == clear_groups_label
+
+# Clearing by id also empties a populated prefilled list.
+doc.undo()
+doc.undo()
+assert prefilled.groups == (frozenset({placed_low}), frozenset({placed_high}), frozenset())
+cleared_by_id = group_lists.clear_groups(prefilled.id)
+assert isinstance(cleared_by_id, collomatique.OpResult)
+assert cleared_by_id.warnings == []
+assert prefilled.groups == (frozenset(), frozenset(), frozenset())
+assert doc.undo_name == clear_groups_label
+
+# Calling clear_groups on an automatic list refuses with GroupListsError.
+for automatic_arg in (served, served.id):
+    try:
+        group_lists.clear_groups(automatic_arg)
+    except collomatique.GroupListsError as error:
+        assert isinstance(error, collomatique.UpdateError)
+        assert isinstance(error, collomatique.Error)
+        assert str(error)
+        assert error.op == "ClearPrefilledGroupList"
+        assert error.case == "AutomaticGroupList"
+        assert error.details == (served.id,)
+    else:
+        raise AssertionError("an automatic group list has no prefilled groups to clear")
+
+assert dict(doc.colloscope.group_list(served)) == {placed_low: 0, placed_high: 2}
+
+# Undo the prefilled clear block back to the state before `remove_all`.
+doc.undo()
+doc.undo()
+doc.undo()
+assert prefilled not in group_lists
+assert len(group_lists) == count_before
+assert list(group_lists.associations()) == all_rows
+assert doc.colloscope.interrogation(slot, week) == frozenset({0, 2})
+
 # Removing every list at once is the single removal run over the whole
 # collection, so each list drags along the same material: the associations that
 # named it, the colles those associations bounded, and — for the automatic one

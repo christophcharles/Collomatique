@@ -324,7 +324,7 @@ colloscope, export config).
 | GroupLists (5) | `doc.group_lists.add/update/remove`, `.set_association(p, subj, gl_or_None)`, `.duplicate_previous_period(p)` |
 | Settings (3) | `doc.settings.set_global_limits(LimitsData)`, `.set_student_limits(student, LimitsData)`, `.remove_student_limits(student)` |
 | Balancing (3) | `doc.balancing.set_global(BalancingData)`, `.set_subject(subj, BalancingData)`, `.remove_subject(subj)` |
-| Colloscope (4 + 1 new) | `doc.colloscope.set_group_list(gl, {student: group})`, `.set_interrogation(slot, week, groups)`, `.erase()`, `.erase_group_lists()`, `.install(ColloscopeData)` (`InstallColloscope`, §11.1) |
+| Colloscope (4 + 1 new) | `doc.colloscope.set_group_list(gl, {student: group})`, `.set_interrogation(slot, week, groups)`, `.erase()`, `.erase_group_list(gl)`, `.install(ColloscopeData)` (`InstallColloscope`, §11.1) |
 | ExportConfig (11) | `doc.export_config.set_global(...)`, `.set_colloscope_enabled(bool)` / `_config(...)`, `.set_all_groups_enabled/_config`, `.set_prefilled_groups_enabled/_config`, `.set_automatic_groups_enabled/_config`, `.set_per_group_list_enabled/_config` |
 
 > **Added since**, on the `greedy_group_lists` branch (`e99f861b`, `42fd5a74`):
@@ -343,6 +343,17 @@ colloscope, export config).
 > It sits on `Document` rather than on a collection, since it renames the
 > students and the teachers at once. Left out, the seed comes from python's
 > `random`.
+>
+> **Changed since**, on the `groups_display` branch: the global automatic
+> group-lists erase op was removed and replaced by per-list clearing doors:
+> `doc.colloscope.erase_group_list(gl)` (mirroring
+> `ColloscopeUpdateOp::EraseGroupList`, clearing one automatic list's placement
+> row while leaving other automatic lists and interrogations untouched, and
+> refusing a prefilled list with `ColloscopeError`) and
+> `doc.group_lists.clear_groups(gl)` (mirroring
+> `GroupListsUpdateOp::ClearPrefilledGroupList`, emptying every group of a
+> prefilled list while preserving its parameters, group names and associations,
+> and refusing an automatic list with `GroupListsError`).
 
 No elementary `Op` is exposed. The cascade architecture makes raw elementary access
 unsafe to hand out (`force_apply` fixes nothing by design), and ops + the coarse

@@ -1000,14 +1000,14 @@ fn gen_group_lists(
 ) -> GroupListsUpdateOp {
     if invalid {
         let ghost = unsafe { GroupListId::new(dangling(rng)) };
-        return if rng.random_bool(0.5) {
-            GroupListsUpdateOp::DeleteGroupList(ghost)
-        } else {
-            GroupListsUpdateOp::AssignGroupListToSubject(
+        return match rng.random_range(0..3) {
+            0 => GroupListsUpdateOp::DeleteGroupList(ghost),
+            1 => GroupListsUpdateOp::AssignGroupListToSubject(
                 some_period(rng, pools),
                 some_subject(rng, pools),
                 Some(ghost),
-            )
+            ),
+            _ => GroupListsUpdateOp::ClearPrefilledGroupList(ghost),
         };
     }
 
@@ -1030,6 +1030,7 @@ fn gen_group_lists(
     } else {
         0
     };
+    let clear_prefilled_w = if n > 0 { 2 } else { 0 };
 
     match weighted(
         rng,
@@ -1042,6 +1043,7 @@ fn gen_group_lists(
             remove_all_w,
             clear_period_w,
             generate_w,
+            clear_prefilled_w,
         ],
     ) {
         0 => {
@@ -1102,7 +1104,7 @@ fn gen_group_lists(
         // excluded from the drawn period, so some of these ops are refused —
         // an `Err` outcome still exercises the atomicity assertion, exactly as
         // it does for the single assignment above.
-        _ => {
+        7 => {
             let entries = (0..rng.random_range(1..=2))
                 .map(|_| {
                     let group_count = rng.random_range(2..=5);
@@ -1129,6 +1131,7 @@ fn gen_group_lists(
                 .collect();
             GroupListsUpdateOp::AddGeneratedGroupLists(entries)
         }
+        _ => GroupListsUpdateOp::ClearPrefilledGroupList(pick(rng, &pools.group_list_ids)),
     }
 }
 
@@ -1183,7 +1186,7 @@ fn gen_colloscope(
     invalid: bool,
 ) -> ColloscopeUpdateOp {
     if invalid {
-        return match rng.random_range(0..3u32) {
+        return match rng.random_range(0..4u32) {
             0 => ColloscopeUpdateOp::UpdateColloscopeGroupList(
                 some_group_list(rng, pools),
                 BTreeMap::from([(unsafe { StudentId::new(dangling(rng)) }, 0)]),
@@ -1193,6 +1196,7 @@ fn gen_colloscope(
                 unsafe { WeekId::new(dangling(rng)) },
                 BTreeSet::from([0]),
             ),
+            2 => ColloscopeUpdateOp::EraseGroupList(unsafe { GroupListId::new(dangling(rng)) }),
             // The install has residual `panic!` arms of its own, so it needs
             // its own dangling draws rather than inheriting the argument the
             // two single-row variants make above.
@@ -1221,8 +1225,16 @@ fn gen_colloscope(
     } else {
         5
     };
+    let erase_group_list_w = if pools.group_list_ids.is_empty() {
+        0
+    } else {
+        2
+    };
 
-    match weighted(rng, &[group_list_w, interrogation_w, 1, 1, 3]) {
+    match weighted(
+        rng,
+        &[group_list_w, interrogation_w, 1, erase_group_list_w, 3],
+    ) {
         0 => {
             let group_list_id = pick(rng, &pools.group_list_ids);
             let group_list = inner
@@ -1250,7 +1262,7 @@ fn gen_colloscope(
             ColloscopeUpdateOp::UpdateColloscopeInterrogation(slot_id, week_id, assigned_groups)
         }
         2 => ColloscopeUpdateOp::EraseColloscope,
-        3 => ColloscopeUpdateOp::EraseGroupLists,
+        3 => ColloscopeUpdateOp::EraseGroupList(pick(rng, &pools.group_list_ids)),
         _ => ColloscopeUpdateOp::InstallColloscope(gen_install_colloscope(rng, inner, pools)),
     }
 }

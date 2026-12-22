@@ -11,9 +11,9 @@
 //! associations keyed by `(period, subject)` — the hop every script makes
 //! between a colloscope cell and the names it should print.
 //!
-//! Written through `add`, `update`, `remove` and `remove_all` for the lists
-//! themselves, and through `set_association`, `duplicate_previous_period` and
-//! `clear_associations` for the table
+//! Written through `add`, `update`, `remove`, `remove_all` and `clear_groups`
+//! for the lists themselves, and through `set_association`,
+//! `duplicate_previous_period` and `clear_associations` for the table
 //! beside them. An `update` carries the whole list — the parameters *and* the
 //! filling — because that is what the op carries: the model seals the two
 //! together, so there is no writing one without the other.
@@ -27,19 +27,20 @@
 //! sense, and the cascade trims exactly that much. Every repair comes back on
 //! the `OpResult`.
 //!
-//! The family keeps three refusals for the model, and each reaches a script as
+//! The family keeps four refusals for the model, and each reaches a script as
 //! `GroupListsError`: a subject that runs no interrogations needs no group list
 //! and takes no association, a subject that does not run on a period holds none
-//! there either, and the first period has no previous one to copy from. What
+//! there either, the first period has no previous one to copy from, and an
+//! automatic list has no prefilled groups to clear. What
 //! the model could otherwise object to is caught above the write, where the
 //! message can say which argument was wrong: a dead group list, period or
 //! subject is the argument convention's business
 //! ([crate::handles::argument]), and a filling naming a student the document
 //! does not hold is the value boundary's.
 //!
-//! The family's eighth op, `add_generated`, is the landing door of group-list
-//! generation: `doc.generate_group_lists` builds the lists and writes nothing,
-//! and this door lands what it built as one undo slot.
+//! The family's bulk landing op, `add_generated`, is the landing door of
+//! group-list generation: `doc.generate_group_lists` builds the lists and writes
+//! nothing, and this door lands what it built as one undo slot.
 
 use pyo3::exceptions::PyIndexError;
 use pyo3::prelude::*;
@@ -296,6 +297,35 @@ impl GroupLists {
         )
     }
 
+    /// Empties every group of a prefilled group list
+    ///
+    /// ```python
+    /// doc.group_lists.clear_groups(gl)
+    /// ```
+    ///
+    /// Every group's student set becomes empty, while the list itself stays
+    /// intact: its name, its student range, its group count and group names,
+    /// and every `(period, subject)` association naming it are preserved. The
+    /// colloscope is untouched too — colles name group *numbers*, and the list
+    /// still has as many groups as before, so nothing falls out of range and
+    /// `warnings` is empty.
+    ///
+    /// The list takes a handle or an id, and a dead or foreign one raises
+    /// `StaleHandleError` rather than reaching the model. An automatic list has
+    /// no prefilled groups to clear — its placements live in the colloscope —
+    /// so naming one raises `GroupListsError`; use
+    /// `doc.colloscope.erase_group_list` to clear an automatic list's
+    /// placements. A prefilled list whose groups are already empty is not a
+    /// refusal: clearing it succeeds with nothing to change.
+    fn clear_groups(&self, py: Python<'_>, key: &Bound<'_, PyAny>) -> PyResult<OpResult> {
+        let id = argument::<GroupList>(&self.doc, key)?;
+
+        self.write(
+            py,
+            UpdateOp::GroupLists(GroupListsUpdateOp::ClearPrefilledGroupList(id)),
+        )
+    }
+
     /// Gives a subject a group list on a period, or takes it away
     ///
     /// The write half of `association_for`: one row of the `(period, subject) →
@@ -449,9 +479,9 @@ impl GroupLists {
 impl GroupLists {
     /// Writes through the document the view came from
     ///
-    /// The seven mutators that report no created id end here — six that create
-    /// nothing, and [GroupLists::add_generated], whose op mints a list per
-    /// entry and hands none of their ids back. The one that does ends in
+    /// The eight mutators that report no created id end here — seven that
+    /// create nothing, and [GroupLists::add_generated], whose op mints a list
+    /// per entry and hands none of their ids back. The one that does ends in
     /// [crate::results::created], which takes the same borrow and keeps the id
     /// the op issued as well.
     fn write(&self, py: Python<'_>, op: UpdateOp) -> PyResult<OpResult> {

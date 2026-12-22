@@ -4,7 +4,9 @@ use relm4::{
 };
 use relm4::{adw, gtk};
 
-use collomatique_ops::{ColloscopeUpdateOp, DisplayConfigUpdateOp, GeneralPlanningUpdateOp};
+use collomatique_ops::{
+    ColloscopeUpdateOp, DisplayConfigUpdateOp, GeneralPlanningUpdateOp, GroupListsUpdateOp,
+};
 
 use crate::editor::build_model::{config_dialog, loading_dialog};
 use crate::editor::run_solver;
@@ -39,8 +41,6 @@ type ConfigDialog = config_dialog::Dialog<run_solver::strategy_extension::Extens
 mod appearance_dialog;
 mod blame_dialog;
 mod colloscope_display;
-mod group_list_dialog;
-mod group_lists_display;
 mod group_lists_window;
 mod interrogation_popover;
 mod slot_orientation_popover;
@@ -73,10 +73,8 @@ pub enum ColloscopeInput {
     UpdateGeneralPlanning(GeneralPlanningUpdateOp),
     UpdateDisplayConfig(DisplayConfigUpdateOp),
 
-    UpdateGroupList(
-        collomatique_state_colloscopes::GroupListId,
-        std::collections::BTreeMap<collomatique_state_colloscopes::StudentId, u32>,
-    ),
+    UpdateGroupList(group_lists_window::GroupListEdit),
+    ClearGroupList(collomatique_state_colloscopes::GroupListId),
 
     UpdateInterrogation(
         collomatique_state_colloscopes::SlotId,
@@ -111,7 +109,6 @@ pub enum ColloscopeInput {
     /// can come from it.
     SolverClosed(SolveId),
     EraseColloscopeClicked,
-    EraseGroupListsClicked,
 
     ShowBlamedConstraints,
     /// Text for the debug view. *Every* debug line goes through here — phase
@@ -142,6 +139,7 @@ pub enum ColloscopeOutput {
     UpdateOp(ColloscopeUpdateOp),
     UpdateGeneralPlanning(GeneralPlanningUpdateOp),
     UpdateDisplayConfig(DisplayConfigUpdateOp),
+    UpdateGroupLists(GroupListsUpdateOp),
     NewColloscope(
         SolveId,
         collomatique_state_colloscopes::colloscopes::Colloscope,
@@ -498,12 +496,8 @@ impl Colloscope {
             && self.params.slots.all_slots().next().is_some()
     }
 
-    fn has_auto_group_lists(&self) -> bool {
-        self.params
-            .group_lists
-            .group_list_map
-            .iter()
-            .any(|(_id, group_list)| !group_list.is_prefilled())
+    fn has_group_lists(&self) -> bool {
+        !self.params.group_lists.group_list_map.is_empty()
     }
 
     fn warning_css_class(&self) -> &'static str {
@@ -541,7 +535,7 @@ impl Component for Colloscope {
                 set_spacing: 8,
                 set_valign: gtk::Align::Center,
                 #[watch]
-                set_visible: model.has_colloscope_grid() || model.has_auto_group_lists(),
+                set_visible: model.has_colloscope_grid() || model.has_group_lists(),
                 gtk::Label {
                     add_css_class: "title-3",
                     set_halign: gtk::Align::Start,
@@ -599,9 +593,7 @@ impl Component for Colloscope {
                     add_css_class: "flat",
                     add_css_class: "circular",
                     set_valign: gtk::Align::Center,
-                    set_tooltip_text: Some("Afficher les groupes à répartir"),
-                    #[watch]
-                    set_visible: model.has_auto_group_lists(),
+                    set_tooltip_text: Some("Afficher les groupes de colle"),
                     connect_clicked => ColloscopeInput::ShowGroupLists,
                 },
                 gtk::Box {
@@ -760,11 +752,11 @@ impl Component for Colloscope {
             .transient_for(&root)
             .launch(())
             .forward(sender.input_sender(), |msg| match msg {
-                group_lists_window::DialogOutput::UpdateGroupList(id, groups) => {
-                    ColloscopeInput::UpdateGroupList(id, groups)
+                group_lists_window::DialogOutput::UpdateGroupList(edit) => {
+                    ColloscopeInput::UpdateGroupList(edit)
                 }
-                group_lists_window::DialogOutput::EraseGroupLists => {
-                    ColloscopeInput::EraseGroupListsClicked
+                group_lists_window::DialogOutput::ClearGroupList(id) => {
+                    ColloscopeInput::ClearGroupList(id)
                 }
                 group_lists_window::DialogOutput::PresentParent => ColloscopeInput::PresentParent,
             });
@@ -887,17 +879,18 @@ impl Component for Colloscope {
                         self.launch_debounce(sender.clone());
                     }
 
+                    self.notify_children(&sender);
+                }
+
+                if display_changed {
                     self.group_lists_window
                         .sender()
                         .send(group_lists_window::DialogInput::Update(
                             self.params.clone(),
                             self.colloscope.clone(),
+                            self.display_config.clone(),
                         ))
                         .unwrap();
-                    self.notify_children(&sender);
-                }
-
-                if display_changed {
                     self.update_colloscope_display();
                 }
             }
@@ -942,15 +935,46 @@ impl Component for Colloscope {
                     .send(colloscope_display::DisplayInput::SetFrozen(frozen))
                     .unwrap();
             }
-            ColloscopeInput::UpdateGroupList(group_list_id, groups_for_students) => {
-                sender
-                    .output(ColloscopeOutput::UpdateOp(
-                        ColloscopeUpdateOp::UpdateColloscopeGroupList(
-                            group_list_id,
-                            groups_for_students,
-                        ),
-                    ))
-                    .unwrap();
+            ColloscopeInput::UpdateGroupList(edit) => match edit {
+                group_lists_window::GroupListEdit::Automatic(
+                    group_list_id,
+                    groups_for_students,
+                ) => {
+                    sender
+                        .output(ColloscopeOutput::UpdateOp(
+                            ColloscopeUpdateOp::UpdateColloscopeGroupList(
+                                group_list_id,
+                                groups_for_students,
+                            ),
+                        ))
+                        .unwrap();
+                }
+                group_lists_window::GroupListEdit::Prefilled(group_list_id, group_list) => {
+                    sender
+                        .output(ColloscopeOutput::UpdateGroupLists(
+                            GroupListsUpdateOp::UpdateGroupList(group_list_id, group_list),
+                        ))
+                        .unwrap();
+                }
+            },
+            ColloscopeInput::ClearGroupList(group_list_id) => {
+                let Some(group_list) = self.params.group_lists.group_list_map.get(&group_list_id)
+                else {
+                    return;
+                };
+                if group_list.is_prefilled() {
+                    sender
+                        .output(ColloscopeOutput::UpdateGroupLists(
+                            GroupListsUpdateOp::ClearPrefilledGroupList(group_list_id),
+                        ))
+                        .unwrap();
+                } else {
+                    sender
+                        .output(ColloscopeOutput::UpdateOp(
+                            ColloscopeUpdateOp::EraseGroupList(group_list_id),
+                        ))
+                        .unwrap();
+                }
             }
             ColloscopeInput::UpdateInterrogation(slot_id, week_id, assigned_groups) => {
                 sender
@@ -967,13 +991,6 @@ impl Component for Colloscope {
                 sender
                     .output(ColloscopeOutput::UpdateOp(
                         ColloscopeUpdateOp::EraseColloscope,
-                    ))
-                    .unwrap();
-            }
-            ColloscopeInput::EraseGroupListsClicked => {
-                sender
-                    .output(ColloscopeOutput::UpdateOp(
-                        ColloscopeUpdateOp::EraseGroupLists,
                     ))
                     .unwrap();
             }

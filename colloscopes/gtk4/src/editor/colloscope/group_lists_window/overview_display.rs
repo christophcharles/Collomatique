@@ -1,0 +1,520 @@
+use std::cell::Cell;
+use std::collections::BTreeMap;
+
+use gtk::prelude::{
+    AdjustmentExt, BoxExt, Cast, CastNone, EventControllerExt, GestureSingleExt, GridExt,
+    GtkWindowExt, ObjectExt, OrientableExt, WidgetExt,
+};
+use relm4::{Component, ComponentController, ComponentParts, ComponentSender, Controller};
+use relm4::{adw, gtk};
+
+use collomatique_state_colloscopes::colloscope_params::Parameters;
+use collomatique_state_colloscopes::colloscopes::Colloscope;
+use collomatique_state_colloscopes::display_config::DisplayConfig;
+use collomatique_state_colloscopes::{GroupListId, StudentId};
+
+use super::overview_canvas::GroupsOverviewCanvas;
+use super::overview_model::{
+    GroupListEdit, OverviewModel, build_group_list_edit, format_group_full_label,
+    group_list_placements,
+};
+use super::student_group_popover::{
+    self, PopoverGroupOption, PopoverInput, PopoverOpenData, PopoverSyncData,
+};
+
+const SCROLLBAR_SHOW_HYSTERESIS_PX: f64 = 16.0;
+
+#[derive(Debug)]
+pub enum DisplayInput {
+    Update(Parameters, Colloscope, DisplayConfig),
+    SetFrozen(bool),
+    CellClicked(StudentId, GroupListId, gtk::gdk::Rectangle),
+    ClearClicked(GroupListId),
+    CanvasScrolled,
+    WindowPressedOutsidePopover,
+    DismissPopover,
+    PopoverSelectGroup(StudentId, GroupListId, Option<u32>),
+    PopoverClosed,
+}
+
+#[derive(Debug)]
+pub enum DisplayOutput {
+    UpdateGroupList(GroupListEdit),
+    ClearGroupList(GroupListId),
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum EmptyReason {
+    NoStudents,
+    NoGroupLists,
+}
+
+pub struct Display {
+    params: Parameters,
+    colloscope: Colloscope,
+    display_config: DisplayConfig,
+    empty_reason: Option<EmptyReason>,
+    overview_model: OverviewModel,
+    canvas: GroupsOverviewCanvas,
+    popover: Controller<student_group_popover::Popover>,
+    open_cell: Option<(StudentId, GroupListId)>,
+    dismissed_target_on_press: Option<(StudentId, GroupListId)>,
+}
+
+#[relm4::component(pub)]
+impl Component for Display {
+    type Input = DisplayInput;
+    type Output = DisplayOutput;
+    type Init = ();
+    type CommandOutput = ();
+
+    view! {
+        #[root]
+        gtk::Box {
+            set_orientation: gtk::Orientation::Vertical,
+            set_hexpand: true,
+            set_vexpand: true,
+
+            gtk::Box {
+                add_css_class: "card",
+                set_overflow: gtk::Overflow::Hidden,
+                set_hexpand: true,
+                set_vexpand: true,
+                #[watch]
+                set_visible: model.empty_reason.is_none(),
+
+                gtk::Grid {
+                    set_hexpand: true,
+                    set_vexpand: true,
+
+                    #[local_ref]
+                    attach[0, 0, 1, 1] = canvas_widget -> GroupsOverviewCanvas {
+                        set_hexpand: true,
+                        set_vexpand: true,
+                    },
+
+                    #[name(vscrollbar)]
+                    attach[1, 0, 1, 1] = &gtk::Scrollbar {
+                        set_orientation: gtk::Orientation::Vertical,
+                        set_vexpand: true,
+                    },
+
+                    #[name(hscrollbar)]
+                    attach[0, 1, 1, 1] = &gtk::Scrollbar {
+                        set_orientation: gtk::Orientation::Horizontal,
+                        set_hexpand: true,
+                    },
+                },
+            },
+
+            adw::Clamp {
+                set_maximum_size: 480,
+                set_tightening_threshold: 360,
+                set_hexpand: true,
+                set_vexpand: true,
+                set_valign: gtk::Align::Center,
+                #[watch]
+                set_visible: model.empty_reason.is_some(),
+
+                gtk::Box {
+                    add_css_class: "card",
+                    set_orientation: gtk::Orientation::Vertical,
+                    set_spacing: 6,
+                    set_margin_top: 24,
+                    set_margin_bottom: 24,
+                    set_margin_start: 16,
+                    set_margin_end: 16,
+
+                    gtk::Box {
+                        set_orientation: gtk::Orientation::Vertical,
+                        set_spacing: 6,
+                        set_margin_top: 28,
+                        set_margin_bottom: 28,
+                        set_margin_start: 24,
+                        set_margin_end: 24,
+
+                        gtk::Label {
+                            add_css_class: "title-4",
+                            set_use_markup: false,
+                            set_halign: gtk::Align::Center,
+                            set_justify: gtk::Justification::Center,
+                            set_wrap: true,
+                            #[watch]
+                            set_label: model.empty_title(),
+                        },
+
+                        gtk::Label {
+                            add_css_class: "dimmed",
+                            set_use_markup: false,
+                            set_halign: gtk::Align::Center,
+                            set_justify: gtk::Justification::Center,
+                            set_wrap: true,
+                            #[watch]
+                            set_label: model.empty_description(),
+                        },
+                    },
+                },
+            },
+        }
+    }
+
+    fn init(
+        _params: Self::Init,
+        root: Self::Root,
+        sender: ComponentSender<Self>,
+    ) -> ComponentParts<Self> {
+        let canvas = GroupsOverviewCanvas::new();
+        {
+            let input_sender = sender.input_sender().clone();
+            canvas.set_on_cell_clicked(move |student_id, group_list_id, rect| {
+                input_sender.emit(DisplayInput::CellClicked(student_id, group_list_id, rect));
+            });
+        }
+        {
+            let input_sender = sender.input_sender().clone();
+            canvas.set_on_clear_clicked(move |group_list_id| {
+                input_sender.emit(DisplayInput::ClearClicked(group_list_id));
+            });
+        }
+        {
+            let input_sender = sender.input_sender().clone();
+            canvas.set_on_scrolled(move || {
+                input_sender.emit(DisplayInput::CanvasScrolled);
+            });
+        }
+
+        let popover = student_group_popover::Popover::builder()
+            .launch(())
+            .forward(sender.input_sender(), |msg| match msg {
+                student_group_popover::PopoverOutput::SelectGroup(
+                    student_id,
+                    group_list_id,
+                    chosen,
+                ) => DisplayInput::PopoverSelectGroup(student_id, group_list_id, chosen),
+                student_group_popover::PopoverOutput::Closed => DisplayInput::PopoverClosed,
+            });
+
+        let model = Display {
+            params: Parameters::default(),
+            colloscope: Colloscope::default(),
+            display_config: DisplayConfig::default(),
+            empty_reason: Some(EmptyReason::NoGroupLists),
+            overview_model: OverviewModel::default(),
+            canvas,
+            popover,
+            open_cell: None,
+            dismissed_target_on_press: None,
+        };
+
+        let canvas_widget = &model.canvas;
+        let widgets = view_output!();
+
+        let hadj = model.canvas.hadjustment();
+        let vadj = model.canvas.vadjustment();
+        widgets.hscrollbar.set_adjustment(Some(&hadj));
+        widgets.vscrollbar.set_adjustment(Some(&vadj));
+
+        bind_scrollbar_auto_visibility(&hadj, &widgets.hscrollbar);
+        bind_scrollbar_auto_visibility(&vadj, &widgets.vscrollbar);
+
+        let popover_widget = model.popover.widget().clone();
+        popover_widget.set_parent(&model.canvas);
+        let popover_weak = popover_widget.upcast_ref::<gtk::Widget>().downgrade();
+
+        model.canvas.connect_destroy(move |_| {
+            popover_widget.unparent();
+        });
+
+        {
+            let input_sender = sender.input_sender().clone();
+            model.canvas.connect_unmap(move |_| {
+                input_sender.emit(DisplayInput::DismissPopover);
+            });
+        }
+
+        let window_hooks_installed = Cell::new(false);
+        {
+            let input_sender = sender.input_sender().clone();
+            model.canvas.connect_map(move |canvas| {
+                if window_hooks_installed.get() {
+                    return;
+                }
+                let Some(window) = canvas.root().and_downcast::<gtk::Window>() else {
+                    return;
+                };
+                window_hooks_installed.set(true);
+
+                {
+                    let input_sender = input_sender.clone();
+                    window.connect_is_active_notify(move |win| {
+                        if !win.is_active() {
+                            input_sender.emit(DisplayInput::DismissPopover);
+                        }
+                    });
+                }
+
+                let window_click = gtk::GestureClick::new();
+                window_click.set_button(0);
+                window_click.set_propagation_phase(gtk::PropagationPhase::Capture);
+                {
+                    let input_sender = input_sender.clone();
+                    let popover_weak = popover_weak.clone();
+                    let window_weak = window.downgrade();
+                    window_click.connect_pressed(move |_, _n_press, x, y| {
+                        let Some(win) = window_weak.upgrade() else {
+                            return;
+                        };
+                        if let Some(picked) = win.pick(x, y, gtk::PickFlags::DEFAULT)
+                            && popover_weak
+                                .upgrade()
+                                .is_some_and(|pop| picked == pop || picked.is_ancestor(&pop))
+                        {
+                            return;
+                        }
+                        input_sender.emit(DisplayInput::WindowPressedOutsidePopover);
+                    });
+                }
+                window.add_controller(window_click);
+            });
+        }
+
+        ComponentParts { model, widgets }
+    }
+
+    fn update(&mut self, message: Self::Input, sender: ComponentSender<Self>, _root: &Self::Root) {
+        match message {
+            DisplayInput::Update(params, colloscope, display_config) => {
+                self.params = params;
+                self.colloscope = colloscope;
+                self.display_config = display_config;
+
+                self.overview_model = OverviewModel::from_document(
+                    &self.params,
+                    &self.colloscope,
+                    &self.display_config,
+                );
+                self.empty_reason = if self.overview_model.columns.is_empty() {
+                    Some(EmptyReason::NoGroupLists)
+                } else if self.overview_model.rows.is_empty() {
+                    Some(EmptyReason::NoStudents)
+                } else {
+                    None
+                };
+
+                self.canvas.set_model(self.overview_model.clone());
+                self.sync_open_popover();
+                self.canvas.set_open_cell(self.open_cell);
+            }
+            DisplayInput::SetFrozen(frozen) => {
+                self.dismissed_target_on_press = None;
+                self.close_open_popover();
+                self.canvas.set_frozen(frozen);
+            }
+            DisplayInput::CellClicked(student_id, group_list_id, pointing_to) => {
+                let target = (student_id, group_list_id);
+                if self.dismissed_target_on_press.take() == Some(target) {
+                    return;
+                }
+                self.open_popover_for_cell(student_id, group_list_id, pointing_to);
+            }
+            DisplayInput::ClearClicked(group_list_id) => {
+                self.dismissed_target_on_press = None;
+                self.close_open_popover();
+                sender
+                    .output(DisplayOutput::ClearGroupList(group_list_id))
+                    .unwrap();
+            }
+            DisplayInput::CanvasScrolled => {
+                self.dismissed_target_on_press = None;
+                self.close_open_popover();
+            }
+            DisplayInput::WindowPressedOutsidePopover => {
+                self.dismissed_target_on_press = self.close_open_popover();
+            }
+            DisplayInput::DismissPopover => {
+                self.dismissed_target_on_press = None;
+                self.close_open_popover();
+            }
+            DisplayInput::PopoverSelectGroup(student_id, group_list_id, chosen) => {
+                let mut groups_for_students =
+                    group_list_placements(&self.params, &self.colloscope, group_list_id);
+                if groups_for_students.get(&student_id).copied() == chosen {
+                    return;
+                }
+                match chosen {
+                    Some(group) => {
+                        groups_for_students.insert(student_id, group);
+                    }
+                    None => {
+                        groups_for_students.remove(&student_id);
+                    }
+                }
+                if let Some(edit) =
+                    build_group_list_edit(&self.params, group_list_id, groups_for_students)
+                {
+                    sender.output(DisplayOutput::UpdateGroupList(edit)).unwrap();
+                }
+            }
+            DisplayInput::PopoverClosed => {
+                self.open_cell = None;
+                self.dismissed_target_on_press = None;
+                self.canvas.set_open_cell(None);
+            }
+        }
+    }
+}
+
+fn bind_scrollbar_auto_visibility(adj: &gtk::Adjustment, scrollbar: &gtk::Scrollbar) {
+    let update = {
+        let sb = scrollbar.clone();
+        move |a: &gtk::Adjustment| {
+            let overflow = a.upper() - a.page_size();
+            if sb.is_visible() {
+                if overflow <= 0.5 {
+                    sb.set_visible(false);
+                }
+            } else if overflow > SCROLLBAR_SHOW_HYSTERESIS_PX {
+                sb.set_visible(true);
+            }
+        }
+    };
+    update(adj);
+    adj.connect_changed(update);
+}
+
+impl Display {
+    fn empty_title(&self) -> &'static str {
+        match self.empty_reason {
+            Some(EmptyReason::NoStudents) => "Aucun élève enregistré",
+            Some(EmptyReason::NoGroupLists) => "Aucune liste de groupes définie",
+            None => "",
+        }
+    }
+
+    fn empty_description(&self) -> &'static str {
+        match self.empty_reason {
+            Some(EmptyReason::NoStudents) => {
+                "Ajoutez des élèves dans le panneau « Élèves » pour répartir les groupes."
+            }
+            Some(EmptyReason::NoGroupLists) => {
+                "Ajoutez une liste de groupes dans le panneau « Listes de groupes »."
+            }
+            None => "",
+        }
+    }
+
+    fn build_popover_sync_data(
+        &self,
+        student_id: StudentId,
+        group_list_id: GroupListId,
+    ) -> Option<PopoverSyncData> {
+        let student = self.params.students.student_map.get(&student_id)?;
+        let group_list = self.params.group_lists.group_list_map.get(&group_list_id)?;
+        if !group_list.is_prefilled()
+            && group_list
+                .filling()
+                .excluded_students()
+                .contains(&student_id)
+        {
+            return None;
+        }
+
+        let placements = group_list_placements(&self.params, &self.colloscope, group_list_id);
+        let selected_group = placements.get(&student_id).copied();
+
+        let mut members_by_group: BTreeMap<u32, Vec<(String, String, StudentId)>> = BTreeMap::new();
+        for (&other_id, &group_idx) in &placements {
+            if other_id == student_id {
+                continue;
+            }
+            if let Some(other) = self.params.students.student_map.get(&other_id) {
+                members_by_group.entry(group_idx).or_default().push((
+                    other.desc.surname.clone(),
+                    other.desc.firstname.clone(),
+                    other_id,
+                ));
+            }
+        }
+        for members in members_by_group.values_mut() {
+            members.sort();
+        }
+
+        let group_names = &group_list.params().group_names;
+        let groups: Vec<PopoverGroupOption> = (0..group_names.len() as u32)
+            .map(|group_index| {
+                let other_students = members_by_group
+                    .remove(&group_index)
+                    .unwrap_or_default()
+                    .into_iter()
+                    .map(|(surname, firstname, _)| format!("{firstname} {surname}"))
+                    .collect();
+                PopoverGroupOption {
+                    group_index,
+                    title: format_group_full_label(group_names, group_index),
+                    other_students,
+                }
+            })
+            .collect();
+
+        let kind_label = if group_list.is_prefilled() {
+            "Préremplie"
+        } else {
+            "Automatique"
+        };
+
+        Some(PopoverSyncData {
+            title: format!("{} {}", student.desc.firstname, student.desc.surname),
+            subtitle: format!("{} · {}", group_list.params().name, kind_label),
+            groups,
+            selected_group,
+        })
+    }
+
+    fn open_popover_for_cell(
+        &mut self,
+        student_id: StudentId,
+        group_list_id: GroupListId,
+        pointing_to: gtk::gdk::Rectangle,
+    ) {
+        let Some(sync) = self.build_popover_sync_data(student_id, group_list_id) else {
+            self.close_open_popover();
+            return;
+        };
+
+        self.open_cell = Some((student_id, group_list_id));
+        self.canvas.set_open_cell(self.open_cell);
+        self.popover
+            .sender()
+            .send(PopoverInput::Open(PopoverOpenData {
+                student_id,
+                group_list_id,
+                title: sync.title,
+                subtitle: sync.subtitle,
+                groups: sync.groups,
+                selected_group: sync.selected_group,
+                pointing_to,
+            }))
+            .unwrap();
+    }
+
+    fn sync_open_popover(&mut self) {
+        let Some((student_id, group_list_id)) = self.open_cell else {
+            return;
+        };
+        if let Some(sync) = self.build_popover_sync_data(student_id, group_list_id) {
+            self.popover
+                .sender()
+                .send(PopoverInput::Sync(sync))
+                .unwrap();
+        } else {
+            self.close_open_popover();
+        }
+    }
+
+    fn close_open_popover(&mut self) -> Option<(StudentId, GroupListId)> {
+        let prev = self.open_cell.take()?;
+        self.canvas.set_open_cell(None);
+        self.popover.sender().send(PopoverInput::Close).unwrap();
+        Some(prev)
+    }
+}

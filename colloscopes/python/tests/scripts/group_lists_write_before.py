@@ -235,6 +235,8 @@ bare = collomatique.GroupListData("Maisons", group_names=[None])
 # wrong.
 for call in (
     lambda: group_lists.remove(created),
+    lambda: group_lists.clear_groups(created),
+    lambda: group_lists.clear_groups(created.id),
     lambda: group_lists.update(created, bare),
     lambda: group_lists.update(created.id, bare),
     lambda: group_lists.set_association(served_period, served_subject, created),
@@ -250,6 +252,8 @@ for call in (
 # `TypeError`: it is not a stale anything.
 for call in (
     lambda: group_lists.remove(3),
+    lambda: group_lists.clear_groups(3),
+    lambda: group_lists.clear_groups("Maisons"),
     lambda: group_lists.set_association(3, served_subject, None),
     lambda: group_lists.set_association(served_period, "Divination", None),
     lambda: group_lists.duplicate_previous_period("la deuxième"),
@@ -270,6 +274,7 @@ foreign_student = list(other.students)[0]
 
 for call in (
     lambda: group_lists.remove(foreign_list),
+    lambda: group_lists.clear_groups(foreign_list),
     lambda: group_lists.duplicate_previous_period(foreign_period),
     lambda: group_lists.set_association(served_period, served_subject, foreign_list),
 ):
