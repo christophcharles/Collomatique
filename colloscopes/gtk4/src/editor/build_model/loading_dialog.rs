@@ -1,3 +1,5 @@
+use std::collections::BTreeMap;
+
 use gtk::prelude::{BoxExt, ButtonExt, GtkWindowExt, OrientableExt, WidgetExt};
 use relm4::{
     Component, ComponentController, ComponentParts, ComponentSender, Controller, RelmWidgetExt,
@@ -7,6 +9,9 @@ use relm4::{
 use collomatique_constraints_colloscopes::{ConfiguredColloscopeModel, SolveConfig};
 use collomatique_state_colloscopes::colloscope_params::Parameters;
 use collomatique_state_colloscopes::colloscopes::Colloscope;
+use collomatique_state_colloscopes::ids::{GroupListId, StudentId};
+
+pub type FixedGroupLists = BTreeMap<GroupListId, BTreeMap<StudentId, u32>>;
 
 use crate::widgets::debug_view::{DebugView, DebugViewInput};
 
@@ -36,8 +41,9 @@ pub enum DialogInput {
 #[derive(Debug)]
 pub enum DialogOutput {
     /// The build succeeded: the model, together with the `Parameters` snapshot
-    /// it was built from — the decode env every solution of this model needs.
-    ModelReady(ConfiguredColloscopeModel, Parameters),
+    /// and fixed group-list placements it was built from — the decode env every
+    /// solution of this model needs.
+    ModelReady(ConfiguredColloscopeModel, Parameters, FixedGroupLists),
     /// The build was abandoned through "Annuler": nothing will be handed back.
     Cancelled,
     /// The dialog just closed: whoever owns the window underneath should bring
@@ -47,7 +53,10 @@ pub enum DialogOutput {
 
 #[derive(Debug)]
 pub enum DialogCommandOutput {
-    Built(u64, Result<(ConfiguredColloscopeModel, Parameters), String>),
+    Built(
+        u64,
+        Result<(ConfiguredColloscopeModel, Parameters, FixedGroupLists), String>,
+    ),
 }
 
 /// Build the configured model from the current `params` and `colloscope`. `build_model` both
@@ -241,11 +250,13 @@ impl Component for Dialog {
                     let mut log = move |line: &str| {
                         input.emit(DialogInput::Echo(seq, format!("{}\n", line)));
                     };
-                    // The build consumes `params`; a copy rides along so the caller gets back
-                    // the exact snapshot the model was built from.
+                    // The build consumes `params` and `colloscope`; copies of the decode env
+                    // and fixed group-list placements ride along so the caller gets back the
+                    // exact snapshot the model was built from.
                     let env = params.clone();
+                    let fixed_group_lists = config.fixed_group_lists(&params, &colloscope);
                     let result = build_configured_model(&config, params, colloscope, &mut log)
-                        .map(|model| (model, env));
+                        .map(|model| (model, env, fixed_group_lists));
                     DialogCommandOutput::Built(seq, result)
                 });
             }
@@ -289,12 +300,14 @@ impl Component for Dialog {
             return;
         }
         match result {
-            Ok((model, env)) => {
+            Ok((model, env, fixed_group_lists)) => {
                 if !self.hidden {
                     self.hidden = true;
                     sender.output(DialogOutput::PresentParent).unwrap();
                 }
-                sender.output(DialogOutput::ModelReady(model, env)).unwrap();
+                sender
+                    .output(DialogOutput::ModelReady(model, env, fixed_group_lists))
+                    .unwrap();
             }
             Err(e) => {
                 self.error = Some(e);

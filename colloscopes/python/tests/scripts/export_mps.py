@@ -11,7 +11,9 @@ assert issubclass(collomatique.ExportError, collomatique.Error)
 
 automatic = next(gl for gl in doc.group_lists if gl.groups is None)
 
-config = collomatique.ColloscopeSolveConfig()
+config = collomatique.ColloscopeSolveConfig(
+    group_lists={automatic: collomatique.GroupListSolveConfig(recompute=True)},
+)
 model = doc.build_colloscope_model(config)
 
 # ------------------------------------------------------------ the whole problem
@@ -48,7 +50,8 @@ anchored = doc.build_colloscope_model(
     collomatique.ColloscopeSolveConfig(
         group_lists={
             automatic: collomatique.GroupListSolveConfig(
-                previous_values_as_objective=True
+                recompute=True,
+                previous_values_as_objective=True,
             )
         },
     )

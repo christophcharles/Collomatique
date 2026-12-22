@@ -5,8 +5,8 @@ use collomatique_ilp::int_linexpr::IntLinExpr;
 
 pub(super) fn build(env: &VarEnv) -> MyBundle {
     let mut bundle = MyBundle::new();
-    for (group_list, gl) in env.group_lists.group_list_map.iter() {
-        if gl.is_prefilled() {
+    for group_list in env.group_lists.group_list_map.keys() {
+        if env.is_group_list_fixed(group_list) {
             continue;
         }
         let groups = groups_for_group_list(env, group_list);

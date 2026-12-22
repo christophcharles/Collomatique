@@ -406,6 +406,17 @@ impl PreferenceConstraint {
                     g_name, gl_name, next_g_name,
                 )
             }
+            PreferenceConstraint::StudentNotConcernedByGroupList {
+                student,
+                group_list,
+            } => {
+                let s_name = student_name(env, *student);
+                let gl_name = group_list_name(env, *group_list);
+                format!(
+                    "L'élève {} est placé(e) dans la liste {} mais n'est inscrit(e) dans aucune matière associée",
+                    s_name, gl_name,
+                )
+            }
             PreferenceConstraint::PairingHavingImpliesHaving {
                 student,
                 week,

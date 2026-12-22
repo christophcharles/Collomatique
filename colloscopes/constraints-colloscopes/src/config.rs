@@ -1,9 +1,10 @@
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::convert::Infallible;
 
 use collomatique_state_colloscopes::InnerData;
 use collomatique_state_colloscopes::colloscope_params::Parameters;
-use collomatique_state_colloscopes::ids::GroupListId;
+use collomatique_state_colloscopes::colloscopes::Colloscope;
+use collomatique_state_colloscopes::ids::{GroupListId, StudentId};
 use ordered_float::OrderedFloat;
 
 use collomatique_ilp::Constraint;
@@ -38,7 +39,7 @@ pub enum ConfiguredExtra {
     /// L1 penalty for the "keep current values" anchors of one week's `GroupInInterrogation`
     /// variables.
     AnchorWeek(GlobalWeek),
-    /// L1 penalty for the "keep current values" anchors of one automatic group list's
+    /// L1 penalty for the "keep current values" anchors of one recomputed/free group list's
     /// `StudentInGroup` variables.
     AnchorGroupList(GroupListId),
     /// L1 penalty for one objectified cross-fixed-period constraint (indexed by its position
@@ -55,6 +56,12 @@ pub enum ConfiguredConstraintDesc {
     /// A `var == value` equality: either a hard pin of a non-recomputed variable or the
     /// (objectified) anchor of a recomputed opt-in variable to its current value.
     Fixed { var: Var, value: OrderedFloat<f64> },
+}
+
+impl From<crate::group_list_checker::GroupListViolation> for ConfiguredConstraintDesc {
+    fn from(violation: crate::group_list_checker::GroupListViolation) -> Self {
+        ConfiguredConstraintDesc::Inner(ConstraintDesc::from(violation))
+    }
 }
 
 /// Blame support: an `Inner` violation dedups exactly as the base description it wraps
@@ -142,11 +149,7 @@ pub struct GroupListRecompute {
 
 impl Default for GroupListSolveData {
     fn default() -> Self {
-        GroupListSolveData {
-            recompute: Some(GroupListRecompute {
-                previous_values_as_objective: false,
-            }),
-        }
+        GroupListSolveData { recompute: None }
     }
 }
 
@@ -181,18 +184,15 @@ impl SolveConfig {
         let new_group_lists: BTreeMap<_, _> = params
             .group_lists
             .group_list_map
-            .iter()
-            .filter_map(|(id, group_list)| {
-                if group_list.is_prefilled() {
-                    return None;
-                }
-                Some((
+            .keys()
+            .map(|id| {
+                (
                     id,
                     match self.group_lists.get(&id) {
                         Some(data) => data.clone(),
                         None => GroupListSolveData::default(),
                     },
-                ))
+                )
             })
             .collect();
         SolveConfig {
@@ -299,14 +299,32 @@ impl SolveConfig {
         }
     }
 
+    /// Group lists held fixed under this configuration (every list with `recompute: None`),
+    /// paired with their current placements from `colloscope`.
+    pub fn fixed_group_lists(
+        &self,
+        params: &Parameters,
+        colloscope: &Colloscope,
+    ) -> BTreeMap<GroupListId, BTreeMap<StudentId, u32>> {
+        let fixed_ids: BTreeSet<GroupListId> = params
+            .group_lists
+            .group_list_map
+            .keys()
+            .filter(|id| self.group_list_data(id).recompute.is_none())
+            .collect();
+        crate::fixed_group_lists_subset(params, colloscope, &fixed_ids)
+    }
+
     /// Build the ILP model to be solved from the current `data`, streaming build log
     /// lines through `log`.
     ///
-    /// The base ("initial") model is built in full, then filtered down to the constraints and
-    /// objective terms that concern the recomputed part of the problem, non-recomputed
-    /// variables are pinned to their current colloscope values, recomputed opt-in variables are
-    /// softly anchored to those values, and cross-fixed-period constraints are optionally
-    /// objectified rather than dropped.
+    /// Group lists with `recompute: None` are passed directly as fixed lists to
+    /// [`crate::build_model_with_log`], avoiding any `StudentInGroup` or
+    /// `StudentAtInterrogationInGroup` variables for them. The remaining base model is then
+    /// filtered down to the constraints and objective terms that concern the recomputed part of
+    /// the problem, non-recomputed interrogation variables are pinned to their current colloscope
+    /// values, recomputed opt-in variables are softly anchored to those values, and
+    /// cross-fixed-period constraints are optionally objectified rather than dropped.
     pub fn build_model(
         &self,
         data: &InnerData,
@@ -315,11 +333,14 @@ impl SolveConfig {
         log("--- Building initial model (1/3) ---");
         log("");
 
-        let base = crate::build_model_with_log(&data.params, &data.colloscope, log);
-
         let params = &data.params;
         let colloscope = &data.colloscope;
-        let complete = crate::convert::build_complete_config(params, colloscope)
+        let fixed = self.fixed_group_lists(params, colloscope);
+        let fixed_ids: BTreeSet<GroupListId> = fixed.keys().copied().collect();
+
+        let base = crate::build_model_with_log(params, &fixed, log);
+
+        let complete = crate::convert::build_complete_config(params, colloscope, &fixed_ids)
             .expect("colloscope from the document is compatible with its parameters");
 
         log("");

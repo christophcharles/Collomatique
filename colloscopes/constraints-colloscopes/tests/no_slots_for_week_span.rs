@@ -17,7 +17,7 @@
 //! * a subject whose slot is excluded on *every* week of the year, so the
 //!   whole-year row is a `geq(count_min)`.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::num::NonZeroU32;
 
 use collomatique_constraints_colloscopes::{
@@ -30,7 +30,6 @@ use collomatique_state_colloscopes::{
     StudentOp, Subject, SubjectInterrogationParameters, SubjectOp, SubjectParameters,
     SubjectPeriodicity, TeacherOp, WeekOp, WeekPatternOp,
     colloscope_params::Parameters,
-    colloscopes::Colloscope,
     group_lists::{GroupList, GroupListParameters},
     ids::{SubjectId, WeekPatternId},
     slots::Slot,
@@ -102,7 +101,6 @@ fn slot(
 /// What the tests need to point at, once the document is built.
 struct Built {
     params: Parameters,
-    colloscope: Colloscope,
     info: SubjectId,
     year: SubjectId,
 }
@@ -260,7 +258,6 @@ fn build_document() -> Built {
 
     Built {
         params: app.get_data().get_inner_data().params.clone(),
-        colloscope: app.get_data().get_inner_data().colloscope.clone(),
         info,
         year,
     }
@@ -333,7 +330,7 @@ fn min_count_windows(model: &ColloscopeModel, subject: SubjectId) -> BTreeSet<(u
 #[test]
 fn empty_block_gets_a_no_slots_row() {
     let built = build_document();
-    let model = build_model(&built.params, &built.colloscope);
+    let model = build_model(&built.params, &BTreeMap::new());
 
     assert_eq!(
         no_slots_rows(&model, built.info),
@@ -352,7 +349,7 @@ fn empty_block_gets_a_no_slots_row() {
 #[test]
 fn slotless_year_gets_a_no_slots_row() {
     let built = build_document();
-    let model = build_model(&built.params, &built.colloscope);
+    let model = build_model(&built.params, &BTreeMap::new());
 
     assert_eq!(
         no_slots_rows(&model, built.year),
@@ -370,7 +367,7 @@ fn slotless_year_gets_a_no_slots_row() {
 #[test]
 fn healthy_block_keeps_its_count_row() {
     let built = build_document();
-    let model = build_model(&built.params, &built.colloscope);
+    let model = build_model(&built.params, &BTreeMap::new());
 
     assert!(
         exact_count_windows(&model, built.info).contains(&(0, 1)),

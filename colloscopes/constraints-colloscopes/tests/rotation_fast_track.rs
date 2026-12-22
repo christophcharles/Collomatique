@@ -19,6 +19,7 @@
 
 use collomatique_constraints_colloscopes::{
     ConstraintDesc, ConstraintSource, ExtraVarName, PreferenceConstraint, build_model,
+    fixed_all_group_lists,
 };
 use collomatique_storage::deserialize_data;
 
@@ -27,7 +28,8 @@ const FIXTURE: &str = include_str!("fixtures/single_teacher_single_slot.collomat
 #[test]
 fn single_teacher_single_slot_subjects_skip_rotation_entirely() {
     let (inner, _caveats) = deserialize_data(FIXTURE).expect("fixture should decode");
-    let model = build_model(&inner.params, &inner.colloscope);
+    let fixed = fixed_all_group_lists(&inner.params, &inner.colloscope);
+    let model = build_model(&inner.params, &fixed);
 
     for (_constraint, source) in model.problem().get_constraints() {
         match source {

@@ -95,6 +95,7 @@ pub enum ColloscopeInput {
     ModelBuilt(
         collomatique_constraints_colloscopes::ConfiguredColloscopeModel,
         collomatique_state_colloscopes::colloscope_params::Parameters,
+        loading_dialog::FixedGroupLists,
     ),
     SolveResult(SolveId, collomatique_ilp::ConfigData<ConfiguredInternalVar>),
     /// A new incumbent in one solver window, sent eagerly (not an import): decoded
@@ -135,11 +136,7 @@ fn extract_prefilled_placements(
         .group_list_map
         .iter()
         .filter(|(_id, gl)| gl.is_prefilled())
-        .filter_map(|(id, _gl)| {
-            colloscope
-                .group_list(id)
-                .map(|placements| (id, placements.clone()))
-        })
+        .map(|(id, _gl)| (id, colloscope.group_list(id).cloned().unwrap_or_default()))
         .collect()
 }
 
@@ -307,6 +304,8 @@ struct SolveInstance {
     /// coming back from this window decodes against it — the document (and the
     /// computation artifact with it) may have changed while the window was open.
     env: collomatique_state_colloscopes::colloscope_params::Parameters,
+    /// Fixed group-list placements pinned when this solve's model was built.
+    fixed_group_lists: loading_dialog::FixedGroupLists,
     /// The colloscope this solve's incumbent decodes to, refreshed on every
     /// `SolverIncumbent`: what an import from this window would install right now.
     /// `None` while there is no incumbent or when it does not decode. Compared
@@ -403,6 +402,7 @@ impl Colloscope {
     /// engine's bug, reported — or not — as the caller sees fit).
     fn decode_solver_config(
         env: &collomatique_state_colloscopes::colloscope_params::Parameters,
+        fixed_group_lists: &loading_dialog::FixedGroupLists,
         config_data: collomatique_ilp::ConfigData<ConfiguredInternalVar>,
     ) -> Option<collomatique_state_colloscopes::colloscopes::Colloscope> {
         // Drop the non-base variables straight from the config the solver returned,
@@ -414,7 +414,11 @@ impl Colloscope {
             collomatique_constraints_colloscopes::InternalVar::Base(b) => Some(b.clone()),
             _ => None,
         });
-        collomatique_constraints_colloscopes::convert::build_colloscope(env, &base_config)
+        collomatique_constraints_colloscopes::convert::build_colloscope(
+            env,
+            &base_config,
+            fixed_group_lists,
+        )
     }
 
     /// Tell one solver window whether importing would change anything: redundant
@@ -840,8 +844,8 @@ impl Component for Colloscope {
             .transient_for(&root)
             .launch(())
             .forward(sender.input_sender(), |msg| match msg {
-                loading_dialog::DialogOutput::ModelReady(model, env) => {
-                    ColloscopeInput::ModelBuilt(model, env)
+                loading_dialog::DialogOutput::ModelReady(model, env, fixed_group_lists) => {
+                    ColloscopeInput::ModelBuilt(model, env, fixed_group_lists)
                 }
                 loading_dialog::DialogOutput::Cancelled => ColloscopeInput::ModelBuildCancelled,
                 loading_dialog::DialogOutput::PresentParent => ColloscopeInput::PresentParent,
@@ -1072,7 +1076,7 @@ impl Component for Colloscope {
                     ))
                     .unwrap();
             }
-            ColloscopeInput::ModelBuilt(model, env) => {
+            ColloscopeInput::ModelBuilt(model, env, fixed_group_lists) => {
                 // The model has been built: spawn this solve's window, pin the decode env for
                 // every import from it, then launch the solver with the stored strategy and
                 // the incremental epoch payload.
@@ -1123,6 +1127,7 @@ impl Component for Colloscope {
                     SolveInstance {
                         dialog,
                         env,
+                        fixed_group_lists,
                         incumbent: None,
                     },
                 );
@@ -1146,7 +1151,11 @@ impl Component for Colloscope {
                 let instance = self.solves.get(&id).expect(
                     "a solver window emits NewConfig and NewIncumbent before Closed, never after",
                 );
-                match Self::decode_solver_config(&instance.env, config_data) {
+                match Self::decode_solver_config(
+                    &instance.env,
+                    &instance.fixed_group_lists,
+                    config_data,
+                ) {
                     Some(colloscope) => {
                         sender
                             .output(ColloscopeOutput::NewColloscope(id, colloscope))
@@ -1175,7 +1184,11 @@ impl Component for Colloscope {
                 let instance = self.solves.get_mut(&id).expect(
                     "a solver window emits NewConfig and NewIncumbent before Closed, never after",
                 );
-                instance.incumbent = Self::decode_solver_config(&instance.env, config_data);
+                instance.incumbent = Self::decode_solver_config(
+                    &instance.env,
+                    &instance.fixed_group_lists,
+                    config_data,
+                );
                 Self::push_import_redundancy(instance, &self.params, &self.colloscope);
             }
             ColloscopeInput::SolverInstallOutcome(id, outcome) => {
@@ -1359,7 +1372,7 @@ impl Colloscope {
             let result: Result<collomatique_constraints_colloscopes::ColloscopeModel, String> =
                 Ok(collomatique_constraints_colloscopes::build_model_with_log(
                     &params,
-                    &colloscope,
+                    &prefilled_placements,
                     &mut log,
                 ));
 
@@ -1414,9 +1427,12 @@ impl Colloscope {
             // Every line below reports the duration of the step it closes, so
             // the phases add up to the total on the last line.
             let t_start = std::time::Instant::now();
+            let fixed_ids: std::collections::BTreeSet<_> =
+                ilp_problem.prefilled_placements.keys().copied().collect();
             let config_data = collomatique_constraints_colloscopes::convert::build_complete_config(
                 &ilp_problem.env,
                 &colloscope,
+                &fixed_ids,
             )
             .expect("colloscope from the document is compatible with its parameters");
             log(format!(
@@ -1550,8 +1566,14 @@ impl Colloscope {
             let repr = match outcome {
                 Ok(sol) => {
                     let t_blame = std::time::Instant::now();
-                    let mut warnings: Vec<_> = sol
-                        .minimal_blame()
+                    let merged = collomatique_constraints_colloscopes::merge_minimal_blame(
+                        sol.minimal_blame(),
+                        collomatique_constraints_colloscopes::check_group_lists(
+                            &ilp_problem.env,
+                            &colloscope,
+                        ),
+                    );
+                    let mut warnings: Vec<_> = merged
                         .iter()
                         .map(|desc| (desc.severity_level(), desc.user_readable(&ilp_problem.env)))
                         .collect();

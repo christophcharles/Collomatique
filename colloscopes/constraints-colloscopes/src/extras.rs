@@ -4,7 +4,6 @@ use crate::vars::{Var, VarEnv};
 use collomatique_ilp::int_linexpr::{IntConstraint, IntLinExpr};
 use collomatique_ilp_modeler::bundle::ReifyError;
 use collomatique_ilp_modeler::{IntConstraintBundle, Var as ModelerVar};
-use collomatique_state_colloscopes::group_lists::GroupList;
 use collomatique_state_colloscopes::ids::{
     GroupListId, PeriodId, StudentId, SubjectId, WeekId, WeekPatternId,
 };
@@ -84,37 +83,24 @@ pub(crate) fn weeks_for_slot(env: &VarEnv, slot: &Slot, subject: &Subject) -> Ve
         .collect()
 }
 
-pub(crate) fn students_for_group_list(
-    env: &VarEnv,
-    group_list: GroupListId,
-    gl: &GroupList,
-) -> Vec<StudentId> {
-    if gl.is_prefilled() {
-        env.prefilled_students(group_list)
-    } else {
-        let excluded_students = gl.excluded_students();
-        env.students
-            .student_map
-            .keys()
-            .filter(|s| !excluded_students.contains(s))
-            .collect()
-    }
+pub(crate) fn students_for_group_list(env: &VarEnv, group_list: GroupListId) -> Vec<StudentId> {
+    env.concerned_students(group_list).iter().copied().collect()
 }
 
 pub(crate) fn students_for_subject_period_group_list(
     env: &VarEnv,
     group_list: GroupListId,
-    gl: &GroupList,
     subject: SubjectId,
     period: PeriodId,
 ) -> Vec<StudentId> {
-    let enrolled = env.assignments.students(period, subject);
-    let Some(enrolled) = enrolled else {
+    let Some(enrolled) = env.assignments.students(period, subject) else {
         return vec![];
     };
-    students_for_group_list(env, group_list, gl)
-        .into_iter()
-        .filter(|s| enrolled.contains(s))
+    let concerned = env.concerned_students(group_list);
+    enrolled
+        .iter()
+        .copied()
+        .filter(|s| concerned.contains(s))
         .collect()
 }
 
@@ -257,11 +243,11 @@ fn build_interrogation_has_groups(env: &VarEnv) -> MyBundle {
 
 fn build_group_has_students(env: &VarEnv) -> MyBundle {
     let mut bundle = MyBundle::new();
-    for (group_list, gl) in env.group_lists.group_list_map.iter() {
+    for group_list in env.group_lists.group_list_map.keys() {
         for group in GroupNum::enumerate(env, group_list) {
             let var = ExtraVarName::GroupHasStudents { group_list, group };
-            if gl.is_prefilled() {
-                let has_students = env.prefilled_group_has_students(group_list, group.index());
+            if env.is_group_list_fixed(group_list) {
+                let has_students = env.fixed_group_has_students(group_list, group.index());
                 if has_students {
                     bundle = bundle
                         .and_reified(var, move || {
@@ -274,13 +260,7 @@ fn build_group_has_students(env: &VarEnv) -> MyBundle {
                         .expect("no duplicate extras");
                 }
             } else {
-                let excluded_students = gl.excluded_students();
-                let students: Vec<StudentId> = env
-                    .students
-                    .student_map
-                    .keys()
-                    .filter(|s| !excluded_students.contains(s))
-                    .collect();
+                let students = students_for_group_list(env, group_list);
                 bundle = bundle
                     .and_reified(var, move || {
                         let sum: IntLinExpr<V> = students
@@ -319,10 +299,12 @@ fn build_student_at_interrogation_in_group(env: &VarEnv) -> MyBundle {
                 let Some(group_list) = group_list_for_interrogation(env, subject_id, week) else {
                     continue;
                 };
-                let Some(gl) = env.group_lists.group_list_map.get(&group_list) else {
+                if !env.group_lists.group_list_map.contains(&group_list)
+                    || env.is_group_list_fixed(group_list)
+                {
                     continue;
-                };
-                let students = students_for_group_list(env, group_list, gl);
+                }
+                let students = students_for_group_list(env, group_list);
                 for &student in &students {
                     for group in GroupNum::enumerate(env, group_list) {
                         let var = ExtraVarName::StudentAtInterrogationInGroup {
@@ -393,13 +375,13 @@ fn build_student_at_interrogation(env: &VarEnv) -> MyBundle {
                         continue;
                     };
 
-                    let Some(gl) = env.group_lists.group_list_map.get(&group_list) else {
+                    if !env.group_lists.group_list_map.contains(&group_list) {
                         continue;
-                    };
+                    }
 
-                    if gl.is_prefilled() {
+                    if env.is_group_list_fixed(group_list) {
                         let group = env
-                            .prefilled_student_group(group_list, student)
+                            .fixed_student_group(group_list, student)
                             .and_then(|i| GroupNum::new(env, group_list, i));
                         match group {
                             Some(group) => {
@@ -420,17 +402,6 @@ fn build_student_at_interrogation(env: &VarEnv) -> MyBundle {
                             }
                         }
                     } else {
-                        // An excluded student sits in no group of this list
-                        // — `StudentInGroup` is not even declared for them
-                        // (`Var::compute_student_ids`), so this extra gets
-                        // the same treatment as an enrolled student absent
-                        // from a `Prefilled` list, just above.
-                        if gl.excluded_students().contains(&student) {
-                            bundle = bundle
-                                .and_reified(var, move || vec![IntConstraint::infeasible()])
-                                .expect("no duplicate extras");
-                            continue;
-                        }
                         let groups: Vec<GroupNum> = GroupNum::enumerate(env, group_list).collect();
                         bundle = bundle
                             .and_reified(var, move || {

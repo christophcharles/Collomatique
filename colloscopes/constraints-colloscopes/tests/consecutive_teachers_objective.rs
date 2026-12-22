@@ -15,7 +15,7 @@
 
 use collomatique_constraints_colloscopes::{
     ColloscopeModel, ConstraintDesc, ConstraintSource, ExtraVarName, PreferenceConstraint,
-    build_model,
+    build_model, fixed_all_group_lists,
 };
 use collomatique_state_colloscopes::colloscope_params::Parameters;
 use collomatique_state_colloscopes::ids::{SubjectId, TeacherId};
@@ -102,7 +102,8 @@ fn window_objective_emitted_iff_subject_has_several_teachers() {
         "fixture invariant: some multi-teacher subjects must be without the hard rule"
     );
 
-    let model = build_model(params, &inner.colloscope);
+    let fixed = fixed_all_group_lists(params, &inner.colloscope);
+    let model = build_model(params, &fixed);
     let emitted = subjects_with_penalty(&model);
 
     assert_eq!(
@@ -127,7 +128,8 @@ fn recursive_objective_emitted_for_multi_teacher_amount_in_year_subject() {
         "fixture invariant: exactly one multi-teacher subject"
     );
 
-    let model = build_model(params, &inner.colloscope);
+    let fixed = fixed_all_group_lists(params, &inner.colloscope);
+    let model = build_model(params, &fixed);
     let emitted = subjects_with_penalty(&model);
 
     assert_eq!(
@@ -189,7 +191,8 @@ fn off_goal_builds_neither_constraints_nor_objective() {
         "fixture invariant: some multi-teacher subjects must have the goal off"
     );
 
-    let model = build_model(params, &inner.colloscope);
+    let fixed = fixed_all_group_lists(params, &inner.colloscope);
+    let model = build_model(params, &fixed);
     let penalised = subjects_with_penalty(&model);
     let hard_constrained = subjects_with_hard_rule(&model);
 

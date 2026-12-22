@@ -23,17 +23,17 @@ pub(super) fn build(env: &VarEnv) -> MyBundle {
                 let Some(group_list) = group_list_for_interrogation(env, subject_id, week) else {
                     continue;
                 };
-                let Some(gl) = env.group_lists.group_list_map.get(&group_list) else {
+                if !env.group_lists.group_list_map.contains(&group_list) {
                     continue;
-                };
+                }
                 let (period, _) = week_to_period_id(env, week).unwrap();
 
-                if gl.is_prefilled() {
+                if env.is_group_list_fixed(group_list) {
                     let enrolled = env.assignments.students(period, subject_id);
 
                     for group in groups_for_group_list(env, group_list) {
                         let has_enrolled =
-                            env.prefilled_group_has_enrolled(group_list, group.index(), enrolled);
+                            env.fixed_group_has_enrolled(group_list, group.index(), enrolled);
 
                         if !has_enrolled {
                             let expr = IntLinExpr::<V>::var(base_var(Var::GroupInInterrogation {
@@ -55,9 +55,8 @@ pub(super) fn build(env: &VarEnv) -> MyBundle {
                         }
                     }
                 } else {
-                    let students = students_for_subject_period_group_list(
-                        env, group_list, gl, subject_id, period,
-                    );
+                    let students =
+                        students_for_subject_period_group_list(env, group_list, subject_id, period);
 
                     for group in groups_for_group_list(env, group_list) {
                         let sum: IntLinExpr<V> = students

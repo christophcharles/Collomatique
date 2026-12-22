@@ -24,6 +24,7 @@ use collomatique_state_colloscopes::colloscope_params::Parameters;
 
 use collomatique_constraints_colloscopes::{
     GroupListRecompute, GroupListSolveData, PeriodSolveData, SolveConfig, build_incremental_epochs,
+    check_group_lists,
 };
 
 use harness::RunConfig;
@@ -65,12 +66,7 @@ fn gen_solve_config(rng: &mut ChaCha8Rng, params: &Parameters) -> SolveConfig {
     }
 
     config.group_lists.clear();
-    for (id, group_list) in params.group_lists.group_list_map.iter() {
-        if group_list.is_prefilled() {
-            // `sanitize` skips prefilled group lists; honor the same contract so
-            // we never feed the builder a config it would reject as stale.
-            continue;
-        }
+    for id in params.group_lists.group_list_map.keys() {
         if rng.random_bool(0.5) {
             let recompute = if rng.random_bool(0.7) {
                 Some(GroupListRecompute {
@@ -109,8 +105,9 @@ fn build_and_check(rng: &mut ChaCha8Rng, inner: &InnerData) {
         .build_model(inner, &mut |_: &str| {})
         .expect("configured model build must succeed on a valid state");
 
-    // Cheap generic no-panic pass over the built model.
+    // Cheap generic no-panic passes over the built model and group-list checker.
     let _epochs = build_incremental_epochs(&model);
+    let _violations = check_group_lists(&inner.params, &inner.colloscope);
 }
 
 /// Along random valid-op walks, building the constraint model must neither

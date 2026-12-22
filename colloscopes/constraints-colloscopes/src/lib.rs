@@ -3,6 +3,7 @@ mod builder;
 pub mod config;
 pub mod convert;
 mod extras;
+mod group_list_checker;
 mod groups;
 mod helpers;
 pub mod ids;
@@ -16,10 +17,15 @@ mod types;
 pub mod vars;
 mod weights;
 
-pub use builder::{build_model, build_model_with_log};
+pub use builder::{
+    build_model, build_model_with_log, fixed_all_group_lists, fixed_group_lists_subset,
+};
 pub use config::{
     ConfiguredConstraintDesc, ConfiguredExtra, GroupListRecompute, GroupListSolveData,
     PeriodSolveData, SolveConfig,
+};
+pub use group_list_checker::{
+    GroupListViolation, check_group_list, check_group_lists, merge_minimal_blame,
 };
 pub use incremental::build_incremental_epochs;
 pub use types::{

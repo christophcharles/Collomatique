@@ -5,7 +5,7 @@
 //! panic is the assertion; no solver or solution is needed. The directory is
 //! walked at runtime, so a new `.collomatique` example is covered automatically.
 
-use collomatique_constraints_colloscopes::build_model;
+use collomatique_constraints_colloscopes::{build_model, fixed_all_group_lists};
 use collomatique_storage::deserialize_data;
 use std::path::PathBuf;
 
@@ -42,6 +42,7 @@ fn all_examples_build() {
         let (inner, _caveats) =
             deserialize_data(&content).unwrap_or_else(|e| panic!("failed to load {name}: {e}"));
         // Panics on internal inconsistency; building without a panic is the check.
-        let _ = build_model(&inner.params, &inner.colloscope);
+        let fixed = fixed_all_group_lists(&inner.params, &inner.colloscope);
+        let _ = build_model(&inner.params, &fixed);
     }
 }

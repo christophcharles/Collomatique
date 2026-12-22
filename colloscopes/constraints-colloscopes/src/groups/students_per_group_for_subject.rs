@@ -16,15 +16,18 @@ pub(super) fn build(env: &VarEnv) -> MyBundle {
         let min_students = interrog_params.students_per_group.start().get();
         let max_students = interrog_params.students_per_group.end().get();
 
-        let Some(gl) = env.group_lists.group_list_map.get(&group_list) else {
+        if !env.group_lists.group_list_map.contains(&group_list) {
             continue;
-        };
+        }
 
         for group in GroupNum::enumerate(env, group_list) {
-            bundle = add_reification(env, bundle, group_list, gl, group, subject, period);
+            bundle = add_reification(env, bundle, group_list, group, subject, period);
 
-            let students =
-                students_for_subject_period_group_list(env, group_list, gl, subject, period);
+            if env.is_group_list_fixed(group_list) {
+                continue;
+            }
+
+            let students = students_for_subject_period_group_list(env, group_list, subject, period);
 
             let count: IntLinExpr<V> = students
                 .iter()
@@ -77,7 +80,6 @@ fn add_reification(
     env: &VarEnv,
     bundle: MyBundle,
     group_list: collomatique_state_colloscopes::ids::GroupListId,
-    gl: &collomatique_state_colloscopes::group_lists::GroupList,
     group: GroupNum,
     subject: collomatique_state_colloscopes::ids::SubjectId,
     period: collomatique_state_colloscopes::ids::PeriodId,
@@ -89,9 +91,9 @@ fn add_reification(
         period,
     };
 
-    if gl.is_prefilled() {
+    if env.is_group_list_fixed(group_list) {
         let enrolled = env.assignments.students(period, subject);
-        let has_students = env.prefilled_group_has_enrolled(group_list, group.index(), enrolled);
+        let has_students = env.fixed_group_has_enrolled(group_list, group.index(), enrolled);
         if has_students {
             bundle
                 .and_reified(var, move || {
@@ -104,7 +106,7 @@ fn add_reification(
                 .expect("no duplicate extras")
         }
     } else {
-        let students = students_for_subject_period_group_list(env, group_list, gl, subject, period);
+        let students = students_for_subject_period_group_list(env, group_list, subject, period);
         bundle
             .and_reified(var, move || {
                 let sum: IntLinExpr<V> = students

@@ -1147,4 +1147,40 @@ mod tests {
         assert!(!structural.violation_implies(&max));
         assert!(!max.violation_implies(&structural));
     }
+
+    #[test]
+    fn student_not_concerned_by_group_list_is_uncategorized_and_only_self_implies() {
+        use collomatique_ilp_modeler::ViolationImplication;
+
+        let c1 = ConstraintDesc::Level4(PreferenceConstraint::StudentNotConcernedByGroupList {
+            student: student(1),
+            group_list: group_list(1),
+        });
+        let c2 = ConstraintDesc::Level4(PreferenceConstraint::StudentNotConcernedByGroupList {
+            student: student(2),
+            group_list: group_list(1),
+        });
+        let c3 = ConstraintDesc::Level4(PreferenceConstraint::StudentNotConcernedByGroupList {
+            student: student(1),
+            group_list: group_list(2),
+        });
+        let has_group = ConstraintDesc::Level1(StructuralConstraint::StudentHasGroup {
+            student: student(1),
+            group_list: group_list(1),
+        });
+        let ascending = ConstraintDesc::Level4(PreferenceConstraint::GroupFilledByAscendingOrder {
+            group_list: group_list(1),
+            group: group(0),
+        });
+
+        assert_eq!(c1.violation_category(), None);
+        assert!(c1.violation_implies(&c1));
+        assert!(!c1.violation_implies(&c2));
+        assert!(!c2.violation_implies(&c1));
+        assert!(!c1.violation_implies(&c3));
+        assert!(!c1.violation_implies(&has_group));
+        assert!(!has_group.violation_implies(&c1));
+        assert!(!c1.violation_implies(&ascending));
+        assert!(!ascending.violation_implies(&c1));
+    }
 }

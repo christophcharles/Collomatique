@@ -23,32 +23,34 @@ pub enum ConvertError {
 pub fn build_config(
     env: &Parameters,
     colloscope: &Colloscope,
+    fixed_group_lists: &BTreeSet<GroupListId>,
 ) -> Result<ConfigData<Var>, ConvertError> {
     let mut config_data = ConfigData::new();
 
-    // Transitional (Step 1): `legacy_prefilled` lists are fixed in `VarEnv`
-    // rather than represented as free `StudentInGroup` variables, though their
-    // placement group numbers are still checked for compatibility.
     for (group_list_id, placements) in colloscope.group_lists_iter() {
-        let group_list = env
-            .group_lists
-            .group_list_map
-            .get(&group_list_id)
-            .ok_or(ConvertError::ColloscopeNotCompatibleWithParams)?;
-        for (student_id, group) in placements {
-            let group = GroupNum::new(env, group_list_id, *group as usize)
-                .ok_or(ConvertError::ColloscopeNotCompatibleWithParams)?;
-            if group_list.is_prefilled() {
-                continue;
+        if !env.group_lists.group_list_map.contains(&group_list_id) {
+            return Err(ConvertError::ColloscopeNotCompatibleWithParams);
+        }
+        let concerned = (!fixed_group_lists.contains(&group_list_id))
+            .then(|| env.concerned_students_for_group_list(group_list_id));
+        for (&student_id, &group) in placements {
+            if !env.students.student_map.contains(&student_id) {
+                return Err(ConvertError::ColloscopeNotCompatibleWithParams);
             }
-            config_data = config_data.set(
-                Var::StudentInGroup {
-                    student: *student_id,
-                    group_list: group_list_id,
-                    group,
-                },
-                1.0,
-            );
+            let group = GroupNum::new(env, group_list_id, group as usize)
+                .ok_or(ConvertError::ColloscopeNotCompatibleWithParams)?;
+            if let Some(ref concerned) = concerned
+                && concerned.contains(&student_id)
+            {
+                config_data = config_data.set(
+                    Var::StudentInGroup {
+                        student: student_id,
+                        group_list: group_list_id,
+                        group,
+                    },
+                    1.0,
+                );
+            }
         }
     }
 
@@ -87,17 +89,15 @@ pub fn build_config(
 pub fn build_complete_config(
     env: &Parameters,
     colloscope: &Colloscope,
+    fixed_group_lists: &BTreeSet<GroupListId>,
 ) -> Result<ConfigData<Var>, ConvertError> {
-    let mut config_data = build_config(env, colloscope)?;
+    let mut config_data = build_config(env, colloscope, fixed_group_lists)?;
 
-    for (group_list_id, group_list) in env.group_lists.group_list_map.iter() {
-        if group_list.is_prefilled() {
+    for group_list_id in env.group_lists.group_list_map.keys() {
+        if fixed_group_lists.contains(&group_list_id) {
             continue;
         }
-        for student_id in env.students.student_map.keys() {
-            if group_list.excluded_students().contains(&student_id) {
-                continue;
-            }
+        for student_id in env.concerned_students_for_group_list(group_list_id) {
             for group in GroupNum::enumerate(env, group_list_id) {
                 let var = Var::StudentInGroup {
                     student: student_id,
@@ -174,7 +174,11 @@ pub fn build_complete_config(
     Ok(config_data)
 }
 
-pub fn build_colloscope(env: &Parameters, config_data: &ConfigData<Var>) -> Option<Colloscope> {
+pub fn build_colloscope(
+    env: &Parameters,
+    config_data: &ConfigData<Var>,
+    fixed_group_lists: &BTreeMap<GroupListId, BTreeMap<StudentId, u32>>,
+) -> Option<Colloscope> {
     let mut colloscope = Colloscope::default();
 
     // Global week index → week id (canonical walk order).
@@ -186,6 +190,21 @@ pub fn build_colloscope(env: &Parameters, config_data: &ConfigData<Var>) -> Opti
     let mut interrogations: BTreeMap<(SlotId, WeekId), BTreeSet<u32>> = BTreeMap::new();
     let mut group_lists: BTreeMap<GroupListId, BTreeMap<StudentId, u32>> = BTreeMap::new();
 
+    for (&group_list_id, placements) in fixed_group_lists {
+        if !env.group_lists.group_list_map.contains(&group_list_id) {
+            return None;
+        }
+        for (&student_id, &group) in placements {
+            if !env.students.student_map.contains(&student_id) {
+                return None;
+            }
+            GroupNum::new(env, group_list_id, group as usize)?;
+        }
+        if !placements.is_empty() {
+            group_lists.insert(group_list_id, placements.clone());
+        }
+    }
+
     for (var, value) in config_data.get_values() {
         match var {
             Var::StudentInGroup {
@@ -194,10 +213,16 @@ pub fn build_colloscope(env: &Parameters, config_data: &ConfigData<Var>) -> Opti
                 group,
             } => {
                 if value > 0.5 {
-                    // A colloscope row exists only for a valid, non-prefilled
-                    // group list; anything else is a malformed config.
-                    let data_group_list = env.group_lists.group_list_map.get(&group_list)?;
-                    if data_group_list.is_prefilled() {
+                    if !env.group_lists.group_list_map.contains(&group_list) {
+                        return None;
+                    }
+                    if fixed_group_lists.contains_key(&group_list) {
+                        return None;
+                    }
+                    if !env.students.student_map.contains(&student) {
+                        return None;
+                    }
+                    if GroupNum::new(env, group_list, group.index()).as_ref() != Some(&group) {
                         return None;
                     }
                     let prev = group_lists

@@ -9,7 +9,9 @@ assert issubclass(collomatique.ModelBuildError, collomatique.Error)
 
 automatic = next(gl for gl in doc.group_lists if gl.groups is None)
 
-config = collomatique.ColloscopeSolveConfig()
+config = collomatique.ColloscopeSolveConfig(
+    group_lists={automatic: collomatique.GroupListSolveConfig(recompute=True)},
+)
 
 # ------------------------------------------------------------- the plain build
 
@@ -95,7 +97,8 @@ anchored = doc.build_colloscope_model(
     collomatique.ColloscopeSolveConfig(
         group_lists={
             automatic: collomatique.GroupListSolveConfig(
-                previous_values_as_objective=True
+                recompute=True,
+                previous_values_as_objective=True,
             )
         },
     )
@@ -137,7 +140,10 @@ assert "ColloscopeSolveConfig" in not_a_config
 # ------------------------------------------------------------- and detachment
 
 with doc.transaction("Add a student"):
-    doc.students.add(collomatique.StudentData("Rogue", "Severus"))
+    added = doc.students.add(collomatique.StudentData("Rogue", "Severus")).created
+    first_period = list(doc.periods)[0]
+    first_subject = list(doc.subjects)[0]
+    doc.assignments.set(first_period, first_subject, added, True)
 
 assert doc.undo_name == "Add a student"
 

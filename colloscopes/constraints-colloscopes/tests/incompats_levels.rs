@@ -388,7 +388,7 @@ fn saturated_hard_infeasible_soft_feasible_and_exact_objective() {
         vec![window(chrono::Weekday::Mon, 8, 0, 60)],
         1,
     );
-    let hard_model = build_model(&hard_doc.inner.params, &hard_doc.inner.colloscope);
+    let hard_model = build_model(&hard_doc.inner.params, &BTreeMap::new());
     assert_eq!(
         count_incompat_saturated_rows(hard_model.problem()),
         1,
@@ -406,7 +406,7 @@ fn saturated_hard_infeasible_soft_feasible_and_exact_objective() {
         vec![window(chrono::Weekday::Mon, 8, 0, 60)],
         1,
     );
-    let soft_model = build_model(&soft_doc.inner.params, &soft_doc.inner.colloscope);
+    let soft_model = build_model(&soft_doc.inner.params, &BTreeMap::new());
     assert_eq!(
         count_incompat_saturated_rows(soft_model.problem()),
         0,
@@ -443,7 +443,7 @@ fn saturated_hard_infeasible_soft_feasible_and_exact_objective() {
         vec![window(chrono::Weekday::Mon, 8, 0, 60)],
         1,
     );
-    let two_slot_model = build_model(&two_slot_doc.inner.params, &two_slot_doc.inner.colloscope);
+    let two_slot_model = build_model(&two_slot_doc.inner.params, &BTreeMap::new());
     let slot_tue = two_slot_doc.slot_tue.expect("Tuesday slot present");
     let g0 = GroupNum::new(&two_slot_doc.inner.params, two_slot_doc.group_list, 0)
         .expect("valid group 0");
@@ -529,7 +529,7 @@ fn saturated_soft_deduplicates_overlapping_windows_for_same_slot() {
         ],
         2,
     );
-    let model = build_model(&doc.inner.params, &doc.inner.colloscope);
+    let model = build_model(&doc.inner.params, &BTreeMap::new());
     assert_close(
         obj_coef(
             &model,
@@ -771,7 +771,7 @@ fn non_saturated_hard_infeasible_soft_feasible_and_excess_semantics() {
 
     // Hard: 2 forced subjects on Mon and Tue leave at most 1 free window < 2 -> infeasible.
     let hard_doc = build_non_saturated_doc(IncompatLevel::Hard);
-    let hard_model = build_model(&hard_doc.inner.params, &hard_doc.inner.colloscope);
+    let hard_model = build_model(&hard_doc.inner.params, &BTreeMap::new());
     assert_eq!(
         count_incompat_non_saturated_rows(hard_model.problem()),
         1,
@@ -784,7 +784,7 @@ fn non_saturated_hard_infeasible_soft_feasible_and_excess_semantics() {
 
     // Soft: feasible, 0 IncompatNonSaturated rows, IncompatExcess present in problem only.
     let soft_doc = build_non_saturated_doc(IncompatLevel::Soft);
-    let soft_model = build_model(&soft_doc.inner.params, &soft_doc.inner.colloscope);
+    let soft_model = build_model(&soft_doc.inner.params, &BTreeMap::new());
     assert_eq!(
         count_incompat_non_saturated_rows(soft_model.problem()),
         0,
@@ -967,7 +967,7 @@ fn not_enforced_saturated_emits_nothing_and_is_feasible() {
         vec![window(chrono::Weekday::Mon, 8, 0, 60)],
         1,
     );
-    let model = build_model(&doc.inner.params, &doc.inner.colloscope);
+    let model = build_model(&doc.inner.params, &BTreeMap::new());
     assert_no_incompat_artifacts(&model);
     assert!(
         model.solve_checker(&solver).is_some(),
@@ -979,7 +979,7 @@ fn not_enforced_saturated_emits_nothing_and_is_feasible() {
 fn not_enforced_non_saturated_emits_nothing_and_is_feasible() {
     let solver = ColloCbcSolver::new();
     let doc = build_non_saturated_doc(IncompatLevel::NotEnforced);
-    let model = build_model(&doc.inner.params, &doc.inner.colloscope);
+    let model = build_model(&doc.inner.params, &BTreeMap::new());
     assert_no_incompat_artifacts(&model);
     assert!(
         model.solve_checker(&solver).is_some(),
@@ -1160,7 +1160,7 @@ fn per_period_override_saturated_p1_hard_vs_p2_soft_and_not_enforced() {
     // P1 Hard, P2 Soft: IncompatSaturated only on week 0, objective term only on week 1.
     let soft_doc =
         build_two_period_saturated_doc(IncompatLevel::Hard, Some(IncompatLevel::Soft), true);
-    let soft_model = build_model(&soft_doc.inner.params, &soft_doc.inner.colloscope);
+    let soft_model = build_model(&soft_doc.inner.params, &BTreeMap::new());
     assert_eq!(incompat_saturated_weeks(&soft_model), BTreeSet::from([0]));
     assert!(
         obj_coef(
@@ -1230,7 +1230,7 @@ fn per_period_override_saturated_p1_hard_vs_p2_soft_and_not_enforced() {
     let solver = ColloCbcSolver::new();
     let ne_doc =
         build_two_period_saturated_doc(IncompatLevel::Hard, Some(IncompatLevel::NotEnforced), true);
-    let ne_model = build_model(&ne_doc.inner.params, &ne_doc.inner.colloscope);
+    let ne_model = build_model(&ne_doc.inner.params, &BTreeMap::new());
     assert_eq!(incompat_saturated_weeks(&ne_model), BTreeSet::from([0]));
     assert_eq!(
         ne_model
@@ -1264,7 +1264,7 @@ fn per_period_tightening_override_soft_default_hard_on_p2_is_infeasible() {
     let solver = ColloCbcSolver::new();
     // Default Soft, override (P2, student, incompat) -> Hard, with forced Mon conflict on P2.
     let doc = build_two_period_saturated_doc(IncompatLevel::Soft, Some(IncompatLevel::Hard), false);
-    let model = build_model(&doc.inner.params, &doc.inner.colloscope);
+    let model = build_model(&doc.inner.params, &BTreeMap::new());
     assert_eq!(incompat_saturated_weeks(&model), BTreeSet::from([1]));
     assert_close(
         obj_coef(
@@ -1499,7 +1499,7 @@ fn build_two_period_non_saturated_doc(
 #[test]
 fn per_period_override_non_saturated_p1_hard_vs_p2_soft() {
     let doc = build_two_period_non_saturated_doc(IncompatLevel::Hard, Some(IncompatLevel::Soft));
-    let model = build_model(&doc.inner.params, &doc.inner.colloscope);
+    let model = build_model(&doc.inner.params, &BTreeMap::new());
 
     assert_eq!(incompat_non_saturated_weeks(&model), BTreeSet::from([0]));
 
@@ -1540,9 +1540,9 @@ fn per_period_override_non_saturated_p1_hard_vs_p2_soft() {
 // ============================================================================
 
 fn assert_builds_base_and_configured(inner: &InnerData) {
-    let _base = build_model(&inner.params, &inner.colloscope);
-    let _complete =
-        build_complete_config(&inner.params, &inner.colloscope).expect("complete config builds");
+    let _base = build_model(&inner.params, &BTreeMap::new());
+    let _complete = build_complete_config(&inner.params, &inner.colloscope, &BTreeSet::new())
+        .expect("complete config builds");
     let config = SolveConfig::default().sanitize(&inner.params);
     config
         .build_model(inner, &mut |_| {})

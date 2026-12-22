@@ -7521,6 +7521,35 @@ fn group_lists_document(path: &Path) {
     std::fs::write(path, content).expect("the fixture should be writable");
 }
 
+/// Same two-filling document as [group_lists_document], with students enrolled
+/// on `(period(1), subject(11))` so the automatic group list has a non-empty
+/// concerned-student set $S(L)$ for model-building and MPS export tests.
+fn build_model_document(path: &Path) {
+    use collomatique_state_colloscopes::ids::Id as _;
+    use collomatique_state_colloscopes::{Data, PeriodId, StudentId, SubjectId};
+
+    group_lists_document(path);
+    let mut inner_data = reload(path).get_inner_data().clone();
+    let period = |n: u64| unsafe { PeriodId::new(n) };
+    let subject = |n: u64| unsafe { SubjectId::new(n) };
+    let student = |n: u64| unsafe { StudentId::new(n) };
+    inner_data.params.assignments.map.insert(
+        (period(1), subject(11)),
+        BTreeSet::from([
+            student(31),
+            student(32),
+            student(33),
+            student(34),
+            student(35),
+        ]),
+    );
+
+    let data = Data::from_inner_data(inner_data).expect("the fixture should be a valid document");
+    let content = collomatique_storage::serialize_data(data.get_inner_data())
+        .expect("the fixture's ids are far below the file-format ceiling");
+    std::fs::write(path, content).expect("the fixture should be writable");
+}
+
 /// A document written here, holding every shape a generation has to answer to
 ///
 /// [group_lists_document] cannot carry this one: it has no assignment rows at
@@ -15258,7 +15287,7 @@ fn a_document_builds_its_colloscope_model() {
 
     let dir = workspace("build-model");
     let source = dir.join("filling.collomatique");
-    group_lists_document(&source);
+    build_model_document(&source);
 
     let globals = run(include_str!("scripts/build_model.py"), |globals| {
         globals.set_item("source", &source)?;
@@ -15268,10 +15297,6 @@ fn a_document_builds_its_colloscope_model() {
     // The same build, run here: the script's document was edited at the end and
     // never saved, so the file on disk is still the one it opened.
     let data = reload(&source);
-    let built = SolveConfig::default()
-        .build_model(data.get_inner_data(), &mut |_line| {})
-        .expect("the fixture's model builds");
-    let stats = built.stats();
 
     let automatic = data
         .get_inner_data()
@@ -15282,6 +15307,22 @@ fn a_document_builds_its_colloscope_model() {
         .find(|(_id, group_list)| !group_list.is_prefilled())
         .map(|(id, _group_list)| id)
         .expect("the fixture holds an automatic list");
+
+    let free_config = SolveConfig {
+        group_lists: BTreeMap::from([(
+            automatic,
+            GroupListSolveData {
+                recompute: Some(GroupListRecompute {
+                    previous_values_as_objective: false,
+                }),
+            },
+        )]),
+        ..SolveConfig::default()
+    };
+    let built = free_config
+        .build_model(data.get_inner_data(), &mut |_line| {})
+        .expect("the fixture's model builds");
+    let stats = built.stats();
 
     // The repr's two numbers, each summed over the three kinds the modeler
     // distinguishes.
@@ -15340,7 +15381,7 @@ fn a_document_builds_its_colloscope_model() {
     // The log the script collected is the builder's own, verbatim: the first
     // line rust's own build emits is the first line python was handed.
     let mut first = None;
-    let _ = SolveConfig::default().build_model(data.get_inner_data(), &mut |line| {
+    let _ = free_config.build_model(data.get_inner_data(), &mut |line| {
         first.get_or_insert_with(|| line.to_owned());
     });
     let lines = global::<Vec<String>>(&globals, "lines");
@@ -15368,7 +15409,7 @@ fn a_model_exports_to_mps() {
 
     let dir = workspace("export-mps");
     let source = dir.join("filling.collomatique");
-    group_lists_document(&source);
+    build_model_document(&source);
 
     let full_target = dir.join("problem.mps");
     let again_target = dir.join("again.mps");
@@ -15419,7 +15460,17 @@ fn a_model_exports_to_mps() {
             .expect("the fixture's model builds")
     };
 
-    let built = build(SolveConfig::default());
+    let built = build(SolveConfig {
+        group_lists: BTreeMap::from([(
+            automatic,
+            GroupListSolveData {
+                recompute: Some(GroupListRecompute {
+                    previous_values_as_objective: false,
+                }),
+            },
+        )]),
+        ..SolveConfig::default()
+    });
     let full_rows = built.problem().get_constraints().len() + 1;
     assert!(full_rows > 1);
     assert_eq!(rows(&full_target), full_rows);

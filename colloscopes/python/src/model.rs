@@ -15,6 +15,7 @@
 //! changes the model nor invalidates it, so there is no staleness question to
 //! ask of it — it is not a handle.
 
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::PathBuf;
 use std::sync::mpsc::{self, RecvTimeoutError};
 use std::sync::{Arc, Mutex};
@@ -24,10 +25,12 @@ use pyo3::exceptions::PyValueError;
 use pyo3::prelude::*;
 
 use collomatique_constraints_colloscopes::{
-    ConfiguredColloscopeModel, ConfiguredConstraintDesc, SolutionFromDataError, convert,
+    ConfiguredColloscopeModel, ConfiguredConstraintDesc, SolutionFromDataError, check_group_lists,
+    convert, merge_minimal_blame,
 };
 use collomatique_state_colloscopes::colloscope_params::Parameters;
 use collomatique_state_colloscopes::colloscopes::Colloscope;
+use collomatique_state_colloscopes::ids::{GroupListId, StudentId};
 use collomatique_subprocesses::{IlpSolverConfig, SolverSubprocess};
 
 use crate::blame::{ConstraintViolation, SeverityLevel};
@@ -75,12 +78,22 @@ pub struct ColloscopeModel {
     /// breath: so the two can never disagree, and neither goes stale when the
     /// document is edited afterwards.
     params: Parameters,
+    /// Fixed group-list placements pinned when the model was built.
+    fixed_group_lists: BTreeMap<GroupListId, BTreeMap<StudentId, u32>>,
 }
 
 impl ColloscopeModel {
     /// The python object for one built model
-    pub(crate) fn new(model: ConfiguredColloscopeModel, params: Parameters) -> Self {
-        ColloscopeModel { model, params }
+    pub(crate) fn new(
+        model: ConfiguredColloscopeModel,
+        params: Parameters,
+        fixed_group_lists: BTreeMap<GroupListId, BTreeMap<StudentId, u32>>,
+    ) -> Self {
+        ColloscopeModel {
+            model,
+            params,
+            fixed_group_lists,
+        }
     }
 
     /// The problem itself, for the doors this crate opens on it
@@ -98,6 +111,11 @@ impl ColloscopeModel {
     /// publish a second way of reading a document alongside the collections.
     pub(crate) fn params(&self) -> &Parameters {
         &self.params
+    }
+
+    /// Fixed group-list placements pinned at build time.
+    pub(crate) fn fixed_group_lists(&self) -> &BTreeMap<GroupListId, BTreeMap<StudentId, u32>> {
+        &self.fixed_group_lists
     }
 }
 
@@ -225,6 +243,7 @@ impl ColloscopeModel {
             py,
             self.inner(),
             self.params(),
+            self.fixed_group_lists(),
             &strategy,
             &engine,
             on_progress,
@@ -294,8 +313,26 @@ impl ColloscopeModel {
             rebuilt.set_group_list(group_list, placements);
         }
 
-        let config_data = convert::build_complete_config(self.params(), &rebuilt)
+        let fixed_ids: BTreeSet<GroupListId> = self.fixed_group_lists.keys().copied().collect();
+        let config_data = convert::build_complete_config(self.params(), &rebuilt, &fixed_ids)
             .map_err(|_| PyValueError::new_err(INCOMPATIBLE))?;
+
+        // Transitional until Step 6: `doc.colloscope.to_data()` currently omits
+        // `legacy_prefilled` lists through `ColloscopeContents::automatic_from`,
+        // so `rebuilt` would otherwise look empty on those lists and cause
+        // `check_group_lists` to emit spurious `StudentHasGroup` violations.
+        for (&group_list_id, placements) in &self.fixed_group_lists {
+            if self
+                .params()
+                .group_lists
+                .group_list_map
+                .get(&group_list_id)
+                .is_some_and(|gl| gl.is_prefilled())
+                && rebuilt.group_list(group_list_id).is_none()
+            {
+                rebuilt.set_group_list(group_list_id, placements.clone());
+            }
+        }
 
         let engine = crate::engine::resolve(engine)?;
 
@@ -426,8 +463,11 @@ impl ColloscopeModel {
             }
         })?;
 
-        let mut violations: Vec<ConstraintViolation> = solution
-            .minimal_blame()
+        let merged = merge_minimal_blame(
+            solution.minimal_blame(),
+            check_group_lists(self.params(), &rebuilt),
+        );
+        let mut violations: Vec<ConstraintViolation> = merged
             .iter()
             .map(|desc| {
                 let message = match desc {

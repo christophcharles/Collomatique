@@ -17,6 +17,7 @@
 //! outside: the interpreter is released for every wait, and taken back for the
 //! length of one callback at a time.
 
+use std::collections::BTreeMap;
 use std::sync::{Arc, Mutex, mpsc};
 use std::time::Duration;
 
@@ -27,6 +28,7 @@ use collomatique_constraints_colloscopes::{
     ConfiguredColloscopeModel, ConfiguredExtra, InternalVar, Var, convert,
 };
 use collomatique_state_colloscopes::colloscope_params::Parameters;
+use collomatique_state_colloscopes::ids::{GroupListId, StudentId};
 use collomatique_strategies::{
     ConductorPayload, ConductorProgress, ConductorStrategy as RawConductorStrategy,
     ConductorWarning as RawConductorWarning, IncrementalPayload, SolveVerdict, StrategyOutcome,
@@ -446,6 +448,8 @@ pub struct SolveRun {
     /// that made it, and a solution means nothing without the periods, weeks,
     /// slots and students it was written against.
     params: Parameters,
+    /// Fixed group-list placements pinned when the model was built.
+    fixed_group_lists: BTreeMap<GroupListId, BTreeMap<StudentId, u32>>,
 }
 
 /// What one slice of waiting came back with
@@ -472,6 +476,7 @@ impl SolveRun {
         py: Python<'_>,
         model: &ConfiguredColloscopeModel,
         params: &Parameters,
+        fixed_group_lists: &BTreeMap<GroupListId, BTreeMap<StudentId, u32>>,
         strategy: &RawConductorStrategy,
         engine: &EngineExe,
         on_progress: Option<Py<PyAny>>,
@@ -595,6 +600,7 @@ impl SolveRun {
             progress,
             failure,
             params: params.clone(),
+            fixed_group_lists: fixed_group_lists.clone(),
         })
     }
 
@@ -637,15 +643,16 @@ impl SolveRun {
                 });
 
                 let colloscope =
-                    convert::build_colloscope(&self.params, &base).ok_or_else(|| {
-                        // `build_colloscope` only answers `None` for a
-                        // malformed configuration, which is the engine's bug
-                        // and not the script's: said out loud rather than
-                        // shrugged into `colloscope=None`.
-                        SolveError::new_err(
-                            "the engine returned a solution that does not form a colloscope",
-                        )
-                    })?;
+                    convert::build_colloscope(&self.params, &base, &self.fixed_group_lists)
+                        .ok_or_else(|| {
+                            // `build_colloscope` only answers `None` for a
+                            // malformed configuration, which is the engine's bug
+                            // and not the script's: said out loud rather than
+                            // shrugged into `colloscope=None`.
+                            SolveError::new_err(
+                                "the engine returned a solution that does not form a colloscope",
+                            )
+                        })?;
 
                 let contents =
                     collomatique_ops::ColloscopeContents::automatic_from(&self.params, &colloscope);
