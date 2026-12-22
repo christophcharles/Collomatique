@@ -12,7 +12,13 @@ use super::super::colloscope_display::Rgb;
 #[derive(Debug, Clone)]
 pub enum GroupListEdit {
     Automatic(GroupListId, BTreeMap<StudentId, u32>),
-    Prefilled(GroupListId, GroupList, BTreeMap<StudentId, u32>),
+    // Transitional until Step 7: GroupListEdit is unified once GTK4 drops the
+    // prefilled/automatic distinction.
+    Prefilled(
+        GroupListId,
+        #[allow(dead_code)] GroupList,
+        BTreeMap<StudentId, u32>,
+    ),
 }
 
 /// Extract the current `StudentId -> group_index` placement map for any group list.

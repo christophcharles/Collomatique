@@ -129,29 +129,8 @@ doc.save(target)
 # The refusals this family keeps for the model. Each of them is a statement
 # about the document rather than about an argument's shape, so each arrives as
 # the family's own exception rather than from the argument convention.
-prefilled = next(group_list for group_list in group_lists if group_list.is_prefilled)
 inactive = next(week for week in weeks if not week.interrogations)
 for call, op, case, details in (
-    # A prefilled list holds its groups itself, so the colloscope has no row
-    # for it to write or erase.
-    (
-        lambda: colloscope.set_group_list(prefilled, {harry: 0}),
-        "UpdateColloscopeGroupList",
-        "PrefilledGroupListInColloscope",
-        (prefilled.id,),
-    ),
-    (
-        lambda: colloscope.erase_group_list(prefilled),
-        "EraseGroupList",
-        "PrefilledGroupListInColloscope",
-        (prefilled.id,),
-    ),
-    (
-        lambda: colloscope.erase_group_list(prefilled.id),
-        "EraseGroupList",
-        "PrefilledGroupListInColloscope",
-        (prefilled.id,),
-    ),
     (
         lambda: colloscope.set_group_list(automatic, {malefoy: 0}),
         "UpdateColloscopeGroupList",

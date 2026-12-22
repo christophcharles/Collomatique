@@ -318,7 +318,7 @@ impl ColloscopeModel {
             .map_err(|_| PyValueError::new_err(INCOMPATIBLE))?;
 
         // Transitional until Step 6: `doc.colloscope.to_data()` currently omits
-        // `legacy_prefilled` lists through `ColloscopeContents::automatic_from`,
+        // `legacy_prefilled` lists through `automatic_colloscope_contents`,
         // so `rebuilt` would otherwise look empty on those lists and cause
         // `check_group_lists` to emit spurious `StudentHasGroup` violations.
         for (&group_list_id, placements) in &self.fixed_group_lists {

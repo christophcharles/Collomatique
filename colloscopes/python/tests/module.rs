@@ -8860,7 +8860,9 @@ fn group_lists_are_added_rewritten_associated_and_removed() {
     let duplicate_label = label(GroupListsUpdateOp::DuplicatePreviousPeriod(cell_period));
     let remove_all_label = label(GroupListsUpdateOp::DeleteAllGroupLists);
     let clear_label = label(GroupListsUpdateOp::ClearPeriodAssociations(cell_period));
-    let clear_groups_label = label(GroupListsUpdateOp::ClearPrefilledGroupList(served));
+    let clear_groups_label = collomatique_ops::ColloscopeUpdateOp::EraseGroupList(served)
+        .get_desc()
+        .1;
 
     // The list the second stage reads: the served one, automatic and otherwise
     // untouched, so that it can hold a placement row at all.
@@ -12014,6 +12016,31 @@ fn the_colloscope_reads_back_cell_by_cell() {
     std::fs::remove_dir_all(&dir).expect("the temporary directory should be removable");
 }
 
+// Transitional until Step 6: Python's `ColloscopeData` only exposes automatic
+// group lists until Step 6 migrates the Python API to the unified model.
+fn automatic_colloscope_contents(
+    params: &collomatique_state_colloscopes::colloscope_params::Parameters,
+    colloscope: &collomatique_state_colloscopes::colloscopes::Colloscope,
+) -> collomatique_ops::ColloscopeContents {
+    collomatique_ops::ColloscopeContents {
+        interrogations: colloscope
+            .iter()
+            .map(|(coord, groups)| (coord, groups.clone()))
+            .collect(),
+        group_lists: colloscope
+            .group_lists_iter()
+            .filter(|(id, _)| {
+                !params
+                    .group_lists
+                    .group_list_map
+                    .get(id)
+                    .is_some_and(|gl| gl.is_prefilled())
+            })
+            .map(|(id, placements)| (id, placements.clone()))
+            .collect(),
+    }
+}
+
 /// The colloscope comes back detached, out and back
 ///
 /// The script walks `doc.colloscope.to_data()` and leaves the value and the
@@ -12045,7 +12072,7 @@ fn the_colloscope_comes_back_detached() {
     // contents the model holds, rows and all.
     assert_eq!(
         extracted::<ColloscopeData>(&globals, "tree"),
-        ColloscopeContents::automatic_from(params, colloscope)
+        automatic_colloscope_contents(params, colloscope)
     );
 
     // The readings the script took through the handles agree, position by
@@ -12317,7 +12344,7 @@ fn a_colloscope_lands_whole_through_install() {
     // holding.
     let data = reload(&source);
     let params = &data.get_inner_data().params;
-    let original = ColloscopeContents::automatic_from(params, &data.get_inner_data().colloscope);
+    let original = automatic_colloscope_contents(params, &data.get_inner_data().colloscope);
 
     assert!(
         original.interrogations.len() >= 2,
@@ -12394,7 +12421,7 @@ fn a_colloscope_lands_whole_through_install() {
     // the rewritten cell, the untouched ones, the moved placement — and not
     // the dropped cell, which no write removed.
     let written = reload(&target);
-    let after = ColloscopeContents::automatic_from(
+    let after = automatic_colloscope_contents(
         &written.get_inner_data().params,
         &written.get_inner_data().colloscope,
     );

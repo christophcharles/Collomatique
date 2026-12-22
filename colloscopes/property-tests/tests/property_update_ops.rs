@@ -1006,7 +1006,11 @@ fn gen_group_lists(
                 some_subject(rng, pools),
                 Some(ghost),
             ),
-            _ => GroupListsUpdateOp::ClearPrefilledGroupList(ghost),
+            _ => GroupListsUpdateOp::UpdateGroupList(
+                ghost,
+                GroupList::from_params(synth::group_list_parameters(rng, 2)),
+                None,
+            ),
         };
     }
 
@@ -1029,7 +1033,6 @@ fn gen_group_lists(
     } else {
         0
     };
-    let clear_prefilled_w = if n > 0 { 2 } else { 0 };
 
     match weighted(
         rng,
@@ -1042,7 +1045,6 @@ fn gen_group_lists(
             remove_all_w,
             clear_period_w,
             generate_w,
-            clear_prefilled_w,
         ],
     ) {
         0 => {
@@ -1132,7 +1134,7 @@ fn gen_group_lists(
         // excluded from the drawn period, so some of these ops are refused —
         // an `Err` outcome still exercises the atomicity assertion, exactly as
         // it does for the single assignment above.
-        7 => {
+        _ => {
             let entries = (0..rng.random_range(1..=2))
                 .map(|_| {
                     let group_count = rng.random_range(2..=5);
@@ -1172,7 +1174,6 @@ fn gen_group_lists(
                 .collect();
             GroupListsUpdateOp::AddGeneratedGroupLists(entries)
         }
-        _ => GroupListsUpdateOp::ClearPrefilledGroupList(pick(rng, &pools.group_list_ids)),
     }
 }
 
@@ -1326,7 +1327,7 @@ fn gen_install_colloscope(
     inner: &InnerData,
     pools: &Pools,
 ) -> ColloscopeContents {
-    let mut contents = ColloscopeContents::automatic_from(&inner.params, &inner.colloscope);
+    let mut contents = ColloscopeContents::from(&inner.colloscope);
     contents
         .group_lists
         .retain(|_group_list_id, _placements| rng.random_bool(0.7));

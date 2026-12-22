@@ -46,9 +46,9 @@ const BUILD_STRIDE: usize = 5;
 /// Synthesize a random [`SolveConfig`] against the given parameters.
 ///
 /// Mirrors the id-iteration patterns of [`SolveConfig::sanitize`]: periods come
-/// from `Periods::period_ids`, group lists from `group_list_map` with prefilled
-/// ones skipped (the same contract `sanitize` enforces). A random subset of
-/// each carries explicit data; the rest fall back to the build's own defaults.
+/// from `Periods::period_ids`, group lists from `group_list_map` (the same
+/// contract `sanitize` enforces). A random subset of each carries explicit data;
+/// the rest fall back to the build's own defaults.
 fn gen_solve_config(rng: &mut ChaCha8Rng, params: &Parameters) -> SolveConfig {
     let mut config = SolveConfig::default();
 

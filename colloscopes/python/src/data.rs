@@ -3313,7 +3313,10 @@ impl Value for DocumentData {
             "colloscope",
             ColloscopeData::to_py(
                 py,
-                &ColloscopeContents::automatic_from(&inner.params, &inner.colloscope),
+                &crate::collections::colloscope::automatic_colloscope_contents(
+                    &inner.params,
+                    &inner.colloscope,
+                ),
             )?,
         )?;
         kwargs.set_item(

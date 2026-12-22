@@ -1327,10 +1327,6 @@ impl Component for EditorPanel {
                     ColloscopeOutput::UpdateDisplayConfig(op) => {
                         EditorInput::UpdateOp(collomatique_ops::UpdateOp::DisplayConfig(op))
                     }
-                    ColloscopeOutput::UpdateGroupLists(op) => EditorInput::UpdateOpWithCategory(
-                        collomatique_ops::UpdateOp::GroupLists(op),
-                        collomatique_ops::OpCategory::Colloscope,
-                    ),
                     ColloscopeOutput::NewColloscope(id, colloscope) => {
                         EditorInput::InstallSolverColloscope(id, colloscope)
                     }
@@ -1908,10 +1904,7 @@ impl Component for EditorPanel {
             EditorInput::InstallSolverColloscope(id, colloscope) => {
                 let op = collomatique_ops::UpdateOp::Colloscope(
                     collomatique_ops::ColloscopeUpdateOp::InstallColloscope(
-                        collomatique_ops::ColloscopeContents::automatic_from(
-                            &self.data.get_data().get_inner_data().params,
-                            &colloscope,
-                        ),
+                        collomatique_ops::ColloscopeContents::from(&colloscope),
                     ),
                 );
                 let outcome = match op.dry_apply(&self.data) {

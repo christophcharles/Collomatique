@@ -48,7 +48,7 @@ use pyo3::exceptions::PyIndexError;
 use pyo3::prelude::*;
 use pyo3::types::{PyAny, PyFrozenSet, PyTuple};
 
-use collomatique_ops::{GroupListsUpdateOp, UpdateOp};
+use collomatique_ops::{ColloscopeUpdateOp, GroupListsUpdateOp, UpdateOp};
 use collomatique_state_colloscopes::GroupListId as RawGroupListId;
 use collomatique_state_colloscopes::PeriodId as RawPeriodId;
 use collomatique_state_colloscopes::SubjectId as RawSubjectId;
@@ -346,9 +346,10 @@ impl GroupLists {
     fn clear_groups(&self, py: Python<'_>, key: &Bound<'_, PyAny>) -> PyResult<OpResult> {
         let id = argument::<GroupList>(&self.doc, key)?;
 
+        // Transitional until Step 6: clear_groups is removed in Step 6.
         self.write(
             py,
-            UpdateOp::GroupLists(GroupListsUpdateOp::ClearPrefilledGroupList(id)),
+            UpdateOp::Colloscope(ColloscopeUpdateOp::EraseGroupList(id)),
         )
     }
 

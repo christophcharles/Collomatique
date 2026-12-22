@@ -69,6 +69,32 @@ use crate::handles::{Handle, argument, shown};
 use crate::ids::{IdClass, StudentId};
 use crate::results::OpResult;
 
+/// Extracts colloscope contents excluding `legacy_prefilled` group lists.
+// Transitional until Step 6: Python's `ColloscopeData` only exposes automatic
+// group lists until the Python API is migrated to the unified model in Step 6.
+pub(crate) fn automatic_colloscope_contents(
+    params: &collomatique_state_colloscopes::colloscope_params::Parameters,
+    colloscope: &collomatique_state_colloscopes::colloscopes::Colloscope,
+) -> ColloscopeContents {
+    ColloscopeContents {
+        interrogations: colloscope
+            .iter()
+            .map(|(coord, groups)| (coord, groups.clone()))
+            .collect(),
+        group_lists: colloscope
+            .group_lists_iter()
+            .filter(|(id, _)| {
+                !params
+                    .group_lists
+                    .group_list_map
+                    .get(id)
+                    .is_some_and(|gl| gl.is_prefilled())
+            })
+            .map(|(id, placements)| (id, placements.clone()))
+            .collect(),
+    }
+}
+
 /// The colloscope of one document
 ///
 /// Frozen and holding nothing but the document: it is a view, so two of them
@@ -230,7 +256,7 @@ impl Colloscope {
         // building the value calls into python, and doing that under the
         // document's borrow is how a nested borrow becomes a `PanicException`.
         let contents = self.with_data(py, |data| {
-            ColloscopeContents::automatic_from(&data.params, &data.colloscope)
+            automatic_colloscope_contents(&data.params, &data.colloscope)
         });
 
         ColloscopeData::to_py(py, &contents)
@@ -396,7 +422,27 @@ impl Colloscope {
         // Extracted before the borrow below and never inside it: reading the
         // value calls into python, and doing that under the document's borrow
         // is how a nested borrow becomes a `PanicException`.
-        let contents = ColloscopeData::from_py(&self.doc, colloscope)?;
+        let mut contents = ColloscopeData::from_py(&self.doc, colloscope)?;
+
+        // Transitional until Step 6: Python's `ColloscopeData` omits
+        // `legacy_prefilled` rows, so merge existing ones back before calling
+        // `InstallColloscope`.
+        self.with_data(py, |data| {
+            for (gl_id, placements) in data.colloscope.group_lists_iter() {
+                if data
+                    .params
+                    .group_lists
+                    .group_list_map
+                    .get(&gl_id)
+                    .is_some_and(|gl| gl.is_prefilled())
+                {
+                    contents
+                        .group_lists
+                        .entry(gl_id)
+                        .or_insert_with(|| placements.clone());
+                }
+            }
+        });
 
         self.write(
             py,

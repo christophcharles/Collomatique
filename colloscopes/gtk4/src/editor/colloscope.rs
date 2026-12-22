@@ -4,9 +4,7 @@ use relm4::{
 };
 use relm4::{adw, gtk};
 
-use collomatique_ops::{
-    ColloscopeUpdateOp, DisplayConfigUpdateOp, GeneralPlanningUpdateOp, GroupListsUpdateOp,
-};
+use collomatique_ops::{ColloscopeUpdateOp, DisplayConfigUpdateOp, GeneralPlanningUpdateOp};
 
 use crate::editor::build_model::{config_dialog, loading_dialog};
 use crate::editor::run_solver;
@@ -159,7 +157,6 @@ pub enum ColloscopeOutput {
     UpdateOp(ColloscopeUpdateOp),
     UpdateGeneralPlanning(GeneralPlanningUpdateOp),
     UpdateDisplayConfig(DisplayConfigUpdateOp),
-    UpdateGroupLists(GroupListsUpdateOp),
     NewColloscope(
         SolveId,
         collomatique_state_colloscopes::colloscopes::Colloscope,
@@ -427,13 +424,12 @@ impl Colloscope {
     /// canonical sparse form, so plain equality is the precise criterion.
     fn push_import_redundancy(
         instance: &SolveInstance,
-        params: &collomatique_state_colloscopes::colloscope_params::Parameters,
         colloscope: &collomatique_state_colloscopes::colloscopes::Colloscope,
     ) {
-        let redundant = instance.incumbent.as_ref().is_some_and(|incumbent| {
-            collomatique_ops::ColloscopeContents::automatic_from(params, incumbent)
-                == collomatique_ops::ColloscopeContents::automatic_from(params, colloscope)
-        });
+        let redundant = instance
+            .incumbent
+            .as_ref()
+            .is_some_and(|incumbent| incumbent == colloscope);
         instance
             .dialog
             .sender()
@@ -912,7 +908,7 @@ impl Component for Colloscope {
                     // flag is already `false` — `Run` reset it, or the last push said so.)
                     for instance in self.solves.values() {
                         if instance.incumbent.is_some() {
-                            Self::push_import_redundancy(instance, &self.params, &self.colloscope);
+                            Self::push_import_redundancy(instance, &self.colloscope);
                         }
                     }
 
@@ -979,54 +975,25 @@ impl Component for Colloscope {
                     .send(colloscope_display::DisplayInput::SetFrozen(frozen))
                     .unwrap();
             }
-            ColloscopeInput::UpdateGroupList(edit) => match edit {
-                group_lists_window::GroupListEdit::Automatic(
-                    group_list_id,
-                    groups_for_students,
-                ) => {
-                    sender
-                        .output(ColloscopeOutput::UpdateOp(
-                            ColloscopeUpdateOp::UpdateColloscopeGroupList(
-                                group_list_id,
-                                groups_for_students,
-                            ),
-                        ))
-                        .unwrap();
-                }
-                group_lists_window::GroupListEdit::Prefilled(
-                    group_list_id,
-                    group_list,
-                    placements,
-                ) => {
-                    sender
-                        .output(ColloscopeOutput::UpdateGroupLists(
-                            GroupListsUpdateOp::UpdateGroupList(
-                                group_list_id,
-                                group_list,
-                                Some(placements),
-                            ),
-                        ))
-                        .unwrap();
-                }
-            },
-            ColloscopeInput::ClearGroupList(group_list_id) => {
-                let Some(group_list) = self.params.group_lists.group_list_map.get(&group_list_id)
-                else {
-                    return;
+            ColloscopeInput::UpdateGroupList(edit) => {
+                let (group_list_id, placements) = match edit {
+                    group_lists_window::GroupListEdit::Automatic(id, placements)
+                    | group_lists_window::GroupListEdit::Prefilled(id, _, placements) => {
+                        (id, placements)
+                    }
                 };
-                if group_list.is_prefilled() {
-                    sender
-                        .output(ColloscopeOutput::UpdateGroupLists(
-                            GroupListsUpdateOp::ClearPrefilledGroupList(group_list_id),
-                        ))
-                        .unwrap();
-                } else {
-                    sender
-                        .output(ColloscopeOutput::UpdateOp(
-                            ColloscopeUpdateOp::EraseGroupList(group_list_id),
-                        ))
-                        .unwrap();
-                }
+                sender
+                    .output(ColloscopeOutput::UpdateOp(
+                        ColloscopeUpdateOp::UpdateColloscopeGroupList(group_list_id, placements),
+                    ))
+                    .unwrap();
+            }
+            ColloscopeInput::ClearGroupList(group_list_id) => {
+                sender
+                    .output(ColloscopeOutput::UpdateOp(
+                        ColloscopeUpdateOp::EraseGroupList(group_list_id),
+                    ))
+                    .unwrap();
             }
             ColloscopeInput::UpdateInterrogation(slot_id, week_id, assigned_groups) => {
                 sender
@@ -1189,7 +1156,7 @@ impl Component for Colloscope {
                     &instance.fixed_group_lists,
                     config_data,
                 );
-                Self::push_import_redundancy(instance, &self.params, &self.colloscope);
+                Self::push_import_redundancy(instance, &self.colloscope);
             }
             ColloscopeInput::SolverInstallOutcome(id, outcome) => {
                 // The window may have closed while the editor's answer was in flight (an

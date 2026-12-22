@@ -342,20 +342,6 @@ assert cleared_by_id.warnings == []
 assert prefilled.groups == (frozenset(), frozenset(), frozenset())
 assert doc.undo_name == clear_groups_label
 
-# Calling clear_groups on an automatic list refuses with GroupListsError.
-for automatic_arg in (served, served.id):
-    try:
-        group_lists.clear_groups(automatic_arg)
-    except collomatique.GroupListsError as error:
-        assert isinstance(error, collomatique.UpdateError)
-        assert isinstance(error, collomatique.Error)
-        assert str(error)
-        assert error.op == "ClearPrefilledGroupList"
-        assert error.case == "AutomaticGroupList"
-        assert error.details == (served.id,)
-    else:
-        raise AssertionError("an automatic group list has no prefilled groups to clear")
-
 assert dict(doc.colloscope.group_list(served)) == {placed_low: 0, placed_high: 2}
 
 # Undo the prefilled clear block back to the state before `remove_all`.
