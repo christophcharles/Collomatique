@@ -37,7 +37,6 @@ added = group_lists.add(
         "Maisons",
         students_per_group=(1, 4),
         group_names=["Gryffondor", None, "Serpentard"],
-        filling=collomatique.PrefilledGroups(({harry}, {ron}, frozenset())),
     )
 )
 assert isinstance(added, collomatique.AddResult)
@@ -61,9 +60,8 @@ assert created.name == "Maisons"
 assert created.students_per_group == (1, 4)
 assert created.group_count == 3
 assert created.group_names == ("Gryffondor", None, "Serpentard")
-assert created.is_prefilled is True
-assert created.groups == (frozenset({harry}), frozenset({ron}), frozenset())
-assert created.excluded_students is None
+assert created.concerned_students == frozenset()
+assert doc.colloscope.group_list(created) is None
 assert created.group_name(0) == "Gryffondor"
 assert created.group_name(1) == "Groupe 2"
 
@@ -75,15 +73,14 @@ assert added.created == created
 assert repr(added).startswith("AddResult(created=<GroupList #")
 assert "warnings=[]" in repr(added)
 
-# Rewriting replaces the whole list at once — the parameters *and* the filling,
-# because the model seals the two together — and the id stays, so the handle a
+# Rewriting replaces the list's structural parameters while keeping its id and
+# existing placements (except any out-of-range group indices), so the handle a
 # script is holding reads the new state.
 result = group_lists.update(
     created,
     collomatique.GroupListData(
         "Maisons de Poudlard",
         group_names=[None, None],
-        filling=collomatique.AutomaticGroups(excluded_students={ron}),
     ),
 )
 assert isinstance(result, collomatique.OpResult)
@@ -92,34 +89,26 @@ assert not isinstance(result, collomatique.AddResult)
 # `None`: different answers are different types.
 assert not hasattr(result, "created")
 # Nothing points at this list yet — no subject uses it and the colloscope holds
-# nothing for it — so a filling that changes shape breaks nothing.
+# nothing for it — so changing the group count breaks nothing.
 assert result.warnings == []
 
 assert created.name == "Maisons de Poudlard"
 assert created.students_per_group == (2, 3)
 assert created.group_count == 2
-assert created.is_prefilled is False
-# The `None`-for-inapplicable rule reads the other way round now: the groups
-# are the solver's business, and the exclusions are the question that applies.
-assert created.groups is None
-assert created.excluded_students == frozenset({ron})
+assert created.group_names == (None, None)
 
 # The list is named by an id or by a handle, interchangeably — this is the
-# write half of the argument convention — and so are the students a value
-# names.
+# write half of the argument convention.
 group_lists.update(
     created.id,
     collomatique.GroupListData(
         "Maisons",
         group_names=[None, None, None],
-        filling=collomatique.PrefilledGroups(({harry.id}, {ron.id}, frozenset())),
     ),
 )
 assert created.name == "Maisons"
 assert created.group_count == 3
-assert created.is_prefilled is True
-assert created.groups == (frozenset({harry}), frozenset({ron}), frozenset())
-assert created.excluded_students is None
+assert created.group_names == (None, None, None)
 
 # The table beside the lists: one row of `(period, subject) → group list`, and
 # the write half of `association_for`. The document holds no colle at this
@@ -210,13 +199,12 @@ for call, op, case, details in (
 assert len(group_lists) == before + 1
 assert list(group_lists.associations()) == rows_before
 
-# A list nobody associates still owns its placement row in `colloscope.group_lists`,
-# so removing a populated prefilled list clears that row via the cascade.
+# A list nobody associates and with no placements removes cleanly with no
+# cascade warnings.
 gone = group_lists.remove(created)
 assert isinstance(gone, collomatique.OpResult)
 assert not hasattr(gone, "created")
-assert [w.kind for w in gone.warnings] == ["ClearColloscopeGroupListRow"]
-assert gone.warnings[0].details == {"group_list": created.id}
+assert gone.warnings == []
 assert created not in group_lists
 assert len(group_lists) == before
 
@@ -235,8 +223,6 @@ bare = collomatique.GroupListData("Maisons", group_names=[None])
 # wrong.
 for call in (
     lambda: group_lists.remove(created),
-    lambda: group_lists.clear_groups(created),
-    lambda: group_lists.clear_groups(created.id),
     lambda: group_lists.update(created, bare),
     lambda: group_lists.update(created.id, bare),
     lambda: group_lists.set_association(served_period, served_subject, created),
@@ -252,8 +238,6 @@ for call in (
 # `TypeError`: it is not a stale anything.
 for call in (
     lambda: group_lists.remove(3),
-    lambda: group_lists.clear_groups(3),
-    lambda: group_lists.clear_groups("Maisons"),
     lambda: group_lists.set_association(3, served_subject, None),
     lambda: group_lists.set_association(served_period, "Divination", None),
     lambda: group_lists.duplicate_previous_period("la deuxième"),
@@ -265,16 +249,14 @@ for call in (
     else:
         raise AssertionError("a key that is not a reference must not resolve")
 
-# `other` is this same file loaded twice, so its lists, periods, subjects and
-# students carry the very ids this document uses — and still name nothing here.
+# `other` is this same file loaded twice, so its lists and periods carry the
+# very ids this document uses — and still name nothing here.
 other = collomatique.load(source)
 foreign_list = list(other.group_lists)[0]
 foreign_period = list(other.periods)[0]
-foreign_student = list(other.students)[0]
 
 for call in (
     lambda: group_lists.remove(foreign_list),
-    lambda: group_lists.clear_groups(foreign_list),
     lambda: group_lists.duplicate_previous_period(foreign_period),
     lambda: group_lists.set_association(served_period, served_subject, foreign_list),
 ):
@@ -285,38 +267,8 @@ for call in (
     else:
         raise AssertionError("a reference of another document must not resolve")
 
-# A value is refused before any op is built, and nothing is written: a filling
-# naming another document's student …
-try:
-    group_lists.add(
-        collomatique.GroupListData(
-            "Maisons",
-            group_names=[None],
-            filling=collomatique.PrefilledGroups(({foreign_student},)),
-        )
-    )
-except collomatique.StaleHandleError:
-    pass
-else:
-    raise AssertionError("a student of another document names nobody here")
-
-# … one whose prefilled groups do not match the names it gives them, which is
-# the model's own invariant, checked by its own constructor …
-try:
-    group_lists.add(
-        collomatique.GroupListData(
-            "Maisons",
-            group_names=[None, None],
-            filling=collomatique.PrefilledGroups(({harry},)),
-        )
-    )
-except ValueError as error:
-    assert not isinstance(error, collomatique.Error)
-    assert str(error)
-else:
-    raise AssertionError("a prefilled filling names every group or none")
-
-# … and one whose field was never of the right shape.
+# A value is refused before any op is built, and nothing is written: a field
+# that was never of the right shape.
 try:
     group_lists.add(collomatique.GroupListData("Maisons", group_names=[""]))
 except ValueError:
@@ -363,11 +315,11 @@ assert group_lists.association_for(served_period, served_subject) == served
 assert doc.undo_name == update_label
 doc.undo()
 assert created.name == "Maisons de Poudlard"
-assert created.excluded_students == frozenset({ron})
+assert created.group_count == 2
 
 doc.undo()
 assert created.name == "Maisons"
-assert created.groups == (frozenset({harry}), frozenset({ron}), frozenset())
+assert created.group_names == ("Gryffondor", None, "Serpentard")
 
 assert doc.undo_name == add_label
 doc.undo()

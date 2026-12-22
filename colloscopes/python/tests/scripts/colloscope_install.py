@@ -1,12 +1,11 @@
 import collomatique
 
-# `source` is the two-filling fixture of the read surface's commit: a document
-# written by the test, with cells on several (slot, week) pairs and placements
-# for one automatic group list — the two shapes the example file never shows,
-# since it was never resolved. `target` is where the script leaves the
-# document for rust to read back, and `install_label` is the french name `ops`
-# gives the operation this script runs — handed in from rust so that the undo
-# assertion pins the operation's own label and not merely some string.
+# `source` is the synthetic colloscope fixture: a document written by the test,
+# with cells on several (slot, week) pairs and placements for one group list.
+# `target` is where the script leaves the document for rust to read back, and
+# `install_label` is the french name `ops` gives the operation this script runs
+# — handed in from rust so that the undo assertion pins the operation's own
+# label and not merely some string.
 doc = collomatique.load(source)
 colloscope = doc.colloscope
 group_lists = doc.group_lists

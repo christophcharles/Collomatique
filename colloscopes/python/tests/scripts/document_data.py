@@ -288,16 +288,3 @@ with_a_doubled_override = collomatique.DocumentData(
         (first_period.id, student.id, incompat.id): collomatique.IncompatLevel.HARD,
     }
 )
-prefilled_list = next(gl for gl in doc.group_lists if gl.is_prefilled)
-with_prefilled_in_colloscope = collomatique.DocumentData(
-    group_lists={
-        prefilled_list: collomatique.GroupListData(
-            "Maisons",
-            group_names=[None, None],
-            filling=collomatique.PrefilledGroups(({student}, frozenset())),
-        )
-    },
-    colloscope=collomatique.ColloscopeData(
-        group_lists={prefilled_list: {student: 0}}
-    ),
-)

@@ -636,6 +636,7 @@ single_site! {
     WeekPatternExcludedWeek, one week_pattern: WeekPattern;
 }
 
+// Transitional until Step 8: removed when legacy_excluded_students is dropped from state-colloscopes.
 single_site! {
     /// A student an automatic list's exclusion set names
     GroupListExcludedStudent, one group_list: GroupList;

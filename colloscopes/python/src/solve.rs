@@ -654,10 +654,7 @@ impl SolveRun {
                             )
                         })?;
 
-                let contents = crate::collections::colloscope::automatic_colloscope_contents(
-                    &self.params,
-                    &colloscope,
-                );
+                let contents = collomatique_ops::ColloscopeContents::from(&colloscope);
                 Some(crate::data::ColloscopeData::to_py(py, &contents)?.unbind())
             }
         };

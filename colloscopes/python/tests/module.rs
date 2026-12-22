@@ -2538,8 +2538,6 @@ fn the_export_configuration_is_rewritten_section_by_section() {
         )),
         label(ExportConfigUpdateOp::UpdateColloscopeEnabled(true)),
         label(ExportConfigUpdateOp::UpdateAllGroupsEnabled(true)),
-        label(ExportConfigUpdateOp::UpdateAutomaticGroupsEnabled(false)),
-        label(ExportConfigUpdateOp::UpdatePrefilledGroupsEnabled(false)),
         label(ExportConfigUpdateOp::UpdatePerGroupListEnabled(true)),
         label(ExportConfigUpdateOp::UpdateColloscopeConfig(
             ColloscopeConfig::default(),
@@ -2547,24 +2545,18 @@ fn the_export_configuration_is_rewritten_section_by_section() {
         label(ExportConfigUpdateOp::UpdateAllGroupsConfig(
             PerStudentGroupsConfig::default_all_groups(),
         )),
-        label(ExportConfigUpdateOp::UpdateAutomaticGroupsConfig(
-            PerStudentGroupsConfig::default_automatic_groups(),
-        )),
-        label(ExportConfigUpdateOp::UpdatePrefilledGroupsConfig(
-            PerStudentGroupsConfig::default_prefilled_groups(),
-        )),
         label(ExportConfigUpdateOp::UpdatePerGroupListConfig(
             PerGroupListConfig::default(),
         )),
     ];
 
-    // The eleven operations are eleven undo slots, so the labels must tell them
+    // The seven operations are seven undo slots, so the labels must tell them
     // apart: a script undoing its way back through them would not notice two
     // of them sharing a sentence.
     assert_eq!(
         labels.iter().collect::<BTreeSet<_>>().len(),
         labels.len(),
-        "the eleven operations name themselves apart"
+        "the seven operations name themselves apart"
     );
 
     run(include_str!("scripts/export_config_write.py"), |globals| {
@@ -2574,7 +2566,7 @@ fn the_export_configuration_is_rewritten_section_by_section() {
         Ok(())
     });
 
-    // What the script's eleven writes asked for, written out here so that the
+    // What the script's seven writes asked for, written out here so that the
     // comparison is with a configuration a reader of this test can see whole.
     let expected = ExportConfig {
         global: GlobalConfig {
@@ -2583,8 +2575,6 @@ fn the_export_configuration_is_rewritten_section_by_section() {
         },
         colloscope_enabled: true,
         all_groups_enabled: true,
-        automatic_groups_enabled: false,
-        prefilled_groups_enabled: false,
         per_group_list_enabled: true,
         colloscope_config: ColloscopeConfig {
             sheet_name: "Colles".into(),
@@ -2605,46 +2595,28 @@ fn the_export_configuration_is_rewritten_section_by_section() {
             show_emails: true,
             show_tel: false,
         },
-        automatic_groups_config: PerStudentGroupsConfig::default_automatic_groups(),
-        // The one the script wrote with the *all-groups* default: the setter is
-        // the address, and the name a value carries is a field like any other.
-        prefilled_groups_config: PerStudentGroupsConfig::default_all_groups(),
         per_group_list_config: PerGroupListConfig {
             orientation: PageOrientation::Portrait,
             show_emails: true,
             show_tel: true,
             center_vertically: false,
         },
+        // Transitional until Step 8
+        ..ExportConfig::default()
     };
 
-    // Every field of it is away from what the document opened with, so no write
-    // of the eleven could have been a no-op that passed for one.
+    // Every exposed field of it is away from what the document opened with, so
+    // no write of the seven could have been a no-op that passed for one.
     let opened = reload(&source).get_inner_data().export_config.clone();
     assert_ne!(expected.global, opened.global);
     assert_ne!(expected.colloscope_enabled, opened.colloscope_enabled);
     assert_ne!(expected.all_groups_enabled, opened.all_groups_enabled);
-    assert_ne!(
-        expected.automatic_groups_enabled,
-        opened.automatic_groups_enabled
-    );
-    assert_ne!(
-        expected.prefilled_groups_enabled,
-        opened.prefilled_groups_enabled
-    );
     assert_ne!(
         expected.per_group_list_enabled,
         opened.per_group_list_enabled
     );
     assert_ne!(expected.colloscope_config, opened.colloscope_config);
     assert_ne!(expected.all_groups_config, opened.all_groups_config);
-    assert_ne!(
-        expected.automatic_groups_config,
-        opened.automatic_groups_config
-    );
-    assert_ne!(
-        expected.prefilled_groups_config,
-        opened.prefilled_groups_config
-    );
     assert_ne!(expected.per_group_list_config, opened.per_group_list_config);
 
     let written = reload(&target);
@@ -7451,25 +7423,17 @@ fn group_lists_document(path: &Path) {
             .expect("the fixture's group names are not empty")
     };
 
-    let automatic = GroupList {
-        params: GroupListParameters {
-            name: "Automatique".to_owned(),
-            students_per_group: nonzero_range((1, 2)),
-            group_names: vec![None, None, None, None],
-        },
-        legacy_prefilled: false,
-        legacy_excluded_students: BTreeSet::from([student(33)]),
-    };
+    let automatic = GroupList::from_params(GroupListParameters {
+        name: "Automatique".to_owned(),
+        students_per_group: nonzero_range((1, 2)),
+        group_names: vec![None, None, None, None],
+    });
 
-    let prefilled = GroupList {
-        params: GroupListParameters {
-            name: "Maisons".to_owned(),
-            students_per_group: nonzero_range((2, 3)),
-            group_names: vec![Some(named("Aurore")), None, Some(named("Serdaigle"))],
-        },
-        legacy_prefilled: true,
-        legacy_excluded_students: BTreeSet::new(),
-    };
+    let prefilled = GroupList::from_params(GroupListParameters {
+        name: "Maisons".to_owned(),
+        students_per_group: nonzero_range((2, 3)),
+        group_names: vec![Some(named("Aurore")), None, Some(named("Serdaigle"))],
+    });
 
     let mut inner_data = InnerData::default();
     inner_data.params.periods =
@@ -7650,25 +7614,17 @@ fn generation_document(path: &Path) {
     // that pair a spec of its own.
     let without_luna = BTreeSet::from([student(31), student(32), student(33), student(34)]);
 
-    let prefilled = GroupList {
-        params: GroupListParameters {
-            name: "Maisons".to_owned(),
-            students_per_group: nonzero_range((2, 3)),
-            group_names: vec![None, None],
-        },
-        legacy_prefilled: true,
-        legacy_excluded_students: BTreeSet::new(),
-    };
+    let prefilled = GroupList::from_params(GroupListParameters {
+        name: "Maisons".to_owned(),
+        students_per_group: nonzero_range((2, 3)),
+        group_names: vec![None, None],
+    });
 
-    let automatic = GroupList {
-        params: GroupListParameters {
-            name: "Automatique".to_owned(),
-            students_per_group: nonzero_range((2, 3)),
-            group_names: vec![None, None],
-        },
-        legacy_prefilled: false,
-        legacy_excluded_students: BTreeSet::new(),
-    };
+    let automatic = GroupList::from_params(GroupListParameters {
+        name: "Automatique".to_owned(),
+        students_per_group: nonzero_range((2, 3)),
+        group_names: vec![None, None],
+    });
 
     let mut inner_data = InnerData::default();
     inner_data.params.periods =
@@ -8028,11 +7984,6 @@ fn the_group_lists_read_back_list_by_list() {
     // associations.
     let lists: Vec<_> = params.group_lists.group_list_map.iter().collect();
     assert!(lists.len() > 1);
-    assert!(
-        lists
-            .iter()
-            .all(|(_id, group_list)| group_list.is_prefilled())
-    );
     assert!(lists.iter().all(|(_id, group_list)| {
         group_list
             .params()
@@ -8091,10 +8042,27 @@ fn the_group_lists_read_back_list_by_list() {
             .collect::<Vec<_>>()
     );
     assert_eq!(
-        global::<Vec<bool>>(&globals, "gl_is_prefilled"),
+        global::<Vec<Vec<String>>>(&globals, "gl_concerned_students"),
         lists
             .iter()
-            .map(|(_id, group_list)| group_list.is_prefilled())
+            .map(|(id, _group_list)| {
+                let mut names: Vec<_> = params
+                    .concerned_students_for_group_list(*id)
+                    .iter()
+                    .map(|student| {
+                        params
+                            .students
+                            .student_map
+                            .get(student)
+                            .expect("a concerned student is a live student")
+                            .desc
+                            .surname
+                            .clone()
+                    })
+                    .collect();
+                names.sort();
+                names
+            })
             .collect::<Vec<_>>()
     );
     assert_eq!(
@@ -8102,9 +8070,6 @@ fn the_group_lists_read_back_list_by_list() {
         lists
             .iter()
             .map(|(id, group_list)| {
-                if !group_list.is_prefilled() {
-                    return Vec::new();
-                }
                 let mut groups = vec![Vec::new(); group_list.params().group_names.len()];
                 if let Some(placements) = data.get_inner_data().colloscope.group_list(*id) {
                     for (student, &group_idx) in placements {
@@ -8113,7 +8078,7 @@ fn the_group_lists_read_back_list_by_list() {
                                 .students
                                 .student_map
                                 .get(student)
-                                .expect("a prefilled group names a live student")
+                                .expect("a placed group names a live student")
                                 .desc
                                 .surname
                                 .clone(),
@@ -8192,15 +8157,14 @@ fn the_group_lists_read_back_list_by_list() {
     std::fs::remove_dir_all(&dir).expect("the temporary directory should be removable");
 }
 
-/// The two filling shapes read side by side
+/// Placed and unplaced group lists read side by side
 ///
 /// The script reads [group_lists_document]'s two lists and leaves what it saw;
-/// rust compares it with the same document read straight from the model. What
-/// is pinned is the `None`-for-inapplicable rule — an automatic list answers
-/// `.groups = None` and a real exclusion set, a prefilled one the groups and
-/// `.excluded_students = None` — and the named half of `group_name`, which the
-/// example's all-unnamed lists cannot show. The associations reach both
-/// shapes, because the hop is not prefilled-only.
+/// rust compares it with the same document read straight from the model: one
+/// list with no placements in `doc.colloscope` and unnamed groups, one list
+/// with placements in `doc.colloscope` and named groups (pinning the named
+/// half of `group_name`, which the example's all-unnamed lists cannot show),
+/// and associations reaching both lists.
 #[test]
 fn the_two_filling_shapes_read_side_by_side() {
     let dir = workspace("group-lists-filling");
@@ -8217,48 +8181,26 @@ fn the_two_filling_shapes_read_side_by_side() {
 
     let lists: Vec<_> = params.group_lists.group_list_map.iter().collect();
     assert_eq!(lists.len(), 2);
-    let (automatic_id, automatic) = lists
+    let (unplaced_id, unplaced) = lists
         .iter()
-        .find(|(_id, group_list)| !group_list.is_prefilled())
-        .expect("the fixture holds an automatic list");
-    let (prefilled_id, prefilled) = lists
+        .find(|(_id, group_list)| group_list.params().name == "Automatique")
+        .expect("the fixture holds the unplaced list");
+    let (placed_id, placed) = lists
         .iter()
-        .find(|(_id, group_list)| group_list.is_prefilled())
-        .expect("the fixture holds a prefilled list");
+        .find(|(_id, group_list)| group_list.params().name == "Maisons")
+        .expect("the fixture holds the placed list");
 
-    // The automatic list's exclusions, read from the model the way the script
-    // reads them from python: the set, sorted by surname.
-    let excluded = automatic.excluded_students().clone();
-    let mut expected_excluded: Vec<_> = excluded
-        .iter()
-        .map(|student| {
-            params
-                .students
-                .student_map
-                .get(student)
-                .expect("an excluded student is a live one")
-                .desc
-                .surname
-                .clone()
-        })
-        .collect();
-    expected_excluded.sort();
-    assert_eq!(
-        global::<Vec<String>>(&globals, "excluded_surnames"),
-        expected_excluded
-    );
-
-    // The prefilled groups, one frozenset per group, in group order.
+    // The placed groups, one bucket per group, in group order.
     let mut expected_members: Vec<Vec<String>> =
-        vec![Vec::new(); prefilled.params().group_names.len()];
-    if let Some(placements) = data.get_inner_data().colloscope.group_list(*prefilled_id) {
+        vec![Vec::new(); placed.params().group_names.len()];
+    if let Some(placements) = data.get_inner_data().colloscope.group_list(*placed_id) {
         for (student, &group_idx) in placements {
             expected_members[group_idx as usize].push(
                 params
                     .students
                     .student_map
                     .get(student)
-                    .expect("a prefilled group names a live student")
+                    .expect("a placed group names a live student")
                     .desc
                     .surname
                     .clone(),
@@ -8269,7 +8211,7 @@ fn the_two_filling_shapes_read_side_by_side() {
         names.sort();
     }
     assert_eq!(
-        global::<Vec<Vec<String>>>(&globals, "prefilled_members"),
+        global::<Vec<Vec<String>>>(&globals, "placed_members"),
         expected_members
     );
 
@@ -8277,7 +8219,7 @@ fn the_two_filling_shapes_read_side_by_side() {
     // where there is none — the exact strings, in group order.
     assert_eq!(
         global::<Vec<String>>(&globals, "shown_names"),
-        prefilled
+        placed
             .params()
             .group_names
             .iter()
@@ -8291,46 +8233,44 @@ fn the_two_filling_shapes_read_side_by_side() {
 
     // The two lists' own fields.
     assert_eq!(
-        global::<String>(&globals, "automatic_name"),
-        automatic.params().name.clone()
+        global::<String>(&globals, "unplaced_name"),
+        unplaced.params().name.clone()
     );
     assert_eq!(
-        global::<String>(&globals, "prefilled_name"),
-        prefilled.params().name.clone()
+        global::<String>(&globals, "placed_name"),
+        placed.params().name.clone()
     );
     let bounds = |range: &collomatique_state_colloscopes::NonEmptyRangeInclusive<NonZeroU32>| {
         (range.start().get(), range.end().get())
     };
     assert_eq!(
-        global::<(u32, u32)>(&globals, "automatic_students_per_group"),
-        bounds(&automatic.params().students_per_group)
+        global::<(u32, u32)>(&globals, "unplaced_students_per_group"),
+        bounds(&unplaced.params().students_per_group)
     );
     assert_eq!(
-        global::<(u32, u32)>(&globals, "prefilled_students_per_group"),
-        bounds(&prefilled.params().students_per_group)
+        global::<(u32, u32)>(&globals, "placed_students_per_group"),
+        bounds(&placed.params().students_per_group)
     );
     assert_eq!(
-        global::<usize>(&globals, "automatic_group_count"),
-        automatic.params().group_names.len()
+        global::<usize>(&globals, "unplaced_group_count"),
+        unplaced.params().group_names.len()
     );
     assert_eq!(
-        global::<usize>(&globals, "prefilled_group_count"),
-        prefilled.params().group_names.len()
+        global::<usize>(&globals, "placed_group_count"),
+        placed.params().group_names.len()
     );
 
-    // Three associations on four possible pairs, both shapes served — the
-    // count is the fixture's own, and it is what the script's
-    // both-kinds-are-served assertions stand on.
+    // Three associations on four possible pairs, both lists served.
     let rows: Vec<_> = params.group_lists.subjects_associations.iter().collect();
     assert_eq!(rows.len(), 3);
     assert_eq!(global::<usize>(&globals, "row_count"), rows.len());
     assert!(
         rows.iter()
-            .any(|((_period, _subject), group_list)| **group_list == *automatic_id)
+            .any(|((_period, _subject), group_list)| **group_list == *unplaced_id)
     );
     assert!(
         rows.iter()
-            .any(|((_period, _subject), group_list)| **group_list != *automatic_id)
+            .any(|((_period, _subject), group_list)| **group_list != *unplaced_id)
     );
 
     std::fs::remove_dir_all(&dir).expect("the temporary directory should be removable");
@@ -8345,7 +8285,6 @@ fn the_two_filling_shapes_read_side_by_side() {
 /// all unnamed) cannot show.
 #[test]
 fn the_group_lists_come_back_detached() {
-    use collomatique_python::data::GroupListWithPlacements;
     use collomatique_state_colloscopes::group_lists::{GroupList, GroupListParameters};
 
     let dir = workspace("group-list-data");
@@ -8361,8 +8300,6 @@ fn the_group_lists_come_back_detached() {
     let inner = data.get_inner_data();
     let params = &inner.params;
 
-    // The fixture is only worth reading if it has something to say: one list
-    // of each filling shape, both named.
     let lists: Vec<_> = params
         .group_lists
         .group_list_map
@@ -8370,27 +8307,11 @@ fn the_group_lists_come_back_detached() {
         .map(|(id, gl)| (id, gl.clone()))
         .collect();
     assert_eq!(lists.len(), 2);
-    assert!(lists.iter().any(|(_id, gl)| gl.is_prefilled()));
-    assert!(lists.iter().any(|(_id, gl)| !gl.is_prefilled()));
 
     // Out and back, whole.
     assert_eq!(
         extracted_all::<GroupListData>(&globals, "gl_values"),
-        lists
-            .iter()
-            .map(|(id, gl)| GroupListWithPlacements {
-                group_list: gl.clone(),
-                placements: if gl.is_prefilled() {
-                    inner
-                        .colloscope
-                        .group_list(*id)
-                        .cloned()
-                        .unwrap_or_default()
-                } else {
-                    BTreeMap::new()
-                },
-            })
-            .collect::<Vec<_>>()
+        lists.iter().map(|(_id, gl)| gl.clone()).collect::<Vec<_>>()
     );
 
     // And the same fields as python saw them.
@@ -8424,120 +8345,27 @@ fn the_group_lists_come_back_detached() {
             .collect::<Vec<_>>()
     );
 
-    // The fillings, as python saw them: the exclusions of the automatic list
-    // and the members of the prefilled groups, both by surname.
-    let automatic = lists
-        .iter()
-        .find(|(_id, gl)| !gl.is_prefilled())
-        .expect("the fixture holds an automatic list")
-        .1
-        .clone();
-    let (prefilled_id, prefilled) = lists
-        .iter()
-        .find(|(_id, gl)| gl.is_prefilled())
-        .expect("the fixture holds a prefilled list")
-        .clone();
-
-    let excluded = automatic.excluded_students().clone();
-    let mut expected_excluded: Vec<_> = excluded
-        .iter()
-        .map(|student| {
-            params
-                .students
-                .student_map
-                .get(student)
-                .expect("an excluded student is a live one")
-                .desc
-                .surname
-                .clone()
-        })
-        .collect();
-    expected_excluded.sort();
-    assert_eq!(
-        global::<Vec<String>>(&globals, "excluded_surnames"),
-        expected_excluded
-    );
-
-    let mut expected_members: Vec<Vec<String>> =
-        vec![Vec::new(); prefilled.params().group_names.len()];
-    if let Some(placements) = inner.colloscope.group_list(prefilled_id) {
-        for (student, &group_idx) in placements {
-            expected_members[group_idx as usize].push(
-                params
-                    .students
-                    .student_map
-                    .get(student)
-                    .expect("a prefilled group names a live student")
-                    .desc
-                    .surname
-                    .clone(),
-            );
-        }
-    }
-    for names in &mut expected_members {
-        names.sort();
-    }
-    assert_eq!(
-        global::<Vec<Vec<String>>>(&globals, "prefilled_members"),
-        expected_members
-    );
-
-    // Built by hand: the value the script wrote out is the group list expected
-    // of it, whether the students were named by handle or by id — the prefilled
-    // one reproduces the fixture's own list, group for group.
-    let students: Vec<_> = params.students.student_map.keys().collect();
+    // Built by hand: matches the fixture's named list.
     let named = |text: &str| {
         text.to_owned()
             .try_into()
             .expect("the fixture's group names are not empty")
     };
-    let expected_by_hand = GroupListWithPlacements {
-        group_list: GroupList {
-            params: GroupListParameters {
-                name: "Maisons".to_owned(),
-                students_per_group: nonzero_range((2, 3)),
-                group_names: vec![Some(named("Aurore")), None, Some(named("Serdaigle"))],
-            },
-            legacy_prefilled: true,
-            legacy_excluded_students: BTreeSet::new(),
-        },
-        placements: BTreeMap::from([
-            (students[0], 0),
-            (students[1], 0),
-            (students[2], 1),
-            (students[3], 2),
-        ]),
-    };
-    for name in ["by_handle", "by_id"] {
-        assert_eq!(extracted::<GroupListData>(&globals, name), expected_by_hand);
-    }
-
-    // The automatic shape, named entirely by id, with the fixture's exclusion.
     assert_eq!(
-        extracted::<GroupListData>(&globals, "automatic_by_id"),
-        GroupListWithPlacements {
-            group_list: GroupList {
-                params: GroupListParameters {
-                    name: "Automatique".to_owned(),
-                    students_per_group: nonzero_range((1, 2)),
-                    group_names: vec![None; 4],
-                },
-                legacy_prefilled: false,
-                legacy_excluded_students: BTreeSet::from([students[2]]),
-            },
-            placements: BTreeMap::new(),
-        }
+        extracted::<GroupListData>(&globals, "by_hand"),
+        GroupList::from_params(GroupListParameters {
+            name: "Maisons".to_owned(),
+            students_per_group: nonzero_range((2, 3)),
+            group_names: vec![Some(named("Aurore")), None, Some(named("Serdaigle"))],
+        })
     );
 
     // The default pin: `clm.GroupListData()` is the model's own default — a
     // list named « Liste », two to three students per group, sixteen unnamed
-    // groups, and the solver filling them.
+    // groups.
     assert_eq!(
         extracted::<GroupListData>(&globals, "bare"),
-        GroupListWithPlacements {
-            group_list: GroupList::default(),
-            placements: BTreeMap::new(),
-        }
+        GroupList::default()
     );
 
     // The refusals, each with the sentence it raises: the class the script
@@ -8576,34 +8404,6 @@ fn the_group_lists_come_back_detached() {
                 .to_owned(),
         )
     );
-    assert_eq!(
-        refused::<GroupListData>(&globals, "not_a_filling"),
-        (
-            "TypeError".to_owned(),
-            "a GroupListData's filling is a Filling, and 'Aurore' is not one".to_owned(),
-        )
-    );
-
-    // The two sealed-constructor violations, in the model's own words.
-    assert_eq!(
-        refused::<GroupListData>(&globals, "mismatched_count"),
-        (
-            "ValueError".to_owned(),
-            "prefilled group count (2) does not match the group name count (3)".to_owned(),
-        )
-    );
-    assert_eq!(
-        refused::<GroupListData>(&globals, "duplicated_student"),
-        (
-            "ValueError".to_owned(),
-            format!("student {:?} appears in two prefilled groups", students[0]),
-        )
-    );
-
-    // A handle of another document names nothing here — the same refusal every
-    // method of this api already makes.
-    let (kind, _message) = refused::<GroupListData>(&globals, "foreign_student");
-    assert_eq!(kind, "StaleHandleError");
 
     std::fs::remove_dir_all(&dir).expect("the temporary directory should be removable");
 }
@@ -8634,7 +8434,7 @@ fn a_removed_group_list_stales_the_values_that_name_it() {
         .keys()
         .last()
         .expect("the fixture has group lists");
-    let expected_group_list = data
+    let expected = data
         .get_inner_data()
         .params
         .group_lists
@@ -8642,18 +8442,6 @@ fn a_removed_group_list_stales_the_values_that_name_it() {
         .get(&doomed)
         .cloned()
         .expect("the doomed list exists before the stage");
-    let expected = collomatique_python::data::GroupListWithPlacements {
-        placements: if expected_group_list.is_prefilled() {
-            data.get_inner_data()
-                .colloscope
-                .group_list(doomed)
-                .cloned()
-                .unwrap_or_default()
-        } else {
-            BTreeMap::new()
-        },
-        group_list: expected_group_list,
-    };
 
     let globals = run_stages(
         &[
@@ -8722,7 +8510,6 @@ fn a_removed_group_list_stales_the_values_that_name_it() {
 #[test]
 fn group_lists_are_added_rewritten_associated_and_removed() {
     use collomatique_ops::{ColloscopeUpdateOp, GroupListsUpdateOp, SubjectsUpdateOp, UpdateOp};
-    use collomatique_state_colloscopes::group_lists::GroupList;
 
     let dir = workspace("group-lists-write");
     let source = example_copy(&dir, "source.collomatique");
@@ -8860,21 +8647,6 @@ fn group_lists_are_added_rewritten_associated_and_removed() {
     let duplicate_label = label(GroupListsUpdateOp::DuplicatePreviousPeriod(cell_period));
     let remove_all_label = label(GroupListsUpdateOp::DeleteAllGroupLists);
     let clear_label = label(GroupListsUpdateOp::ClearPeriodAssociations(cell_period));
-    let clear_groups_label = collomatique_ops::ColloscopeUpdateOp::EraseGroupList(served)
-        .get_desc()
-        .1;
-
-    // The list the second stage reads: the served one, automatic and otherwise
-    // untouched, so that it can hold a placement row at all.
-    let automatic = GroupList::from_params(
-        params
-            .group_lists
-            .group_list_map
-            .get(&served)
-            .expect("the list was just read off the table")
-            .params()
-            .clone(),
-    );
 
     run_stages(
         &[
@@ -8893,20 +8665,9 @@ fn group_lists_are_added_rewritten_associated_and_removed() {
             globals.set_item("duplicate_label", &duplicate_label)?;
             globals.set_item("remove_all_label", &remove_all_label)?;
             globals.set_item("clear_label", &clear_label)?;
-            globals.set_item("clear_groups_label", &clear_groups_label)?;
             Ok(())
         },
         |py, globals| {
-            applied_write(
-                py,
-                globals,
-                "prepared_filling",
-                UpdateOp::GroupLists(GroupListsUpdateOp::UpdateGroupList(
-                    served,
-                    automatic.clone(),
-                    Some(BTreeMap::new()),
-                )),
-            );
             applied_write(
                 py,
                 globals,
@@ -8963,10 +8724,9 @@ fn group_lists_are_added_rewritten_associated_and_removed() {
         "the script's last accepted rewrite gave it three unnamed groups"
     );
     assert!(added.params().group_names.iter().all(|name| name.is_none()));
-    assert!(added.is_prefilled());
     assert_eq!(
         written.get_inner_data().colloscope.group_list(*added_id),
-        Some(&BTreeMap::from([(placed[0], 0), (placed[1], 1)])),
+        None
     );
     assert_eq!(
         after.group_list_map.len(),
@@ -9032,20 +8792,12 @@ fn the_colloscope_is_written_row_by_row_and_erased() {
     assert_eq!(
         inner.colloscope.iter().count(),
         0,
-        "the script opens on a document with no colloscope at all"
+        "the script opens on a document with no interrogations at all"
     );
     assert_eq!(
-        inner
-            .colloscope
-            .group_lists_iter()
-            .filter(|(id, _)| params
-                .group_lists
-                .group_list_map
-                .get(id)
-                .is_some_and(|gl| !gl.is_prefilled()))
-            .count(),
-        0,
-        "the script opens on a document with no automatic colloscope rows at all"
+        inner.colloscope.group_lists_iter().count(),
+        params.group_lists.group_list_map.len(),
+        "the example already carries placements for its existing group lists"
     );
     assert!(
         params.students.student_map.len() >= 3,
@@ -9219,8 +8971,7 @@ fn the_colloscope_is_written_row_by_row_and_erased() {
         vec![((cell_slot, cell_week), BTreeSet::from([0, 2]))],
     );
 
-    // The automatic list the script added — the example has none, and a
-    // prefilled list holds no placement row.
+    // The list the script added, and its placement row.
     let added: Vec<_> = after
         .params
         .group_lists
@@ -9231,27 +8982,13 @@ fn the_colloscope_is_written_row_by_row_and_erased() {
     assert_eq!(added.len(), 1);
     let (added_id, added_list) = added[0];
     assert_eq!(added_list.params().name, "Colles automatiques");
-    assert!(!added_list.is_prefilled());
     assert_eq!(
-        added_list.excluded_students(),
-        &BTreeSet::from([students[2]])
+        after.colloscope.group_list(added_id),
+        Some(&BTreeMap::from([(students[0], 0), (students[1], 2)])),
     );
     assert_eq!(
-        after
-            .colloscope
-            .group_lists_iter()
-            .filter(|(id, _)| after
-                .params
-                .group_lists
-                .group_list_map
-                .get(id)
-                .is_some_and(|gl| !gl.is_prefilled()))
-            .map(|(id, placements)| (id, placements.clone()))
-            .collect::<Vec<_>>(),
-        vec![(
-            added_id,
-            BTreeMap::from([(students[0], 0), (students[1], 2)])
-        )],
+        after.colloscope.group_lists_iter().count(),
+        inner.colloscope.group_lists_iter().count() + 1,
     );
 
     std::fs::remove_dir_all(&dir).expect("the temporary directory should be removable");
@@ -11684,28 +11421,18 @@ fn colloscope_document(path: &Path) {
             .expect("the fixture's group names are not empty")
     };
 
-    // The automatic list the solver filled, with one excluded student — the
-    // list a placements row belongs to. And the prefilled list, which never
-    // appears in the colloscope: its groups are its own.
-    let automatic = GroupList {
-        params: GroupListParameters {
-            name: "Automatique".to_owned(),
-            students_per_group: nonzero_range((1, 2)),
-            group_names: vec![None, None, None],
-        },
-        legacy_prefilled: false,
-        legacy_excluded_students: BTreeSet::from([student(33)]),
-    };
+    // One filled group list and one unfilled group list, side by side.
+    let automatic = GroupList::from_params(GroupListParameters {
+        name: "Automatique".to_owned(),
+        students_per_group: nonzero_range((1, 2)),
+        group_names: vec![None, None, None],
+    });
 
-    let prefilled = GroupList {
-        params: GroupListParameters {
-            name: "Maisons".to_owned(),
-            students_per_group: nonzero_range((2, 3)),
-            group_names: vec![Some(named("Aurore")), None],
-        },
-        legacy_prefilled: true,
-        legacy_excluded_students: BTreeSet::new(),
-    };
+    let prefilled = GroupList::from_params(GroupListParameters {
+        name: "Maisons".to_owned(),
+        students_per_group: nonzero_range((2, 3)),
+        group_names: vec![Some(named("Aurore")), None],
+    });
 
     let mut inner_data = InnerData::default();
     inner_data.params.periods =
@@ -11782,12 +11509,6 @@ fn colloscope_document(path: &Path) {
             .into_iter()
             .collect(),
     );
-    inner_data.colloscope.set_group_list(
-        group_list(52),
-        [(student(31), 0), (student(32), 0), (student(34), 1)]
-            .into_iter()
-            .collect(),
-    );
 
     let data = Data::from_inner_data(inner_data).expect("the fixture should be a valid document");
     let content = collomatique_storage::serialize_data(data.get_inner_data())
@@ -11829,18 +11550,9 @@ fn the_colloscope_reads_back_cell_by_cell() {
 
     // The fixture is only worth reading if it has something to say: several
     // cells, on more than one slot and more than one week, one of them with
-    // several groups — and placements for the automatic list.
+    // several groups — and placements for one group list.
     let cells: Vec<_> = colloscope.iter().collect();
-    let placements: Vec<_> = colloscope
-        .group_lists_iter()
-        .filter(|(id, _)| {
-            params
-                .group_lists
-                .group_list_map
-                .get(id)
-                .is_some_and(|gl| !gl.is_prefilled())
-        })
-        .collect();
+    let placements: Vec<_> = colloscope.group_lists_iter().collect();
     assert!(cells.len() > 1);
     assert!(
         cells
@@ -12016,31 +11728,6 @@ fn the_colloscope_reads_back_cell_by_cell() {
     std::fs::remove_dir_all(&dir).expect("the temporary directory should be removable");
 }
 
-// Transitional until Step 6: Python's `ColloscopeData` only exposes automatic
-// group lists until Step 6 migrates the Python API to the unified model.
-fn automatic_colloscope_contents(
-    params: &collomatique_state_colloscopes::colloscope_params::Parameters,
-    colloscope: &collomatique_state_colloscopes::colloscopes::Colloscope,
-) -> collomatique_ops::ColloscopeContents {
-    collomatique_ops::ColloscopeContents {
-        interrogations: colloscope
-            .iter()
-            .map(|(coord, groups)| (coord, groups.clone()))
-            .collect(),
-        group_lists: colloscope
-            .group_lists_iter()
-            .filter(|(id, _)| {
-                !params
-                    .group_lists
-                    .group_list_map
-                    .get(id)
-                    .is_some_and(|gl| gl.is_prefilled())
-            })
-            .map(|(id, placements)| (id, placements.clone()))
-            .collect(),
-    }
-}
-
 /// The colloscope comes back detached, out and back
 ///
 /// The script walks `doc.colloscope.to_data()` and leaves the value and the
@@ -12072,23 +11759,14 @@ fn the_colloscope_comes_back_detached() {
     // contents the model holds, rows and all.
     assert_eq!(
         extracted::<ColloscopeData>(&globals, "tree"),
-        automatic_colloscope_contents(params, colloscope)
+        ColloscopeContents::from(colloscope)
     );
 
     // The readings the script took through the handles agree, position by
     // position: the slot's place within its subject, the week's global
     // index, and the sorted group numbers.
     let cells: Vec<_> = colloscope.iter().collect();
-    let placements: Vec<_> = colloscope
-        .group_lists_iter()
-        .filter(|(id, _)| {
-            params
-                .group_lists
-                .group_list_map
-                .get(id)
-                .is_some_and(|gl| !gl.is_prefilled())
-        })
-        .collect();
+    let placements: Vec<_> = colloscope.group_lists_iter().collect();
     let week_ids: Vec<_> = params.week_ids().collect();
     let expected_cells: Vec<(usize, usize, Vec<u32>)> = cells
         .iter()
@@ -12265,12 +11943,12 @@ fn the_colloscope_comes_back_detached() {
             )
         );
 
-        let automatic = params
+        let filled = params
             .group_lists
             .group_list_map
             .iter()
-            .find(|(_, list)| !list.is_prefilled())
-            .expect("the fixture has an automatic list")
+            .find(|(_, list)| list.params().name == "Automatique")
+            .expect("the fixture has the filled list")
             .0;
         assert_eq!(
             refused::<ColloscopeData>(&globals, "with_a_doubled_list"),
@@ -12278,7 +11956,7 @@ fn the_colloscope_comes_back_detached() {
                 "ValueError".to_owned(),
                 format!(
                     "a ColloscopeData's group_lists names <GroupListId {}> twice",
-                    automatic.inner()
+                    filled.inner()
                 ),
             )
         );
@@ -12344,7 +12022,7 @@ fn a_colloscope_lands_whole_through_install() {
     // holding.
     let data = reload(&source);
     let params = &data.get_inner_data().params;
-    let original = automatic_colloscope_contents(params, &data.get_inner_data().colloscope);
+    let original = ColloscopeContents::from(&data.get_inner_data().colloscope);
 
     assert!(
         original.interrogations.len() >= 2,
@@ -12421,10 +12099,7 @@ fn a_colloscope_lands_whole_through_install() {
     // the rewritten cell, the untouched ones, the moved placement — and not
     // the dropped cell, which no write removed.
     let written = reload(&target);
-    let after = automatic_colloscope_contents(
-        &written.get_inner_data().params,
-        &written.get_inner_data().colloscope,
-    );
+    let after = ColloscopeContents::from(&written.get_inner_data().colloscope);
     assert_eq!(after, expected);
     assert_eq!(
         after.interrogations.len() + 1,
@@ -12461,8 +12136,6 @@ fn export_config_document(path: &Path) {
             },
             colloscope_enabled: false,
             all_groups_enabled: false,
-            automatic_groups_enabled: true,
-            prefilled_groups_enabled: true,
             per_group_list_enabled: false,
             colloscope_config: ColloscopeConfig {
                 sheet_name: "Feuille".into(),
@@ -12479,23 +12152,10 @@ fn export_config_document(path: &Path) {
             },
             // The all-groups sheet reads as `orientation=None` — the
             // auto-detect case, the shape the script must see as `None` and
-            // nothing else. The two other sheets hold a concrete orientation
-            // each, so both spellings are read back.
+            // nothing else.
             all_groups_config: PerStudentGroupsConfig {
                 sheet_name: "Tous".into(),
                 orientation: None,
-                show_emails: false,
-                show_tel: true,
-            },
-            automatic_groups_config: PerStudentGroupsConfig {
-                sheet_name: "Auto".into(),
-                orientation: Some(PageOrientation::Portrait),
-                show_emails: false,
-                show_tel: true,
-            },
-            prefilled_groups_config: PerStudentGroupsConfig {
-                sheet_name: "Prérempli".into(),
-                orientation: Some(PageOrientation::Landscape),
                 show_emails: false,
                 show_tel: true,
             },
@@ -12505,6 +12165,8 @@ fn export_config_document(path: &Path) {
                 show_tel: true,
                 center_vertically: true,
             },
+            // Transitional until Step 8
+            ..ExportConfig::default()
         },
         ..InnerData::default()
     };
@@ -12563,12 +12225,10 @@ fn the_export_config_reads_back_field_by_field() {
     };
 
     assert_eq!(
-        global::<(bool, bool, bool, bool, bool)>(&globals, "flags"),
+        global::<(bool, bool, bool)>(&globals, "flags"),
         (
             config.colloscope_enabled,
             config.all_groups_enabled,
-            config.automatic_groups_enabled,
-            config.prefilled_groups_enabled,
             config.per_group_list_enabled,
         )
     );
@@ -12609,36 +12269,21 @@ fn the_export_config_reads_back_field_by_field() {
         )
     );
 
-    // The three per-student-groups sections, each read the way the script
-    // reads them: sheet name, the orientation's repr (or `None` for the
-    // auto-detected one), and the two booleans.
-    let student_groups = [
-        &config.all_groups_config,
-        &config.automatic_groups_config,
-        &config.prefilled_groups_config,
-    ];
-    let expected_groups = student_groups.map(|section| {
+    // The per-student-groups section, read the way the script reads it: sheet
+    // name, the orientation's repr (or `None` for the auto-detected one), and
+    // the two booleans.
+    let all_groups = &config.all_groups_config;
+    assert_eq!(
+        global::<(String, Option<String>, bool, bool)>(&globals, "all_groups_reading"),
         (
-            section.sheet_name.clone(),
-            section
+            all_groups.sheet_name.clone(),
+            all_groups
                 .orientation
                 .as_ref()
                 .map(orientation)
                 .map(str::to_owned),
-            section.show_emails,
-            section.show_tel,
-        )
-    });
-    assert_eq!(
-        global::<(
-            (String, Option<String>, bool, bool),
-            (String, Option<String>, bool, bool),
-            (String, Option<String>, bool, bool),
-        )>(&globals, "student_groups_readings"),
-        (
-            expected_groups[0].clone(),
-            expected_groups[1].clone(),
-            expected_groups[2].clone(),
+            all_groups.show_emails,
+            all_groups.show_tel,
         )
     );
 
@@ -12700,14 +12345,6 @@ fn the_export_configuration_comes_back_detached() {
         config.all_groups_config
     );
     assert_eq!(
-        extracted::<ExportStudentGroupsConfigData>(&globals, "automatic_value"),
-        config.automatic_groups_config
-    );
-    assert_eq!(
-        extracted::<ExportStudentGroupsConfigData>(&globals, "prefilled_value"),
-        config.prefilled_groups_config
-    );
-    assert_eq!(
         extracted::<ExportGroupListConfigData>(&globals, "group_list_value"),
         config.per_group_list_config
     );
@@ -12719,9 +12356,8 @@ fn the_export_configuration_comes_back_detached() {
     updated.colloscope_config.display_periods = true;
     assert_eq!(extracted::<ExportConfigData>(&globals, "mutated"), updated);
 
-    // The defaults: every section the model's own — the six section-level
-    // builders, the three per-student-groups constructors included,
-    // and the whole tree — pinned so the python side cannot drift.
+    // The defaults: every section the model's own — and the whole tree —
+    // pinned so the python side cannot drift.
     assert_eq!(
         extracted::<ExportGlobalConfigData>(&globals, "defaults_global"),
         GlobalConfig::default()
@@ -12733,14 +12369,6 @@ fn the_export_configuration_comes_back_detached() {
     assert_eq!(
         extracted::<ExportStudentGroupsConfigData>(&globals, "defaults_student_all"),
         PerStudentGroupsConfig::default_all_groups()
-    );
-    assert_eq!(
-        extracted::<ExportStudentGroupsConfigData>(&globals, "defaults_student_automatic"),
-        PerStudentGroupsConfig::default_automatic_groups()
-    );
-    assert_eq!(
-        extracted::<ExportStudentGroupsConfigData>(&globals, "defaults_student_prefilled"),
-        PerStudentGroupsConfig::default_prefilled_groups()
     );
     assert_eq!(
         extracted::<ExportGroupListConfigData>(&globals, "defaults_group_list"),
@@ -13191,6 +12819,8 @@ fn refs_document(path: &Path) {
             .try_into()
             .expect("the fixture's group names are not empty")
     };
+    // Transitional until Step 8: keeps `legacy_excluded_students` populated so
+    // `refs.py` continues to exercise `GroupListExcludedStudent`.
     let automatic = GroupList {
         params: GroupListParameters {
             name: "Automatique".to_owned(),
@@ -13201,15 +12831,11 @@ fn refs_document(path: &Path) {
         legacy_excluded_students: BTreeSet::from([student(33)]),
     };
 
-    let prefilled = GroupList {
-        params: GroupListParameters {
-            name: "Maisons".to_owned(),
-            students_per_group: nonzero_range((2, 3)),
-            group_names: vec![Some(named("Aurore")), None],
-        },
-        legacy_prefilled: true,
-        legacy_excluded_students: BTreeSet::new(),
-    };
+    let prefilled = GroupList::from_params(GroupListParameters {
+        name: "Maisons".to_owned(),
+        students_per_group: nonzero_range((2, 3)),
+        group_names: vec![Some(named("Aurore")), None],
+    });
 
     let mut inner_data = InnerData::default();
     inner_data.params.periods =
@@ -13374,12 +13000,6 @@ fn refs_document(path: &Path) {
     inner_data.colloscope.set_group_list(
         group_list(51),
         [(student(31), 0), (student(32), 2), (student(34), 1)]
-            .into_iter()
-            .collect(),
-    );
-    inner_data.colloscope.set_group_list(
-        group_list(52),
-        [(student(31), 0), (student(32), 0), (student(34), 1)]
             .into_iter()
             .collect(),
     );
@@ -14163,25 +13783,17 @@ fn snapshot_document(path: &Path) {
         .expect("the antecedent and the consequent name different slots"),
     )];
 
-    let automatic = GroupList {
-        params: GroupListParameters {
-            name: "Automatique".to_owned(),
-            students_per_group: nonzero_range((1, 2)),
-            group_names: vec![None, None, None],
-        },
-        legacy_prefilled: false,
-        legacy_excluded_students: BTreeSet::from([student(33)]),
-    };
+    let automatic = GroupList::from_params(GroupListParameters {
+        name: "Automatique".to_owned(),
+        students_per_group: nonzero_range((1, 2)),
+        group_names: vec![None, None, None],
+    });
 
-    let prefilled = GroupList {
-        params: GroupListParameters {
-            name: "Maisons".to_owned(),
-            students_per_group: nonzero_range((2, 3)),
-            group_names: vec![Some(named("Aurore")), None],
-        },
-        legacy_prefilled: true,
-        legacy_excluded_students: BTreeSet::new(),
-    };
+    let prefilled = GroupList::from_params(GroupListParameters {
+        name: "Maisons".to_owned(),
+        students_per_group: nonzero_range((2, 3)),
+        group_names: vec![Some(named("Aurore")), None],
+    });
 
     let mut inner_data = InnerData::default();
     inner_data.params.periods = collomatique_state_colloscopes::periods::Periods::from_ordered_ids(
@@ -14403,12 +14015,6 @@ fn snapshot_document(path: &Path) {
             .into_iter()
             .collect(),
     );
-    inner_data.colloscope.set_group_list(
-        group_list(52),
-        [(student(31), 0), (student(32), 0), (student(34), 1)]
-            .into_iter()
-            .collect(),
-    );
 
     // The export configuration, deliberately far from the defaults: sheet
     // names and formats a user chose, periods and annotations hidden, the tel
@@ -14422,8 +14028,6 @@ fn snapshot_document(path: &Path) {
         },
         colloscope_enabled: true,
         all_groups_enabled: true,
-        automatic_groups_enabled: true,
-        prefilled_groups_enabled: false,
         per_group_list_enabled: true,
         colloscope_config: ColloscopeConfig {
             sheet_name: "Colles".to_owned(),
@@ -14439,19 +14043,14 @@ fn snapshot_document(path: &Path) {
             display_annotations: false,
         },
         all_groups_config: PerStudentGroupsConfig::default_all_groups(),
-        automatic_groups_config: {
-            let mut config = PerStudentGroupsConfig::default_automatic_groups();
-            config.orientation = Some(PageOrientation::Portrait);
-            config.show_tel = true;
-            config
-        },
-        prefilled_groups_config: PerStudentGroupsConfig::default_prefilled_groups(),
         per_group_list_config: PerGroupListConfig {
             orientation: PageOrientation::Portrait,
             show_emails: true,
             show_tel: false,
             center_vertically: true,
         },
+        // Transitional until Step 8
+        ..ExportConfig::default()
     };
 
     let data = Data::from_inner_data(inner_data).expect("the fixture should be a valid document");
@@ -14639,25 +14238,6 @@ fn the_snapshot_holds_the_whole_document() {
                 ),
             )
         );
-        let prefilled_gl = inner
-            .params
-            .group_lists
-            .group_list_map
-            .iter()
-            .find(|(_id, gl)| gl.is_prefilled())
-            .map(|(id, _gl)| id)
-            .expect("the fixture has a prefilled group list");
-        assert_eq!(
-            refused::<DocumentData>(&globals, "with_prefilled_in_colloscope"),
-            (
-                "ValueError".to_owned(),
-                format!(
-                    "a DocumentData's colloscope.group_lists names prefilled group list \
-                     <GroupListId {}>",
-                    prefilled_gl.inner()
-                ),
-            )
-        );
     }
 
     // A week of another document names nothing here — the same refusal every
@@ -14821,20 +14401,13 @@ fn the_solve_config_crosses_the_boundary() {
     let periods: Vec<_> = params.periods.period_ids().collect();
     assert_eq!(periods.len(), 2);
 
-    let mut automatic = None;
-    let mut prefilled = None;
-    for (id, group_list) in params.group_lists.group_list_map.iter() {
-        if group_list.is_prefilled() {
-            prefilled = Some(id);
-        } else {
-            automatic = Some(id);
-        }
-    }
-    let automatic = automatic.expect("the fixture holds an automatic list");
-    let prefilled = prefilled.expect("the fixture holds a prefilled list");
+    let group_lists: Vec<_> = params.group_lists.group_list_map.keys().collect();
+    assert_eq!(group_lists.len(), 2);
+    let first_list = group_lists[0];
+    let second_list = group_lists[1];
 
     // The default pin: `clm.ColloscopeSolveConfig()` is the model's own
-    // default, weights included — recompute everything, freely.
+    // default, weights included.
     assert_eq!(
         extracted::<ColloscopeSolveConfig>(&globals, "bare"),
         SolveConfig::default()
@@ -14858,14 +14431,24 @@ fn the_solve_config_crosses_the_boundary() {
                 },
             ),
         ]),
-        group_lists: BTreeMap::from([(
-            automatic,
-            GroupListSolveData {
-                recompute: Some(GroupListRecompute {
-                    previous_values_as_objective: true,
-                }),
-            },
-        )]),
+        group_lists: BTreeMap::from([
+            (
+                first_list,
+                GroupListSolveData {
+                    recompute: Some(GroupListRecompute {
+                        previous_values_as_objective: true,
+                    }),
+                },
+            ),
+            (
+                second_list,
+                GroupListSolveData {
+                    recompute: Some(GroupListRecompute {
+                        previous_values_as_objective: false,
+                    }),
+                },
+            ),
+        ]),
         objectify_cross_fixed_period: None,
         l1_anchor_weight: 0.0,
     };
@@ -14896,7 +14479,7 @@ fn the_solve_config_crosses_the_boundary() {
                 use_current_values: false,
             },
         )]),
-        group_lists: BTreeMap::from([(automatic, GroupListSolveData { recompute: None })]),
+        group_lists: BTreeMap::from([(first_list, GroupListSolveData { recompute: None })]),
         ..SolveConfig::default()
     };
     for name in ["by_handle", "by_id"] {
@@ -14914,8 +14497,7 @@ fn the_solve_config_crosses_the_boundary() {
     );
 
     // The refusals, each with the sentence it raises. The first is the double
-    // naming every mapping of entities refuses; the next two are this class's
-    // own.
+    // naming every mapping of entities refuses; the next is this class's own.
     assert_eq!(
         refused::<ColloscopeSolveConfig>(&globals, "named_twice"),
         (
@@ -14927,17 +14509,6 @@ fn the_solve_config_crosses_the_boundary() {
         )
     );
     assert_eq!(
-        refused::<ColloscopeSolveConfig>(&globals, "prefilled_list"),
-        (
-            "ValueError".to_owned(),
-            format!(
-                "a ColloscopeSolveConfig's group_lists names <GroupListId {}>, and that group \
-                 list is prefilled: a solve computes the automatic ones",
-                prefilled.inner()
-            ),
-        )
-    );
-    assert_eq!(
         refused::<ColloscopeSolveConfig>(&globals, "nothing_to_anchor"),
         (
             "ValueError".to_owned(),
@@ -14945,7 +14516,7 @@ fn the_solve_config_crosses_the_boundary() {
                 "a ColloscopeSolveConfig's group_lists asks <GroupListId {}> for \
                  previous_values_as_objective without recompute, and a group list that is not \
                  recomputed keeps its groups",
-                automatic.inner()
+                first_list.inner()
             ),
         )
     );
@@ -15331,9 +14902,9 @@ fn a_document_builds_its_colloscope_model() {
         .group_lists
         .group_list_map
         .iter()
-        .find(|(_id, group_list)| !group_list.is_prefilled())
+        .find(|(_id, group_list)| group_list.params().name == "Automatique")
         .map(|(id, _group_list)| id)
-        .expect("the fixture holds an automatic list");
+        .expect("the fixture holds the Automatique list");
 
     let free_config = SolveConfig {
         group_lists: BTreeMap::from([(
@@ -15477,9 +15048,9 @@ fn a_model_exports_to_mps() {
         .group_lists
         .group_list_map
         .iter()
-        .find(|(_id, group_list)| !group_list.is_prefilled())
+        .find(|(_id, group_list)| group_list.params().name == "Automatique")
         .map(|(id, _group_list)| id)
-        .expect("the fixture holds an automatic list");
+        .expect("the fixture holds the Automatique list");
 
     let build = |config: SolveConfig| {
         config
@@ -15575,12 +15146,18 @@ fn a_blame_refuses_a_colloscope_the_model_cannot_read() {
         Ok(())
     });
 
-    // One sentence for the one mistake, whichever of the two distances it was
-    // found at: this colloscope and this model are not about the same document.
+    // One sentence for the one mistake, whichever of the distances it was
+    // found at: this colloscope and this model are not about the same document
+    // or disagree on a fixed group list.
     let out_of_range = global::<String>(&globals, "out_of_range");
     assert!(
         out_of_range.contains("not compatible with the model"),
         "the refusal should say what does not fit: {out_of_range}"
+    );
+    let fixed_mismatch = global::<String>(&globals, "fixed_mismatch");
+    assert!(
+        fixed_mismatch.contains("not compatible with the model"),
+        "the refusal should say what does not fit: {fixed_mismatch}"
     );
 
     // The detached refusal says what a key may be, and where to get one.
@@ -15955,15 +15532,11 @@ fn violations_document(path: &Path) {
         .into_iter()
         .collect(),
     };
-    let gl = GroupList {
-        params: GroupListParameters {
-            name: "Groupes".to_owned(),
-            students_per_group: nonzero_range((1, 3)),
-            group_names: vec![None],
-        },
-        legacy_prefilled: true,
-        legacy_excluded_students: BTreeSet::new(),
-    };
+    let gl = GroupList::from_params(GroupListParameters {
+        name: "Groupes".to_owned(),
+        students_per_group: nonzero_range((1, 3)),
+        group_names: vec![None],
+    });
     inner.params.group_lists = GroupLists {
         group_list_map: [(group_list(51), gl)].into_iter().collect(),
         subjects_associations: [

@@ -15,8 +15,8 @@
 //! produce the same lists out of the same document.
 //!
 //! What crosses the boundary here holds **ids**, never handles: the entries
-//! pair a `GroupListData` — a detached value already carrying student ids —
-//! with the `(period, subject)` coordinates it must serve. A value that was
+//! triple a `GroupListData`, a `dict[StudentId, int]` of student placements,
+//! and the `(period, subject)` coordinates it must serve. A value that was
 //! half detached and half holding the document is the one shape the boundary
 //! refuses.
 
@@ -24,7 +24,7 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use pyo3::exceptions::PyTypeError;
 use pyo3::prelude::*;
-use pyo3::types::{PyFrozenSet, PyList};
+use pyo3::types::{PyDict, PyFrozenSet, PyList};
 
 use collomatique_state_colloscopes::PeriodId as RawPeriodId;
 use collomatique_state_colloscopes::StudentId as RawStudentId;
@@ -33,9 +33,9 @@ use collomatique_state_colloscopes::group_lists::GroupList as RawGroupList;
 
 use crate::Document;
 use crate::collections::{Period, Subject};
-use crate::data::{GroupListData, GroupListWithPlacements, Value as _};
+use crate::data::{GroupListData, Value as _};
 use crate::handles::{argument, shown};
-use crate::ids::{IdClass as _, PeriodId, SubjectId};
+use crate::ids::{IdClass as _, PeriodId, StudentId, SubjectId};
 
 /// What one generation produced
 ///
@@ -67,10 +67,11 @@ pub struct GroupListsGenerationResult {
 impl GroupListsGenerationResult {
     /// The generated lists, ready to land
     ///
-    /// A list of `(GroupListData, frozenset of (PeriodId, SubjectId))` pairs
-    /// — each list and the coordinates it must be associated to. It is
-    /// exactly what `doc.group_lists.add_generated` takes, so landing a
-    /// generation whole is one call.
+    /// A list of `(GroupListData, dict[StudentId, int], frozenset of (PeriodId,
+    /// SubjectId))` triples — each list, its student placements, and the
+    /// coordinates it must be associated to. It is exactly what
+    /// `doc.group_lists.add_generated` takes, so landing a generation whole is
+    /// one call.
     ///
     /// There is one entry per *distinct* list, not one per requested pair:
     /// pairs whose students and group-size range agree share a list, and its
@@ -123,18 +124,16 @@ pub(crate) fn build(
 
     let built: Vec<Bound<'_, PyAny>> = entries
         .into_iter()
-        .map(|(mut group_list, placements, covered)| {
-            // Transitional until Step 6: Python's GroupListData::to_py only serializes placements into PrefilledGroups when legacy_prefilled is true.
-            group_list.legacy_prefilled = true;
-            let value = GroupListData::to_py(
-                py,
-                &GroupListWithPlacements {
-                    group_list,
-                    placements,
-                },
-            )?;
+        .map(|(group_list, placements, covered)| {
+            let value = GroupListData::to_py(py, &group_list)?;
+            let placements_dict = PyDict::new(py);
+            for (student, group) in placements {
+                placements_dict.set_item(StudentId::wrap(student), group)?;
+            }
             let coverage = coverage_to_py(py, &covered)?;
-            Ok((value, coverage).into_pyobject(py)?.into_any())
+            Ok((value, placements_dict, coverage)
+                .into_pyobject(py)?
+                .into_any())
         })
         .collect::<PyResult<_>>()?;
 
@@ -168,12 +167,12 @@ fn coverage_to_py<'py>(
 /// The entries one python value names, for [crate::collections::GroupLists]
 ///
 /// Read structurally rather than by class: what `add_generated` takes is the
-/// *shape* `result.entries` has, so a script that builds the same pairs by
+/// *shape* `result.entries` has, so a script that builds the same triples by
 /// hand — or lands a subset of a result — is served by the same door. Every
-/// list goes through `GroupListData`'s own extraction, which is where a
-/// student the document does not hold and a filling the model seals against
-/// are refused, and every coordinate through the argument convention, which
-/// is where a dead period or subject is.
+/// list goes through `GroupListData`'s own extraction, every placement row
+/// through [crate::collections::colloscope::placement_row], and every
+/// coordinate through the argument convention, which is where a dead student,
+/// period or subject is refused.
 pub(crate) fn entries_from_py(
     doc: &Py<Document>,
     obj: &Bound<'_, PyAny>,
@@ -186,8 +185,8 @@ pub(crate) fn entries_from_py(
 > {
     let items = obj.try_iter().map_err(|_| {
         PyTypeError::new_err(format!(
-            "add_generated takes a list of (GroupListData, coverage) pairs, and {} cannot be \
-             iterated over",
+            "add_generated takes a list of (GroupListData, placements, coverage) triples, and {} \
+             cannot be iterated over",
             shown(obj, "that object"),
         ))
     })?;
@@ -195,19 +194,20 @@ pub(crate) fn entries_from_py(
     items
         .map(|item| {
             let item = item?;
-            let (value, coverage): (Bound<'_, PyAny>, Bound<'_, PyAny>) =
-                item.extract().map_err(|_| {
-                    PyTypeError::new_err(format!(
-                        "add_generated holds pairs of a GroupListData and its (period, subject) \
-                         coverage, and {} is not one",
-                        shown(&item, "that pair"),
-                    ))
-                })?;
+            let (value, placements_obj, coverage): (
+                Bound<'_, PyAny>,
+                Bound<'_, PyAny>,
+                Bound<'_, PyAny>,
+            ) = item.extract().map_err(|_| {
+                PyTypeError::new_err(format!(
+                    "add_generated holds triples of a GroupListData, a placements mapping, and \
+                     its (period, subject) coverage, and {} is not one",
+                    shown(&item, "that triple"),
+                ))
+            })?;
 
-            let GroupListWithPlacements {
-                group_list,
-                placements,
-            } = GroupListData::from_py(doc, &value)?;
+            let group_list = GroupListData::from_py(doc, &value)?;
+            let placements = crate::collections::colloscope::placement_row(doc, &placements_obj)?;
             Ok((group_list, placements, coverage_from_py(doc, &coverage)?))
         })
         .collect()

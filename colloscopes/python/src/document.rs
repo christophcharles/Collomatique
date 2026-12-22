@@ -488,11 +488,10 @@ impl Document {
     ///         print(group_list.group_name(number))
     /// ```
     ///
-    /// A group list is either prefilled — its groups are fixed sets of students
-    /// — or automatic, filled by the solver, whose placements live in the
-    /// colloscope. The `(period, subject) → group list` hop a colloscope cell
-    /// needs is here too: `association_for`, and `associations()` for the whole
-    /// table.
+    /// A group list defines its name, group size bounds and group names, while
+    /// student placements for every list live in `doc.colloscope`. The
+    /// `(period, subject) → group list` hop a colloscope cell needs is here
+    /// too: `association_for`, and `associations()` for the whole table.
     #[getter]
     fn group_lists(slf: Py<Self>) -> GroupLists {
         GroupLists::new(slf)
@@ -589,7 +588,7 @@ impl Document {
     /// numbers sit in which `(slot, week)` cell — numbers, because a group
     /// number names a group of the list the cell's subject uses on that
     /// week's period, the hop being `doc.group_lists.association_for` — and
-    /// how each automatic group list was filled. An absent cell is `None`,
+    /// how each group list is filled. An absent cell is `None`,
     /// the one thing an empty table and a missing one have in common;
     /// whether a cell *could* hold anything is `is_interrogation_possible`'s
     /// question, so the two reads pair.
@@ -622,7 +621,7 @@ impl Document {
     /// ```
     ///
     /// One atom of pure value data, held the way the model holds it: a global
-    /// section, four per-sheet sections, and the enabled flag that gates each
+    /// section, three per-sheet sections, and the enabled flag that gates each
     /// of them — the flags sit beside the sections, not inside them, because a
     /// flag is the interface's memory of what was chosen before a section was
     /// switched off. Nothing in it can go stale.

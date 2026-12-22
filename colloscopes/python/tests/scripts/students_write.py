@@ -111,8 +111,8 @@ assert gone_rows and kept_rows
 groups_before = {
     group_list.id
     for group_list in doc.group_lists
-    if group_list.groups is not None
-    and any(excluded in group for group in group_list.groups)
+    if (placements := doc.colloscope.group_list(group_list)) is not None
+    and excluded in placements
 }
 assert groups_before
 
@@ -147,8 +147,8 @@ assert {
 assert {
     group_list.id
     for group_list in doc.group_lists
-    if group_list.groups is not None
-    and any(excluded in group for group in group_list.groups)
+    if (placements := doc.colloscope.group_list(group_list)) is not None
+    and excluded in placements
 } == groups_before
 
 # This is what rust reads back off the disk.
@@ -167,8 +167,8 @@ doomed_rows = {
 doomed_lists = {
     group_list.id
     for group_list in doc.group_lists
-    if group_list.groups is not None
-    and any(doomed in group for group in group_list.groups)
+    if (placements := doc.colloscope.group_list(group_list)) is not None
+    and doomed in placements
 }
 assert doomed_rows and doomed_lists
 assert doc.settings.override_for(doomed) is not None

@@ -345,8 +345,8 @@ pub fn action_meta(kind: ActionKind) -> ActionMeta {
         // GroupList (1)
         ActionKind::AddStudentToGroup => (
             "Ajouter un élève à un groupe",
-            "Ajoute un élève dans le groupe nommé d'une liste pré-remplie.",
-            "doc.group_lists.update(group_list, data)",
+            "Ajoute un élève dans le groupe nommé d'une liste de groupes.",
+            "doc.colloscope.set_group_list(group_list, placements)",
         ),
     };
 

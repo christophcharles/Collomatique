@@ -1,10 +1,10 @@
 import collomatique
 
 # `source` is a colloscope document written by the test: a filled colloscope,
-# with cells on several (slot, week) pairs and placements for one automatic
-# group list — the two shapes the example file never shows, since it was never
-# resolved. `other` is that example, whose colloscope is empty: it is what
-# lets the empty iteration and the empty cell show up too.
+# with cells on several (slot, week) pairs, placements for one group list, and
+# another group list left unplaced. `other` is the example file (no
+# interrogations, existing placements on its lists), and `new_document()`
+# provides an empty colloscope.
 doc = collomatique.load(source)
 other = collomatique.load(other_source)
 
@@ -52,15 +52,15 @@ assert empty_possible is None
 assert empty_impossible is None
 empty_cell_reads = (empty_possible, empty_impossible)
 
-# The placements of an automatic list, as a read-only mapping of Student
-# handles to group numbers — a `types.MappingProxyType` over a fresh dict.
-automatic = next(gl for gl in doc.group_lists if not gl.is_prefilled)
-prefilled = next(gl for gl in doc.group_lists if gl.is_prefilled)
-placements = colloscope.group_list(automatic)
+# The placements of a filled list, as a read-only mapping of Student handles
+# to group numbers — a `types.MappingProxyType` over a fresh dict.
+filled = next(gl for gl in doc.group_lists if gl.name == "Automatique")
+unfilled = next(gl for gl in doc.group_lists if gl.name == "Maisons")
+placements = colloscope.group_list(filled)
 assert type(placements).__name__ == "mappingproxy"
 assert all(isinstance(student, collomatique.Student) for student in placements)
 assert all(isinstance(group, int) for group in placements.values())
-assert colloscope.group_list(automatic.id) == placements
+assert colloscope.group_list(filled.id) == placements
 
 placement_items = sorted(
     (student.surname, group) for student, group in placements.items()
@@ -82,9 +82,8 @@ except TypeError:
 else:
     raise AssertionError("the placements mapping refuses deletion")
 
-# A prefilled list never appears here: it has groups of its own, so the
-# question does not apply and the answer is `None`, not an empty mapping.
-assert colloscope.group_list(prefilled) is None
+# A group list with no placements stored answers `None`, not an empty mapping.
+assert colloscope.group_list(unfilled) is None
 
 # The stored rows, as (GroupList, mapping) pairs, in key order — the same
 # read-only shape the single lookup hands out.
@@ -104,10 +103,14 @@ group_list_rows = [
     for gl, placements in rows
 ]
 
-# The example's colloscope is empty, and the empty iteration is exactly that.
+# The example has no interrogations, and a fresh document has no group list
+# placements either.
 assert list(other.colloscope.interrogations()) == []
-assert list(other.colloscope.group_lists()) == []
+assert len(list(other.colloscope.group_lists())) == len(other.group_lists)
 assert other.colloscope.interrogation(list(other.slots)[0], list(other.weeks)[0]) is None
+empty_doc = collomatique.new_document()
+assert list(empty_doc.colloscope.interrogations()) == []
+assert list(empty_doc.colloscope.group_lists()) == []
 
 # A reference that belongs to another document is stale, whatever its id says.
 # The refusal must say « somebody else's » rather than « missing », because

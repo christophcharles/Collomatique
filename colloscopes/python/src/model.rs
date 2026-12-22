@@ -317,20 +317,14 @@ impl ColloscopeModel {
         let config_data = convert::build_complete_config(self.params(), &rebuilt, &fixed_ids)
             .map_err(|_| PyValueError::new_err(INCOMPATIBLE))?;
 
-        // Transitional until Step 6: `doc.colloscope.to_data()` currently omits
-        // `legacy_prefilled` lists through `automatic_colloscope_contents`,
-        // so `rebuilt` would otherwise look empty on those lists and cause
-        // `check_group_lists` to emit spurious `StudentHasGroup` violations.
-        for (&group_list_id, placements) in &self.fixed_group_lists {
-            if self
-                .params()
-                .group_lists
-                .group_list_map
-                .get(&group_list_id)
-                .is_some_and(|gl| gl.is_prefilled())
-                && rebuilt.group_list(group_list_id).is_none()
-            {
-                rebuilt.set_group_list(group_list_id, placements.clone());
+        // Fixed group lists have no `StudentInGroup` variables in the ILP model,
+        // so `build_complete_config` skips them. Verify here that the supplied
+        // colloscope matches the pinned placements for every fixed group list.
+        let empty = BTreeMap::new();
+        for (&group_list_id, fixed_placements) in &self.fixed_group_lists {
+            let actual = rebuilt.group_list(group_list_id).unwrap_or(&empty);
+            if actual != fixed_placements {
+                return Err(PyValueError::new_err(INCOMPATIBLE));
             }
         }
 

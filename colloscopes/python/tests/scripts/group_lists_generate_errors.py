@@ -135,16 +135,19 @@ def landing(name, entries, exception):
 
 landing("entries_not_iterable", 3, TypeError)
 assert messages["entries_not_iterable"] == (
-    "add_generated takes a list of (GroupListData, coverage) pairs, "
+    "add_generated takes a list of (GroupListData, placements, coverage) triples, "
     "and 3 cannot be iterated over"
 )
 
-landing("entries_not_pairs", [generated], TypeError)
-assert messages["entries_not_pairs"].startswith(
-    "add_generated holds pairs of a GroupListData and its (period, subject) coverage, and "
+landing("entries_not_triples", [generated], TypeError)
+assert messages["entries_not_triples"].startswith(
+    "add_generated holds triples of a GroupListData, a placements mapping, "
+    "and its (period, subject) coverage, and "
 )
 
-landing("coverage_not_iterable", [(generated, 3)], TypeError)
+landing("placements_not_mapping", [(generated, 3, {(p1, sortileges)})], TypeError)
+
+landing("coverage_not_iterable", [(generated, {}, 3)], TypeError)
 assert messages["coverage_not_iterable"] == (
     "an entry's coverage is a set of (period, subject) pairs, and 3 cannot be iterated over"
 )
@@ -154,7 +157,7 @@ assert messages["coverage_not_iterable"] == (
 # script as the family's exception.
 landing(
     "coverage_without_interrogations",
-    [(generated, {(p1, botanique)})],
+    [(generated, {}, {(p1, botanique)})],
     collomatique.GroupListsError,
 )
 

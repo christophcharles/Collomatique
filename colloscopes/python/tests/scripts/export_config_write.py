@@ -4,7 +4,7 @@ import collomatique
 # the default on every field — switched-off sheets, non-default name formats,
 # hidden periods, an auto-detected orientation — `target` is where the script
 # leaves the document for rust to read back, and `labels` are the french names
-# `ops` gives the eleven operations of this family, in the order this script
+# `ops` gives the seven operations of this family, in the order this script
 # writes them, handed in from rust so that the undo assertions pin the
 # operations' own labels and not merely some strings.
 doc = collomatique.load(source)
@@ -19,8 +19,6 @@ opened = config.to_data()
 global_view = config.global_config
 colloscope_view = config.colloscope_config
 all_groups_view = config.all_groups_config
-automatic_view = config.automatic_groups_config
-prefilled_view = config.prefilled_groups_config
 group_list_view = config.per_group_list_config
 
 # The section shared by every sheet is rewritten whole: what the value says is
@@ -47,12 +45,12 @@ assert global_view.to_data() == new_global
 assert global_view.teacher_name_format == collomatique.TeacherNameFormat.FIRSTNAME_SURNAME
 assert global_view.student_name_format == collomatique.StudentNameFormat.FIRSTNAME_ONLY
 
-# One setter writes one section: the five flags and the four sheets are what the
-# document opened with.
+# One setter writes one section: the three flags and the three sheets are what
+# the document opened with.
 assert colloscope_view.to_data() == opened.colloscope_config
 assert config.colloscope_enabled == opened.colloscope_enabled
 
-# The five flags sit beside the sections they gate rather than inside them, so
+# The three flags sit beside the sections they gate rather than inside them, so
 # switching a sheet on or off leaves everything its section holds — the
 # interface's memory of what was chosen before the sheet was switched off.
 assert config.colloscope_enabled is False
@@ -64,16 +62,6 @@ assert config.all_groups_enabled is False
 assert config.set_all_groups_enabled(True).warnings == []
 assert config.all_groups_enabled is True
 assert all_groups_view.to_data() == opened.all_groups_config
-
-assert config.automatic_groups_enabled is True
-assert config.set_automatic_groups_enabled(False).warnings == []
-assert config.automatic_groups_enabled is False
-assert automatic_view.to_data() == opened.automatic_groups_config
-
-assert config.prefilled_groups_enabled is True
-assert config.set_prefilled_groups_enabled(False).warnings == []
-assert config.prefilled_groups_enabled is False
-assert prefilled_view.to_data() == opened.prefilled_groups_config
 
 assert config.per_group_list_enabled is False
 assert config.set_per_group_list_enabled(True).warnings == []
@@ -103,8 +91,7 @@ assert colloscope_view.display_periods is True
 # there is nothing about it in the value at all.
 assert config.colloscope_enabled is True
 
-# One value class serves the three per-student-groups sheets, and what says
-# which of them is being written is the setter, never the value.
+# The per-student-groups sheet.
 all_groups_data = collomatique.ExportStudentGroupsConfigData(
     sheet_name="Groupes",
     orientation=collomatique.Orientation.PORTRAIT,
@@ -115,30 +102,6 @@ assert config.set_all_groups_config(all_groups_data).warnings == []
 assert all_groups_view.to_data() == all_groups_data
 assert all_groups_view.sheet_name == "Groupes"
 assert all_groups_view.orientation == collomatique.Orientation.PORTRAIT
-# The two sibling sheets are untouched by a write to this one.
-assert automatic_view.to_data() == opened.automatic_groups_config
-assert prefilled_view.to_data() == opened.prefilled_groups_config
-
-# The automatic-groups sheet takes the model's own default for it, spelled by
-# the classmethod that names it. Its `orientation` is `None`, which is a value
-# the model holds — the auto-detect case — and not a field left unfilled: the
-# sheet the document opened with a portrait orientation has none at all now.
-automatic_data = collomatique.ExportStudentGroupsConfigData.automatic_groups()
-assert config.set_automatic_groups_config(automatic_data).warnings == []
-assert automatic_view.to_data() == automatic_data
-assert automatic_view.sheet_name == "Groupes automatiques"
-assert automatic_view.orientation is None
-
-# The name a value carries is a field like any other: this one is the
-# all-groups sheet's default and it is written to the prefilled-groups sheet,
-# which renames that sheet rather than being refused — the setter is the
-# address, and the value is only ever what is written there.
-misnamed = collomatique.ExportStudentGroupsConfigData.all_groups()
-assert config.set_prefilled_groups_config(misnamed).warnings == []
-assert prefilled_view.to_data() == misnamed
-assert prefilled_view.sheet_name == "Tous les groupes"
-# The sheet whose default that was is what its own write left.
-assert all_groups_view.to_data() == all_groups_data
 
 # The last section: one setting for every per-group-list sheet, as the model
 # holds them.
@@ -151,20 +114,16 @@ new_group_list = collomatique.ExportGroupListConfigData(
 assert config.set_per_group_list_config(new_group_list).warnings == []
 assert group_list_view.to_data() == new_group_list
 
-# The whole tree, read at once, is what the eleven writes left — and it is not
+# The whole tree, read at once, is what the seven writes left — and it is not
 # what the document opened with.
 written = config.to_data()
 assert written != opened
 assert written.global_config == new_global
 assert written.colloscope_enabled is True
 assert written.all_groups_enabled is True
-assert written.automatic_groups_enabled is False
-assert written.prefilled_groups_enabled is False
 assert written.per_group_list_enabled is True
 assert written.colloscope_config == new_colloscope
 assert written.all_groups_config == all_groups_data
-assert written.automatic_groups_config == automatic_data
-assert written.prefilled_groups_config == misnamed
 assert written.per_group_list_config == new_group_list
 
 # A value is refused before any op is built, and nothing is written: a field
@@ -188,15 +147,11 @@ for call in (
     lambda: config.set_all_groups_config(
         collomatique.ExportStudentGroupsConfigData(sheet_name=3)
     ),
-    lambda: config.set_automatic_groups_config(
-        collomatique.ExportStudentGroupsConfigData(
-            sheet_name="Auto", orientation="portrait"
-        )
+    lambda: config.set_all_groups_config(
+        collomatique.ExportStudentGroupsConfigData(orientation="portrait")
     ),
-    lambda: config.set_prefilled_groups_config(
-        collomatique.ExportStudentGroupsConfigData(
-            sheet_name="Prérempli", show_tel=1
-        )
+    lambda: config.set_all_groups_config(
+        collomatique.ExportStudentGroupsConfigData(show_tel=1)
     ),
     lambda: config.set_per_group_list_config(
         collomatique.ExportGroupListConfigData(center_vertically="oui")
@@ -218,7 +173,7 @@ except TypeError:
 else:
     raise AssertionError("a value of another class must be refused")
 
-# The five toggles take `True` or `False` and nothing else: a truthy value of
+# The three toggles take `True` or `False` and nothing else: a truthy value of
 # another kind is refused rather than guessed at, the way every field of a value
 # refuses one.
 for call in (

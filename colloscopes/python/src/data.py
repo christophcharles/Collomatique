@@ -32,11 +32,9 @@ if TYPE_CHECKING:
     import datetime
 
     from collomatique import (
-        AutomaticGroups,
         Color,
         ConductorWarning,
         Enforcement,
-        Filling,
         GroupList,
         GroupListId,
         Incompat,
@@ -451,21 +449,6 @@ def _sixteen_unnamed() -> list[str | None]:
     return [None] * 16
 
 
-def _automatic_filling() -> AutomaticGroups:
-    """The filling a new `GroupListData` comes with.
-
-    A function rather than a value, because there is no value to write here:
-    `AutomaticGroups` is one of the rust classes, and this file is compiled
-    while `collomatique` is still initializing, so nothing of it can be
-    imported at that moment. A `default_factory` runs when a value is built
-    instead, which is long after the module is whole.
-    """
-
-    import collomatique
-
-    return collomatique.AutomaticGroups()
-
-
 @dataclass
 class GroupListData:
     """A group list, detached from the document.
@@ -475,13 +458,13 @@ class GroupListData:
 
         clm.GroupListData(
             "Maisons",
-            group_names=["Gryffondor", "Serpentard"],
-            filling=clm.PrefilledGroups(({harry, hermione}, {ron, neville})))
+            students_per_group=(2, 3),
+            group_names=["Gryffondor", "Serpentard"])
 
     Every field takes the model's own default, so `clm.GroupListData()` is
     exactly what the application creates when a user adds a group list — a
-    list named « Liste », two to three students per group, sixteen unnamed
-    groups, and the solver filling them.
+    list named « Liste », two to three students per group, and sixteen unnamed
+    groups.
 
     `name` is a plain string, the empty one included: the model types it that
     way.
@@ -494,35 +477,16 @@ class GroupListData:
     against it. `None` is a group that shows its number, and a stored name is
     a non-empty string — `""` is refused when the value is used.
 
-    `filling` is how the groups are filled, and it keeps the sum the model
-    keeps: `AutomaticGroups` lets the solver place the students, and
-    `PrefilledGroups` fixes the set of students of each group. A flat encoding
-    of the two would have two states that mean nothing — both shapes set, or
-    neither — so they stay two classes under the `Filling` base:
-
-        clm.AutomaticGroups(excluded_students={ron})
-        clm.PrefilledGroups(({harry, hermione}, {ron, neville}))
-
-    The students inside take `Student` handles and `StudentId`s
-    interchangeably, and `to_data()` fills them with ids — two fillings naming
-    the same students in the two spellings do not compare equal, since a
-    handle and an id hash differently. A prefilled filling must have exactly
-    `len(group_names)` groups, and no student may appear in two of them; both
-    are checked when the value is used, by the model's own constructor, whose
-    message is the one a script meets.
-
-    The value carries the whole list, so `doc.group_lists.update` rewrites the
-    filling with the parameters: the model seals the two together, and there is
-    no writing one without the other. That write reaches the colloscope, which
-    is measured against the list — fewer groups than a colle names, a student
-    the list starts excluding, or a filling that stops being automatic all cost
-    what no longer fits, and the result reports it.
+    Student placements for every group list live in `doc.colloscope` (read via
+    `doc.colloscope.group_list(gl)`, written via `doc.colloscope.set_group_list`
+    or `doc.colloscope.erase_group_list`). Updating a group list with fewer
+    groups than the colles or placements name trims whatever no longer fits,
+    and the result reports it.
     """
 
     name: str = "Liste"
     students_per_group: tuple[int, int] = (2, 3)
     group_names: list[str | None] = field(default_factory=_sixteen_unnamed)
-    filling: Filling = field(default_factory=_automatic_filling)
 
 
 @dataclass
@@ -937,26 +901,19 @@ class ExportColloscopeConfigData:
 
 @dataclass
 class ExportStudentGroupsConfigData:
-    """The settings of one per-student-groups sheet, detached.
+    """The settings of the all-groups sheet, detached.
 
-    `doc.export_config.all_groups_config.to_data()` and the two sibling
-    views hand one back, and `doc.export_config.set_all_groups_config` and
-    its two siblings take one.
+    `doc.export_config.all_groups_config.to_data()` hands one back, and
+    `doc.export_config.set_all_groups_config` takes one:
 
-    The model has no one default for this shape: each of the three sheets is
-    born through its own constructor, and the dataclass mirrors them as three
-    classmethods:
+        clm.ExportStudentGroupsConfigData(sheet_name="Groupes", show_emails=False)
 
-        clm.ExportStudentGroupsConfigData.all_groups()
-        clm.ExportStudentGroupsConfigData.automatic_groups()
-        clm.ExportStudentGroupsConfigData.prefilled_groups()
+    Every field takes the model's own default, so
+    `clm.ExportStudentGroupsConfigData()` is exactly what a document holds
+    when nothing was ever changed.
 
-    `sheet_name` names the sheet in the workbook, and it is required: it is
-    the one field that says *which* sheet a value is for, and the classmethods
-    above are how the application's own defaults are spelled. Which sheet a
-    value is *written* to is the setter it is handed to and never this field:
-    `set_automatic_groups_config` writes the automatic-groups sheet whatever
-    name the value carries.
+    `sheet_name` names the sheet in the workbook, defaulting to
+    « Tous les groupes ».
 
     `orientation` is `None` when the sheet's orientation is auto-detected from
     the group count when the export is written — the model's own rule, so
@@ -964,28 +921,10 @@ class ExportStudentGroupsConfigData:
     say whether the two contact columns are written.
     """
 
-    sheet_name: str
+    sheet_name: str = "Tous les groupes"
     orientation: Orientation | None = None
     show_emails: bool = True
     show_tel: bool = False
-
-    @classmethod
-    def all_groups(cls) -> ExportStudentGroupsConfigData:
-        """The sheet for every group of the document, as the model defaults it"""
-
-        return cls("Tous les groupes")
-
-    @classmethod
-    def automatic_groups(cls) -> ExportStudentGroupsConfigData:
-        """The sheet for the automatic groups, as the model defaults it"""
-
-        return cls("Groupes automatiques")
-
-    @classmethod
-    def prefilled_groups(cls) -> ExportStudentGroupsConfigData:
-        """The sheet for the prefilled groups, as the model defaults it"""
-
-        return cls("Groupes préremplis")
 
 
 def _portrait() -> Orientation:
@@ -1032,16 +971,16 @@ class ExportConfigData:
 
     `doc.export_config.to_data()` hands one back, and the coarse door takes
     one: a `DocumentData` holds one of these, so `doc.replace_all` writes a
-    whole export configuration at once. No export op takes it — the eleven
+    whole export configuration at once. No export op takes it — the seven
     mutators each patch one field of the document's own configuration.
     `doc.export_xlsx(path, config)` takes one as well, and stores nothing: it
     says how to write that one workbook, and the document keeps its own.
 
     The tree mirrors the model's own shape: the settings shared by every sheet
-    in `global_config`, then the five switches that say which sheets are part
+    in `global_config`, then the three switches that say which sheets are part
     of the export at all — sitting *beside* the configs they gate, never
     inside them, which is the model's memory of what was chosen before a
-    section was switched off — then the four per-sheet configs.
+    section was switched off — then the three per-sheet configs.
 
     Every field takes the model's own default, so `clm.ExportConfigData()` is
     exactly what `clm.new_document()` holds.
@@ -1050,17 +989,11 @@ class ExportConfigData:
     global_config: ExportGlobalConfigData = field(default_factory=ExportGlobalConfigData)
     colloscope_enabled: bool = True
     all_groups_enabled: bool = True
-    automatic_groups_enabled: bool = False
-    prefilled_groups_enabled: bool = False
     per_group_list_enabled: bool = True
     colloscope_config: ExportColloscopeConfigData = field(
         default_factory=ExportColloscopeConfigData)
     all_groups_config: ExportStudentGroupsConfigData = field(
-        default_factory=ExportStudentGroupsConfigData.all_groups)
-    automatic_groups_config: ExportStudentGroupsConfigData = field(
-        default_factory=ExportStudentGroupsConfigData.automatic_groups)
-    prefilled_groups_config: ExportStudentGroupsConfigData = field(
-        default_factory=ExportStudentGroupsConfigData.prefilled_groups)
+        default_factory=ExportStudentGroupsConfigData)
     per_group_list_config: ExportGroupListConfigData = field(
         default_factory=ExportGroupListConfigData)
 
@@ -1075,15 +1008,15 @@ class ColloscopeData:
 
         clm.ColloscopeData(
             interrogations={(first_slot, first_week): {0, 2}},
-            group_lists={automatic: {harry: 0, hermione: 2}})
+            group_lists={group_list: {harry: 0, hermione: 2}})
 
     The result of a resolution, in the two sparse tables the model stores:
     `interrogations` says which group numbers sit in which `(slot, week)`
-    cell, and `group_lists` says how each automatic group list was filled,
-    student by student. The group numbers in the first are indices into the
-    group list the cell's subject uses on that week's period — the same
-    numbers the read surface hands out, so a value and a handle agree. A
-    prefilled list never appears in the second: it has groups of its own.
+    cell, and `group_lists` says how each group list is filled, student by
+    student, for every group list in the document. The group numbers in the
+    first are indices into the group list the cell's subject uses on that
+    week's period — the same numbers the read surface hands out, so a value
+    and a handle agree.
 
     The keys of both tables name entities, so they take handles and ids
     interchangeably, in any mix, like every other place in this API;
@@ -1252,15 +1185,12 @@ class PeriodSolveConfig:
 
 @dataclass
 class GroupListSolveConfig:
-    """What one automatic group list is to a solve.
+    """What one group list is to a solve.
 
     A `ColloscopeSolveConfig` holds one of these per group list it says
-    something about. A list it does not name is recomputed freely, which is
-    what both fields default to.
-
-    Only an automatic list belongs here. A prefilled list has no groups to
-    work out — somebody wrote them — so naming one is refused when the config
-    is used, rather than quietly ignored.
+    something about. Every group list in the document is accepted here; a list
+    the config does not name keeps the groups the document holds (pinned),
+    which is what both fields default to.
 
     `recompute` is whether the solver fills this list again. A list that is
     not recomputed keeps the groups the document holds: they are pinned.
@@ -1273,7 +1203,7 @@ class GroupListSolveConfig:
     since there would be nothing for the anchor to hold on to.
     """
 
-    recompute: bool = True
+    recompute: bool = False
     previous_values_as_objective: bool = False
 
 
@@ -1288,10 +1218,11 @@ class ColloscopeSolveConfig:
         model = doc.build_colloscope_model(config)
         model.export_mps("probleme.mps")
 
-    `clm.ColloscopeSolveConfig()` recomputes everything from scratch, and
-    that is what an empty `periods` and an empty `group_lists` mean: a period
-    or a group list the config does not name gets the default of its own
-    class. A config only ever spells out what departs from that.
+    `clm.ColloscopeSolveConfig()` recomputes every period from scratch while
+    keeping every group list pinned to its current placements, and that is what
+    an empty `periods` and an empty `group_lists` mean: a period or a group
+    list the config does not name gets the default of its own class. A config
+    only ever spells out what departs from that.
 
     `periods` and `group_lists` are keyed by entity, and take handles and ids
     interchangeably, like every other place in this API that names one. A

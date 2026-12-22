@@ -2,14 +2,14 @@ import pathlib
 
 import collomatique
 
-# `source` is a throwaway copy of the two-filling document; the targets are
+# `source` is a throwaway copy of the model-building document; the targets are
 # where the script writes, handed in by the rust side so rust can read the
 # files back and ask them how big a problem they hold.
 doc = collomatique.load(source)
 
 assert issubclass(collomatique.ExportError, collomatique.Error)
 
-automatic = next(gl for gl in doc.group_lists if gl.groups is None)
+automatic = next(gl for gl in doc.group_lists if gl.name == "Automatique")
 
 config = collomatique.ColloscopeSolveConfig(
     group_lists={automatic: collomatique.GroupListSolveConfig(recompute=True)},

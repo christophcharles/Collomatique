@@ -15,10 +15,11 @@ doc = collomatique.load(source)
 colloscope = doc.colloscope
 group_lists = doc.group_lists
 
-# The example carries no colloscope at all, so everything below is this
-# script's own doing.
+# The example carries no interrogations, and already holds placements for its
+# existing group lists.
 assert list(colloscope.interrogations()) == []
-assert list(colloscope.group_lists()) == []
+initial_group_list_rows = list(colloscope.group_lists())
+assert len(initial_group_list_rows) == len(group_lists)
 
 # The coordinate: a cell a colle can really sit on, whose subject holds a group
 # list on that week's period — the list is what the group numbers are measured
@@ -74,26 +75,23 @@ assert list(colloscope.interrogations()) == []
 colloscope.set_interrogation(cell_slot, cell_week, [0, 2, 2])
 assert colloscope.interrogation(cell_slot, cell_week) == frozenset({0, 2})
 
-# The other table needs an automatic list to hold a row for: a prefilled one
-# has groups of its own, and the colloscope has no say in it. The example has
-# none, so the script makes one — three groups, and one student it excludes.
+# Add a fresh group list to exercise placement writes without disturbing the
+# example's existing lists.
 students = list(doc.students)
-harry, ron, malefoy = students[0], students[1], students[2]
-automatic = group_lists.add(
+harry, ron = students[0], students[1]
+added_list = group_lists.add(
     collomatique.GroupListData(
         "Colles automatiques",
         group_names=[None, None, None],
-        filling=collomatique.AutomaticGroups(excluded_students={malefoy}),
     )
 ).created
-assert automatic.is_prefilled is False
-assert colloscope.group_list(automatic) is None
+assert colloscope.group_list(added_list) is None
 
-placed = colloscope.set_group_list(automatic, {harry: 0, ron: 2})
+placed = colloscope.set_group_list(added_list, {harry: 0, ron: 2})
 assert isinstance(placed, collomatique.OpResult)
 assert placed.warnings == []
 
-placements = colloscope.group_list(automatic)
+placements = colloscope.group_list(added_list)
 assert dict(placements) == {harry: 0, ron: 2}
 # The mapping is read-only: reading it is reading the document, and mutating it
 # is a `TypeError`.
@@ -105,25 +103,27 @@ else:
     raise AssertionError("the placements of a group list are read-only")
 
 rows = list(colloscope.group_lists())
-assert [group_list for group_list, _placements in rows] == [automatic]
-assert dict(rows[0][1]) == {harry: 0, ron: 2}
+assert len(rows) == len(initial_group_list_rows) + 1
+rows_by_list = dict(rows)
+assert added_list in rows_by_list
+assert dict(rows_by_list[added_list]) == {harry: 0, ron: 2}
 
 # By id, and the row is written whole here too: the student the mapping leaves
 # out is placed nowhere afterwards.
-colloscope.set_group_list(automatic.id, {harry.id: 1})
-assert dict(colloscope.group_list(automatic)) == {harry: 1}
+colloscope.set_group_list(added_list.id, {harry.id: 1})
+assert dict(colloscope.group_list(added_list)) == {harry: 1}
 
 # An empty mapping is the absent row, exactly as an empty iterable is the
 # absent cell.
-emptied = colloscope.set_group_list(automatic, {})
+emptied = colloscope.set_group_list(added_list, {})
 assert emptied.warnings == []
-assert colloscope.group_list(automatic) is None
-assert list(colloscope.group_lists()) == []
+assert colloscope.group_list(added_list) is None
+assert list(colloscope.group_lists()) == initial_group_list_rows
 
-colloscope.set_group_list(automatic, {harry: 0, ron: 2})
+colloscope.set_group_list(added_list, {harry: 0, ron: 2})
 
-# This is what rust reads back off the disk: one cell and one placement row, in
-# a document that opened with neither.
+# This is what rust reads back off the disk: one cell and the added list's
+# placement row alongside the example's existing placements.
 doc.save(target)
 
 # The refusals this family keeps for the model. Each of them is a statement
@@ -132,16 +132,10 @@ doc.save(target)
 inactive = next(week for week in weeks if not week.interrogations)
 for call, op, case, details in (
     (
-        lambda: colloscope.set_group_list(automatic, {malefoy: 0}),
-        "UpdateColloscopeGroupList",
-        "ExcludedStudentInGroupList",
-        (automatic.id, malefoy.id),
-    ),
-    (
-        lambda: colloscope.set_group_list(automatic, {harry: automatic.group_count}),
+        lambda: colloscope.set_group_list(added_list, {harry: added_list.group_count}),
         "UpdateColloscopeGroupList",
         "InvalidGroupNumForStudentInGroupList",
-        (automatic.id, harry.id),
+        (added_list.id, harry.id),
     ),
     # A week the slot does not run on carries no colle, whatever the groups
     # say.
@@ -175,9 +169,9 @@ for call, op, case, details in (
 # The two writes are refused before any op is built when what they are given
 # was never of the right shape.
 for call in (
-    lambda: colloscope.set_group_list(automatic, [harry]),
-    lambda: colloscope.set_group_list(automatic, {harry: "premier"}),
-    lambda: colloscope.set_group_list(automatic, {"Harry": 0}),
+    lambda: colloscope.set_group_list(added_list, [harry]),
+    lambda: colloscope.set_group_list(added_list, {harry: "premier"}),
+    lambda: colloscope.set_group_list(added_list, {"Harry": 0}),
     lambda: colloscope.set_interrogation(cell_slot, cell_week, 3),
     lambda: colloscope.set_interrogation(cell_slot, cell_week, {"zéro"}),
 ):
@@ -192,7 +186,7 @@ for call in (
 # A student named twice — once by handle and once by id, the only way one
 # mapping can hold them both — is a call that says two things at once.
 try:
-    colloscope.set_group_list(automatic, {harry: 0, harry.id: 1})
+    colloscope.set_group_list(added_list, {harry: 0, harry.id: 1})
 except ValueError as error:
     assert not isinstance(error, collomatique.Error)
     assert str(error)
@@ -227,7 +221,7 @@ for call in (
     lambda: colloscope.set_interrogation(cell_slot, foreign_week, set()),
     lambda: colloscope.set_group_list(foreign_list, {}),
     lambda: colloscope.erase_group_list(foreign_list),
-    lambda: colloscope.set_group_list(automatic, {foreign_student: 0}),
+    lambda: colloscope.set_group_list(added_list, {foreign_student: 0}),
 ):
     try:
         call()
@@ -239,63 +233,62 @@ for call in (
 # Nothing of that was written: the document is what the last accepted write
 # left.
 assert colloscope.interrogation(cell_slot, cell_week) == frozenset({0, 2})
-assert dict(colloscope.group_list(automatic)) == {harry: 0, ron: 2}
+assert dict(colloscope.group_list(added_list)) == {harry: 0, ron: 2}
 
-# Per-list erase: clears only the targeted automatic list's placements, leaving
-# other automatic lists and interrogations untouched.
-second_auto = group_lists.add(
+# Per-list erase: clears only the targeted list's placements, leaving other
+# lists and interrogations untouched.
+second_list = group_lists.add(
     collomatique.GroupListData(
         "Colles automatiques 2",
         group_names=[None, None],
-        filling=collomatique.AutomaticGroups(),
     )
 ).created
-colloscope.set_group_list(second_auto, {harry: 1})
-assert dict(colloscope.group_list(second_auto)) == {harry: 1}
+colloscope.set_group_list(second_list, {harry: 1})
+assert dict(colloscope.group_list(second_list)) == {harry: 1}
 
-erased_one = colloscope.erase_group_list(automatic)
+erased_one = colloscope.erase_group_list(added_list)
 assert isinstance(erased_one, collomatique.OpResult)
 assert not isinstance(erased_one, collomatique.AddResult)
 assert not hasattr(erased_one, "created")
 assert erased_one.warnings == []
-assert colloscope.group_list(automatic) is None
-assert dict(colloscope.group_list(second_auto)) == {harry: 1}
+assert colloscope.group_list(added_list) is None
+assert dict(colloscope.group_list(second_list)) == {harry: 1}
 assert colloscope.interrogation(cell_slot, cell_week) == frozenset({0, 2})
 
 assert doc.undo_name == erase_group_list_label
 doc.undo()
 assert doc.redo_name == erase_group_list_label
-assert dict(colloscope.group_list(automatic)) == {harry: 0, ron: 2}
-assert dict(colloscope.group_list(second_auto)) == {harry: 1}
+assert dict(colloscope.group_list(added_list)) == {harry: 0, ron: 2}
+assert dict(colloscope.group_list(second_list)) == {harry: 1}
 
 doc.redo()
 assert doc.undo_name == erase_group_list_label
-assert colloscope.group_list(automatic) is None
-assert dict(colloscope.group_list(second_auto)) == {harry: 1}
+assert colloscope.group_list(added_list) is None
+assert dict(colloscope.group_list(second_list)) == {harry: 1}
 
-# Clearing an already-empty automatic list is not a refusal and succeeds with
-# empty warnings; handles and ids work interchangeably.
-erased_empty = colloscope.erase_group_list(automatic.id)
+# Clearing an already-empty list is not a refusal and succeeds with empty
+# warnings; handles and ids work interchangeably.
+erased_empty = colloscope.erase_group_list(added_list.id)
 assert isinstance(erased_empty, collomatique.OpResult)
 assert erased_empty.warnings == []
-assert colloscope.group_list(automatic) is None
-assert dict(colloscope.group_list(second_auto)) == {harry: 1}
+assert colloscope.group_list(added_list) is None
+assert dict(colloscope.group_list(second_list)) == {harry: 1}
 assert doc.undo_name == erase_group_list_label
 
-# Clearing a populated automatic list by id clears only that row and keeps
-# interrogations intact.
-erased_second = colloscope.erase_group_list(second_auto.id)
+# Clearing a populated list by id clears only that row and keeps interrogations
+# intact.
+erased_second = colloscope.erase_group_list(second_list.id)
 assert erased_second.warnings == []
-assert colloscope.group_list(second_auto) is None
-assert list(colloscope.group_lists()) == []
+assert colloscope.group_list(second_list) is None
+assert list(colloscope.group_lists()) == initial_group_list_rows
 assert colloscope.interrogation(cell_slot, cell_week) == frozenset({0, 2})
 assert doc.undo_name == erase_group_list_label
 
 # Removing the list makes both its handle and its id stale for erase_group_list.
-group_lists.remove(second_auto)
+group_lists.remove(second_list)
 for call in (
-    lambda: colloscope.erase_group_list(second_auto),
-    lambda: colloscope.erase_group_list(second_auto.id),
+    lambda: colloscope.erase_group_list(second_list),
+    lambda: colloscope.erase_group_list(second_list.id),
 ):
     try:
         call()
@@ -304,12 +297,12 @@ for call in (
     else:
         raise AssertionError("a removed group list must not be erased")
 
-# Undo the per-list erase block to return to the single automatic list.
+# Undo the per-list erase block to return to the single added list.
 for _ in range(6):
     doc.undo()
-assert second_auto not in group_lists
+assert second_list not in group_lists
 assert colloscope.interrogation(cell_slot, cell_week) == frozenset({0, 2})
-assert dict(colloscope.group_list(automatic)) == {harry: 0, ron: 2}
+assert dict(colloscope.group_list(added_list)) == {harry: 0, ron: 2}
 
 # Erasing the colloscope empties the cells and leaves the placements standing.
 # It is one operation however many rows it emptied.
@@ -317,7 +310,7 @@ erased = colloscope.erase()
 assert erased.warnings == []
 assert list(colloscope.interrogations()) == []
 assert colloscope.interrogation(cell_slot, cell_week) is None
-assert dict(colloscope.group_list(automatic)) == {harry: 0, ron: 2}
+assert dict(colloscope.group_list(added_list)) == {harry: 0, ron: 2}
 
 # Each accepted call was its own undo slot, named by the operation itself.
 assert doc.undo_name == erase_label
@@ -327,20 +320,20 @@ assert colloscope.interrogation(cell_slot, cell_week) == frozenset({0, 2})
 
 assert doc.undo_name == set_group_list_label
 doc.undo()
-assert colloscope.group_list(automatic) is None
+assert colloscope.group_list(added_list) is None
 
 doc.undo()
-assert dict(colloscope.group_list(automatic)) == {harry: 1}
+assert dict(colloscope.group_list(added_list)) == {harry: 1}
 
 doc.undo()
-assert dict(colloscope.group_list(automatic)) == {harry: 0, ron: 2}
+assert dict(colloscope.group_list(added_list)) == {harry: 0, ron: 2}
 
 doc.undo()
-assert colloscope.group_list(automatic) is None
+assert colloscope.group_list(added_list) is None
 
 assert doc.undo_name == add_group_list_label
 doc.undo()
-assert automatic not in group_lists
+assert added_list not in group_lists
 
 assert doc.undo_name == set_interrogation_label
 doc.undo()
@@ -359,13 +352,13 @@ assert doc.can_undo is False
 # The added list went with its own undo, so the handle naming it is dead — and
 # a dead group list is refused by the argument convention, not by the model.
 for call in (
-    lambda: colloscope.set_group_list(automatic, {harry: 0}),
-    lambda: colloscope.set_group_list(automatic.id, {harry: 0}),
-    lambda: colloscope.erase_group_list(automatic),
-    lambda: colloscope.erase_group_list(automatic.id),
+    lambda: colloscope.set_group_list(added_list, {harry: 0}),
+    lambda: colloscope.set_group_list(added_list.id, {harry: 0}),
+    lambda: colloscope.erase_group_list(added_list),
+    lambda: colloscope.erase_group_list(added_list.id),
     # A call that is wrong about both names the *list*: a mapping meant for
     # nothing is moot, so the addressee is resolved first.
-    lambda: colloscope.set_group_list(automatic, {"Harry": 0}),
+    lambda: colloscope.set_group_list(added_list, {"Harry": 0}),
 ):
     try:
         call()
