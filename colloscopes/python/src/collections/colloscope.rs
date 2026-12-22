@@ -14,7 +14,8 @@
 //! question, so the two reads pair.
 //!
 //! Written one row at a time, through `set_interrogation` and `set_group_list`,
-//! and emptied wholesale through `erase` and `erase_group_lists`. The sparse
+//! emptied one automatic list at a time through `erase_group_list`, and emptied
+//! wholesale through `erase` and `erase_group_lists`. The sparse
 //! shape holds on the write exactly as it does on the read: an empty set of
 //! groups and an empty placement mapping are the absent row, which is what
 //! clears one — there is no `remove` here, because there is nothing to remove
@@ -342,6 +343,39 @@ impl Colloscope {
         )
     }
 
+    /// Empties the placements row of one automatic group list
+    ///
+    /// ```python
+    /// doc.colloscope.erase_group_list(gl)
+    /// ```
+    ///
+    /// Only that list's placement row goes: other automatic lists keep their
+    /// placements, and the colles stand — a cell names group *numbers*, and
+    /// the numbers mean what the list says they mean whether or not anybody
+    /// has been placed in it.
+    ///
+    /// The list takes a handle or an id, and a dead or foreign one raises
+    /// `StaleHandleError` rather than reaching the model. A prefilled list
+    /// holds its groups itself and has no row here, so naming one raises
+    /// `ColloscopeError` — use `doc.group_lists.clear_groups` to empty a
+    /// prefilled list. An automatic list that already holds no placements is
+    /// not a refusal: clearing it succeeds with nothing to change.
+    ///
+    /// Clearing only ever removes, and an absent row contradicts nothing, so
+    /// `warnings` is empty.
+    fn erase_group_list(
+        &self,
+        py: Python<'_>,
+        group_list: &Bound<'_, PyAny>,
+    ) -> PyResult<OpResult> {
+        let group_list_id = argument::<GroupList>(&self.doc, group_list)?;
+
+        self.write(
+            py,
+            UpdateOp::Colloscope(ColloscopeUpdateOp::EraseGroupList(group_list_id)),
+        )
+    }
+
     /// Replaces the whole colloscope
     ///
     /// ```python
@@ -383,7 +417,7 @@ impl Colloscope {
 impl Colloscope {
     /// Writes through the document the view came from
     ///
-    /// The five mutators end here: none of them creates anything, so none of
+    /// The six mutators end here: none of them creates anything, so none of
     /// them needs the id half [crate::results::created] keeps.
     fn write(&self, py: Python<'_>, op: UpdateOp) -> PyResult<OpResult> {
         let mut doc = self.doc.borrow_mut(py);

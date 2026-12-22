@@ -343,6 +343,16 @@ colloscope, export config).
 > It sits on `Document` rather than on a collection, since it renames the
 > students and the teachers at once. Left out, the seed comes from python's
 > `random`.
+>
+> **Added since**, on the `groups_display` branch: per-list clearing doors
+> `doc.colloscope.erase_group_list(gl)` (mirroring
+> `ColloscopeUpdateOp::EraseGroupList`, clearing one automatic list's placement
+> row while leaving other automatic lists and interrogations untouched, and
+> refusing a prefilled list with `ColloscopeError`) and
+> `doc.group_lists.clear_groups(gl)` (mirroring
+> `GroupListsUpdateOp::ClearPrefilledGroupList`, emptying every group of a
+> prefilled list while preserving its parameters, group names and associations,
+> and refusing an automatic list with `GroupListsError`).
 
 No elementary `Op` is exposed. The cascade architecture makes raw elementary access
 unsafe to hand out (`force_apply` fixes nothing by design), and ops + the coarse

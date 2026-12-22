@@ -8850,6 +8850,7 @@ fn group_lists_are_added_rewritten_associated_and_removed() {
     let duplicate_label = label(GroupListsUpdateOp::DuplicatePreviousPeriod(cell_period));
     let remove_all_label = label(GroupListsUpdateOp::DeleteAllGroupLists);
     let clear_label = label(GroupListsUpdateOp::ClearPeriodAssociations(cell_period));
+    let clear_groups_label = label(GroupListsUpdateOp::ClearPrefilledGroupList(served));
 
     // The list the second stage reads: the served one, automatic and otherwise
     // untouched, so that it can hold a placement row at all.
@@ -8884,6 +8885,7 @@ fn group_lists_are_added_rewritten_associated_and_removed() {
             globals.set_item("duplicate_label", &duplicate_label)?;
             globals.set_item("remove_all_label", &remove_all_label)?;
             globals.set_item("clear_label", &clear_label)?;
+            globals.set_item("clear_groups_label", &clear_groups_label)?;
             Ok(())
         },
         |py, globals| {
@@ -9127,6 +9129,7 @@ fn the_colloscope_is_written_row_by_row_and_erased() {
     ));
     let erase_label = label(ColloscopeUpdateOp::EraseColloscope);
     let erase_group_lists_label = label(ColloscopeUpdateOp::EraseGroupLists);
+    let erase_group_list_label = label(ColloscopeUpdateOp::EraseGroupList(cell_list));
     let add_group_list_label = GroupListsUpdateOp::AddNewGroupList(
         params
             .group_lists
@@ -9156,6 +9159,7 @@ fn the_colloscope_is_written_row_by_row_and_erased() {
             globals.set_item("set_group_list_label", &set_group_list_label)?;
             globals.set_item("erase_label", &erase_label)?;
             globals.set_item("erase_group_lists_label", &erase_group_lists_label)?;
+            globals.set_item("erase_group_list_label", &erase_group_list_label)?;
             globals.set_item("add_group_list_label", &add_group_list_label)?;
             globals.set_item("exclusion_label", &exclusion_label)?;
             Ok(())
