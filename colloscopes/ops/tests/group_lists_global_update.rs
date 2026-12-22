@@ -5,8 +5,8 @@
 //! list — colloscope placements and interrogation cells — via the cascade.
 
 use collomatique_ops::{
-    CascadeWarning, GroupListsUpdateError, GroupListsUpdateOp, OpCategory, UpdateError,
-    UpdateGroupListError, UpdateOp,
+    CascadeWarning, GroupListsUpdateError, GroupListsUpdateOp, UpdateError, UpdateGroupListError,
+    UpdateOp,
 };
 use collomatique_state::{AppState, traits::Manager};
 use collomatique_state_colloscopes::ids::{GroupListId, PeriodId, StudentId};
@@ -23,13 +23,11 @@ use collomatique_state_colloscopes::{
 use std::collections::{BTreeMap, BTreeSet};
 use std::num::NonZeroU32;
 
-type Desc = (OpCategory, String);
-
-fn desc(text: &str) -> Desc {
-    (OpCategory::None, text.to_string())
+fn desc(text: &str) -> String {
+    text.to_string()
 }
 
-fn add_student(app: &mut AppState<Data, Desc>) -> StudentId {
+fn add_student(app: &mut AppState<Data, String>) -> StudentId {
     match app.apply(
         Op::Student(StudentOp::Add(Student::default())),
         desc("Add student"),
@@ -40,7 +38,7 @@ fn add_student(app: &mut AppState<Data, Desc>) -> StudentId {
 }
 
 /// Same trick for a group list: add one, then take it away.
-fn dead_group_list_id(app: &mut AppState<Data, Desc>) -> GroupListId {
+fn dead_group_list_id(app: &mut AppState<Data, String>) -> GroupListId {
     let id = add_group_list(app, GroupList::from_params(params(1)), BTreeMap::new());
     app.apply(
         Op::GroupList(GroupListOp::Remove(id)),
@@ -63,7 +61,7 @@ fn params(count: usize) -> GroupListParameters {
 }
 
 fn add_group_list(
-    app: &mut AppState<Data, Desc>,
+    app: &mut AppState<Data, String>,
     group_list: GroupList,
     placements: BTreeMap<StudentId, u32>,
 ) -> GroupListId {
@@ -81,7 +79,7 @@ fn add_group_list(
 }
 
 fn set_placements(
-    app: &mut AppState<Data, Desc>,
+    app: &mut AppState<Data, String>,
     id: GroupListId,
     placements: BTreeMap<StudentId, u32>,
 ) {
@@ -95,7 +93,7 @@ fn set_placements(
 /// Runs `UpdateGroupList` and returns the error it produced, failing the test
 /// on success or on any other error shape.
 fn update_err(
-    app: &AppState<Data, Desc>,
+    app: &AppState<Data, String>,
     id: GroupListId,
     group_list: GroupList,
 ) -> UpdateGroupListError {
@@ -114,7 +112,7 @@ fn fixes(warnings: &[CascadeWarning]) -> Vec<Fix> {
 
 #[test]
 fn replacing_a_group_list_that_does_not_exist_reports_the_id() {
-    let mut app = AppState::<Data, Desc>::new(Data::new());
+    let mut app = AppState::<Data, String>::new(Data::new());
     let dead = dead_group_list_id(&mut app);
 
     assert_eq!(
@@ -125,7 +123,7 @@ fn replacing_a_group_list_that_does_not_exist_reports_the_id() {
 
 #[test]
 fn shrinking_removes_the_placements_of_groups_that_disappear() {
-    let mut app = AppState::<Data, Desc>::new(Data::new());
+    let mut app = AppState::<Data, String>::new(Data::new());
     let s0 = add_student(&mut app);
     let s1 = add_student(&mut app);
     let id = add_group_list(&mut app, GroupList::from_params(params(3)), BTreeMap::new());
@@ -157,7 +155,7 @@ fn shrinking_removes_the_placements_of_groups_that_disappear() {
 
 /// A period holding `weeks` active weeks, spliced in one at a time — periods
 /// are created empty.
-fn add_active_period(app: &mut AppState<Data, Desc>, weeks: usize) -> PeriodId {
+fn add_active_period(app: &mut AppState<Data, String>, weeks: usize) -> PeriodId {
     let period = match app.apply(Op::Period(PeriodOp::AddFront), desc("Add period")) {
         Ok(Some(NewId::PeriodId(id))) => id,
         other => panic!("adding a period should return a period id, got {other:?}"),
@@ -178,7 +176,7 @@ fn add_active_period(app: &mut AppState<Data, Desc>, weeks: usize) -> PeriodId {
 
 #[test]
 fn shrinking_trims_out_of_range_interrogation_groups() {
-    let mut app = AppState::<Data, Desc>::new(Data::new());
+    let mut app = AppState::<Data, String>::new(Data::new());
     let period = add_active_period(&mut app, 1);
 
     let Ok(Some(NewId::SubjectId(subject_id))) = app.apply(
@@ -298,7 +296,7 @@ fn shrinking_trims_out_of_range_interrogation_groups() {
 
 #[test]
 fn adding_a_list_stores_its_parameters_with_empty_placements() {
-    let app = AppState::<Data, Desc>::new(Data::new());
+    let app = AppState::<Data, String>::new(Data::new());
 
     let payload = GroupList::from_params(params(2));
     let outcome = UpdateOp::GroupLists(GroupListsUpdateOp::AddNewGroupList(payload.clone()))

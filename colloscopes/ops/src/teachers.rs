@@ -221,15 +221,12 @@ impl TeachersUpdateOp {
         }
     }
 
-    pub fn get_desc(&self) -> (OpCategory, String) {
-        (
-            OpCategory::Teachers,
-            match self {
-                TeachersUpdateOp::AddNewTeacher(_desc) => "Ajouter un colleur".into(),
-                TeachersUpdateOp::UpdateTeacher(_id, _desc) => "Modifier un colleur".into(),
-                TeachersUpdateOp::DeleteTeacher(_id) => "Supprimer un colleur".into(),
-            },
-        )
+    pub fn get_desc(&self) -> String {
+        match self {
+            TeachersUpdateOp::AddNewTeacher(_desc) => "Ajouter un colleur".into(),
+            TeachersUpdateOp::UpdateTeacher(_id, _desc) => "Modifier un colleur".into(),
+            TeachersUpdateOp::DeleteTeacher(_id) => "Supprimer un colleur".into(),
+        }
     }
 }
 
@@ -370,11 +367,11 @@ mod tests {
     /// Replays `ops` on a clone of `base`: the document a fixture expects,
     /// written as the elementary ops it expects the cascade to have landed —
     /// each of them valid in that order, exactly as the cascade lands them.
-    fn expected_document(base: &AppState<Data, Desc>, ops: Vec<Op>) -> AppState<Data, Desc> {
+    fn expected_document(base: &AppState<Data, String>, ops: Vec<Op>) -> AppState<Data, String> {
         let mut expected = base.clone();
         for op in ops {
             expected
-                .apply(op, (OpCategory::Teachers, "Expected".into()))
+                .apply(op, "Expected".into())
                 .expect("each expected op lands in the order the cascade landed it");
         }
 
@@ -524,7 +521,7 @@ mod tests {
         );
 
         assert_eq!(session.get_data(), base.get_data());
-        let (_state, warnings) = session.commit((OpCategory::Teachers, "Rien".into()));
+        let (_state, warnings) = session.commit("Rien".into());
         assert!(warnings.is_empty(), "nothing was applied: {warnings:?}");
     }
 

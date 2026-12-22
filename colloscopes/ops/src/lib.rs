@@ -236,7 +236,7 @@ impl UpdateOp {
 }
 
 impl UpdateOp {
-    pub fn get_desc(&self) -> (OpCategory, String) {
+    pub fn get_desc(&self) -> String {
         match self {
             UpdateOp::GeneralPlanning(period_op) => period_op.get_desc(),
             UpdateOp::Subjects(subject_op) => subject_op.get_desc(),
@@ -271,26 +271,21 @@ impl UpdateOp {
     ///
     /// On `Err` there is nothing to unwind: the session owns a clone of `data`
     /// and is dropped with it.
-    pub fn dry_apply<T: collomatique_state::traits::Manager<Data = Data, Desc = Desc>>(
+    pub fn dry_apply<T: collomatique_state::traits::Manager<Data = Data, Desc = String>>(
         &self,
         data: &T,
     ) -> Result<CascadeResult<T>, UpdateError> {
-        self.dry_apply_with_category(data, None)
-    }
+        let mut session = CascadeSession::new(data.clone());
 
-    /// Like [UpdateOp::dry_apply], but records `category_override` as the
-    /// history slot's [OpCategory] when `Some`. Useful when a UI panel applies
-    /// an op belonging to another domain (e.g. annotating a week from the
-    /// colloscope grid) so undo/redo keeps the user on the originating panel.
-    pub fn dry_apply_with_category<
-        T: collomatique_state::traits::Manager<Data = Data, Desc = Desc>,
-    >(
-        &self,
-        data: &T,
-        category_override: Option<OpCategory>,
-    ) -> Result<CascadeResult<T>, UpdateError> {
-        let tag = category_override.unwrap_or_else(|| self.get_desc().0);
-        self.dry_apply_with_tag(data, tag)
+        let new_id = self.apply_to_session(&mut session)?;
+
+        let (new_state, warnings) = session.commit(self.get_desc());
+
+        Ok(CascadeResult {
+            warnings,
+            new_id,
+            new_state,
+        })
     }
 
     /// Like [UpdateOp::dry_apply], but records an arbitrary caller-supplied
@@ -308,8 +303,7 @@ impl UpdateOp {
 
         let new_id = self.apply_to_session(&mut session)?;
 
-        let (_default_cat, label) = self.get_desc();
-        let (new_state, warnings) = session.commit((tag, label));
+        let (new_state, warnings) = session.commit((tag, self.get_desc()));
 
         Ok(CascadeResult {
             warnings,
@@ -321,7 +315,7 @@ impl UpdateOp {
     /// Applies the op to `data` in place, dropping the warnings — for callers
     /// that have no way of showing them (the scripting api).
     /// [UpdateOp::dry_apply] is the one that keeps them.
-    pub fn apply<T: collomatique_state::traits::Manager<Data = Data, Desc = Desc>>(
+    pub fn apply<T: collomatique_state::traits::Manager<Data = Data, Desc = String>>(
         &self,
         data: &mut T,
     ) -> Result<Option<collomatique_state_colloscopes::NewId>, UpdateError> {
@@ -358,32 +352,37 @@ mod tests {
     use collomatique_state::traits::Manager;
 
     #[test]
-    fn dry_apply_with_category_overrides_recorded_category() {
-        let mut state = AppState::<Data, Desc>::new(Data::default());
+    fn dry_apply_and_apply_record_string_desc() {
+        let mut state = AppState::<Data, String>::new(Data::default());
+        let add_period = UpdateOp::GeneralPlanning(GeneralPlanningUpdateOp::AddNewPeriod(1));
         let Some(collomatique_state_colloscopes::NewId::PeriodId(period_id)) =
-            UpdateOp::GeneralPlanning(GeneralPlanningUpdateOp::AddNewPeriod(1))
-                .apply(&mut state)
-                .unwrap()
+            add_period.apply(&mut state).unwrap()
         else {
             panic!("expected period id");
         };
+        assert_eq!(
+            state.get_undo_name().map(String::as_str),
+            Some(add_period.get_desc().as_str())
+        );
 
-        let op = UpdateOp::GeneralPlanning(GeneralPlanningUpdateOp::UpdateWeekAnnotation(
+        let annotate = UpdateOp::GeneralPlanning(GeneralPlanningUpdateOp::UpdateWeekAnnotation(
             period_id,
             0,
             Some(non_empty_string::NonEmptyString::new("DS".into()).unwrap()),
         ));
+        let res = annotate.dry_apply(&state).unwrap();
+        assert!(res.warnings.is_empty());
+        assert!(res.new_id.is_none());
 
-        let default_res = op.dry_apply(&state).unwrap();
-        let (default_cat, default_label) = default_res.new_state.get_undo_name().unwrap();
-        assert!(matches!(default_cat, OpCategory::GeneralPlanning));
-
-        let override_res = op
-            .dry_apply_with_category(&state, Some(OpCategory::Colloscope))
-            .unwrap();
-        let (override_cat, override_label) = override_res.new_state.get_undo_name().unwrap();
-        assert!(matches!(override_cat, OpCategory::Colloscope));
-        assert_eq!(override_label, default_label);
+        assert_eq!(
+            res.new_state.get_undo_name().map(String::as_str),
+            Some(annotate.get_desc().as_str())
+        );
+        // `dry_apply` leaves the original state untouched.
+        assert_eq!(
+            state.get_undo_name().map(String::as_str),
+            Some(add_period.get_desc().as_str())
+        );
     }
 
     #[test]
@@ -405,7 +404,7 @@ mod tests {
 
         let (recorded_tag, recorded_label) = state.get_undo_name().unwrap();
         assert_eq!(*recorded_tag, CustomTag::Planning);
-        assert_eq!(*recorded_label, add_period.get_desc().1);
+        assert_eq!(*recorded_label, add_period.get_desc());
 
         let annotate = UpdateOp::GeneralPlanning(GeneralPlanningUpdateOp::UpdateWeekAnnotation(
             period_id,
@@ -420,7 +419,7 @@ mod tests {
 
         let (dry_tag, dry_label) = res.new_state.get_undo_name().unwrap();
         assert_eq!(*dry_tag, CustomTag::Annotation);
-        assert_eq!(*dry_label, annotate.get_desc().1);
+        assert_eq!(*dry_label, annotate.get_desc());
         // `dry_apply_with_tag` leaves the original state untouched.
         assert_eq!(state.get_undo_name().unwrap().0, CustomTag::Planning);
     }

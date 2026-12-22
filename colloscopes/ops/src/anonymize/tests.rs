@@ -59,7 +59,7 @@ fn with_descs_restored(data: &Data, descs: &[PersonWithContact]) -> InnerData {
 
 /// Applies the op alone on the frozen base and hands back the state it
 /// produced, warnings included.
-fn anonymize(seed: u64) -> (AppState<Data, Desc>, Vec<CascadeWarning>) {
+fn anonymize(seed: u64) -> (AppState<Data, String>, Vec<CascadeWarning>) {
     let op = AnonymizeUpdateOp::AnonymizeNames { seed };
 
     let mut session = CascadeSession::new(hogwarts());
@@ -143,7 +143,7 @@ fn one_undo_restores_every_real_name() {
     let (mut state, _warnings) = anonymize(42);
 
     assert_eq!(
-        state.get_undo_name().map(|(_category, text)| text.as_str()),
+        state.get_undo_name().map(String::as_str),
         Some("Anonymiser les noms"),
     );
 

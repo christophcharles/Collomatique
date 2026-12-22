@@ -180,21 +180,18 @@ impl WeekPatternsUpdateOp {
         }
     }
 
-    pub fn get_desc(&self) -> (OpCategory, String) {
-        (
-            OpCategory::WeekPatterns,
-            match self {
-                WeekPatternsUpdateOp::AddNewWeekPattern(_desc) => {
-                    "Ajouter un modèle de périodicité".into()
-                }
-                WeekPatternsUpdateOp::UpdateWeekPattern(_id, _desc) => {
-                    "Modifier un modèle de périodicité".into()
-                }
-                WeekPatternsUpdateOp::DeleteWeekPattern(_id) => {
-                    "Supprimer un modèle de périodicité".into()
-                }
-            },
-        )
+    pub fn get_desc(&self) -> String {
+        match self {
+            WeekPatternsUpdateOp::AddNewWeekPattern(_desc) => {
+                "Ajouter un modèle de périodicité".into()
+            }
+            WeekPatternsUpdateOp::UpdateWeekPattern(_id, _desc) => {
+                "Modifier un modèle de périodicité".into()
+            }
+            WeekPatternsUpdateOp::DeleteWeekPattern(_id) => {
+                "Supprimer un modèle de périodicité".into()
+            }
+        }
     }
 }
 
@@ -325,11 +322,11 @@ mod tests {
     /// Replays `ops` on a clone of `base`: the document a fixture expects,
     /// written as the elementary ops it expects the cascade to have landed —
     /// each of them valid in that order, exactly as the cascade lands them.
-    fn expected_document(base: &AppState<Data, Desc>, ops: Vec<Op>) -> AppState<Data, Desc> {
+    fn expected_document(base: &AppState<Data, String>, ops: Vec<Op>) -> AppState<Data, String> {
         let mut expected = base.clone();
         for op in ops {
             expected
-                .apply(op, (OpCategory::WeekPatterns, "Expected".into()))
+                .apply(op, "Expected".into())
                 .expect("each expected op lands in the order the cascade landed it");
         }
 
@@ -339,9 +336,9 @@ mod tests {
     /// Runs one op alone on `base` and hands back what the document became and
     /// what the cascade had to repair on the way.
     fn apply_alone(
-        base: &AppState<Data, Desc>,
+        base: &AppState<Data, String>,
         op: &WeekPatternsUpdateOp,
-    ) -> (AppState<Data, Desc>, Vec<CascadeWarning>) {
+    ) -> (AppState<Data, String>, Vec<CascadeWarning>) {
         let mut session = CascadeSession::new(base.clone());
         op.apply_to_session(&mut session)
             .unwrap_or_else(|e| panic!("{op:?} should land, got {e:?}"));
@@ -413,7 +410,7 @@ mod tests {
         following_incompat.week_pattern_id = Some(pattern);
         base.apply(
             Op::Incompat(IncompatOp::Update(incompat, following_incompat)),
-            (OpCategory::Incompatibilities, "Préparation".into()),
+            "Préparation".into(),
         )
         .expect("an incompatibility may follow a live pattern");
 
@@ -493,7 +490,7 @@ mod tests {
                 week,
                 BTreeSet::from([0]),
             )),
-            (OpCategory::Colloscope, "Préparation".into()),
+            "Préparation".into(),
         )
         .expect("a group of the associated list may be placed on an active week");
 
@@ -554,7 +551,7 @@ mod tests {
         );
 
         assert_eq!(session.get_data(), base.get_data());
-        let (_state, warnings) = session.commit((OpCategory::WeekPatterns, "Rien".into()));
+        let (_state, warnings) = session.commit("Rien".into());
         assert!(warnings.is_empty(), "nothing was applied: {warnings:?}");
     }
 

@@ -7,7 +7,7 @@ use std::sync::Mutex;
 use pyo3::prelude::*;
 use pyo3::types::{PyFrozenSet, PyTuple};
 
-use collomatique_ops::{AnonymizeUpdateOp, Desc, UpdateOp};
+use collomatique_ops::{AnonymizeUpdateOp, UpdateOp};
 use collomatique_state::SessionStack;
 use collomatique_state::traits::Manager;
 use collomatique_state_colloscopes::{Data, NewId, Op};
@@ -84,7 +84,7 @@ impl Origin {
 /// one, so `collomatique.Document()` raises `TypeError`.
 #[pyclass(module = "collomatique")]
 pub struct Document {
-    state: SessionStack<Data, Desc>,
+    state: SessionStack<Data, String>,
     origin: Origin,
     /// The application's own name for the document this one was taken from, and
     /// then for the last one it accepted. `None` when it came from nowhere the
@@ -297,7 +297,7 @@ impl Document {
     }
 
     /// Closes the innermost transaction, keeping what it wrote as one step
-    pub(crate) fn commit_transaction(&mut self, desc: Desc) {
+    pub(crate) fn commit_transaction(&mut self, desc: String) {
         let committed = self.state.commit(desc);
         debug_assert!(
             committed,
@@ -777,10 +777,7 @@ impl Document {
         // `borrow_mut` is how a nested borrow becomes a `PanicException`.
         let inner = crate::data::DocumentData::from_py(&slf, tree)?;
 
-        let desc = (
-            collomatique_ops::OpCategory::None,
-            label.unwrap_or_else(|| String::from("Mise à jour globale")),
-        );
+        let desc = label.unwrap_or_else(|| String::from("Mise à jour globale"));
 
         // `apply` and not the `write` funnel: `GlobalUpdate` is not an
         // `UpdateOp` — it goes in below the ops layer, at the model's own
@@ -967,18 +964,15 @@ impl Document {
     /// le début des colles » and the like. It is a label for a human to read,
     /// so a script should not branch on it; `can_undo` is the question with a
     /// stable answer.
-    ///
-    /// The category the operation also carries is not exposed: it tells the
-    /// GUI which screen to open, which is nothing a script can use.
     #[getter]
     fn undo_name(&self) -> Option<String> {
-        self.state.get_undo_name().map(|(_, name)| name.clone())
+        self.state.get_undo_name().cloned()
     }
 
     /// What [Document::redo] would put back, in french, or `None`
     #[getter]
     fn redo_name(&self) -> Option<String> {
-        self.state.get_redo_name().map(|(_, name)| name.clone())
+        self.state.get_redo_name().cloned()
     }
 
     /// A copy of the document with dense ids and no undo history

@@ -141,21 +141,18 @@ impl BalancingUpdateOp {
         }
     }
 
-    pub fn get_desc(&self) -> (OpCategory, String) {
-        (
-            OpCategory::Balancing,
-            match self {
-                BalancingUpdateOp::UpdateGlobalOptions(_) => {
-                    "Mettre à jour les paramètres généraux d'équilibrage".into()
-                }
-                BalancingUpdateOp::UpdateSubjectOptions(_, _) => {
-                    "Mettre à jour les paramètres d'équilibrage d'une matière".into()
-                }
-                BalancingUpdateOp::RemoveSubjectOptions(_) => {
-                    "Supprimer les paramètres d'équilibrage d'une matière".into()
-                }
-            },
-        )
+    pub fn get_desc(&self) -> String {
+        match self {
+            BalancingUpdateOp::UpdateGlobalOptions(_) => {
+                "Mettre à jour les paramètres généraux d'équilibrage".into()
+            }
+            BalancingUpdateOp::UpdateSubjectOptions(_, _) => {
+                "Mettre à jour les paramètres d'équilibrage d'une matière".into()
+            }
+            BalancingUpdateOp::RemoveSubjectOptions(_) => {
+                "Supprimer les paramètres d'équilibrage d'une matière".into()
+            }
+        }
     }
 }
 
@@ -199,7 +196,7 @@ mod tests {
     fn one_subject_with(
         name: &str,
         interrogation_parameters: Option<SubjectInterrogationParameters>,
-    ) -> (AppState<Data, Desc>, SubjectId) {
+    ) -> (AppState<Data, String>, SubjectId) {
         let mut state = AppState::new(Data::default());
         let new_id = state
             .apply(
@@ -214,7 +211,7 @@ mod tests {
                         week_pattern: None,
                     },
                 )),
-                (OpCategory::Subjects, "Ajouter une matière".into()),
+                "Ajouter une matière".into(),
             )
             .expect("a subject attached to nothing breaks nothing");
         let Some(NewId::SubjectId(subject_id)) = new_id else {
@@ -226,7 +223,7 @@ mod tests {
 
     /// The document the happy paths run on: its subject runs interrogations, so
     /// it may carry a balancing override.
-    fn one_subject() -> (AppState<Data, Desc>, SubjectId) {
+    fn one_subject() -> (AppState<Data, String>, SubjectId) {
         one_subject_with(
             "Potions",
             Some(SubjectInterrogationParameters {
@@ -249,7 +246,7 @@ mod tests {
 
     /// A subject with interrogations *disabled* — live, so the address check
     /// passes, but forbidden to carry a balancing override.
-    fn one_subject_without_interrogations() -> (AppState<Data, Desc>, SubjectId) {
+    fn one_subject_without_interrogations() -> (AppState<Data, String>, SubjectId) {
         one_subject_with("Vol sur balai", None)
     }
 
@@ -275,7 +272,7 @@ mod tests {
         }
     }
 
-    fn balancing_of<T: Manager<Data = Data, Desc = Desc>>(
+    fn balancing_of<T: Manager<Data = Data>>(
         state: &T,
     ) -> collomatique_state_colloscopes::balancing::Balancing {
         state.get_data().get_inner_data().params.balancing.clone()
@@ -333,10 +330,8 @@ mod tests {
         BalancingUpdateOp::RemoveSubjectOptions(subject)
             .apply_to_session(&mut session)
             .expect("the override the previous op set is there to remove");
-        let (state, warnings) = session.commit((
-            OpCategory::Balancing,
-            "Régler puis retirer l'équilibrage d'une matière".into(),
-        ));
+        let (state, warnings) =
+            session.commit("Régler puis retirer l'équilibrage d'une matière".into());
 
         assert!(warnings.is_empty(), "nothing to repair: {warnings:?}");
         assert_eq!(balancing_of(&state).global, options(false));
@@ -386,7 +381,7 @@ mod tests {
         // A rejection is decided before any elementary op is issued, so the
         // document — and the warning log — are exactly as they were.
         assert_eq!(session.get_data(), &before);
-        let (_state, warnings) = session.commit((OpCategory::Balancing, "Rien".into()));
+        let (_state, warnings) = session.commit("Rien".into());
         assert!(warnings.is_empty(), "nothing was applied: {warnings:?}");
     }
 

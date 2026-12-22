@@ -52,33 +52,30 @@ impl ExportConfigUpdateOp {
         Ok(())
     }
 
-    pub fn get_desc(&self) -> (OpCategory, String) {
-        (
-            OpCategory::ExportConfig,
-            match self {
-                ExportConfigUpdateOp::UpdateGlobalConfig(_) => {
-                    "Mettre à jour la configuration globale d'export".into()
-                }
-                ExportConfigUpdateOp::UpdateColloscopeEnabled(_) => {
-                    "Mettre à jour l'activation de l'export du colloscope".into()
-                }
-                ExportConfigUpdateOp::UpdateAllGroupsEnabled(_) => {
-                    "Mettre à jour l'activation de l'export de tous les groupes".into()
-                }
-                ExportConfigUpdateOp::UpdatePerGroupListEnabled(_) => {
-                    "Mettre à jour l'activation de l'export de la liste par groupe".into()
-                }
-                ExportConfigUpdateOp::UpdateColloscopeConfig(_) => {
-                    "Mettre à jour la configuration d'export du colloscope".into()
-                }
-                ExportConfigUpdateOp::UpdateAllGroupsConfig(_) => {
-                    "Mettre à jour la configuration d'export de tous les groupes".into()
-                }
-                ExportConfigUpdateOp::UpdatePerGroupListConfig(_) => {
-                    "Mettre à jour la configuration d'export de la liste par groupe".into()
-                }
-            },
-        )
+    pub fn get_desc(&self) -> String {
+        match self {
+            ExportConfigUpdateOp::UpdateGlobalConfig(_) => {
+                "Mettre à jour la configuration globale d'export".into()
+            }
+            ExportConfigUpdateOp::UpdateColloscopeEnabled(_) => {
+                "Mettre à jour l'activation de l'export du colloscope".into()
+            }
+            ExportConfigUpdateOp::UpdateAllGroupsEnabled(_) => {
+                "Mettre à jour l'activation de l'export de tous les groupes".into()
+            }
+            ExportConfigUpdateOp::UpdatePerGroupListEnabled(_) => {
+                "Mettre à jour l'activation de l'export de la liste par groupe".into()
+            }
+            ExportConfigUpdateOp::UpdateColloscopeConfig(_) => {
+                "Mettre à jour la configuration d'export du colloscope".into()
+            }
+            ExportConfigUpdateOp::UpdateAllGroupsConfig(_) => {
+                "Mettre à jour la configuration d'export de tous les groupes".into()
+            }
+            ExportConfigUpdateOp::UpdatePerGroupListConfig(_) => {
+                "Mettre à jour la configuration d'export de la liste par groupe".into()
+            }
+        }
     }
 }
 
@@ -97,11 +94,11 @@ mod tests {
         StudentNameFormat, TeacherNameFormat,
     };
 
-    fn empty_document() -> CascadeSession<AppState<Data, Desc>> {
+    fn empty_document() -> CascadeSession<AppState<Data, String>> {
         CascadeSession::new(AppState::new(Data::default()))
     }
 
-    fn export_config_of<T: Manager<Data = Data, Desc = Desc>>(state: &T) -> ExportConfig {
+    fn export_config_of<T: Manager<Data = Data>>(state: &T) -> ExportConfig {
         state.get_data().get_inner_data().export_config.clone()
     }
 
@@ -222,7 +219,7 @@ mod tests {
         ExportConfigUpdateOp::UpdateAllGroupsEnabled(!base.all_groups_enabled)
             .apply_to_session(&mut session)
             .expect("an export config op cannot be rejected");
-        let (state, warnings) = session.commit((OpCategory::ExportConfig, "Deux réglages".into()));
+        let (state, warnings) = session.commit("Deux réglages".into());
 
         assert!(warnings.is_empty(), "nothing to repair: {warnings:?}");
         assert_eq!(

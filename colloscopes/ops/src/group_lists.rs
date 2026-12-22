@@ -565,42 +565,39 @@ impl GroupListsUpdateOp {
         }
     }
 
-    pub fn get_desc(&self) -> (OpCategory, String) {
-        (
-            OpCategory::GroupLists,
-            match self {
-                GroupListsUpdateOp::AddNewGroupList(_group_list) => {
-                    "Ajouter une liste de groupes".into()
+    pub fn get_desc(&self) -> String {
+        match self {
+            GroupListsUpdateOp::AddNewGroupList(_group_list) => {
+                "Ajouter une liste de groupes".into()
+            }
+            GroupListsUpdateOp::UpdateGroupList(_id, _group_list) => {
+                "Modifier une liste de groupes".into()
+            }
+            GroupListsUpdateOp::DeleteGroupList(_id) => "Supprimer une liste de groupes".into(),
+            GroupListsUpdateOp::AssignGroupListToSubject(
+                _period_id,
+                _subject_id,
+                group_list_id,
+            ) => {
+                if group_list_id.is_some() {
+                    "Affecter une liste de groupes à une matière".into()
+                } else {
+                    "Supprimer l'affectation d'une liste de groupes à une matière".into()
                 }
-                GroupListsUpdateOp::UpdateGroupList(_id, _group_list) => {
-                    "Modifier une liste de groupes".into()
-                }
-                GroupListsUpdateOp::DeleteGroupList(_id) => "Supprimer une liste de groupes".into(),
-                GroupListsUpdateOp::AssignGroupListToSubject(
-                    _period_id,
-                    _subject_id,
-                    group_list_id,
-                ) => {
-                    if group_list_id.is_some() {
-                        "Affecter une liste de groupes à une matière".into()
-                    } else {
-                        "Supprimer l'affectation d'une liste de groupes à une matière".into()
-                    }
-                }
-                GroupListsUpdateOp::DuplicatePreviousPeriod(_period_id) => {
-                    "Dupliquer les listes de groupes d'une période".into()
-                }
-                GroupListsUpdateOp::DeleteAllGroupLists => {
-                    "Supprimer toutes les listes de groupes".into()
-                }
-                GroupListsUpdateOp::ClearPeriodAssociations(_period_id) => {
-                    "Effacer les listes de groupes d'une période".into()
-                }
-                GroupListsUpdateOp::AddGeneratedGroupLists(_entries) => {
-                    "Ajouter des listes de groupes générées automatiquement".into()
-                }
-            },
-        )
+            }
+            GroupListsUpdateOp::DuplicatePreviousPeriod(_period_id) => {
+                "Dupliquer les listes de groupes d'une période".into()
+            }
+            GroupListsUpdateOp::DeleteAllGroupLists => {
+                "Supprimer toutes les listes de groupes".into()
+            }
+            GroupListsUpdateOp::ClearPeriodAssociations(_period_id) => {
+                "Effacer les listes de groupes d'une période".into()
+            }
+            GroupListsUpdateOp::AddGeneratedGroupLists(_entries) => {
+                "Ajouter des listes de groupes générées automatiquement".into()
+            }
+        }
     }
 }
 
@@ -802,11 +799,11 @@ mod tests {
     /// Replays `ops` on a clone of `base`: the document a fixture expects,
     /// written as the elementary ops it expects the composite to have landed —
     /// each of them valid in that order, exactly as the cascade lands them.
-    fn expected_document(base: &AppState<Data, Desc>, ops: Vec<Op>) -> AppState<Data, Desc> {
+    fn expected_document(base: &AppState<Data, String>, ops: Vec<Op>) -> AppState<Data, String> {
         let mut expected = base.clone();
         for op in ops {
             expected
-                .apply(op, (OpCategory::GroupLists, "Expected".into()))
+                .apply(op, "Expected".into())
                 .expect("each expected op lands in the order the cascade landed it");
         }
 
@@ -814,17 +811,17 @@ mod tests {
     }
 
     /// Applies one preparation op to the base a fixture builds on.
-    fn prepare(base: &mut AppState<Data, Desc>, op: Op) {
-        base.apply(op.clone(), (OpCategory::GroupLists, "Préparation".into()))
+    fn prepare(base: &mut AppState<Data, String>, op: Op) {
+        base.apply(op.clone(), "Préparation".into())
             .unwrap_or_else(|e| panic!("the preparation op {op:?} should land, got {e:?}"));
     }
 
     /// Runs one op alone on `base` and hands back what the document became and
     /// what the cascade had to repair on the way.
     fn apply_alone(
-        base: &AppState<Data, Desc>,
+        base: &AppState<Data, String>,
         op: &GroupListsUpdateOp,
-    ) -> (AppState<Data, Desc>, Vec<CascadeWarning>) {
+    ) -> (AppState<Data, String>, Vec<CascadeWarning>) {
         let mut session = CascadeSession::new(base.clone());
         op.apply_to_session(&mut session)
             .unwrap_or_else(|e| panic!("{op:?} should land, got {e:?}"));
@@ -841,7 +838,7 @@ mod tests {
     /// place of the base's own list, with two students placed in it and one
     /// colle written on two of its groups.
     struct PlacedList {
-        base: AppState<Data, Desc>,
+        base: AppState<Data, String>,
         list: GroupListId,
         subject: SubjectId,
         period: PeriodId,
@@ -863,7 +860,7 @@ mod tests {
                 "Liste automatique",
                 AUTOMATIC_GROUPS,
             ))),
-            (OpCategory::GroupLists, "Préparation".into()),
+            "Préparation".into(),
         ) {
             Ok(Some(NewId::GroupListId(id))) => id,
             other => panic!("adding a group list should hand back its id, got {other:?}"),
@@ -1110,7 +1107,7 @@ mod tests {
         let mut base = placed.base;
         let short = match base.apply(
             Op::GroupList(GroupListOp::Add(make_group_list("Petite liste", 2))),
-            (OpCategory::GroupLists, "Préparation".into()),
+            "Préparation".into(),
         ) {
             Ok(Some(NewId::GroupListId(id))) => id,
             other => panic!("adding a group list should hand back its id, got {other:?}"),
@@ -1606,14 +1603,14 @@ mod tests {
     /// Both sides of a comparison clone the same base, and the id issuer clones
     /// with it, so as long as neither side retries an add the ids agree.
     fn replay_generated_entry(
-        expected: &mut AppState<Data, Desc>,
+        expected: &mut AppState<Data, String>,
         group_list: GroupList,
         placements: BTreeMap<StudentId, u32>,
         coverage: &[(PeriodId, SubjectId)],
     ) {
         let new_id = match expected.apply(
             Op::GroupList(GroupListOp::Add(group_list)),
-            (OpCategory::GroupLists, "Expected".into()),
+            "Expected".into(),
         ) {
             Ok(Some(NewId::GroupListId(id))) => id,
             other => panic!("adding a group list should hand back its id, got {other:?}"),
@@ -1622,7 +1619,7 @@ mod tests {
             expected
                 .apply(
                     Op::Colloscope(ColloscopeOp::SetGroupList(new_id, placements)),
-                    (OpCategory::GroupLists, "Expected".into()),
+                    "Expected".into(),
                 )
                 .expect("generated placements should land");
         }
@@ -1634,7 +1631,7 @@ mod tests {
                         *subject,
                         Some(new_id),
                     )),
-                    (OpCategory::GroupLists, "Expected".into()),
+                    "Expected".into(),
                 )
                 .expect("the coordinate is live and the list was added a moment ago");
         }
@@ -1741,13 +1738,11 @@ mod tests {
         );
 
         let mut expected = placed.base.clone();
-        let new_id = match expected.apply(
-            Op::GroupList(GroupListOp::Add(payload)),
-            (OpCategory::GroupLists, "Expected".into()),
-        ) {
-            Ok(Some(NewId::GroupListId(id))) => id,
-            other => panic!("adding a group list should hand back its id, got {other:?}"),
-        };
+        let new_id =
+            match expected.apply(Op::GroupList(GroupListOp::Add(payload)), "Expected".into()) {
+                Ok(Some(NewId::GroupListId(id))) => id,
+                other => panic!("adding a group list should hand back its id, got {other:?}"),
+            };
         prepare(
             &mut expected,
             Op::Colloscope(ColloscopeOp::SetGroupList(new_id, placements)),

@@ -376,28 +376,23 @@ impl IncompatibilitiesUpdateOp {
         }
     }
 
-    pub fn get_desc(&self) -> (OpCategory, String) {
+    pub fn get_desc(&self) -> String {
         match self {
-            IncompatibilitiesUpdateOp::AddNewIncompat(_) => (
-                OpCategory::Incompatibilities,
-                "Ajouter une incompatibilité horaire".into(),
-            ),
-            IncompatibilitiesUpdateOp::DeleteIncompat(_) => (
-                OpCategory::Incompatibilities,
-                "Supprimer une incompatibilité horaire".into(),
-            ),
-            IncompatibilitiesUpdateOp::UpdateIncompat(_, _) => (
-                OpCategory::Incompatibilities,
-                "Modifier une incompatibilité horaire".into(),
-            ),
-            IncompatibilitiesUpdateOp::SetStudentLevel(_, _, _, _) => (
-                OpCategory::IncompatExceptions,
-                "Modifier une exception d'incompatibilité".into(),
-            ),
-            IncompatibilitiesUpdateOp::DuplicatePreviousPeriodOverrides(_) => (
-                OpCategory::IncompatExceptions,
-                "Copier les exceptions d'incompatibilités de la période précédente".into(),
-            ),
+            IncompatibilitiesUpdateOp::AddNewIncompat(_) => {
+                "Ajouter une incompatibilité horaire".into()
+            }
+            IncompatibilitiesUpdateOp::DeleteIncompat(_) => {
+                "Supprimer une incompatibilité horaire".into()
+            }
+            IncompatibilitiesUpdateOp::UpdateIncompat(_, _) => {
+                "Modifier une incompatibilité horaire".into()
+            }
+            IncompatibilitiesUpdateOp::SetStudentLevel(_, _, _, _) => {
+                "Modifier une exception d'incompatibilité".into()
+            }
+            IncompatibilitiesUpdateOp::DuplicatePreviousPeriodOverrides(_) => {
+                "Copier les exceptions d'incompatibilités de la période précédente".into()
+            }
         }
     }
 }
@@ -486,11 +481,11 @@ mod tests {
 
     /// Replays `ops` on a clone of `base`: the document a fixture expects,
     /// written as the elementary ops it expects to have landed.
-    fn expected_document(base: &AppState<Data, Desc>, ops: Vec<Op>) -> AppState<Data, Desc> {
+    fn expected_document(base: &AppState<Data, String>, ops: Vec<Op>) -> AppState<Data, String> {
         let mut expected = base.clone();
         for op in ops {
             expected
-                .apply(op, (OpCategory::Incompatibilities, "Expected".into()))
+                .apply(op, "Expected".into())
                 .expect("each expected op lands in the order the cascade landed it");
         }
 
@@ -656,7 +651,7 @@ mod tests {
         );
 
         assert_eq!(session.get_data(), base.get_data());
-        let (_state, warnings) = session.commit((OpCategory::Incompatibilities, "Rien".into()));
+        let (_state, warnings) = session.commit("Rien".into());
         assert!(warnings.is_empty(), "nothing was applied: {warnings:?}");
     }
 
@@ -792,7 +787,7 @@ mod tests {
     /// for `(period, student, incompat)` to `level`.
     fn hogwarts_with_override(
         level: IncompatLevel,
-    ) -> (AppState<Data, Desc>, PeriodId, StudentId, IncompatId) {
+    ) -> (AppState<Data, String>, PeriodId, StudentId, IncompatId) {
         let base = hogwarts();
         let (period, student, incompat) = assigned_triple(base.get_data());
         let mut session = CascadeSession::new(base);
@@ -819,12 +814,8 @@ mod tests {
             incompat,
             Some(IncompatLevel::Hard),
         );
-        assert!(matches!(
-            set_hard.get_desc().0,
-            OpCategory::IncompatExceptions
-        ));
         assert_eq!(
-            set_hard.get_desc().1,
+            set_hard.get_desc(),
             "Modifier une exception d'incompatibilité"
         );
         let res = set_hard
@@ -895,13 +886,9 @@ mod tests {
             Some(IncompatLevel::Soft)
         );
 
-        // Undo restores the explicit Hard override with the right category and label.
-        assert!(matches!(
-            state_cleared.get_undo_name().map(|d| &d.0),
-            Some(OpCategory::IncompatExceptions)
-        ));
+        // Undo restores the explicit Hard override with the right label.
         assert_eq!(
-            state_cleared.get_undo_name().map(|d| d.1.as_str()),
+            state_cleared.get_undo_name().map(String::as_str),
             Some("Modifier une exception d'incompatibilité")
         );
         state_cleared.undo().expect("undo should succeed");
@@ -923,7 +910,7 @@ mod tests {
         AssignmentsUpdateOp::Assign(period, assigned_student, subject_id, false)
             .apply_to_session(&mut prep_session)
             .expect("unassigning student should succeed");
-        let (state_unassigned, _) = prep_session.commit((OpCategory::Assignments, "Prep".into()));
+        let (state_unassigned, _) = prep_session.commit("Prep".into());
 
         for level in [Some(IncompatLevel::Soft), None] {
             let mut session = CascadeSession::new(state_unassigned.clone());
@@ -1211,12 +1198,12 @@ mod tests {
     }
 
     fn set_override_checked(
-        state: AppState<Data, Desc>,
+        state: AppState<Data, String>,
         period: PeriodId,
         student: StudentId,
         incompat: IncompatId,
         level: Option<IncompatLevel>,
-    ) -> AppState<Data, Desc> {
+    ) -> AppState<Data, String> {
         let mut session = CascadeSession::new(state);
         let op = IncompatibilitiesUpdateOp::SetStudentLevel(period, student, incompat, level);
         op.apply_to_session(&mut session)
@@ -1247,9 +1234,8 @@ mod tests {
         let state = set_override_checked(state, p0, bob, incompat, Some(IncompatLevel::Soft));
 
         let op = IncompatibilitiesUpdateOp::DuplicatePreviousPeriodOverrides(p1);
-        assert!(matches!(op.get_desc().0, OpCategory::IncompatExceptions));
         assert_eq!(
-            op.get_desc().1,
+            op.get_desc(),
             "Copier les exceptions d'incompatibilités de la période précédente"
         );
 
@@ -1261,12 +1247,8 @@ mod tests {
         let (after, warnings) = session.commit(op.get_desc());
         assert!(warnings.is_empty(), "nothing to repair: {warnings:?}");
 
-        assert!(matches!(
-            after.get_undo_name().map(|d| &d.0),
-            Some(OpCategory::IncompatExceptions)
-        ));
         assert_eq!(
-            after.get_undo_name().map(|d| d.1.as_str()),
+            after.get_undo_name().map(String::as_str),
             Some("Copier les exceptions d'incompatibilités de la période précédente")
         );
 
@@ -1308,7 +1290,7 @@ mod tests {
         AssignmentsUpdateOp::Assign(p1, bob, subject_id, false)
             .apply_to_session(&mut prep)
             .expect("unassigning bob on p1 should succeed");
-        let (state, _) = prep.commit((OpCategory::Assignments, "Prep".into()));
+        let (state, _) = prep.commit("Prep".into());
 
         let op = IncompatibilitiesUpdateOp::DuplicatePreviousPeriodOverrides(p1);
         let mut session = CascadeSession::new(state);
@@ -1343,7 +1325,7 @@ mod tests {
         SubjectsUpdateOp::UpdatePeriodStatus(subject_id, p1, false)
             .apply_to_session(&mut prep)
             .expect("excluding subject on p1 should succeed");
-        let (state, _) = prep.commit((OpCategory::Subjects, "Prep".into()));
+        let (state, _) = prep.commit("Prep".into());
 
         let op = IncompatibilitiesUpdateOp::DuplicatePreviousPeriodOverrides(p1);
         let mut session = CascadeSession::new(state);

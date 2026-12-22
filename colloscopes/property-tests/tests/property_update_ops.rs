@@ -27,15 +27,13 @@
 //! * **`Err` is fine.** A clean rejection is a legitimate outcome (bad address,
 //!   convicted target); the walk never predicts which ops will land.
 //!
-//! **Two deliberate deviations from `colloscopes/state-colloscopes/tests/property_cascade.rs`**,
-//! whose shape this file otherwise follows. First, the seed loop is written out
-//! here instead of calling [`harness::for_each_seed`]: that helper's cross-seed
+//! **One deliberate deviation from `colloscopes/state-colloscopes/tests/property_cascade.rs`**,
+//! whose shape this file otherwise follows: the seed loop is written out here
+//! instead of calling [`harness::for_each_seed`]. That helper's cross-seed
 //! guard asserts every entry of `generator::CATEGORIES` — the eighteen
 //! *elementary* op categories — was attempted, and its `OpLog::push` is typed to
 //! the elementary [`collomatique_state_colloscopes::Op`]. Both are the wrong
 //! vocabulary here; the seventeen families get their own coverage guard below.
-//! Second, `start_points::open` builds an `AppState<Data, String>`, so the
-//! document it opens is re-homed onto this crate's `Desc`.
 //!
 //! Writing its own loop is also why this walk repeats what
 //! [`harness::for_each_start_and_seed`] does for the others: the outer loop
@@ -63,7 +61,7 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use collomatique_ops::{
     AnonymizeUpdateOp, AssignmentsUpdateOp, BalancingUpdateOp, ColloscopeContents,
-    ColloscopeUpdateOp, Desc, DisplayConfigContents, DisplayConfigUpdateOp, ExportConfigUpdateOp,
+    ColloscopeUpdateOp, DisplayConfigContents, DisplayConfigUpdateOp, ExportConfigUpdateOp,
     GeneralPlanningUpdateOp, GroupListsUpdateOp, IncompatibilitiesUpdateOp, PairingsUpdateOp,
     SettingsUpdateOp, SlotPairingsUpdateOp, SlotsUpdateOp, StudentsUpdateOp, SubjectsUpdateOp,
     TeachersUpdateOp, UpdateOp, WeekPatternsUpdateOp,
@@ -1555,13 +1553,11 @@ fn assert_clean(data: &Data) {
     );
 }
 
-/// The document one start point opens on, re-homed onto this crate's `Desc`.
-/// [`start_points::open`] hands back an `AppState<Data, String>` and its own
-/// history; only the document is kept.
-fn open(start: &Start, rng: &mut ChaCha8Rng) -> AppState<Data, Desc> {
+/// The document one start point opens on.
+fn open(start: &Start, rng: &mut ChaCha8Rng) -> AppState<Data, String> {
     let (state, _snapshots) = start_points::open(start, rng);
 
-    AppState::new(state.get_data().clone())
+    state
 }
 
 #[test]

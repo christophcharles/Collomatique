@@ -267,12 +267,9 @@ impl AnonymizeUpdateOp {
         Ok(())
     }
 
-    pub fn get_desc(&self) -> (OpCategory, String) {
-        (
-            OpCategory::Anonymize,
-            match self {
-                AnonymizeUpdateOp::AnonymizeNames { .. } => "Anonymiser les noms".into(),
-            },
-        )
+    pub fn get_desc(&self) -> String {
+        match self {
+            AnonymizeUpdateOp::AnonymizeNames { .. } => "Anonymiser les noms".into(),
+        }
     }
 }

@@ -8,14 +8,14 @@
 //! teacher, which subject, which slot a fixture reads — stays in the family
 //! that reads it, where the name says what it means.
 
-use crate::{CascadeWarning, Desc};
+use crate::CascadeWarning;
 use collomatique_state::AppState;
 use collomatique_state_colloscopes::{Data, Fix};
 
 const HOGWARTS: &str = include_str!("../tests/fixtures/hogwarts.collomatique");
 
 /// The frozen base document, decoded and wrapped in a blank-history state.
-pub(crate) fn hogwarts() -> AppState<Data, Desc> {
+pub(crate) fn hogwarts() -> AppState<Data, String> {
     let (inner_data, caveats) =
         collomatique_storage::deserialize_data(HOGWARTS).expect("the frozen fixture should decode");
     assert!(

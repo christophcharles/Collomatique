@@ -1042,47 +1042,38 @@ impl GeneralPlanningUpdateOp {
         }
     }
 
-    pub fn get_desc(&self) -> (OpCategory, String) {
-        (
-            OpCategory::GeneralPlanning,
-            match self {
-                GeneralPlanningUpdateOp::DeleteFirstWeek => "Effacer le début des colles".into(),
-                GeneralPlanningUpdateOp::UpdateFirstWeek(_date) => {
-                    "Changer le début des colles".into()
+    pub fn get_desc(&self) -> String {
+        match self {
+            GeneralPlanningUpdateOp::DeleteFirstWeek => "Effacer le début des colles".into(),
+            GeneralPlanningUpdateOp::UpdateFirstWeek(_date) => "Changer le début des colles".into(),
+            GeneralPlanningUpdateOp::AddNewPeriod(_week_count) => "Ajouter une période".into(),
+            GeneralPlanningUpdateOp::UpdatePeriodWeekCount(_period_id, _week_count) => {
+                "Modifier une période".into()
+            }
+            GeneralPlanningUpdateOp::DeletePeriodAndWeeks(_period_id) => {
+                "Supprimer une période".into()
+            }
+            GeneralPlanningUpdateOp::CutPeriod(_period_id, _new_week_count) => {
+                "Découper une période".into()
+            }
+            GeneralPlanningUpdateOp::MergeWithPreviousPeriod(_period_id) => {
+                "Fusionner deux périodes".into()
+            }
+            GeneralPlanningUpdateOp::UpdateWeekStatus(_period_id, _week_num, state) => {
+                if *state {
+                    "Ajouter une semaine de colle".into()
+                } else {
+                    "Supprimer une semaine de colle".into()
                 }
-                GeneralPlanningUpdateOp::AddNewPeriod(_week_count) => "Ajouter une période".into(),
-                GeneralPlanningUpdateOp::UpdatePeriodWeekCount(_period_id, _week_count) => {
-                    "Modifier une période".into()
+            }
+            GeneralPlanningUpdateOp::UpdateWeekAnnotation(_period_id, _week_num, annotation) => {
+                if annotation.is_some() {
+                    "Annoter une semaine de colle".into()
+                } else {
+                    "Effacer l'annotation d'une semaine de colle".into()
                 }
-                GeneralPlanningUpdateOp::DeletePeriodAndWeeks(_period_id) => {
-                    "Supprimer une période".into()
-                }
-                GeneralPlanningUpdateOp::CutPeriod(_period_id, _new_week_count) => {
-                    "Découper une période".into()
-                }
-                GeneralPlanningUpdateOp::MergeWithPreviousPeriod(_period_id) => {
-                    "Fusionner deux périodes".into()
-                }
-                GeneralPlanningUpdateOp::UpdateWeekStatus(_period_id, _week_num, state) => {
-                    if *state {
-                        "Ajouter une semaine de colle".into()
-                    } else {
-                        "Supprimer une semaine de colle".into()
-                    }
-                }
-                GeneralPlanningUpdateOp::UpdateWeekAnnotation(
-                    _period_id,
-                    _week_num,
-                    annotation,
-                ) => {
-                    if annotation.is_some() {
-                        "Annoter une semaine de colle".into()
-                    } else {
-                        "Effacer l'annotation d'une semaine de colle".into()
-                    }
-                }
-            },
-        )
+            }
+        }
     }
 }
 
@@ -1441,11 +1432,11 @@ mod tests {
     /// Replays `ops` on a clone of `base`: the document a fixture expects,
     /// written as the elementary ops it expects the composite to have landed —
     /// each of them valid in that order, exactly as the cascade lands them.
-    fn expected_document(base: &AppState<Data, Desc>, ops: Vec<Op>) -> AppState<Data, Desc> {
+    fn expected_document(base: &AppState<Data, String>, ops: Vec<Op>) -> AppState<Data, String> {
         let mut expected = base.clone();
         for op in ops {
             expected
-                .apply(op, (OpCategory::GeneralPlanning, "Expected".into()))
+                .apply(op, "Expected".into())
                 .expect("each expected op lands in the order the cascade landed it");
         }
 
@@ -1453,31 +1444,29 @@ mod tests {
     }
 
     /// Applies one preparation op to the base a fixture builds on.
-    fn prepare(base: &mut AppState<Data, Desc>, op: Op) {
-        base.apply(
-            op.clone(),
-            (OpCategory::GeneralPlanning, "Préparation".into()),
-        )
-        .unwrap_or_else(|e| panic!("the preparation op {op:?} should land, got {e:?}"));
+    fn prepare(base: &mut AppState<Data, String>, op: Op) {
+        base.apply(op.clone(), "Préparation".into())
+            .unwrap_or_else(|e| panic!("the preparation op {op:?} should land, got {e:?}"));
     }
 
     /// Applies one preparation op that creates something, and hands back the id
     /// it issued.
-    fn prepare_new(base: &mut AppState<Data, Desc>, op: Op) -> NewId {
-        base.apply(
-            op.clone(),
-            (OpCategory::GeneralPlanning, "Préparation".into()),
-        )
-        .unwrap_or_else(|e| panic!("the preparation op {op:?} should land, got {e:?}"))
-        .unwrap_or_else(|| panic!("the preparation op {op:?} should have issued an id"))
+    fn prepare_new(base: &mut AppState<Data, String>, op: Op) -> NewId {
+        base.apply(op.clone(), "Préparation".into())
+            .unwrap_or_else(|e| panic!("the preparation op {op:?} should land, got {e:?}"))
+            .unwrap_or_else(|| panic!("the preparation op {op:?} should have issued an id"))
     }
 
     /// Runs one op alone on `base` and hands back what the document became,
     /// what the cascade had to repair on the way, and the id the op issued.
     fn apply_alone(
-        base: &AppState<Data, Desc>,
+        base: &AppState<Data, String>,
         op: &GeneralPlanningUpdateOp,
-    ) -> (AppState<Data, Desc>, Vec<CascadeWarning>, Option<PeriodId>) {
+    ) -> (
+        AppState<Data, String>,
+        Vec<CascadeWarning>,
+        Option<PeriodId>,
+    ) {
         let mut session = CascadeSession::new(base.clone());
         let new_id = op
             .apply_to_session(&mut session)
@@ -1729,7 +1718,7 @@ mod tests {
         );
 
         assert_eq!(session.get_data(), base.get_data());
-        let (_state, warnings) = session.commit((OpCategory::GeneralPlanning, "Rien".into()));
+        let (_state, warnings) = session.commit("Rien".into());
         assert!(warnings.is_empty(), "nothing was applied: {warnings:?}");
     }
 
@@ -2193,7 +2182,11 @@ mod tests {
         /// Excluding a subject from a period contradicts the row and the
         /// association it holds there, so both go first — by the preparation,
         /// not by the merge.
-        fn clear_subject_on(base: &mut AppState<Data, Desc>, subject: SubjectId, period: PeriodId) {
+        fn clear_subject_on(
+            base: &mut AppState<Data, String>,
+            subject: SubjectId,
+            period: PeriodId,
+        ) {
             prepare(
                 base,
                 Op::Assignment(AssignmentOp::SetRow(period, subject, BTreeSet::new())),
@@ -2209,7 +2202,7 @@ mod tests {
         /// rows only ever shrink, so each stays a subset of the surviving
         /// period's and none of them turns into a warning of its own.
         fn withdraw_student_from(
-            base: &mut AppState<Data, Desc>,
+            base: &mut AppState<Data, String>,
             student: StudentId,
             period: PeriodId,
         ) {
@@ -2587,7 +2580,7 @@ mod tests {
         );
 
         assert_eq!(session.get_data(), base.get_data());
-        let (_state, warnings) = session.commit((OpCategory::GeneralPlanning, "Rien".into()));
+        let (_state, warnings) = session.commit("Rien".into());
         assert!(warnings.is_empty(), "nothing was applied: {warnings:?}");
     }
 }

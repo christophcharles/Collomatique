@@ -11,7 +11,7 @@
 //! Ids are looked up by name rather than written as literals: the fixture is
 //! frozen, but a test that says « Bibine » says what it means.
 
-use collomatique_ops::{CascadeSession, CascadeWarning, Desc, OpCategory};
+use collomatique_ops::{CascadeSession, CascadeWarning};
 use collomatique_state::{AppState, traits::Manager};
 use collomatique_state_colloscopes::{
     Data, Error, Fix, NewId, Op, PersonWithContact, SlotOp, SlotPairingOp, TeacherOp,
@@ -23,12 +23,12 @@ use std::collections::BTreeSet;
 
 const HOGWARTS: &str = include_str!("fixtures/hogwarts.collomatique");
 
-fn desc(text: &str) -> Desc {
-    (OpCategory::Teachers, text.to_string())
+fn desc(text: &str) -> String {
+    text.to_string()
 }
 
 /// The frozen base document, decoded and wrapped in a blank-history state.
-fn hogwarts() -> AppState<Data, Desc> {
+fn hogwarts() -> AppState<Data, String> {
     let (inner_data, caveats) =
         deserialize_data(HOGWARTS).expect("the frozen fixture should decode");
     assert!(
@@ -174,7 +174,7 @@ fn commit_collapses_the_whole_session_into_one_undo_step() {
     let (mut state, _warnings) = session.commit(desc("Remplacer un colleur"));
 
     assert_eq!(
-        state.get_undo_name().map(|(_category, text)| text.as_str()),
+        state.get_undo_name().map(String::as_str),
         Some("Remplacer un colleur"),
     );
 

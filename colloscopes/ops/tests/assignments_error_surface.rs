@@ -21,7 +21,7 @@
 //! fails to recognize is a production crash, not a mislabelled message.
 
 use collomatique_ops::{
-    AssignError, AssignmentsUpdateError, AssignmentsUpdateOp, OpCategory, UpdateError, UpdateOp,
+    AssignError, AssignmentsUpdateError, AssignmentsUpdateOp, UpdateError, UpdateOp,
 };
 use collomatique_state::{AppState, traits::Manager};
 use collomatique_state_colloscopes::ids::{PeriodId, StudentId, SubjectId};
@@ -31,10 +31,8 @@ use collomatique_state_colloscopes::{
 };
 use std::collections::BTreeSet;
 
-type Desc = (OpCategory, String);
-
-fn desc(text: &str) -> Desc {
-    (OpCategory::None, text.to_string())
+fn desc(text: &str) -> String {
+    text.to_string()
 }
 
 /// A subject with no interrogations — the cheapest thing an assignments row can
@@ -51,14 +49,14 @@ fn plain_subject(name: &str, excluded: BTreeSet<PeriodId>) -> Subject {
     }
 }
 
-fn add_period(app: &mut AppState<Data, Desc>) -> PeriodId {
+fn add_period(app: &mut AppState<Data, String>) -> PeriodId {
     match app.apply(Op::Period(PeriodOp::AddFront), desc("Add period")) {
         Ok(Some(NewId::PeriodId(id))) => id,
         other => panic!("adding a period should return a period id, got {other:?}"),
     }
 }
 
-fn add_subject(app: &mut AppState<Data, Desc>, subject: Subject) -> SubjectId {
+fn add_subject(app: &mut AppState<Data, String>, subject: Subject) -> SubjectId {
     match app.apply(
         Op::Subject(SubjectOp::AddAfter(None, subject)),
         desc("Add subject"),
@@ -68,7 +66,7 @@ fn add_subject(app: &mut AppState<Data, Desc>, subject: Subject) -> SubjectId {
     }
 }
 
-fn add_student(app: &mut AppState<Data, Desc>) -> StudentId {
+fn add_student(app: &mut AppState<Data, String>) -> StudentId {
     match app.apply(
         Op::Student(StudentOp::Add(Student::default())),
         desc("Add student"),
@@ -81,7 +79,7 @@ fn add_student(app: &mut AppState<Data, Desc>) -> StudentId {
 /// A `StudentId` that is not live: create one nothing references, then remove
 /// it. An integration test has no other route — the id types are opaque and
 /// carry no public constructor.
-fn dead_student_id(app: &mut AppState<Data, Desc>) -> StudentId {
+fn dead_student_id(app: &mut AppState<Data, String>) -> StudentId {
     let id = add_student(app);
     app.apply(Op::Student(StudentOp::Remove(id)), desc("Remove student"))
         .expect("removing an unreferenced student succeeds");
@@ -91,7 +89,7 @@ fn dead_student_id(app: &mut AppState<Data, Desc>) -> StudentId {
 /// Runs `Assign` and returns the [`AssignError`] it produced, failing the test
 /// on success or on any other error shape.
 fn assign_err(
-    app: &mut AppState<Data, Desc>,
+    app: &mut AppState<Data, String>,
     period: PeriodId,
     student: StudentId,
     subject: SubjectId,
@@ -105,7 +103,7 @@ fn assign_err(
 
 #[test]
 fn assigning_a_student_who_does_not_exist_reports_invalid_student_id() {
-    let mut app = AppState::<Data, Desc>::new(Data::new());
+    let mut app = AppState::<Data, String>::new(Data::new());
     let period = add_period(&mut app);
     let subject = add_subject(&mut app, plain_subject("Math", BTreeSet::new()));
     let dead = dead_student_id(&mut app);
@@ -121,7 +119,7 @@ fn assigning_a_student_who_does_not_exist_reports_invalid_student_id() {
 
 #[test]
 fn assigning_to_a_subject_that_does_not_run_reports_the_subject() {
-    let mut app = AppState::<Data, Desc>::new(Data::new());
+    let mut app = AppState::<Data, String>::new(Data::new());
     let period = add_period(&mut app);
     let subject = add_subject(&mut app, plain_subject("Math", BTreeSet::from([period])));
     let student = add_student(&mut app);
@@ -136,7 +134,7 @@ fn assigning_to_a_subject_that_does_not_run_reports_the_subject() {
 
 #[test]
 fn a_dead_student_on_a_subject_that_does_not_run_still_reports_the_student() {
-    let mut app = AppState::<Data, Desc>::new(Data::new());
+    let mut app = AppState::<Data, String>::new(Data::new());
     let period = add_period(&mut app);
     let subject = add_subject(&mut app, plain_subject("Math", BTreeSet::from([period])));
     let dead = dead_student_id(&mut app);
