@@ -9,8 +9,8 @@
 //! keeps them in a table of their own, so they live in
 //! [crate::collections::slots] and are reached here as `subject.slots`.
 //!
-//! Written through `add`, `update`, `remove`, `move_up`, `move_down` and
-//! `set_period_status`. This is the most referenced entity in the document —
+//! Written through `add`, `update`, `remove`, `move_up`, `move_down`, `move_to`
+//! and `set_period_status`. This is the most referenced entity in the document —
 //! eight kinds of place name a subject — so it also has the heaviest ordinary
 //! removal: the teachers who hold its colles lose it, and their slots in it go
 //! with them; its incompatibilities, the pairing rules relating it to another
@@ -33,9 +33,10 @@
 //! that moves them. A read-modify-write never meets the second refusal:
 //! `to_data()` fills the field with the subject's own exclusions.
 //!
-//! The family keeps two refusals for the model, and both reach a script as
+//! The family keeps three refusals for the model, and all reach a script as
 //! `SubjectsError`: a subject at either end of the list has nowhere left to
-//! move. What the model could otherwise object to is caught above the write,
+//! move, and a target index outside the list is out of bounds. What the model
+//! could otherwise object to is caught above the write,
 //! where the message can say which argument was wrong — a dead subject or a
 //! dead period is the argument convention's business
 //! ([crate::handles::argument]).
@@ -294,6 +295,26 @@ impl Subjects {
         )
     }
 
+    /// Moves a subject directly to a 0-based position in the list
+    ///
+    /// Like [Subjects::move_up] and [Subjects::move_down], this only changes
+    /// display order and repairs nothing. A position greater than or equal to
+    /// `len(doc.subjects)` is refused with a `SubjectsError`.
+    #[pyo3(signature = (key, position))]
+    fn move_to(
+        &self,
+        py: Python<'_>,
+        key: &Bound<'_, PyAny>,
+        position: usize,
+    ) -> PyResult<OpResult> {
+        let id = argument::<Subject>(&self.doc, key)?;
+
+        self.write(
+            py,
+            UpdateOp::Subjects(SubjectsUpdateOp::ChangeSubjectPosition(id, position)),
+        )
+    }
+
     /// Puts a subject on a period, or takes it off
     ///
     /// The one op that moves `SubjectData.excluded_periods`, one period at a
@@ -336,7 +357,7 @@ impl Subjects {
 impl Subjects {
     /// Writes through the document the view came from
     ///
-    /// The five mutators that create nothing end here. The creating one ends in
+    /// The six mutators that create nothing end here. The creating one ends in
     /// [crate::results::created], which takes the same borrow and keeps the id
     /// the op issued as well.
     fn write(&self, py: Python<'_>, op: UpdateOp) -> PyResult<OpResult> {

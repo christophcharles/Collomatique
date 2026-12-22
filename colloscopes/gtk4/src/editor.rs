@@ -63,6 +63,7 @@ mod build_model;
 mod check_script;
 mod colloscope;
 mod diagnostics;
+mod entity_dialogs;
 mod export;
 mod export_panel;
 mod general_planning;
@@ -133,6 +134,7 @@ pub enum EditorInput {
     UndoClicked,
     RedoClicked,
     UpdateOp(collomatique_ops::UpdateOp, PanelNumbers),
+    DirectEdit(entity_dialogs::DirectEditRequest, PanelNumbers),
     /// Install the colloscope a solver window produced. Unlike `UpdateOp`, the outcome is
     /// reported back to that window (through the colloscope panel, which named it with the
     /// id — echoed back verbatim), so a rejected install keeps the window open with an
@@ -511,6 +513,7 @@ pub struct EditorPanel {
     pending_script_usage: Option<PendingImportScriptSource>,
 
     error_dialog: Controller<error_dialog::Dialog>,
+    entity_dialogs: Controller<entity_dialogs::EntityDialogs>,
 
     general_planning: Controller<general_planning::GeneralPlanning>,
     subjects: Controller<subjects::Subjects>,
@@ -762,7 +765,7 @@ impl EditorPanel {
                     .params
                     .subjects
                     .clone(),
-                week_pattern_ctx,
+                week_pattern_ctx.clone(),
                 self.data
                     .get_data()
                     .get_inner_data()
@@ -881,6 +884,13 @@ impl EditorPanel {
             .sender()
             .send(advanced_tools::AdvancedToolsInput::Update(
                 advanced_tools::Stats::from_inner_data(self.data.get_data().get_inner_data()),
+            ))
+            .unwrap();
+        self.entity_dialogs
+            .sender()
+            .send(entity_dialogs::EntityDialogsInput::Update(
+                self.data.get_data().get_inner_data().params.clone(),
+                week_pattern_ctx,
             ))
             .unwrap();
     }
@@ -1329,22 +1339,12 @@ impl Component for EditorPanel {
             colloscope::Colloscope::builder()
                 .launch(())
                 .forward(sender.input_sender(), |op| match op {
-                    ColloscopeOutput::UpdateOp(op) => EditorInput::UpdateOp(
-                        collomatique_ops::UpdateOp::Colloscope(op),
-                        PanelNumbers::Colloscope,
-                    ),
-                    ColloscopeOutput::UpdateGeneralPlanning(op) => EditorInput::UpdateOp(
-                        collomatique_ops::UpdateOp::GeneralPlanning(op),
-                        PanelNumbers::Colloscope,
-                    ),
-                    ColloscopeOutput::UpdateDisplayConfig(op) => EditorInput::UpdateOp(
-                        collomatique_ops::UpdateOp::DisplayConfig(op),
-                        PanelNumbers::Colloscope,
-                    ),
-                    ColloscopeOutput::UpdateGroupLists(op) => EditorInput::UpdateOp(
-                        collomatique_ops::UpdateOp::GroupLists(op),
-                        PanelNumbers::Colloscope,
-                    ),
+                    ColloscopeOutput::UpdateOp(op) => {
+                        EditorInput::UpdateOp(op, PanelNumbers::Colloscope)
+                    }
+                    ColloscopeOutput::DirectEdit(req) => {
+                        EditorInput::DirectEdit(req, PanelNumbers::Colloscope)
+                    }
                     ColloscopeOutput::NewColloscope(id, colloscope) => {
                         EditorInput::InstallSolverColloscope(id, colloscope)
                     }
@@ -1524,6 +1524,15 @@ impl Component for EditorPanel {
                 error_dialog::DialogOutput::PresentParent => EditorInput::PresentParent,
             });
 
+        let entity_dialogs = entity_dialogs::EntityDialogs::builder()
+            .launch(root.clone().upcast::<gtk::Widget>())
+            .forward(sender.input_sender(), |msg| match msg {
+                entity_dialogs::EntityDialogsOutput::UpdateOp(op, panel) => {
+                    EditorInput::UpdateOp(op, panel)
+                }
+                entity_dialogs::EntityDialogsOutput::PresentParent => EditorInput::PresentParent,
+            });
+
         let warning_op_dialog = warning_op::Dialog::builder()
             .transient_for(&root)
             .launch(())
@@ -1576,6 +1585,7 @@ impl Component for EditorPanel {
             pending_import_script: None,
             pending_script_usage: None,
             error_dialog,
+            entity_dialogs,
             general_planning,
             subjects,
             teachers,
@@ -1919,6 +1929,12 @@ impl Component for EditorPanel {
             }
             EditorInput::UpdateOp(op, panel) => {
                 self.handle_update_op(op, panel, sender, root);
+            }
+            EditorInput::DirectEdit(req, panel) => {
+                self.entity_dialogs
+                    .sender()
+                    .send(entity_dialogs::EntityDialogsInput::Open(req, panel))
+                    .unwrap();
             }
             EditorInput::InstallSolverColloscope(id, colloscope) => {
                 let op = collomatique_ops::UpdateOp::Colloscope(

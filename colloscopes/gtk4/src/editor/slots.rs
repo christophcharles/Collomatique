@@ -9,7 +9,7 @@ use collomatique_ops::{SlotsUpdateOp, WeekPatternsUpdateOp};
 
 use crate::editor::week_patterns::WeekPatternContext;
 
-mod slot_params;
+pub(crate) mod slot_params;
 mod slots_display;
 
 #[derive(Debug)]

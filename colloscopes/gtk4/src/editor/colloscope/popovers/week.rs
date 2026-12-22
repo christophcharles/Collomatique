@@ -15,7 +15,7 @@ use collomatique_state_colloscopes::WeekId;
 use collomatique_state_colloscopes::colloscope_params::Parameters;
 use collomatique_state_colloscopes::display_config::{Color, DisplayConfig, DisplayPalette};
 
-use super::appearance_dialog;
+use super::super::appearance_dialog;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct CustomSwatch {
@@ -839,7 +839,7 @@ fn format_hex(color: Color) -> String {
 
 /// Builds the swatches for all active palette defaults, deduplicating identical
 /// RGB values and always placing this column's own automatic default leftmost.
-pub(super) fn build_default_swatches(
+pub(in super::super) fn build_default_swatches(
     palette: &DisplayPalette,
     has_interrogations: bool,
     has_annotation: bool,
@@ -921,7 +921,7 @@ pub(super) fn build_default_swatches(
 /// Colors that already appear in `default_swatches` are omitted unless they
 /// carry at least one annotation, avoiding redundant unlabelled duplicates when
 /// a palette default color is forced onto a plain week.
-pub(super) fn build_custom_swatches(
+pub(in super::super) fn build_custom_swatches(
     params: &Parameters,
     display_config: &DisplayConfig,
     default_swatches: &[DefaultSwatch],
@@ -987,7 +987,7 @@ pub(super) fn build_custom_swatches(
 /// Resolves the effective background color of a week column using the exact
 /// priority shared with the grid and XLSX export:
 /// forced week color > no-interrogation color > annotation color (if enabled) > background color.
-pub(super) fn resolve_effective_week_color(
+pub(in super::super) fn resolve_effective_week_color(
     display_config: &DisplayConfig,
     week_id: WeekId,
     has_interrogations: bool,

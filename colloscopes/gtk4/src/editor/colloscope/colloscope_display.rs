@@ -16,10 +16,10 @@ use collomatique_state_colloscopes::{
     GroupListId, PeriodId, SlotId, SubjectId, TextOrientation, WeekId,
 };
 
-use super::interrogation_popover::{
+use super::popovers::interrogation::{
     self, PopoverGroupInfo, PopoverInput, PopoverOpenData, PopoverSyncData,
 };
-use super::{slot_orientation_popover, week_color_popover};
+use super::popovers::{slot, week};
 
 mod grid_canvas;
 mod grid_layout;
@@ -89,9 +89,9 @@ pub struct Display {
     issue: Option<DisplayIssue>,
     grid_model: GridModel,
     canvas: ColloscopeGridCanvas,
-    interrogation_popover: Controller<interrogation_popover::Popover>,
-    week_color_popover: Controller<week_color_popover::Popover>,
-    slot_orientation_popover: Controller<slot_orientation_popover::Popover>,
+    interrogation_popover: Controller<interrogation::Popover>,
+    week_color_popover: Controller<week::Popover>,
+    slot_orientation_popover: Controller<slot::Popover>,
     open_popover: Option<OpenPopoverTarget>,
     dismissed_target_on_press: Option<OpenPopoverTarget>,
 }
@@ -225,46 +225,47 @@ impl Component for Display {
             });
         }
 
-        let interrogation_popover = interrogation_popover::Popover::builder()
-            .launch(())
-            .forward(sender.input_sender(), |msg| match msg {
-                interrogation_popover::PopoverOutput::UpdateGroups(slot_id, week_id, groups) => {
-                    DisplayInput::PopoverUpdateGroups(slot_id, week_id, groups)
-                }
-                interrogation_popover::PopoverOutput::Closed => {
-                    DisplayInput::PopoverClosed(PopoverKind::Interrogation)
-                }
-            });
+        let interrogation_popover =
+            interrogation::Popover::builder()
+                .launch(())
+                .forward(sender.input_sender(), |msg| match msg {
+                    interrogation::PopoverOutput::UpdateGroups(slot_id, week_id, groups) => {
+                        DisplayInput::PopoverUpdateGroups(slot_id, week_id, groups)
+                    }
+                    interrogation::PopoverOutput::Closed => {
+                        DisplayInput::PopoverClosed(PopoverKind::Interrogation)
+                    }
+                });
 
-        let week_color_popover = week_color_popover::Popover::builder().launch(()).forward(
-            sender.input_sender(),
-            |msg| match msg {
-                week_color_popover::PopoverOutput::SetWeekStatus(week_id, active) => {
-                    DisplayInput::PopoverSetWeekStatus(week_id, active)
-                }
-                week_color_popover::PopoverOutput::SetWeekAnnotation(week_id, annotation) => {
-                    DisplayInput::PopoverSetWeekAnnotation(week_id, annotation)
-                }
-                week_color_popover::PopoverOutput::SetWeekColor(week_id, color) => {
-                    DisplayInput::PopoverSetWeekColor(week_id, color)
-                }
-                week_color_popover::PopoverOutput::Closed => {
-                    DisplayInput::PopoverClosed(PopoverKind::WeekColor)
-                }
-            },
-        );
+        let week_color_popover =
+            week::Popover::builder()
+                .launch(())
+                .forward(sender.input_sender(), |msg| match msg {
+                    week::PopoverOutput::SetWeekStatus(week_id, active) => {
+                        DisplayInput::PopoverSetWeekStatus(week_id, active)
+                    }
+                    week::PopoverOutput::SetWeekAnnotation(week_id, annotation) => {
+                        DisplayInput::PopoverSetWeekAnnotation(week_id, annotation)
+                    }
+                    week::PopoverOutput::SetWeekColor(week_id, color) => {
+                        DisplayInput::PopoverSetWeekColor(week_id, color)
+                    }
+                    week::PopoverOutput::Closed => {
+                        DisplayInput::PopoverClosed(PopoverKind::WeekColor)
+                    }
+                });
 
-        let slot_orientation_popover = slot_orientation_popover::Popover::builder()
-            .launch(())
-            .forward(sender.input_sender(), |msg| match msg {
-                slot_orientation_popover::PopoverOutput::SetSlotOrientation(
-                    slot_id,
-                    orientation,
-                ) => DisplayInput::PopoverSetSlotOrientation(slot_id, orientation),
-                slot_orientation_popover::PopoverOutput::Closed => {
-                    DisplayInput::PopoverClosed(PopoverKind::SlotOrientation)
-                }
-            });
+        let slot_orientation_popover =
+            slot::Popover::builder()
+                .launch(())
+                .forward(sender.input_sender(), |msg| match msg {
+                    slot::PopoverOutput::SetSlotOrientation(slot_id, orientation) => {
+                        DisplayInput::PopoverSetSlotOrientation(slot_id, orientation)
+                    }
+                    slot::PopoverOutput::Closed => {
+                        DisplayInput::PopoverClosed(PopoverKind::SlotOrientation)
+                    }
+                });
 
         let model = Display {
             params: Parameters::default(),
@@ -629,13 +630,13 @@ impl Display {
             PopoverKind::WeekColor => {
                 self.week_color_popover
                     .sender()
-                    .send(week_color_popover::PopoverInput::Close)
+                    .send(week::PopoverInput::Close)
                     .unwrap();
             }
             PopoverKind::SlotOrientation => {
                 self.slot_orientation_popover
                     .sender()
-                    .send(slot_orientation_popover::PopoverInput::Close)
+                    .send(slot::PopoverInput::Close)
                     .unwrap();
             }
         }
@@ -648,10 +649,7 @@ impl Display {
         Some(prev)
     }
 
-    fn build_week_popover_sync_data(
-        &self,
-        week_id: WeekId,
-    ) -> Option<week_color_popover::PopoverSyncData> {
+    fn build_week_popover_sync_data(&self, week_id: WeekId) -> Option<week::PopoverSyncData> {
         let week = self.params.weeks.find_week(week_id)?;
         let global_week_pos = self
             .params
@@ -680,24 +678,21 @@ impl Display {
             .unwrap_or_default();
 
         let forced_color = self.display_config.forced_week_color(week_id);
-        let effective_color = week_color_popover::resolve_effective_week_color(
+        let effective_color = week::resolve_effective_week_color(
             &self.display_config,
             week_id,
             week.interrogations,
             week.annotation.is_some(),
         );
-        let default_swatches = week_color_popover::build_default_swatches(
+        let default_swatches = week::build_default_swatches(
             &self.display_config.palette,
             week.interrogations,
             week.annotation.is_some(),
         );
-        let custom_swatches = week_color_popover::build_custom_swatches(
-            &self.params,
-            &self.display_config,
-            &default_swatches,
-        );
+        let custom_swatches =
+            week::build_custom_swatches(&self.params, &self.display_config, &default_swatches);
 
-        Some(week_color_popover::PopoverSyncData {
+        Some(week::PopoverSyncData {
             title,
             subtitle,
             has_interrogations: week.interrogations,
@@ -709,10 +704,7 @@ impl Display {
         })
     }
 
-    fn build_slot_popover_sync_data(
-        &self,
-        slot_id: SlotId,
-    ) -> Option<slot_orientation_popover::PopoverSyncData> {
+    fn build_slot_popover_sync_data(&self, slot_id: SlotId) -> Option<slot::PopoverSyncData> {
         let (subject_id, slot) = self.params.slots.find_slot_with_subject(slot_id)?;
         let subject = self.params.subjects.find_subject(subject_id)?;
         let teacher = self.params.teachers.teacher_map.get(&slot.teacher_id)?;
@@ -727,7 +719,7 @@ impl Display {
         let default_orientation = TextOrientation::default_for_subject(subject);
         let forced_orientation = self.display_config.forced_slot_orientation(slot_id);
 
-        Some(slot_orientation_popover::PopoverSyncData {
+        Some(slot::PopoverSyncData {
             title,
             subtitle,
             default_orientation,
@@ -785,20 +777,18 @@ impl Display {
         self.canvas.set_open_target(Some(target));
         self.week_color_popover
             .sender()
-            .send(week_color_popover::PopoverInput::Open(
-                week_color_popover::PopoverOpenData {
-                    week_id,
-                    title: sync_data.title,
-                    subtitle: sync_data.subtitle,
-                    has_interrogations: sync_data.has_interrogations,
-                    annotation: sync_data.annotation,
-                    forced_color: sync_data.forced_color,
-                    effective_color: sync_data.effective_color,
-                    custom_swatches: sync_data.custom_swatches,
-                    default_swatches: sync_data.default_swatches,
-                    pointing_to,
-                },
-            ))
+            .send(week::PopoverInput::Open(week::PopoverOpenData {
+                week_id,
+                title: sync_data.title,
+                subtitle: sync_data.subtitle,
+                has_interrogations: sync_data.has_interrogations,
+                annotation: sync_data.annotation,
+                forced_color: sync_data.forced_color,
+                effective_color: sync_data.effective_color,
+                custom_swatches: sync_data.custom_swatches,
+                default_swatches: sync_data.default_swatches,
+                pointing_to,
+            }))
             .unwrap();
     }
 
@@ -818,16 +808,14 @@ impl Display {
         self.canvas.set_open_target(Some(target));
         self.slot_orientation_popover
             .sender()
-            .send(slot_orientation_popover::PopoverInput::Open(
-                slot_orientation_popover::PopoverOpenData {
-                    slot_id,
-                    title: sync_data.title,
-                    subtitle: sync_data.subtitle,
-                    default_orientation: sync_data.default_orientation,
-                    forced_orientation: sync_data.forced_orientation,
-                    pointing_to,
-                },
-            ))
+            .send(slot::PopoverInput::Open(slot::PopoverOpenData {
+                slot_id,
+                title: sync_data.title,
+                subtitle: sync_data.subtitle,
+                default_orientation: sync_data.default_orientation,
+                forced_orientation: sync_data.forced_orientation,
+                pointing_to,
+            }))
             .unwrap();
     }
 
@@ -858,7 +846,7 @@ impl Display {
                     Some(sync_data) => {
                         self.week_color_popover
                             .sender()
-                            .send(week_color_popover::PopoverInput::Sync(sync_data))
+                            .send(week::PopoverInput::Sync(sync_data))
                             .unwrap();
                     }
                     None => {
@@ -871,7 +859,7 @@ impl Display {
                     Some(sync_data) => {
                         self.slot_orientation_popover
                             .sender()
-                            .send(slot_orientation_popover::PopoverInput::Sync(sync_data))
+                            .send(slot::PopoverInput::Sync(sync_data))
                             .unwrap();
                     }
                     None => {

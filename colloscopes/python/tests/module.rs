@@ -9316,6 +9316,7 @@ fn subjects_are_added_rewritten_moved_and_removed() {
     let remove_label = label(SubjectsUpdateOp::DeleteSubject(rich));
     let move_up_label = label(SubjectsUpdateOp::MoveSubjectUp(rich));
     let move_down_label = label(SubjectsUpdateOp::MoveSubjectDown(rich));
+    let move_to_label = label(SubjectsUpdateOp::ChangeSubjectPosition(rich, 0));
     let exclude_label = label(SubjectsUpdateOp::UpdatePeriodStatus(
         rich,
         first_period,
@@ -9335,6 +9336,7 @@ fn subjects_are_added_rewritten_moved_and_removed() {
         globals.set_item("remove_label", &remove_label)?;
         globals.set_item("move_up_label", &move_up_label)?;
         globals.set_item("move_down_label", &move_down_label)?;
+        globals.set_item("move_to_label", &move_to_label)?;
         globals.set_item("exclude_label", &exclude_label)?;
         globals.set_item("include_label", &include_label)?;
         Ok(())

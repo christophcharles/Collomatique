@@ -7,7 +7,7 @@ use collomatique_ops::{SubjectsUpdateOp, WeekPatternsUpdateOp};
 
 use crate::editor::week_patterns::WeekPatternContext;
 
-mod subject_params;
+pub(crate) mod subject_params;
 mod subjects_display;
 
 #[derive(Debug)]

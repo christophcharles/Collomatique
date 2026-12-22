@@ -7,8 +7,8 @@ use relm4::{adw, gtk};
 use collomatique_ops::GeneralPlanningUpdateOp;
 
 mod annotation_dialog;
-mod period_cut;
-mod period_duration;
+pub(crate) mod period_cut;
+pub(crate) mod period_duration;
 mod periods_display;
 mod select_start_date;
 

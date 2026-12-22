@@ -478,13 +478,25 @@ fn gen_general_planning(
 fn gen_subjects(rng: &mut ChaCha8Rng, pools: &Pools, invalid: bool) -> SubjectsUpdateOp {
     if invalid {
         let ghost = unsafe { SubjectId::new(dangling(rng)) };
-        return match rng.random_range(0..3) {
+        return match rng.random_range(0..5) {
             0 => SubjectsUpdateOp::DeleteSubject(ghost),
             1 => SubjectsUpdateOp::UpdateSubject(
                 ghost,
                 synth::subject(rng, &pools.period_ids, &[], true).parameters,
                 None,
             ),
+            2 => SubjectsUpdateOp::ChangeSubjectPosition(ghost, 0),
+            3 => {
+                let target = if pools.subject_ids.is_empty() {
+                    ghost
+                } else {
+                    pick(rng, &pools.subject_ids)
+                };
+                SubjectsUpdateOp::ChangeSubjectPosition(
+                    target,
+                    pools.subject_ids.len() + rng.random_range(0..3),
+                )
+            }
             _ => SubjectsUpdateOp::UpdatePeriodStatus(
                 ghost,
                 some_period(rng, pools),
@@ -503,7 +515,10 @@ fn gen_subjects(rng: &mut ChaCha8Rng, pools: &Pools, invalid: bool) -> SubjectsU
         0
     };
 
-    match weighted(rng, &[add_w, live_w, live_w, move_w, move_w, status_w]) {
+    match weighted(
+        rng,
+        &[add_w, live_w, live_w, move_w, move_w, move_w, status_w],
+    ) {
         0 => {
             let with_interrogation = rng.random_bool(0.75);
             let subject = synth::subject(
@@ -548,6 +563,10 @@ fn gen_subjects(rng: &mut ChaCha8Rng, pools: &Pools, invalid: bool) -> SubjectsU
         2 => SubjectsUpdateOp::DeleteSubject(pick(rng, &pools.subject_ids)),
         3 => SubjectsUpdateOp::MoveSubjectUp(pick(rng, &pools.subject_ids)),
         4 => SubjectsUpdateOp::MoveSubjectDown(pick(rng, &pools.subject_ids)),
+        5 => SubjectsUpdateOp::ChangeSubjectPosition(
+            pick(rng, &pools.subject_ids),
+            rng.random_range(0..n),
+        ),
         _ => SubjectsUpdateOp::UpdatePeriodStatus(
             pick(rng, &pools.subject_ids),
             pick(rng, &pools.period_ids),

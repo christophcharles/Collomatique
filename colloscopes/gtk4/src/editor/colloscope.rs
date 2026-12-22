@@ -42,9 +42,7 @@ mod appearance_dialog;
 mod blame_dialog;
 mod colloscope_display;
 mod group_lists_window;
-mod interrogation_popover;
-mod slot_orientation_popover;
-mod week_color_popover;
+mod popovers;
 
 /// Build the incremental epoch payload from the freshly-built model: every `StudentInGroup` base
 /// variable is solved first (epoch 0), then each `GroupInInterrogation` variable is solved in the
@@ -144,10 +142,9 @@ pub enum ColloscopeCommandOutput {
 
 #[derive(Debug)]
 pub enum ColloscopeOutput {
-    UpdateOp(ColloscopeUpdateOp),
-    UpdateGeneralPlanning(GeneralPlanningUpdateOp),
-    UpdateDisplayConfig(DisplayConfigUpdateOp),
-    UpdateGroupLists(GroupListsUpdateOp),
+    UpdateOp(collomatique_ops::UpdateOp),
+    #[allow(dead_code)]
+    DirectEdit(crate::editor::entity_dialogs::DirectEditRequest),
     NewColloscope(
         SolveId,
         collomatique_state_colloscopes::colloscopes::Colloscope,
@@ -940,19 +937,25 @@ impl Component for Colloscope {
                     return;
                 }
                 sender
-                    .output(ColloscopeOutput::UpdateDisplayConfig(
-                        DisplayConfigUpdateOp::UpdateDisplayConfig(contents),
+                    .output(ColloscopeOutput::UpdateOp(
+                        collomatique_ops::UpdateOp::DisplayConfig(
+                            DisplayConfigUpdateOp::UpdateDisplayConfig(contents),
+                        ),
                     ))
                     .unwrap();
             }
             ColloscopeInput::UpdateGeneralPlanning(op) => {
                 sender
-                    .output(ColloscopeOutput::UpdateGeneralPlanning(op))
+                    .output(ColloscopeOutput::UpdateOp(
+                        collomatique_ops::UpdateOp::GeneralPlanning(op),
+                    ))
                     .unwrap();
             }
             ColloscopeInput::UpdateDisplayConfig(op) => {
                 sender
-                    .output(ColloscopeOutput::UpdateDisplayConfig(op))
+                    .output(ColloscopeOutput::UpdateOp(
+                        collomatique_ops::UpdateOp::DisplayConfig(op),
+                    ))
                     .unwrap();
             }
             ColloscopeInput::ShowGroupLists => {
@@ -974,29 +977,40 @@ impl Component for Colloscope {
             }) => {
                 sender
                     .output(ColloscopeOutput::UpdateOp(
-                        ColloscopeUpdateOp::UpdateColloscopeGroupList(group_list_id, placements),
+                        collomatique_ops::UpdateOp::Colloscope(
+                            ColloscopeUpdateOp::UpdateColloscopeGroupList(
+                                group_list_id,
+                                placements,
+                            ),
+                        ),
                     ))
                     .unwrap();
             }
             ColloscopeInput::ClearGroupList(group_list_id) => {
                 sender
                     .output(ColloscopeOutput::UpdateOp(
-                        ColloscopeUpdateOp::EraseGroupList(group_list_id),
+                        collomatique_ops::UpdateOp::Colloscope(ColloscopeUpdateOp::EraseGroupList(
+                            group_list_id,
+                        )),
                     ))
                     .unwrap();
             }
             ColloscopeInput::UpdateGroupLists(op) => {
                 sender
-                    .output(ColloscopeOutput::UpdateGroupLists(op))
+                    .output(ColloscopeOutput::UpdateOp(
+                        collomatique_ops::UpdateOp::GroupLists(op),
+                    ))
                     .unwrap();
             }
             ColloscopeInput::UpdateInterrogation(slot_id, week_id, assigned_groups) => {
                 sender
                     .output(ColloscopeOutput::UpdateOp(
-                        ColloscopeUpdateOp::UpdateColloscopeInterrogation(
-                            slot_id,
-                            week_id,
-                            assigned_groups,
+                        collomatique_ops::UpdateOp::Colloscope(
+                            ColloscopeUpdateOp::UpdateColloscopeInterrogation(
+                                slot_id,
+                                week_id,
+                                assigned_groups,
+                            ),
                         ),
                     ))
                     .unwrap();
@@ -1004,7 +1018,7 @@ impl Component for Colloscope {
             ColloscopeInput::EraseColloscopeClicked => {
                 sender
                     .output(ColloscopeOutput::UpdateOp(
-                        ColloscopeUpdateOp::EraseColloscope,
+                        collomatique_ops::UpdateOp::Colloscope(ColloscopeUpdateOp::EraseColloscope),
                     ))
                     .unwrap();
             }
