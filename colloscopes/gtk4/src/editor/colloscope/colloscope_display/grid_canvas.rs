@@ -11,7 +11,7 @@ use gtk::prelude::{
 use gtk::subclass::prelude::*;
 use relm4::gtk;
 
-use collomatique_state_colloscopes::{SlotId, TextOrientation, WeekId};
+use collomatique_state_colloscopes::{PeriodId, SlotId, TextOrientation, WeekId};
 
 use super::grid_layout::{
     CELL_H_PADDING, ColumnWidthHints, ColumnWidthOverrides, FixedColKind, GridLayout, HitTarget,
@@ -27,6 +27,7 @@ const FREEZE_SHADOW_SIZE: f64 = 6.0;
 pub(super) enum OpenPopoverTarget {
     Cell(SlotId, WeekId),
     WeekHeader(WeekId),
+    PeriodHeader(PeriodId),
     RowHeader(SlotId),
 }
 
@@ -34,11 +35,13 @@ pub(super) enum OpenPopoverTarget {
 enum OpenCoords {
     Cell { row: usize, col: usize },
     WeekHeader { col: usize },
+    PeriodHeader { period_idx: usize },
     RowHeader { row: usize },
 }
 
 type CellClickCallback = Box<dyn Fn(SlotId, WeekId, gdk::Rectangle)>;
 type WeekHeaderClickCallback = Box<dyn Fn(WeekId, gdk::Rectangle)>;
+type PeriodHeaderClickCallback = Box<dyn Fn(PeriodId, gdk::Rectangle)>;
 type RowHeaderClickCallback = Box<dyn Fn(SlotId, gdk::Rectangle)>;
 type ScrolledCallback = Box<dyn Fn()>;
 
@@ -65,6 +68,7 @@ mod imp {
         pub(super) syncing_adj: Cell<bool>,
         pub(super) on_cell_clicked: RefCell<Option<CellClickCallback>>,
         pub(super) on_week_header_clicked: RefCell<Option<WeekHeaderClickCallback>>,
+        pub(super) on_period_header_clicked: RefCell<Option<PeriodHeaderClickCallback>>,
         pub(super) on_row_header_clicked: RefCell<Option<RowHeaderClickCallback>>,
         pub(super) on_scrolled: RefCell<Option<ScrolledCallback>>,
     }
@@ -91,6 +95,7 @@ mod imp {
                 syncing_adj: Cell::new(false),
                 on_cell_clicked: RefCell::new(None),
                 on_week_header_clicked: RefCell::new(None),
+                on_period_header_clicked: RefCell::new(None),
                 on_row_header_clicked: RefCell::new(None),
                 on_scrolled: RefCell::new(None),
             }
@@ -317,6 +322,13 @@ impl ColloscopeGridCanvas {
         *self.imp().on_week_header_clicked.borrow_mut() = Some(Box::new(f));
     }
 
+    pub fn set_on_period_header_clicked<F>(&self, f: F)
+    where
+        F: Fn(PeriodId, gdk::Rectangle) + 'static,
+    {
+        *self.imp().on_period_header_clicked.borrow_mut() = Some(Box::new(f));
+    }
+
     pub fn set_on_row_header_clicked<F>(&self, f: F)
     where
         F: Fn(SlotId, gdk::Rectangle) + 'static,
@@ -393,6 +405,9 @@ impl ColloscopeGridCanvas {
                 OpenPopoverTarget::WeekHeader(week_id) => model
                     .find_week_col(week_id)
                     .map(|col| OpenCoords::WeekHeader { col }),
+                OpenPopoverTarget::PeriodHeader(period_id) => model
+                    .find_period_idx(period_id)
+                    .map(|period_idx| OpenCoords::PeriodHeader { period_idx }),
                 OpenPopoverTarget::RowHeader(slot_id) => model
                     .find_slot_row(slot_id)
                     .map(|row| OpenCoords::RowHeader { row }),
@@ -566,6 +581,9 @@ impl ColloscopeGridCanvas {
                     .and_then(|r| r.cells.get(col))
                     .is_some_and(|c| c.is_clickable()),
                 HitTarget::WeekHeader { col } => col < imp.model.borrow().weeks.len(),
+                HitTarget::PeriodHeader { period_idx } => {
+                    period_idx < imp.model.borrow().periods.len()
+                }
                 HitTarget::RowHeader { row, .. } => row < imp.model.borrow().rows.len(),
                 _ => false,
             };
@@ -783,6 +801,27 @@ impl ColloscopeGridCanvas {
                     cb(week_id, rect_to_gdk(rect));
                 }
             }
+            HitTarget::PeriodHeader { period_idx } => {
+                let Some(period_id) = imp
+                    .model
+                    .borrow()
+                    .periods
+                    .get(period_idx)
+                    .map(|p| p.period_id)
+                else {
+                    return;
+                };
+                let Some(rect) = imp
+                    .layout
+                    .borrow()
+                    .period_header_viewport_rect(period_idx, sx, sy, vw, vh, frozen)
+                else {
+                    return;
+                };
+                if let Some(cb) = imp.on_period_header_clicked.borrow().as_ref() {
+                    cb(period_id, rect_to_gdk(rect));
+                }
+            }
             HitTarget::RowHeader { row, col } => {
                 let Some(slot_id) = imp.model.borrow().rows.get(row).map(|r| r.slot_id) else {
                     return;
@@ -798,10 +837,7 @@ impl ColloscopeGridCanvas {
                     cb(slot_id, rect_to_gdk(rect));
                 }
             }
-            HitTarget::SubjectBlockHeader { .. }
-            | HitTarget::PeriodHeader { .. }
-            | HitTarget::CornerHeader
-            | HitTarget::None => {}
+            HitTarget::SubjectBlockHeader { .. } | HitTarget::CornerHeader | HitTarget::None => {}
         }
     }
 
@@ -887,14 +923,9 @@ impl ColloscopeGridCanvas {
                 .zip(model.weeks.get(col))
                 .map(|(cell, week)| cell.tooltip(week)),
             HitTarget::WeekHeader { col } => model.weeks.get(col).map(|w| w.header_tooltip()),
-            HitTarget::PeriodHeader { period_idx } => model.periods.get(period_idx).map(|p| {
-                let w = if p.week_count == 1 {
-                    "1 semaine".to_string()
-                } else {
-                    format!("{} semaines", p.week_count)
-                };
-                format!("{} ({w})", p.full_title)
-            }),
+            HitTarget::PeriodHeader { period_idx } => {
+                model.periods.get(period_idx).map(|p| p.header_tooltip())
+            }
             HitTarget::RowHeader { row, col } => model.rows.get(row).map(|r| {
                 let header = match col {
                     FixedColKind::Teacher => format!("{} : {}", r.subject_name, r.teacher_name),
@@ -1693,15 +1724,21 @@ impl ColloscopeGridCanvas {
             if px + pw <= first_x || px >= last_x {
                 continue;
             }
-            snapshot.append_color(
-                &pal.period_header_bg.to_rgba(1.0),
-                &graphene::Rect::new(
-                    px as f32,
-                    layout.period_row_y as f32,
-                    pw as f32,
-                    layout.period_row_h as f32,
-                ),
+            let rect = graphene::Rect::new(
+                px as f32,
+                layout.period_row_y as f32,
+                pw as f32,
+                layout.period_row_h as f32,
             );
+            snapshot.append_color(&pal.period_header_bg.to_rgba(1.0), &rect);
+            let is_hovered_period = hovered == HitTarget::PeriodHeader { period_idx: p_idx };
+            let is_open_period =
+                open_target == Some(OpenCoords::PeriodHeader { period_idx: p_idx });
+            if is_hovered_period {
+                snapshot.append_color(&pal.accent.to_rgba(0.10), &rect);
+            } else if is_open_period {
+                snapshot.append_color(&pal.accent.to_rgba(0.08), &rect);
+            }
             let avail_w = (pw - 12.0).max(1.0);
             let chosen = self.pick_fitting_label(
                 &[
@@ -1926,6 +1963,30 @@ impl ColloscopeGridCanvas {
                 cr.move_to(cx + layout.week_col_w - 0.5, 0.0);
                 cr.line_to(cx + layout.week_col_w - 0.5, layout.frozen_top_h);
                 let _ = cr.stroke();
+            }
+        }
+
+        // Focused / hovered period header outline
+        if layout.period_row_h > 0.0 {
+            for (p_idx, &(px, pw)) in layout.period_spans.iter().enumerate() {
+                if px + pw <= first_x || px >= last_x {
+                    continue;
+                }
+                let is_open_period =
+                    open_target == Some(OpenCoords::PeriodHeader { period_idx: p_idx });
+                let is_hovered_period = hovered == HitTarget::PeriodHeader { period_idx: p_idx };
+                if is_open_period || is_hovered_period {
+                    let width = if is_open_period { 2.0 } else { 1.5 };
+                    draw_cell_outline(
+                        snapshot,
+                        px,
+                        layout.period_row_y,
+                        pw,
+                        layout.period_row_h,
+                        pal.accent,
+                        width,
+                    );
+                }
             }
         }
 

@@ -297,10 +297,42 @@ pub(crate) struct PeriodHeaderModel {
     pub period_index: usize,
     pub first_col: usize,
     pub week_count: usize,
+    pub active_week_count: usize,
+    pub date_range: Option<String>,
     pub full_title: String,
     pub medium_title: String,
     pub short_title: String,
     pub compact_title: String,
+}
+
+pub(crate) fn format_period_duration(week_count: usize, active_week_count: usize) -> String {
+    let week_word = if week_count <= 1 {
+        "semaine"
+    } else {
+        "semaines"
+    };
+    if week_count == 0 || active_week_count == week_count {
+        format!("{week_count} {week_word}")
+    } else {
+        format!("{week_count} {week_word} · {active_week_count} avec colles")
+    }
+}
+
+impl PeriodHeaderModel {
+    pub fn header_tooltip(&self) -> String {
+        let mut lines = Vec::new();
+        let title = match &self.date_range {
+            Some(range) => format!("Période {} : {range}", self.period_index + 1),
+            None => format!("Période {}", self.period_index + 1),
+        };
+        lines.push(title);
+        lines.push(format_period_duration(
+            self.week_count,
+            self.active_week_count,
+        ));
+        lines.push("Cliquer pour gérer la période".to_string());
+        lines.join("\n")
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -416,13 +448,18 @@ impl GridModel {
         for (period_index, period_id) in params
             .periods
             .period_ids()
-            .filter(|&id| params.weeks.week_count_for_period(id).unwrap_or(0) > 0)
             .enumerate()
+            .filter(|&(_, id)| params.weeks.week_count_for_period(id).unwrap_or(0) > 0)
         {
             let week_count = params.weeks.week_count_for_period(period_id).unwrap_or(0);
+            let active_week_count = params
+                .weeks
+                .weeks_for_period(period_id)
+                .map(|weeks| weeks.filter(|(_, w)| w.interrogations).count())
+                .unwrap_or(0);
             let first_col = weeks.len();
 
-            let (full_title, medium_title) = match first_monday {
+            let (date_range, full_title, medium_title) = match first_monday {
                 Some(monday) => {
                     let start = monday
                         .checked_add_days(chrono::Days::new(7 * global_week_index as u64))
@@ -431,6 +468,11 @@ impl GridModel {
                         .checked_add_days(chrono::Days::new(7 * week_count as u64 - 1))
                         .expect("valid end date");
                     (
+                        Some(format!(
+                            "Du {} au {}",
+                            start.format("%d/%m/%Y"),
+                            end.format("%d/%m/%Y"),
+                        )),
                         format!(
                             "Période {} du {} au {}",
                             period_index + 1,
@@ -447,7 +489,7 @@ impl GridModel {
                 }
                 None => {
                     let title = format!("Période {}", period_index + 1);
-                    (title.clone(), title)
+                    (None, title.clone(), title)
                 }
             };
 
@@ -456,6 +498,8 @@ impl GridModel {
                 period_index,
                 first_col,
                 week_count,
+                active_week_count,
+                date_range,
                 full_title,
                 medium_title,
                 short_title: format!("Période {}", period_index + 1),
@@ -655,6 +699,10 @@ impl GridModel {
             has_annotations,
             cell_violations,
         }
+    }
+
+    pub fn find_period_idx(&self, period_id: PeriodId) -> Option<usize> {
+        self.periods.iter().position(|p| p.period_id == period_id)
     }
 
     pub fn find_week_col(&self, week_id: WeekId) -> Option<usize> {
@@ -1588,5 +1636,213 @@ mod tests {
             inactive_annotated_with_date.header_tooltip(),
             "Semaine 5 : Du 29/09/2025 au 05/10/2025\nSemaine sans colle\nAnnotation : Vacances\nCliquer pour configurer la semaine"
         );
+    }
+
+    #[test]
+    fn period_header_tooltip_and_duration_summary_format_all_cases() {
+        use collomatique_state_colloscopes::ids::Id;
+
+        assert_eq!(format_period_duration(0, 0), "0 semaine");
+        assert_eq!(format_period_duration(1, 1), "1 semaine");
+        assert_eq!(format_period_duration(1, 0), "1 semaine · 0 avec colles");
+        assert_eq!(format_period_duration(4, 4), "4 semaines");
+        assert_eq!(format_period_duration(4, 3), "4 semaines · 3 avec colles");
+        assert_eq!(format_period_duration(4, 0), "4 semaines · 0 avec colles");
+
+        let make_period = |period_index: usize,
+                           week_count: usize,
+                           active_week_count: usize,
+                           date_range: Option<&str>| PeriodHeaderModel {
+            period_id: unsafe { PeriodId::new(period_index as u64 + 1) },
+            period_index,
+            first_col: 0,
+            week_count,
+            active_week_count,
+            date_range: date_range.map(str::to_string),
+            full_title: format!("Période {}", period_index + 1),
+            medium_title: format!("Période {}", period_index + 1),
+            short_title: format!("Période {}", period_index + 1),
+            compact_title: format!("P{}", period_index + 1),
+        };
+
+        let single_no_date = make_period(0, 1, 1, None);
+        assert_eq!(
+            single_no_date.header_tooltip(),
+            "Période 1\n1 semaine\nCliquer pour gérer la période"
+        );
+
+        let multi_partial_with_date = make_period(1, 5, 3, Some("Du 08/09/2025 au 12/10/2025"));
+        assert_eq!(
+            multi_partial_with_date.header_tooltip(),
+            "Période 2 : Du 08/09/2025 au 12/10/2025\n5 semaines · 3 avec colles\nCliquer pour gérer la période"
+        );
+
+        let all_inactive_no_date = make_period(2, 2, 0, None);
+        assert_eq!(
+            all_inactive_no_date.header_tooltip(),
+            "Période 3\n2 semaines · 0 avec colles\nCliquer pour gérer la période"
+        );
+    }
+
+    #[test]
+    fn from_document_populates_period_active_weeks_date_range_and_true_index() {
+        use collomatique_state_colloscopes::weeks::WeekDesc;
+        use collomatique_state_colloscopes::{PeriodOp, WeekOp};
+        use collomatique_time::WeekStart;
+
+        let mut state = AppState::<Data, String>::new(Data::default());
+
+        let first_week = WeekStart::new(chrono::NaiveDate::from_ymd_opt(2025, 9, 1).unwrap())
+            .expect("2025-09-01 is a Monday");
+        state
+            .apply(
+                Op::Period(PeriodOp::ChangeStartDate(Some(first_week))),
+                make_desc(),
+            )
+            .unwrap();
+
+        // Period 0: empty (0 weeks) — omitted from visible periods, but shifts true period_index.
+        let p0 = match state
+            .apply(Op::Period(PeriodOp::AddFront), make_desc())
+            .unwrap()
+        {
+            Some(NewId::PeriodId(id)) => id,
+            other => panic!("expected PeriodId, got {other:?}"),
+        };
+        // Period 1: 3 weeks (2 active, 1 inactive).
+        let p1 = match state
+            .apply(Op::Period(PeriodOp::AddAfter(p0)), make_desc())
+            .unwrap()
+        {
+            Some(NewId::PeriodId(id)) => id,
+            other => panic!("expected PeriodId, got {other:?}"),
+        };
+        let p1_w1 = match state
+            .apply(
+                Op::Week(WeekOp::AddFront(
+                    p1,
+                    WeekDesc {
+                        interrogations: true,
+                        annotation: None,
+                    },
+                )),
+                make_desc(),
+            )
+            .unwrap()
+        {
+            Some(NewId::WeekId(id)) => id,
+            other => panic!("expected WeekId, got {other:?}"),
+        };
+        let p1_w2 = match state
+            .apply(
+                Op::Week(WeekOp::AddAfter(
+                    p1_w1,
+                    WeekDesc {
+                        interrogations: false,
+                        annotation: None,
+                    },
+                )),
+                make_desc(),
+            )
+            .unwrap()
+        {
+            Some(NewId::WeekId(id)) => id,
+            other => panic!("expected WeekId, got {other:?}"),
+        };
+        state
+            .apply(
+                Op::Week(WeekOp::AddAfter(
+                    p1_w2,
+                    WeekDesc {
+                        interrogations: true,
+                        annotation: None,
+                    },
+                )),
+                make_desc(),
+            )
+            .unwrap();
+
+        // Period 2: 2 weeks (both active).
+        let p2 = match state
+            .apply(Op::Period(PeriodOp::AddAfter(p1)), make_desc())
+            .unwrap()
+        {
+            Some(NewId::PeriodId(id)) => id,
+            other => panic!("expected PeriodId, got {other:?}"),
+        };
+        let p2_w1 = match state
+            .apply(
+                Op::Week(WeekOp::AddFront(
+                    p2,
+                    WeekDesc {
+                        interrogations: true,
+                        annotation: None,
+                    },
+                )),
+                make_desc(),
+            )
+            .unwrap()
+        {
+            Some(NewId::WeekId(id)) => id,
+            other => panic!("expected WeekId, got {other:?}"),
+        };
+        state
+            .apply(
+                Op::Week(WeekOp::AddAfter(
+                    p2_w1,
+                    WeekDesc {
+                        interrogations: true,
+                        annotation: None,
+                    },
+                )),
+                make_desc(),
+            )
+            .unwrap();
+
+        let inner = state.get_data().get_inner_data();
+        let model =
+            GridModel::from_document(&inner.params, &inner.colloscope, &inner.display_config);
+
+        assert_eq!(model.periods.len(), 2);
+        assert_eq!(model.find_period_idx(p0), None);
+        assert_eq!(model.find_period_idx(p1), Some(0));
+        assert_eq!(model.find_period_idx(p2), Some(1));
+
+        let m1 = &model.periods[0];
+        assert_eq!(m1.period_id, p1);
+        assert_eq!(m1.period_index, 1);
+        assert_eq!(m1.week_count, 3);
+        assert_eq!(m1.active_week_count, 2);
+        assert_eq!(m1.short_title, "Période 2");
+        assert_eq!(m1.compact_title, "P2");
+        assert_eq!(
+            m1.date_range.as_deref(),
+            Some("Du 01/09/2025 au 21/09/2025")
+        );
+
+        let m2 = &model.periods[1];
+        assert_eq!(m2.period_id, p2);
+        assert_eq!(m2.period_index, 2);
+        assert_eq!(m2.week_count, 2);
+        assert_eq!(m2.active_week_count, 2);
+        assert_eq!(m2.short_title, "Période 3");
+        assert_eq!(m2.compact_title, "P3");
+        assert_eq!(
+            m2.date_range.as_deref(),
+            Some("Du 22/09/2025 au 05/10/2025")
+        );
+
+        // Clearing first_week clears date_range while keeping period_index and active_week_count.
+        state
+            .apply(Op::Period(PeriodOp::ChangeStartDate(None)), make_desc())
+            .unwrap();
+        let inner = state.get_data().get_inner_data();
+        let model_no_dates =
+            GridModel::from_document(&inner.params, &inner.colloscope, &inner.display_config);
+        assert_eq!(model_no_dates.periods[0].date_range, None);
+        assert_eq!(model_no_dates.periods[0].period_index, 1);
+        assert_eq!(model_no_dates.periods[0].active_week_count, 2);
+        assert_eq!(model_no_dates.periods[1].date_range, None);
+        assert_eq!(model_no_dates.periods[1].period_index, 2);
     }
 }

@@ -16,18 +16,20 @@ use collomatique_state_colloscopes::{
     GroupListId, PeriodId, SlotId, SubjectId, TextOrientation, WeekId,
 };
 
+use crate::editor::entity_dialogs::DirectEditRequest;
+
 use super::popovers::interrogation::{
     self, PopoverGroupInfo, PopoverInput, PopoverOpenData, PopoverSyncData,
 };
-use super::popovers::{slot, week};
+use super::popovers::{period, slot, week};
 
 mod grid_canvas;
 mod grid_layout;
 mod grid_model;
 
 use grid_canvas::{ColloscopeGridCanvas, OpenPopoverTarget};
-use grid_model::GridModel;
 pub(super) use grid_model::Rgb;
+use grid_model::{GridModel, format_period_duration};
 
 const SCROLLBAR_SHOW_HYSTERESIS_PX: f64 = 16.0;
 
@@ -35,6 +37,7 @@ const SCROLLBAR_SHOW_HYSTERESIS_PX: f64 = 16.0;
 pub enum PopoverKind {
     Interrogation,
     WeekColor,
+    Period,
     SlotOrientation,
 }
 
@@ -43,6 +46,7 @@ impl OpenPopoverTarget {
         match self {
             Self::Cell(_, _) => PopoverKind::Interrogation,
             Self::WeekHeader(_) => PopoverKind::WeekColor,
+            Self::PeriodHeader(_) => PopoverKind::Period,
             Self::RowHeader(_) => PopoverKind::SlotOrientation,
         }
     }
@@ -54,6 +58,7 @@ pub enum DisplayInput {
     SetFrozen(bool),
     CellClicked(SlotId, WeekId, gtk::gdk::Rectangle),
     WeekHeaderClicked(WeekId, gtk::gdk::Rectangle),
+    PeriodHeaderClicked(PeriodId, gtk::gdk::Rectangle),
     RowHeaderClicked(SlotId, gtk::gdk::Rectangle),
     CanvasScrolled,
     WindowPressedOutsidePopover,
@@ -62,6 +67,10 @@ pub enum DisplayInput {
     PopoverSetWeekStatus(WeekId, bool),
     PopoverSetWeekAnnotation(WeekId, Option<non_empty_string::NonEmptyString>),
     PopoverSetWeekColor(WeekId, Option<Color>),
+    PopoverEditPeriodDuration(PeriodId),
+    PopoverCutPeriod(PeriodId),
+    PopoverMergePeriodWithPrevious(PeriodId),
+    PopoverDeletePeriod(PeriodId),
     PopoverSetSlotOrientation(SlotId, Option<TextOrientation>),
     PopoverClosed(PopoverKind),
 }
@@ -71,6 +80,7 @@ pub enum DisplayOutput {
     UpdateInterrogation(SlotId, WeekId, BTreeSet<u32>),
     UpdateGeneralPlanning(GeneralPlanningUpdateOp),
     UpdateDisplayConfig(DisplayConfigUpdateOp),
+    DirectEdit(DirectEditRequest),
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -91,6 +101,7 @@ pub struct Display {
     canvas: ColloscopeGridCanvas,
     interrogation_popover: Controller<interrogation::Popover>,
     week_color_popover: Controller<week::Popover>,
+    period_popover: Controller<period::Popover>,
     slot_orientation_popover: Controller<slot::Popover>,
     open_popover: Option<OpenPopoverTarget>,
     dismissed_target_on_press: Option<OpenPopoverTarget>,
@@ -214,6 +225,12 @@ impl Component for Display {
         }
         {
             let input_sender = sender.input_sender().clone();
+            canvas.set_on_period_header_clicked(move |period_id, rect| {
+                input_sender.emit(DisplayInput::PeriodHeaderClicked(period_id, rect));
+            });
+        }
+        {
+            let input_sender = sender.input_sender().clone();
             canvas.set_on_row_header_clicked(move |slot_id, rect| {
                 input_sender.emit(DisplayInput::RowHeaderClicked(slot_id, rect));
             });
@@ -255,6 +272,27 @@ impl Component for Display {
                     }
                 });
 
+        let period_popover =
+            period::Popover::builder()
+                .launch(())
+                .forward(sender.input_sender(), |msg| match msg {
+                    period::PopoverOutput::EditDuration(period_id) => {
+                        DisplayInput::PopoverEditPeriodDuration(period_id)
+                    }
+                    period::PopoverOutput::Cut(period_id) => {
+                        DisplayInput::PopoverCutPeriod(period_id)
+                    }
+                    period::PopoverOutput::MergeWithPrevious(period_id) => {
+                        DisplayInput::PopoverMergePeriodWithPrevious(period_id)
+                    }
+                    period::PopoverOutput::Delete(period_id) => {
+                        DisplayInput::PopoverDeletePeriod(period_id)
+                    }
+                    period::PopoverOutput::Closed => {
+                        DisplayInput::PopoverClosed(PopoverKind::Period)
+                    }
+                });
+
         let slot_orientation_popover =
             slot::Popover::builder()
                 .launch(())
@@ -276,6 +314,7 @@ impl Component for Display {
             canvas,
             interrogation_popover,
             week_color_popover,
+            period_popover,
             slot_orientation_popover,
             open_popover: None,
             dismissed_target_on_press: None,
@@ -296,14 +335,17 @@ impl Component for Display {
 
         let interrogation_widget = model.interrogation_popover.widget().clone();
         let week_color_widget = model.week_color_popover.widget().clone();
+        let period_widget = model.period_popover.widget().clone();
         let slot_orientation_widget = model.slot_orientation_popover.widget().clone();
         interrogation_widget.set_parent(&model.canvas);
         week_color_widget.set_parent(&model.canvas);
+        period_widget.set_parent(&model.canvas);
         slot_orientation_widget.set_parent(&model.canvas);
 
         let popover_weaks: Vec<gtk::glib::WeakRef<gtk::Widget>> = vec![
             interrogation_widget.upcast_ref::<gtk::Widget>().downgrade(),
             week_color_widget.upcast_ref::<gtk::Widget>().downgrade(),
+            period_widget.upcast_ref::<gtk::Widget>().downgrade(),
             slot_orientation_widget
                 .upcast_ref::<gtk::Widget>()
                 .downgrade(),
@@ -312,6 +354,7 @@ impl Component for Display {
         model.canvas.connect_destroy(move |_| {
             interrogation_widget.unparent();
             week_color_widget.unparent();
+            period_widget.unparent();
             slot_orientation_widget.unparent();
         });
 
@@ -408,6 +451,13 @@ impl Component for Display {
                 }
                 self.open_popover_for_week(week_id, pointing_to);
             }
+            DisplayInput::PeriodHeaderClicked(period_id, pointing_to) => {
+                let target = OpenPopoverTarget::PeriodHeader(period_id);
+                if self.dismissed_target_on_press.take() == Some(target) {
+                    return;
+                }
+                self.open_popover_for_period(period_id, pointing_to);
+            }
             DisplayInput::RowHeaderClicked(slot_id, pointing_to) => {
                 let target = OpenPopoverTarget::RowHeader(slot_id);
                 if self.dismissed_target_on_press.take() == Some(target) {
@@ -457,6 +507,34 @@ impl Component for Display {
                 sender
                     .output(DisplayOutput::UpdateDisplayConfig(
                         DisplayConfigUpdateOp::SetWeekColor(week_id, color),
+                    ))
+                    .unwrap();
+            }
+            DisplayInput::PopoverEditPeriodDuration(period_id) => {
+                sender
+                    .output(DisplayOutput::DirectEdit(
+                        DirectEditRequest::EditPeriodDuration(period_id),
+                    ))
+                    .unwrap();
+            }
+            DisplayInput::PopoverCutPeriod(period_id) => {
+                sender
+                    .output(DisplayOutput::DirectEdit(DirectEditRequest::CutPeriod(
+                        period_id,
+                    )))
+                    .unwrap();
+            }
+            DisplayInput::PopoverMergePeriodWithPrevious(period_id) => {
+                sender
+                    .output(DisplayOutput::UpdateGeneralPlanning(
+                        GeneralPlanningUpdateOp::MergeWithPreviousPeriod(period_id),
+                    ))
+                    .unwrap();
+            }
+            DisplayInput::PopoverDeletePeriod(period_id) => {
+                sender
+                    .output(DisplayOutput::UpdateGeneralPlanning(
+                        GeneralPlanningUpdateOp::DeletePeriodAndWeeks(period_id),
                     ))
                     .unwrap();
             }
@@ -633,6 +711,12 @@ impl Display {
                     .send(week::PopoverInput::Close)
                     .unwrap();
             }
+            PopoverKind::Period => {
+                self.period_popover
+                    .sender()
+                    .send(period::PopoverInput::Close)
+                    .unwrap();
+            }
             PopoverKind::SlotOrientation => {
                 self.slot_orientation_popover
                     .sender()
@@ -701,6 +785,21 @@ impl Display {
             effective_color,
             custom_swatches,
             default_swatches,
+        })
+    }
+
+    fn build_period_popover_sync_data(
+        &self,
+        period_id: PeriodId,
+    ) -> Option<period::PopoverSyncData> {
+        let period_idx = self.grid_model.find_period_idx(period_id)?;
+        let period = &self.grid_model.periods[period_idx];
+        Some(period::PopoverSyncData {
+            title: format!("Période {}", period.period_index + 1),
+            date_range: period.date_range.clone(),
+            duration_summary: format_period_duration(period.week_count, period.active_week_count),
+            can_cut: period.week_count >= 2,
+            can_merge: period.period_index > 0,
         })
     }
 
@@ -792,6 +891,34 @@ impl Display {
             .unwrap();
     }
 
+    fn open_popover_for_period(&mut self, period_id: PeriodId, pointing_to: gtk::gdk::Rectangle) {
+        let Some(sync_data) = self.build_period_popover_sync_data(period_id) else {
+            return;
+        };
+
+        if let Some(prev) = self.open_popover
+            && prev.kind() != PopoverKind::Period
+        {
+            self.close_popover_kind(prev.kind());
+        }
+
+        let target = OpenPopoverTarget::PeriodHeader(period_id);
+        self.open_popover = Some(target);
+        self.canvas.set_open_target(Some(target));
+        self.period_popover
+            .sender()
+            .send(period::PopoverInput::Open(period::PopoverOpenData {
+                period_id,
+                title: sync_data.title,
+                date_range: sync_data.date_range,
+                duration_summary: sync_data.duration_summary,
+                can_cut: sync_data.can_cut,
+                can_merge: sync_data.can_merge,
+                pointing_to,
+            }))
+            .unwrap();
+    }
+
     fn open_popover_for_slot(&mut self, slot_id: SlotId, pointing_to: gtk::gdk::Rectangle) {
         let Some(sync_data) = self.build_slot_popover_sync_data(slot_id) else {
             return;
@@ -847,6 +974,19 @@ impl Display {
                         self.week_color_popover
                             .sender()
                             .send(week::PopoverInput::Sync(sync_data))
+                            .unwrap();
+                    }
+                    None => {
+                        self.close_open_popover();
+                    }
+                }
+            }
+            OpenPopoverTarget::PeriodHeader(period_id) => {
+                match self.build_period_popover_sync_data(period_id) {
+                    Some(sync_data) => {
+                        self.period_popover
+                            .sender()
+                            .send(period::PopoverInput::Sync(sync_data))
                             .unwrap();
                     }
                     None => {

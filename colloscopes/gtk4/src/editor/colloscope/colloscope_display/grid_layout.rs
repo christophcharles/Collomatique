@@ -628,6 +628,56 @@ impl GridLayout {
         })
     }
 
+    /// Widget-space rectangle of a period banner header, clipped to the visible
+    /// top-header pane. Returns `None` if completely scrolled out of view.
+    #[allow(clippy::too_many_arguments)]
+    pub fn period_header_viewport_rect(
+        &self,
+        period_idx: usize,
+        scroll_x: f64,
+        scroll_y: f64,
+        viewport_w: f64,
+        viewport_h: f64,
+        frozen: bool,
+    ) -> Option<Rect> {
+        let &(px, pw) = self.period_spans.get(period_idx)?;
+        if pw <= 0.0 || self.period_row_h <= 0.0 {
+            return None;
+        }
+        let freeze_left = self.effective_freeze_left(viewport_w, frozen);
+        let freeze_top = self.effective_freeze_top(viewport_h, frozen);
+
+        let vx = px - scroll_x;
+        let vy = if freeze_top {
+            self.period_row_y
+        } else {
+            self.period_row_y - scroll_y
+        };
+
+        let min_x = if freeze_left { self.frozen_left_w } else { 0.0 };
+        let max_y = if freeze_top {
+            self.frozen_top_h.min(viewport_h)
+        } else {
+            viewport_h
+        };
+
+        let left = vx.max(min_x);
+        let top = vy.max(0.0);
+        let right = (vx + pw).min(viewport_w);
+        let bottom = (vy + self.period_row_h).min(max_y);
+
+        if right <= left || bottom <= top {
+            return None;
+        }
+
+        Some(Rect {
+            x: left,
+            y: top,
+            width: right - left,
+            height: bottom - top,
+        })
+    }
+
     /// Widget-space rectangle of a week header (date, week number, annotation),
     /// clipped to the visible top-header pane. Returns `None` if completely
     /// scrolled out of view.
@@ -762,6 +812,8 @@ mod tests {
                 period_index: p_idx,
                 first_col: weeks.len(),
                 week_count: w_count,
+                active_week_count: w_count,
+                date_range: None,
                 full_title: format!("Période {}", p_idx + 1),
                 medium_title: format!("Période {}", p_idx + 1),
                 short_title: format!("Période {}", p_idx + 1),
@@ -1285,6 +1337,79 @@ mod tests {
         assert!(
             layout
                 .row_header_viewport_rect(99, FixedColKind::Teacher, 0.0, 0.0, vw, vh, true)
+                .is_none()
+        );
+    }
+
+    #[test]
+    fn period_header_viewport_rect_respects_freeze_scroll_and_clipping() {
+        let model = dummy_model(&[4, 6], &[6], true, true);
+        let layout = GridLayout::compute(
+            &model,
+            &ColumnWidthHints::default(),
+            ColumnWidthOverrides::default(),
+        );
+        let vw = 900.0;
+        let vh = 500.0;
+        let (p0_x, p0_w) = layout.period_spans[0];
+        let (p1_x, p1_w) = layout.period_spans[1];
+
+        // Frozen: vertical scroll leaves the period banner anchored at period_row_y
+        let rect = layout
+            .period_header_viewport_rect(0, 0.0, 120.0, vw, vh, true)
+            .expect("period 0 header should remain visible when frozen");
+        assert!((rect.x - p0_x).abs() < 1e-6);
+        assert!((rect.y - layout.period_row_y).abs() < 1e-6);
+        assert!((rect.width - p0_w).abs() < 1e-6);
+        assert!((rect.height - layout.period_row_h).abs() < 1e-6);
+
+        // Frozen: horizontal scroll clips period 0 to frozen_left_w, then hides it completely
+        let partial_scroll_x = layout.week_col_w * 2.5;
+        let clipped_left = layout
+            .period_header_viewport_rect(0, partial_scroll_x, 0.0, vw, vh, true)
+            .expect("partially visible period 0 should clip to frozen_left_w");
+        assert!((clipped_left.x - layout.frozen_left_w).abs() < 1e-6);
+        assert!((clipped_left.width - (p0_w - partial_scroll_x)).abs() < 1e-6);
+        assert!(
+            layout
+                .period_header_viewport_rect(0, p0_w, 0.0, vw, vh, true)
+                .is_none()
+        );
+
+        // Frozen: right edge clips against viewport_w
+        let tight_vw = p1_x + layout.week_col_w * 2.0;
+        assert!(tight_vw < p1_x + p1_w);
+        let clipped_right = layout
+            .period_header_viewport_rect(1, 0.0, 0.0, tight_vw, vh, true)
+            .expect("period 1 extending past viewport_w should clip on the right");
+        assert!((clipped_right.x - p1_x).abs() < 1e-6);
+        assert!((clipped_right.width - (tight_vw - p1_x)).abs() < 1e-6);
+
+        // Unfrozen: vertical scroll moves the banner up, clips at y=0, then hides it
+        let partial_y = 10.0;
+        let unfrozen_y = layout
+            .period_header_viewport_rect(0, 0.0, partial_y, vw, vh, false)
+            .expect("partially scrolled unfrozen period header should clip at y=0");
+        assert!((unfrozen_y.y - 0.0).abs() < 1e-6);
+        assert!((unfrozen_y.height - (layout.period_row_h - partial_y)).abs() < 1e-6);
+        assert!(
+            layout
+                .period_header_viewport_rect(0, 0.0, layout.period_row_h, vw, vh, false)
+                .is_none()
+        );
+
+        // Unfrozen: horizontal scroll clips at x=0 rather than frozen_left_w
+        let unfrozen_scroll_x = p0_x + layout.week_col_w;
+        let unfrozen_x = layout
+            .period_header_viewport_rect(0, unfrozen_scroll_x, 0.0, vw, vh, false)
+            .expect("unfrozen period header should clip at x=0");
+        assert!((unfrozen_x.x - 0.0).abs() < 1e-6);
+        assert!((unfrozen_x.width - (p0_w - layout.week_col_w)).abs() < 1e-6);
+
+        // Out-of-bounds period index returns None
+        assert!(
+            layout
+                .period_header_viewport_rect(99, 0.0, 0.0, vw, vh, true)
                 .is_none()
         );
     }
