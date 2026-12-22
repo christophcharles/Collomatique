@@ -24,7 +24,7 @@ use collomatique_state_colloscopes::{PeriodId, StudentId, SubjectId};
 use std::collections::{BTreeMap, BTreeSet};
 use std::time::Instant;
 
-/// Builds one prefilled `GroupList` per spec of the plan, in plan order,
+/// Builds one `GroupList` (with its placements) per spec of the plan, in plan order,
 /// paired with the (period, subject) pairs it must be associated to — exactly
 /// the payload of `GroupListsUpdateOp::AddGeneratedGroupLists`.
 ///

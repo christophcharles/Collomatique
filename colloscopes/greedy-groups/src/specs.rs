@@ -87,7 +87,7 @@ impl GroupListSpec {
 pub struct GenerationRequest {
     /// (period, subject) pairs to build new lists for.
     pub rebuild: BTreeSet<(PeriodId, SubjectId)>,
-    /// Existing prefilled lists the objective reads as fixed groupings: the
+    /// Existing non-empty lists the objective reads as fixed groupings: the
     /// meetings they already impose count, and are not undone.
     pub kept_lists: BTreeSet<GroupListId>,
 }
@@ -95,7 +95,8 @@ pub struct GenerationRequest {
 /// The request the config dialog opens with: rebuild every (period, subject)
 /// pair that could take a list and has none — the subject holds
 /// interrogations and does not exclude the period, and no association exists
-/// for the pair — and keep every prefilled list as a stability anchor.
+/// for the pair — and keep every non-empty list (one with at least one
+/// placement in `colloscope.group_lists`) as a stability anchor.
 ///
 /// Deliberately *not* filtered through [`GroupListSpec::new`]: an infeasible
 /// pair is defaulted on like any other, the dialog paints it red and blocks
@@ -105,7 +106,10 @@ pub struct GenerationRequest {
 ///
 /// Pairs nobody is registered for are defaulted on too, for the same reason:
 /// the plan reports them as `skipped`, which is not an error.
-pub fn default_generation_request(params: &Parameters) -> GenerationRequest {
+pub fn default_generation_request(
+    params: &Parameters,
+    colloscope: &Colloscope,
+) -> GenerationRequest {
     GenerationRequest {
         rebuild: params
             .periods
@@ -132,16 +136,16 @@ pub fn default_generation_request(params: &Parameters) -> GenerationRequest {
             .group_lists
             .group_list_map
             .iter()
-            .filter(|(_id, list)| list.is_prefilled())
+            .filter(|(id, _list)| colloscope.group_list(*id).is_some_and(|m| !m.is_empty()))
             .map(|(id, _list)| id)
             .collect(),
     }
 }
 
-/// One kept prefilled list, as the greedy objective sees it: its actual
+/// One kept list, as the greedy objective sees it: its actual
 /// groups and how many (period, subject) pairs currently use it. Partner
 /// counts come from the actual group sizes, never from the list's size
-/// range — prefilled lists are user-made and may be unbalanced. A list
+/// range — kept lists may be user-made and unbalanced. A list
 /// associated to zero pairs has `use_count == 0` and is naturally inert.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct KeptList {
@@ -162,7 +166,7 @@ pub struct GenerationPlan {
     /// (period, subject) pairs skipped because nobody is registered —
     /// reported so the UI can warn instead of silently dropping them.
     pub skipped: BTreeSet<(PeriodId, SubjectId)>,
-    /// The kept prefilled lists, in ascending `GroupListId` order (the
+    /// The kept lists, in ascending `GroupListId` order (the
     /// request's `kept_lists` is a `BTreeSet`). Both generators read them the
     /// same way: real, immutable list-uses, whose meetings enter the collision
     /// objective as constant mass.
@@ -181,8 +185,8 @@ pub enum GenerationPlanError {
     SubjectWithoutInterrogations(SubjectId),
     #[error("kept list {0:?} does not exist")]
     UnknownKeptList(GroupListId),
-    #[error("kept list {0:?} is not prefilled")]
-    KeptListNotPrefilled(GroupListId),
+    #[error("kept list {0:?} is empty")]
+    KeptListEmpty(GroupListId),
     #[error("rebuild pair ({0:?}, {1:?}) has an unusable spec: {2}")]
     InvalidSpec(PeriodId, SubjectId, GroupListSpecError),
 }
@@ -196,13 +200,14 @@ pub fn build_generation_plan(
     request: &GenerationRequest,
 ) -> Result<GenerationPlan, GenerationPlanError> {
     for list_id in &request.kept_lists {
-        let list = params
-            .group_lists
-            .group_list_map
-            .get(list_id)
-            .ok_or(GenerationPlanError::UnknownKeptList(*list_id))?;
-        if !list.is_prefilled() {
-            return Err(GenerationPlanError::KeptListNotPrefilled(*list_id));
+        if params.group_lists.group_list_map.get(list_id).is_none() {
+            return Err(GenerationPlanError::UnknownKeptList(*list_id));
+        }
+        if !colloscope
+            .group_list(*list_id)
+            .is_some_and(|m| !m.is_empty())
+        {
+            return Err(GenerationPlanError::KeptListEmpty(*list_id));
         }
     }
 
@@ -386,10 +391,12 @@ pub(crate) mod tests {
         }
     }
 
-    /// A prefilled list with the given groups, unnamed, at the range of
+    /// A group list with the given placements, unnamed, at the range of
     /// subjects 1 and 2 — so its pins land in the class those subjects build.
-    pub(crate) fn prefilled_list(groups: &[&[u64]]) -> (GroupList, BTreeMap<StudentId, u32>) {
-        prefilled_list_with_range(groups, range(2, 3))
+    pub(crate) fn group_list_with_placements(
+        groups: &[&[u64]],
+    ) -> (GroupList, BTreeMap<StudentId, u32>) {
+        group_list_with_placements_with_range(groups, range(2, 3))
     }
 
     /// Two periods; subjects 1 and 2 share the range 2..=3, subject 3 has
@@ -431,8 +438,8 @@ pub(crate) mod tests {
         }
     }
 
-    /// A prefilled list with the given groups and size range, unnamed.
-    pub(crate) fn prefilled_list_with_range(
+    /// A group list with the given placements and size range, unnamed.
+    pub(crate) fn group_list_with_placements_with_range(
         groups: &[&[u64]],
         students_per_group: NonEmptyRangeInclusive<NonZeroU32>,
     ) -> (GroupList, BTreeMap<StudentId, u32>) {
@@ -442,15 +449,11 @@ pub(crate) mod tests {
                 placements.insert(student(s), group_idx as u32);
             }
         }
-        let gl = GroupList {
-            params: GroupListParameters {
-                name: "Kept".to_string(),
-                students_per_group,
-                group_names: vec![None; groups.len()],
-            },
-            legacy_prefilled: true,
-            legacy_excluded_students: BTreeSet::new(),
-        };
+        let gl = GroupList::from_params(GroupListParameters {
+            name: "Kept".to_string(),
+            students_per_group,
+            group_names: vec![None; groups.len()],
+        });
         (gl, placements)
     }
 
@@ -598,20 +601,27 @@ pub(crate) mod tests {
     #[test]
     fn kept_list_validation_errors() {
         let mut params = base_params();
-        let colloscope = Colloscope::default();
+        let mut colloscope = Colloscope::default();
         assert_eq!(
             build_generation_plan(&params, &colloscope, &request(&[], &[7])),
             Err(GenerationPlanError::UnknownKeptList(group_list_id(7)))
         );
 
-        // An automatic list is the default filling.
+        // A list with no entry in `colloscope.group_lists` is empty.
         params
             .group_lists
             .group_list_map
             .insert(group_list_id(7), GroupList::default());
         assert_eq!(
             build_generation_plan(&params, &colloscope, &request(&[], &[7])),
-            Err(GenerationPlanError::KeptListNotPrefilled(group_list_id(7)))
+            Err(GenerationPlanError::KeptListEmpty(group_list_id(7)))
+        );
+
+        // A list with an explicit empty map in `colloscope.group_lists` is also empty.
+        colloscope.set_group_list(group_list_id(7), BTreeMap::new());
+        assert_eq!(
+            build_generation_plan(&params, &colloscope, &request(&[], &[7])),
+            Err(GenerationPlanError::KeptListEmpty(group_list_id(7)))
         );
     }
 
@@ -619,8 +629,8 @@ pub(crate) mod tests {
     fn kept_lists_carry_their_groups_and_use_counts() {
         let mut params = base_params();
         let mut colloscope = Colloscope::default();
-        let (gl7, pl7) = prefilled_list(&[&[1, 2], &[3, 4]]);
-        let (gl8, pl8) = prefilled_list(&[&[1, 3], &[2, 4]]);
+        let (gl7, pl7) = group_list_with_placements(&[&[1, 2], &[3, 4]]);
+        let (gl8, pl8) = group_list_with_placements(&[&[1, 3], &[2, 4]]);
         params
             .group_lists
             .group_list_map
@@ -661,6 +671,35 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn kept_list_with_empty_groups_and_unregistered_students() {
+        let mut params = base_params();
+        let mut colloscope = Colloscope::default();
+        // Group 0 is empty, group 1 mixes registered student 1 with unregistered
+        // student 99, and group 2 is a singleton.
+        let (gl7, pl7) = group_list_with_placements(&[&[], &[1, 99], &[2]]);
+        params
+            .group_lists
+            .group_list_map
+            .insert(group_list_id(7), gl7);
+        colloscope.set_group_list(group_list_id(7), pl7);
+        params
+            .group_lists
+            .subjects_associations
+            .insert((period_id(1), subject_id(1)), group_list_id(7));
+
+        let plan = build_generation_plan(&params, &colloscope, &request(&[(1, 1)], &[7]))
+            .expect("well-formed request");
+
+        assert_eq!(
+            plan.kept_lists,
+            vec![KeptList {
+                groups: vec![set(&[]), set(&[1, 99]), set(&[2])],
+                use_count: 1,
+            }]
+        );
+    }
+
+    #[test]
     fn no_kept_lists_means_no_kept_list_descriptions() {
         let params = base_params();
         let colloscope = Colloscope::default();
@@ -672,7 +711,8 @@ pub(crate) mod tests {
     #[test]
     fn default_request_rebuilds_every_eligible_unassociated_pair() {
         let params = base_params();
-        let request = default_generation_request(&params);
+        let colloscope = Colloscope::default();
+        let request = default_generation_request(&params, &colloscope);
 
         // Both periods, every subject that has interrogations and excludes
         // neither of them: subject 4 has none, so it never appears.
@@ -702,17 +742,19 @@ pub(crate) mod tests {
     #[test]
     fn default_request_leaves_out_pairs_that_already_have_a_list() {
         let mut params = base_params();
-        let (gl7, _) = prefilled_list(&[&[1, 2], &[3, 4]]);
+        let mut colloscope = Colloscope::default();
+        let (gl7, pl7) = group_list_with_placements(&[&[1, 2], &[3, 4]]);
         params
             .group_lists
             .group_list_map
             .insert(group_list_id(7), gl7);
+        colloscope.set_group_list(group_list_id(7), pl7);
         params
             .group_lists
             .subjects_associations
             .insert((period_id(1), subject_id(1)), group_list_id(7));
 
-        let request = default_generation_request(&params);
+        let request = default_generation_request(&params, &colloscope);
 
         assert!(!request.rebuild.contains(&(period_id(1), subject_id(1))));
         // The association is per pair: the same subject on the other period
@@ -723,13 +765,14 @@ pub(crate) mod tests {
     #[test]
     fn default_request_ignores_periods_a_subject_excludes() {
         let mut params = base_params();
+        let colloscope = Colloscope::default();
         let mut subject = subject_with_range(2, 3);
         subject.excluded_periods = BTreeSet::from([period_id(2)]);
         params.subjects.ordered_subject_list = vec![(subject_id(1), subject)]
             .try_into()
             .expect("distinct subject ids");
 
-        let request = default_generation_request(&params);
+        let request = default_generation_request(&params, &colloscope);
 
         assert_eq!(
             request.rebuild,
@@ -738,20 +781,28 @@ pub(crate) mod tests {
     }
 
     #[test]
-    fn default_request_keeps_the_prefilled_lists_only() {
+    fn default_request_keeps_non_empty_lists_only() {
         let mut params = base_params();
-        let (gl7, _) = prefilled_list(&[&[1, 2], &[3, 4]]);
+        let mut colloscope = Colloscope::default();
+        let (gl7, pl7) = group_list_with_placements(&[&[1, 2], &[3, 4]]);
         params
             .group_lists
             .group_list_map
             .insert(group_list_id(7), gl7);
-        // An automatic list is the default filling, and is no anchor.
+        colloscope.set_group_list(group_list_id(7), pl7);
+        // A list absent from `colloscope.group_lists` is empty, and is no anchor.
         params
             .group_lists
             .group_list_map
             .insert(group_list_id(8), GroupList::default());
+        // A list with an empty placement map in `colloscope.group_lists` is also no anchor.
+        params
+            .group_lists
+            .group_list_map
+            .insert(group_list_id(9), GroupList::default());
+        colloscope.set_group_list(group_list_id(9), BTreeMap::new());
 
-        let request = default_generation_request(&params);
+        let request = default_generation_request(&params, &colloscope);
 
         assert_eq!(request.kept_lists, BTreeSet::from([group_list_id(7)]));
     }

@@ -243,7 +243,7 @@ impl<'a> State<'a> {
     }
 
     /// Same, for a kept list. The partner count comes from the *actual* group
-    /// size: prefilled lists are user-made and may be unbalanced.
+    /// size: kept lists may be user-made and unbalanced.
     fn kept_mass(&self, student: StudentId, kept: usize, size: usize) -> f64 {
         pair_mass(self.kept[kept].use_count, self.n_uses(student), size)
     }
@@ -331,7 +331,7 @@ impl<'a> State<'a> {
 
     // --- output ----------------------------------------------------------
 
-    /// One prefilled `GroupList` per spec, in plan order, paired with the
+    /// One `GroupList` (with its placements) per spec, in plan order, paired with the
     /// (period, subject) pairs it must be associated to.
     ///
     /// No compaction and no empty group: every student was placed and the
@@ -372,11 +372,7 @@ impl<'a> State<'a> {
                     students_per_group: spec.students_per_group().clone(),
                     group_names: vec![None; group_count],
                 };
-                let group_list = GroupList {
-                    params,
-                    legacy_prefilled: true,
-                    legacy_excluded_students: BTreeSet::new(),
-                };
+                let group_list = GroupList::from_params(params);
                 (group_list, placements, covered.clone())
             })
             .collect()

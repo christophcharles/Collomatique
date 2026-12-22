@@ -19,7 +19,6 @@ fn run(plan: &GenerationPlan) -> Vec<GeneratedEntry> {
 
 /// The groups of one generated list, as student sets.
 fn groups_of(list: &GroupList, placements: &BTreeMap<StudentId, u32>) -> Vec<BTreeSet<StudentId>> {
-    assert!(list.is_prefilled(), "the greedy only emits prefilled lists");
     let mut groups = vec![BTreeSet::new(); list.params().group_names.len()];
     for (&student_id, &group_num) in placements {
         groups[group_num as usize].insert(student_id);
@@ -403,4 +402,19 @@ fn size_one_corner() {
     let repeat = score(&plan, &[pair_first, pair_again]);
     let alone = score(&plan, &[pair_first, sits_alone]);
     assert!(repeat > alone, "{repeat} must beat {alone}");
+}
+
+#[test]
+fn kept_list_with_empty_group_singleton_and_unregistered_student() {
+    // Kept list has an empty group, a pair steering 1 with 3, a group pairing
+    // student 2 with student 99 (absent from all specs), and a singleton group
+    // holding student 4. The greedy must handle all of these cleanly without
+    // placing student 99, while still steering 1 with 3.
+    let plan = plan(
+        &[(&[1, 2, 3, 4], (2, 2), 1)],
+        &[(&[&[], &[1, 3], &[2, 99], &[4]], 3)],
+    );
+    let lists = run(&plan);
+    assert_valid(&plan, &lists);
+    assert_eq!(memberships(&lists)[0], vec![set(&[1, 3]), set(&[2, 4])]);
 }

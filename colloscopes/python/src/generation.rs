@@ -123,7 +123,9 @@ pub(crate) fn build(
 
     let built: Vec<Bound<'_, PyAny>> = entries
         .into_iter()
-        .map(|(group_list, placements, covered)| {
+        .map(|(mut group_list, placements, covered)| {
+            // Transitional until Step 6: Python's GroupListData::to_py only serializes placements into PrefilledGroups when legacy_prefilled is true.
+            group_list.legacy_prefilled = true;
             let value = GroupListData::to_py(
                 py,
                 &GroupListWithPlacements {

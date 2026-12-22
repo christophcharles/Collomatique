@@ -44,15 +44,15 @@ refused(
 )
 assert "interrogation" in messages["no_interrogations"]
 
-# An automatic list has no groups yet, so there is nothing in it for the
+# An empty list has no placements yet, so there is nothing in it for the
 # generator to respect.
 refused(
-    "kept_not_prefilled",
+    "kept_empty",
     collomatique.GroupListsGenerationRequest(
         rebuild={(p1, sortileges)}, kept_lists={automatique}
     ),
 )
-assert "prefilled" in messages["kept_not_prefilled"]
+assert "empty" in messages["kept_empty"]
 
 # Potions wants groups of exactly four and five students take it: two groups
 # cannot both be filled, one cannot hold them all. The default request offers

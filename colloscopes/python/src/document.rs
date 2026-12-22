@@ -1286,10 +1286,10 @@ impl Document {
     /// `rebuild` holds every `(period, subject)` pair that could take a group
     /// list and has none — the subject runs interrogations, it is not excluded
     /// from the period, and nothing is associated to the pair yet — and
-    /// `kept_lists` holds every prefilled list, as a stability anchor. It is
-    /// built by the same function the application's generation dialog fills
-    /// its own switches from, so a script and a click start from one
-    /// selection.
+    /// `kept_lists` holds every non-empty list (one with at least one placement
+    /// in the colloscope), as a stability anchor. It is built by the same
+    /// function the application's generation dialog fills its own switches
+    /// from, so a script and a click start from one selection.
     ///
     /// A plain `GroupListsGenerationRequest`, fresh every call and holding
     /// ids: edit it, or ignore it and build one from nothing.
@@ -1306,9 +1306,8 @@ impl Document {
 
         let request = {
             let doc = slf.borrow(py);
-            collomatique_greedy_groups::default_generation_request(
-                &doc.data().get_inner_data().params,
-            )
+            let inner = doc.data().get_inner_data();
+            collomatique_greedy_groups::default_generation_request(&inner.params, &inner.colloscope)
         };
 
         // Built after the borrow ended: making the value calls back into
@@ -1348,12 +1347,11 @@ impl Document {
     /// A request that asks for a pair nobody is registered for is not an
     /// error: no list is built for it, and the pair comes back in
     /// `result.skipped`. What *is* refused, with `GroupListsGenerationError`:
-    /// a pair whose subject runs no interrogations, a kept list that is not
-    /// prefilled, and a pair whose students the subject's group sizes cannot
-    /// split — this last one reachable straight from
-    /// `default_generation_request()`, which offers it exactly as the dialog
-    /// does. A reference to something the document does not hold is refused
-    /// earlier still, with `StaleHandleError`.
+    /// a pair whose subject runs no interrogations, a kept list that is empty,
+    /// and a pair whose students the subject's group sizes cannot split — this
+    /// last one reachable straight from `default_generation_request()`, which
+    /// offers it exactly as the dialog does. A reference to something the
+    /// document does not hold is refused earlier still, with `StaleHandleError`.
     #[pyo3(signature = (request, *, on_log=None))]
     fn generate_group_lists(
         slf: Py<Self>,

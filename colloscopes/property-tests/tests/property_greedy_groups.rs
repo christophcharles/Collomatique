@@ -56,7 +56,6 @@ const CONFIG: RunConfig = RunConfig {
 
 /// One list's groups, as student sets in group order.
 fn groups_of(list: &GroupList, placements: &BTreeMap<StudentId, u32>) -> Vec<BTreeSet<StudentId>> {
-    assert!(list.is_prefilled(), "the greedy only emits prefilled lists");
     let mut groups = vec![BTreeSet::new(); list.params().group_names.len()];
     for (&student_id, &group_idx) in placements {
         groups[group_idx as usize].insert(student_id);
@@ -130,7 +129,7 @@ impl Coverage {
 
 /// One probe: synthesize a request, plan it, and run the greedy twice.
 fn greedy_check(rng: &mut ChaCha8Rng, inner: &InnerData, coverage: &Coverage) {
-    let request = gen_generation_request(rng, &inner.params);
+    let request = gen_generation_request(rng, &inner.params, &inner.colloscope);
     let plan = build_generation_plan(&inner.params, &inner.colloscope, &request)
         .expect("a request drawn from valid state must produce a plan");
 

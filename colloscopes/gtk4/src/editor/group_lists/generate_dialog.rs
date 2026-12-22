@@ -21,16 +21,16 @@ pub struct Dialog {
     /// The parameters the request is assembled against, set on `Show` and echoed back on
     /// `Accepted` so the rest of the chain builds its plan from exactly these.
     params: Parameters,
-    /// The colloscope matching `params`, carrying prefilled group placements.
+    /// The colloscope matching `params`, carrying group placements.
     colloscope: Colloscope,
     /// One titled [`adw::PreferencesGroup`] per period, shown in the left panel.
     periods_list: FactoryVecDeque<period_group::PeriodGroup>,
-    /// One switch row per existing prefilled list, shown in the right panel.
+    /// One switch row per existing non-empty list, shown in the right panel.
     kept_lists_list: FactoryVecDeque<kept_list_row::KeptListRow>,
     /// Per-period switch state backing `periods_list`. Rebuilt from `params` on every `Show`;
     /// carries its own ids, so reading the request back needs no re-derivation.
     periods_data: Vec<period_group::Data>,
-    /// Per-prefilled-list switch state backing `kept_lists_list`, same contract.
+    /// Per-kept-list switch state backing `kept_lists_list`, same contract.
     kept_lists_data: Vec<kept_list_row::Data>,
 }
 
@@ -45,9 +45,9 @@ pub enum DialogInput {
     SetPeriodRebuild(usize, bool),
     /// Every subject of every period takes the given value.
     SetAllRebuild(bool),
-    /// Every prefilled list takes the given value.
+    /// Every kept list takes the given value.
     SetAllKept(bool),
-    /// (prefilled-list index, new value)
+    /// (kept-list index, new value)
     SetKeptList(usize, bool),
     /// Recompute both panes from the document, as if the window had just opened.
     ResetToDefaults,
@@ -70,7 +70,7 @@ impl Dialog {
         !self.periods_data.is_empty()
     }
 
-    fn has_prefilled_lists(&self) -> bool {
+    fn has_kept_lists(&self) -> bool {
         !self.kept_lists_data.is_empty()
     }
 
@@ -134,14 +134,14 @@ fn spec_error_message(error: GroupListSpecError) -> String {
 }
 
 impl Dialog {
-    /// Rebuild both panes' switch state from `self.params`. Called on every `Show`: the defaults
-    /// are a function of the current document (rebuild what has no list yet, keep every prefilled
-    /// list), so nothing is carried over between openings.
+    /// Rebuild both panes' switch state from `self.params` and `self.colloscope`. Called on every
+    /// `Show`: the defaults are a function of the current document (rebuild what has no list yet,
+    /// keep every non-empty list), so nothing is carried over between openings.
     fn set_data_from_params(&mut self) {
         // The defaults themselves live beside the generator, because the Python
         // API opens on the very same selection (`doc.default_generation_request`)
         // and the two must not drift.
-        let defaults = default_generation_request(&self.params);
+        let defaults = default_generation_request(&self.params, &self.colloscope);
 
         let periods_data: Vec<period_group::Data> = self
             .params
@@ -220,7 +220,11 @@ impl Dialog {
             .group_lists
             .group_list_map
             .iter()
-            .filter(|(_id, list)| list.is_prefilled())
+            .filter(|(id, _list)| {
+                self.colloscope
+                    .group_list(*id)
+                    .is_some_and(|m| !m.is_empty())
+            })
             .map(|(id, list)| {
                 (
                     id,
@@ -242,7 +246,7 @@ impl Dialog {
                     group_list_id,
                     title,
                     subtitle: format!("{groups} {group_word} · {students} {student_word}"),
-                    // The default: every existing prefilled list is kept as a stability anchor.
+                    // The default: every existing non-empty list is kept as a stability anchor.
                     keep: defaults.kept_lists.contains(&group_list_id),
                 }
             })
@@ -460,7 +464,7 @@ impl SimpleComponent for Dialog {
                             set_margin_start: 16,
                             set_margin_end: 16,
                             #[watch]
-                            set_visible: model.has_prefilled_lists(),
+                            set_visible: model.has_kept_lists(),
                             gtk::Label {
                                 add_css_class: "title-4",
                                 set_halign: gtk::Align::Start,
@@ -495,7 +499,7 @@ impl SimpleComponent for Dialog {
                             set_vexpand: true,
                             set_policy: (gtk::PolicyType::Never, gtk::PolicyType::Automatic),
                             #[watch]
-                            set_visible: model.has_prefilled_lists(),
+                            set_visible: model.has_kept_lists(),
                             gtk::Box {
                                 set_hexpand: true,
                                 set_orientation: gtk::Orientation::Vertical,
@@ -521,21 +525,21 @@ impl SimpleComponent for Dialog {
                             set_margin_start: 24,
                             set_margin_end: 24,
                             #[watch]
-                            set_visible: !model.has_prefilled_lists(),
+                            set_visible: !model.has_kept_lists(),
                             gtk::Label {
                                 add_css_class: "title-4",
                                 add_css_class: "dimmed",
                                 set_halign: gtk::Align::Center,
                                 set_justify: gtk::Justification::Center,
                                 set_wrap: true,
-                                set_label: "Aucune liste préremplie",
+                                set_label: "Aucune liste remplie",
                             },
                             gtk::Label {
                                 add_css_class: "dimmed",
                                 set_halign: gtk::Align::Center,
                                 set_justify: gtk::Justification::Center,
                                 set_wrap: true,
-                                set_label: "Les listes préremplies existantes apparaîtront ici si vous souhaitez tenir compte de leurs binômes.",
+                                set_label: "Les listes de groupes déjà remplies apparaîtront ici si vous souhaitez tenir compte de leurs binômes.",
                             },
                         },
                     },

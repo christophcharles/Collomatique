@@ -7732,6 +7732,7 @@ fn generation_document(path: &Path) {
 /// the document and the subject's name, since an id itself does not cross back.
 struct GenerationFixture {
     params: collomatique_state_colloscopes::colloscope_params::Parameters,
+    colloscope: collomatique_state_colloscopes::colloscopes::Colloscope,
     periods: Vec<collomatique_state_colloscopes::PeriodId>,
     subjects: BTreeMap<String, collomatique_state_colloscopes::SubjectId>,
     group_lists: BTreeMap<String, collomatique_state_colloscopes::GroupListId>,
@@ -7739,7 +7740,10 @@ struct GenerationFixture {
 
 impl GenerationFixture {
     fn read(path: &Path) -> GenerationFixture {
-        let params = reload(path).get_inner_data().params.clone();
+        let data = reload(path);
+        let inner = data.get_inner_data();
+        let params = inner.params.clone();
+        let colloscope = inner.colloscope.clone();
 
         let periods = params.periods.period_ids().collect();
         let subjects = params
@@ -7757,6 +7761,7 @@ impl GenerationFixture {
 
         GenerationFixture {
             params,
+            colloscope,
             periods,
             subjects,
             group_lists,
@@ -7848,7 +7853,7 @@ fn a_generation_runs_from_the_default_request_to_the_landed_lists() {
     let params = &fixture.params;
 
     // The default is the application's, not a second one written for scripts.
-    let default = default_generation_request(params);
+    let default = default_generation_request(params, &fixture.colloscope);
     assert_eq!(
         global::<Vec<String>>(&globals, "default_pair_labels"),
         fixture.labels(&default.rebuild)
@@ -7889,8 +7894,7 @@ fn a_generation_runs_from_the_default_request_to_the_landed_lists() {
         ]),
         kept_lists: BTreeSet::from([fixture.group_list("Maisons")]),
     };
-    let reloaded = reload(&source);
-    let plan = build_generation_plan(params, &reloaded.get_inner_data().colloscope, &request)
+    let plan = build_generation_plan(params, &fixture.colloscope, &request)
         .expect("the request is a buildable one");
 
     assert_eq!(
@@ -7919,10 +7923,6 @@ fn a_generation_runs_from_the_default_request_to_the_landed_lists() {
     let sizes: Vec<Vec<usize>> = entries
         .iter()
         .map(|(group_list, placements, _covered)| {
-            assert!(
-                group_list.is_prefilled(),
-                "the generator only ever builds prefilled lists"
-            );
             let mut sizes = vec![0usize; group_list.params().group_names.len()];
             for &g in placements.values() {
                 sizes[g as usize] += 1;
@@ -7974,8 +7974,8 @@ fn a_generation_names_the_door_that_refused_it() {
         GenerationPlanError::SubjectWithoutInterrogations(fixture.subject("Botanique")).to_string()
     );
     assert_eq!(
-        sentence("kept_not_prefilled"),
-        GenerationPlanError::KeptListNotPrefilled(fixture.group_list("Automatique")).to_string()
+        sentence("kept_empty"),
+        GenerationPlanError::KeptListEmpty(fixture.group_list("Automatique")).to_string()
     );
     assert_eq!(
         sentence("unsatisfiable_size"),
