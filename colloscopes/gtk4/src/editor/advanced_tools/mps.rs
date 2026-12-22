@@ -170,7 +170,7 @@ impl Component for Workflow {
                 default_file,
             } => {
                 self.pending = Some(Pending::Configuring {
-                    colloscope,
+                    colloscope: colloscope.clone(),
                     default_file,
                 });
                 self.config_dialog
@@ -179,6 +179,7 @@ impl Component for Workflow {
                         self.config.clone(),
                         self.options,
                         params,
+                        colloscope,
                     ))
                     .unwrap();
             }

@@ -410,12 +410,15 @@ impl Display {
     ) -> Option<PopoverSyncData> {
         let student = self.params.students.student_map.get(&student_id)?;
         let group_list = self.params.group_lists.group_list_map.get(&group_list_id)?;
-        if !group_list.is_prefilled() && group_list.excluded_students().contains(&student_id) {
-            return None;
-        }
-
         let placements = group_list_placements(&self.params, &self.colloscope, group_list_id);
         let selected_group = placements.get(&student_id).copied();
+        let is_concerned = self
+            .params
+            .concerned_students_for_group_list(group_list_id)
+            .contains(&student_id);
+        if !is_concerned && selected_group.is_none() {
+            return None;
+        }
 
         let mut members_by_group: BTreeMap<u32, Vec<(String, String, StudentId)>> = BTreeMap::new();
         for (&other_id, &group_idx) in &placements {
@@ -451,15 +454,18 @@ impl Display {
             })
             .collect();
 
-        let kind_label = if group_list.is_prefilled() {
-            "Préremplie"
+        let subtitle = if is_concerned {
+            group_list.params().name.clone()
         } else {
-            "Automatique"
+            format!(
+                "{} · Élève non inscrit dans les matières associées",
+                group_list.params().name
+            )
         };
 
         Some(PopoverSyncData {
             title: format!("{} {}", student.desc.firstname, student.desc.surname),
-            subtitle: format!("{} · {}", group_list.params().name, kind_label),
+            subtitle,
             groups,
             selected_group,
         })

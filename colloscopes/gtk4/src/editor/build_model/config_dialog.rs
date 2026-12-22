@@ -2,6 +2,8 @@ mod advanced_dialog;
 mod group_list_group;
 mod period_group;
 
+use std::collections::BTreeSet;
+
 use gtk::prelude::{
     AdjustmentExt, BoxExt, ButtonExt, Cast, GtkWindowExt, OrientableExt, WidgetExt,
 };
@@ -12,12 +14,96 @@ use relm4::{
 };
 use relm4::{adw, gtk};
 
+use collomatique_constraints_colloscopes::ids::GroupNum;
 use collomatique_constraints_colloscopes::{
-    GroupListRecompute, GroupListSolveData, PeriodSolveData, SolveConfig,
+    GroupListRecompute, GroupListSolveData, GroupListViolation, PeriodSolveData, SolveConfig,
+    check_group_list,
 };
 use collomatique_state_colloscopes::colloscope_params::Parameters;
+use collomatique_state_colloscopes::colloscopes::Colloscope;
 
 use crate::editor::build_model::{ConfigExtension, ExtensionOutput};
+
+/// Summarizes the programmatic violations of a group list into:
+/// - `recommended_recompute`: `true` iff at least one Level 1/2/3 violation is present,
+/// - `diagnostic`: an optional plain-French explanation displayed under the recompute switch.
+fn summarize_group_list_violations(violations: &[GroupListViolation]) -> (bool, Option<String>) {
+    let mut unassigned_students: usize = 0;
+    let mut overfull_groups: BTreeSet<GroupNum> = BTreeSet::new();
+    let mut underfull_groups: BTreeSet<GroupNum> = BTreeSet::new();
+    let mut ascending_order_gaps: usize = 0;
+    let mut not_concerned_students: usize = 0;
+
+    for violation in violations {
+        match violation {
+            GroupListViolation::StudentHasGroup { .. } => {
+                unassigned_students += 1;
+            }
+            GroupListViolation::StudentsPerGroupMax { group, .. }
+            | GroupListViolation::StudentsPerGroupForSubjectMax { group, .. } => {
+                overfull_groups.insert(*group);
+            }
+            GroupListViolation::StudentsPerGroupMin { group, .. }
+            | GroupListViolation::StudentsPerGroupForSubjectMin { group, .. } => {
+                underfull_groups.insert(*group);
+            }
+            GroupListViolation::GroupFilledByAscendingOrder { .. } => {
+                ascending_order_gaps += 1;
+            }
+            GroupListViolation::StudentNotConcerned { .. } => {
+                not_concerned_students += 1;
+            }
+        }
+    }
+
+    let recommended_recompute = violations.iter().any(|v| v.recommends_recompute());
+
+    if recommended_recompute {
+        let mut parts = Vec::new();
+        if unassigned_students == 1 {
+            parts.push("1 élève sans groupe".to_string());
+        } else if unassigned_students > 1 {
+            parts.push(format!("{unassigned_students} élèves sans groupe"));
+        }
+        let overfull = overfull_groups.len();
+        if overfull == 1 {
+            parts.push("1 groupe en sureffectif".to_string());
+        } else if overfull > 1 {
+            parts.push(format!("{overfull} groupes en sureffectif"));
+        }
+        let underfull = underfull_groups.len();
+        if underfull == 1 {
+            parts.push("1 groupe en sous-effectif".to_string());
+        } else if underfull > 1 {
+            parts.push(format!("{underfull} groupes en sous-effectif"));
+        }
+        (
+            true,
+            Some(format!("Recalcul proposé : {}", parts.join(", "))),
+        )
+    } else {
+        let mut notes = Vec::new();
+        if not_concerned_students == 1 {
+            notes.push("1 élève placé non inscrit dans les matières associées".to_string());
+        } else if not_concerned_students > 1 {
+            notes.push(format!(
+                "{not_concerned_students} élèves placés non inscrits dans les matières associées"
+            ));
+        }
+        if ascending_order_gaps == 1 {
+            notes.push("1 trou dans la numérotation des groupes".to_string());
+        } else if ascending_order_gaps > 1 {
+            notes.push(format!(
+                "{ascending_order_gaps} trous dans la numérotation des groupes"
+            ));
+        }
+        if notes.is_empty() {
+            (false, None)
+        } else {
+            (false, Some(format!("Remarque : {}", notes.join(", "))))
+        }
+    }
+}
 
 pub struct Dialog<E: ConfigExtension> {
     hidden: bool,
@@ -35,11 +121,11 @@ pub struct Dialog<E: ConfigExtension> {
     advanced_dialog: Controller<advanced_dialog::Dialog>,
     /// One titled [`adw::PreferencesGroup`] per period, shown in the left panel.
     periods_list: FactoryVecDeque<period_group::PeriodGroup>,
-    /// One titled [`adw::PreferencesGroup`] per automatic group list, shown in the right panel.
+    /// One titled [`adw::PreferencesGroup`] per group list, shown in the right panel.
     group_lists_list: FactoryVecDeque<group_list_group::GroupListGroup>,
     /// Per-period switch state backing `periods_list`, indexed by period position.
     periods_data: Vec<period_group::Data>,
-    /// Per-automatic-group-list switch state backing `group_lists_list`, indexed by position.
+    /// Per-group-list switch state backing `group_lists_list`, sorted by `(name, id)`.
     group_lists_data: Vec<group_list_group::Data>,
     /// Softening of the cross-fixed-period constraints: `Some(weight)` objectifies them, `None`
     /// keeps them hard. Configured through the "Paramètres avancés" dialog.
@@ -51,15 +137,15 @@ pub struct Dialog<E: ConfigExtension> {
 /// `V` is the extension's value type ([`ConfigExtension::Value`]).
 #[derive(Debug)]
 pub enum DialogInput<V> {
-    Show(SolveConfig, V, Parameters),
+    Show(SolveConfig, V, Parameters, Colloscope),
     Cancel,
     Accept,
     OpenAdvancedParams,
     /// The extension announced a new value.
     ExtensionValueChanged(V),
     UpdateAdvancedParams(Option<f64>, f64),
-    /// Reset every period and group list to "recompute from scratch"; the advanced model
-    /// parameters are left alone.
+    /// Reset every period to "recompute from scratch" and every group list to its
+    /// recommended state; the advanced model parameters are left alone.
     ResetModelConfig,
     IgnoreOrRefresh,
     SetPeriodRecompute(usize, bool),
@@ -86,12 +172,8 @@ impl<E: ConfigExtension> Dialog<E> {
         !self.params.periods.is_empty()
     }
 
-    fn has_automatic_groups(&self) -> bool {
-        self.params
-            .group_lists
-            .group_list_map
-            .iter()
-            .any(|(_, group_list)| !group_list.is_prefilled())
+    fn has_group_lists(&self) -> bool {
+        !self.params.group_lists.group_list_map.is_empty()
     }
 
     /// One human-readable title per period, in order.
@@ -111,26 +193,12 @@ impl<E: ConfigExtension> Dialog<E> {
             .collect()
     }
 
-    /// The name of each automatic (non-prefilled) group list, in map order.
-    fn group_list_names(&self) -> Vec<String> {
-        self.params
-            .group_lists
-            .group_list_map
-            .values()
-            .filter(|group_list| !group_list.is_prefilled())
-            .map(|group_list| group_list.params().name.clone())
-            .collect()
-    }
-
-    /// Rebuild the per-period and per-group-list switch state from `config`, reconciled against the
-    /// current parameters. Periods and group lists absent from the incoming [`SolveConfig`] (e.g. on
-    /// a fresh document) fall back to their defaults via [`SolveConfig::sanitize`].
-    fn set_data_from_config(&mut self, config: SolveConfig) {
+    /// Rebuild the per-period and per-group-list switch state from `config` and the current
+    /// `colloscope`. Periods reconcile against `config` via [`SolveConfig::sanitize`], while each
+    /// group list is checked programmatically so lists with Level 1/2/3 violations start checked
+    /// and healthy lists start fixed.
+    fn set_data_from_config(&mut self, config: SolveConfig, colloscope: &Colloscope) {
         let sanitized_config = config.sanitize(&self.params);
-        // Look up each period/list by id rather than zipping against `.values()`: the titles are
-        // produced in period display order, whereas the config maps iterate in
-        // `PeriodId`/`GroupListId` order, which need not match. `sanitize` guarantees an entry for
-        // every current period and non-prefilled group list, so the indexing is total.
         self.periods_data = self
             .params
             .periods
@@ -145,25 +213,29 @@ impl<E: ConfigExtension> Dialog<E> {
                 }
             })
             .collect();
-        self.group_lists_data = self
-            .params
-            .group_lists
-            .group_list_map
-            .iter()
-            .filter(|(_id, group_list)| !group_list.is_prefilled())
-            .zip(self.group_list_names())
-            .map(|((id, _), title)| {
-                let data = &sanitized_config.group_lists[&id];
+
+        let mut ordered_lists: Vec<_> = self.params.group_lists.group_list_map.iter().collect();
+        ordered_lists.sort_by(|(id_a, gl_a), (id_b, gl_b)| {
+            (&gl_a.params().name, *id_a).cmp(&(&gl_b.params().name, *id_b))
+        });
+
+        self.group_lists_data = ordered_lists
+            .into_iter()
+            .map(|(id, gl)| {
+                let violations = check_group_list(&self.params, colloscope, id);
+                let (recommended_recompute, diagnostic) =
+                    summarize_group_list_violations(&violations);
                 group_list_group::Data {
-                    title,
-                    recompute: data.recompute.is_some(),
-                    previous_values_as_objective: data
-                        .recompute
-                        .as_ref()
-                        .is_some_and(|r| r.previous_values_as_objective),
+                    group_list_id: id,
+                    title: gl.params().name.clone(),
+                    recommended_recompute,
+                    diagnostic,
+                    recompute: recommended_recompute,
+                    previous_values_as_objective: false,
                 }
             })
             .collect();
+
         self.objectify_cross_fixed_period = sanitized_config.objectify_cross_fixed_period;
         self.l1_anchor_weight = sanitized_config.l1_anchor_weight;
     }
@@ -186,17 +258,13 @@ impl<E: ConfigExtension> Dialog<E> {
                 })
                 .collect(),
             group_lists: self
-                .params
-                .group_lists
-                .group_list_map
+                .group_lists_data
                 .iter()
-                .filter(|(_id, group_list)| !group_list.is_prefilled())
-                .zip(self.group_lists_data.iter())
-                .map(|((id, _), data)| {
+                .map(|data| {
                     (
-                        id.clone(),
+                        data.group_list_id,
                         GroupListSolveData {
-                            recompute: data.recompute.then(|| GroupListRecompute {
+                            recompute: data.recompute.then_some(GroupListRecompute {
                                 previous_values_as_objective: data.previous_values_as_objective,
                             }),
                         },
@@ -275,7 +343,7 @@ where
                     pack_start = &gtk::Button {
                         set_icon_name: "view-refresh-symbolic",
                         add_css_class: "flat",
-                        set_tooltip: "Tout recalculer : réinitialiser toutes les périodes et toutes les listes automatiques pour reconstruire un modèle complet",
+                        set_tooltip: "Réinitialiser la configuration : rétablir les réglages par défaut des périodes et des listes de groupes",
                         connect_clicked => DialogInput::ResetModelConfig,
                     },
                     pack_end = &gtk::Button {
@@ -353,9 +421,9 @@ where
                                 set_margin_start: 16,
                                 set_margin_end: 16,
                                 add_css_class: "title-4",
-                                set_label: "Listes automatiques",
+                                set_label: "Listes de groupes",
                                 #[watch]
-                                set_visible: model.has_automatic_groups(),
+                                set_visible: model.has_group_lists(),
                             },
                             #[name(group_lists_scrolled)]
                             gtk::ScrolledWindow {
@@ -363,7 +431,7 @@ where
                                 set_vexpand: true,
                                 set_policy: (gtk::PolicyType::Never, gtk::PolicyType::Automatic),
                                 #[watch]
-                                set_visible: model.has_automatic_groups(),
+                                set_visible: model.has_group_lists(),
                                 #[local_ref]
                                 group_lists_box -> gtk::Box {
                                     set_hexpand: true,
@@ -382,9 +450,9 @@ where
                                 set_justify: gtk::Justification::Center,
                                 add_css_class: "title-4",
                                 add_css_class: "dimmed",
-                                set_label: "Aucune liste automatique",
+                                set_label: "Aucune liste de groupes",
                                 #[watch]
-                                set_visible: !model.has_automatic_groups(),
+                                set_visible: !model.has_group_lists(),
                             },
                         },
                     },
@@ -493,14 +561,14 @@ where
         self.move_front = false;
         self.reset_scroll = false;
         match msg {
-            DialogInput::Show(config, extension_value, params) => {
+            DialogInput::Show(config, extension_value, params, colloscope) => {
                 self.hidden = false;
                 self.move_front = true;
                 self.reset_scroll = true;
                 self.params = params;
                 self.extension_value = Some(extension_value.clone());
                 self.extension.emit(E::set_value_msg(extension_value));
-                self.set_data_from_config(config);
+                self.set_data_from_config(config, &colloscope);
 
                 self.refresh_periods_list();
                 self.refresh_group_lists_list();
@@ -514,13 +582,9 @@ where
                     data.recompute = default_period.recompute;
                     data.use_current_values = default_period.use_current_values;
                 }
-                let default_group_list = GroupListSolveData::default();
                 for data in &mut self.group_lists_data {
-                    data.recompute = default_group_list.recompute.is_some();
-                    data.previous_values_as_objective = default_group_list
-                        .recompute
-                        .as_ref()
-                        .is_some_and(|r| r.previous_values_as_objective);
+                    data.recompute = data.recommended_recompute;
+                    data.previous_values_as_objective = false;
                 }
                 self.refresh_periods_list();
                 self.refresh_group_lists_list();
@@ -601,5 +665,170 @@ where
         if self.move_front {
             widgets.root_window.present();
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use collomatique_state::Id;
+    use collomatique_state_colloscopes::group_lists::{GroupList, GroupListParameters};
+    use collomatique_state_colloscopes::ids::{GroupListId, PeriodId, StudentId, SubjectId};
+
+    use super::*;
+
+    fn gl(n: u64) -> GroupListId {
+        unsafe { GroupListId::new(n) }
+    }
+    fn st(n: u64) -> StudentId {
+        unsafe { StudentId::new(n) }
+    }
+    fn period(n: u64) -> PeriodId {
+        unsafe { PeriodId::new(n) }
+    }
+    fn subject(n: u64) -> SubjectId {
+        unsafe { SubjectId::new(n) }
+    }
+    fn params_with_groups(group_list: GroupListId, count: usize) -> Parameters {
+        let mut params = Parameters::default();
+        params.group_lists.group_list_map.insert(
+            group_list,
+            GroupList::from_params(GroupListParameters {
+                name: "Test".into(),
+                group_names: vec![None; count],
+                ..Default::default()
+            }),
+        );
+        params
+    }
+
+    #[test]
+    fn summarize_no_violations() {
+        assert_eq!(summarize_group_list_violations(&[]), (false, None));
+    }
+
+    #[test]
+    fn summarize_level1_level2_level3_recommends_recompute() {
+        let gl_id = gl(1);
+        let params = params_with_groups(gl_id, 3);
+        let g0 = GroupNum::new(&params, gl_id, 0).unwrap();
+        let g1 = GroupNum::new(&params, gl_id, 1).unwrap();
+        let g2 = GroupNum::new(&params, gl_id, 2).unwrap();
+
+        let violations = vec![
+            GroupListViolation::StudentHasGroup {
+                student: st(1),
+                group_list: gl_id,
+            },
+            GroupListViolation::StudentHasGroup {
+                student: st(2),
+                group_list: gl_id,
+            },
+            GroupListViolation::StudentsPerGroupMax {
+                group_list: gl_id,
+                group: g0,
+                max_students: 3,
+            },
+            // Same group violating subject max is deduplicated in the count.
+            GroupListViolation::StudentsPerGroupForSubjectMax {
+                group_list: gl_id,
+                group: g0,
+                subject: subject(1),
+                period: period(1),
+                max_students: 2,
+            },
+            GroupListViolation::StudentsPerGroupMin {
+                group_list: gl_id,
+                group: g1,
+                min_students: 2,
+            },
+            GroupListViolation::StudentsPerGroupForSubjectMin {
+                group_list: gl_id,
+                group: g2,
+                subject: subject(1),
+                period: period(1),
+                min_students: 2,
+            },
+            // Level 4 alongside Level 1/2/3 does not suppress recompute recommendation.
+            GroupListViolation::StudentNotConcerned {
+                student: st(3),
+                group_list: gl_id,
+            },
+        ];
+
+        assert_eq!(
+            summarize_group_list_violations(&violations),
+            (
+                true,
+                Some(
+                    "Recalcul proposé : 2 élèves sans groupe, 1 groupe en sureffectif, 2 groupes en sous-effectif"
+                        .to_string()
+                )
+            )
+        );
+    }
+
+    #[test]
+    fn summarize_level4_only_does_not_recommend_recompute() {
+        let gl_id = gl(1);
+        let params = params_with_groups(gl_id, 3);
+        let g0 = GroupNum::new(&params, gl_id, 0).unwrap();
+        let g2 = GroupNum::new(&params, gl_id, 2).unwrap();
+
+        let only_not_concerned = vec![GroupListViolation::StudentNotConcerned {
+            student: st(1),
+            group_list: gl_id,
+        }];
+        assert_eq!(
+            summarize_group_list_violations(&only_not_concerned),
+            (
+                false,
+                Some(
+                    "Remarque : 1 élève placé non inscrit dans les matières associées".to_string()
+                )
+            )
+        );
+
+        let only_order_gap = vec![
+            GroupListViolation::GroupFilledByAscendingOrder {
+                group_list: gl_id,
+                group: g0,
+            },
+            GroupListViolation::GroupFilledByAscendingOrder {
+                group_list: gl_id,
+                group: g2,
+            },
+        ];
+        assert_eq!(
+            summarize_group_list_violations(&only_order_gap),
+            (
+                false,
+                Some("Remarque : 2 trous dans la numérotation des groupes".to_string())
+            )
+        );
+
+        let both_level4 = vec![
+            GroupListViolation::StudentNotConcerned {
+                student: st(1),
+                group_list: gl_id,
+            },
+            GroupListViolation::StudentNotConcerned {
+                student: st(2),
+                group_list: gl_id,
+            },
+            GroupListViolation::GroupFilledByAscendingOrder {
+                group_list: gl_id,
+                group: g0,
+            },
+        ];
+        assert_eq!(
+            summarize_group_list_violations(&both_level4),
+            (
+                false,
+                Some(
+                    "Remarque : 2 élèves placés non inscrits dans les matières associées, 1 trou dans la numérotation des groupes"
+                        .to_string()
+                )
+            )
+        );
     }
 }

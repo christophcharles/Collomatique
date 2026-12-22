@@ -3842,7 +3842,7 @@ mod tests {
         let mut plan = ImportPlan::new();
         plan.transaction_label = String::from("Import complet");
 
-        // BeforeLoop: Period + Subject without interrogation + Automatic GroupList + Prefilled GroupList
+        // BeforeLoop: Period + Subject without interrogation + two GroupLists
         let p1 = plan.alloc_var_id();
         plan.push_step(
             Section::BeforeLoop,
@@ -3910,7 +3910,6 @@ mod tests {
                         students_per_group_min: 2,
                         students_per_group_max: 4,
                         group_count: 8,
-                        prefilled: false,
                     },
                 ],
             }),
@@ -3933,7 +3932,6 @@ mod tests {
                         students_per_group_min: 2,
                         students_per_group_max: 3,
                         group_count: 2,
-                        prefilled: true,
                     },
                 ],
             }),
@@ -4815,8 +4813,7 @@ mod tests {
             );
         }
 
-        // Unified group lists: AddStudentToGroup works on any group list
-        // regardless of the legacy `prefilled` flag on `CreateGroupList`.
+        // Unified group lists: AddStudentToGroup works on any group list.
         let mut unified_gl_plan = ImportPlan::new();
         let gl = unified_gl_plan.alloc_var_id();
         unified_gl_plan.push_step(
@@ -4830,7 +4827,6 @@ mod tests {
                     students_per_group_min: 2,
                     students_per_group_max: 3,
                     group_count: 4,
-                    prefilled: false,
                 }],
             }),
         );
@@ -6445,7 +6441,6 @@ mod tests {
                         students_per_group_min: 2,
                         students_per_group_max: 3,
                         group_count: 8,
-                        prefilled: false,
                     },
                 },
             }),

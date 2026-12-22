@@ -489,15 +489,20 @@ impl Display {
             })
             .collect();
 
-        let kind_label = if self.model_data.is_prefilled {
-            "Préremplie"
+        let subtitle = if student.is_concerned {
+            self.model_data.list_name.clone()
+        } else if self.model_data.is_associated {
+            format!(
+                "{} · Élève non inscrit dans les matières associées",
+                self.model_data.list_name
+            )
         } else {
-            "Automatique"
+            format!("{} · Aucune matière associée", self.model_data.list_name)
         };
 
         Some(PopoverSyncData {
             title: student.full_name.clone(),
-            subtitle: format!("{} · {}", self.model_data.list_name, kind_label),
+            subtitle,
             groups,
             selected_group,
         })
@@ -518,26 +523,33 @@ impl Display {
                 self.model_data.expected_min, self.model_data.expected_max
             )
         };
-        let kind_label = if self.model_data.is_prefilled {
-            "Préremplie"
+        let subtitle = if self.model_data.is_associated {
+            format!(
+                "{} · {} · attendu : {}",
+                self.model_data.list_name, group.count_label, range
+            )
         } else {
-            "Automatique"
+            format!(
+                "{} · Aucune matière associée · {}",
+                self.model_data.list_name, group.count_label
+            )
         };
-        let subtitle = format!(
-            "{} · {} · {} · attendu : {}",
-            self.model_data.list_name, kind_label, group.count_label, range
-        );
 
-        let mut all_entries: Vec<(String, String, StudentId, Option<String>, bool)> = Vec::new();
+        let mut all_entries: Vec<(String, String, StudentId, Option<String>, bool, bool)> =
+            Vec::new();
         for g in &self.model_data.groups {
             let in_this = g.group_index == group_index;
             for st in &g.students {
+                if !in_this && !st.is_concerned {
+                    continue;
+                }
                 all_entries.push((
                     st.surname.clone(),
                     st.firstname.clone(),
                     st.student_id,
                     Some(g.full_label.clone()),
                     in_this,
+                    st.is_concerned,
                 ));
             }
         }
@@ -548,6 +560,7 @@ impl Display {
                 st.student_id,
                 None,
                 false,
+                st.is_concerned,
             ));
         }
         all_entries.sort_by(|a, b| (&a.0, &a.1, a.2).cmp(&(&b.0, &b.1, b.2)));
@@ -555,12 +568,20 @@ impl Display {
         let students = all_entries
             .into_iter()
             .map(
-                |(surname, firstname, student_id, current_group_label, in_this_group)| {
+                |(
+                    surname,
+                    firstname,
+                    student_id,
+                    current_group_label,
+                    in_this_group,
+                    is_concerned,
+                )| {
                     PopoverStudentInfo {
                         student_id,
                         display_name: format!("{firstname} {surname}"),
                         current_group_label,
                         in_this_group,
+                        is_concerned,
                     }
                 },
             )

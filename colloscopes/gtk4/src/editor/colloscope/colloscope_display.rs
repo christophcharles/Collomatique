@@ -872,9 +872,8 @@ impl Display {
 /// Builds the list of groups and their enrolled student names for the popover
 /// of a `(period_id, subject_id)` interrogation cell.
 ///
-/// Works for both `Prefilled` and `Automatic` group lists, filtering students
-/// to those enrolled in `(period_id, subject_id)` and sorting each group's
-/// members alphabetically by `(surname, firstname, student_id)`.
+/// Filters students to those enrolled in `(period_id, subject_id)` and sorts each
+/// group's members alphabetically by `(surname, firstname, student_id)`.
 fn build_popover_groups(
     params: &Parameters,
     colloscope: &Colloscope,
@@ -891,9 +890,7 @@ fn build_popover_groups(
         && let Some(placements) = colloscope.group_list(group_list_id)
     {
         for (&student_id, &group_num) in placements {
-            if group_list.excluded_students().contains(&student_id)
-                || !enrolled.contains(&student_id)
-            {
+            if !enrolled.contains(&student_id) {
                 continue;
             }
             let Some(bucket) = students_by_group.get_mut(group_num as usize) else {
@@ -974,11 +971,10 @@ mod tests {
     }
 
     #[test]
-    fn build_popover_groups_filters_by_subject_enrollment_for_prefilled_and_automatic() {
+    fn build_popover_groups_filters_by_subject_enrollment() {
         let period = pid(1);
         let subject = sid(1);
-        let prefilled_id = glid(1);
-        let auto_id = glid(2);
+        let list_id = glid(1);
 
         let alice = stid(1);
         let bob = stid(2);
@@ -1024,49 +1020,24 @@ mod tests {
             ..GroupListParameters::default()
         };
 
-        let prefilled = GroupList {
-            params: gl_params.clone(),
-            legacy_prefilled: true,
-            legacy_excluded_students: BTreeSet::new(),
-        };
         params
             .group_lists
             .group_list_map
-            .insert(prefilled_id, prefilled);
-
-        // Automatic list excludes Diane, even if present in colloscope placements.
-        let automatic = GroupList {
-            params: gl_params,
-            legacy_prefilled: false,
-            legacy_excluded_students: BTreeSet::from([diane]),
-        };
-        params.group_lists.group_list_map.insert(auto_id, automatic);
+            .insert(list_id, GroupList::from_params(gl_params));
 
         let mut colloscope = Colloscope::default();
         colloscope.set_group_list(
-            prefilled_id,
-            BTreeMap::from([(alice, 0), (bob, 0), (eve, 0), (charlie, 1)]),
-        );
-        colloscope.set_group_list(
-            auto_id,
-            BTreeMap::from([(alice, 1), (bob, 1), (charlie, 0), (diane, 1)]),
+            list_id,
+            BTreeMap::from([(alice, 0), (bob, 0), (eve, 0), (charlie, 1), (diane, 1)]),
         );
 
-        let prefilled_groups =
-            build_popover_groups(&params, &colloscope, period, subject, prefilled_id).unwrap();
-        assert_eq!(prefilled_groups.len(), 3);
-        assert_eq!(prefilled_groups[0].title, "Groupe 1");
-        assert_eq!(prefilled_groups[0].students, vec!["Bob Adam", "Alice Zola"]);
-        assert_eq!(prefilled_groups[1].title, "Groupe 2 : B2");
-        assert!(prefilled_groups[1].students.is_empty());
-        assert_eq!(prefilled_groups[2].title, "Groupe 3");
-        assert!(prefilled_groups[2].students.is_empty());
-
-        let auto_groups =
-            build_popover_groups(&params, &colloscope, period, subject, auto_id).unwrap();
-        assert_eq!(auto_groups.len(), 3);
-        assert!(auto_groups[0].students.is_empty());
-        assert_eq!(auto_groups[1].students, vec!["Bob Adam", "Alice Zola"]);
-        assert!(auto_groups[2].students.is_empty());
+        let groups = build_popover_groups(&params, &colloscope, period, subject, list_id).unwrap();
+        assert_eq!(groups.len(), 3);
+        assert_eq!(groups[0].title, "Groupe 1");
+        assert_eq!(groups[0].students, vec!["Bob Adam", "Alice Zola"]);
+        assert_eq!(groups[1].title, "Groupe 2 : B2");
+        assert_eq!(groups[1].students, vec!["Diane Bernard"]);
+        assert_eq!(groups[2].title, "Groupe 3");
+        assert!(groups[2].students.is_empty());
     }
 }

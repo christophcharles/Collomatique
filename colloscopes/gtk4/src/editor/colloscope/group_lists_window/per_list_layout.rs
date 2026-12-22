@@ -5,7 +5,6 @@ pub(crate) const HEADER_TOP_STRIPE_H: f64 = 3.0;
 pub(crate) const STUDENT_ROW_HEIGHT: f64 = 30.0;
 pub(crate) const MIN_GROUP_BLOCK_HEIGHT: f64 = 40.0;
 pub(crate) const VESSEL_ROW_HEIGHT: f64 = 30.0;
-pub(crate) const VESSEL_FOOTER_HEIGHT: f64 = 24.0;
 pub(crate) const PANE_GAP: f64 = 12.0;
 pub(crate) const SCROLLBAR_WIDTH: f64 = 10.0;
 pub(crate) const SCROLLBAR_MIN_THUMB: f64 = 28.0;
@@ -93,8 +92,6 @@ pub(crate) enum HitTarget {
     VesselStudent { idx: usize },
     /// Hovered over the "Sans groupe" vessel body (empty space).
     VesselBody,
-    /// Hovered over the excluded-students footer inside the vessel.
-    VesselExcludedFooter,
     /// Clear button on the right side of the "Groupes" column header.
     GroupsClearButton,
     /// Header of the groups table or vessel.
@@ -128,7 +125,6 @@ pub(crate) struct PerListLayout {
     // Right pane: floating "Sans groupe" vessel card
     pub vessel_card: Rect,
     pub vessel_header_h: f64,
-    pub vessel_footer_h: f64,
     pub vessel_body_rect: Rect,
     pub vessel_content_h: f64,
     pub vessel_has_vscroll: bool,
@@ -228,12 +224,7 @@ impl PerListLayout {
 
         // Compute vessel vertical geometry.
         let vessel_header_h = HEADER_HEIGHT;
-        let vessel_footer_h = if model.excluded_names.is_empty() {
-            0.0
-        } else {
-            VESSEL_FOOTER_HEIGHT
-        };
-        let vessel_body_h = (vh - vessel_header_h - vessel_footer_h).max(0.0);
+        let vessel_body_h = (vh - vessel_header_h).max(0.0);
         let vessel_body_rect = Rect {
             x: vessel_card.x,
             y: vessel_header_h,
@@ -257,7 +248,6 @@ impl PerListLayout {
             groups_has_vscroll,
             vessel_card,
             vessel_header_h,
-            vessel_footer_h,
             vessel_body_rect,
             vessel_content_h,
             vessel_has_vscroll,
@@ -468,9 +458,6 @@ impl PerListLayout {
             if wy < self.vessel_header_h {
                 return HitTarget::Header;
             }
-            if self.vessel_footer_h > 0.0 && wy >= self.viewport_h - self.vessel_footer_h {
-                return HitTarget::VesselExcludedFooter;
-            }
             if self.vessel_has_vscroll
                 && wx >= self.vessel_card.x + self.vessel_card.width - SCROLLBAR_WIDTH
             {
@@ -641,6 +628,7 @@ mod tests {
             surname: surname.into(),
             firstname: firstname.into(),
             full_name: format!("{firstname} {surname}"),
+            is_concerned: true,
         }
     }
 
@@ -650,7 +638,8 @@ mod tests {
             palette: pal.clone(),
             group_list_id: Some(unsafe { GroupListId::new(1) }),
             list_name: "Allemand".into(),
-            is_prefilled: false,
+            is_associated: true,
+            concerned_count: 3,
             has_assignments: true,
             expected_min: 2,
             expected_max: 3,
@@ -676,7 +665,6 @@ mod tests {
                 },
             ],
             unassigned: vec![make_student(3, "Gamma", "Claire")],
-            excluded_names: vec![],
         }
     }
 

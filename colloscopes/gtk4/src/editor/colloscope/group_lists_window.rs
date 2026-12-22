@@ -43,8 +43,7 @@ pub struct Dialog {
     display_config: DisplayConfig,
     overview_display: Controller<overview_display::Display>,
     per_list_display: Controller<per_list_display::Display>,
-    auto_tab_buttons: FactoryVecDeque<ListTabButton>,
-    prefilled_tab_buttons: FactoryVecDeque<ListTabButton>,
+    tab_buttons: FactoryVecDeque<ListTabButton>,
 }
 
 #[derive(Debug)]
@@ -72,22 +71,6 @@ impl Dialog {
         !self.params.group_lists.group_list_map.is_empty()
     }
 
-    fn has_auto_group_lists(&self) -> bool {
-        self.params
-            .group_lists
-            .group_list_map
-            .iter()
-            .any(|(_id, group_list)| !group_list.is_prefilled())
-    }
-
-    fn has_prefilled_group_lists(&self) -> bool {
-        self.params
-            .group_lists
-            .group_list_map
-            .iter()
-            .any(|(_id, group_list)| group_list.is_prefilled())
-    }
-
     fn is_valid_group_list(&self, id: GroupListId) -> bool {
         self.params.group_lists.group_list_map.contains(&id)
     }
@@ -112,10 +95,19 @@ impl Dialog {
         match self.active_tab {
             ActiveTab::Overview => String::new(),
             ActiveTab::GroupList(id) => match self.params.group_lists.group_list_map.get(&id) {
-                Some(gl) if gl.is_prefilled() => {
-                    format!("{} · Liste préremplie", gl.params().name)
+                Some(gl) => {
+                    let is_associated = self
+                        .params
+                        .group_lists
+                        .subjects_associations
+                        .iter()
+                        .any(|(_, &gl_id)| gl_id == id);
+                    if is_associated {
+                        gl.params().name.clone()
+                    } else {
+                        format!("{} · Aucune matière associée", gl.params().name)
+                    }
                 }
-                Some(gl) => format!("{} · Liste automatique", gl.params().name),
                 None => String::new(),
             },
         }
@@ -129,57 +121,56 @@ impl Dialog {
     }
 
     fn rebuild_tab_buttons(&mut self) {
-        let total_students = self.params.students.student_map.len();
-        let mut auto_lists = Vec::new();
-        let mut prefilled_lists = Vec::new();
+        let associated_lists: std::collections::BTreeSet<GroupListId> = self
+            .params
+            .group_lists
+            .subjects_associations
+            .iter()
+            .map(|(_, &gl_id)| gl_id)
+            .collect();
+
+        let mut lists = Vec::new();
 
         for (id, gl) in self.params.group_lists.group_list_map.iter() {
-            if gl.is_prefilled() {
-                let assigned = self.colloscope.group_list(id).map_or(0, |m| m.len());
-                let status = match assigned {
-                    0 => "Aucun élève".to_string(),
-                    1 => "1 élève".to_string(),
-                    n => format!("{n} élèves"),
-                };
-                prefilled_lists.push(ListTabData {
-                    group_list_id: id,
-                    name: gl.params().name.clone(),
-                    is_prefilled: true,
-                    tooltip: format!("{} · Liste préremplie · {}", gl.params().name, status),
-                    active: self.active_tab == ActiveTab::GroupList(id),
-                });
+            let is_associated = associated_lists.contains(&id);
+            let concerned = self.params.concerned_students_for_group_list(id);
+            let group_count = gl.params().group_names.len();
+            let placements = self.colloscope.group_list(id);
+            let assigned_concerned = concerned
+                .iter()
+                .filter(|st_id| {
+                    placements
+                        .and_then(|m| m.get(st_id))
+                        .is_some_and(|&g| (g as usize) < group_count)
+                })
+                .count();
+            let unassigned = concerned.len().saturating_sub(assigned_concerned);
+
+            let status = if !is_associated {
+                "Aucune matière associée".to_string()
+            } else if concerned.is_empty() {
+                "Aucun élève inscrit".to_string()
             } else {
-                let excluded = gl.excluded_students().len();
-                let assigned = self.colloscope.group_list(id).map_or(0, |m| m.len());
-                let unassigned = total_students
-                    .saturating_sub(excluded)
-                    .saturating_sub(assigned);
-                let status = match unassigned {
+                match unassigned {
                     0 => "Complet".to_string(),
                     1 => "1 sans groupe".to_string(),
                     n => format!("{n} sans groupe"),
-                };
-                auto_lists.push(ListTabData {
-                    group_list_id: id,
-                    name: gl.params().name.clone(),
-                    is_prefilled: false,
-                    tooltip: format!("{} · Liste automatique · {}", gl.params().name, status),
-                    active: self.active_tab == ActiveTab::GroupList(id),
-                });
-            }
+                }
+            };
+
+            lists.push(ListTabData {
+                group_list_id: id,
+                name: gl.params().name.clone(),
+                tooltip: format!("{} · {}", gl.params().name, status),
+                active: self.active_tab == ActiveTab::GroupList(id),
+            });
         }
 
-        auto_lists.sort_by(|a, b| (&a.name, a.group_list_id).cmp(&(&b.name, b.group_list_id)));
-        prefilled_lists.sort_by(|a, b| (&a.name, a.group_list_id).cmp(&(&b.name, b.group_list_id)));
+        lists.sort_by(|a, b| (&a.name, a.group_list_id).cmp(&(&b.name, b.group_list_id)));
 
         crate::tools::factories::update_vec_deque(
-            &mut self.auto_tab_buttons,
-            auto_lists.into_iter(),
-            ListTabInput::UpdateData,
-        );
-        crate::tools::factories::update_vec_deque(
-            &mut self.prefilled_tab_buttons,
-            prefilled_lists.into_iter(),
+            &mut self.tab_buttons,
+            lists.into_iter(),
             ListTabInput::UpdateData,
         );
     }
@@ -328,31 +319,10 @@ impl SimpleComponent for Dialog {
                         set_propagate_natural_height: true,
                         set_policy: (gtk::PolicyType::Automatic, gtk::PolicyType::Never),
 
-                        gtk::Box {
+                        #[local_ref]
+                        tab_buttons_box -> gtk::Box {
                             set_orientation: gtk::Orientation::Horizontal,
-                            set_spacing: 6,
-
-                            #[local_ref]
-                            auto_tab_buttons_box -> gtk::Box {
-                                set_orientation: gtk::Orientation::Horizontal,
-                                set_spacing: 4,
-                                #[watch]
-                                set_visible: model.has_auto_group_lists(),
-                            },
-
-                            gtk::Separator {
-                                set_orientation: gtk::Orientation::Vertical,
-                                #[watch]
-                                set_visible: model.has_auto_group_lists() && model.has_prefilled_group_lists(),
-                            },
-
-                            #[local_ref]
-                            prefilled_tab_buttons_box -> gtk::Box {
-                                set_orientation: gtk::Orientation::Horizontal,
-                                set_spacing: 4,
-                                #[watch]
-                                set_visible: model.has_prefilled_group_lists(),
-                            },
+                            set_spacing: 4,
                         },
                     },
                 },
@@ -389,13 +359,7 @@ impl SimpleComponent for Dialog {
                     }
                 });
 
-        let auto_tab_buttons = FactoryVecDeque::builder()
-            .launch(gtk::Box::default())
-            .forward(sender.input_sender(), |msg| match msg {
-                ListTabOutput::Selected(id) => DialogInput::SelectTab(ActiveTab::GroupList(id)),
-            });
-
-        let prefilled_tab_buttons = FactoryVecDeque::builder()
+        let tab_buttons = FactoryVecDeque::builder()
             .launch(gtk::Box::default())
             .forward(sender.input_sender(), |msg| match msg {
                 ListTabOutput::Selected(id) => DialogInput::SelectTab(ActiveTab::GroupList(id)),
@@ -411,14 +375,12 @@ impl SimpleComponent for Dialog {
             display_config: DisplayConfig::default(),
             overview_display,
             per_list_display,
-            auto_tab_buttons,
-            prefilled_tab_buttons,
+            tab_buttons,
         };
 
         let overview_display_box = model.overview_display.widget();
         let per_list_display_box = model.per_list_display.widget();
-        let auto_tab_buttons_box = model.auto_tab_buttons.widget();
-        let prefilled_tab_buttons_box = model.prefilled_tab_buttons.widget();
+        let tab_buttons_box = model.tab_buttons.widget();
         let widgets = view_output!();
 
         // Allow plain vertical wheel scrolling over the bottom tab strip to scroll horizontally.
@@ -522,7 +484,6 @@ impl SimpleComponent for Dialog {
 struct ListTabData {
     group_list_id: GroupListId,
     name: String,
-    is_prefilled: bool,
     tooltip: String,
     active: bool,
 }
@@ -564,27 +525,10 @@ impl FactoryComponent for ListTabButton {
                 sender.input(ListTabInput::Toggled(btn.is_active()));
             } @ toggled_handler,
 
-            gtk::Box {
-                set_orientation: gtk::Orientation::Horizontal,
-                set_spacing: 6,
-                set_valign: gtk::Align::Center,
-
-                gtk::Image {
-                    set_pixel_size: 14,
-                    add_css_class: "dimmed",
-                    #[watch]
-                    set_icon_name: Some(if self.data.is_prefilled {
-                        "document-edit-symbolic"
-                    } else {
-                        "system-run-symbolic"
-                    }),
-                },
-
-                gtk::Label {
-                    set_use_markup: false,
-                    #[watch]
-                    set_label: &self.data.name,
-                },
+            gtk::Label {
+                set_use_markup: false,
+                #[watch]
+                set_label: &self.data.name,
             },
         }
     }

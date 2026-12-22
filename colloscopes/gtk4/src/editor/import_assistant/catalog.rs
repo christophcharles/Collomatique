@@ -1090,11 +1090,10 @@ pub fn default_function_call(
         },
         FunctionKind::CreateGroupList => FunctionCall::CreateGroupList {
             name: scalar_input(ScalarType::Text),
-            // Matches `clm.GroupListData` defaults: `(2, 3)`, 16 groups, automatic.
+            // Matches `clm.GroupListData` defaults: `(2, 3)`, 16 groups.
             students_per_group_min: 2,
             students_per_group_max: 3,
             group_count: 16,
-            prefilled: false,
         },
         FunctionKind::LookupWeekPattern => FunctionCall::LookupWeekPattern {
             name: scalar_input(ScalarType::Text),
@@ -1280,7 +1279,6 @@ pub fn default_lookup_or_create_target(
             students_per_group_min: 2,
             students_per_group_max: 3,
             group_count: 16,
-            prefilled: false,
         },
         LookupOrCreateEntity::WeekPattern => LookupOrCreateTarget::WeekPattern {
             name: scalar_input(ScalarType::Text),
@@ -1665,7 +1663,6 @@ mod tests {
                 students_per_group_min: 2,
                 students_per_group_max: 3,
                 group_count: 16,
-                prefilled: false,
             }
         );
         assert_eq!(

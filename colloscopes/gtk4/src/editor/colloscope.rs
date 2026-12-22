@@ -120,30 +120,17 @@ pub enum ColloscopeInput {
     PresentParent,
 }
 
-type PrefilledPlacements = std::collections::BTreeMap<
+type FixedGroupListPlacements = std::collections::BTreeMap<
     collomatique_state_colloscopes::GroupListId,
     std::collections::BTreeMap<collomatique_state_colloscopes::StudentId, u32>,
 >;
-
-fn extract_prefilled_placements(
-    params: &collomatique_state_colloscopes::colloscope_params::Parameters,
-    colloscope: &collomatique_state_colloscopes::colloscopes::Colloscope,
-) -> PrefilledPlacements {
-    params
-        .group_lists
-        .group_list_map
-        .iter()
-        .filter(|(_id, gl)| gl.is_prefilled())
-        .map(|(id, _gl)| (id, colloscope.group_list(id).cloned().unwrap_or_default()))
-        .collect()
-}
 
 #[derive(Debug)]
 pub enum ColloscopeCommandOutput {
     DebounceElapsed,
     IlpProblemComputed {
         env: collomatique_state_colloscopes::colloscope_params::Parameters,
-        prefilled_placements: PrefilledPlacements,
+        fixed_group_lists: FixedGroupListPlacements,
         result: Result<collomatique_constraints_colloscopes::ColloscopeModel, String>,
     },
     /// `None` when the reconstruction was killed because its data went stale:
@@ -172,7 +159,7 @@ pub enum ColloscopeOutput {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct IlpProblem {
     env: collomatique_state_colloscopes::colloscope_params::Parameters,
-    prefilled_placements: PrefilledPlacements,
+    fixed_group_lists: FixedGroupListPlacements,
     problem: collomatique_constraints_colloscopes::ColloscopeModel,
 }
 
@@ -233,7 +220,7 @@ impl ReprControl {
 pub enum ComputationArtifact {
     BuildFailed {
         env: collomatique_state_colloscopes::colloscope_params::Parameters,
-        prefilled_placements: PrefilledPlacements,
+        fixed_group_lists: FixedGroupListPlacements,
         message: String,
     },
     Built {
@@ -254,14 +241,13 @@ impl ComputationArtifact {
         }
     }
 
-    /// The prefilled placements this artifact was computed from.
-    fn prefilled_placements(&self) -> &PrefilledPlacements {
+    /// The fixed group-list placements this artifact was computed from.
+    fn fixed_group_lists(&self) -> &FixedGroupListPlacements {
         match self {
             ComputationArtifact::BuildFailed {
-                prefilled_placements,
-                ..
-            } => prefilled_placements,
-            ComputationArtifact::Built { ilp_problem, .. } => &ilp_problem.prefilled_placements,
+                fixed_group_lists, ..
+            } => fixed_group_lists,
+            ComputationArtifact::Built { ilp_problem, .. } => &ilp_problem.fixed_group_lists,
         }
     }
 }
@@ -975,13 +961,10 @@ impl Component for Colloscope {
                     .send(colloscope_display::DisplayInput::SetFrozen(frozen))
                     .unwrap();
             }
-            ColloscopeInput::UpdateGroupList(edit) => {
-                let (group_list_id, placements) = match edit {
-                    group_lists_window::GroupListEdit::Automatic(id, placements)
-                    | group_lists_window::GroupListEdit::Prefilled(id, _, placements) => {
-                        (id, placements)
-                    }
-                };
+            ColloscopeInput::UpdateGroupList(group_lists_window::GroupListEdit {
+                group_list_id,
+                placements,
+            }) => {
                 sender
                     .output(ColloscopeOutput::UpdateOp(
                         ColloscopeUpdateOp::UpdateColloscopeGroupList(group_list_id, placements),
@@ -1025,6 +1008,7 @@ impl Component for Colloscope {
                         self.solve_config.clone(),
                         self.strategy.clone(),
                         self.params.clone(),
+                        self.colloscope.clone(),
                     ))
                     .unwrap();
             }
@@ -1221,28 +1205,31 @@ impl Component for Colloscope {
             }
             ColloscopeCommandOutput::IlpProblemComputed {
                 env,
-                prefilled_placements,
+                fixed_group_lists,
                 result,
             } => {
                 self.inflight_cmd.computation = InflightComputation::None;
                 // Keep the result only if it still matches the latest `Update`;
                 // otherwise discard it (the choke point will rebuild as needed).
                 if env == self.params
-                    && prefilled_placements
-                        == extract_prefilled_placements(&self.params, &self.colloscope)
+                    && fixed_group_lists
+                        == collomatique_constraints_colloscopes::fixed_all_group_lists(
+                            &self.params,
+                            &self.colloscope,
+                        )
                 {
                     self.computation_artifact = Some(match result {
                         Ok(problem) => ComputationArtifact::Built {
                             ilp_problem: std::sync::Arc::new(IlpProblem {
                                 env,
-                                prefilled_placements,
+                                fixed_group_lists,
                                 problem,
                             }),
                             ilp_repr: None,
                         },
                         Err(message) => ComputationArtifact::BuildFailed {
                             env,
-                            prefilled_placements,
+                            fixed_group_lists,
                             message,
                         },
                     });
@@ -1262,8 +1249,11 @@ impl Component for Colloscope {
                         ilp_repr: slot,
                     }) = &mut self.computation_artifact
                     && ilp_problem.env == self.params
-                    && ilp_problem.prefilled_placements
-                        == extract_prefilled_placements(&self.params, &self.colloscope)
+                    && ilp_problem.fixed_group_lists
+                        == collomatique_constraints_colloscopes::fixed_all_group_lists(
+                            &self.params,
+                            &self.colloscope,
+                        )
                 {
                     *slot = Some(ilp_repr);
                 }
@@ -1327,7 +1317,8 @@ impl Colloscope {
 
         let params = self.params.clone();
         let colloscope = self.colloscope.clone();
-        let prefilled_placements = extract_prefilled_placements(&params, &colloscope);
+        let fixed_group_lists =
+            collomatique_constraints_colloscopes::fixed_all_group_lists(&params, &colloscope);
         let input_sender = sender.input_sender().clone();
 
         sender.spawn_oneshot_command(move || {
@@ -1339,13 +1330,13 @@ impl Colloscope {
             let result: Result<collomatique_constraints_colloscopes::ColloscopeModel, String> =
                 Ok(collomatique_constraints_colloscopes::build_model_with_log(
                     &params,
-                    &prefilled_placements,
+                    &fixed_group_lists,
                     &mut log,
                 ));
 
             ColloscopeCommandOutput::IlpProblemComputed {
                 env: params,
-                prefilled_placements,
+                fixed_group_lists,
                 result,
             }
         });
@@ -1395,7 +1386,7 @@ impl Colloscope {
             // the phases add up to the total on the last line.
             let t_start = std::time::Instant::now();
             let fixed_ids: std::collections::BTreeSet<_> =
-                ilp_problem.prefilled_placements.keys().copied().collect();
+                ilp_problem.fixed_group_lists.keys().copied().collect();
             let config_data = collomatique_constraints_colloscopes::convert::build_complete_config(
                 &ilp_problem.env,
                 &colloscope,
@@ -1615,12 +1606,15 @@ impl Colloscope {
             Nothing,
         }
 
-        let current_prefilled = extract_prefilled_placements(&self.params, &self.colloscope);
+        let current_fixed = collomatique_constraints_colloscopes::fixed_all_group_lists(
+            &self.params,
+            &self.colloscope,
+        );
         let next = match &self.computation_artifact {
             None => Next::BuildProblem,
             Some(artifact)
                 if *artifact.env() != self.params
-                    || *artifact.prefilled_placements() != current_prefilled =>
+                    || *artifact.fixed_group_lists() != current_fixed =>
             {
                 Next::BuildProblem
             }

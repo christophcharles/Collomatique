@@ -1,17 +1,21 @@
-use adw::prelude::{PreferencesGroupExt, PreferencesRowExt};
+use adw::prelude::{ActionRowExt, PreferencesGroupExt, PreferencesRowExt};
 use gtk::prelude::{OrientableExt, WidgetExt};
 use relm4::FactorySender;
 use relm4::factory::FactoryView;
 use relm4::prelude::{DynamicIndex, FactoryComponent};
 use relm4::{adw, gtk};
 
-/// State of one automatic-group-list entry in the right-hand list of the colloscope config
-/// dialog: its title plus whether it should be recomputed and whether the current list is used
-/// as an objective. This state is read back into the parent's `SolveConfig` via its
-/// `config_from_data`.
+use collomatique_state_colloscopes::GroupListId;
+
+/// State of one group-list entry in the right-hand list of the colloscope config
+/// dialog: its id, title, recommended default, optional diagnostic note, plus whether
+/// it should be recomputed and whether the current list is used as an objective.
 #[derive(Debug, Clone)]
 pub struct Data {
+    pub group_list_id: GroupListId,
     pub title: String,
+    pub recommended_recompute: bool,
+    pub diagnostic: Option<String>,
     pub recompute: bool,
     pub previous_values_as_objective: bool,
 }
@@ -61,7 +65,10 @@ impl FactoryComponent for GroupListGroup {
                 set_title: &self.data.title,
                 #[name(recompute_row)]
                 adw::SwitchRow {
+                    set_use_markup: false,
                     set_title: "Recalculer la liste",
+                    #[watch]
+                    set_subtitle: self.data.diagnostic.as_deref().unwrap_or(""),
                     #[track(recompute_row.is_active() != self.data.recompute)]
                     #[block_signal(recompute_handler)]
                     set_active: self.data.recompute,

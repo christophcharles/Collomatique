@@ -1169,15 +1169,11 @@ mod tests {
             )
             .unwrap();
 
-        let group_list = GroupList {
-            params: GroupListParameters {
-                name: "Groupes".into(),
-                group_names: vec![None],
-                ..GroupListParameters::default()
-            },
-            legacy_prefilled: true,
-            legacy_excluded_students: BTreeSet::new(),
-        };
+        let group_list = GroupList::from_params(GroupListParameters {
+            name: "Groupes".into(),
+            group_names: vec![None],
+            ..GroupListParameters::default()
+        });
         let group_list_id = match state
             .apply(Op::GroupList(GroupListOp::Add(group_list)), make_desc())
             .unwrap()
