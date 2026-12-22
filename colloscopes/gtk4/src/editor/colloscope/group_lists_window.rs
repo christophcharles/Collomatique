@@ -1,6 +1,11 @@
 use std::collections::BTreeMap;
 
-use gtk::prelude::{ButtonExt, GtkWindowExt, OrientableExt, ToggleButtonExt, WidgetExt};
+use gtk::prelude::{
+    AdjustmentExt, BoxExt, ButtonExt, GtkWindowExt, ObjectExt, OrientableExt, ToggleButtonExt,
+    WidgetExt,
+};
+use relm4::FactorySender;
+use relm4::prelude::{DynamicIndex, FactoryComponent, FactoryVecDeque};
 use relm4::{
     Component, ComponentController, ComponentParts, ComponentSender, Controller, SimpleComponent,
 };
@@ -11,20 +16,34 @@ use collomatique_state_colloscopes::colloscopes::Colloscope;
 use collomatique_state_colloscopes::display_config::DisplayConfig;
 use collomatique_state_colloscopes::{GroupListId, StudentId};
 
+mod group_members_popover;
 mod overview_canvas;
 mod overview_display;
 mod overview_layout;
 mod overview_model;
+mod per_list_canvas;
+mod per_list_display;
+mod per_list_layout;
+mod per_list_model;
 mod student_group_popover;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ActiveTab {
+    Overview,
+    GroupList(GroupListId),
+}
 
 pub struct Dialog {
     hidden: bool,
     move_front: bool,
     freeze_headers: bool,
+    active_tab: ActiveTab,
     params: Parameters,
     colloscope: Colloscope,
     display_config: DisplayConfig,
     overview_display: Controller<overview_display::Display>,
+    per_list_display: Controller<per_list_display::Display>,
+    tab_buttons: FactoryVecDeque<ListTabButton>,
 }
 
 #[derive(Debug)]
@@ -33,6 +52,7 @@ pub enum DialogInput {
     Close,
     Update(Parameters, Colloscope, DisplayConfig),
     ToggleFreezeHeaders(bool),
+    SelectTab(ActiveTab),
     UpdateGroupList(GroupListId, BTreeMap<StudentId, u32>),
     EraseGroupListsClicked,
 }
@@ -55,16 +75,102 @@ impl Dialog {
             .any(|(_id, group_list)| !group_list.is_prefilled())
     }
 
+    fn is_valid_auto_list(&self, id: GroupListId) -> bool {
+        self.params
+            .group_lists
+            .group_list_map
+            .get(&id)
+            .is_some_and(|gl| !gl.is_prefilled())
+    }
+
     fn has_students(&self) -> bool {
         !self.params.students.student_map.is_empty()
+    }
+
+    fn show_freeze_button(&self) -> bool {
+        match self.active_tab {
+            ActiveTab::Overview => self.has_auto_group_lists() && self.has_students(),
+            ActiveTab::GroupList(id) => self
+                .params
+                .group_lists
+                .group_list_map
+                .get(&id)
+                .is_some_and(|gl| !gl.params().group_names.is_empty()),
+        }
     }
 
     fn erase_tooltip(&self) -> &'static str {
         if self.colloscope.are_group_lists_empty() {
             "Aucune répartition de groupes à effacer"
         } else {
-            "Effacer les listes de groupes"
+            "Effacer toutes les répartitions automatiques"
         }
+    }
+
+    fn selected_list_id(&self) -> Option<GroupListId> {
+        match self.active_tab {
+            ActiveTab::Overview => None,
+            ActiveTab::GroupList(id) => Some(id),
+        }
+    }
+
+    fn rebuild_tab_buttons(&mut self) {
+        let total_students = self.params.students.student_map.len();
+        let mut lists: Vec<_> = self
+            .params
+            .group_lists
+            .group_list_map
+            .iter()
+            .filter(|(_id, gl)| !gl.is_prefilled())
+            .map(|(id, gl)| {
+                let excluded = gl.filling().excluded_students().len();
+                let assigned = self.colloscope.group_list(id).map_or(0, |m| m.len());
+                let unassigned = total_students
+                    .saturating_sub(excluded)
+                    .saturating_sub(assigned);
+                let status = match unassigned {
+                    0 => "Complet".to_string(),
+                    1 => "1 sans groupe".to_string(),
+                    n => format!("{n} sans groupe"),
+                };
+                ListTabData {
+                    group_list_id: id,
+                    name: gl.params().name.clone(),
+                    tooltip: format!("{} · {}", gl.params().name, status),
+                    active: self.active_tab == ActiveTab::GroupList(id),
+                }
+            })
+            .collect();
+        lists.sort_by(|a, b| (&a.name, a.group_list_id).cmp(&(&b.name, b.group_list_id)));
+
+        crate::tools::factories::update_vec_deque(
+            &mut self.tab_buttons,
+            lists.into_iter(),
+            ListTabInput::UpdateData,
+        );
+    }
+
+    fn push_per_list_update(&self) {
+        self.per_list_display
+            .sender()
+            .send(per_list_display::DisplayInput::Update(
+                self.params.clone(),
+                self.colloscope.clone(),
+                self.display_config.clone(),
+                self.selected_list_id(),
+            ))
+            .unwrap();
+    }
+
+    fn dismiss_all_popovers(&self) {
+        self.overview_display
+            .sender()
+            .send(overview_display::DisplayInput::DismissPopover)
+            .unwrap();
+        self.per_list_display
+            .sender()
+            .send(per_list_display::DisplayInput::DismissPopover)
+            .unwrap();
     }
 }
 
@@ -81,8 +187,8 @@ impl SimpleComponent for Dialog {
             #[watch]
             set_visible: !model.hidden,
             set_title: Some("Groupes à répartir"),
-            set_default_size: (740, 560),
-            set_size_request: (420, 320),
+            set_default_size: (760, 580),
+            set_size_request: (440, 340),
             connect_close_request[sender] => move |_| {
                 sender.input(DialogInput::Close);
                 gtk::glib::Propagation::Stop
@@ -113,7 +219,7 @@ impl SimpleComponent for Dialog {
                         add_css_class: "circular",
                         set_valign: gtk::Align::Center,
                         #[watch]
-                        set_visible: model.has_auto_group_lists() && model.has_students(),
+                        set_visible: model.show_freeze_button(),
                         #[watch]
                         set_icon_name: if model.freeze_headers {
                             "changes-prevent-symbolic"
@@ -122,9 +228,9 @@ impl SimpleComponent for Dialog {
                         },
                         #[watch]
                         set_tooltip_text: Some(if model.freeze_headers {
-                            "Volets figés : cliquer pour déverrouiller les en-têtes et les colonnes de gauche"
+                            "Volets figés : cliquer pour déverrouiller les en-têtes"
                         } else {
-                            "Volets libres : cliquer pour figer les en-têtes et les colonnes de gauche"
+                            "Volets libres : cliquer pour figer les en-têtes"
                         }),
                         connect_toggled[sender] => move |btn| {
                             sender.input(DialogInput::ToggleFreezeHeaders(btn.is_active()));
@@ -150,6 +256,58 @@ impl SimpleComponent for Dialog {
                     overview_display_box -> gtk::Box {
                         set_hexpand: true,
                         set_vexpand: true,
+                        #[watch]
+                        set_visible: model.active_tab == ActiveTab::Overview,
+                    },
+
+                    #[local_ref]
+                    per_list_display_box -> gtk::Box {
+                        set_hexpand: true,
+                        set_vexpand: true,
+                        #[watch]
+                        set_visible: matches!(model.active_tab, ActiveTab::GroupList(_)),
+                    },
+                },
+                add_bottom_bar = &gtk::Box {
+                    add_css_class: "toolbar",
+                    set_orientation: gtk::Orientation::Horizontal,
+                    set_spacing: 6,
+                    #[watch]
+                    set_visible: model.has_auto_group_lists(),
+
+                    #[name(overview_tab_btn)]
+                    gtk::ToggleButton {
+                        add_css_class: "flat",
+                        set_label: "Vue générale",
+                        set_tooltip_text: Some("Tableau de toutes les listes de groupes automatiques"),
+                        #[track(overview_tab_btn.is_active() != (model.active_tab == ActiveTab::Overview))]
+                        #[block_signal(overview_toggled)]
+                        set_active: model.active_tab == ActiveTab::Overview,
+                        connect_toggled[sender] => move |btn| {
+                            if btn.is_active() {
+                                sender.input(DialogInput::SelectTab(ActiveTab::Overview));
+                            } else {
+                                // Keep the current tab active instead of untoggling to nothing.
+                                btn.set_active(true);
+                            }
+                        } @ overview_toggled,
+                    },
+
+                    gtk::Separator {
+                        set_orientation: gtk::Orientation::Vertical,
+                    },
+
+                    #[name(tabs_scroller)]
+                    gtk::ScrolledWindow {
+                        set_hexpand: true,
+                        set_propagate_natural_height: true,
+                        set_policy: (gtk::PolicyType::Automatic, gtk::PolicyType::Never),
+
+                        #[local_ref]
+                        tab_buttons_box -> gtk::Box {
+                            set_orientation: gtk::Orientation::Horizontal,
+                            set_spacing: 4,
+                        },
                     },
                 },
             }
@@ -170,18 +328,59 @@ impl SimpleComponent for Dialog {
                     }
                 });
 
+        let per_list_display =
+            per_list_display::Display::builder()
+                .launch(())
+                .forward(sender.input_sender(), |msg| match msg {
+                    per_list_display::DisplayOutput::UpdateGroupList(id, groups) => {
+                        DialogInput::UpdateGroupList(id, groups)
+                    }
+                });
+
+        let tab_buttons = FactoryVecDeque::builder()
+            .launch(gtk::Box::default())
+            .forward(sender.input_sender(), |msg| match msg {
+                ListTabOutput::Selected(id) => DialogInput::SelectTab(ActiveTab::GroupList(id)),
+            });
+
         let model = Dialog {
             hidden: true,
             move_front: false,
             freeze_headers: true,
+            active_tab: ActiveTab::Overview,
             params: Parameters::default(),
             colloscope: Colloscope::default(),
             display_config: DisplayConfig::default(),
             overview_display,
+            per_list_display,
+            tab_buttons,
         };
 
         let overview_display_box = model.overview_display.widget();
+        let per_list_display_box = model.per_list_display.widget();
+        let tab_buttons_box = model.tab_buttons.widget();
         let widgets = view_output!();
+
+        // Allow plain vertical wheel scrolling over the bottom tab strip to scroll horizontally.
+        let tab_scroll_ctrl =
+            gtk::EventControllerScroll::new(gtk::EventControllerScrollFlags::VERTICAL);
+        {
+            let scroller_weak = widgets.tabs_scroller.downgrade();
+            tab_scroll_ctrl.connect_scroll(move |_ctrl, _dx, dy| {
+                let Some(scroller) = scroller_weak.upgrade() else {
+                    return gtk::glib::Propagation::Proceed;
+                };
+                let hadj = scroller.hadjustment();
+                let max_val = (hadj.upper() - hadj.page_size()).max(0.0);
+                if max_val <= 0.5 {
+                    return gtk::glib::Propagation::Proceed;
+                }
+                let next = (hadj.value() + dy * 48.0).clamp(0.0, max_val);
+                hadj.set_value(next);
+                gtk::glib::Propagation::Stop
+            });
+        }
+        widgets.tabs_scroller.add_controller(tab_scroll_ctrl);
 
         ComponentParts { model, widgets }
     }
@@ -197,10 +396,7 @@ impl SimpleComponent for Dialog {
             }
             DialogInput::Close => {
                 if !self.hidden {
-                    self.overview_display
-                        .sender()
-                        .send(overview_display::DisplayInput::DismissPopover)
-                        .unwrap();
+                    self.dismiss_all_popovers();
                     self.hidden = true;
                     sender.output(DialogOutput::PresentParent).unwrap();
                 }
@@ -209,6 +405,14 @@ impl SimpleComponent for Dialog {
                 self.params = params;
                 self.colloscope = colloscope;
                 self.display_config = display_config;
+
+                if let ActiveTab::GroupList(id) = self.active_tab
+                    && !self.is_valid_auto_list(id)
+                {
+                    self.active_tab = ActiveTab::Overview;
+                }
+
+                self.rebuild_tab_buttons();
                 self.overview_display
                     .sender()
                     .send(overview_display::DisplayInput::Update(
@@ -217,11 +421,10 @@ impl SimpleComponent for Dialog {
                         self.display_config.clone(),
                     ))
                     .unwrap();
+                self.push_per_list_update();
+
                 if !self.has_auto_group_lists() && !self.hidden {
-                    self.overview_display
-                        .sender()
-                        .send(overview_display::DisplayInput::DismissPopover)
-                        .unwrap();
+                    self.dismiss_all_popovers();
                     self.hidden = true;
                     sender.output(DialogOutput::PresentParent).unwrap();
                 }
@@ -232,6 +435,19 @@ impl SimpleComponent for Dialog {
                     .sender()
                     .send(overview_display::DisplayInput::SetFrozen(frozen))
                     .unwrap();
+                self.per_list_display
+                    .sender()
+                    .send(per_list_display::DisplayInput::SetFrozen(frozen))
+                    .unwrap();
+            }
+            DialogInput::SelectTab(new_tab) => {
+                if self.active_tab == new_tab {
+                    return;
+                }
+                self.dismiss_all_popovers();
+                self.active_tab = new_tab;
+                self.rebuild_tab_buttons();
+                self.push_per_list_update();
             }
             DialogInput::UpdateGroupList(group_list_id, groups_for_students) => {
                 sender
@@ -242,10 +458,7 @@ impl SimpleComponent for Dialog {
                     .unwrap();
             }
             DialogInput::EraseGroupListsClicked => {
-                self.overview_display
-                    .sender()
-                    .send(overview_display::DisplayInput::DismissPopover)
-                    .unwrap();
+                self.dismiss_all_popovers();
                 sender.output(DialogOutput::EraseGroupLists).unwrap();
             }
         }
@@ -254,6 +467,82 @@ impl SimpleComponent for Dialog {
     fn post_view(&self, widgets: &mut Self::Widgets, _sender: ComponentSender<Self>) {
         if self.move_front {
             widgets.root_window.present();
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct ListTabData {
+    group_list_id: GroupListId,
+    name: String,
+    tooltip: String,
+    active: bool,
+}
+
+#[derive(Debug)]
+struct ListTabButton {
+    data: ListTabData,
+}
+
+#[derive(Debug, Clone)]
+enum ListTabInput {
+    UpdateData(ListTabData),
+    Toggled(bool),
+}
+
+#[derive(Debug)]
+enum ListTabOutput {
+    Selected(GroupListId),
+}
+
+#[relm4::factory]
+impl FactoryComponent for ListTabButton {
+    type Init = ListTabData;
+    type Input = ListTabInput;
+    type Output = ListTabOutput;
+    type CommandOutput = ();
+    type ParentWidget = gtk::Box;
+
+    view! {
+        #[root]
+        tab_btn = gtk::ToggleButton {
+            add_css_class: "flat",
+            #[watch]
+            set_label: &self.data.name,
+            #[watch]
+            set_tooltip_text: Some(&self.data.tooltip),
+            #[track(tab_btn.is_active() != self.data.active)]
+            #[block_signal(toggled_handler)]
+            set_active: self.data.active,
+            connect_toggled[sender] => move |btn| {
+                sender.input(ListTabInput::Toggled(btn.is_active()));
+            } @ toggled_handler,
+        }
+    }
+
+    fn init_model(data: Self::Init, _index: &DynamicIndex, _sender: FactorySender<Self>) -> Self {
+        Self { data }
+    }
+
+    fn update(&mut self, msg: Self::Input, sender: FactorySender<Self>) {
+        match msg {
+            ListTabInput::UpdateData(new_data) => {
+                self.data = new_data;
+            }
+            ListTabInput::Toggled(active) => {
+                if active {
+                    if !self.data.active {
+                        self.data.active = true;
+                        sender
+                            .output(ListTabOutput::Selected(self.data.group_list_id))
+                            .unwrap();
+                    }
+                } else if self.data.active {
+                    // Clicking the already-active tab must not untoggle it;
+                    // the #[track] binding restores it back to active.
+                    self.data.active = true;
+                }
+            }
         }
     }
 }
