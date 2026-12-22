@@ -134,6 +134,7 @@ pub enum EditorInput {
     UndoClicked,
     RedoClicked,
     UpdateOp(collomatique_ops::UpdateOp),
+    UpdateOpWithCategory(collomatique_ops::UpdateOp, collomatique_ops::OpCategory),
     /// Install the colloscope a solver window produced. Unlike `UpdateOp`, the outcome is
     /// reported back to that window (through the colloscope panel, which named it with the
     /// id — echoed back verbatim), so a rejected install keeps the window open with an
@@ -846,42 +847,15 @@ impl EditorPanel {
             .send(colloscope::ColloscopeInput::Update(
                 self.data.get_data().get_inner_data().params.clone(),
                 self.data.get_data().get_inner_data().colloscope.clone(),
-                self.data.get_data().get_inner_data().export_config.clone(),
+                self.data.get_data().get_inner_data().display_config.clone(),
             ))
             .unwrap();
-        let annotations: BTreeSet<String> = self
-            .data
-            .get_data()
-            .get_inner_data()
-            .params
-            .walk_weeks()
-            .filter_map(|(_, _, w)| w.annotation.as_ref().map(|a| a.to_string()))
-            .collect();
         self.export_panel
             .sender()
             .send(export_panel::ExportPanelInput::Update(
+                self.data.get_data().get_inner_data().display_config.clone(),
                 self.data.get_data().get_inner_data().export_config.clone(),
                 self.file_name.path().cloned(),
-                annotations,
-                self.data
-                    .get_data()
-                    .get_inner_data()
-                    .params
-                    .subjects
-                    .clone(),
-                self.data
-                    .get_data()
-                    .get_inner_data()
-                    .params
-                    .teachers
-                    .clone(),
-                self.data.get_data().get_inner_data().params.slots.clone(),
-                self.data
-                    .get_data()
-                    .get_inner_data()
-                    .params
-                    .export_orientations
-                    .clone(),
             ))
             .unwrap();
         self.advanced_tools
@@ -912,6 +886,7 @@ impl EditorPanel {
             collomatique_ops::OpCategory::Settings => Some(PanelNumbers::ExtraSettings),
             collomatique_ops::OpCategory::Balancing => Some(PanelNumbers::Balancing),
             collomatique_ops::OpCategory::Colloscope => Some(PanelNumbers::Colloscope),
+            collomatique_ops::OpCategory::DisplayConfig => Some(PanelNumbers::Colloscope),
             collomatique_ops::OpCategory::ExportConfig => Some(PanelNumbers::Export),
             collomatique_ops::OpCategory::Anonymize => Some(PanelNumbers::AdvancedTools),
         }
@@ -1341,6 +1316,15 @@ impl Component for EditorPanel {
                 .forward(sender.input_sender(), |op| match op {
                     ColloscopeOutput::UpdateOp(op) => {
                         EditorInput::UpdateOp(collomatique_ops::UpdateOp::Colloscope(op))
+                    }
+                    ColloscopeOutput::UpdateGeneralPlanning(op) => {
+                        EditorInput::UpdateOpWithCategory(
+                            collomatique_ops::UpdateOp::GeneralPlanning(op),
+                            collomatique_ops::OpCategory::Colloscope,
+                        )
+                    }
+                    ColloscopeOutput::UpdateDisplayConfig(op) => {
+                        EditorInput::UpdateOp(collomatique_ops::UpdateOp::DisplayConfig(op))
                     }
                     ColloscopeOutput::NewColloscope(id, colloscope) => {
                         EditorInput::InstallSolverColloscope(id, colloscope)
@@ -1911,61 +1895,10 @@ impl Component for EditorPanel {
                 }
             }
             EditorInput::UpdateOp(op) => {
-                match op.dry_apply(&self.data) {
-                    Ok(result) => {
-                        if result.warnings.is_empty() {
-                            sender.input(EditorInput::CommitUpdateOp(result.new_state));
-                        } else {
-                            // self.data still holds the pre-state the interface is
-                            // showing, which is exactly the state a warning must be
-                            // rendered against.
-                            let texts: Vec<String> = result
-                                .warnings
-                                .iter()
-                                .map(|w| {
-                                    w.text(self.data.get_data())
-                                        .expect("warning must render against the pre-state")
-                                })
-                                .collect();
-
-                            // Rebuild the repair tree from the parent links. The
-                            // warnings come in application order (a repair lands
-                            // before the one that needed it), so filling the lists
-                            // by ascending index leaves every sibling group in
-                            // application order too.
-                            let mut roots = Vec::new();
-                            let mut children = vec![Vec::new(); result.warnings.len()];
-                            for (i, warning) in result.warnings.iter().enumerate() {
-                                match warning.parent() {
-                                    Some(parent) => children[parent].push(i),
-                                    None => roots.push(i),
-                                }
-                            }
-                            let lines = warning_lines(&roots, &children, &texts, 0);
-
-                            self.state_to_commit = Some(result.new_state);
-                            let transient = self.active_nested_modal(root).or_else(|| {
-                                root.root().and_then(|r| r.downcast::<gtk::Window>().ok())
-                            });
-                            self.warning_op_dialog
-                                .widget()
-                                .set_transient_for(transient.as_ref());
-                            self.warning_op_dialog
-                                .sender()
-                                .send(warning_op::DialogInput::Show(lines))
-                                .unwrap();
-                        }
-                    }
-                    Err(e) => {
-                        self.error_dialog
-                            .sender()
-                            .send(error_dialog::DialogInput::Show(e.to_string()))
-                            .unwrap();
-                        // Update interface anyway, this is useful if we need to restore
-                        // some GUI element to the correct state in case of error
-                        self.send_msg_for_interface_update(sender);
-                    }
-                }
+                self.handle_update_op(op, None, sender, root);
+            }
+            EditorInput::UpdateOpWithCategory(op, category) => {
+                self.handle_update_op(op, Some(category), sender, root);
             }
             EditorInput::InstallSolverColloscope(id, colloscope) => {
                 let op = collomatique_ops::UpdateOp::Colloscope(
@@ -2238,9 +2171,11 @@ impl Component for EditorPanel {
                     text: format!("Export en cours de {}...", path.to_string_lossy()),
                     timeout: None,
                 });
-                let inner_data = self.data.get_data().get_inner_data().clone();
+                let inner_data = self.data.get_data().get_inner_data();
+                let params = inner_data.params.clone();
+                let colloscope = inner_data.colloscope.clone();
                 sender.spawn_oneshot_command(move || {
-                    match export::export_to_xlsx(&inner_data, &path, &xlsx_config) {
+                    match export::export_to_xlsx(&params, &colloscope, &path, &xlsx_config) {
                         Ok(()) => EditorCommandOutput::ExportXlsxSuccessful(path),
                         Err(e) => EditorCommandOutput::ExportXlsxFailed(path, e.to_string()),
                     }
@@ -2666,6 +2601,70 @@ impl EditorPanel {
 }
 
 impl EditorPanel {
+    fn handle_update_op(
+        &mut self,
+        op: collomatique_ops::UpdateOp,
+        category_override: Option<collomatique_ops::OpCategory>,
+        sender: ComponentSender<Self>,
+        root: &<Self as Component>::Root,
+    ) {
+        match op.dry_apply_with_category(&self.data, category_override) {
+            Ok(result) => {
+                if result.warnings.is_empty() {
+                    sender.input(EditorInput::CommitUpdateOp(result.new_state));
+                } else {
+                    // self.data still holds the pre-state the interface is
+                    // showing, which is exactly the state a warning must be
+                    // rendered against.
+                    let texts: Vec<String> = result
+                        .warnings
+                        .iter()
+                        .map(|w| {
+                            w.text(self.data.get_data())
+                                .expect("warning must render against the pre-state")
+                        })
+                        .collect();
+
+                    // Rebuild the repair tree from the parent links. The
+                    // warnings come in application order (a repair lands
+                    // before the one that needed it), so filling the lists
+                    // by ascending index leaves every sibling group in
+                    // application order too.
+                    let mut roots = Vec::new();
+                    let mut children = vec![Vec::new(); result.warnings.len()];
+                    for (i, warning) in result.warnings.iter().enumerate() {
+                        match warning.parent() {
+                            Some(parent) => children[parent].push(i),
+                            None => roots.push(i),
+                        }
+                    }
+                    let lines = warning_lines(&roots, &children, &texts, 0);
+
+                    self.state_to_commit = Some(result.new_state);
+                    let transient = self
+                        .active_nested_modal(root)
+                        .or_else(|| root.root().and_then(|r| r.downcast::<gtk::Window>().ok()));
+                    self.warning_op_dialog
+                        .widget()
+                        .set_transient_for(transient.as_ref());
+                    self.warning_op_dialog
+                        .sender()
+                        .send(warning_op::DialogInput::Show(lines))
+                        .unwrap();
+                }
+            }
+            Err(e) => {
+                self.error_dialog
+                    .sender()
+                    .send(error_dialog::DialogInput::Show(e.to_string()))
+                    .unwrap();
+                // Update interface anyway, this is useful if we need to restore
+                // some GUI element to the correct state in case of error
+                self.send_msg_for_interface_update(sender);
+            }
+        }
+    }
+
     fn update_data(&mut self, update: DataUpdate) {
         match update {
             DataUpdate::Undo => {

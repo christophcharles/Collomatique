@@ -1,12 +1,12 @@
 import collomatique
 
 # `source` is a document written by the test: an export configuration away from
-# the default on every field — a switched-off colloscope sheet, an extra color,
-# an auto-detected orientation — `target` is where the script leaves the
-# document for rust to read back, and `labels` are the french names `ops` gives
-# the eleven operations of this family, in the order this script writes them,
-# handed in from rust so that the undo assertions pin the operations' own labels
-# and not merely some strings.
+# the default on every field — switched-off sheets, non-default name formats,
+# hidden periods, an auto-detected orientation — `target` is where the script
+# leaves the document for rust to read back, and `labels` are the french names
+# `ops` gives the eleven operations of this family, in the order this script
+# writes them, handed in from rust so that the undo assertions pin the
+# operations' own labels and not merely some strings.
 doc = collomatique.load(source)
 config = doc.export_config
 
@@ -26,9 +26,9 @@ group_list_view = config.per_group_list_config
 # The section shared by every sheet is rewritten whole: what the value says is
 # what it becomes, field for field, and nothing is merged with what was there.
 new_global = collomatique.ExportGlobalConfigData(
-    background_color=collomatique.Color(16, 17, 18),
-    stripes_color_enabled=True,
-    stripes_color=collomatique.Color(19, 20, 21))
+    teacher_name_format=collomatique.TeacherNameFormat.FIRSTNAME_SURNAME,
+    student_name_format=collomatique.StudentNameFormat.FIRSTNAME_ONLY,
+)
 result = config.set_global(new_global)
 assert isinstance(result, collomatique.OpResult)
 # A write of this family creates nothing, so it answers a plain `OpResult` and
@@ -44,9 +44,8 @@ assert result.warnings == []
 # The views read the document, so the one held from before the write reads the
 # section it left.
 assert global_view.to_data() == new_global
-assert global_view.background_color == collomatique.Color(16, 17, 18)
-assert global_view.stripes_color_enabled is True
-assert global_view.stripes_color == collomatique.Color(19, 20, 21)
+assert global_view.teacher_name_format == collomatique.TeacherNameFormat.FIRSTNAME_SURNAME
+assert global_view.student_name_format == collomatique.StudentNameFormat.FIRSTNAME_ONLY
 
 # One setter writes one section: the five flags and the four sheets are what the
 # document opened with.
@@ -81,9 +80,7 @@ assert config.set_per_group_list_enabled(True).warnings == []
 assert config.per_group_list_enabled is True
 assert group_list_view.to_data() == opened.per_group_list_config
 
-# The colloscope section, whole — the extra colors included: the map the value
-# holds is the whole of the sheet's afterwards, so the label the document opened
-# with is gone and the two written here are all there is.
+# The colloscope section, whole.
 new_colloscope = collomatique.ExportColloscopeConfigData(
     sheet_name="Colles",
     extra_info_column_enabled=True,
@@ -93,25 +90,15 @@ new_colloscope = collomatique.ExportColloscopeConfigData(
     teacher_tel_enabled=False,
     teacher_tel="Téléphone",
     orientation=collomatique.Orientation.LANDSCAPE,
+    display_periods=True,
     display_week_dates=True,
     display_annotations=True,
-    no_interrogation_color=collomatique.Color(22, 23, 24),
-    annotation_color_enabled=True,
-    annotation_color=collomatique.Color(25, 26, 27),
-    incompat_violation_color_enabled=True,
-    incompat_violation_color=collomatique.Color(34, 35, 36),
-    extra_colors={
-        "Vacances": collomatique.Color(28, 29, 30),
-        "Examens": collomatique.Color(31, 32, 33),
-    })
+)
 assert config.set_colloscope_config(new_colloscope).warnings == []
 assert colloscope_view.to_data() == new_colloscope
 assert colloscope_view.sheet_name == "Colles"
 assert colloscope_view.orientation == collomatique.Orientation.LANDSCAPE
-assert colloscope_view.incompat_violation_color_enabled is True
-assert colloscope_view.incompat_violation_color == collomatique.Color(34, 35, 36)
-assert sorted(colloscope_view.extra_colors) == ["Examens", "Vacances"]
-assert colloscope_view.extra_colors["Vacances"] == collomatique.Color(28, 29, 30)
+assert colloscope_view.display_periods is True
 # The flag beside it is what the toggle above left, not what the value said —
 # there is nothing about it in the value at all.
 assert config.colloscope_enabled is True
@@ -122,7 +109,8 @@ all_groups_data = collomatique.ExportStudentGroupsConfigData(
     sheet_name="Groupes",
     orientation=collomatique.Orientation.PORTRAIT,
     show_emails=True,
-    show_tel=False)
+    show_tel=False,
+)
 assert config.set_all_groups_config(all_groups_data).warnings == []
 assert all_groups_view.to_data() == all_groups_data
 assert all_groups_view.sheet_name == "Groupes"
@@ -158,7 +146,8 @@ new_group_list = collomatique.ExportGroupListConfigData(
     orientation=collomatique.Orientation.PORTRAIT,
     show_emails=True,
     show_tel=True,
-    center_vertically=False)
+    center_vertically=False,
+)
 assert config.set_per_group_list_config(new_group_list).warnings == []
 assert group_list_view.to_data() == new_group_list
 
@@ -182,32 +171,36 @@ assert written.per_group_list_config == new_group_list
 # that was never of the right shape, read at its own site inside the value.
 for call in (
     lambda: config.set_global(
-        collomatique.ExportGlobalConfigData(background_color=3)),
+        collomatique.ExportGlobalConfigData(teacher_name_format="nom")
+    ),
     lambda: config.set_global(
-        collomatique.ExportGlobalConfigData(stripes_color_enabled="oui")),
+        collomatique.ExportGlobalConfigData(student_name_format=3)
+    ),
     lambda: config.set_colloscope_config(
-        collomatique.ExportColloscopeConfigData(sheet_name=None)),
+        collomatique.ExportColloscopeConfigData(sheet_name=None)
+    ),
     lambda: config.set_colloscope_config(
-        collomatique.ExportColloscopeConfigData(orientation="portrait")),
+        collomatique.ExportColloscopeConfigData(orientation="portrait")
+    ),
     lambda: config.set_colloscope_config(
-        collomatique.ExportColloscopeConfigData(
-            extra_colors={"Vacances": "rouge"})),
-    lambda: config.set_colloscope_config(
-        collomatique.ExportColloscopeConfigData(
-            incompat_violation_color_enabled="oui")),
-    lambda: config.set_colloscope_config(
-        collomatique.ExportColloscopeConfigData(
-            incompat_violation_color="orange")),
+        collomatique.ExportColloscopeConfigData(display_periods="oui")
+    ),
     lambda: config.set_all_groups_config(
-        collomatique.ExportStudentGroupsConfigData(sheet_name=3)),
+        collomatique.ExportStudentGroupsConfigData(sheet_name=3)
+    ),
     lambda: config.set_automatic_groups_config(
         collomatique.ExportStudentGroupsConfigData(
-            sheet_name="Auto", orientation="portrait")),
+            sheet_name="Auto", orientation="portrait"
+        )
+    ),
     lambda: config.set_prefilled_groups_config(
         collomatique.ExportStudentGroupsConfigData(
-            sheet_name="Prérempli", show_tel=1)),
+            sheet_name="Prérempli", show_tel=1
+        )
+    ),
     lambda: config.set_per_group_list_config(
-        collomatique.ExportGroupListConfigData(center_vertically="oui")),
+        collomatique.ExportGroupListConfigData(center_vertically="oui")
+    ),
 ):
     try:
         call()

@@ -613,11 +613,19 @@ single_site! {
 }
 
 single_site! {
-    /// A forced export text orientation entry
+    /// A forced week background color override entry
     ///
-    /// The key of a forced orientation row of the colloscope sheet export: the
-    /// slot the orientation applies to.
-    ExportOrientationOverride, one slot: Slot;
+    /// The key of a `display_config.week_colors` row: the week the color
+    /// applies to.
+    WeekColorOverride, one week: Week;
+}
+
+single_site! {
+    /// A forced slot display text orientation override entry
+    ///
+    /// The key of a `display_config.slot_orientations` row: the slot the
+    /// orientation applies to.
+    SlotOrientationOverride, one slot: Slot;
 }
 
 single_site! {
@@ -769,6 +777,14 @@ pub(crate) fn week_sites(
                 ColloscopeInterrogation {
                     slot: (doc(), *slot),
                     week: (doc(), target),
+                }
+                .init(),
+            ),
+            WeekRefSite::DisplayWeekColorKey => build(
+                py,
+                WeekColorOverride {
+                    doc: doc(),
+                    week: target,
                 }
                 .init(),
             ),
@@ -1008,9 +1024,9 @@ pub(crate) fn slot_sites(
                 }
                 .init(),
             ),
-            SlotRefSite::ExportOrientationKey => build(
+            SlotRefSite::DisplaySlotOrientationKey => build(
                 py,
-                ExportOrientationOverride {
+                SlotOrientationOverride {
                     doc: doc.clone_ref(py),
                     slot: target,
                 }
@@ -1186,7 +1202,8 @@ pub fn register(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_class::<SlotPairingRuleConsequent>()?;
     m.add_class::<SettingsOverride>()?;
     m.add_class::<BalancingOverride>()?;
-    m.add_class::<ExportOrientationOverride>()?;
+    m.add_class::<WeekColorOverride>()?;
+    m.add_class::<SlotOrientationOverride>()?;
     m.add_class::<WeekPatternExcludedWeek>()?;
     m.add_class::<GroupListPrefilledStudent>()?;
     m.add_class::<GroupListExcludedStudent>()?;

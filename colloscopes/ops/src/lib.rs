@@ -59,6 +59,8 @@ pub mod balancing;
 pub use balancing::*;
 pub mod colloscope;
 pub use colloscope::*;
+pub mod display_config;
+pub use display_config::*;
 pub mod export_config;
 pub use export_config::*;
 pub mod anonymize;
@@ -84,6 +86,7 @@ pub enum OpCategory {
     Settings,
     Balancing,
     Colloscope,
+    DisplayConfig,
     ExportConfig,
     Anonymize,
 }
@@ -104,6 +107,7 @@ pub enum UpdateOp {
     Settings(SettingsUpdateOp),
     Balancing(BalancingUpdateOp),
     Colloscope(ColloscopeUpdateOp),
+    DisplayConfig(DisplayConfigUpdateOp),
     ExportConfig(ExportConfigUpdateOp),
     Anonymize(AnonymizeUpdateOp),
 }
@@ -139,13 +143,15 @@ pub enum UpdateError {
     #[error(transparent)]
     Colloscope(#[from] ColloscopeUpdateError),
     #[error(transparent)]
+    DisplayConfig(#[from] DisplayConfigUpdateError),
+    #[error(transparent)]
     ExportConfig(#[from] ExportConfigUpdateError),
     #[error(transparent)]
     Anonymize(#[from] AnonymizeUpdateError),
 }
 
 impl UpdateOp {
-    /// Applies the op to `session`: the sixteen families all know how to write
+    /// Applies the op to `session`: the seventeen families all know how to write
     /// themselves as elementary ops on a [CascadeSession], and this is the
     /// dispatch that reaches the right one.
     ///
@@ -213,6 +219,10 @@ impl UpdateOp {
                 colloscope_op.apply_to_session(session)?;
                 Ok(None)
             }
+            UpdateOp::DisplayConfig(display_config_op) => {
+                display_config_op.apply_to_session(session)?;
+                Ok(None)
+            }
             UpdateOp::ExportConfig(export_config_op) => {
                 export_config_op.apply_to_session(session)?;
                 Ok(None)
@@ -242,6 +252,7 @@ impl UpdateOp {
             UpdateOp::Settings(settings_op) => settings_op.get_desc(),
             UpdateOp::Balancing(balancing_op) => balancing_op.get_desc(),
             UpdateOp::Colloscope(colloscope_op) => colloscope_op.get_desc(),
+            UpdateOp::DisplayConfig(display_config_op) => display_config_op.get_desc(),
             UpdateOp::ExportConfig(export_config_op) => export_config_op.get_desc(),
             UpdateOp::Anonymize(anonymize_op) => anonymize_op.get_desc(),
         }
@@ -264,11 +275,27 @@ impl UpdateOp {
         &self,
         data: &T,
     ) -> Result<CascadeResult<T>, UpdateError> {
+        self.dry_apply_with_category(data, None)
+    }
+
+    /// Like [UpdateOp::dry_apply], but records `category_override` as the
+    /// history slot's [OpCategory] when `Some`. Useful when a UI panel applies
+    /// an op belonging to another domain (e.g. annotating a week from the
+    /// colloscope grid) so undo/redo keeps the user on the originating panel.
+    pub fn dry_apply_with_category<
+        T: collomatique_state::traits::Manager<Data = Data, Desc = Desc>,
+    >(
+        &self,
+        data: &T,
+        category_override: Option<OpCategory>,
+    ) -> Result<CascadeResult<T>, UpdateError> {
         let mut session = CascadeSession::new(data.clone());
 
         let new_id = self.apply_to_session(&mut session)?;
 
-        let (new_state, warnings) = session.commit(self.get_desc());
+        let (default_cat, label) = self.get_desc();
+        let desc = (category_override.unwrap_or(default_cat), label);
+        let (new_state, warnings) = session.commit(desc);
 
         Ok(CascadeResult {
             warnings,
@@ -289,5 +316,41 @@ impl UpdateOp {
         *data = result.new_state;
 
         Ok(result.new_id)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use collomatique_state::AppState;
+    use collomatique_state::traits::Manager;
+
+    #[test]
+    fn dry_apply_with_category_overrides_recorded_category() {
+        let mut state = AppState::<Data, Desc>::new(Data::default());
+        let Some(collomatique_state_colloscopes::NewId::PeriodId(period_id)) =
+            UpdateOp::GeneralPlanning(GeneralPlanningUpdateOp::AddNewPeriod(1))
+                .apply(&mut state)
+                .unwrap()
+        else {
+            panic!("expected period id");
+        };
+
+        let op = UpdateOp::GeneralPlanning(GeneralPlanningUpdateOp::UpdateWeekAnnotation(
+            period_id,
+            0,
+            Some(non_empty_string::NonEmptyString::new("DS".into()).unwrap()),
+        ));
+
+        let default_res = op.dry_apply(&state).unwrap();
+        let (default_cat, default_label) = default_res.new_state.get_undo_name().unwrap();
+        assert!(matches!(default_cat, OpCategory::GeneralPlanning));
+
+        let override_res = op
+            .dry_apply_with_category(&state, Some(OpCategory::Colloscope))
+            .unwrap();
+        let (override_cat, override_label) = override_res.new_state.get_undo_name().unwrap();
+        assert!(matches!(override_cat, OpCategory::Colloscope));
+        assert_eq!(override_label, default_label);
     }
 }

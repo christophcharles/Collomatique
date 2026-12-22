@@ -42,12 +42,13 @@
 
 use collomatique_state::{AppState, CascadeReceipt, InMemoryData, apply_cascade, traits::Manager};
 use collomatique_state_colloscopes::{
-    AssignmentOp, BalancingOp, ColloscopeOp, Convergence, Data, Error, ExportConfigOp, Fix,
+    AssignmentOp, BalancingOp, ColloscopeOp, Convergence, Data, DisplayConfigOp, Error, Fix,
     FixableInvariant, GroupListOp, IncompatOp, NewId, NonEmptyRangeInclusive, Op, PairingOp,
     PeriodOp, Reference, SettingsOp, SlotOp, SlotPairingOp, StudentOp, StudentRefSite, Subject,
     SubjectInterrogationParameters, SubjectOp, SubjectParameters, SubjectPeriodicity,
     SubjectRefSite, TeacherOp, TeacherRefSite, TextOrientation, WeekOp, WeekPatternOp,
     balancing::BalancingOptions,
+    display_config::Color,
     group_lists::{GroupList, GroupListFilling, GroupListParameters, PrefilledGroup},
     ids::{
         GroupListId, IncompatId, PairingRuleId, PeriodId, SlotId, SlotPairingRuleId, StudentId,
@@ -2477,93 +2478,6 @@ fn fixture_7_turning_interrogations_off_takes_the_pairing_rules_with_it() {
     );
 }
 
-/// Fixture `8` — removing a slot that forces an export text orientation takes
-/// the forced row with it, and the slot beside it keeps its own.
-///
-/// The document holds nothing else that names the slot, so exactly one fix
-/// lands.
-#[test]
-fn fixture_8_removing_a_slot_clears_its_forced_export_orientation() {
-    let mut app = AppState::<Data, String>::new(Data::new());
-
-    let subject: SubjectId = apply_new!(
-        app,
-        Op::Subject(SubjectOp::AddAfter(
-            None,
-            interrogation_subject("Maths", BTreeSet::new())
-        )),
-        NewId::SubjectId,
-        "adding the subject"
-    );
-    let teacher: TeacherId = apply_new!(
-        app,
-        Op::Teacher(TeacherOp::Add(Teacher {
-            desc: Default::default(),
-            subjects: BTreeSet::from([subject]),
-        })),
-        NewId::TeacherId,
-        "adding the teacher"
-    );
-    let slot: SlotId = apply_new!(
-        app,
-        Op::Slot(SlotOp::AddAfter(None, make_slot(subject, teacher, None, 8))),
-        NewId::SlotId,
-        "adding the slot to remove"
-    );
-    let other_slot: SlotId = apply_new!(
-        app,
-        Op::Slot(SlotOp::AddAfter(
-            Some(slot),
-            make_slot(subject, teacher, None, 10)
-        )),
-        NewId::SlotId,
-        "adding the bystander slot"
-    );
-    apply_ok(
-        &mut app,
-        Op::ExportConfig(ExportConfigOp::SetSlotOrientation(
-            slot,
-            Some(TextOrientation::Vertical),
-        )),
-        "forcing the orientation of the slot to remove",
-    );
-    apply_ok(
-        &mut app,
-        Op::ExportConfig(ExportConfigOp::SetSlotOrientation(
-            other_slot,
-            Some(TextOrientation::Horizontal),
-        )),
-        "forcing the orientation of the bystander slot",
-    );
-
-    let mut data = app.get_data().clone();
-    let (target, _new_info) = data.annotate(Op::Slot(SlotOp::Remove(slot)));
-
-    let receipt = apply_cascade(&mut data, target).expect("the cascade clears the forced row");
-
-    assert_same_fixes(
-        &landed_fixes(&receipt),
-        &[Fix::ClearSlotExportOrientation { slot }],
-    );
-
-    assert_clean(&data);
-    let inner = data.get_inner_data();
-    assert!(
-        inner.params.slots.find_slot(slot).is_none(),
-        "the target landed: the slot is gone"
-    );
-    assert_eq!(
-        inner.params.export_orientations.forced(slot),
-        None,
-        "the forced row of the removed slot is gone"
-    );
-    assert_eq!(
-        inner.params.export_orientations.forced(other_slot),
-        Some(TextOrientation::Horizontal),
-        "the bystander keeps its forced orientation"
-    );
-}
-
 // ---------------------------------------------------------------------------
 // The rejection fixtures.
 // ---------------------------------------------------------------------------
@@ -3995,5 +3909,156 @@ fn cascade_updating_incompat_subject_clears_only_unassigned_students_overrides()
         )),
         Some(&IncompatLevel::NotEnforced),
         "other_student is assigned to other_subject so their override survives"
+    );
+}
+
+#[test]
+fn cascade_removing_week_clears_its_display_week_color() {
+    let mut app = AppState::<Data, String>::new(Data::new());
+
+    let period: PeriodId = apply_new!(
+        app,
+        Op::Period(PeriodOp::AddFront),
+        NewId::PeriodId,
+        "adding the period"
+    );
+    let week: WeekId = apply_new!(
+        app,
+        Op::Week(WeekOp::AddFront(period, WeekDesc::default())),
+        NewId::WeekId,
+        "adding the week to remove"
+    );
+    let other_week: WeekId = apply_new!(
+        app,
+        Op::Week(WeekOp::AddAfter(week, WeekDesc::default())),
+        NewId::WeekId,
+        "adding the bystander week"
+    );
+    let color_a = Color {
+        red: 100,
+        green: 150,
+        blue: 200,
+    };
+    let color_b = Color {
+        red: 200,
+        green: 220,
+        blue: 180,
+    };
+    apply_ok(
+        &mut app,
+        Op::DisplayConfig(DisplayConfigOp::SetWeekColor(week, Some(color_a))),
+        "forcing the color of the week to remove",
+    );
+    apply_ok(
+        &mut app,
+        Op::DisplayConfig(DisplayConfigOp::SetWeekColor(other_week, Some(color_b))),
+        "forcing the color of the bystander week",
+    );
+
+    let mut data = app.get_data().clone();
+    let (target, _new_info) = data.annotate(Op::Week(WeekOp::Remove(week)));
+
+    let receipt = apply_cascade(&mut data, target).expect("the cascade clears the forced color");
+
+    assert_same_fixes(&landed_fixes(&receipt), &[Fix::ClearWeekColor { week }]);
+
+    assert_clean(&data);
+    let inner = data.get_inner_data();
+    assert!(
+        inner.params.weeks.find_week(week).is_none(),
+        "the target landed: the week is gone"
+    );
+    assert_eq!(
+        inner.display_config.forced_week_color(week),
+        None,
+        "the forced color of the removed week is gone"
+    );
+    assert_eq!(
+        inner.display_config.forced_week_color(other_week),
+        Some(color_b),
+        "the bystander week keeps its forced color"
+    );
+}
+
+#[test]
+fn cascade_removing_slot_clears_its_display_slot_orientation() {
+    let mut app = AppState::<Data, String>::new(Data::new());
+
+    let subject: SubjectId = apply_new!(
+        app,
+        Op::Subject(SubjectOp::AddAfter(
+            None,
+            interrogation_subject("Math", BTreeSet::new())
+        )),
+        NewId::SubjectId,
+        "adding the subject"
+    );
+    let teacher: TeacherId = apply_new!(
+        app,
+        Op::Teacher(TeacherOp::Add(Teacher {
+            desc: Default::default(),
+            subjects: BTreeSet::from([subject]),
+        })),
+        NewId::TeacherId,
+        "adding the teacher"
+    );
+    let slot: SlotId = apply_new!(
+        app,
+        Op::Slot(SlotOp::AddAfter(None, make_slot(subject, teacher, None, 8))),
+        NewId::SlotId,
+        "adding the slot to remove"
+    );
+    let other_slot: SlotId = apply_new!(
+        app,
+        Op::Slot(SlotOp::AddAfter(
+            Some(slot),
+            make_slot(subject, teacher, None, 10)
+        )),
+        NewId::SlotId,
+        "adding the bystander slot"
+    );
+    apply_ok(
+        &mut app,
+        Op::DisplayConfig(DisplayConfigOp::SetSlotOrientation(
+            slot,
+            Some(TextOrientation::Vertical),
+        )),
+        "forcing the display orientation of the slot to remove",
+    );
+    apply_ok(
+        &mut app,
+        Op::DisplayConfig(DisplayConfigOp::SetSlotOrientation(
+            other_slot,
+            Some(TextOrientation::Horizontal),
+        )),
+        "forcing the display orientation of the bystander slot",
+    );
+
+    let mut data = app.get_data().clone();
+    let (target, _new_info) = data.annotate(Op::Slot(SlotOp::Remove(slot)));
+
+    let receipt =
+        apply_cascade(&mut data, target).expect("the cascade clears the forced display row");
+
+    assert_same_fixes(
+        &landed_fixes(&receipt),
+        &[Fix::ClearSlotOrientation { slot }],
+    );
+
+    assert_clean(&data);
+    let inner = data.get_inner_data();
+    assert!(
+        inner.params.slots.find_slot(slot).is_none(),
+        "the target landed: the slot is gone"
+    );
+    assert_eq!(
+        inner.display_config.forced_slot_orientation(slot),
+        None,
+        "the forced display orientation of the removed slot is gone"
+    );
+    assert_eq!(
+        inner.display_config.forced_slot_orientation(other_slot),
+        Some(TextOrientation::Horizontal),
+        "the bystander slot keeps its forced display orientation"
     );
 }

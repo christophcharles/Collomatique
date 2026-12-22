@@ -7,21 +7,16 @@ use adw::prelude::{ActionRowExt, PreferencesRowExt};
 use gtk::prelude::{BoxExt, ButtonExt, ListBoxRowExt, OrientableExt, WidgetExt};
 use relm4::{Component, ComponentController, ComponentParts, ComponentSender, Controller};
 use relm4::{adw, gtk};
-use std::collections::{BTreeMap, BTreeSet};
 use std::path::PathBuf;
 
-use collomatique_state_colloscopes::export_config;
+use collomatique_state_colloscopes::{display_config, export_config};
 
 use crate::tools;
 
 pub struct ExportPanel {
+    display_config: display_config::DisplayConfig,
     export_config: export_config::ExportConfig,
     file_name: Option<PathBuf>,
-    annotations: BTreeSet<String>,
-    subjects: collomatique_state_colloscopes::subjects::Subjects,
-    teachers: collomatique_state_colloscopes::teachers::Teachers,
-    slots: collomatique_state_colloscopes::slots::Slots,
-    export_orientations: collomatique_state_colloscopes::export_orientations::ExportOrientations,
     colloscope_config_dialog: Controller<colloscope_config_dialog::Dialog>,
     global_config_dialog: Controller<global_config_dialog::Dialog>,
     all_groups_config_dialog: Controller<per_student_groups_config_dialog::Dialog>,
@@ -33,13 +28,9 @@ pub struct ExportPanel {
 #[derive(Debug)]
 pub enum ExportPanelInput {
     Update(
+        display_config::DisplayConfig,
         export_config::ExportConfig,
         Option<PathBuf>,
-        BTreeSet<String>,
-        collomatique_state_colloscopes::subjects::Subjects,
-        collomatique_state_colloscopes::teachers::Teachers,
-        collomatique_state_colloscopes::slots::Slots,
-        collomatique_state_colloscopes::export_orientations::ExportOrientations,
     ),
     ExportClicked,
 
@@ -60,13 +51,7 @@ pub enum ExportPanelInput {
     GlobalConfigAccepted(export_config::GlobalConfig),
 
     EditColloscopeConfigClicked,
-    ColloscopeConfigAccepted(
-        export_config::ColloscopeConfig,
-        BTreeMap<
-            collomatique_state_colloscopes::SlotId,
-            collomatique_state_colloscopes::export_orientations::TextOrientation,
-        >,
-    ),
+    ColloscopeConfigAccepted(export_config::ColloscopeConfig),
     EditAllGroupsConfigClicked,
     AllGroupsConfigAccepted(export_config::PerStudentGroupsConfig),
     EditPrefilledConfigClicked,
@@ -197,8 +182,8 @@ impl Component for ExportPanel {
                             adw::ActionRow {
                                 set_use_markup: false,
                                 set_activatable: false,
-                                set_title: "Mise en forme générale",
-                                set_subtitle: "Configuration s'appliquant à toutes les feuilles",
+                                set_title: "Options générales",
+                                set_subtitle: "Format des noms dans les feuilles exportées",
 
                                 add_suffix = &gtk::Box {
                                     set_orientation: gtk::Orientation::Horizontal,
@@ -636,8 +621,8 @@ impl Component for ExportPanel {
             .transient_for(&root)
             .launch(())
             .forward(sender.input_sender(), |msg| match msg {
-                colloscope_config_dialog::DialogOutput::Accepted(config, forced) => {
-                    ExportPanelInput::ColloscopeConfigAccepted(config, forced)
+                colloscope_config_dialog::DialogOutput::Accepted(config) => {
+                    ExportPanelInput::ColloscopeConfigAccepted(config)
                 }
                 colloscope_config_dialog::DialogOutput::PresentParent => {
                     ExportPanelInput::PresentParent
@@ -705,13 +690,9 @@ impl Component for ExportPanel {
             });
 
         let model = ExportPanel {
+            display_config: display_config::DisplayConfig::default(),
             export_config: export_config::ExportConfig::default(),
             file_name: None,
-            annotations: BTreeSet::new(),
-            subjects: Default::default(),
-            teachers: Default::default(),
-            slots: Default::default(),
-            export_orientations: Default::default(),
             colloscope_config_dialog,
             global_config_dialog,
             all_groups_config_dialog,
@@ -726,22 +707,10 @@ impl Component for ExportPanel {
 
     fn update(&mut self, message: Self::Input, sender: ComponentSender<Self>, root: &Self::Root) {
         match message {
-            ExportPanelInput::Update(
-                config,
-                file_name,
-                annotations,
-                subjects,
-                teachers,
-                slots,
-                export_orientations,
-            ) => {
+            ExportPanelInput::Update(display_config, config, file_name) => {
+                self.display_config = display_config;
                 self.export_config = config;
                 self.file_name = file_name;
-                self.annotations = annotations;
-                self.subjects = subjects;
-                self.teachers = teachers;
-                self.slots = slots;
-                self.export_orientations = export_orientations;
             }
             ExportPanelInput::ExportClicked => {
                 let default = match &self.file_name {
@@ -827,9 +796,13 @@ impl Component for ExportPanel {
                     .unwrap();
             }
             ExportPanelInput::RestoreDefaultColloscopeConfigClicked => {
-                sender.output(ExportPanelOutput::UpdateExportConfig(
-                    collomatique_ops::ExportConfigUpdateOp::UpdateColloscopeConfig(collomatique_state_colloscopes::export_config::ColloscopeConfig::default(), BTreeMap::new())
-                )).unwrap();
+                sender
+                    .output(ExportPanelOutput::UpdateExportConfig(
+                        collomatique_ops::ExportConfigUpdateOp::UpdateColloscopeConfig(
+                            collomatique_state_colloscopes::export_config::ColloscopeConfig::default(),
+                        ),
+                    ))
+                    .unwrap();
             }
             ExportPanelInput::RestoreDefaultAllGroupsConfigClicked => {
                 sender.output(ExportPanelOutput::UpdateExportConfig(
@@ -874,29 +847,16 @@ impl Component for ExportPanel {
                     .sender()
                     .send(colloscope_config_dialog::DialogInput::Show(
                         self.export_config.colloscope_config.clone(),
-                        self.annotations.clone(),
-                        self.subjects.clone(),
-                        self.teachers.clone(),
-                        self.slots.clone(),
-                        self.export_orientations.clone(),
                     ))
                     .unwrap();
             }
-            ExportPanelInput::ColloscopeConfigAccepted(config, forced) => {
-                let current: BTreeMap<_, _> = self
-                    .export_orientations
-                    .slots
-                    .iter()
-                    .map(|(id, o)| (id, *o))
-                    .collect();
-                if self.export_config.colloscope_config == config && current == forced {
+            ExportPanelInput::ColloscopeConfigAccepted(config) => {
+                if self.export_config.colloscope_config == config {
                     return;
                 }
                 sender
                     .output(ExportPanelOutput::UpdateExportConfig(
-                        collomatique_ops::ExportConfigUpdateOp::UpdateColloscopeConfig(
-                            config, forced,
-                        ),
+                        collomatique_ops::ExportConfigUpdateOp::UpdateColloscopeConfig(config),
                     ))
                     .unwrap();
             }
@@ -987,7 +947,8 @@ impl Component for ExportPanel {
         match message {
             ExportPanelCommandOutput::FileNotChosen => {}
             ExportPanelCommandOutput::FileChosen(path) => {
-                let xlsx_config = collomatique_xlsx::Config::from(&self.export_config);
+                let xlsx_config =
+                    collomatique_xlsx::Config::from((&self.display_config, &self.export_config));
                 sender
                     .output(ExportPanelOutput::ExportColloscopeAs(path, xlsx_config))
                     .unwrap();
@@ -1024,7 +985,6 @@ impl ExportPanel {
 
     fn is_colloscope_modified(&self) -> bool {
         self.export_config.colloscope_config != export_config::ColloscopeConfig::default()
-            || !self.export_orientations.slots.is_empty()
     }
 
     fn is_all_groups_modified(&self) -> bool {

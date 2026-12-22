@@ -15,11 +15,12 @@ use pyo3::prelude::*;
 use pyo3::types::PyDict;
 
 use collomatique_python::data::{
-    BalancingData, ColloscopeData, DocumentData, ExportColloscopeConfigData, ExportConfigData,
-    ExportGlobalConfigData, ExportGroupListConfigData, ExportStudentGroupsConfigData,
-    GroupListData, IncompatData, InterrogationData, LimitsData, PairingRuleData,
-    PairingRuleSideData, SlotData, SlotPairingRuleData, SlotPairingRuleSideData, StudentData,
-    SubjectData, TeacherData, WeekData, WeekPatternData,
+    BalancingData, ColloscopeData, DisplayConfigData, DisplayPaletteData, DocumentData,
+    ExportColloscopeConfigData, ExportConfigData, ExportGlobalConfigData,
+    ExportGroupListConfigData, ExportStudentGroupsConfigData, GroupListData, IncompatData,
+    InterrogationData, LimitsData, PairingRuleData, PairingRuleSideData, SlotData,
+    SlotPairingRuleData, SlotPairingRuleSideData, StudentData, SubjectData, TeacherData, WeekData,
+    WeekPatternData,
 };
 use collomatique_python::{FileRequest, SendError, TakenDocument, collomatique};
 use collomatique_state_colloscopes::Data;
@@ -2517,8 +2518,8 @@ fn the_balancing_options_are_set_overridden_and_un_overridden() {
 fn the_export_configuration_is_rewritten_section_by_section() {
     use collomatique_ops::ExportConfigUpdateOp;
     use collomatique_state_colloscopes::export_config::{
-        ColloscopeConfig, Color, ExportConfig, GlobalConfig, PageOrientation, PerGroupListConfig,
-        PerStudentGroupsConfig,
+        ColloscopeConfig, ExportConfig, GlobalConfig, PageOrientation, PerGroupListConfig,
+        PerStudentGroupsConfig, StudentNameFormat, TeacherNameFormat,
     };
 
     let dir = workspace("export-config-write");
@@ -2542,7 +2543,6 @@ fn the_export_configuration_is_rewritten_section_by_section() {
         label(ExportConfigUpdateOp::UpdatePerGroupListEnabled(true)),
         label(ExportConfigUpdateOp::UpdateColloscopeConfig(
             ColloscopeConfig::default(),
-            BTreeMap::new(),
         )),
         label(ExportConfigUpdateOp::UpdateAllGroupsConfig(
             PerStudentGroupsConfig::default_all_groups(),
@@ -2578,17 +2578,8 @@ fn the_export_configuration_is_rewritten_section_by_section() {
     // comparison is with a configuration a reader of this test can see whole.
     let expected = ExportConfig {
         global: GlobalConfig {
-            background_color: Color {
-                red: 16,
-                green: 17,
-                blue: 18,
-            },
-            stripes_color_enabled: true,
-            stripes_color: Color {
-                red: 19,
-                green: 20,
-                blue: 21,
-            },
+            teacher_name_format: TeacherNameFormat::FirstnameSurname,
+            student_name_format: StudentNameFormat::FirstnameOnly,
         },
         colloscope_enabled: true,
         all_groups_enabled: true,
@@ -2604,46 +2595,9 @@ fn the_export_configuration_is_rewritten_section_by_section() {
             teacher_tel_enabled: false,
             teacher_tel: "Téléphone".into(),
             orientation: PageOrientation::Landscape,
+            display_periods: true,
             display_week_dates: true,
             display_annotations: true,
-            no_interrogation_color: Color {
-                red: 22,
-                green: 23,
-                blue: 24,
-            },
-            annotation_color_enabled: true,
-            annotation_color: Color {
-                red: 25,
-                green: 26,
-                blue: 27,
-            },
-            incompat_violation_color_enabled: true,
-            incompat_violation_color: Color {
-                red: 34,
-                green: 35,
-                blue: 36,
-            },
-            // The map the value carried is the whole of the sheet's afterwards:
-            // the label the fixture ships is gone, and these two are all there
-            // is.
-            extra_colors: BTreeMap::from([
-                (
-                    "Vacances".to_owned(),
-                    Color {
-                        red: 28,
-                        green: 29,
-                        blue: 30,
-                    },
-                ),
-                (
-                    "Examens".to_owned(),
-                    Color {
-                        red: 31,
-                        green: 32,
-                        blue: 33,
-                    },
-                ),
-            ]),
         },
         all_groups_config: PerStudentGroupsConfig {
             sheet_name: "Groupes".into(),
@@ -12433,8 +12387,9 @@ fn a_colloscope_lands_whole_through_install() {
 /// configuration
 ///
 /// The example's export configuration is essentially the default one, so the
-/// shapes worth reading — every field away from the default, an extra color,
-/// an auto-detected orientation — need a document of their own. The export
+/// shapes worth reading — every field away from the default, custom name
+/// formats, `display_periods = false`, an auto-detected orientation — need a
+/// document of their own. The export
 /// configuration is pure value data with no invariants linking it to the rest
 /// of the document, so the fixture is a default `InnerData` with only that
 /// section replaced, passed through `Data::from_inner_data` and written with
@@ -12442,24 +12397,15 @@ fn a_colloscope_lands_whole_through_install() {
 fn export_config_document(path: &Path) {
     use collomatique_state_colloscopes::InnerData;
     use collomatique_state_colloscopes::export_config::{
-        ColloscopeConfig, Color, ExportConfig, GlobalConfig, PageOrientation, PerGroupListConfig,
-        PerStudentGroupsConfig,
+        ColloscopeConfig, ExportConfig, GlobalConfig, PageOrientation, PerGroupListConfig,
+        PerStudentGroupsConfig, StudentNameFormat, TeacherNameFormat,
     };
 
     let inner_data = InnerData {
         export_config: ExportConfig {
             global: GlobalConfig {
-                background_color: Color {
-                    red: 1,
-                    green: 2,
-                    blue: 3,
-                },
-                stripes_color_enabled: false,
-                stripes_color: Color {
-                    red: 4,
-                    green: 5,
-                    blue: 6,
-                },
+                teacher_name_format: TeacherNameFormat::InitialSurname,
+                student_name_format: StudentNameFormat::SurnameOnly,
             },
             colloscope_enabled: false,
             all_groups_enabled: false,
@@ -12475,33 +12421,9 @@ fn export_config_document(path: &Path) {
                 teacher_tel_enabled: true,
                 teacher_tel: "tel".into(),
                 orientation: PageOrientation::Portrait,
+                display_periods: false,
                 display_week_dates: false,
                 display_annotations: false,
-                no_interrogation_color: Color {
-                    red: 7,
-                    green: 8,
-                    blue: 9,
-                },
-                annotation_color_enabled: false,
-                annotation_color: Color {
-                    red: 10,
-                    green: 11,
-                    blue: 12,
-                },
-                incompat_violation_color_enabled: false,
-                incompat_violation_color: Color {
-                    red: 16,
-                    green: 17,
-                    blue: 18,
-                },
-                extra_colors: BTreeMap::from([(
-                    "Vacances".to_owned(),
-                    Color {
-                        red: 13,
-                        green: 14,
-                        blue: 15,
-                    },
-                )]),
             },
             // The all-groups sheet reads as `orientation=None` — the
             // auto-detect case, the shape the script must see as `None` and
@@ -12545,16 +12467,12 @@ fn export_config_document(path: &Path) {
 ///
 /// The script walks `doc.export_config` and leaves what it saw; rust compares
 /// it with the same document read straight from the model — the five flags,
-/// every field of the four sections, and the extra colors.
-///
-/// The example's export configuration is essentially the default one, so the
-/// non-default shapes need a document of their own: [export_config_document].
-/// The script does the rest on its own, because it is about what python sees:
-/// the `mappingproxy` that refuses assignment, the `orientation=None`
-/// auto-detect case, and the views that compare equal by what they read.
+/// and every field of the sections.
 #[test]
 fn the_export_config_reads_back_field_by_field() {
-    use collomatique_state_colloscopes::export_config::PageOrientation;
+    use collomatique_state_colloscopes::export_config::{
+        PageOrientation, StudentNameFormat, TeacherNameFormat,
+    };
 
     let dir = workspace("export_config");
     let source = dir.join("export_config.collomatique");
@@ -12575,12 +12493,21 @@ fn the_export_config_reads_back_field_by_field() {
         &collomatique_state_colloscopes::export_config::ExportConfig::default()
     );
 
-    let color = |color: &collomatique_state_colloscopes::export_config::Color| {
-        (color.red, color.green, color.blue)
-    };
     let orientation = |orientation: &PageOrientation| match orientation {
         PageOrientation::Portrait => "Orientation.PORTRAIT",
         PageOrientation::Landscape => "Orientation.LANDSCAPE",
+    };
+    let teacher_format = |format: TeacherNameFormat| match format {
+        TeacherNameFormat::SurnameOnly => "TeacherNameFormat.SURNAME_ONLY",
+        TeacherNameFormat::FirstnameOnly => "TeacherNameFormat.FIRSTNAME_ONLY",
+        TeacherNameFormat::SurnameFirstname => "TeacherNameFormat.SURNAME_FIRSTNAME",
+        TeacherNameFormat::FirstnameSurname => "TeacherNameFormat.FIRSTNAME_SURNAME",
+        TeacherNameFormat::InitialSurname => "TeacherNameFormat.INITIAL_SURNAME",
+    };
+    let student_format = |format: StudentNameFormat| match format {
+        StudentNameFormat::SurnameAndFirstname => "StudentNameFormat.SURNAME_AND_FIRSTNAME",
+        StudentNameFormat::SurnameOnly => "StudentNameFormat.SURNAME_ONLY",
+        StudentNameFormat::FirstnameOnly => "StudentNameFormat.FIRSTNAME_ONLY",
     };
 
     assert_eq!(
@@ -12595,11 +12522,10 @@ fn the_export_config_reads_back_field_by_field() {
     );
 
     assert_eq!(
-        global::<((u8, u8, u8), bool, (u8, u8, u8))>(&globals, "global_reading"),
+        global::<(String, String)>(&globals, "global_reading"),
         (
-            color(&config.global.background_color),
-            config.global.stripes_color_enabled,
-            color(&config.global.stripes_color),
+            teacher_format(config.global.teacher_name_format).to_owned(),
+            student_format(config.global.student_name_format).to_owned(),
         )
     );
 
@@ -12608,10 +12534,7 @@ fn the_export_config_reads_back_field_by_field() {
         global::<(
             (String, bool, String),
             (bool, String, bool, String),
-            (String, bool, bool),
-            (u8, u8, u8),
-            (bool, u8, u8, u8),
-            (bool, u8, u8, u8),
+            (String, bool, bool, bool),
         )>(&globals, "colloscope_reading"),
         (
             (
@@ -12627,32 +12550,11 @@ fn the_export_config_reads_back_field_by_field() {
             ),
             (
                 orientation(&colloscope.orientation).to_owned(),
+                colloscope.display_periods,
                 colloscope.display_week_dates,
                 colloscope.display_annotations,
             ),
-            color(&colloscope.no_interrogation_color),
-            (
-                colloscope.annotation_color_enabled,
-                colloscope.annotation_color.red,
-                colloscope.annotation_color.green,
-                colloscope.annotation_color.blue,
-            ),
-            (
-                colloscope.incompat_violation_color_enabled,
-                colloscope.incompat_violation_color.red,
-                colloscope.incompat_violation_color.green,
-                colloscope.incompat_violation_color.blue,
-            ),
         )
-    );
-
-    assert_eq!(
-        global::<Vec<(String, (u8, u8, u8))>>(&globals, "extra_colors_items"),
-        colloscope
-            .extra_colors
-            .iter()
-            .map(|(name, c)| (name.clone(), color(c)))
-            .collect::<Vec<_>>()
     );
 
     // The three per-student-groups sections, each read the way the script
@@ -12709,12 +12611,13 @@ fn the_export_config_reads_back_field_by_field() {
 /// each of its sections, the six model defaults pinned against the model's own
 /// builders (the three per-student-groups constructors included), the
 /// auto-detected orientation round-tripping as `None`, and a detached tree
-/// whose stripes were repainted extracting to the repainted configuration
-/// rather than to the document's own.
+/// mutated in Python extracting to the mutated configuration rather than to
+/// the document's own.
 #[test]
 fn the_export_configuration_comes_back_detached() {
     use collomatique_state_colloscopes::export_config::{
         ColloscopeConfig, ExportConfig, GlobalConfig, PerGroupListConfig, PerStudentGroupsConfig,
+        TeacherNameFormat,
     };
 
     let dir = workspace("export-config-data");
@@ -12731,18 +12634,14 @@ fn the_export_configuration_comes_back_detached() {
 
     // The whole tree, and each of its sections on its own. The all-groups
     // sheet's auto-detected orientation is `None` on both sides of the trip.
-    // The document has no slots, so no forced text orientation either.
-    assert_eq!(
-        extracted::<ExportConfigData>(&globals, "tree"),
-        (config.clone(), BTreeMap::new())
-    );
+    assert_eq!(extracted::<ExportConfigData>(&globals, "tree"), *config);
     assert_eq!(
         extracted::<ExportGlobalConfigData>(&globals, "global_value"),
         config.global
     );
     assert_eq!(
         extracted::<ExportColloscopeConfigData>(&globals, "colloscope_value"),
-        (config.colloscope_config.clone(), BTreeMap::new())
+        config.colloscope_config
     );
     assert_eq!(
         extracted::<ExportStudentGroupsConfigData>(&globals, "all_groups_value"),
@@ -12761,19 +12660,12 @@ fn the_export_configuration_comes_back_detached() {
         config.per_group_list_config
     );
 
-    // The repainted tree extracts to the repainted configuration: mutating a
-    // detached value is a real mutation, and the value that comes back is the
-    // one the script built, not the one the document holds.
-    let mut repainted = config.clone();
-    repainted.global.stripes_color = collomatique_state_colloscopes::export_config::Color {
-        red: 9,
-        green: 9,
-        blue: 9,
-    };
-    assert_eq!(
-        extracted::<ExportConfigData>(&globals, "mutated"),
-        (repainted, BTreeMap::new())
-    );
+    // Mutating a detached value is a real mutation, and the value that comes
+    // back is the one the script built, not the one the document holds.
+    let mut updated = config.clone();
+    updated.global.teacher_name_format = TeacherNameFormat::FirstnameOnly;
+    updated.colloscope_config.display_periods = true;
+    assert_eq!(extracted::<ExportConfigData>(&globals, "mutated"), updated);
 
     // The defaults: every section the model's own — the six section-level
     // builders, the three per-student-groups constructors included,
@@ -12784,7 +12676,7 @@ fn the_export_configuration_comes_back_detached() {
     );
     assert_eq!(
         extracted::<ExportColloscopeConfigData>(&globals, "defaults_colloscope"),
-        (ColloscopeConfig::default(), BTreeMap::new())
+        ColloscopeConfig::default()
     );
     assert_eq!(
         extracted::<ExportStudentGroupsConfigData>(&globals, "defaults_student_all"),
@@ -12804,16 +12696,26 @@ fn the_export_configuration_comes_back_detached() {
     );
     assert_eq!(
         extracted::<ExportConfigData>(&globals, "defaults_tree"),
-        (ExportConfig::default(), BTreeMap::new())
+        ExportConfig::default()
     );
 
     // The refusals, each with the sentence it raises: the class the script
     // wrote down, the field, and what was given.
     assert_eq!(
-        refused::<ExportGlobalConfigData>(&globals, "bad_global"),
+        refused::<ExportGlobalConfigData>(&globals, "bad_teacher_format"),
         (
             "TypeError".to_owned(),
-            "an ExportGlobalConfigData's background_color is a Color, and 'blanc' is not one"
+            "an ExportGlobalConfigData's teacher_name_format is a TeacherNameFormat, \
+             and 'nom' is not one"
+                .to_owned(),
+        )
+    );
+    assert_eq!(
+        refused::<ExportGlobalConfigData>(&globals, "bad_student_format"),
+        (
+            "TypeError".to_owned(),
+            "an ExportGlobalConfigData's student_name_format is a StudentNameFormat, \
+             and 'nom' is not one"
                 .to_owned(),
         )
     );
@@ -12826,38 +12728,10 @@ fn the_export_configuration_comes_back_detached() {
         )
     );
     assert_eq!(
-        refused::<ExportColloscopeConfigData>(&globals, "bad_colors"),
+        refused::<ExportColloscopeConfigData>(&globals, "bad_display_periods"),
         (
             "TypeError".to_owned(),
-            "an ExportColloscopeConfigData's extra_colors holds pairs of a name and a Color, \
-             and ('Vacances', 'jaune') is not one"
-                .to_owned(),
-        )
-    );
-    assert_eq!(
-        refused::<ExportColloscopeConfigData>(&globals, "bad_map"),
-        (
-            "TypeError".to_owned(),
-            "an ExportColloscopeConfigData's extra_colors is a mapping of names to colors, \
-             and ['Vacances'] is not one"
-                .to_owned(),
-        )
-    );
-    assert_eq!(
-        refused::<ExportColloscopeConfigData>(&globals, "bad_violation_enabled"),
-        (
-            "TypeError".to_owned(),
-            "an ExportColloscopeConfigData's incompat_violation_color_enabled is True or False, \
-             and 'oui' is neither"
-                .to_owned(),
-        )
-    );
-    assert_eq!(
-        refused::<ExportColloscopeConfigData>(&globals, "bad_violation_color"),
-        (
-            "TypeError".to_owned(),
-            "an ExportColloscopeConfigData's incompat_violation_color is a Color, \
-             and 'orange' is not one"
+            "an ExportColloscopeConfigData's display_periods is True or False, and 'oui' is neither"
                 .to_owned(),
         )
     );
@@ -12874,8 +12748,7 @@ fn the_export_configuration_comes_back_detached() {
     std::fs::remove_dir_all(&dir).expect("the temporary directory should be removable");
 }
 
-/// The forced text orientations are written through the colloscope sheet's
-/// value
+/// The forced text orientations are written through `doc.display_config`
 ///
 /// The script forces two slots, one of each subject kind, against their
 /// defaults, drops one of them with a second call, and undoes both calls one
@@ -12898,16 +12771,18 @@ fn the_forced_text_orientations_are_written_through_the_colloscope_value() {
 
     // The second call left one row, forcing a one-group slot vertical.
     let written = reload(&target);
-    let params = &written.get_inner_data().params;
-    let rows: Vec<_> = params.export_orientations.slots.iter().collect();
+    let inner = written.get_inner_data();
+    let rows: Vec<_> = inner.display_config.slot_orientations.iter().collect();
     assert_eq!(rows.len(), 1);
     let (slot_id, orientation) = rows[0];
     assert_eq!(*orientation, TextOrientation::Vertical);
-    let (subject_id, _) = params
+    let (subject_id, _) = inner
+        .params
         .slots
         .find_slot_with_subject(slot_id)
         .expect("the forced slot is live");
-    let subject = params
+    let subject = inner
+        .params
         .subjects
         .find_subject(subject_id)
         .expect("the slot's subject is live");
@@ -12917,10 +12792,10 @@ fn the_forced_text_orientations_are_written_through_the_colloscope_value() {
     );
 
     assert_eq!(
-        refused::<ExportColloscopeConfigData>(&globals, "not_an_orientation"),
+        refused::<DisplayConfigData>(&globals, "not_an_orientation"),
         (
             "TypeError".to_owned(),
-            "an ExportColloscopeConfigData's slot_orientations holds TextOrientation values, \
+            "a DisplayConfigData's slot_orientations holds TextOrientation values, \
              and 'vertical' is not one"
                 .to_owned(),
         )
@@ -12984,9 +12859,7 @@ fn real_file_choosers_open_one_after_another() {
 fn refs_document(path: &Path) {
     use collomatique_state_colloscopes::assignments::Assignments;
     use collomatique_state_colloscopes::balancing::{Balancing, BalancingOptions};
-    use collomatique_state_colloscopes::export_orientations::{
-        ExportOrientations, TextOrientation,
-    };
+    use collomatique_state_colloscopes::display_config::TextOrientation;
     use collomatique_state_colloscopes::group_lists::{
         GroupList, GroupListFilling, GroupListParameters, GroupLists, PrefilledGroup,
     };
@@ -13431,11 +13304,19 @@ fn refs_document(path: &Path) {
         .into_iter()
         .collect(),
     };
-    inner_data.params.export_orientations = ExportOrientations {
-        slots: [(slot(73), TextOrientation::Vertical)]
-            .into_iter()
-            .collect(),
-    };
+    inner_data.display_config.week_colors = [(
+        week(81),
+        collomatique_state_colloscopes::display_config::Color {
+            red: 200,
+            green: 220,
+            blue: 255,
+        },
+    )]
+    .into_iter()
+    .collect();
+    inner_data.display_config.slot_orientations = [(slot(73), TextOrientation::Vertical)]
+        .into_iter()
+        .collect();
 
     // The colloscope itself, written through the canonical sparse writers:
     // three cells on three slots and three weeks — one of them carrying two
@@ -13530,7 +13411,7 @@ fn what_points_at_an_entity() {
         .collect();
 
     // The fixture is only worth reading if every site class has at least one
-    // edge to read; the twenty-six names collected below are that check.
+    // edge to read; the twenty-eight names collected below are that check.
     let mut seen: BTreeSet<String> = BTreeSet::new();
     let mut compare = |name: &str, expected: Vec<Vec<(String, Vec<usize>)>>| {
         assert_eq!(
@@ -13608,6 +13489,9 @@ fn what_points_at_an_entity() {
                         "ColloscopeInterrogation",
                         vec![position(&slot_ids, slot), position(&week_ids, &id)],
                     ),
+                    WeekRefSite::DisplayWeekColorKey => {
+                        ("WeekColorOverride", vec![position(&week_ids, &id)])
+                    }
                 })
                 .map(|(class, coords)| (class.to_owned(), coords))
                 .collect()
@@ -13756,8 +13640,8 @@ fn what_points_at_an_entity() {
                         "ColloscopeInterrogation",
                         vec![position(&slot_ids, &id), position(&week_ids, week)],
                     ),
-                    SlotRefSite::ExportOrientationKey => {
-                        ("ExportOrientationOverride", vec![position(&slot_ids, &id)])
+                    SlotRefSite::DisplaySlotOrientationKey => {
+                        ("SlotOrientationOverride", vec![position(&slot_ids, &id)])
                     }
                 })
                 .map(|(class, coords)| (class.to_owned(), coords))
@@ -13822,7 +13706,7 @@ fn what_points_at_an_entity() {
 
     assert_eq!(
         seen.len(),
-        27,
+        28,
         "the fixture holds at least one edge of every site class"
     );
     assert!(global::<bool>(&globals, "never_referenced"));
@@ -13946,12 +13830,10 @@ fn a_removed_entity_makes_its_referenced_by_raise() {
 fn snapshot_document(path: &Path) {
     use collomatique_state_colloscopes::assignments::Assignments;
     use collomatique_state_colloscopes::balancing::{Balancing, BalancingOptions};
+    use collomatique_state_colloscopes::display_config::{Color, TextOrientation};
     use collomatique_state_colloscopes::export_config::{
-        ColloscopeConfig, Color, ExportConfig, GlobalConfig, PageOrientation, PerGroupListConfig,
+        ColloscopeConfig, ExportConfig, GlobalConfig, PageOrientation, PerGroupListConfig,
         PerStudentGroupsConfig,
-    };
-    use collomatique_state_colloscopes::export_orientations::{
-        ExportOrientations, TextOrientation,
     };
     use collomatique_state_colloscopes::group_lists::{
         GroupList, GroupListFilling, GroupListParameters, GroupLists, PrefilledGroup,
@@ -14427,8 +14309,48 @@ fn snapshot_document(path: &Path) {
         .into_iter()
         .collect(),
     };
-    inner_data.params.export_orientations = ExportOrientations {
-        slots: [(slot(72), TextOrientation::Horizontal)]
+    inner_data.display_config = collomatique_state_colloscopes::display_config::DisplayConfig {
+        palette: collomatique_state_colloscopes::display_config::DisplayPalette {
+            background_color: Color {
+                red: 240,
+                green: 240,
+                blue: 245,
+            },
+            stripes_color_enabled: false,
+            stripes_color: Color {
+                red: 220,
+                green: 220,
+                blue: 230,
+            },
+            no_interrogation_color: Color {
+                red: 200,
+                green: 200,
+                blue: 200,
+            },
+            annotation_color_enabled: true,
+            annotation_color: Color {
+                red: 255,
+                green: 255,
+                blue: 0,
+            },
+            incompat_violation_color_enabled: false,
+            incompat_violation_color: Color {
+                red: 220,
+                green: 80,
+                blue: 60,
+            },
+        },
+        week_colors: [(
+            week(81),
+            Color {
+                red: 255,
+                green: 240,
+                blue: 200,
+            },
+        )]
+        .into_iter()
+        .collect(),
+        slot_orientations: [(slot(72), TextOrientation::Horizontal)]
             .into_iter()
             .collect(),
     };
@@ -14455,21 +14377,14 @@ fn snapshot_document(path: &Path) {
     );
 
     // The export configuration, deliberately far from the defaults: sheet
-    // names and colors a user chose, the annotations hidden, the tel column
-    // on and the emails off, and one extra cell color.
+    // names and formats a user chose, periods and annotations hidden, the tel
+    // column on and the emails off.
     inner_data.export_config = ExportConfig {
         global: GlobalConfig {
-            background_color: Color {
-                red: 240,
-                green: 240,
-                blue: 245,
-            },
-            stripes_color_enabled: false,
-            stripes_color: Color {
-                red: 220,
-                green: 220,
-                blue: 230,
-            },
+            teacher_name_format:
+                collomatique_state_colloscopes::export_config::TeacherNameFormat::InitialSurname,
+            student_name_format:
+                collomatique_state_colloscopes::export_config::StudentNameFormat::SurnameOnly,
         },
         colloscope_enabled: true,
         all_groups_enabled: true,
@@ -14485,35 +14400,9 @@ fn snapshot_document(path: &Path) {
             teacher_tel_enabled: true,
             teacher_tel: "0601020304".to_owned(),
             orientation: PageOrientation::Landscape,
+            display_periods: false,
             display_week_dates: true,
             display_annotations: false,
-            no_interrogation_color: Color {
-                red: 200,
-                green: 200,
-                blue: 200,
-            },
-            annotation_color_enabled: true,
-            annotation_color: Color {
-                red: 255,
-                green: 255,
-                blue: 0,
-            },
-            incompat_violation_color_enabled: false,
-            incompat_violation_color: Color {
-                red: 220,
-                green: 80,
-                blue: 60,
-            },
-            extra_colors: [(
-                "Vacances".to_owned(),
-                Color {
-                    red: 255,
-                    green: 240,
-                    blue: 200,
-                },
-            )]
-            .into_iter()
-            .collect(),
         },
         all_groups_config: PerStudentGroupsConfig::default_all_groups(),
         automatic_groups_config: {
@@ -14807,19 +14696,21 @@ fn a_document_exports_to_a_spreadsheet() {
     let source = example_copy(&dir, "source.collomatique");
     let own_target = dir.join("own.xlsx");
     let full_target = dir.join("full.xlsx");
+    let display_target = dir.join("display.xlsx");
     let bad_target = dir.join("refused.xlsx");
 
     let globals = run(include_str!("scripts/export_xlsx.py"), |globals| {
         globals.set_item("source", &source)?;
         globals.set_item("own_target", &own_target)?;
         globals.set_item("full_target", &full_target)?;
+        globals.set_item("display_target", &display_target)?;
         globals.set_item("bad_target", &bad_target)?;
         Ok(())
     });
 
-    // An xlsx is a zip, so both files start with a local file header — they are
-    // workbooks and not some bytes that happen to be there.
-    for target in [&own_target, &full_target] {
+    // An xlsx is a zip, so all written files start with a local file header —
+    // they are workbooks and not some bytes that happen to be there.
+    for target in [&own_target, &full_target, &display_target] {
         let bytes = std::fs::read(target).expect("the script wrote this file");
         assert_eq!(&bytes[..4], b"PK\x03\x04");
     }
@@ -16295,6 +16186,537 @@ fn sheets_open_read_filter_and_convert() {
         globals.set_item("missing_ods", &missing_ods)?;
         Ok(())
     });
+
+    std::fs::remove_dir_all(&dir).expect("the temporary directory should be removable");
+}
+
+/// A synthetic document exercising every aspect of `DisplayConfig`:
+/// - Non-default palette (with `annotation_color_enabled: true` so the full
+///   `color_for` priority chain is live on load).
+/// - Five weeks in one period covering every priority branch:
+///   - w0: active, plain, no forced color -> None
+///   - w1: active, annotated, no forced color -> annotation_color
+///   - w2: inactive, annotated, no forced color -> no_interrogation_color
+///   - w3: inactive, annotated, forced color -> forced color
+///   - w4: active, plain, forced color -> forced color
+/// - Two subjects (single-group and multi-group) with 2 slots each (4 slots
+///   total: s0 unforced single, s1 forced vertical single, s2 unforced multi,
+///   s3 forced horizontal multi).
+fn display_config_document(path: &Path) {
+    use collomatique_state_colloscopes::display_config::{Color, DisplayConfig, DisplayPalette};
+    use collomatique_state_colloscopes::ids::{Id, PeriodId, SlotId, SubjectId, TeacherId, WeekId};
+    use collomatique_state_colloscopes::slots::{Slot, Slots};
+    use collomatique_state_colloscopes::subjects::{
+        Subject, SubjectInterrogationParameters, SubjectParameters, SubjectPeriodicity, Subjects,
+    };
+    use collomatique_state_colloscopes::teachers::{Teacher, Teachers};
+    use collomatique_state_colloscopes::weeks::{WeekDesc, Weeks};
+    use collomatique_state_colloscopes::{
+        InnerData, NonEmptyRangeInclusive, PersonWithContact, TextOrientation,
+    };
+
+    let period = |n| unsafe { PeriodId::new(n) };
+    let week = |n| unsafe { WeekId::new(n) };
+    let subject = |n| unsafe { SubjectId::new(n) };
+    let teacher = |n| unsafe { TeacherId::new(n) };
+    let slot = |n| unsafe { SlotId::new(n) };
+
+    let nonzero_range = |(min, max)| {
+        NonEmptyRangeInclusive::new(
+            NonZeroU32::new(min).expect("min >= 1")..=NonZeroU32::new(max).expect("max >= 1"),
+        )
+        .expect("min <= max")
+    };
+    let make_subject = |name: &str, max_groups: u32| Subject {
+        parameters: SubjectParameters {
+            name: name.to_owned(),
+            interrogation_parameters: Some(SubjectInterrogationParameters {
+                students_per_group: nonzero_range((2, 3)),
+                groups_per_interrogation: nonzero_range((1, max_groups)),
+                duration: collomatique_time::NonZeroMinutes::new(60).expect("60m"),
+                take_duration_into_account: true,
+                periodicity: SubjectPeriodicity::ExactlyPeriodic {
+                    periodicity_in_weeks: NonZeroU32::new(2).expect("2w"),
+                },
+            }),
+        },
+        excluded_periods: BTreeSet::new(),
+        week_pattern: None,
+    };
+    let slot_start = |hour| collomatique_time::SlotStart {
+        weekday: collomatique_time::Weekday(chrono::Weekday::Mon),
+        start_time: collomatique_time::WholeMinuteTime::new(
+            chrono::NaiveTime::from_hms_opt(hour, 0, 0).expect("whole hour"),
+        )
+        .expect("whole minute"),
+    };
+    let note = |text: &str| text.to_owned().try_into().expect("non-empty annotation");
+
+    let mut inner_data = InnerData::default();
+    inner_data.params.periods =
+        collomatique_state_colloscopes::periods::Periods::from_ordered_ids(None, vec![period(1)])
+            .expect("unique period");
+    inner_data.params.weeks = Weeks::from_period_rows(vec![(
+        period(1),
+        vec![
+            (
+                week(10),
+                WeekDesc {
+                    interrogations: true,
+                    annotation: None,
+                },
+            ),
+            (
+                week(11),
+                WeekDesc {
+                    interrogations: true,
+                    annotation: Some(note("DS")),
+                },
+            ),
+            (
+                week(12),
+                WeekDesc {
+                    interrogations: false,
+                    annotation: Some(note("Vacances")),
+                },
+            ),
+            (
+                week(13),
+                WeekDesc {
+                    interrogations: false,
+                    annotation: Some(note("Concours blanc")),
+                },
+            ),
+            (
+                week(14),
+                WeekDesc {
+                    interrogations: true,
+                    annotation: None,
+                },
+            ),
+        ],
+    )])
+    .expect("unique weeks");
+
+    inner_data.params.subjects = Subjects {
+        ordered_subject_list: vec![
+            (subject(20), make_subject("Maths", 1)),
+            (subject(21), make_subject("Physique", 3)),
+        ]
+        .try_into()
+        .expect("unique subjects"),
+    };
+    inner_data.params.teachers = Teachers {
+        teacher_map: [(
+            teacher(30),
+            Teacher {
+                desc: PersonWithContact {
+                    firstname: "Alice".to_owned(),
+                    surname: "Dupont".to_owned(),
+                    tel: None,
+                    email: None,
+                },
+                subjects: BTreeSet::from([subject(20), subject(21)]),
+            },
+        )]
+        .into_iter()
+        .collect(),
+    };
+    let make_slot = |subj, hour| Slot {
+        subject_id: subj,
+        teacher_id: teacher(30),
+        start_time: slot_start(hour),
+        extra_info: String::new(),
+        week_pattern: None,
+        cost: 0,
+    };
+    inner_data.params.slots = Slots::from_subject_rows(vec![
+        (
+            subject(20),
+            vec![
+                (slot(40), make_slot(subject(20), 10)),
+                (slot(41), make_slot(subject(20), 11)),
+            ],
+        ),
+        (
+            subject(21),
+            vec![
+                (slot(42), make_slot(subject(21), 14)),
+                (slot(43), make_slot(subject(21), 15)),
+            ],
+        ),
+    ])
+    .expect("unique slots");
+
+    inner_data.display_config = DisplayConfig {
+        palette: DisplayPalette {
+            background_color: Color {
+                red: 245,
+                green: 246,
+                blue: 247,
+            },
+            stripes_color_enabled: false,
+            stripes_color: Color {
+                red: 210,
+                green: 215,
+                blue: 220,
+            },
+            no_interrogation_color: Color {
+                red: 120,
+                green: 121,
+                blue: 122,
+            },
+            annotation_color_enabled: true,
+            annotation_color: Color {
+                red: 255,
+                green: 250,
+                blue: 100,
+            },
+            incompat_violation_color_enabled: false,
+            incompat_violation_color: Color {
+                red: 230,
+                green: 90,
+                blue: 70,
+            },
+        },
+        week_colors: [
+            (
+                week(13),
+                Color {
+                    red: 180,
+                    green: 220,
+                    blue: 255,
+                },
+            ),
+            (
+                week(14),
+                Color {
+                    red: 200,
+                    green: 255,
+                    blue: 200,
+                },
+            ),
+        ]
+        .into_iter()
+        .collect(),
+        slot_orientations: [
+            (slot(41), TextOrientation::Vertical),
+            (slot(43), TextOrientation::Horizontal),
+        ]
+        .into_iter()
+        .collect(),
+    };
+
+    let data = Data::from_inner_data(inner_data).expect("the fixture should be a valid document");
+    let content = collomatique_storage::serialize_data(data.get_inner_data())
+        .expect("the fixture's ids are far below the file-format ceiling");
+    std::fs::write(path, content).expect("the fixture should be writable");
+}
+
+/// The display configuration reads back field by field, resolving week colors
+/// and slot orientations with the documented priorities.
+#[test]
+fn the_display_config_reads_back_field_by_field() {
+    let dir = workspace("display_config");
+    let source = dir.join("display_config.collomatique");
+    let other_source = example_copy(&dir, "other.collomatique");
+    display_config_document(&source);
+
+    let globals = run(include_str!("scripts/display_config.py"), |globals| {
+        globals.set_item("source", &source)?;
+        globals.set_item("other_source", &other_source)?;
+        Ok(())
+    });
+
+    let data = reload(&source);
+    let palette = &data.get_inner_data().display_config.palette;
+    let rgb = |c: &collomatique_state_colloscopes::display_config::Color| (c.red, c.green, c.blue);
+
+    assert_eq!(
+        global::<(
+            (u8, u8, u8),
+            bool,
+            (u8, u8, u8),
+            (u8, u8, u8),
+            bool,
+            (u8, u8, u8),
+            bool,
+            (u8, u8, u8),
+        )>(&globals, "palette_reading"),
+        (
+            rgb(&palette.background_color),
+            palette.stripes_color_enabled,
+            rgb(&palette.stripes_color),
+            rgb(&palette.no_interrogation_color),
+            palette.annotation_color_enabled,
+            rgb(&palette.annotation_color),
+            palette.incompat_violation_color_enabled,
+            rgb(&palette.incompat_violation_color),
+        )
+    );
+
+    std::fs::remove_dir_all(&dir).expect("the temporary directory should be removable");
+}
+
+/// The display configuration comes back detached (`DisplayConfigData`,
+/// `DisplayPaletteData`), out and back, with defaults and refusals pinned.
+#[test]
+fn the_display_configuration_comes_back_detached() {
+    use collomatique_ops::DisplayConfigContents;
+    use collomatique_state_colloscopes::display_config::{Color, DisplayPalette};
+    use collomatique_state_colloscopes::ids::Id as _;
+
+    let dir = workspace("display-config-data");
+    let source = dir.join("display_config.collomatique");
+    let other_source = example_copy(&dir, "other.collomatique");
+    display_config_document(&source);
+
+    let globals = run(include_str!("scripts/display_config_data.py"), |globals| {
+        globals.set_item("source", &source)?;
+        globals.set_item("other_source", &other_source)?;
+        Ok(())
+    });
+
+    let data = reload(&source);
+    let inner = data.get_inner_data();
+    let expected = DisplayConfigContents::from(&inner.display_config);
+
+    assert_eq!(extracted::<DisplayConfigData>(&globals, "tree"), expected);
+    assert_eq!(
+        extracted::<DisplayPaletteData>(&globals, "palette_value"),
+        expected.palette
+    );
+
+    let mut mutated = expected.clone();
+    mutated.palette.stripes_color = Color {
+        red: 9,
+        green: 9,
+        blue: 9,
+    };
+    assert_eq!(extracted::<DisplayConfigData>(&globals, "mutated"), mutated);
+
+    assert_eq!(
+        extracted::<DisplayPaletteData>(&globals, "defaults_palette"),
+        DisplayPalette::default()
+    );
+    assert_eq!(
+        extracted::<DisplayConfigData>(&globals, "defaults_config"),
+        DisplayConfigContents::default()
+    );
+
+    assert_eq!(
+        extracted::<DisplayConfigData>(&globals, "by_handles"),
+        extracted::<DisplayConfigData>(&globals, "by_ids"),
+    );
+
+    assert_eq!(
+        refused::<DisplayPaletteData>(&globals, "bad_palette_color"),
+        (
+            "TypeError".to_owned(),
+            "a DisplayPaletteData's background_color is a Color, and 'blanc' is not one".to_owned(),
+        )
+    );
+    assert_eq!(
+        refused::<DisplayPaletteData>(&globals, "bad_palette_flag"),
+        (
+            "TypeError".to_owned(),
+            "a DisplayPaletteData's incompat_violation_color_enabled is True or False, \
+             and 'oui' is neither"
+                .to_owned(),
+        )
+    );
+    assert_eq!(
+        refused::<DisplayConfigData>(&globals, "bad_nested_color"),
+        (
+            "TypeError".to_owned(),
+            "a DisplayConfigData's palette.annotation_color is a Color, and 'jaune' is not one"
+                .to_owned(),
+        )
+    );
+    let (kind, msg) = refused::<DisplayConfigData>(&globals, "bad_week_map");
+    assert_eq!(kind, "TypeError");
+    assert!(
+        msg.starts_with("a DisplayConfigData's week_colors is a mapping of entities to values,"),
+        "unexpected refusal message: {msg}"
+    );
+    assert_eq!(
+        refused::<DisplayConfigData>(&globals, "bad_week_color"),
+        (
+            "TypeError".to_owned(),
+            "a DisplayConfigData's week_colors holds Color values, and 'rouge' is not one"
+                .to_owned(),
+        )
+    );
+    let first_week = inner.params.week_ids().next().expect("fixture has weeks");
+    assert_eq!(
+        refused::<DisplayConfigData>(&globals, "doubled_week"),
+        (
+            "ValueError".to_owned(),
+            format!(
+                "a DisplayConfigData's week_colors names <WeekId {}> twice",
+                first_week.inner()
+            ),
+        )
+    );
+    assert_eq!(
+        refused::<DisplayConfigData>(&globals, "bad_slot_orientation"),
+        (
+            "TypeError".to_owned(),
+            "a DisplayConfigData's slot_orientations holds TextOrientation values, \
+             and 'vertical' is not one"
+                .to_owned(),
+        )
+    );
+    let first_subject = inner
+        .params
+        .subjects
+        .ordered_subject_list
+        .keys()
+        .next()
+        .expect("fixture has subjects");
+    let first_slot = *inner
+        .params
+        .slots
+        .slots_for_subject(first_subject)
+        .expect("subject has slots")
+        .next()
+        .expect("subject has at least one slot")
+        .0;
+    assert_eq!(
+        refused::<DisplayConfigData>(&globals, "doubled_slot"),
+        (
+            "ValueError".to_owned(),
+            format!(
+                "a DisplayConfigData's slot_orientations names <SlotId {}> twice",
+                first_slot.inner()
+            ),
+        )
+    );
+    let (kind, _msg) = refused::<DisplayConfigData>(&globals, "foreign_week");
+    assert_eq!(kind, "StaleHandleError");
+
+    std::fs::remove_dir_all(&dir).expect("the temporary directory should be removable");
+}
+
+/// The display configuration is mutated, cascades on week/slot removal, undoes
+/// cleanly, and round-trips through disk.
+#[test]
+fn the_display_configuration_is_rewritten_and_cascades() {
+    use collomatique_ops::{DisplayConfigContents, DisplayConfigUpdateOp};
+    use collomatique_state_colloscopes::TextOrientation;
+    use collomatique_state_colloscopes::display_config::{Color, DisplayConfig, DisplayPalette};
+
+    let dir = workspace("display-config-write");
+    let source = dir.join("display_config.collomatique");
+    let target = dir.join("written.collomatique");
+    display_config_document(&source);
+
+    let opened = reload(&source);
+    let params = &opened.get_inner_data().params;
+    let week_ids: Vec<_> = params.week_ids().collect();
+    let slot_ids: Vec<_> = params
+        .subjects
+        .ordered_subject_list
+        .keys()
+        .flat_map(|subject| {
+            params
+                .slots
+                .slots_for_subject(subject)
+                .into_iter()
+                .flatten()
+                .map(|(slot_id, _)| *slot_id)
+        })
+        .collect();
+
+    let label = |op: DisplayConfigUpdateOp| op.get_desc().1;
+    let labels = vec![
+        label(DisplayConfigUpdateOp::UpdatePalette(
+            DisplayPalette::default(),
+        )),
+        label(DisplayConfigUpdateOp::SetWeekColor(
+            week_ids[0],
+            Some(Color {
+                red: 0,
+                green: 0,
+                blue: 0,
+            }),
+        )),
+        label(DisplayConfigUpdateOp::SetWeekColor(week_ids[0], None)),
+        label(DisplayConfigUpdateOp::SetSlotOrientation(
+            slot_ids[0],
+            Some(TextOrientation::Vertical),
+        )),
+        label(DisplayConfigUpdateOp::SetSlotOrientation(slot_ids[0], None)),
+        label(DisplayConfigUpdateOp::UpdateDisplayConfig(
+            DisplayConfigContents::default(),
+        )),
+    ];
+
+    run(include_str!("scripts/display_config_write.py"), |globals| {
+        globals.set_item("source", &source)?;
+        globals.set_item("target", &target)?;
+        globals.set_item("labels", &labels)?;
+        Ok(())
+    });
+
+    let expected = DisplayConfig {
+        palette: DisplayPalette {
+            background_color: Color {
+                red: 240,
+                green: 242,
+                blue: 244,
+            },
+            stripes_color_enabled: false,
+            stripes_color: Color {
+                red: 210,
+                green: 212,
+                blue: 214,
+            },
+            no_interrogation_color: Color {
+                red: 100,
+                green: 101,
+                blue: 102,
+            },
+            annotation_color_enabled: false,
+            annotation_color: Color {
+                red: 250,
+                green: 240,
+                blue: 10,
+            },
+            incompat_violation_color_enabled: false,
+            incompat_violation_color: Color {
+                red: 200,
+                green: 50,
+                blue: 40,
+            },
+        },
+        week_colors: [
+            (
+                week_ids[1],
+                Color {
+                    red: 11,
+                    green: 22,
+                    blue: 33,
+                },
+            ),
+            (
+                week_ids[4],
+                Color {
+                    red: 44,
+                    green: 55,
+                    blue: 66,
+                },
+            ),
+        ]
+        .into_iter()
+        .collect(),
+        slot_orientations: [(slot_ids[2], TextOrientation::Horizontal)]
+            .into_iter()
+            .collect(),
+    };
+
+    let written = reload(&target);
+    assert_eq!(written.get_inner_data().display_config, expected);
 
     std::fs::remove_dir_all(&dir).expect("the temporary directory should be removable");
 }

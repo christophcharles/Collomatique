@@ -3,9 +3,10 @@ import dataclasses
 import collomatique
 
 # `source` is a document written by the test: an export configuration away
-# from the default on every field — switched-off sheets, an auto-detected
-# orientation, an extra color. The numeric values are compared against the
-# model on the rust side; what this script pins is the api's own shape.
+# from the default on every field — switched-off sheets, non-default name
+# formats, hidden periods, an auto-detected orientation. The values are
+# compared against the model on the rust side; what this script pins is the
+# api's own shape.
 doc = collomatique.load(source)
 
 config = doc.export_config
@@ -26,17 +27,7 @@ assert tree.all_groups_enabled is False
 assert tree.automatic_groups_enabled is True
 assert tree.prefilled_groups_enabled is True
 assert tree.per_group_list_enabled is False
-
-# The extra colors come out as a plain dict — the read surface hands a
-# read-only mapping, because reading is reading the document; a value is a
-# builder, and it can be written as well as read.
-extra_colors = tree.colloscope_config.extra_colors
-assert type(extra_colors).__name__ == "dict"
-assert isinstance(extra_colors["Vacances"], collomatique.Color)
-extra_colors_copy = dict(extra_colors)
-extra_colors_copy["Vacances"] = collomatique.Color(1, 2, 3)
-extra_colors_copy["Examens"] = collomatique.Color(200, 0, 0)
-assert extra_colors["Vacances"] != collomatique.Color(1, 2, 3)
+assert tree.colloscope_config.display_periods is False
 
 # The auto-detected orientation of the all-groups sheet reads as `None`, the
 # model's own spelling for "chosen from the group count when the sheet is
@@ -48,11 +39,15 @@ assert tree.colloscope_config.orientation == collomatique.Orientation.PORTRAIT
 assert tree.per_group_list_config.orientation == collomatique.Orientation.LANDSCAPE
 
 # Mutating a detached value is a real mutation — the point of the dataclasses
-# — and the document does not see it. Rust compares the modified tree against
-# the same configuration with the stripes repainted.
+# — and the document does not see it.
 mutated = config.to_data()
-mutated.global_config.stripes_color = collomatique.Color(9, 9, 9)
-assert config.global_config.stripes_color != mutated.global_config.stripes_color
+mutated.global_config.teacher_name_format = collomatique.TeacherNameFormat.FIRSTNAME_ONLY
+mutated.colloscope_config.display_periods = True
+assert (
+    config.global_config.teacher_name_format
+    != mutated.global_config.teacher_name_format
+)
+assert config.colloscope_config.display_periods is False
 
 # A fresh object every call. Two of them are equal and share nothing.
 fresh = config.to_data()
@@ -89,10 +84,17 @@ assert group_list_value == tree.per_group_list_config
 # per-student-groups sheets, and the dataclass mirrors them as three
 # classmethods. `sheet_name` is the one required field of the whole family.
 assert collomatique.ExportStudentGroupsConfigData.all_groups().sheet_name == "Tous les groupes"
-assert collomatique.ExportStudentGroupsConfigData.automatic_groups().sheet_name == "Groupes automatiques"
-assert collomatique.ExportStudentGroupsConfigData.prefilled_groups().sheet_name == "Groupes préremplis"
-assert collomatique.ExportStudentGroupsConfigData.all_groups() == \
+assert (
+    collomatique.ExportStudentGroupsConfigData.automatic_groups().sheet_name
+    == "Groupes automatiques"
+)
+assert (
+    collomatique.ExportStudentGroupsConfigData.prefilled_groups().sheet_name
+    == "Groupes préremplis"
+)
+assert collomatique.ExportStudentGroupsConfigData.all_groups() == (
     collomatique.ExportStudentGroupsConfigData("Tous les groupes")
+)
 try:
     collomatique.ExportStudentGroupsConfigData()
 except TypeError:
@@ -127,9 +129,13 @@ assert collomatique.ExportConfigData.__module__ == "collomatique"
 # the model's own builders — the six section-level ones, the three
 # classmethods included, and the whole tree.
 defaults_global = collomatique.ExportGlobalConfigData()
+assert defaults_global.teacher_name_format == collomatique.TeacherNameFormat.SURNAME_ONLY
+assert (
+    defaults_global.student_name_format
+    == collomatique.StudentNameFormat.SURNAME_AND_FIRSTNAME
+)
 defaults_colloscope = collomatique.ExportColloscopeConfigData()
-assert defaults_colloscope.incompat_violation_color_enabled is True
-assert defaults_colloscope.incompat_violation_color == collomatique.Color(255, 140, 105)
+assert defaults_colloscope.display_periods is True
 defaults_student_all = collomatique.ExportStudentGroupsConfigData.all_groups()
 defaults_student_automatic = collomatique.ExportStudentGroupsConfigData.automatic_groups()
 defaults_student_prefilled = collomatique.ExportStudentGroupsConfigData.prefilled_groups()
@@ -144,14 +150,8 @@ assert defaults_tree.per_group_list_config == defaults_group_list
 
 # A value is dumb: no `__post_init__`, no property setters, nothing refused at
 # birth. All of these are answered for when the value is used, not here.
-bad_global = collomatique.ExportGlobalConfigData(background_color="blanc")
+bad_teacher_format = collomatique.ExportGlobalConfigData(teacher_name_format="nom")
+bad_student_format = collomatique.ExportGlobalConfigData(student_name_format="nom")
 bad_orientation = collomatique.ExportColloscopeConfigData(orientation="auto")
-bad_colors = collomatique.ExportColloscopeConfigData(extra_colors={"Vacances": "jaune"})
-bad_map = collomatique.ExportColloscopeConfigData(extra_colors=["Vacances"])
-bad_violation_enabled = collomatique.ExportColloscopeConfigData(
-    incompat_violation_color_enabled="oui"
-)
-bad_violation_color = collomatique.ExportColloscopeConfigData(
-    incompat_violation_color="orange"
-)
+bad_display_periods = collomatique.ExportColloscopeConfigData(display_periods="oui")
 bad_student_orientation = collomatique.ExportStudentGroupsConfigData("Tous", orientation="auto")

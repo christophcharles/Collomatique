@@ -12,6 +12,7 @@
 pub mod assignments;
 pub mod balancing;
 pub mod colloscope;
+pub mod display_config;
 pub mod export_config;
 pub mod group_lists;
 pub mod incompats;
@@ -29,6 +30,7 @@ pub mod weeks;
 pub use assignments::Assignments;
 pub use balancing::{Balancing, BalancingOptions};
 pub use colloscope::Colloscope;
+pub use display_config::{DisplayConfig, DisplayPalette};
 pub use export_config::{
     ExportColloscopeConfig, ExportConfig, ExportGlobalConfig, ExportGroupListConfig,
     ExportStudentGroupsConfig,
@@ -70,6 +72,8 @@ pub fn register(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_class::<Balancing>()?;
     m.add_class::<BalancingOptions>()?;
     m.add_class::<Colloscope>()?;
+    m.add_class::<DisplayConfig>()?;
+    m.add_class::<DisplayPalette>()?;
     m.add_class::<ExportConfig>()?;
     m.add_class::<ExportGlobalConfig>()?;
     m.add_class::<ExportColloscopeConfig>()?;

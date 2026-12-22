@@ -3,13 +3,13 @@ use super::*;
 use collomatique_rpc::CompleteCmdMsg;
 use collomatique_state_colloscopes::Data;
 
-/// The default document with one export colour changed
+/// The default document with one display colour changed
 ///
 /// Two such documents with different `red` serialize to the same length, so a
 /// token reading anything less than the content itself would confuse them.
 fn recoloured_data(red: u8) -> Data {
     let mut inner_data = Data::default().get_inner_data().clone();
-    inner_data.export_config.global.background_color.red = red;
+    inner_data.display_config.palette.background_color.red = red;
     Data::from_inner_data(inner_data).expect("recolouring keeps the document valid")
 }
 

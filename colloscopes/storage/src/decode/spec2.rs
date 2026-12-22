@@ -83,14 +83,10 @@ impl format::Blocks {
             Block::Colloscope(b) => store_block(&mut self.colloscope, b, name),
             Block::ExportConfig(b) => store_block(&mut self.export_config, b, name),
             Block::SubjectWeekPatterns(b) => store_block(&mut self.subject_week_patterns, b, name),
-            Block::SlotExportOrientations(b) => {
-                store_block(&mut self.slot_export_orientations, b, name)
-            }
+            Block::DisplayConfig(b) => store_block(&mut self.display_config, b, name),
             Block::IncompatLevels(b) => store_block(&mut self.incompat_levels, b, name),
             Block::IncompatOverrides(b) => store_block(&mut self.incompat_overrides, b, name),
-            Block::ExportIncompatViolationColor(b) => {
-                store_block(&mut self.export_incompat_violation_color, b, name)
-            }
+            Block::ExportSettings(b) => store_block(&mut self.export_settings, b, name),
         }
     }
 }
@@ -150,6 +146,23 @@ fn collect_blocks(
                     detail: error.to_string(),
                 });
             }
+        }
+    }
+
+    // Spec §2 / §4.16: legacy `ExportConfig` cannot coexist with either of
+    // its spec-3 replacements (`DisplayConfig`, `ExportSettings`).
+    if blocks.export_config.is_some() {
+        if blocks.display_config.is_some() {
+            return Err(DecodeError::ConflictingBlocks {
+                first: BlockName::ExportConfig.as_str(),
+                second: BlockName::DisplayConfig.as_str(),
+            });
+        }
+        if blocks.export_settings.is_some() {
+            return Err(DecodeError::ConflictingBlocks {
+                first: BlockName::ExportConfig.as_str(),
+                second: BlockName::ExportSettings.as_str(),
+            });
         }
     }
 
@@ -338,10 +351,6 @@ fn reconstruct(blocks: Blocks) -> Result<InnerData, DecodeError> {
         &teachers,
         &week_patterns,
     )?;
-    let export_orientations = reconstruct_slot_export_orientations(
-        blocks.slot_export_orientations.unwrap_or_default(),
-        &slots,
-    )?;
     let mut incompats = reconstruct_incompats(
         blocks.incompatibilities.unwrap_or_default(),
         &subjects,
@@ -383,18 +392,25 @@ fn reconstruct(blocks: Blocks) -> Result<InnerData, DecodeError> {
         pairings,
         slot_pairings,
         balancing,
-        export_orientations,
     };
 
     let colloscope = reconstruct_colloscope(blocks.colloscope.unwrap_or_default(), &params)?;
-    let export_config = reconstruct_export_config(
-        blocks.export_config.unwrap_or_default(),
-        blocks.export_incompat_violation_color.unwrap_or_default(),
-    );
+    let (display_config, export_config) = if let Some(legacy) = blocks.export_config {
+        migrate_legacy_export_config(legacy, &params)
+    } else {
+        let display_config = reconstruct_display_config(
+            blocks.display_config.unwrap_or_default(),
+            &params.weeks,
+            &params.slots,
+        )?;
+        let export_config = reconstruct_export_settings(blocks.export_settings.unwrap_or_default());
+        (display_config, export_config)
+    };
 
     Ok(InnerData {
         params,
         colloscope,
+        display_config,
         export_config,
     })
 }
@@ -850,38 +866,66 @@ fn reconstruct_slots(
     })
 }
 
-fn reconstruct_slot_export_orientations(
-    block: format::slot_export_orientations::SlotExportOrientations,
+fn text_orientation(
+    orientation: format::display_config::TextOrientation,
+) -> mem::display_config::TextOrientation {
+    match orientation {
+        format::display_config::TextOrientation::Horizontal => {
+            mem::display_config::TextOrientation::Horizontal
+        }
+        format::display_config::TextOrientation::Vertical => {
+            mem::display_config::TextOrientation::Vertical
+        }
+    }
+}
+
+fn reconstruct_display_config(
+    block: format::display_config::DisplayConfig,
+    weeks: &mem::weeks::Weeks,
     slots: &mem::slots::Slots,
-) -> Result<mem::export_orientations::ExportOrientations, DecodeError> {
-    let mut table = BTreeMap::new();
-    for row in block.into_inner() {
-        if slots.find_slot(id::<SlotId>(row.slot_id)).is_none() {
+) -> Result<mem::display_config::DisplayConfig, DecodeError> {
+    let mut week_colors = BTreeMap::new();
+    for row in block.week_colors.into_inner() {
+        let week_id = id::<WeekId>(row.week_id);
+        if weeks.find_week(week_id).is_none() {
             return Err(DecodeError::DanglingReference {
-                block: BlockName::SlotExportOrientations.as_str(),
+                block: BlockName::DisplayConfig.as_str(),
+                row: RowKey::Id(row.week_id),
+                referenced: IdKind::Week,
+                id: row.week_id,
+            });
+        }
+        week_colors.insert(week_id, color(row.color));
+    }
+
+    let mut slot_orientations = BTreeMap::new();
+    for row in block.slot_orientations.into_inner() {
+        let slot_id = id::<SlotId>(row.slot_id);
+        if slots.find_slot(slot_id).is_none() {
+            return Err(DecodeError::DanglingReference {
+                block: BlockName::DisplayConfig.as_str(),
                 row: RowKey::Id(row.slot_id),
                 referenced: IdKind::Slot,
                 id: row.slot_id,
             });
         }
-        table.insert(id::<SlotId>(row.slot_id), text_orientation(row.orientation));
+        slot_orientations.insert(slot_id, text_orientation(row.orientation));
     }
-    Ok(mem::export_orientations::ExportOrientations {
-        slots: table.into(),
-    })
-}
 
-fn text_orientation(
-    orientation: format::slot_export_orientations::TextOrientation,
-) -> mem::export_orientations::TextOrientation {
-    match orientation {
-        format::slot_export_orientations::TextOrientation::Horizontal => {
-            mem::export_orientations::TextOrientation::Horizontal
-        }
-        format::slot_export_orientations::TextOrientation::Vertical => {
-            mem::export_orientations::TextOrientation::Vertical
-        }
-    }
+    Ok(mem::display_config::DisplayConfig {
+        palette: mem::display_config::DisplayPalette {
+            background_color: color(block.background_color),
+            stripes_color_enabled: block.stripes_color_enabled,
+            stripes_color: color(block.stripes_color),
+            no_interrogation_color: color(block.no_interrogation_color),
+            annotation_color_enabled: block.annotation_color_enabled,
+            annotation_color: color(block.annotation_color),
+            incompat_violation_color_enabled: block.incompat_violation_color_enabled,
+            incompat_violation_color: color(block.incompat_violation_color),
+        },
+        week_colors: week_colors.into(),
+        slot_orientations: slot_orientations.into(),
+    })
 }
 
 fn reconstruct_incompats(
@@ -1523,8 +1567,8 @@ fn reconstruct_colloscope(
     Ok(colloscope)
 }
 
-fn color(color: format::scalars::Color) -> mem::export_config::Color {
-    mem::export_config::Color {
+fn color(color: format::scalars::Color) -> mem::display_config::Color {
+    mem::display_config::Color {
         red: color.red,
         green: color.green,
         blue: color.blue,
@@ -1555,15 +1599,51 @@ fn per_student_groups_config(
     }
 }
 
-fn reconstruct_export_config(
-    block: format::export_config::ExportConfig,
-    incompat_violation_color: format::export_incompat_violation_color::ExportIncompatViolationColor,
+fn teacher_name_format(
+    format: format::export_settings::TeacherNameFormat,
+) -> mem::export_config::TeacherNameFormat {
+    match format {
+        format::export_settings::TeacherNameFormat::SurnameOnly => {
+            mem::export_config::TeacherNameFormat::SurnameOnly
+        }
+        format::export_settings::TeacherNameFormat::FirstnameOnly => {
+            mem::export_config::TeacherNameFormat::FirstnameOnly
+        }
+        format::export_settings::TeacherNameFormat::SurnameFirstname => {
+            mem::export_config::TeacherNameFormat::SurnameFirstname
+        }
+        format::export_settings::TeacherNameFormat::FirstnameSurname => {
+            mem::export_config::TeacherNameFormat::FirstnameSurname
+        }
+        format::export_settings::TeacherNameFormat::InitialSurname => {
+            mem::export_config::TeacherNameFormat::InitialSurname
+        }
+    }
+}
+
+fn student_name_format(
+    format: format::export_settings::StudentNameFormat,
+) -> mem::export_config::StudentNameFormat {
+    match format {
+        format::export_settings::StudentNameFormat::SurnameAndFirstname => {
+            mem::export_config::StudentNameFormat::SurnameAndFirstname
+        }
+        format::export_settings::StudentNameFormat::SurnameOnly => {
+            mem::export_config::StudentNameFormat::SurnameOnly
+        }
+        format::export_settings::StudentNameFormat::FirstnameOnly => {
+            mem::export_config::StudentNameFormat::FirstnameOnly
+        }
+    }
+}
+
+fn reconstruct_export_settings(
+    block: format::export_settings::ExportSettings,
 ) -> mem::export_config::ExportConfig {
     mem::export_config::ExportConfig {
         global: mem::export_config::GlobalConfig {
-            background_color: color(block.global.background_color),
-            stripes_color_enabled: block.global.stripes_color_enabled,
-            stripes_color: color(block.global.stripes_color),
+            teacher_name_format: teacher_name_format(block.global.teacher_name_format),
+            student_name_format: student_name_format(block.global.student_name_format),
         },
         colloscope_enabled: block.colloscope_enabled,
         all_groups_enabled: block.all_groups_enabled,
@@ -1579,20 +1659,9 @@ fn reconstruct_export_config(
             teacher_tel_enabled: block.colloscope_config.teacher_tel_enabled,
             teacher_tel: block.colloscope_config.teacher_tel,
             orientation: orientation(block.colloscope_config.orientation),
+            display_periods: block.colloscope_config.display_periods,
             display_week_dates: block.colloscope_config.display_week_dates,
             display_annotations: block.colloscope_config.display_annotations,
-            no_interrogation_color: color(block.colloscope_config.no_interrogation_color),
-            annotation_color_enabled: block.colloscope_config.annotation_color_enabled,
-            annotation_color: color(block.colloscope_config.annotation_color),
-            incompat_violation_color_enabled: incompat_violation_color.enabled,
-            incompat_violation_color: color(incompat_violation_color.color),
-            extra_colors: block
-                .colloscope_config
-                .extra_colors
-                .into_inner()
-                .into_iter()
-                .map(|extra| (extra.name, color(extra.color)))
-                .collect(),
         },
         all_groups_config: per_student_groups_config(block.all_groups_config),
         automatic_groups_config: per_student_groups_config(block.automatic_groups_config),
@@ -1604,4 +1673,83 @@ fn reconstruct_export_config(
             center_vertically: block.per_group_list_config.center_vertically,
         },
     }
+}
+
+fn migrate_legacy_export_config(
+    legacy: format::export_config::ExportConfig,
+    params: &mem::colloscope_params::Parameters,
+) -> (
+    mem::display_config::DisplayConfig,
+    mem::export_config::ExportConfig,
+) {
+    let default_palette = mem::display_config::DisplayPalette::default();
+    let palette = mem::display_config::DisplayPalette {
+        background_color: color(legacy.global.background_color),
+        stripes_color_enabled: legacy.global.stripes_color_enabled,
+        stripes_color: color(legacy.global.stripes_color),
+        no_interrogation_color: color(legacy.colloscope_config.no_interrogation_color),
+        annotation_color_enabled: legacy.colloscope_config.annotation_color_enabled,
+        annotation_color: color(legacy.colloscope_config.annotation_color),
+        incompat_violation_color_enabled: default_palette.incompat_violation_color_enabled,
+        incompat_violation_color: default_palette.incompat_violation_color,
+    };
+
+    let extra_colors: BTreeMap<String, mem::display_config::Color> = legacy
+        .colloscope_config
+        .extra_colors
+        .into_inner()
+        .into_iter()
+        .map(|extra| (extra.name, color(extra.color)))
+        .collect();
+
+    let mut week_colors = BTreeMap::new();
+    for (_period_id, week_id, week) in params.walk_weeks() {
+        if let Some(annotation) = &week.annotation
+            && let Some(&week_color) = extra_colors.get(annotation.as_str())
+        {
+            week_colors.insert(week_id, week_color);
+        }
+    }
+
+    let display_config = mem::display_config::DisplayConfig {
+        palette,
+        week_colors: week_colors.into(),
+        slot_orientations: Default::default(),
+    };
+
+    let export_config = mem::export_config::ExportConfig {
+        global: mem::export_config::GlobalConfig {
+            teacher_name_format: mem::export_config::TeacherNameFormat::SurnameOnly,
+            student_name_format: mem::export_config::StudentNameFormat::SurnameAndFirstname,
+        },
+        colloscope_enabled: legacy.colloscope_enabled,
+        all_groups_enabled: legacy.all_groups_enabled,
+        automatic_groups_enabled: legacy.automatic_groups_enabled,
+        prefilled_groups_enabled: legacy.prefilled_groups_enabled,
+        per_group_list_enabled: legacy.per_group_list_enabled,
+        colloscope_config: mem::export_config::ColloscopeConfig {
+            sheet_name: legacy.colloscope_config.sheet_name,
+            extra_info_column_enabled: legacy.colloscope_config.extra_info_column_enabled,
+            extra_info_column_name: legacy.colloscope_config.extra_info_column_name,
+            teacher_email_enabled: legacy.colloscope_config.teacher_email_enabled,
+            teacher_email: legacy.colloscope_config.teacher_email,
+            teacher_tel_enabled: legacy.colloscope_config.teacher_tel_enabled,
+            teacher_tel: legacy.colloscope_config.teacher_tel,
+            orientation: orientation(legacy.colloscope_config.orientation),
+            display_periods: true,
+            display_week_dates: legacy.colloscope_config.display_week_dates,
+            display_annotations: legacy.colloscope_config.display_annotations,
+        },
+        all_groups_config: per_student_groups_config(legacy.all_groups_config),
+        automatic_groups_config: per_student_groups_config(legacy.automatic_groups_config),
+        prefilled_groups_config: per_student_groups_config(legacy.prefilled_groups_config),
+        per_group_list_config: mem::export_config::PerGroupListConfig {
+            orientation: orientation(legacy.per_group_list_config.orientation),
+            show_emails: legacy.per_group_list_config.show_emails,
+            show_tel: legacy.per_group_list_config.show_tel,
+            center_vertically: legacy.per_group_list_config.center_vertically,
+        },
+    };
+
+    (display_config, export_config)
 }

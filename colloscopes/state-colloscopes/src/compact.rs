@@ -68,8 +68,8 @@ impl InnerData {
         self.params.pairings.collect_ids(ids);
         self.params.slot_pairings.collect_ids(ids);
         self.params.balancing.collect_ids(ids);
-        self.params.export_orientations.collect_ids(ids);
         self.colloscope.collect_ids(ids);
+        self.display_config.collect_ids(ids);
         // `export_config` holds no ids.
     }
 
@@ -78,6 +78,7 @@ impl InnerData {
         let InnerData {
             params,
             colloscope,
+            display_config,
             export_config,
         } = self;
         InnerData {
@@ -96,9 +97,9 @@ impl InnerData {
                 pairings: params.pairings.remap_ids(map),
                 slot_pairings: params.slot_pairings.remap_ids(map),
                 balancing: params.balancing.remap_ids(map),
-                export_orientations: params.export_orientations.remap_ids(map),
             },
             colloscope: colloscope.remap_ids(map),
+            display_config: display_config.remap_ids(map),
             export_config,
         }
     }
@@ -110,7 +111,7 @@ mod tests {
     use crate::Data;
     use crate::balancing::{Balancing, BalancingOptions};
     use crate::colloscope_params::Parameters;
-    use crate::export_orientations::{ExportOrientations, TextOrientation};
+    use crate::display_config::TextOrientation;
     use crate::group_lists::{
         GroupList, GroupListFilling, GroupListParameters, GroupLists, PrefilledGroup,
     };
@@ -483,16 +484,29 @@ mod tests {
                 .collect(),
         };
 
-        let export_orientations = ExportOrientations {
-            slots: [(slot_a, TextOrientation::Vertical)].into_iter().collect(),
-        };
-
         let mut colloscope = crate::colloscopes::Colloscope::default();
         colloscope.set_interrogation(slot_b, week_a, BTreeSet::from([0]));
         colloscope.set_group_list(
             group_list_a,
             BTreeMap::from([(student_a, 0), (student_b, 1)]),
         );
+
+        let display_config = crate::display_config::DisplayConfig {
+            palette: crate::display_config::DisplayPalette::default(),
+            week_colors: [(
+                week_a,
+                crate::display_config::Color {
+                    red: 180,
+                    green: 210,
+                    blue: 255,
+                },
+            )]
+            .into_iter()
+            .collect(),
+            slot_orientations: [(slot_b, TextOrientation::Horizontal)]
+                .into_iter()
+                .collect(),
+        };
 
         InnerData {
             params: Parameters {
@@ -510,9 +524,9 @@ mod tests {
                 pairings,
                 slot_pairings,
                 balancing,
-                export_orientations,
             },
             colloscope,
+            display_config,
             export_config: crate::export_config::ExportConfig::default(),
         }
     }

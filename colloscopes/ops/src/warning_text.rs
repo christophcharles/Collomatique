@@ -156,9 +156,15 @@ pub(crate) fn render(params: &Parameters, fix: &Fix) -> Result<String, MissingId
                 render_subject(&params.subjects, *subject)?
             )
         }
-        Fix::ClearSlotExportOrientation { slot } => {
+        Fix::ClearWeekColor { week } => {
             format!(
-                "L'orientation d'export du créneau {} prendra la valeur par défaut",
+                "La couleur personnalisée de la semaine {} sera réinitialisée",
+                render_week(&params.periods, &params.weeks, *week)?
+            )
+        }
+        Fix::ClearSlotOrientation { slot } => {
+            format!(
+                "L'orientation du créneau {} prendra la valeur par défaut",
                 render_slot(&params.subjects, &params.teachers, &params.slots, *slot)?
             )
         }
@@ -363,6 +369,48 @@ mod tests {
             render_incompat(&params.incompats, incompat).unwrap(),
             render_student(&params.students, student).unwrap(),
             render_period(&params.periods, &params.weeks, period).unwrap(),
+        );
+        assert_eq!(rendered, expected);
+    }
+
+    #[test]
+    fn clear_week_color_renders_expected_french_sentence() {
+        let base = hogwarts();
+        let params = &base.get_data().get_inner_data().params;
+
+        let week = params
+            .week_ids()
+            .next()
+            .expect("hogwarts should have a week");
+
+        let rendered =
+            render(params, &Fix::ClearWeekColor { week }).expect("the week is live in hogwarts");
+
+        let expected = format!(
+            "La couleur personnalisée de la semaine {} sera réinitialisée",
+            render_week(&params.periods, &params.weeks, week).unwrap(),
+        );
+        assert_eq!(rendered, expected);
+    }
+
+    #[test]
+    fn clear_slot_orientation_renders_expected_french_sentence() {
+        let base = hogwarts();
+        let params = &base.get_data().get_inner_data().params;
+
+        let slot = params
+            .slots
+            .all_slots()
+            .map(|(id, _)| *id)
+            .next()
+            .expect("hogwarts should have a slot");
+
+        let rendered = render(params, &Fix::ClearSlotOrientation { slot })
+            .expect("the slot is live in hogwarts");
+
+        let expected = format!(
+            "L'orientation du créneau {} prendra la valeur par défaut",
+            render_slot(&params.subjects, &params.teachers, &params.slots, slot).unwrap(),
         );
         assert_eq!(rendered, expected);
     }

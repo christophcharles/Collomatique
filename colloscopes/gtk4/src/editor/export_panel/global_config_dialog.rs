@@ -1,11 +1,15 @@
-use adw::prelude::{ActionRowExt, PreferencesRowExt};
-use gtk::prelude::{
-    AdjustmentExt, BoxExt, ButtonExt, GtkWindowExt, ListBoxRowExt, OrientableExt, WidgetExt,
-};
+use adw::prelude::{ComboRowExt, PreferencesRowExt};
+use gtk::prelude::{AdjustmentExt, BoxExt, ButtonExt, GtkWindowExt, OrientableExt, WidgetExt};
 use relm4::{ComponentParts, ComponentSender, SimpleComponent};
 use relm4::{adw, gtk};
 
 use collomatique_state_colloscopes::export_config;
+
+const TEACHER_NAME_FORMAT_LABELS: [&str; 5] =
+    ["Nom", "Prénom", "Nom Prénom", "Prénom Nom", "P. Nom"];
+
+const STUDENT_NAME_FORMAT_LABELS: [&str; 3] =
+    ["Nom et prénom", "Nom uniquement", "Prénom uniquement"];
 
 pub struct Dialog {
     hidden: bool,
@@ -20,9 +24,8 @@ pub enum DialogInput {
     Cancel,
     Accept,
 
-    UpdateBackgroundColor(export_config::Color),
-    UpdateStripesEnabled(bool),
-    UpdateStripesColor(export_config::Color),
+    UpdateTeacherNameFormat(export_config::TeacherNameFormat),
+    UpdateStudentNameFormat(export_config::StudentNameFormat),
 }
 
 #[derive(Debug)]
@@ -34,20 +37,49 @@ pub enum DialogOutput {
 }
 
 impl Dialog {
-    fn compute_gtk_color(color: &export_config::Color) -> gtk::gdk::RGBA {
-        gtk::gdk::RGBA::new(
-            color.red as f32 / 255.0f32,
-            color.green as f32 / 255.0f32,
-            color.blue as f32 / 255.0f32,
-            1.0f32,
-        )
+    fn generate_teacher_name_format_model() -> gtk::StringList {
+        gtk::StringList::new(&TEACHER_NAME_FORMAT_LABELS)
     }
 
-    fn compute_internal_color(gtk_color: &gtk::gdk::RGBA) -> export_config::Color {
-        export_config::Color {
-            red: (gtk_color.red() * 255.0f32) as u8,
-            green: (gtk_color.green() * 255.0f32) as u8,
-            blue: (gtk_color.blue() * 255.0f32) as u8,
+    fn teacher_name_format_to_selected(format: export_config::TeacherNameFormat) -> u32 {
+        match format {
+            export_config::TeacherNameFormat::SurnameOnly => 0,
+            export_config::TeacherNameFormat::FirstnameOnly => 1,
+            export_config::TeacherNameFormat::SurnameFirstname => 2,
+            export_config::TeacherNameFormat::FirstnameSurname => 3,
+            export_config::TeacherNameFormat::InitialSurname => 4,
+        }
+    }
+
+    fn selected_to_teacher_name_format(selected: u32) -> export_config::TeacherNameFormat {
+        match selected {
+            0 => export_config::TeacherNameFormat::SurnameOnly,
+            1 => export_config::TeacherNameFormat::FirstnameOnly,
+            2 => export_config::TeacherNameFormat::SurnameFirstname,
+            3 => export_config::TeacherNameFormat::FirstnameSurname,
+            4 => export_config::TeacherNameFormat::InitialSurname,
+            _ => panic!("Invalid selection for teacher name format"),
+        }
+    }
+
+    fn generate_student_name_format_model() -> gtk::StringList {
+        gtk::StringList::new(&STUDENT_NAME_FORMAT_LABELS)
+    }
+
+    fn student_name_format_to_selected(format: export_config::StudentNameFormat) -> u32 {
+        match format {
+            export_config::StudentNameFormat::SurnameAndFirstname => 0,
+            export_config::StudentNameFormat::SurnameOnly => 1,
+            export_config::StudentNameFormat::FirstnameOnly => 2,
+        }
+    }
+
+    fn selected_to_student_name_format(selected: u32) -> export_config::StudentNameFormat {
+        match selected {
+            0 => export_config::StudentNameFormat::SurnameAndFirstname,
+            1 => export_config::StudentNameFormat::SurnameOnly,
+            2 => export_config::StudentNameFormat::FirstnameOnly,
+            _ => panic!("Invalid selection for student name format"),
         }
     }
 }
@@ -66,15 +98,15 @@ impl SimpleComponent for Dialog {
             set_resizable: true,
             #[watch]
             set_visible: !model.hidden,
-            set_title: Some("Configuration globale"),
-            set_default_size: (500, 260),
+            set_title: Some("Options générales"),
+            set_default_size: (500, 220),
             adw::ToolbarView {
                 add_top_bar = &adw::HeaderBar {
                     set_show_start_title_buttons: false,
                     set_show_end_title_buttons: false,
                     #[wrap(Some)]
                     set_title_widget = &adw::WindowTitle {
-                        set_title: "Configuration globale",
+                        set_title: "Options générales",
                     },
                     pack_start = &gtk::Button {
                         set_label: "Annuler",
@@ -102,58 +134,33 @@ impl SimpleComponent for Dialog {
                         adw::PreferencesGroup {
                             set_hexpand: true,
 
-                            adw::ActionRow {
+                            #[name(teacher_name_format_combo)]
+                            adw::ComboRow {
                                 set_use_markup: false,
-                                set_activatable: false,
-                                set_title: "Couleur de fond (par défaut)",
-                                add_suffix = &gtk::ColorDialogButton {
-                                    set_valign: gtk::Align::Center,
-                                    #[watch]
-                                    set_rgba: &Self::compute_gtk_color(&model.config.background_color),
-                                    set_dialog = &gtk::ColorDialog {
-                                        set_title: "Choisir la couleur de fond par défaut",
-                                        set_with_alpha: false,
-                                    },
-                                    connect_rgba_notify[sender] => move |widget| {
-                                        let rgba = widget.rgba();
-                                        sender.input(DialogInput::UpdateBackgroundColor(
-                                            Self::compute_internal_color(&rgba)
-                                        ));
-                                    },
+                                set_title: "Format du nom des colleurs",
+                                set_model: Some(&Self::generate_teacher_name_format_model()),
+                                #[track(Self::teacher_name_format_to_selected(model.config.teacher_name_format) != teacher_name_format_combo.selected())]
+                                set_selected: Self::teacher_name_format_to_selected(model.config.teacher_name_format),
+                                connect_selected_notify[sender] => move |widget| {
+                                    let selected = widget.selected();
+                                    sender.input(DialogInput::UpdateTeacherNameFormat(
+                                        Self::selected_to_teacher_name_format(selected)
+                                    ));
                                 },
                             },
 
-                            #[name(stripes_switch)]
-                            adw::SwitchRow {
+                            #[name(student_name_format_combo)]
+                            adw::ComboRow {
                                 set_use_markup: false,
-                                set_title: "Activer le zébrage",
-                                #[track(model.config.stripes_color_enabled != stripes_switch.is_active())]
-                                set_active: model.config.stripes_color_enabled,
-                                connect_active_notify[sender] => move |widget| {
-                                    sender.input(DialogInput::UpdateStripesEnabled(widget.is_active()));
-                                },
-                            },
-
-                            adw::ActionRow {
-                                set_use_markup: false,
-                                set_activatable: false,
-                                set_title: "Couleur de zébrage",
-                                #[watch]
-                                set_visible: model.config.stripes_color_enabled,
-                                add_suffix = &gtk::ColorDialogButton {
-                                    set_valign: gtk::Align::Center,
-                                    #[watch]
-                                    set_rgba: &Self::compute_gtk_color(&model.config.stripes_color),
-                                    set_dialog = &gtk::ColorDialog {
-                                        set_title: "Choisir la couleur de zébrage",
-                                        set_with_alpha: false,
-                                    },
-                                    connect_rgba_notify[sender] => move |widget| {
-                                        let rgba = widget.rgba();
-                                        sender.input(DialogInput::UpdateStripesColor(
-                                            Self::compute_internal_color(&rgba)
-                                        ));
-                                    },
+                                set_title: "Format du nom des élèves",
+                                set_model: Some(&Self::generate_student_name_format_model()),
+                                #[track(Self::student_name_format_to_selected(model.config.student_name_format) != student_name_format_combo.selected())]
+                                set_selected: Self::student_name_format_to_selected(model.config.student_name_format),
+                                connect_selected_notify[sender] => move |widget| {
+                                    let selected = widget.selected();
+                                    sender.input(DialogInput::UpdateStudentNameFormat(
+                                        Self::selected_to_student_name_format(selected)
+                                    ));
                                 },
                             },
                         },
@@ -205,23 +212,17 @@ impl SimpleComponent for Dialog {
                         .unwrap();
                 }
             }
-            DialogInput::UpdateBackgroundColor(background_color) => {
-                if self.config.background_color == background_color {
+            DialogInput::UpdateTeacherNameFormat(format) => {
+                if self.config.teacher_name_format == format {
                     return;
                 }
-                self.config.background_color = background_color;
+                self.config.teacher_name_format = format;
             }
-            DialogInput::UpdateStripesEnabled(stripes_enabled) => {
-                if self.config.stripes_color_enabled == stripes_enabled {
+            DialogInput::UpdateStudentNameFormat(format) => {
+                if self.config.student_name_format == format {
                     return;
                 }
-                self.config.stripes_color_enabled = stripes_enabled;
-            }
-            DialogInput::UpdateStripesColor(stripes_color) => {
-                if self.config.stripes_color == stripes_color {
-                    return;
-                }
-                self.config.stripes_color = stripes_color;
+                self.config.student_name_format = format;
             }
         }
     }
@@ -233,6 +234,43 @@ impl SimpleComponent for Dialog {
         if self.should_redraw {
             let adj = widgets.scrolled_window.vadjustment();
             adj.set_value(0.);
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn teacher_name_format_selection_roundtrip() {
+        let variants = [
+            export_config::TeacherNameFormat::SurnameOnly,
+            export_config::TeacherNameFormat::FirstnameOnly,
+            export_config::TeacherNameFormat::SurnameFirstname,
+            export_config::TeacherNameFormat::FirstnameSurname,
+            export_config::TeacherNameFormat::InitialSurname,
+        ];
+        assert_eq!(variants.len(), TEACHER_NAME_FORMAT_LABELS.len());
+        for (expected_idx, variant) in variants.into_iter().enumerate() {
+            let selected = Dialog::teacher_name_format_to_selected(variant);
+            assert_eq!(selected, expected_idx as u32);
+            assert_eq!(Dialog::selected_to_teacher_name_format(selected), variant);
+        }
+    }
+
+    #[test]
+    fn student_name_format_selection_roundtrip() {
+        let variants = [
+            export_config::StudentNameFormat::SurnameAndFirstname,
+            export_config::StudentNameFormat::SurnameOnly,
+            export_config::StudentNameFormat::FirstnameOnly,
+        ];
+        assert_eq!(variants.len(), STUDENT_NAME_FORMAT_LABELS.len());
+        for (expected_idx, variant) in variants.into_iter().enumerate() {
+            let selected = Dialog::student_name_format_to_selected(variant);
+            assert_eq!(selected, expected_idx as u32);
+            assert_eq!(Dialog::selected_to_student_name_format(selected), variant);
         }
     }
 }

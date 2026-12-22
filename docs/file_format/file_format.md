@@ -8,7 +8,8 @@ write an independent loader, exporter or tool from this document alone.
 
 A Collomatique file is a single JSON document encoded in UTF-8. It is a
 **snapshot**: it stores the complete state of one colloscope project — planning
-parameters, the colloscope itself, and the export configuration — and nothing else.
+parameters, the colloscope itself, display configuration, and export settings —
+and nothing else.
 There is no undo history and no derived data; anything fully determined by other
 stored data is reconstructed by readers rather than stored.
 
@@ -34,16 +35,18 @@ declaring `minimum_spec_version: 1`. Spec numbering for this format effectively
 starts at 2.
 
 Spec 3 adds five blocks — `SubjectWeekPatterns` (§4.17),
-`SlotExportOrientations` (§4.18), `IncompatLevels` (§4.19),
-`IncompatOverrides` (§4.20), and `ExportIncompatViolationColor` (§4.21) — and
-changes nothing else. Spec-2 files stay valid spec-3 files: the blocks are
-simply absent, which means their default state — no subject is restricted by a
-week pattern, no slot forces a text orientation, every incompatibility is
-strictly enforced (`"hard"`), there are no per-student overrides, and
-incompatibility violation highlighting is enabled with its default color. A
-file only carries a block when its feature is used (§3, *Canonical form*), so a
-document produced by a spec-3 writer that never uses them is a plain spec-2
-document.
+`DisplayConfig` (§4.18), `IncompatLevels` (§4.19),
+`IncompatOverrides` (§4.20), and `ExportSettings` (§4.21) — and supersedes
+`ExportConfig` (§4.16), which spec-3 writers no longer emit (readers still
+accept it and automatically migrate it when opening spec-2 files). Spec-2 files
+stay valid spec-3 files: when the spec-3 blocks are absent (and no legacy
+`ExportConfig` is present), they mean their default state — no subject is
+restricted by a week pattern, the display configuration uses its default palette
+with no per-week color overrides and no per-slot text orientation overrides,
+every incompatibility is strictly enforced (`"hard"`), there are no per-student
+overrides, and the export settings use their default values. A file only carries
+a block when its feature is used (§3, *Canonical form*), so a document produced
+by a spec-3 writer that never uses them is a plain spec-2 document.
 
 ## 2. Envelope
 
@@ -90,21 +93,23 @@ Spec 3 defines twenty-one block names (§4):
 `GeneralPlanning`, `Subjects`, `Teachers`, `Students`, `Assignments`,
 `WeekPatterns`, `Slots`, `Incompatibilities`, `GroupLists`,
 `GroupListAssociations`, `Pairings`, `SlotPairings`, `Settings`, `Balancing`,
-`Colloscope`, `ExportConfig`, `SubjectWeekPatterns`, `SlotExportOrientations`,
-`IncompatLevels`, `IncompatOverrides`, `ExportIncompatViolationColor`.
+`Colloscope`, `ExportConfig`, `SubjectWeekPatterns`, `DisplayConfig`,
+`IncompatLevels`, `IncompatOverrides`, `ExportSettings`.
 
 Each block name has canonical envelope values, frozen with the name itself: a
 block declaring anything else is invalid. `needed_entry` is `true` for every block
-except `SlotExportOrientations` and `ExportIncompatViolationColor`, which declare
-`false` (§5).
+except `DisplayConfig` and `ExportSettings`, which declare `false` (§5).
 `minimum_spec_version` is the spec revision that introduced the block, so it is
 **2** for every block above except the five spec-3 blocks, `SubjectWeekPatterns`,
-`SlotExportOrientations`, `IncompatLevels`, `IncompatOverrides` and
-`ExportIncompatViolationColor`, which declare **3**.
+`DisplayConfig`, `IncompatLevels`, `IncompatOverrides` and `ExportSettings`,
+which declare **3**.
 
 Rules for the block list:
 
 - **A block name appears at most once.** A duplicated block name is invalid.
+- **Legacy `ExportConfig` (§4.16) must not coexist with `DisplayConfig` (§4.18)
+  or `ExportSettings` (§4.21).** A file containing `ExportConfig` alongside
+  either of those spec-3 blocks is invalid.
 - **A block may be absent.** An absent block means the block's **default state**,
   which is specified explicitly for every block in §4. Consequently,
   `"entries": []` is a valid document: a blank project, with every block in its
@@ -213,13 +218,18 @@ whitespace is free. The **canonical form** of a document — recommended for wri
 and what the Collomatique application produces — is:
 
 - blocks in default state are **omitted**; a document only contains the features
-  actually used (this also maximises how far back the file remains readable, §5);
+  actually used (this also maximises how far back the file remains readable, §5).
+  In particular, spec-3 writers never emit the superseded `ExportConfig` (§4.16)
+  block; they emit `DisplayConfig` (§4.18) and `ExportSettings` (§4.21), omitting
+  either when it equals its default state;
 - in collections with a derived key set, entries in neutral state are **omitted**;
 - present blocks appear in the canonical name order of §2;
 - unordered collections are sorted: object rows by `id`, association rows by their
-  full key ascending (e.g. `(period_id, subject_id)`, `(slot_id, week_id)`), id sets
-  and group-number sets ascending, named entries (`extra_colors`) by name
-  (by Unicode code point);
+  full key ascending (e.g. `(period_id, subject_id)`, `(slot_id, week_id)`),
+  `DisplayConfig` collections (`week_colors`, `slot_orientations`) by `week_id`
+  and `slot_id` ascending, id sets and group-number sets ascending, and named
+  entries (`extra_colors` in the historical `ExportConfig` block) by name (by
+  Unicode code point);
 - the JSON is pretty-printed with 2-space indentation.
 
 In canonical form, one state has exactly one byte sequence.
@@ -257,7 +267,7 @@ The period structure and start date. Payload: record.
 | `periods` | array, **order-significant** | The periods in user order. |
 | `periods[].id` | id | Period id. |
 | `periods[].weeks` | array, **order-significant** | The weeks of the period, in user order. |
-| `weeks[].id` | id | Week id. This block defines it; §4.6 and §4.15 reference it. |
+| `weeks[].id` | id | Week id. This block defines it; §4.6, §4.15 and §4.18 reference it. |
 | `weeks[].interrogations` | bool | `false` marks a week with no interrogations at all (holidays, exams). |
 | `weeks[].annotation` | non-empty string or `null` | Free label displayed on exports. |
 
@@ -804,8 +814,12 @@ group count.
 
 ### 4.16 `ExportConfig`
 
-Presentation settings for spreadsheet export. Payload: record. No field references
-ids; everything is local.
+*Superseded in spec 3 by `DisplayConfig` (§4.18) and `ExportSettings` (§4.21).
+Spec-3 writers no longer emit this block, but spec-3 readers still accept it
+for backward compatibility with spec-2 files and migrate it automatically.*
+
+Presentation settings for spreadsheet export (spec 2). Payload: record. No field
+references ids; everything is local.
 
 **Default:**
 
@@ -864,7 +878,7 @@ ids; everything is local.
 }
 ```
 
-The shape is exactly the default above; notes:
+The shape is frozen as above; notes:
 
 - `orientation` is `"Portrait"` or `"Landscape"`; in the three per-student-groups
   configs it may be `null`, meaning auto-detect from the group count.
@@ -872,6 +886,29 @@ The shape is exactly the default above; notes:
   `{"name", "color"}` keyed by `name`.
 - All strings are plain strings and may be empty. Every `..._enabled` field is a
   bool.
+
+#### Automatic migration to spec 3
+
+When a spec-3 reader encounters `ExportConfig`:
+
+- `global.background_color`, `global.stripes_color_enabled`,
+  `global.stripes_color`, `colloscope_config.no_interrogation_color`,
+  `colloscope_config.annotation_color_enabled`, and
+  `colloscope_config.annotation_color` populate the `DisplayConfig` (§4.18)
+  palette, while `incompat_violation_color_enabled` (`true`) and
+  `incompat_violation_color` (`{"red": 255, "green": 140, "blue": 105}`) take
+  their defaults and `slot_orientations` is empty.
+- `colloscope_config.extra_colors` is converted into `DisplayConfig.week_colors`
+  by walking all weeks of `GeneralPlanning` (§4.1): every week whose
+  `annotation` matches an entry's `name` gets a `(week_id, color)` entry.
+  Orphan keys that match no week's annotation are ignored.
+- All remaining export fields populate `ExportSettings` (§4.21), with
+  `global.teacher_name_format` defaulting to `"SurnameOnly"`,
+  `global.student_name_format` defaulting to `"SurnameAndFirstname"`, and
+  `colloscope_config.display_periods` defaulting to `true`.
+
+Constraints: `ExportConfig` must not coexist in the same document with
+`DisplayConfig` (§4.18) or `ExportSettings` (§4.21).
 
 ### 4.17 `SubjectWeekPatterns`
 
@@ -908,32 +945,79 @@ Constraints: both ids exist; at most one row per subject (the keyed-collection
 rule). A row may name a pattern that excludes weeks already unavailable to the
 subject for another reason; that is redundant but valid.
 
-### 4.18 `SlotExportOrientations`
+### 4.18 `DisplayConfig`
 
 *Introduced by spec 3; its entries declare `minimum_spec_version: 3` and
 `needed_entry: false`.*
 
-Which slots force a text orientation for their interrogation cells in the
-colloscope sheet export. Payload: keyed collection of rows, keyed by `slot_id`.
+Visual presentation settings shared by the colloscope grid and spreadsheet
+exports: color palette, per-week background color overrides, and per-slot text
+orientation overrides. Payload: record.
 
-**Default:** `[]` — no slot forces an orientation.
+**Default:**
 
 ```json
-[
-  { "slot_id": 8, "orientation": "Vertical" }
-]
+{
+  "background_color": { "red": 255, "green": 255, "blue": 255 },
+  "stripes_color_enabled": true,
+  "stripes_color": { "red": 220, "green": 220, "blue": 230 },
+  "no_interrogation_color": { "red": 140, "green": 140, "blue": 140 },
+  "annotation_color_enabled": true,
+  "annotation_color": { "red": 255, "green": 255, "blue": 0 },
+  "incompat_violation_color_enabled": true,
+  "incompat_violation_color": { "red": 255, "green": 140, "blue": 105 },
+  "week_colors": [],
+  "slot_orientations": []
+}
 ```
 
-`orientation` is `"Horizontal"` or `"Vertical"`.
+Populated example:
 
-An absent row means the writer picks the orientation from the slot's subject:
-vertical when the subject allows several groups per interrogation (§4.2
-`groups_per_interrogation`), horizontal otherwise. A present row wins verbatim,
-even when it equals that default. The key set is free: a row is an override,
-whatever its value, so there is no neutral-content rule here.
+```json
+{
+  "background_color": { "red": 240, "green": 240, "blue": 255 },
+  "stripes_color_enabled": false,
+  "stripes_color": { "red": 200, "green": 200, "blue": 200 },
+  "no_interrogation_color": { "red": 128, "green": 128, "blue": 128 },
+  "annotation_color_enabled": true,
+  "annotation_color": { "red": 255, "green": 255, "blue": 0 },
+  "incompat_violation_color_enabled": false,
+  "incompat_violation_color": { "red": 220, "green": 80, "blue": 60 },
+  "week_colors": [
+    { "week_id": 9, "color": { "red": 0, "green": 128, "blue": 0 } }
+  ],
+  "slot_orientations": [
+    { "slot_id": 8, "orientation": "Vertical" }
+  ]
+}
+```
 
-Constraints: `slot_id` exists; at most one row per slot (the keyed-collection
-rule).
+Fields:
+
+- The eight palette fields are flat fields of the record: `background_color`,
+  `stripes_color`, `no_interrogation_color`, `annotation_color`, and
+  `incompat_violation_color` are colors (§3); `stripes_color_enabled`,
+  `annotation_color_enabled`, and `incompat_violation_color_enabled` are bools.
+- `week_colors` is a keyed collection of records `{"week_id", "color"}`, keyed
+  by `week_id`. An absent row means the week has no explicit color override. The
+  key set is free: a row is an override, whatever its color, so there is no
+  neutral-content rule here.
+- `slot_orientations` is a keyed collection of records
+  `{"slot_id", "orientation"}`, keyed by `slot_id`, where `orientation` is
+  `"Horizontal"` or `"Vertical"`. An absent row means the reader picks the
+  orientation from the slot's subject: vertical when the subject allows several
+  groups per interrogation (§4.2 `groups_per_interrogation`), horizontal
+  otherwise. A present row wins verbatim, even when it equals that default. The
+  key set is free: there is no neutral-content rule here.
+
+In canonical form, the block is omitted when equal to the default above;
+otherwise `week_colors` is sorted by `week_id` ascending and `slot_orientations`
+is sorted by `slot_id` ascending.
+
+Constraints: every `week_id` in `week_colors` exists (§4.1); every `slot_id` in
+`slot_orientations` exists (§4.7); keys are unique in each collection (the
+keyed-collection rule); `DisplayConfig` must not coexist in the same document
+with `ExportConfig` (§4.16).
 
 ### 4.19 `IncompatLevels`
 
@@ -997,27 +1081,86 @@ row per `(period_id, student_id, incompat_id)` triple (the keyed-collection
 rule). The incompatibility's `week_pattern_id` is not checked: an override is
 valid even if the week pattern excludes every week of the period.
 
-### 4.21 `ExportIncompatViolationColor`
+### 4.21 `ExportSettings`
 
 *Introduced by spec 3; its entries declare `minimum_spec_version: 3` and
 `needed_entry: false`.*
 
-Highlight color for colloscope cells that violate an incompatibility in the
-spreadsheet export. Payload: a record with two fields, `enabled` (bool) and
-`color` (color, §3). No field references ids; everything is local.
+Spreadsheet export settings, free of visual palette data (which lives in
+`DisplayConfig`, §4.18). Payload: record. No field references ids; everything is
+local.
 
 **Default:**
 
 ```json
 {
-  "enabled": true,
-  "color": { "red": 255, "green": 140, "blue": 105 }
+  "global": {
+    "teacher_name_format": "SurnameOnly",
+    "student_name_format": "SurnameAndFirstname"
+  },
+  "colloscope_enabled": true,
+  "all_groups_enabled": true,
+  "automatic_groups_enabled": false,
+  "prefilled_groups_enabled": false,
+  "per_group_list_enabled": true,
+  "colloscope_config": {
+    "sheet_name": "Colloscope",
+    "extra_info_column_enabled": true,
+    "extra_info_column_name": "Info",
+    "teacher_email_enabled": true,
+    "teacher_email": "Contact",
+    "teacher_tel_enabled": false,
+    "teacher_tel": "",
+    "orientation": "Landscape",
+    "display_periods": true,
+    "display_week_dates": true,
+    "display_annotations": true
+  },
+  "all_groups_config": {
+    "sheet_name": "Tous les groupes",
+    "orientation": null,
+    "show_emails": true,
+    "show_tel": false
+  },
+  "automatic_groups_config": {
+    "sheet_name": "Groupes automatiques",
+    "orientation": null,
+    "show_emails": true,
+    "show_tel": false
+  },
+  "prefilled_groups_config": {
+    "sheet_name": "Groupes préremplis",
+    "orientation": null,
+    "show_emails": true,
+    "show_tel": false
+  },
+  "per_group_list_config": {
+    "orientation": "Portrait",
+    "show_emails": true,
+    "show_tel": false,
+    "center_vertically": false
+  }
 }
 ```
 
-When the block is absent, violation highlighting is enabled with the default
-color above. In canonical form the block is omitted when both fields equal
-their default values.
+The shape is exactly the default above; notes:
+
+- `global.teacher_name_format` is a bare string, one of `"SurnameOnly"`,
+  `"FirstnameOnly"`, `"SurnameFirstname"`, `"FirstnameSurname"`, or
+  `"InitialSurname"`.
+- `global.student_name_format` is a bare string, one of `"SurnameAndFirstname"`,
+  `"SurnameOnly"`, or `"FirstnameOnly"`.
+- `orientation` is `"Portrait"` or `"Landscape"`; in the three per-student-groups
+  configs it may be `null`, meaning auto-detect from the group count.
+- `colloscope_config.display_periods` is a bool controlling whether the top
+  period header row is written on the colloscope sheet.
+- All strings are plain strings and may be empty. Every `..._enabled` field is a
+  bool.
+
+In canonical form, the block is omitted when equal to the default above.
+
+Constraints: `ExportSettings` must not coexist in the same document with
+`ExportConfig` (§4.16).
 
 ## 5. Forward compatibility
 
@@ -1059,11 +1202,10 @@ therefore **refuse** a file carrying any of them rather than skip it: they chang
 the scheduling constraints (active weeks or incompatibility enforcement), so
 dropping them would silently misread the document.
 
-The spec-3 blocks `SlotExportOrientations` (§4.18) and
-`ExportIncompatViolationColor` (§4.21) declare `needed_entry: false`. They are
-pure presentation data, so a spec-2 reader skips them and informs the user;
-rewriting the file drops them, and every slot falls back to its default
-orientation and violation highlighting to its default color.
+The spec-3 blocks `DisplayConfig` (§4.18) and `ExportSettings` (§4.21) declare
+`needed_entry: false`. They are pure presentation and export-formatting data, so
+a spec-2 reader skips them and informs the user; rewriting the file drops them,
+falling back to the default display configuration and default export settings.
 
 ## 6. Complete example
 
@@ -1071,9 +1213,9 @@ A small, internally consistent document in canonical form: one period of two wee
 one subject, one teacher, two students, one week pattern, one slot, one automatic
 group list, and a partially filled colloscope. `Incompatibilities`, `Pairings`,
 `SlotPairings`, `Balancing`, `ExportConfig`, `SubjectWeekPatterns`,
-`SlotExportOrientations`, `IncompatLevels`, `IncompatOverrides` and
-`ExportIncompatViolationColor` are in their default state and therefore omitted —
-the document uses no spec-3 feature, so a spec-2 reader opens it cleanly.
+`DisplayConfig`, `IncompatLevels`, `IncompatOverrides` and `ExportSettings` are
+in their default state and therefore omitted — the document uses no spec-3
+feature, so a spec-2 reader opens it cleanly.
 
 ```json
 {

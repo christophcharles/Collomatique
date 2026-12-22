@@ -4,7 +4,7 @@ use relm4::gtk;
 
 use collomatique_state_colloscopes::colloscope_params::Parameters;
 use collomatique_state_colloscopes::colloscopes::Colloscope;
-use collomatique_state_colloscopes::export_config::{self, ExportConfig};
+use collomatique_state_colloscopes::display_config::{self, DisplayConfig};
 use collomatique_state_colloscopes::{
     IncompatViolation, PeriodId, SlotId, SubjectId, TextOrientation, WeekId,
 };
@@ -22,7 +22,7 @@ impl Rgb {
         Self { r, g, b }
     }
 
-    pub fn from_export(color: &export_config::Color) -> Self {
+    pub fn from_color(color: display_config::Color) -> Self {
         Self {
             r: color.red,
             g: color.green,
@@ -96,9 +96,8 @@ impl Rgb {
 
 /// Resolved color palette for the colloscope canvas.
 ///
-/// Mirrors `ExportConfig` colors when available and provides editor fallbacks so
-/// diagnostic cues (like incompatibility violations) stay visible even if
-/// disabled for XLSX export.
+/// Mirrors `DisplayConfig` directly so the GTK4 grid and the XLSX export stay
+/// visually consistent.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct GridPalette {
     pub background: Rgb,
@@ -108,8 +107,8 @@ pub(crate) struct GridPalette {
     pub subject_gap_bg: Rgb,
     pub no_interrogation: Rgb,
     pub annotation: Option<Rgb>,
-    pub extra_colors: BTreeMap<String, Rgb>,
-    pub incompat_violation: Rgb,
+    pub week_colors: BTreeMap<WeekId, Rgb>,
+    pub incompat_violation: Option<Rgb>,
     pub violation_marker: Rgb,
     pub border_light: Rgb,
     pub border_strong: Rgb,
@@ -118,10 +117,11 @@ pub(crate) struct GridPalette {
 }
 
 impl GridPalette {
-    pub fn from_export_config(config: &ExportConfig) -> Self {
-        let background = Rgb::from_export(&config.global.background_color);
-        let stripe = if config.global.stripes_color_enabled {
-            Rgb::from_export(&config.global.stripes_color)
+    pub fn from_display_config(config: &DisplayConfig) -> Self {
+        let palette = &config.palette;
+        let background = Rgb::from_color(palette.background_color);
+        let stripe = if palette.stripes_color_enabled {
+            Rgb::from_color(palette.stripes_color)
         } else {
             background
         };
@@ -139,26 +139,18 @@ impl GridPalette {
         let border_strong = background.blend(contrast_target, 0.36);
         let border_period = background.blend(contrast_target, 0.55);
 
-        let default_cc = export_config::ColloscopeConfig::default();
-        let cc = &config.colloscope_config;
-
-        let no_interrogation = Rgb::from_export(&cc.no_interrogation_color);
-        let annotation = cc
+        let no_interrogation = Rgb::from_color(palette.no_interrogation_color);
+        let annotation = palette
             .annotation_color_enabled
-            .then(|| Rgb::from_export(&cc.annotation_color));
-        let extra_colors = cc
-            .extra_colors
+            .then(|| Rgb::from_color(palette.annotation_color));
+        let week_colors = config
+            .week_colors
             .iter()
-            .map(|(k, v)| (k.clone(), Rgb::from_export(v)))
+            .map(|(week_id, &color)| (week_id, Rgb::from_color(color)))
             .collect();
-
-        // Always keep a visible violation fill in the editor, falling back to
-        // the default export color when disabled in export settings.
-        let incompat_violation = if cc.incompat_violation_color_enabled {
-            Rgb::from_export(&cc.incompat_violation_color)
-        } else {
-            Rgb::from_export(&default_cc.incompat_violation_color)
-        };
+        let incompat_violation = palette
+            .incompat_violation_color_enabled
+            .then(|| Rgb::from_color(palette.incompat_violation_color));
 
         Self {
             background,
@@ -168,7 +160,7 @@ impl GridPalette {
             subject_gap_bg,
             no_interrogation,
             annotation,
-            extra_colors,
+            week_colors,
             incompat_violation,
             violation_marker: Rgb::new(204, 34, 34),
             border_light,
@@ -179,23 +171,20 @@ impl GridPalette {
     }
 
     /// Resolve a week column's optional override color using the exact XLSX
-    /// export priority: `extra_colors` > `no_interrogation` > `annotation`.
+    /// export priority: `week_colors[week_id]` > `!has_interrogations` > `has_annotation`.
     pub fn resolve_week_tint(
         &self,
+        week_id: WeekId,
         has_interrogations: bool,
-        annotation: Option<&str>,
+        has_annotation: bool,
     ) -> Option<Rgb> {
-        if let Some(ann) = annotation
-            && let Some(&color) = self.extra_colors.get(ann)
-        {
+        if let Some(&color) = self.week_colors.get(&week_id) {
             return Some(color);
         }
         if !has_interrogations {
             return Some(self.no_interrogation);
         }
-        if annotation.is_some()
-            && let Some(color) = self.annotation
-        {
+        if has_annotation && let Some(color) = self.annotation {
             return Some(color);
         }
         None
@@ -216,7 +205,7 @@ pub(crate) struct CellHighlight {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) enum CellState {
     /// Whole week has `interrogations == false` (rendered with solid
-    /// `no_interrogation` / extra color across the column).
+    /// `no_interrogation` / forced week color across the column).
     NoInterrogationWeek,
     /// Week has interrogations, but a subject or slot week pattern disables
     /// this cell (rendered with diagonal hatching so the cause is distinct
@@ -346,6 +335,7 @@ impl WeekColumnModel {
         if let Some(ann) = &self.annotation {
             lines.push(format!("Annotation : {ann}"));
         }
+        lines.push("Cliquer pour choisir la couleur de la semaine".to_string());
         lines.join("\n")
     }
 }
@@ -389,7 +379,7 @@ pub(crate) struct GridModel {
 impl Default for GridModel {
     fn default() -> Self {
         Self {
-            palette: GridPalette::from_export_config(&ExportConfig::default()),
+            palette: GridPalette::from_display_config(&DisplayConfig::default()),
             periods: Vec::new(),
             weeks: Vec::new(),
             subject_blocks: Vec::new(),
@@ -405,9 +395,9 @@ impl GridModel {
     pub fn from_document(
         params: &Parameters,
         colloscope: &Colloscope,
-        export_config: &ExportConfig,
+        display_config: &DisplayConfig,
     ) -> Self {
-        let palette = GridPalette::from_export_config(export_config);
+        let palette = GridPalette::from_display_config(display_config);
 
         let all_violations = colloscope.all_incompat_violations(params);
         let cell_violations: BTreeMap<(SlotId, WeekId), String> = all_violations
@@ -483,7 +473,7 @@ impl GridModel {
                     .expect("week id from period exists");
                 let annotation = week.annotation.as_ref().map(|a| a.to_string());
                 let column_tint =
-                    palette.resolve_week_tint(week.interrogations, annotation.as_deref());
+                    palette.resolve_week_tint(week_id, week.interrogations, annotation.is_some());
                 let header_bg = column_tint.unwrap_or(palette.header_bg);
 
                 let (date_label, date_tooltip) = match first_monday {
@@ -567,7 +557,7 @@ impl GridModel {
                     .desc;
                 let teacher_name = format!("{} {}", teacher_desc.firstname, teacher_desc.surname);
                 let slot_time = slot.start_time.capitalize();
-                let orientation = params.export_orientations.resolved(*slot_id, subject);
+                let orientation = display_config.resolved_slot_orientation(*slot_id, subject);
 
                 let mut cells = Vec::with_capacity(weeks.len());
                 for week in &weeks {
@@ -608,10 +598,13 @@ impl GridModel {
                         let text = groups.join(", ");
                         let incompat_violations =
                             cell_violations.get(&(*slot_id, week.week_id)).cloned();
-                        let highlight = incompat_violations.as_ref().map(|_| CellHighlight {
-                            fill: palette.incompat_violation,
-                            corner_marker: Some(palette.violation_marker),
-                        });
+                        let highlight = incompat_violations
+                            .as_ref()
+                            .and(palette.incompat_violation)
+                            .map(|fill| CellHighlight {
+                                fill,
+                                corner_marker: Some(palette.violation_marker),
+                            });
 
                         let state = if has_group_list {
                             CellState::Editable {
@@ -664,9 +657,17 @@ impl GridModel {
         }
     }
 
+    pub fn find_week_col(&self, week_id: WeekId) -> Option<usize> {
+        self.weeks.iter().position(|w| w.week_id == week_id)
+    }
+
+    pub fn find_slot_row(&self, slot_id: SlotId) -> Option<usize> {
+        self.rows.iter().position(|r| r.slot_id == slot_id)
+    }
+
     pub fn find_cell_coords(&self, slot_id: SlotId, week_id: WeekId) -> Option<(usize, usize)> {
-        let row = self.rows.iter().position(|r| r.slot_id == slot_id)?;
-        let col = self.weeks.iter().position(|w| w.week_id == week_id)?;
+        let row = self.find_slot_row(slot_id)?;
+        let col = self.find_week_col(week_id)?;
         Some((row, col))
     }
 }
@@ -957,49 +958,326 @@ mod tests {
 
     #[test]
     fn palette_week_tint_priority_matches_xlsx() {
-        let mut config = ExportConfig::default();
-        config.colloscope_config.extra_colors.insert(
-            "Concours blanc".to_string(),
-            export_config::Color {
+        use collomatique_state_colloscopes::ids::Id;
+
+        let forced_week = unsafe { WeekId::new(1) };
+        let other_week = unsafe { WeekId::new(2) };
+
+        let mut config = DisplayConfig::default();
+        config.week_colors.insert(
+            forced_week,
+            display_config::Color {
                 red: 10,
                 green: 20,
                 blue: 30,
             },
         );
-        let palette = GridPalette::from_export_config(&config);
+        let palette = GridPalette::from_display_config(&config);
 
-        // 1. extra_colors beats no_interrogation and generic annotation
+        // 1. Explicit week color beats no_interrogation and generic annotation
         assert_eq!(
-            palette.resolve_week_tint(false, Some("Concours blanc")),
+            palette.resolve_week_tint(forced_week, false, true),
+            Some(Rgb::new(10, 20, 30))
+        );
+        assert_eq!(
+            palette.resolve_week_tint(forced_week, true, false),
             Some(Rgb::new(10, 20, 30))
         );
         // 2. no_interrogation beats generic annotation
         assert_eq!(
-            palette.resolve_week_tint(false, Some("Vacances")),
+            palette.resolve_week_tint(other_week, false, true),
             Some(palette.no_interrogation)
         );
-        // 3. generic annotation applies when interrogations are active
+        // 3. generic annotation applies when interrogations are active and enabled
         assert_eq!(
-            palette.resolve_week_tint(true, Some("DS")),
+            palette.resolve_week_tint(other_week, true, true),
             palette.annotation
         );
         // 4. normal week has no override tint
-        assert_eq!(palette.resolve_week_tint(true, None), None);
+        assert_eq!(palette.resolve_week_tint(other_week, true, false), None);
+
+        // When annotation coloring is disabled, annotated weeks fall back to None
+        config.palette.annotation_color_enabled = false;
+        let palette_no_ann = GridPalette::from_display_config(&config);
+        assert_eq!(palette_no_ann.annotation, None);
+        assert_eq!(
+            palette_no_ann.resolve_week_tint(other_week, true, true),
+            None
+        );
+        // Explicit week color still wins even when annotation coloring is disabled
+        assert_eq!(
+            palette_no_ann.resolve_week_tint(forced_week, true, true),
+            Some(Rgb::new(10, 20, 30))
+        );
     }
 
     #[test]
-    fn palette_falls_back_to_default_violation_color_when_disabled_in_export() {
-        let mut config = ExportConfig::default();
-        config.colloscope_config.incompat_violation_color_enabled = false;
-        config.colloscope_config.incompat_violation_color = export_config::Color {
-            red: 0,
-            green: 0,
-            blue: 0,
+    fn palette_disables_incompat_violation_color_when_disabled() {
+        let mut config = DisplayConfig::default();
+        config.palette.incompat_violation_color = display_config::Color {
+            red: 200,
+            green: 80,
+            blue: 60,
         };
-        let palette = GridPalette::from_export_config(&config);
-        let expected =
-            Rgb::from_export(&export_config::ColloscopeConfig::default().incompat_violation_color);
-        assert_eq!(palette.incompat_violation, expected);
+        config.palette.incompat_violation_color_enabled = true;
+        let enabled_palette = GridPalette::from_display_config(&config);
+        assert_eq!(
+            enabled_palette.incompat_violation,
+            Some(Rgb::new(200, 80, 60))
+        );
+
+        config.palette.incompat_violation_color_enabled = false;
+        let disabled_palette = GridPalette::from_display_config(&config);
+        assert_eq!(disabled_palette.incompat_violation, None);
+    }
+
+    #[test]
+    fn grid_model_respects_incompat_violation_toggle_while_keeping_tooltip() {
+        use collomatique_state_colloscopes::group_lists::{
+            GroupList, GroupListFilling, GroupListParameters, PrefilledGroup,
+        };
+        use collomatique_state_colloscopes::slots::Slot;
+        use collomatique_state_colloscopes::subjects::{
+            SubjectInterrogationParameters, SubjectPeriodicity,
+        };
+        use collomatique_state_colloscopes::teachers::Teacher;
+        use collomatique_state_colloscopes::weeks::WeekDesc;
+        use collomatique_state_colloscopes::{
+            AssignmentOp, ColloscopeOp, DisplayConfigOp, GroupListOp, NonEmptyRangeInclusive,
+            PeriodOp, SlotOp, TeacherOp, WeekOp,
+        };
+        use collomatique_time::{
+            NonZeroMinutes, SlotStart, SlotWithDuration, Weekday, WholeMinuteTime,
+        };
+
+        let mut state = AppState::<Data, String>::new(Data::default());
+
+        let period_id = match state
+            .apply(Op::Period(PeriodOp::AddFront), make_desc())
+            .unwrap()
+        {
+            Some(NewId::PeriodId(id)) => id,
+            other => panic!("expected PeriodId, got {other:?}"),
+        };
+        let week_id = match state
+            .apply(
+                Op::Week(WeekOp::AddFront(period_id, WeekDesc::default())),
+                make_desc(),
+            )
+            .unwrap()
+        {
+            Some(NewId::WeekId(id)) => id,
+            other => panic!("expected WeekId, got {other:?}"),
+        };
+
+        let subject = Subject {
+            parameters: SubjectParameters {
+                name: "Maths".into(),
+                interrogation_parameters: Some(SubjectInterrogationParameters {
+                    students_per_group: NonEmptyRangeInclusive::new(
+                        NonZeroU32::new(1).unwrap()..=NonZeroU32::new(3).unwrap(),
+                    )
+                    .unwrap(),
+                    groups_per_interrogation: NonEmptyRangeInclusive::new(
+                        NonZeroU32::new(1).unwrap()..=NonZeroU32::new(1).unwrap(),
+                    )
+                    .unwrap(),
+                    duration: NonZeroMinutes::new(60).unwrap(),
+                    take_duration_into_account: true,
+                    periodicity: SubjectPeriodicity::OnceForEveryBlockOfWeeks {
+                        weeks_per_block: NonZeroU32::new(1).unwrap(),
+                        minimum_week_separation: NonZeroU32::new(1).unwrap(),
+                    },
+                }),
+            },
+            ..Default::default()
+        };
+        let subject_id = match state
+            .apply(Op::Subject(SubjectOp::AddAfter(None, subject)), make_desc())
+            .unwrap()
+        {
+            Some(NewId::SubjectId(id)) => id,
+            other => panic!("expected SubjectId, got {other:?}"),
+        };
+
+        let teacher = Teacher {
+            desc: PersonWithContact {
+                firstname: "Alice".into(),
+                surname: "Martin".into(),
+                ..Default::default()
+            },
+            subjects: BTreeSet::from([subject_id]),
+        };
+        let teacher_id = match state
+            .apply(Op::Teacher(TeacherOp::Add(teacher)), make_desc())
+            .unwrap()
+        {
+            Some(NewId::TeacherId(id)) => id,
+            other => panic!("expected TeacherId, got {other:?}"),
+        };
+
+        let slot_start = SlotStart {
+            weekday: Weekday(chrono::Weekday::Mon),
+            start_time: WholeMinuteTime::new(chrono::NaiveTime::from_hms_opt(14, 0, 0).unwrap())
+                .unwrap(),
+        };
+        let slot_id = match state
+            .apply(
+                Op::Slot(SlotOp::AddAfter(
+                    None,
+                    Slot {
+                        subject_id,
+                        teacher_id,
+                        start_time: slot_start.clone(),
+                        extra_info: String::new(),
+                        week_pattern: None,
+                        cost: 0,
+                    },
+                )),
+                make_desc(),
+            )
+            .unwrap()
+        {
+            Some(NewId::SlotId(id)) => id,
+            other => panic!("expected SlotId, got {other:?}"),
+        };
+
+        let student_id = match state
+            .apply(
+                Op::Student(StudentOp::Add(Student {
+                    desc: PersonWithContact {
+                        firstname: "Bob".into(),
+                        surname: "Dupont".into(),
+                        ..Default::default()
+                    },
+                    excluded_periods: BTreeSet::new(),
+                })),
+                make_desc(),
+            )
+            .unwrap()
+        {
+            Some(NewId::StudentId(id)) => id,
+            other => panic!("expected StudentId, got {other:?}"),
+        };
+
+        state
+            .apply(
+                Op::Assignment(AssignmentOp::SetRow(
+                    period_id,
+                    subject_id,
+                    BTreeSet::from([student_id]),
+                )),
+                make_desc(),
+            )
+            .unwrap();
+
+        let group_list = GroupList::new(
+            GroupListParameters {
+                name: "Groupes".into(),
+                group_names: vec![None],
+                ..GroupListParameters::default()
+            },
+            GroupListFilling::Prefilled {
+                groups: vec![PrefilledGroup {
+                    students: BTreeSet::from([student_id]),
+                }],
+            },
+        )
+        .unwrap();
+        let group_list_id = match state
+            .apply(Op::GroupList(GroupListOp::Add(group_list)), make_desc())
+            .unwrap()
+        {
+            Some(NewId::GroupListId(id)) => id,
+            other => panic!("expected GroupListId, got {other:?}"),
+        };
+        state
+            .apply(
+                Op::GroupList(GroupListOp::AssignToSubject(
+                    period_id,
+                    subject_id,
+                    Some(group_list_id),
+                )),
+                make_desc(),
+            )
+            .unwrap();
+
+        state
+            .apply(
+                Op::Incompat(IncompatOp::Add(Incompatibility {
+                    subject_id,
+                    name: "Sport".into(),
+                    slots: vec![
+                        SlotWithDuration::new(slot_start, NonZeroMinutes::new(60).unwrap())
+                            .unwrap(),
+                    ],
+                    minimum_free_slots: NonZeroU32::new(1).unwrap(),
+                    week_pattern_id: None,
+                    level: IncompatLevel::Hard,
+                })),
+                make_desc(),
+            )
+            .unwrap();
+
+        state
+            .apply(
+                Op::Colloscope(ColloscopeOp::SetInterrogation(
+                    slot_id,
+                    week_id,
+                    BTreeSet::from([0]),
+                )),
+                make_desc(),
+            )
+            .unwrap();
+
+        // Enabled by default: cell has highlight, cell_violations, and tooltip text.
+        let inner = state.get_data().get_inner_data();
+        let model_enabled =
+            GridModel::from_document(&inner.params, &inner.colloscope, &inner.display_config);
+        let cell_enabled = &model_enabled.rows[0].cells[0];
+        assert_eq!(
+            cell_enabled.highlight,
+            Some(CellHighlight {
+                fill: Rgb::from_color(inner.display_config.palette.incompat_violation_color),
+                corner_marker: Some(model_enabled.palette.violation_marker),
+            })
+        );
+        assert!(
+            model_enabled
+                .cell_violations
+                .contains_key(&(slot_id, week_id))
+        );
+        assert!(
+            cell_enabled
+                .tooltip(&model_enabled.weeks[0])
+                .contains("Incompatibilité violée")
+        );
+
+        // Disabled: highlight disappears, while cell_violations and tooltip stay intact.
+        let mut disabled_palette = inner.display_config.palette.clone();
+        disabled_palette.incompat_violation_color_enabled = false;
+        state
+            .apply(
+                Op::DisplayConfig(DisplayConfigOp::UpdatePalette(disabled_palette)),
+                make_desc(),
+            )
+            .unwrap();
+        let inner = state.get_data().get_inner_data();
+        let model_disabled =
+            GridModel::from_document(&inner.params, &inner.colloscope, &inner.display_config);
+        let cell_disabled = &model_disabled.rows[0].cells[0];
+        assert_eq!(cell_disabled.highlight, None);
+        assert_eq!(cell_disabled.effective_bg(), cell_disabled.base_bg);
+        assert!(
+            model_disabled
+                .cell_violations
+                .contains_key(&(slot_id, week_id))
+        );
+        assert!(
+            cell_disabled
+                .tooltip(&model_disabled.weeks[0])
+                .contains("Incompatibilité violée")
+        );
     }
 
     #[test]
@@ -1022,7 +1300,7 @@ mod tests {
         };
         use collomatique_state_colloscopes::teachers::Teacher;
         use collomatique_state_colloscopes::{
-            ExportConfigOp, NonEmptyRangeInclusive, SlotOp, TeacherOp,
+            DisplayConfigOp, NonEmptyRangeInclusive, SlotOp, TeacherOp,
         };
         use collomatique_time::{NonZeroMinutes, SlotStart, Weekday, WholeMinuteTime};
 
@@ -1202,7 +1480,7 @@ mod tests {
 
         state
             .apply(
-                Op::ExportConfig(ExportConfigOp::SetSlotOrientation(
+                Op::DisplayConfig(DisplayConfigOp::SetSlotOrientation(
                     single_overridden_slot,
                     Some(TextOrientation::Vertical),
                 )),
@@ -1211,7 +1489,7 @@ mod tests {
             .unwrap();
         state
             .apply(
-                Op::ExportConfig(ExportConfigOp::SetSlotOrientation(
+                Op::DisplayConfig(DisplayConfigOp::SetSlotOrientation(
                     multi_overridden_slot,
                     Some(TextOrientation::Horizontal),
                 )),
@@ -1221,7 +1499,7 @@ mod tests {
 
         let inner = state.get_data().get_inner_data();
         let model =
-            GridModel::from_document(&inner.params, &inner.colloscope, &ExportConfig::default());
+            GridModel::from_document(&inner.params, &inner.colloscope, &inner.display_config);
 
         let orientation_of = |slot_id: SlotId| {
             model

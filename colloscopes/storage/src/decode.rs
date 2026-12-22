@@ -60,6 +60,11 @@ pub enum DecodeError {
     MalformedEntryContent,
     #[error("Block {0:?} appears more than once")]
     DuplicatedBlock(&'static str),
+    #[error("Blocks {first:?} and {second:?} cannot coexist in the same file")]
+    ConflictingBlocks {
+        first: &'static str,
+        second: &'static str,
+    },
     #[error("Block {block:?} is ill-formed: {detail}")]
     IllformedBlock {
         block: &'static str,

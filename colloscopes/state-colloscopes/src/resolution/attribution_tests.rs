@@ -39,7 +39,7 @@ use crate::Data;
 use crate::incompats::{IncompatLevel, Incompatibility};
 use crate::invariants::{Convergence, FixableInvariant};
 use crate::ops::{
-    AnnotatedAssignmentOp, AnnotatedBalancingOp, AnnotatedColloscopeOp, AnnotatedExportConfigOp,
+    AnnotatedAssignmentOp, AnnotatedBalancingOp, AnnotatedColloscopeOp, AnnotatedDisplayConfigOp,
     AnnotatedGroupListOp, AnnotatedIncompatOp, AnnotatedOp, AnnotatedPairingOp,
     AnnotatedSettingsOp, AnnotatedSlotOp, AnnotatedSlotPairingOp, AnnotatedStudentOp,
     AnnotatedSubjectOp, AnnotatedTeacherOp, AnnotatedWeekOp, AnnotatedWeekPatternOp, ColloscopeOp,
@@ -477,17 +477,32 @@ fn a_doomed_balancing_override_answers_clear_subject_balancing() {
 }
 
 #[test]
-fn a_doomed_forced_export_orientation_answers_clear_slot_export_orientation() {
+fn a_doomed_forced_week_color_answers_clear_week_color() {
+    let (data, doc) = build_valid_document();
+
+    assert_fix(
+        &data,
+        dangling(Reference::Week {
+            target: doc.week,
+            site: WeekRefSite::DisplayWeekColorKey,
+        }),
+        Fix::ClearWeekColor { week: doc.week },
+        AnnotatedDisplayConfigOp::SetWeekColor(doc.week, None).into(),
+    );
+}
+
+#[test]
+fn a_doomed_forced_display_orientation_answers_clear_slot_orientation() {
     let (data, doc) = build_valid_document();
 
     assert_fix(
         &data,
         dangling(Reference::Slot {
             target: doc.slot,
-            site: SlotRefSite::ExportOrientationKey,
+            site: SlotRefSite::DisplaySlotOrientationKey,
         }),
-        Fix::ClearSlotExportOrientation { slot: doc.slot },
-        AnnotatedExportConfigOp::SetSlotOrientation(doc.slot, None).into(),
+        Fix::ClearSlotOrientation { slot: doc.slot },
+        AnnotatedDisplayConfigOp::SetSlotOrientation(doc.slot, None).into(),
     );
 }
 

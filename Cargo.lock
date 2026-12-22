@@ -820,8 +820,13 @@ name = "collomatique-xlsx"
 version = "0.1.0-alpha.4.99"
 dependencies = [
  "chrono",
+ "collomatique-state",
  "collomatique-state-colloscopes",
+ "collomatique-time",
+ "non-empty-string",
+ "quick-xml 0.41.0",
  "rust_xlsxwriter",
+ "zip 7.2.0",
 ]
 
 [[package]]
