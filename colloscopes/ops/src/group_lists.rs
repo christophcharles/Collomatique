@@ -38,6 +38,9 @@ pub enum GroupListsUpdateOp {
             )>,
         )>,
     ),
+    /// Empties every group of a prefilled group list while preserving its
+    /// parameters, group count, group names and associations.
+    ClearPrefilledGroupList(collomatique_state_colloscopes::GroupListId),
 }
 
 #[derive(Clone, Debug, Error, Serialize, Deserialize, PartialEq, Eq)]
@@ -56,6 +59,8 @@ pub enum GroupListsUpdateError {
     ClearPeriodAssociations(#[from] ClearPeriodAssociationsError),
     #[error(transparent)]
     AddGeneratedGroupLists(#[from] AddGeneratedGroupListsError),
+    #[error(transparent)]
+    ClearPrefilledGroupList(#[from] ClearPrefilledGroupListError),
 }
 
 /// The payload carries a filling, which can name students, so adding a list
@@ -139,6 +144,14 @@ pub enum AddGeneratedGroupListsError {
         collomatique_state_colloscopes::SubjectId,
         collomatique_state_colloscopes::PeriodId,
     ),
+}
+
+#[derive(Clone, Debug, Error, Serialize, Deserialize, PartialEq, Eq)]
+pub enum ClearPrefilledGroupListError {
+    #[error("Group list ID {0:?} is invalid")]
+    InvalidGroupListId(collomatique_state_colloscopes::GroupListId),
+    #[error("Group list {0:?} is automatic and has no prefilled groups")]
+    AutomaticGroupList(collomatique_state_colloscopes::GroupListId),
 }
 
 /// Every student id a filling names, whichever variant it is.
@@ -651,6 +664,59 @@ impl GroupListsUpdateOp {
 
                 Ok(None)
             }
+            Self::ClearPrefilledGroupList(group_list_id) => {
+                let Some(group_list) = session
+                    .get_data()
+                    .get_inner_data()
+                    .params
+                    .group_lists
+                    .group_list_map
+                    .get(group_list_id)
+                else {
+                    return Err(
+                        ClearPrefilledGroupListError::InvalidGroupListId(*group_list_id).into(),
+                    );
+                };
+
+                if !group_list.is_prefilled() {
+                    return Err(
+                        ClearPrefilledGroupListError::AutomaticGroupList(*group_list_id).into(),
+                    );
+                }
+
+                let cleared = collomatique_state_colloscopes::group_lists::GroupList::new(
+                    group_list.params().clone(),
+                    collomatique_state_colloscopes::group_lists::GroupListFilling::Prefilled {
+                        groups: vec![
+                            collomatique_state_colloscopes::group_lists::PrefilledGroup {
+                                students: std::collections::BTreeSet::new(),
+                            };
+                            group_list.params().group_names.len()
+                        ],
+                    },
+                )
+                .expect("empty prefilled groups match group_names length and have no duplicates");
+
+                if cleared != *group_list {
+                    let result = session
+                        .apply(
+                            collomatique_state_colloscopes::Op::GroupList(
+                                collomatique_state_colloscopes::GroupListOp::Update(
+                                    *group_list_id,
+                                    cleared,
+                                ),
+                            ),
+                            self.get_desc(),
+                        )
+                        // Parameters and group count are unchanged, filling stays
+                        // prefilled, and removing students from prefilled groups
+                        // cannot break any invariant.
+                        .expect("clearing prefilled groups contradicts nothing");
+                    assert!(result.is_none());
+                }
+
+                Ok(None)
+            }
         }
     }
 
@@ -687,6 +753,9 @@ impl GroupListsUpdateOp {
                 }
                 GroupListsUpdateOp::AddGeneratedGroupLists(_entries) => {
                     "Ajouter des listes de groupes générées automatiquement".into()
+                }
+                GroupListsUpdateOp::ClearPrefilledGroupList(_id) => {
+                    "Effacer les affectations d'une liste de groupes".into()
                 }
             },
         )
@@ -2177,5 +2246,142 @@ mod tests {
         let new_id = group_list_by_name(state.get_data(), "Liste orpheline");
         assert_eq!(list_of(state.get_data(), new_id), payload);
         assert_eq!(associations_of(state.get_data(), new_id), vec![]);
+    }
+
+    /// Clearing a populated prefilled list empties every one of its groups
+    /// while preserving its parameters (name, group names, students per group),
+    /// its associations, the other group lists, and the colloscope — with zero
+    /// warnings.
+    #[test]
+    fn clearing_a_populated_prefilled_list_empties_its_groups_and_preserves_everything_else() {
+        let placed = placed_list();
+        let base = placed.base;
+        let main = group_list_by_name(base.get_data(), "Liste principale");
+        let divination_list = group_list_by_name(base.get_data(), "Divination");
+        let before_main = list_of(base.get_data(), main);
+        let before_divination = list_of(base.get_data(), divination_list);
+        let before_auto = list_of(base.get_data(), placed.list);
+        let before_associations = base
+            .get_data()
+            .get_inner_data()
+            .params
+            .group_lists
+            .subjects_associations
+            .clone();
+        let before_colloscope = base.get_data().get_inner_data().colloscope.clone();
+
+        assert!(
+            before_main.filling().iter_students().next().is_some(),
+            "the fixture's Liste principale should be populated before clearing",
+        );
+
+        let expected_cleared = GroupList::new(
+            before_main.params().clone(),
+            GroupListFilling::Prefilled {
+                groups: vec![
+                    PrefilledGroup {
+                        students: BTreeSet::new(),
+                    };
+                    before_main.params().group_names.len()
+                ],
+            },
+        )
+        .expect("empty prefilled groups match group_names length");
+
+        let op = GroupListsUpdateOp::ClearPrefilledGroupList(main);
+        let (state, warnings) = apply_alone(&base, &op);
+
+        assert!(warnings.is_empty(), "nothing to repair: {warnings:?}");
+        assert_eq!(
+            state.get_data(),
+            expected_document(
+                &base,
+                vec![Op::GroupList(GroupListOp::Update(
+                    main,
+                    expected_cleared.clone(),
+                ))],
+            )
+            .get_data(),
+        );
+        let after_main = list_of(state.get_data(), main);
+        assert_eq!(after_main, expected_cleared);
+        assert_eq!(after_main.params(), before_main.params());
+        assert_eq!(
+            list_of(state.get_data(), divination_list),
+            before_divination
+        );
+        assert_eq!(list_of(state.get_data(), placed.list), before_auto);
+        assert_eq!(
+            state
+                .get_data()
+                .get_inner_data()
+                .params
+                .group_lists
+                .subjects_associations,
+            before_associations,
+        );
+        assert_eq!(
+            state.get_data().get_inner_data().colloscope,
+            before_colloscope,
+        );
+    }
+
+    /// Clearing an already-empty prefilled list succeeds with zero warnings and
+    /// lands no elementary op.
+    #[test]
+    fn clearing_an_already_empty_prefilled_list_is_a_no_op() {
+        let mut base = hogwarts();
+        let empty_id = match base.apply(
+            Op::GroupList(GroupListOp::Add(prefilled_list(
+                "Liste vide",
+                vec![BTreeSet::new(), BTreeSet::new()],
+            ))),
+            (OpCategory::GroupLists, "Préparation".into()),
+        ) {
+            Ok(Some(NewId::GroupListId(id))) => id,
+            other => panic!("adding a group list should hand back its id, got {other:?}"),
+        };
+
+        let op = GroupListsUpdateOp::ClearPrefilledGroupList(empty_id);
+        let (state, warnings) = apply_alone(&base, &op);
+
+        assert!(warnings.is_empty(), "nothing to repair: {warnings:?}");
+        assert_eq!(state.get_data(), base.get_data());
+        assert!(
+            state
+                .get_last_op()
+                .expect("commit always records its history slot")
+                .inner()
+                .is_empty(),
+            "already-empty prefilled list should land no elementary op",
+        );
+    }
+
+    /// Clearing a dangling group list id or an automatic group list is refused
+    /// with its dedicated error, leaving the document untouched.
+    #[test]
+    fn clearing_a_dead_or_automatic_group_list_is_refused() {
+        let placed = placed_list();
+        let base = placed.base;
+        let mut session = CascadeSession::new(base.clone());
+
+        assert_eq!(
+            GroupListsUpdateOp::ClearPrefilledGroupList(dangling_group_list())
+                .apply_to_session(&mut session)
+                .unwrap_err(),
+            GroupListsUpdateError::ClearPrefilledGroupList(
+                ClearPrefilledGroupListError::InvalidGroupListId(dangling_group_list()),
+            ),
+        );
+        assert_eq!(
+            GroupListsUpdateOp::ClearPrefilledGroupList(placed.list)
+                .apply_to_session(&mut session)
+                .unwrap_err(),
+            GroupListsUpdateError::ClearPrefilledGroupList(
+                ClearPrefilledGroupListError::AutomaticGroupList(placed.list),
+            ),
+        );
+
+        assert_eq!(session.get_data(), base.get_data());
     }
 }

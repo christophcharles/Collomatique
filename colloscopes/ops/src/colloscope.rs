@@ -71,6 +71,7 @@ pub enum ColloscopeUpdateOp {
     ),
     EraseColloscope,
     EraseGroupLists,
+    EraseGroupList(collomatique_state_colloscopes::GroupListId),
     /// Replaces the colloscope wholesale: afterwards the document holds the
     /// payload's rows and no others. This is the solver's landing door and the
     /// scripting api's `install`, and it is the reason neither has to reach for
@@ -90,7 +91,17 @@ pub enum ColloscopeUpdateError {
     #[error(transparent)]
     UpdateColloscopeInterrogation(#[from] UpdateColloscopeInterrogationError),
     #[error(transparent)]
+    EraseGroupList(#[from] EraseGroupListError),
+    #[error(transparent)]
     InstallColloscope(#[from] InstallColloscopeError),
+}
+
+#[derive(Clone, Debug, Error, Serialize, Deserialize, PartialEq, Eq)]
+pub enum EraseGroupListError {
+    #[error("invalid group list id ({0:?})")]
+    InvalidGroupListId(collomatique_state_colloscopes::GroupListId),
+    #[error("group list {0:?} is prefilled and has no colloscope row")]
+    PrefilledGroupListInColloscope(collomatique_state_colloscopes::GroupListId),
 }
 
 #[derive(Clone, Debug, Error, Serialize, Deserialize, PartialEq, Eq)]
@@ -444,6 +455,55 @@ impl ColloscopeUpdateOp {
 
                 Ok(())
             }
+            Self::EraseGroupList(group_list_id) => {
+                // Check explicitly against the group-list table: an empty
+                // `SetGroupList` drops the row without triggering
+                // `ColloscopeGroupListPrefilled`, so a prefilled target must
+                // be rejected here rather than left to the invariant checker.
+                let Some(group_list) = session
+                    .get_data()
+                    .get_inner_data()
+                    .params
+                    .group_lists
+                    .group_list_map
+                    .get(group_list_id)
+                else {
+                    return Err(EraseGroupListError::InvalidGroupListId(*group_list_id).into());
+                };
+
+                if group_list.is_prefilled() {
+                    return Err(EraseGroupListError::PrefilledGroupListInColloscope(
+                        *group_list_id,
+                    )
+                    .into());
+                }
+
+                // Only a non-empty row needs clearing: an absent row already
+                // matches the goal and costs no elementary op.
+                if session
+                    .get_data()
+                    .get_inner_data()
+                    .colloscope
+                    .group_list(*group_list_id)
+                    .is_some()
+                {
+                    let result = session
+                        .apply(
+                            collomatique_state_colloscopes::Op::Colloscope(
+                                collomatique_state_colloscopes::ColloscopeOp::SetGroupList(
+                                    *group_list_id,
+                                    BTreeMap::new(),
+                                ),
+                            ),
+                            self.get_desc(),
+                        )
+                        .expect("No error possible for erasing");
+
+                    assert!(result.is_none());
+                }
+
+                Ok(())
+            }
             Self::InstallColloscope(contents) => {
                 // The payload as a whole colloscope, canonicalized on the way
                 // in: an empty group set or an empty placement map means "no
@@ -633,6 +693,9 @@ impl ColloscopeUpdateOp {
                 ColloscopeUpdateOp::EraseColloscope => "Effacer le colloscope".into(),
                 ColloscopeUpdateOp::EraseGroupLists => {
                     "Effacer les listes de groupes automatiques".into()
+                }
+                ColloscopeUpdateOp::EraseGroupList(_id) => {
+                    "Effacer les affectations d'une liste de groupes".into()
                 }
                 ColloscopeUpdateOp::InstallColloscope(_contents) => {
                     "Mettre à jour le colloscope".into()
@@ -1799,5 +1862,110 @@ mod tests {
             )),
         );
         assert_eq!(base.get_data(), before.get_data());
+    }
+
+    /// Erasing a single automatic group list clears only that list's colloscope
+    /// row, leaving other automatic group lists and interrogations untouched
+    /// and emitting no warnings.
+    #[test]
+    fn erasing_one_automatic_group_list_clears_only_that_list_and_warns_about_nothing() {
+        let (base, lists) = hogwarts_with_automatic_lists(2);
+        let slots = install_slots(base.get_data());
+        let week = week_at(base.get_data(), 2);
+        let harry = student_by_name(base.get_data(), "Potter", "Harry");
+        let ron = student_by_name(base.get_data(), "Weasley", "Ron");
+
+        let base = prepare(
+            &base,
+            &ColloscopeContents {
+                group_lists: BTreeMap::from([
+                    (lists[0], BTreeMap::from([(harry, 0), (ron, 1)])),
+                    (lists[1], BTreeMap::from([(harry, 2)])),
+                ]),
+                interrogations: BTreeMap::from([((slots[0], week), BTreeSet::from([0]))]),
+            },
+        );
+
+        let op = ColloscopeUpdateOp::EraseGroupList(lists[0]);
+        let (state, warnings) = apply_alone(&base, &op);
+
+        assert!(warnings.is_empty(), "nothing to repair: {warnings:?}");
+        assert_eq!(
+            state.get_data(),
+            expected_document(
+                &base,
+                vec![Op::Colloscope(ColloscopeOp::SetGroupList(
+                    lists[0],
+                    BTreeMap::new(),
+                ))],
+            )
+            .get_data(),
+        );
+        assert_eq!(
+            state
+                .get_data()
+                .get_inner_data()
+                .colloscope
+                .group_list(lists[0]),
+            None,
+        );
+        assert_eq!(
+            state
+                .get_data()
+                .get_inner_data()
+                .colloscope
+                .group_list(lists[1]),
+            Some(&BTreeMap::from([(harry, 2)])),
+        );
+        assert_eq!(
+            state
+                .get_data()
+                .get_inner_data()
+                .colloscope
+                .interrogation(slots[0], week),
+            Some(&BTreeSet::from([0])),
+        );
+    }
+
+    /// Erasing an already-empty automatic list succeeds with no warnings and
+    /// lands no elementary op.
+    #[test]
+    fn erasing_an_already_empty_automatic_group_list_is_a_no_op() {
+        let (base, list) = hogwarts_with_an_automatic_list();
+
+        let op = ColloscopeUpdateOp::EraseGroupList(list);
+        let (state, warnings) = apply_alone(&base, &op);
+
+        assert!(warnings.is_empty(), "nothing to repair: {warnings:?}");
+        assert_eq!(landed_ops(&state), vec![]);
+        assert_eq!(state.get_data(), base.get_data());
+    }
+
+    /// Erasing a dangling group list id or a prefilled group list is refused
+    /// with its dedicated error, leaving the document untouched.
+    #[test]
+    fn erasing_a_dead_or_prefilled_group_list_is_refused() {
+        let base = hogwarts();
+        let prefilled = group_list_by_name(base.get_data(), "Liste principale");
+        let mut session = CascadeSession::new(base.clone());
+
+        assert_eq!(
+            ColloscopeUpdateOp::EraseGroupList(dangling_group_list())
+                .apply_to_session(&mut session)
+                .unwrap_err(),
+            ColloscopeUpdateError::EraseGroupList(EraseGroupListError::InvalidGroupListId(
+                dangling_group_list(),
+            )),
+        );
+        assert_eq!(
+            ColloscopeUpdateOp::EraseGroupList(prefilled)
+                .apply_to_session(&mut session)
+                .unwrap_err(),
+            ColloscopeUpdateError::EraseGroupList(
+                EraseGroupListError::PrefilledGroupListInColloscope(prefilled),
+            ),
+        );
+
+        assert_eq!(session.get_data(), base.get_data());
     }
 }
