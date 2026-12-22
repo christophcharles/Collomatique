@@ -82,8 +82,9 @@ Plus d'affinité stockée dans le document :
   2. **Une feuille par liste de groupes**.
 - **Migration depuis un fichier spec 2 (`ExportConfig`)** :
   - Cas courant (défaut spec 2) : `automatic_groups_enabled == false && prefilled_groups_enabled == false` → conversion sans perte, aucun `Caveat`.
-  - Si `all_groups_enabled == false` et qu'une seule des deux feuilles (`automatic_groups_enabled` ou `prefilled_groups_enabled`) était activée → activer `all_groups_enabled = true` en reprenant sa config (`show_emails`, `show_tel`, `orientation`, etc.) + émettre un `Caveat`.
-  - Si plusieurs feuilles étaient activées simultanément avec des configs différentes → conserver `all_groups_config` si `all_groups_enabled` était `true` (sinon fusionner/choisir une des deux configs, ex. `prefilled` ou `automatic` prioritaire) + activer `all_groups_enabled = true` + émettre un `Caveat` explicite.
+  - Si `all_groups_enabled == true` et qu'au moins une des deux feuilles séparées était aussi activée → conserver `all_groups_config` + émettre un `Caveat`.
+  - Si `all_groups_enabled == false` et qu'une seule des deux feuilles (`prefilled_groups_enabled` ou `automatic_groups_enabled`) était activée → activer `all_groups_enabled = true` en reprenant sa config (`sheet_name`, `orientation`, `show_emails`, `show_tel`) + émettre un `Caveat`.
+  - Si `all_groups_enabled == false` et que les deux feuilles (`prefilled_groups_enabled` et `automatic_groups_enabled`) étaient activées → activer `all_groups_enabled = true` en donnant la priorité à `prefilled_groups_config` (mode le plus utilisé dans les documents existants) + émettre un `Caveat`.
 
 ### 2.6. Format de fichier (spec 3) et système de `Caveat`
 
@@ -96,10 +97,12 @@ Plus d'affinité stockée dans le document :
   - `Automatic { excluded_students }` → définition de liste ; placements déjà dans `Colloscope.group_lists` conservés tels quels ; `excluded_students` abandonné (car remplacé par $S(L)$).
 - **Adaptation du système de `Caveat`** :
   - Aujourd'hui `Caveat` n'a que deux variantes (`CreatedWithNewerVersion`, `UnknownEntry`), et le tooltip du bouton « Enregistrer » dans `editor.rs` ainsi que le message `CaveatedOverwrite` dans `python/src/document.rs` supposent tous qu'un caveat provient d'un fichier *plus récent*.
-  - Il faut ajouter des variantes de `Caveat` dédiées à la **migration d'ancien format** (ex. `LegacyExcludedStudentsDropped { ... }` ou générique par liste, `LegacySplitGroupExportMerged`), et adapter :
-    - `colloscopes/ui-text/src/caveats.rs` : phrases claires en français.
-    - `colloscopes/gtk4/src/editor.rs` : tooltip du bouton « Enregistrer » neutre ou adapté selon la nature des caveats (distinguant « version plus récente » vs « ancien format migré avec ajustements »), tout en conservant la sécurité « Enregistrer demande un nouvel emplacement » pour ne pas écraser l'ancien fichier sans confirmation.
-    - `colloscopes/python/src/caveats.rs` et `document.rs` : exposer les nouvelles variantes et adapter le message de `CaveatedOverwrite`.
+  - On ajoute une **unique nouvelle variante** de premier niveau dans `Caveat` : `LegacyDataIgnored(LegacyDataIgnored)` (ou nom voisin) portant un **sous-enum** détaillant le cas précis (ex. `ExcludedStudents { ... }`, `SplitGroupExportSheets`).
+    - Avantage : côté Rust (`editor.rs`) comme côté Python, un appelant peut distinguer immédiatement « fichier plus récent » vs « anciennes données ignorées à la migration » sans avoir à énumérer chaque détail.
+  - On adapte en conséquence :
+    - `colloscopes/ui-text/src/caveats.rs` : phrases claires en français pour chaque sous-variante.
+    - `colloscopes/gtk4/src/editor.rs` : tooltip du bouton « Enregistrer » adapté selon la nature des caveats (version plus récente vs ancien format migré avec ajustements, ou les deux), tout en conservant la sécurité « Enregistrer demande un nouvel emplacement » pour ne pas écraser l'ancien fichier sans confirmation.
+    - `colloscopes/python/src/caveats.rs` et `document.rs` : exposer la nouvelle variante (et son sous-type/détail) et adapter le message de `CaveatedOverwrite`.
 
 ### 2.7. Interface utilisateur GTK4
 
@@ -218,9 +221,6 @@ Pour éviter un big bang impossible à relire et garder des commits qui compilen
      - Ancienne liste `Prefilled` : aucune perte (les placements migrent dans `Colloscope.group_lists`) → **aucun caveat**.
      - Ancienne liste `Automatic` :
        - Émettre un caveat uniquement si `excluded_students` diverge réellement de $\text{Tous} \setminus S(L)$ ? Ou plus finement : uniquement si un élève de $S(L)$ était exclu, ou si un élève hors $S(L)$ n'était pas exclu (et a/n'a pas de placement) ?
-   - Pour `ExportConfig` (spec 2) :
-     - Si `automatic_groups_enabled` et `prefilled_groups_enabled` sont `false` → **aucun caveat**.
-     - Si l'un (ou les deux) était `true` : quelle règle de priorité exacte pour choisir les réglages (`sheet_name`, `orientation`, `show_emails`, `show_tel`) de la feuille unique `all_groups` ?
-       - Proposition : si `all_groups_enabled` était `true`, garder `all_groups_config` ; sinon si `automatic_groups_enabled` seul, prendre `automatic_groups_config` ; sinon si `prefilled_groups_enabled` seul, prendre `prefilled_groups_config` ; sinon (les deux à `true`, `all_groups` à `false`), garder `all_groups_config` par défaut (ou `automatic_groups_config`) — et dans tous ces cas émettre un `Caveat`.
+   - Pour `ExportConfig` (spec 2) : **tranché (§2.5)** — aucun caveat si les deux feuilles séparées sont à `false` ; sinon `all_groups_enabled = true`, priorité `all_groups_config` (si activé) > `prefilled_groups_config` > `automatic_groups_config`, + `Caveat`.
 4. **Règle de `StudentsPerGroupMin/Max` quand un élève hors $S(L)$ est placé** :
    - Dans le vérificateur programmatique, doit-on compter uniquement les élèves de $S(L)$ pour la taille d'un groupe (cohérent avec l'ILP), sachant que l'élève hors $S(L)$ déclenche déjà sa propre erreur `Level2(StudentNotConcernedByGroupList)` ?
