@@ -16,7 +16,7 @@ use super::super::colloscope_display::Rgb;
 use super::per_list_layout::{
     CELL_H_PADDING, HitTarget, MIN_VESSEL_W, PANE_GAP, PerListLayout, PerListWidthHints,
     PerListWidthOverrides, Rect, ResizeHandle, SCROLLBAR_WIDTH, ScrollbarPane, USER_MAX_COL_W,
-    USER_MIN_COL_W, VESSEL_ROW_HEIGHT,
+    USER_MIN_COL_W, VESSEL_CLEAR_BTN_GAP, VESSEL_ROW_HEIGHT,
 };
 use super::per_list_model::{DropTarget, PerListModel};
 
@@ -67,6 +67,7 @@ enum DragMode {
 type StudentClickCallback = Box<dyn Fn(StudentId, gdk::Rectangle)>;
 type GroupClickCallback = Box<dyn Fn(u32, gdk::Rectangle)>;
 type StudentDropCallback = Box<dyn Fn(StudentId, DropTarget)>;
+type ClearClickCallback = Box<dyn Fn()>;
 type ScrolledCallback = Box<dyn Fn()>;
 
 mod imp {
@@ -93,6 +94,7 @@ mod imp {
         pub(super) on_student_clicked: RefCell<Option<StudentClickCallback>>,
         pub(super) on_group_clicked: RefCell<Option<GroupClickCallback>>,
         pub(super) on_student_dropped: RefCell<Option<StudentDropCallback>>,
+        pub(super) on_clear_clicked: RefCell<Option<ClearClickCallback>>,
         pub(super) on_scrolled: RefCell<Option<ScrolledCallback>>,
     }
 
@@ -119,6 +121,7 @@ mod imp {
                 on_student_clicked: RefCell::new(None),
                 on_group_clicked: RefCell::new(None),
                 on_student_dropped: RefCell::new(None),
+                on_clear_clicked: RefCell::new(None),
                 on_scrolled: RefCell::new(None),
             }
         }
@@ -304,6 +307,13 @@ impl PerGroupListCanvas {
         *self.imp().on_student_dropped.borrow_mut() = Some(Box::new(f));
     }
 
+    pub fn set_on_clear_clicked<F>(&self, f: F)
+    where
+        F: Fn() + 'static,
+    {
+        *self.imp().on_clear_clicked.borrow_mut() = Some(Box::new(f));
+    }
+
     pub fn set_on_scrolled<F>(&self, f: F)
     where
         F: Fn() + 'static,
@@ -487,6 +497,7 @@ impl PerGroupListCanvas {
         let cursor = match target {
             HitTarget::GroupStudent { .. } | HitTarget::VesselStudent { .. } => Some("grab"),
             HitTarget::GroupCell { .. } | HitTarget::EmptyGroupBody { .. } => Some("pointer"),
+            HitTarget::VesselClearButton => imp.model.borrow().has_assignments.then_some("pointer"),
             _ => None,
         };
         self.set_cursor_from_name(cursor);
@@ -1018,6 +1029,13 @@ impl PerGroupListCanvas {
                     cb(student_id, rect_to_gdk(rect));
                 }
             }
+            HitTarget::VesselClearButton => {
+                if imp.model.borrow().has_assignments
+                    && let Some(cb) = imp.on_clear_clicked.borrow().as_ref()
+                {
+                    cb();
+                }
+            }
             HitTarget::VesselBody
             | HitTarget::VesselExcludedFooter
             | HitTarget::Header
@@ -1119,6 +1137,11 @@ impl PerGroupListCanvas {
                 "Élèves exclus de cette liste :\n{}",
                 model.excluded_names.join(", ")
             )),
+            HitTarget::VesselClearButton => Some(if model.has_assignments {
+                "Retirer tous les élèves de leurs groupes".to_string()
+            } else {
+                "Aucune affectation à effacer".to_string()
+            }),
             _ => None,
         };
 
@@ -1677,17 +1700,52 @@ impl PerGroupListCanvas {
         }
 
         let header_label = model.unassigned_header_label();
+        let clear_btn = layout.vessel_clear_button_rect();
+        let (label_x, label_avail_w) = if let Some(btn_rect) = clear_btn {
+            let right_reserved = (card.x + card.width) - btn_rect.x + VESSEL_CLEAR_BTN_GAP;
+            let sym_w = card.width - right_reserved * 2.0;
+            let label_w = self.measure_text_width(&header_label, &fonts.bold);
+            if sym_w >= label_w && sym_w >= 1.0 {
+                (card.x + right_reserved, sym_w)
+            } else {
+                (
+                    card.x + CELL_H_PADDING,
+                    (card.width - CELL_H_PADDING - right_reserved).max(1.0),
+                )
+            }
+        } else {
+            (
+                card.x + CELL_H_PADDING,
+                (card.width - CELL_H_PADDING * 2.0).max(1.0),
+            )
+        };
         self.draw_text(
             snapshot,
             &header_label,
             &fonts.bold,
             pal.header_bg.contrasting_text(),
-            card.x + CELL_H_PADDING,
+            label_x,
             card.y,
-            (card.width - CELL_H_PADDING * 2.0).max(1.0),
+            label_avail_w,
             layout.vessel_header_h,
             pango::Alignment::Center,
         );
+        if let Some(btn_rect) = clear_btn {
+            let is_clear_hovered = hovered == HitTarget::VesselClearButton
+                && model.has_assignments
+                && dragging_student.is_none();
+            super::draw_clear_icon_button(
+                self,
+                snapshot,
+                btn_rect.x,
+                btn_rect.y,
+                btn_rect.width,
+                btn_rect.height,
+                pal.header_bg,
+                model.has_assignments,
+                is_clear_hovered,
+            );
+        }
 
         // Header bottom border
         {

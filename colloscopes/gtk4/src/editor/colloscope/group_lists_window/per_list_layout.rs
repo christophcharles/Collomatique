@@ -20,6 +20,9 @@ pub(crate) const RESIZE_HANDLE_HALF_W: f64 = 5.0;
 pub(crate) const MIN_VESSEL_W: f64 = 160.0;
 pub(crate) const MAX_VESSEL_W: f64 = 280.0;
 pub(crate) const DEFAULT_VESSEL_RATIO: f64 = 0.34;
+pub(crate) const VESSEL_CLEAR_BTN_SIZE: f64 = 22.0;
+pub(crate) const VESSEL_CLEAR_BTN_RIGHT_INSET: f64 = 7.0;
+pub(crate) const VESSEL_CLEAR_BTN_GAP: f64 = 4.0;
 
 #[derive(Debug, Clone, Copy, Default, PartialEq)]
 pub(crate) struct Rect {
@@ -91,6 +94,8 @@ pub(crate) enum HitTarget {
     VesselBody,
     /// Hovered over the excluded-students footer inside the vessel.
     VesselExcludedFooter,
+    /// Clear button on the right side of the "Sans groupe" vessel header.
+    VesselClearButton,
     /// Header of the groups table or vessel.
     Header,
 }
@@ -453,6 +458,12 @@ impl PerListLayout {
         // Right pane: floating vessel
         if self.vessel_card.contains(wx, wy) {
             if wy < self.vessel_header_h {
+                if self
+                    .vessel_clear_button_rect()
+                    .is_some_and(|r| r.contains(wx, wy))
+                {
+                    return HitTarget::VesselClearButton;
+                }
                 return HitTarget::Header;
             }
             if self.vessel_footer_h > 0.0 && wy >= self.viewport_h - self.vessel_footer_h {
@@ -582,6 +593,24 @@ impl PerListLayout {
         })
     }
 
+    /// Bounding rect of the clear button on the right side of the "Sans groupe" vessel header.
+    pub fn vessel_clear_button_rect(&self) -> Option<Rect> {
+        let min_needed = VESSEL_CLEAR_BTN_SIZE + VESSEL_CLEAR_BTN_RIGHT_INSET * 2.0;
+        if self.vessel_card.width < min_needed || self.vessel_header_h < VESSEL_CLEAR_BTN_SIZE {
+            return None;
+        }
+        let x = self.vessel_card.x + self.vessel_card.width
+            - VESSEL_CLEAR_BTN_RIGHT_INSET
+            - VESSEL_CLEAR_BTN_SIZE;
+        let y = self.vessel_card.y + (self.vessel_header_h - VESSEL_CLEAR_BTN_SIZE) / 2.0;
+        Some(Rect {
+            x,
+            y,
+            width: VESSEL_CLEAR_BTN_SIZE,
+            height: VESSEL_CLEAR_BTN_SIZE,
+        })
+    }
+
     pub fn find_group_at_y(&self, content_y: f64) -> Option<usize> {
         if content_y < self.groups_header_h || self.group_spans.is_empty() {
             return None;
@@ -618,6 +647,7 @@ mod tests {
             group_list_id: Some(unsafe { GroupListId::new(1) }),
             list_name: "Allemand".into(),
             is_prefilled: false,
+            has_assignments: true,
             expected_min: 2,
             expected_max: 3,
             groups: vec![
@@ -709,6 +739,43 @@ mod tests {
         assert_eq!(
             layout.hit_test_drop_target(50.0, layout.group_spans[1].y + 10.0, 0.0, true, &model),
             Some(DropTarget::Group(1))
+        );
+    }
+
+    #[test]
+    fn vessel_clear_button_hit_test_and_non_overlap_with_resize_handle() {
+        let model = sample_model();
+        let layout = PerListLayout::compute(
+            &model,
+            &PerListWidthHints::default(),
+            &PerListWidthOverrides::default(),
+            700.0,
+            400.0,
+        );
+
+        let btn = layout
+            .vessel_clear_button_rect()
+            .expect("vessel clear button rect should exist");
+
+        // Positioned inside the vessel header, inset from the right edge, away from the pane split.
+        assert!(btn.y >= layout.vessel_card.y);
+        assert!(btn.y + btn.height <= layout.vessel_header_h);
+        assert!(btn.x > layout.vessel_card.x + 2.0);
+        assert!(btn.x + btn.width <= layout.vessel_card.x + layout.vessel_card.width);
+
+        let bx = btn.x + btn.width / 2.0;
+        let by = btn.y + btn.height / 2.0;
+        assert_eq!(
+            layout.hit_test(bx, by, 0.0, 0.0, true, &model),
+            HitTarget::VesselClearButton
+        );
+        assert_eq!(layout.hit_test_resize_handle(bx, by, 0.0, true), None);
+        assert_eq!(layout.hit_test_scrollbar(bx, by, true), None);
+
+        // Left side of vessel header still resolves to Header.
+        assert_eq!(
+            layout.hit_test(layout.vessel_card.x + 12.0, by, 0.0, 0.0, true, &model),
+            HitTarget::Header
         );
     }
 }

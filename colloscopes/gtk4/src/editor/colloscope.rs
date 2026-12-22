@@ -74,6 +74,7 @@ pub enum ColloscopeInput {
     UpdateDisplayConfig(DisplayConfigUpdateOp),
 
     UpdateGroupList(group_lists_window::GroupListEdit),
+    ClearGroupList(collomatique_state_colloscopes::GroupListId),
 
     UpdateInterrogation(
         collomatique_state_colloscopes::SlotId,
@@ -755,6 +756,9 @@ impl Component for Colloscope {
                 group_lists_window::DialogOutput::UpdateGroupList(edit) => {
                     ColloscopeInput::UpdateGroupList(edit)
                 }
+                group_lists_window::DialogOutput::ClearGroupList(id) => {
+                    ColloscopeInput::ClearGroupList(id)
+                }
                 group_lists_window::DialogOutput::EraseGroupLists => {
                     ColloscopeInput::EraseGroupListsClicked
                 }
@@ -957,6 +961,25 @@ impl Component for Colloscope {
                         .unwrap();
                 }
             },
+            ColloscopeInput::ClearGroupList(group_list_id) => {
+                let Some(group_list) = self.params.group_lists.group_list_map.get(&group_list_id)
+                else {
+                    return;
+                };
+                if group_list.is_prefilled() {
+                    sender
+                        .output(ColloscopeOutput::UpdateGroupLists(
+                            GroupListsUpdateOp::ClearPrefilledGroupList(group_list_id),
+                        ))
+                        .unwrap();
+                } else {
+                    sender
+                        .output(ColloscopeOutput::UpdateOp(
+                            ColloscopeUpdateOp::EraseGroupList(group_list_id),
+                        ))
+                        .unwrap();
+                }
+            }
             ColloscopeInput::UpdateInterrogation(slot_id, week_id, assigned_groups) => {
                 sender
                     .output(ColloscopeOutput::UpdateOp(

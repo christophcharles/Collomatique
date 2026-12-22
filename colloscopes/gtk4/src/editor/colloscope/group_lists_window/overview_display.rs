@@ -29,6 +29,7 @@ pub enum DisplayInput {
     Update(Parameters, Colloscope, DisplayConfig),
     SetFrozen(bool),
     CellClicked(StudentId, GroupListId, gtk::gdk::Rectangle),
+    ClearClicked(GroupListId),
     CanvasScrolled,
     WindowPressedOutsidePopover,
     DismissPopover,
@@ -39,6 +40,7 @@ pub enum DisplayInput {
 #[derive(Debug)]
 pub enum DisplayOutput {
     UpdateGroupList(GroupListEdit),
+    ClearGroupList(GroupListId),
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -166,6 +168,12 @@ impl Component for Display {
             let input_sender = sender.input_sender().clone();
             canvas.set_on_cell_clicked(move |student_id, group_list_id, rect| {
                 input_sender.emit(DisplayInput::CellClicked(student_id, group_list_id, rect));
+            });
+        }
+        {
+            let input_sender = sender.input_sender().clone();
+            canvas.set_on_clear_clicked(move |group_list_id| {
+                input_sender.emit(DisplayInput::ClearClicked(group_list_id));
             });
         }
         {
@@ -308,6 +316,13 @@ impl Component for Display {
                     return;
                 }
                 self.open_popover_for_cell(student_id, group_list_id, pointing_to);
+            }
+            DisplayInput::ClearClicked(group_list_id) => {
+                self.dismissed_target_on_press = None;
+                self.close_open_popover();
+                sender
+                    .output(DisplayOutput::ClearGroupList(group_list_id))
+                    .unwrap();
             }
             DisplayInput::CanvasScrolled => {
                 self.dismissed_target_on_press = None;

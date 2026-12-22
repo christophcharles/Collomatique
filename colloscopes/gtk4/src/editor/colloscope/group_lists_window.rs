@@ -1,6 +1,6 @@
 use gtk::prelude::{
-    AdjustmentExt, BoxExt, ButtonExt, GtkWindowExt, ObjectExt, OrientableExt, ToggleButtonExt,
-    WidgetExt,
+    AdjustmentExt, BoxExt, ButtonExt, GtkWindowExt, IsA, ObjectExt, OrientableExt, SnapshotExt,
+    SymbolicPaintableExt, ToggleButtonExt, WidgetExt,
 };
 use relm4::FactorySender;
 use relm4::prelude::{DynamicIndex, FactoryComponent, FactoryVecDeque};
@@ -55,12 +55,14 @@ pub enum DialogInput {
     ToggleFreezeHeaders(bool),
     SelectTab(ActiveTab),
     UpdateGroupList(GroupListEdit),
+    ClearGroupList(GroupListId),
     EraseGroupListsClicked,
 }
 
 #[derive(Debug)]
 pub enum DialogOutput {
     UpdateGroupList(GroupListEdit),
+    ClearGroupList(GroupListId),
     EraseGroupLists,
     /// The dialog just closed: whoever owns the window underneath should bring
     /// it back to the front, because Windows will not do it on its own.
@@ -391,6 +393,9 @@ impl SimpleComponent for Dialog {
                     overview_display::DisplayOutput::UpdateGroupList(edit) => {
                         DialogInput::UpdateGroupList(edit)
                     }
+                    overview_display::DisplayOutput::ClearGroupList(id) => {
+                        DialogInput::ClearGroupList(id)
+                    }
                 });
 
         let per_list_display =
@@ -399,6 +404,9 @@ impl SimpleComponent for Dialog {
                 .forward(sender.input_sender(), |msg| match msg {
                     per_list_display::DisplayOutput::UpdateGroupList(edit) => {
                         DialogInput::UpdateGroupList(edit)
+                    }
+                    per_list_display::DisplayOutput::ClearGroupList(id) => {
+                        DialogInput::ClearGroupList(id)
                     }
                 });
 
@@ -517,6 +525,10 @@ impl SimpleComponent for Dialog {
             DialogInput::UpdateGroupList(edit) => {
                 sender.output(DialogOutput::UpdateGroupList(edit)).unwrap();
             }
+            DialogInput::ClearGroupList(id) => {
+                self.dismiss_all_popovers();
+                sender.output(DialogOutput::ClearGroupList(id)).unwrap();
+            }
             DialogInput::EraseGroupListsClicked => {
                 self.dismiss_all_popovers();
                 sender.output(DialogOutput::EraseGroupLists).unwrap();
@@ -627,4 +639,115 @@ impl FactoryComponent for ListTabButton {
             }
         }
     }
+}
+
+/// Draw the per-list clear icon button (`edit-delete-symbolic`) inside a GTK4 canvas snapshot.
+/// Always visible; dimmed at low opacity when `enabled == false`, with a subtle destructive
+/// hover pill when `enabled && hovered`.
+#[allow(clippy::too_many_arguments)]
+pub(super) fn draw_clear_icon_button(
+    widget: &impl IsA<gtk::Widget>,
+    snapshot: &gtk::Snapshot,
+    x: f64,
+    y: f64,
+    width: f64,
+    height: f64,
+    header_bg: super::colloscope_display::Rgb,
+    enabled: bool,
+    hovered: bool,
+) {
+    let destructive = if header_bg.is_dark() {
+        super::colloscope_display::Rgb::new(255, 123, 99)
+    } else {
+        super::colloscope_display::Rgb::new(224, 27, 36)
+    };
+
+    if enabled && hovered {
+        let pill_rect = gtk::graphene::Rect::new(x as f32, y as f32, width as f32, height as f32);
+        let radius = (width.min(height) * 0.28).max(4.0) as f32;
+        let rr = gtk::gsk::RoundedRect::from_rect(pill_rect, radius);
+        let bg_alpha = if header_bg.is_dark() { 0.22 } else { 0.14 };
+        snapshot.push_rounded_clip(&rr);
+        snapshot.append_color(&destructive.to_rgba(bg_alpha), &pill_rect);
+        snapshot.pop();
+    }
+
+    let icon_rgba = if !enabled {
+        header_bg.muted_text().to_rgba(0.30)
+    } else if hovered {
+        destructive.to_rgba(1.0)
+    } else {
+        header_bg.muted_text().to_rgba(0.90)
+    };
+
+    let icon_size = 14.0_f64.min(width - 4.0).min(height - 4.0).max(8.0);
+    let icon_x = (x + (width - icon_size) / 2.0).round();
+    let icon_y = (y + (height - icon_size) / 2.0).round();
+
+    let icon_theme = gtk::IconTheme::for_display(&widget.display());
+    let scale = widget.scale_factor().max(1);
+    if icon_theme.has_icon("edit-delete-symbolic") {
+        let paintable = icon_theme.lookup_icon(
+            "edit-delete-symbolic",
+            &[],
+            icon_size.round() as i32,
+            scale,
+            gtk::TextDirection::None,
+            gtk::IconLookupFlags::FORCE_SYMBOLIC,
+        );
+        if paintable.is_symbolic() {
+            snapshot.save();
+            snapshot.translate(&gtk::graphene::Point::new(icon_x as f32, icon_y as f32));
+            paintable.snapshot_symbolic(snapshot, icon_size, icon_size, &[icon_rgba]);
+            snapshot.restore();
+            return;
+        }
+    }
+
+    draw_clear_icon_fallback(snapshot, icon_x, icon_y, icon_size, icon_rgba);
+}
+
+fn draw_clear_icon_fallback(
+    snapshot: &gtk::Snapshot,
+    x: f64,
+    y: f64,
+    size: f64,
+    color: gtk::gdk::RGBA,
+) {
+    let cr = snapshot.append_cairo(&gtk::graphene::Rect::new(
+        x as f32,
+        y as f32,
+        size as f32,
+        size as f32,
+    ));
+    cr.set_source_rgba(
+        color.red() as f64,
+        color.green() as f64,
+        color.blue() as f64,
+        color.alpha() as f64,
+    );
+    cr.set_line_width((size / 10.0).max(1.2));
+    cr.set_line_cap(gtk::cairo::LineCap::Round);
+    cr.set_line_join(gtk::cairo::LineJoin::Round);
+
+    let lid_y = y + size * 0.24;
+    cr.move_to(x + size * 0.16, lid_y);
+    cr.line_to(x + size * 0.84, lid_y);
+    cr.move_to(x + size * 0.38, lid_y);
+    cr.line_to(x + size * 0.38, y + size * 0.12);
+    cr.line_to(x + size * 0.62, y + size * 0.12);
+    cr.line_to(x + size * 0.62, lid_y);
+    let _ = cr.stroke();
+
+    cr.move_to(x + size * 0.25, lid_y);
+    cr.line_to(x + size * 0.30, y + size * 0.86);
+    cr.line_to(x + size * 0.70, y + size * 0.86);
+    cr.line_to(x + size * 0.75, lid_y);
+    let _ = cr.stroke();
+
+    cr.move_to(x + size * 0.43, y + size * 0.40);
+    cr.line_to(x + size * 0.44, y + size * 0.72);
+    cr.move_to(x + size * 0.57, y + size * 0.40);
+    cr.line_to(x + size * 0.56, y + size * 0.72);
+    let _ = cr.stroke();
 }

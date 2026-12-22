@@ -54,6 +54,7 @@ pub(crate) struct PerListModel {
     pub group_list_id: Option<GroupListId>,
     pub list_name: String,
     pub is_prefilled: bool,
+    pub has_assignments: bool,
     pub expected_min: u32,
     pub expected_max: u32,
     pub groups: Vec<GroupBlock>,
@@ -152,11 +153,14 @@ impl PerListModel {
             });
         }
 
+        let has_assignments = groups.iter().any(|g| !g.students.is_empty());
+
         Some(PerListModel {
             palette,
             group_list_id: Some(group_list_id),
             list_name: group_list.params().name.clone(),
             is_prefilled,
+            has_assignments,
             expected_min,
             expected_max,
             groups,
@@ -301,6 +305,7 @@ mod tests {
 
         // Unassigned & excluded
         assert!(!model.is_prefilled);
+        assert!(model.has_assignments);
         assert_eq!(model.unassigned.len(), 1);
         assert_eq!(model.unassigned[0].student_id, st_beta);
         assert_eq!(model.excluded_names, vec!["David Gamma"]);
@@ -347,6 +352,7 @@ mod tests {
         .unwrap();
 
         assert!(model.is_prefilled);
+        assert!(model.has_assignments);
         assert_eq!(model.groups.len(), 2);
         assert_eq!(model.groups[0].students.len(), 1);
         assert_eq!(model.groups[0].students[0].student_id, st_alpha);
@@ -354,5 +360,71 @@ mod tests {
         assert_eq!(model.unassigned.len(), 1);
         assert_eq!(model.unassigned[0].student_id, st_beta);
         assert!(model.excluded_names.is_empty());
+    }
+
+    #[test]
+    fn has_assignments_is_false_when_all_groups_are_empty() {
+        use collomatique_state_colloscopes::group_lists::PrefilledGroup;
+
+        let mut data = Data::new();
+        let _st = add_student(&mut data, "Alpha", "Bob");
+
+        let auto_gl = GroupList::new(
+            GroupListParameters {
+                name: "Auto".into(),
+                group_names: vec![None, None],
+                ..Default::default()
+            },
+            GroupListFilling::Automatic {
+                excluded_students: BTreeSet::new(),
+            },
+        )
+        .unwrap();
+        let auto_id = match apply(&mut data, Op::GroupList(GroupListOp::Add(auto_gl))) {
+            Some(NewId::GroupListId(id)) => id,
+            other => panic!("expected GroupListId, got {other:?}"),
+        };
+
+        let prefilled_gl = GroupList::new(
+            GroupListParameters {
+                name: "Prefilled".into(),
+                group_names: vec![None, None],
+                ..Default::default()
+            },
+            GroupListFilling::Prefilled {
+                groups: vec![
+                    PrefilledGroup {
+                        students: BTreeSet::new(),
+                    },
+                    PrefilledGroup {
+                        students: BTreeSet::new(),
+                    },
+                ],
+            },
+        )
+        .unwrap();
+        let prefilled_id = match apply(&mut data, Op::GroupList(GroupListOp::Add(prefilled_gl))) {
+            Some(NewId::GroupListId(id)) => id,
+            other => panic!("expected GroupListId, got {other:?}"),
+        };
+
+        let inner = data.get_inner_data();
+        let auto_model = PerListModel::from_document(
+            &inner.params,
+            &inner.colloscope,
+            &inner.display_config,
+            auto_id,
+        )
+        .unwrap();
+        let prefilled_model = PerListModel::from_document(
+            &inner.params,
+            &inner.colloscope,
+            &inner.display_config,
+            prefilled_id,
+        )
+        .unwrap();
+
+        assert!(!auto_model.has_assignments);
+        assert!(!prefilled_model.has_assignments);
     }
 }

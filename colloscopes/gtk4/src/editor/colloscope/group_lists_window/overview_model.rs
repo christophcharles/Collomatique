@@ -196,6 +196,7 @@ pub(crate) struct OverviewColumn {
     pub kind_label: &'static str,
     pub status_label: String,
     pub unassigned_count: usize,
+    pub has_assignments: bool,
     pub group_count: usize,
     /// All cell display labels used in this column (used to size the column width).
     pub group_short_labels: Vec<String>,
@@ -370,6 +371,7 @@ impl OverviewModel {
                 },
                 status_label,
                 unassigned_count,
+                has_assignments: assigned_count > 0,
                 group_count: group_names.len(),
                 group_short_labels,
             });
@@ -587,14 +589,17 @@ mod tests {
         assert_eq!(model.columns[0].kind_label, "Automatique");
         assert_eq!(model.columns[0].unassigned_count, 2);
         assert_eq!(model.columns[0].status_label, "2 sans groupe");
+        assert!(model.columns[0].has_assignments);
         assert_eq!(model.columns[1].name, "Physique");
         assert!(!model.columns[1].is_prefilled);
         assert_eq!(model.columns[1].unassigned_count, 0);
         assert_eq!(model.columns[1].status_label, "Complet");
+        assert!(model.columns[1].has_assignments);
         assert_eq!(model.columns[2].name, "AA Prefilled");
         assert!(model.columns[2].is_prefilled);
         assert_eq!(model.columns[2].kind_label, "Préremplie");
         assert_eq!(model.columns[2].status_label, "1 élève");
+        assert!(model.columns[2].has_assignments);
 
         // Rows sorted by (surname, firstname): Alpha, Beta, Zola.
         assert_eq!(model.rows.len(), 3);
@@ -666,5 +671,52 @@ mod tests {
             }
             other => panic!("expected Prefilled edit, got {other:?}"),
         }
+    }
+
+    #[test]
+    fn has_assignments_is_false_for_empty_auto_and_prefilled_lists() {
+        let mut data = Data::new();
+        let _st = add_student(&mut data, "Alpha", "Bob");
+
+        let empty_auto = GroupList::new(
+            GroupListParameters {
+                name: "Auto Vide".into(),
+                group_names: vec![None, None],
+                ..Default::default()
+            },
+            GroupListFilling::Automatic {
+                excluded_students: BTreeSet::new(),
+            },
+        )
+        .unwrap();
+        apply(&mut data, Op::GroupList(GroupListOp::Add(empty_auto)));
+
+        let empty_prefilled = GroupList::new(
+            GroupListParameters {
+                name: "Prefilled Vide".into(),
+                group_names: vec![None, None],
+                ..Default::default()
+            },
+            GroupListFilling::Prefilled {
+                groups: vec![
+                    PrefilledGroup {
+                        students: BTreeSet::new(),
+                    },
+                    PrefilledGroup {
+                        students: BTreeSet::new(),
+                    },
+                ],
+            },
+        )
+        .unwrap();
+        apply(&mut data, Op::GroupList(GroupListOp::Add(empty_prefilled)));
+
+        let inner = data.get_inner_data();
+        let model =
+            OverviewModel::from_document(&inner.params, &inner.colloscope, &inner.display_config);
+
+        assert_eq!(model.columns.len(), 2);
+        assert!(!model.columns[0].has_assignments);
+        assert!(!model.columns[1].has_assignments);
     }
 }

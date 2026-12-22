@@ -47,6 +47,7 @@ pub enum DisplayInput {
     StudentClicked(StudentId, gtk::gdk::Rectangle),
     GroupClicked(u32, gtk::gdk::Rectangle),
     StudentDropped(StudentId, DropTarget),
+    ClearClicked,
     CanvasScrolled,
     WindowPressedOutsidePopover,
     DismissPopover,
@@ -58,6 +59,7 @@ pub enum DisplayInput {
 #[derive(Debug)]
 pub enum DisplayOutput {
     UpdateGroupList(GroupListEdit),
+    ClearGroupList(GroupListId),
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -175,6 +177,12 @@ impl Component for Display {
             let input_sender = sender.input_sender().clone();
             canvas.set_on_student_dropped(move |student_id, target| {
                 input_sender.emit(DisplayInput::StudentDropped(student_id, target));
+            });
+        }
+        {
+            let input_sender = sender.input_sender().clone();
+            canvas.set_on_clear_clicked(move || {
+                input_sender.emit(DisplayInput::ClearClicked);
             });
         }
         {
@@ -356,6 +364,15 @@ impl Component for Display {
                     DropTarget::Unassigned => None,
                 };
                 self.apply_student_assignment(group_list_id, student_id, chosen, &sender);
+            }
+            DisplayInput::ClearClicked => {
+                self.dismissed_target_on_press = None;
+                self.close_open_popover();
+                if let Some(group_list_id) = self.group_list_id {
+                    sender
+                        .output(DisplayOutput::ClearGroupList(group_list_id))
+                        .unwrap();
+                }
             }
             DisplayInput::CanvasScrolled => {
                 self.dismissed_target_on_press = None;
