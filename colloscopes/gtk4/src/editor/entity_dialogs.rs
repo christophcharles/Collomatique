@@ -33,7 +33,6 @@ use crate::editor::teachers::dialog as teacher_dialog;
 use crate::editor::week_patterns::WeekPatternContext;
 
 #[derive(Debug, Clone)]
-#[allow(dead_code)]
 pub enum DirectEditRequest {
     AddPeriod,
     EditPeriodDuration(PeriodId),

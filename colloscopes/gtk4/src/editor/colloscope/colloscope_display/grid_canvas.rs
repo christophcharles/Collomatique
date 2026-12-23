@@ -11,7 +11,7 @@ use gtk::prelude::{
 use gtk::subclass::prelude::*;
 use relm4::gtk;
 
-use collomatique_state_colloscopes::{PeriodId, SlotId, TextOrientation, WeekId};
+use collomatique_state_colloscopes::{PeriodId, SlotId, SubjectId, TextOrientation, WeekId};
 
 use super::grid_layout::{
     CELL_H_PADDING, ColumnWidthHints, ColumnWidthOverrides, CornerColKind, FixedColKind,
@@ -19,7 +19,7 @@ use super::grid_layout::{
     USER_MAX_WEEK_COL_W, USER_MIN_FIXED_COL_W, USER_MIN_WEEK_COL_W, WEEK_CELL_H_PADDING,
     WEEK_CELL_V_PADDING,
 };
-use super::grid_model::{CellState, GridModel, Rgb};
+use super::grid_model::{CellState, GridModel, GridRow, Rgb};
 
 const WHEEL_SCROLL_STEP_PX: f64 = 48.0;
 const FREEZE_SHADOW_SIZE: f64 = 6.0;
@@ -31,7 +31,9 @@ pub(super) enum OpenPopoverTarget {
     PeriodHeader(PeriodId),
     TeacherCell(SlotId),
     SlotCell(SlotId),
+    SubjectBlock(SubjectId),
     TeachersCorner,
+    SubjectsCorner,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -41,7 +43,9 @@ enum OpenCoords {
     PeriodHeader { period_idx: usize },
     TeacherCell { row: usize },
     SlotCell { row: usize },
+    SubjectBlock { block_idx: usize },
     TeachersCorner,
+    SubjectsCorner,
 }
 
 type CellClickCallback = Box<dyn Fn(SlotId, WeekId, gdk::Rectangle)>;
@@ -49,7 +53,10 @@ type WeekHeaderClickCallback = Box<dyn Fn(WeekId, gdk::Rectangle)>;
 type PeriodHeaderClickCallback = Box<dyn Fn(PeriodId, gdk::Rectangle)>;
 type TeacherCellClickCallback = Box<dyn Fn(SlotId, gdk::Rectangle)>;
 type SlotCellClickCallback = Box<dyn Fn(SlotId, gdk::Rectangle)>;
+type SubjectBlockClickCallback = Box<dyn Fn(SubjectId, gdk::Rectangle)>;
+type EmptySubjectRowClickCallback = Box<dyn Fn(SubjectId, gdk::Rectangle)>;
 type TeachersCornerClickCallback = Box<dyn Fn(gdk::Rectangle)>;
+type SubjectsCornerClickCallback = Box<dyn Fn(gdk::Rectangle)>;
 type ScrolledCallback = Box<dyn Fn()>;
 
 mod imp {
@@ -78,7 +85,10 @@ mod imp {
         pub(super) on_period_header_clicked: RefCell<Option<PeriodHeaderClickCallback>>,
         pub(super) on_teacher_cell_clicked: RefCell<Option<TeacherCellClickCallback>>,
         pub(super) on_slot_cell_clicked: RefCell<Option<SlotCellClickCallback>>,
+        pub(super) on_subject_block_clicked: RefCell<Option<SubjectBlockClickCallback>>,
+        pub(super) on_empty_subject_row_clicked: RefCell<Option<EmptySubjectRowClickCallback>>,
         pub(super) on_teachers_corner_clicked: RefCell<Option<TeachersCornerClickCallback>>,
+        pub(super) on_subjects_corner_clicked: RefCell<Option<SubjectsCornerClickCallback>>,
         pub(super) on_scrolled: RefCell<Option<ScrolledCallback>>,
     }
 
@@ -107,7 +117,10 @@ mod imp {
                 on_period_header_clicked: RefCell::new(None),
                 on_teacher_cell_clicked: RefCell::new(None),
                 on_slot_cell_clicked: RefCell::new(None),
+                on_subject_block_clicked: RefCell::new(None),
+                on_empty_subject_row_clicked: RefCell::new(None),
                 on_teachers_corner_clicked: RefCell::new(None),
+                on_subjects_corner_clicked: RefCell::new(None),
                 on_scrolled: RefCell::new(None),
             }
         }
@@ -354,11 +367,32 @@ impl ColloscopeGridCanvas {
         *self.imp().on_slot_cell_clicked.borrow_mut() = Some(Box::new(f));
     }
 
+    pub fn set_on_subject_block_clicked<F>(&self, f: F)
+    where
+        F: Fn(SubjectId, gdk::Rectangle) + 'static,
+    {
+        *self.imp().on_subject_block_clicked.borrow_mut() = Some(Box::new(f));
+    }
+
+    pub fn set_on_empty_subject_row_clicked<F>(&self, f: F)
+    where
+        F: Fn(SubjectId, gdk::Rectangle) + 'static,
+    {
+        *self.imp().on_empty_subject_row_clicked.borrow_mut() = Some(Box::new(f));
+    }
+
     pub fn set_on_teachers_corner_clicked<F>(&self, f: F)
     where
         F: Fn(gdk::Rectangle) + 'static,
     {
         *self.imp().on_teachers_corner_clicked.borrow_mut() = Some(Box::new(f));
+    }
+
+    pub fn set_on_subjects_corner_clicked<F>(&self, f: F)
+    where
+        F: Fn(gdk::Rectangle) + 'static,
+    {
+        *self.imp().on_subjects_corner_clicked.borrow_mut() = Some(Box::new(f));
     }
 
     pub fn set_on_scrolled<F>(&self, f: F)
@@ -439,8 +473,14 @@ impl ColloscopeGridCanvas {
                 OpenPopoverTarget::SlotCell(slot_id) => model
                     .find_slot_row(slot_id)
                     .map(|row| OpenCoords::SlotCell { row }),
+                OpenPopoverTarget::SubjectBlock(subject_id) => model
+                    .find_subject_block_idx(subject_id)
+                    .map(|block_idx| OpenCoords::SubjectBlock { block_idx }),
                 OpenPopoverTarget::TeachersCorner => {
                     (model.total_teacher_count > 0).then_some(OpenCoords::TeachersCorner)
+                }
+                OpenPopoverTarget::SubjectsCorner => {
+                    (model.total_subject_count > 0).then_some(OpenCoords::SubjectsCorner)
                 }
             }
         });
@@ -519,6 +559,9 @@ impl ColloscopeGridCanvas {
         };
 
         let mut max_subject = measure("Matière", &bold_font);
+        if let Some(sub) = model.no_interrogation_subjects_label() {
+            max_subject = max_subject.max(measure(&sub, &small_font));
+        }
         for block in &model.subject_blocks {
             max_subject = max_subject.max(measure(&block.subject_name, &bold_font));
         }
@@ -537,25 +580,32 @@ impl ColloscopeGridCanvas {
         let mut row_vertical_text_w = Vec::with_capacity(model.rows.len());
 
         for row in &model.rows {
-            max_teacher = max_teacher.max(measure(&row.teacher_name, &base_font));
-            max_time = max_time.max(measure(&row.slot_time, &base_font));
+            match row {
+                GridRow::Slot(slot_row) => {
+                    max_teacher = max_teacher.max(measure(&slot_row.teacher_name, &base_font));
+                    max_time = max_time.max(measure(&slot_row.slot_time, &base_font));
 
-            let mut max_row_vert = 0.0_f64;
-            for cell in &row.cells {
-                let text = cell.text();
-                if !text.is_empty() {
-                    let w = measure(text, &base_font);
-                    match row.orientation {
-                        TextOrientation::Horizontal => {
-                            max_week_cell = max_week_cell.max(w);
-                        }
-                        TextOrientation::Vertical => {
-                            max_row_vert = max_row_vert.max(w);
+                    let mut max_row_vert = 0.0_f64;
+                    for cell in &slot_row.cells {
+                        let text = cell.text();
+                        if !text.is_empty() {
+                            let w = measure(text, &base_font);
+                            match slot_row.orientation {
+                                TextOrientation::Horizontal => {
+                                    max_week_cell = max_week_cell.max(w);
+                                }
+                                TextOrientation::Vertical => {
+                                    max_row_vert = max_row_vert.max(w);
+                                }
+                            }
                         }
                     }
+                    row_vertical_text_w.push(max_row_vert);
+                }
+                GridRow::EmptySubjectPlaceholder(_) => {
+                    row_vertical_text_w.push(0.0);
                 }
             }
-            row_vertical_text_w.push(max_row_vert);
         }
 
         ColumnWidthHints {
@@ -614,13 +664,31 @@ impl ColloscopeGridCanvas {
                     .borrow()
                     .rows
                     .get(row)
+                    .and_then(|r| r.as_slot())
                     .and_then(|r| r.cells.get(col))
                     .is_some_and(|c| c.is_clickable()),
                 HitTarget::WeekHeader { col } => col < imp.model.borrow().weeks.len(),
                 HitTarget::PeriodHeader { period_idx } => {
                     period_idx < imp.model.borrow().periods.len()
                 }
-                HitTarget::RowHeader { row, .. } => row < imp.model.borrow().rows.len(),
+                HitTarget::RowHeader { row, .. } => imp
+                    .model
+                    .borrow()
+                    .rows
+                    .get(row)
+                    .is_some_and(|r| !r.is_placeholder()),
+                HitTarget::SubjectBlockHeader { block_idx } => {
+                    block_idx < imp.model.borrow().subject_blocks.len()
+                }
+                HitTarget::EmptySubjectRow { row } => imp
+                    .model
+                    .borrow()
+                    .rows
+                    .get(row)
+                    .is_some_and(|r| r.is_placeholder()),
+                HitTarget::CornerHeader {
+                    col: CornerColKind::Subject,
+                } => imp.model.borrow().total_subject_count > 0,
                 HitTarget::CornerHeader {
                     col: CornerColKind::Teacher,
                 } => imp.model.borrow().total_teacher_count > 0,
@@ -808,6 +876,7 @@ impl ColloscopeGridCanvas {
                     model
                         .rows
                         .get(row)
+                        .and_then(|r| r.as_slot())
                         .and_then(|r| r.cells.get(col))
                         .and_then(|c| c.is_clickable().then_some((c.slot_id, c.week_id)))
                 };
@@ -862,7 +931,14 @@ impl ColloscopeGridCanvas {
                 }
             }
             HitTarget::RowHeader { row, col } => {
-                let Some(slot_id) = imp.model.borrow().rows.get(row).map(|r| r.slot_id) else {
+                let Some(slot_id) = imp
+                    .model
+                    .borrow()
+                    .rows
+                    .get(row)
+                    .and_then(|r| r.as_slot())
+                    .map(|r| r.slot_id)
+                else {
                     return;
                 };
                 let Some(rect) = imp
@@ -885,6 +961,87 @@ impl ColloscopeGridCanvas {
                     }
                 }
             }
+            HitTarget::SubjectBlockHeader { block_idx } => {
+                let Some(subject_id) = imp
+                    .model
+                    .borrow()
+                    .subject_blocks
+                    .get(block_idx)
+                    .map(|b| b.subject_id)
+                else {
+                    return;
+                };
+                let Some(rect) = imp
+                    .layout
+                    .borrow()
+                    .subject_block_viewport_rect(block_idx, sx, sy, vw, vh, frozen)
+                else {
+                    return;
+                };
+                if let Some(cb) = imp.on_subject_block_clicked.borrow().as_ref() {
+                    cb(subject_id, rect_to_gdk(rect));
+                }
+            }
+            HitTarget::EmptySubjectRow { row } => {
+                let Some((subject_id, block_idx)) = imp
+                    .model
+                    .borrow()
+                    .rows
+                    .get(row)
+                    .and_then(|r| r.as_placeholder())
+                    .map(|p| (p.subject_id, p.subject_block_index))
+                else {
+                    return;
+                };
+                let rect = {
+                    let layout = imp.layout.borrow();
+                    layout
+                        .subject_block_viewport_rect(block_idx, sx, sy, vw, vh, frozen)
+                        .or_else(|| {
+                            let ry = *layout.row_y.get(row)?;
+                            let rh = layout.row_height(row);
+                            let min_y = if layout.effective_freeze_top(vh, frozen) {
+                                layout.frozen_top_h
+                            } else {
+                                0.0
+                            };
+                            let top = (ry - sy).max(min_y);
+                            let bottom = (ry + rh - sy).min(vh);
+                            (bottom > top).then_some(Rect {
+                                x: x.clamp(0.0, (vw - 1.0).max(0.0)),
+                                y: top,
+                                width: 1.0,
+                                height: bottom - top,
+                            })
+                        })
+                };
+                let Some(rect) = rect else {
+                    return;
+                };
+                if let Some(cb) = imp.on_empty_subject_row_clicked.borrow().as_ref() {
+                    cb(subject_id, rect_to_gdk(rect));
+                }
+            }
+            HitTarget::CornerHeader {
+                col: CornerColKind::Subject,
+            } => {
+                if imp.model.borrow().total_subject_count == 0 {
+                    return;
+                }
+                let Some(rect) = imp.layout.borrow().corner_header_viewport_rect(
+                    CornerColKind::Subject,
+                    sx,
+                    sy,
+                    vw,
+                    vh,
+                    frozen,
+                ) else {
+                    return;
+                };
+                if let Some(cb) = imp.on_subjects_corner_clicked.borrow().as_ref() {
+                    cb(rect_to_gdk(rect));
+                }
+            }
             HitTarget::CornerHeader {
                 col: CornerColKind::Teacher,
             } => {
@@ -905,9 +1062,7 @@ impl ColloscopeGridCanvas {
                     cb(rect_to_gdk(rect));
                 }
             }
-            HitTarget::SubjectBlockHeader { .. }
-            | HitTarget::CornerHeader { .. }
-            | HitTarget::None => {}
+            HitTarget::CornerHeader { .. } | HitTarget::None => {}
         }
     }
 
@@ -985,30 +1140,44 @@ impl ColloscopeGridCanvas {
 
         let target = imp.layout.borrow().hit_test(x, y, sx, sy, vw, vh, frozen);
         let model = imp.model.borrow();
-        let text: Option<String> = match target {
-            HitTarget::Cell { row, col } => model
-                .rows
-                .get(row)
-                .and_then(|r| r.cells.get(col))
-                .zip(model.weeks.get(col))
-                .map(|(cell, week)| cell.tooltip(week)),
-            HitTarget::WeekHeader { col } => model.weeks.get(col).map(|w| w.header_tooltip()),
-            HitTarget::PeriodHeader { period_idx } => {
-                model.periods.get(period_idx).map(|p| p.header_tooltip())
-            }
-            HitTarget::RowHeader { row, col } => model.rows.get(row).map(|r| match col {
-                FixedColKind::Teacher => r.teacher_tooltip(),
-                FixedColKind::Time => r.slot_tooltip(),
-            }),
-            HitTarget::SubjectBlockHeader { block_idx } => model
-                .subject_blocks
-                .get(block_idx)
-                .map(|b| b.subject_name.clone()),
-            HitTarget::CornerHeader {
-                col: CornerColKind::Teacher,
-            } => model.teacher_corner_tooltip(),
-            HitTarget::CornerHeader { .. } | HitTarget::None => None,
-        };
+        let text: Option<String> =
+            match target {
+                HitTarget::Cell { row, col } => model
+                    .rows
+                    .get(row)
+                    .and_then(|r| r.as_slot())
+                    .and_then(|r| r.cells.get(col))
+                    .zip(model.weeks.get(col))
+                    .map(|(cell, week)| cell.tooltip(week)),
+                HitTarget::WeekHeader { col } => model.weeks.get(col).map(|w| w.header_tooltip()),
+                HitTarget::PeriodHeader { period_idx } => {
+                    model.periods.get(period_idx).map(|p| p.header_tooltip())
+                }
+                HitTarget::RowHeader { row, col } => model
+                    .rows
+                    .get(row)
+                    .and_then(|r| r.as_slot())
+                    .map(|r| match col {
+                        FixedColKind::Teacher => r.teacher_tooltip(),
+                        FixedColKind::Time => r.slot_tooltip(),
+                    }),
+                HitTarget::SubjectBlockHeader { block_idx } => model
+                    .subject_blocks
+                    .get(block_idx)
+                    .map(|b| b.header_tooltip()),
+                HitTarget::EmptySubjectRow { row } => model
+                    .rows
+                    .get(row)
+                    .and_then(|r| r.as_placeholder())
+                    .map(|p| p.tooltip()),
+                HitTarget::CornerHeader {
+                    col: CornerColKind::Subject,
+                } => model.subject_corner_tooltip(),
+                HitTarget::CornerHeader {
+                    col: CornerColKind::Teacher,
+                } => model.teacher_corner_tooltip(),
+                HitTarget::CornerHeader { .. } | HitTarget::None => None,
+            };
 
         if let Some(t) = text {
             tooltip.set_text(Some(&t));
@@ -1068,7 +1237,9 @@ impl ColloscopeGridCanvas {
         };
 
         let hovered_row = match hovered {
-            HitTarget::Cell { row, .. } | HitTarget::RowHeader { row, .. } => Some(row),
+            HitTarget::Cell { row, .. }
+            | HitTarget::RowHeader { row, .. }
+            | HitTarget::EmptySubjectRow { row } => Some(row),
             _ => None,
         };
         let hovered_col = match hovered {
@@ -1100,7 +1271,17 @@ impl ColloscopeGridCanvas {
         snapshot.save();
         snapshot.translate(&graphene::Point::new(-scroll_x as f32, -scroll_y as f32));
         self.draw_body(
-            snapshot, &model, &layout, &fonts, &vis_rows, &vis_cols, hovered, open_cell, active_row,
+            snapshot,
+            &model,
+            &layout,
+            &fonts,
+            &vis_rows,
+            &vis_cols,
+            hovered,
+            open_cell,
+            active_row,
+            scroll_x,
+            freeze_left,
         );
         // When not frozen, left columns and top headers scroll with the body
         if !freeze_left {
@@ -1347,6 +1528,8 @@ impl ColloscopeGridCanvas {
         hovered: HitTarget,
         open_cell: Option<(usize, usize)>,
         active_row: Option<usize>,
+        scroll_x: f64,
+        freeze_left: bool,
     ) {
         if vis_rows.is_empty() || vis_cols.is_empty() {
             return;
@@ -1387,93 +1570,127 @@ impl ColloscopeGridCanvas {
             }
         }
 
-        // Cells
+        // Cells & empty-subject placeholder rows
         for row_idx in vis_rows.clone() {
-            let row = &model.rows[row_idx];
             let ry = layout.row_y[row_idx];
             let ch = layout.row_height(row_idx);
-            let is_active_row = active_row == Some(row_idx);
 
-            for col_idx in vis_cols.clone() {
-                let cell = &row.cells[col_idx];
-                let cx = layout.week_col_x[col_idx];
-                let cw = layout.week_col_w;
-                let rect = graphene::Rect::new(cx as f32, ry as f32, cw as f32, ch as f32);
+            match &model.rows[row_idx] {
+                GridRow::EmptySubjectPlaceholder(placeholder) => {
+                    let body_left = layout.frozen_left_w;
+                    let body_w = (layout.total_width - body_left).max(0.0);
+                    let row_rect =
+                        graphene::Rect::new(body_left as f32, ry as f32, body_w as f32, ch as f32);
+                    snapshot.append_color(&placeholder.row_bg.to_rgba(1.0), &row_rect);
 
-                let bg = cell.effective_bg();
-                snapshot.append_color(&bg.to_rgba(1.0), &rect);
+                    if hovered == (HitTarget::EmptySubjectRow { row: row_idx }) {
+                        snapshot.append_color(&pal.accent.to_rgba(0.09), &row_rect);
+                    }
 
-                // Pattern-unavailable diagonal hatching
-                if matches!(cell.state, CellState::PatternUnavailable) {
-                    draw_diagonal_hatching(snapshot, cx, ry, cw, ch, bg);
-                }
-
-                // Subtle whole-row highlight on hover / open popover
-                if is_active_row && !matches!(cell.state, CellState::NoInterrogationWeek) {
-                    snapshot.append_color(&pal.accent.to_rgba(0.09), &rect);
-                }
-
-                let is_hovered_cell = hovered
-                    == HitTarget::Cell {
-                        row: row_idx,
-                        col: col_idx,
+                    let vis_left = if freeze_left {
+                        (layout.frozen_left_w + scroll_x).max(layout.frozen_left_w)
+                    } else {
+                        layout.frozen_left_w
                     };
-                let is_open_cell = open_cell == Some((row_idx, col_idx));
-
-                if is_hovered_cell && cell.is_clickable() {
-                    snapshot.append_color(&pal.accent.to_rgba(0.14), &rect);
-                } else if is_open_cell {
-                    snapshot.append_color(&pal.accent.to_rgba(0.12), &rect);
+                    let text_x = vis_left + CELL_H_PADDING;
+                    let text_w = (layout.total_width - text_x - CELL_H_PADDING).max(1.0);
+                    self.draw_text(
+                        snapshot,
+                        placeholder.body_hint(),
+                        &fonts.italic_small,
+                        placeholder.row_bg.muted_text(),
+                        text_x,
+                        ry,
+                        text_w,
+                        ch,
+                        pango::Alignment::Left,
+                    );
                 }
+                GridRow::Slot(row) => {
+                    let is_active_row = active_row == Some(row_idx);
 
-                // Cell text
-                let text = cell.text();
-                if !text.is_empty() {
-                    let fg = match cell.state {
-                        CellState::NoGroupList { .. } => bg.muted_text(),
-                        _ => bg.contrasting_text(),
-                    };
-                    match row.orientation {
-                        TextOrientation::Horizontal => {
-                            self.draw_text(
-                                snapshot,
-                                text,
-                                &fonts.regular,
-                                fg,
-                                cx + WEEK_CELL_H_PADDING,
-                                ry,
-                                (cw - WEEK_CELL_H_PADDING * 2.0).max(1.0),
-                                ch,
-                                pango::Alignment::Center,
-                            );
+                    for col_idx in vis_cols.clone() {
+                        let cell = &row.cells[col_idx];
+                        let cx = layout.week_col_x[col_idx];
+                        let cw = layout.week_col_w;
+                        let rect = graphene::Rect::new(cx as f32, ry as f32, cw as f32, ch as f32);
+
+                        let bg = cell.effective_bg();
+                        snapshot.append_color(&bg.to_rgba(1.0), &rect);
+
+                        // Pattern-unavailable diagonal hatching
+                        if matches!(cell.state, CellState::PatternUnavailable) {
+                            draw_diagonal_hatching(snapshot, cx, ry, cw, ch, bg);
                         }
-                        TextOrientation::Vertical => {
-                            self.draw_vertical_text(
-                                snapshot,
-                                text,
-                                &fonts.regular,
-                                fg,
-                                cx,
-                                ry,
-                                cw,
-                                ch,
-                            );
+
+                        // Subtle whole-row highlight on hover / open popover
+                        if is_active_row && !matches!(cell.state, CellState::NoInterrogationWeek) {
+                            snapshot.append_color(&pal.accent.to_rgba(0.09), &rect);
+                        }
+
+                        let is_hovered_cell = hovered
+                            == HitTarget::Cell {
+                                row: row_idx,
+                                col: col_idx,
+                            };
+                        let is_open_cell = open_cell == Some((row_idx, col_idx));
+
+                        if is_hovered_cell && cell.is_clickable() {
+                            snapshot.append_color(&pal.accent.to_rgba(0.14), &rect);
+                        } else if is_open_cell {
+                            snapshot.append_color(&pal.accent.to_rgba(0.12), &rect);
+                        }
+
+                        // Cell text
+                        let text = cell.text();
+                        if !text.is_empty() {
+                            let fg = match cell.state {
+                                CellState::NoGroupList { .. } => bg.muted_text(),
+                                _ => bg.contrasting_text(),
+                            };
+                            match row.orientation {
+                                TextOrientation::Horizontal => {
+                                    self.draw_text(
+                                        snapshot,
+                                        text,
+                                        &fonts.regular,
+                                        fg,
+                                        cx + WEEK_CELL_H_PADDING,
+                                        ry,
+                                        (cw - WEEK_CELL_H_PADDING * 2.0).max(1.0),
+                                        ch,
+                                        pango::Alignment::Center,
+                                    );
+                                }
+                                TextOrientation::Vertical => {
+                                    self.draw_vertical_text(
+                                        snapshot,
+                                        text,
+                                        &fonts.regular,
+                                        fg,
+                                        cx,
+                                        ry,
+                                        cw,
+                                        ch,
+                                    );
+                                }
+                            }
+                        }
+
+                        // Corner marker for incompatibility violations / future diagnostics
+                        if let Some(hl) = &cell.highlight
+                            && let Some(marker) = hl.corner_marker
+                        {
+                            draw_corner_triangle(snapshot, cx, ry, cw, marker);
+                        }
+
+                        // Focused / hovered cell ring
+                        if is_open_cell {
+                            draw_cell_outline(snapshot, cx, ry, cw, ch, pal.accent, 2.0);
+                        } else if is_hovered_cell && cell.is_clickable() {
+                            draw_cell_outline(snapshot, cx, ry, cw, ch, pal.accent, 1.5);
                         }
                     }
-                }
-
-                // Corner marker for incompatibility violations / future diagnostics
-                if let Some(hl) = &cell.highlight
-                    && let Some(marker) = hl.corner_marker
-                {
-                    draw_corner_triangle(snapshot, cx, ry, cw, marker);
-                }
-
-                // Focused / hovered cell ring
-                if is_open_cell {
-                    draw_cell_outline(snapshot, cx, ry, cw, ch, pal.accent, 2.0);
-                } else if is_hovered_cell && cell.is_clickable() {
-                    draw_cell_outline(snapshot, cx, ry, cw, ch, pal.accent, 1.5);
                 }
             }
         }
@@ -1487,54 +1704,72 @@ impl ColloscopeGridCanvas {
         ));
         cr.set_line_width(1.0);
 
+        let placeholder_left_x =
+            if vis_cols.start > 0 && model.weeks[vis_cols.start].is_period_start {
+                (first_x - PERIOD_SEP_WIDTH).max(layout.frozen_left_w)
+            } else {
+                first_x
+            };
+
         // Horizontal row borders
         for row_idx in vis_rows.clone() {
             let row = &model.rows[row_idx];
             let ry = layout.row_y[row_idx];
             let rh = layout.row_height(row_idx);
+            let line_start_x = if row.is_placeholder() {
+                placeholder_left_x
+            } else {
+                first_x
+            };
 
-            if row.is_subject_first {
+            if row.is_subject_first() {
                 let (r, g, b) = pal.border_strong.to_cairo();
                 cr.set_source_rgb(r, g, b);
-                cr.move_to(first_x, ry + 0.5);
+                cr.move_to(line_start_x, ry + 0.5);
                 cr.line_to(last_x, ry + 0.5);
                 let _ = cr.stroke();
             }
 
-            let bot_color = if row.is_subject_last {
+            let bot_color = if row.is_subject_last() {
                 pal.border_strong
             } else {
                 pal.border_light
             };
             let (r, g, b) = bot_color.to_cairo();
             cr.set_source_rgb(r, g, b);
-            cr.move_to(first_x, ry + rh - 0.5);
+            cr.move_to(line_start_x, ry + rh - 0.5);
             cr.line_to(last_x, ry + rh - 0.5);
             let _ = cr.stroke();
         }
 
-        // Vertical week borders & double period separators
+        // Vertical week borders & double period separators (skip placeholder rows for inner dividers)
+        let non_placeholder_spans =
+            non_placeholder_y_spans(model, layout, vis_rows, top_y, bottom_y);
+
         for col_idx in vis_cols.clone() {
             let week = &model.weeks[col_idx];
             let cx = layout.week_col_x[col_idx];
 
             if week.is_period_start {
                 if col_idx > 0 {
-                    // Double vertical separator between periods
+                    // Double vertical separator between periods (skipped on placeholder rows)
                     let sep_left = cx - PERIOD_SEP_WIDTH;
-                    let (bg_r, bg_g, bg_b) = pal.background.to_cairo();
-                    cr.set_source_rgb(bg_r, bg_g, bg_b);
-                    cr.rectangle(sep_left, top_y, PERIOD_SEP_WIDTH, bottom_y - top_y);
-                    let _ = cr.fill();
+                    for &(seg_top, seg_bot) in &non_placeholder_spans {
+                        let (bg_r, bg_g, bg_b) = pal.background.to_cairo();
+                        cr.set_source_rgb(bg_r, bg_g, bg_b);
+                        cr.rectangle(sep_left, seg_top, PERIOD_SEP_WIDTH, seg_bot - seg_top);
+                        let _ = cr.fill();
 
-                    let (r, g, b) = pal.border_period.to_cairo();
-                    cr.set_source_rgb(r, g, b);
-                    cr.move_to(sep_left + 0.5, top_y);
-                    cr.line_to(sep_left + 0.5, bottom_y);
-                    cr.move_to(cx - 0.5, top_y);
-                    cr.line_to(cx - 0.5, bottom_y);
-                    let _ = cr.stroke();
+                        let (r, g, b) = pal.border_period.to_cairo();
+                        cr.set_source_rgb(r, g, b);
+                        cr.move_to(sep_left + 0.5, seg_top);
+                        cr.line_to(sep_left + 0.5, seg_bot);
+                        cr.move_to(cx - 0.5, seg_top);
+                        cr.line_to(cx - 0.5, seg_bot);
+                        let _ = cr.stroke();
+                    }
                 } else {
+                    // Outer left border stays full height
                     let (r, g, b) = pal.border_strong.to_cairo();
                     cr.set_source_rgb(r, g, b);
                     cr.move_to(cx + 0.5, top_y);
@@ -1544,12 +1779,15 @@ impl ColloscopeGridCanvas {
             } else {
                 let (r, g, b) = pal.border_light.to_cairo();
                 cr.set_source_rgb(r, g, b);
-                cr.move_to(cx + 0.5, top_y);
-                cr.line_to(cx + 0.5, bottom_y);
+                for &(seg_top, seg_bot) in &non_placeholder_spans {
+                    cr.move_to(cx + 0.5, seg_top);
+                    cr.line_to(cx + 0.5, seg_bot);
+                }
                 let _ = cr.stroke();
             }
 
             if col_idx + 1 == model.weeks.len() {
+                // Outer right border stays full height
                 let (r, g, b) = pal.border_strong.to_cairo();
                 cr.set_source_rgb(r, g, b);
                 cr.move_to(cx + layout.week_col_w - 0.5, top_y);
@@ -1596,7 +1834,7 @@ impl ColloscopeGridCanvas {
         }
 
         // Subject blocks (vertically merged!)
-        let active_subject_block = active_row.map(|r| model.rows[r].subject_block_index);
+        let active_subject_block = active_row.map(|r| model.rows[r].subject_block_index());
         let visible_body_top = scroll_y + eff_top;
         let visible_body_bottom = scroll_y + vh;
 
@@ -1606,21 +1844,18 @@ impl ColloscopeGridCanvas {
                 continue;
             }
             let bg = pal.background;
-            snapshot.append_color(
-                &bg.to_rgba(1.0),
-                &graphene::Rect::new(sx as f32, by as f32, layout.subject_col_w as f32, bh as f32),
-            );
+            let block_rect =
+                graphene::Rect::new(sx as f32, by as f32, layout.subject_col_w as f32, bh as f32);
+            snapshot.append_color(&bg.to_rgba(1.0), &block_rect);
 
-            if active_subject_block == Some(b_idx) {
-                snapshot.append_color(
-                    &pal.accent.to_rgba(0.07),
-                    &graphene::Rect::new(
-                        sx as f32,
-                        by as f32,
-                        layout.subject_col_w as f32,
-                        bh as f32,
-                    ),
-                );
+            let is_hovered_block = hovered == HitTarget::SubjectBlockHeader { block_idx: b_idx };
+            let is_open_block = open_target == Some(OpenCoords::SubjectBlock { block_idx: b_idx });
+            if is_hovered_block {
+                snapshot.append_color(&pal.accent.to_rgba(0.10), &block_rect);
+            } else if is_open_block {
+                snapshot.append_color(&pal.accent.to_rgba(0.08), &block_rect);
+            } else if active_subject_block == Some(b_idx) {
+                snapshot.append_color(&pal.accent.to_rgba(0.07), &block_rect);
                 snapshot.append_color(
                     &pal.accent.to_rgba(0.85),
                     &graphene::Rect::new(sx as f32, by as f32, 3.0, bh as f32),
@@ -1650,72 +1885,107 @@ impl ColloscopeGridCanvas {
             );
         }
 
-        // Teacher & Time cells per row
+        // Teacher & Time cells per row (or merged placeholder cell)
         for row_idx in vis_rows.clone() {
-            let row = &model.rows[row_idx];
             let ry = layout.row_y[row_idx];
             let ch = layout.row_height(row_idx);
-            let bg = row.row_bg;
 
-            let teacher_rect =
-                graphene::Rect::new(tx as f32, ry as f32, layout.teacher_col_w as f32, ch as f32);
-            let time_rect =
-                graphene::Rect::new(hx as f32, ry as f32, layout.time_col_w as f32, ch as f32);
-            snapshot.append_color(&bg.to_rgba(1.0), &teacher_rect);
-            snapshot.append_color(&bg.to_rgba(1.0), &time_rect);
+            match &model.rows[row_idx] {
+                GridRow::EmptySubjectPlaceholder(placeholder) => {
+                    let merged_w = layout.teacher_col_w + layout.time_col_w;
+                    let merged_rect =
+                        graphene::Rect::new(tx as f32, ry as f32, merged_w as f32, ch as f32);
+                    snapshot.append_color(&placeholder.row_bg.to_rgba(1.0), &merged_rect);
 
-            if active_row == Some(row_idx) {
-                snapshot.append_color(&pal.accent.to_rgba(0.11), &teacher_rect);
-                snapshot.append_color(&pal.accent.to_rgba(0.11), &time_rect);
+                    if hovered == (HitTarget::EmptySubjectRow { row: row_idx }) {
+                        snapshot.append_color(&pal.accent.to_rgba(0.09), &merged_rect);
+                    }
+
+                    self.draw_text(
+                        snapshot,
+                        "Aucun créneau",
+                        &fonts.italic_small,
+                        placeholder.row_bg.muted_text(),
+                        tx + CELL_H_PADDING,
+                        ry,
+                        (merged_w - CELL_H_PADDING * 2.0).max(1.0),
+                        ch,
+                        pango::Alignment::Left,
+                    );
+                }
+                GridRow::Slot(row) => {
+                    let bg = row.row_bg;
+
+                    let teacher_rect = graphene::Rect::new(
+                        tx as f32,
+                        ry as f32,
+                        layout.teacher_col_w as f32,
+                        ch as f32,
+                    );
+                    let time_rect = graphene::Rect::new(
+                        hx as f32,
+                        ry as f32,
+                        layout.time_col_w as f32,
+                        ch as f32,
+                    );
+                    snapshot.append_color(&bg.to_rgba(1.0), &teacher_rect);
+                    snapshot.append_color(&bg.to_rgba(1.0), &time_rect);
+
+                    if active_row == Some(row_idx) {
+                        snapshot.append_color(&pal.accent.to_rgba(0.11), &teacher_rect);
+                        snapshot.append_color(&pal.accent.to_rgba(0.11), &time_rect);
+                    }
+
+                    let is_hovered_teacher = hovered
+                        == HitTarget::RowHeader {
+                            row: row_idx,
+                            col: FixedColKind::Teacher,
+                        };
+                    let is_open_teacher =
+                        open_target == Some(OpenCoords::TeacherCell { row: row_idx });
+                    if is_hovered_teacher {
+                        snapshot.append_color(&pal.accent.to_rgba(0.08), &teacher_rect);
+                    } else if is_open_teacher {
+                        snapshot.append_color(&pal.accent.to_rgba(0.06), &teacher_rect);
+                    }
+
+                    let is_hovered_time = hovered
+                        == HitTarget::RowHeader {
+                            row: row_idx,
+                            col: FixedColKind::Time,
+                        };
+                    let is_open_time = open_target == Some(OpenCoords::SlotCell { row: row_idx });
+                    if is_hovered_time {
+                        snapshot.append_color(&pal.accent.to_rgba(0.08), &time_rect);
+                    } else if is_open_time {
+                        snapshot.append_color(&pal.accent.to_rgba(0.06), &time_rect);
+                    }
+
+                    let fg = bg.contrasting_text();
+                    self.draw_text(
+                        snapshot,
+                        &row.teacher_name,
+                        &fonts.regular,
+                        fg,
+                        tx + CELL_H_PADDING,
+                        ry,
+                        (layout.teacher_col_w - CELL_H_PADDING * 2.0).max(1.0),
+                        ch,
+                        pango::Alignment::Left,
+                    );
+                    self.draw_text(
+                        snapshot,
+                        &row.slot_time,
+                        &fonts.regular,
+                        bg.muted_text(),
+                        hx + CELL_H_PADDING,
+                        ry,
+                        (layout.time_col_w - CELL_H_PADDING * 2.0).max(1.0),
+                        ch,
+                        pango::Alignment::Left,
+                    );
+                }
             }
-
-            let is_hovered_teacher = hovered
-                == HitTarget::RowHeader {
-                    row: row_idx,
-                    col: FixedColKind::Teacher,
-                };
-            let is_open_teacher = open_target == Some(OpenCoords::TeacherCell { row: row_idx });
-            if is_hovered_teacher {
-                snapshot.append_color(&pal.accent.to_rgba(0.08), &teacher_rect);
-            } else if is_open_teacher {
-                snapshot.append_color(&pal.accent.to_rgba(0.06), &teacher_rect);
-            }
-
-            let is_hovered_time = hovered
-                == HitTarget::RowHeader {
-                    row: row_idx,
-                    col: FixedColKind::Time,
-                };
-            let is_open_time = open_target == Some(OpenCoords::SlotCell { row: row_idx });
-            if is_hovered_time {
-                snapshot.append_color(&pal.accent.to_rgba(0.08), &time_rect);
-            } else if is_open_time {
-                snapshot.append_color(&pal.accent.to_rgba(0.06), &time_rect);
-            }
-
-            let fg = bg.contrasting_text();
-            self.draw_text(
-                snapshot,
-                &row.teacher_name,
-                &fonts.regular,
-                fg,
-                tx + CELL_H_PADDING,
-                ry,
-                (layout.teacher_col_w - CELL_H_PADDING * 2.0).max(1.0),
-                ch,
-                pango::Alignment::Left,
-            );
-            self.draw_text(
-                snapshot,
-                &row.slot_time,
-                &fonts.regular,
-                bg.muted_text(),
-                hx + CELL_H_PADDING,
-                ry,
-                (layout.time_col_w - CELL_H_PADDING * 2.0).max(1.0),
-                ch,
-                pango::Alignment::Left,
-            );
         }
 
         // Borders in left columns
@@ -1732,7 +2002,7 @@ impl ColloscopeGridCanvas {
             let ry = layout.row_y[row_idx];
             let rh = layout.row_height(row_idx);
 
-            if row.is_subject_first {
+            if row.is_subject_first() {
                 let (r, g, b) = pal.border_strong.to_cairo();
                 cr.set_source_rgb(r, g, b);
                 cr.move_to(0.0, ry + 0.5);
@@ -1740,7 +2010,7 @@ impl ColloscopeGridCanvas {
                 let _ = cr.stroke();
             }
 
-            if row.is_subject_last {
+            if row.is_subject_last() {
                 let (r, g, b) = pal.border_strong.to_cairo();
                 cr.set_source_rgb(r, g, b);
                 cr.move_to(0.0, ry + rh - 0.5);
@@ -1757,12 +2027,18 @@ impl ColloscopeGridCanvas {
         }
 
         // Vertical dividers between Subject / Teacher / Time / Body
+        // The Teacher|Time divider is skipped through placeholder rows.
+        let non_placeholder_spans =
+            non_placeholder_y_spans(model, layout, vis_rows, top_y, bottom_y);
+
         let (r, g, b) = pal.border_light.to_cairo();
         cr.set_source_rgb(r, g, b);
         cr.move_to(tx + 0.5, top_y);
         cr.line_to(tx + 0.5, bottom_y);
-        cr.move_to(hx + 0.5, top_y);
-        cr.line_to(hx + 0.5, bottom_y);
+        for &(seg_top, seg_bot) in &non_placeholder_spans {
+            cr.move_to(hx + 0.5, seg_top);
+            cr.line_to(hx + 0.5, seg_bot);
+        }
         let _ = cr.stroke();
 
         let (r, g, b) = pal.border_strong.to_cairo();
@@ -1771,8 +2047,33 @@ impl ColloscopeGridCanvas {
         cr.line_to(layout.frozen_left_w - 0.5, bottom_y);
         let _ = cr.stroke();
 
+        // Focused / hovered outlines on Subject blocks
+        for b_idx in 0..model.subject_blocks.len() {
+            let (by, bh) = layout.subject_block_spans[b_idx];
+            if by + bh <= top_y || by >= bottom_y {
+                continue;
+            }
+            let is_open_block = open_target == Some(OpenCoords::SubjectBlock { block_idx: b_idx });
+            let is_hovered_block = hovered == HitTarget::SubjectBlockHeader { block_idx: b_idx };
+            if is_open_block || is_hovered_block {
+                let width = if is_open_block { 2.0 } else { 1.5 };
+                draw_cell_outline(
+                    snapshot,
+                    sx,
+                    by,
+                    layout.subject_col_w,
+                    bh,
+                    pal.accent,
+                    width,
+                );
+            }
+        }
+
         // Focused / hovered outlines on Teacher and Time cells independently
         for row_idx in vis_rows.clone() {
+            if model.rows[row_idx].is_placeholder() {
+                continue;
+            }
             let ry = layout.row_y[row_idx];
             let ch = layout.row_height(row_idx);
 
@@ -2139,6 +2440,36 @@ impl ColloscopeGridCanvas {
         let tx = layout.subject_col_w;
         let hx = tx + layout.teacher_col_w;
 
+        let subject_clickable = model.total_subject_count > 0;
+        let is_hovered_subject_corner = subject_clickable
+            && hovered
+                == HitTarget::CornerHeader {
+                    col: CornerColKind::Subject,
+                };
+        let is_open_subject_corner =
+            subject_clickable && open_target == Some(OpenCoords::SubjectsCorner);
+        if is_hovered_subject_corner {
+            snapshot.append_color(
+                &pal.accent.to_rgba(0.10),
+                &graphene::Rect::new(
+                    0.0,
+                    0.0,
+                    layout.subject_col_w as f32,
+                    layout.frozen_top_h as f32,
+                ),
+            );
+        } else if is_open_subject_corner {
+            snapshot.append_color(
+                &pal.accent.to_rgba(0.08),
+                &graphene::Rect::new(
+                    0.0,
+                    0.0,
+                    layout.subject_col_w as f32,
+                    layout.frozen_top_h as f32,
+                ),
+            );
+        }
+
         let teacher_clickable = model.total_teacher_count > 0;
         let is_hovered_teacher_corner = teacher_clickable
             && hovered
@@ -2169,6 +2500,7 @@ impl ColloscopeGridCanvas {
             );
         }
 
+        let no_interrogation_label = model.no_interrogation_subjects_label();
         let unassigned_label = model.unassigned_teachers_label();
         self.draw_corner_col_label(
             snapshot,
@@ -2178,7 +2510,7 @@ impl ColloscopeGridCanvas {
             0.0,
             layout.subject_col_w,
             "Matière",
-            None,
+            no_interrogation_label.as_deref(),
         );
         self.draw_corner_col_label(
             snapshot,
@@ -2224,6 +2556,19 @@ impl ColloscopeGridCanvas {
         cr.move_to(layout.frozen_left_w - 0.5, 0.0);
         cr.line_to(layout.frozen_left_w - 0.5, layout.frozen_top_h);
         let _ = cr.stroke();
+
+        if is_open_subject_corner || is_hovered_subject_corner {
+            let width = if is_open_subject_corner { 2.0 } else { 1.5 };
+            draw_cell_outline(
+                snapshot,
+                0.0,
+                0.0,
+                layout.subject_col_w,
+                layout.frozen_top_h,
+                pal.accent,
+                width,
+            );
+        }
 
         if is_open_teacher_corner || is_hovered_teacher_corner {
             let width = if is_open_teacher_corner { 2.0 } else { 1.5 };
@@ -2457,6 +2802,31 @@ impl Fonts {
             italic_small,
         }
     }
+}
+
+fn non_placeholder_y_spans(
+    model: &GridModel,
+    layout: &GridLayout,
+    vis_rows: &std::ops::Range<usize>,
+    top_y: f64,
+    bottom_y: f64,
+) -> Vec<(f64, f64)> {
+    let mut spans = Vec::new();
+    let mut cursor = top_y;
+    for row_idx in vis_rows.clone() {
+        if model.rows[row_idx].is_placeholder() {
+            let ry = layout.row_y[row_idx];
+            let rh = layout.row_height(row_idx);
+            if ry > cursor {
+                spans.push((cursor, ry));
+            }
+            cursor = (ry + rh).max(cursor);
+        }
+    }
+    if bottom_y > cursor {
+        spans.push((cursor, bottom_y));
+    }
+    spans
 }
 
 fn rect_to_gdk(rect: Rect) -> gdk::Rectangle {

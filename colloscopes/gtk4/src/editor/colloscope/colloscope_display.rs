@@ -1,6 +1,6 @@
 use gtk::prelude::{
-    AdjustmentExt, BoxExt, Cast, CastNone, EventControllerExt, GestureSingleExt, GridExt,
-    GtkWindowExt, ObjectExt, OrientableExt, WidgetExt,
+    AdjustmentExt, BoxExt, ButtonExt, Cast, CastNone, EventControllerExt, GestureSingleExt,
+    GridExt, GtkWindowExt, ObjectExt, OrientableExt, WidgetExt,
 };
 use relm4::{Component, ComponentController, ComponentParts, ComponentSender, Controller};
 use relm4::{adw, gtk};
@@ -10,11 +10,14 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use collomatique_ops::{
     ColloscopeUpdateOp, DisplayConfigUpdateOp, GeneralPlanningUpdateOp, SlotsUpdateOp,
-    TeachersUpdateOp, UpdateOp,
+    SubjectsUpdateOp, TeachersUpdateOp, UpdateOp,
 };
 use collomatique_state_colloscopes::colloscope_params::Parameters;
 use collomatique_state_colloscopes::colloscopes::Colloscope;
 use collomatique_state_colloscopes::display_config::{Color, DisplayConfig};
+use collomatique_state_colloscopes::subjects::{
+    SubjectInterrogationParameters, SubjectPeriodicity, Subjects,
+};
 use collomatique_state_colloscopes::{
     GroupListId, PeriodId, SlotId, SubjectId, TeacherId, TextOrientation, WeekId,
 };
@@ -24,7 +27,7 @@ use crate::editor::entity_dialogs::DirectEditRequest;
 use super::popovers::interrogation::{
     self, PopoverGroupInfo, PopoverInput, PopoverOpenData, PopoverSyncData,
 };
-use super::popovers::{period, slot, teacher, teachers_list, week};
+use super::popovers::{period, slot, subject, subjects_list, teacher, teachers_list, week};
 
 mod grid_canvas;
 mod grid_layout;
@@ -32,7 +35,9 @@ mod grid_model;
 
 use grid_canvas::{ColloscopeGridCanvas, OpenPopoverTarget};
 pub(super) use grid_model::Rgb;
-use grid_model::{GridModel, format_period_duration, format_teachers_summary};
+use grid_model::{
+    GridModel, format_period_duration, format_subjects_summary, format_teachers_summary,
+};
 
 const SCROLLBAR_SHOW_HYSTERESIS_PX: f64 = 16.0;
 
@@ -43,7 +48,9 @@ pub enum PopoverKind {
     Period,
     Teacher,
     Slot,
+    Subject,
     TeachersList,
+    SubjectsList,
 }
 
 impl OpenPopoverTarget {
@@ -54,7 +61,9 @@ impl OpenPopoverTarget {
             Self::PeriodHeader(_) => PopoverKind::Period,
             Self::TeacherCell(_) => PopoverKind::Teacher,
             Self::SlotCell(_) => PopoverKind::Slot,
+            Self::SubjectBlock(_) => PopoverKind::Subject,
             Self::TeachersCorner => PopoverKind::TeachersList,
+            Self::SubjectsCorner => PopoverKind::SubjectsList,
         }
     }
 }
@@ -63,12 +72,16 @@ impl OpenPopoverTarget {
 pub enum DisplayInput {
     Update(Parameters, Colloscope, DisplayConfig),
     SetFrozen(bool),
+    EmptyStateActionClicked,
     CellClicked(SlotId, WeekId, gtk::gdk::Rectangle),
     WeekHeaderClicked(WeekId, gtk::gdk::Rectangle),
     PeriodHeaderClicked(PeriodId, gtk::gdk::Rectangle),
     TeacherCellClicked(SlotId, gtk::gdk::Rectangle),
     SlotCellClicked(SlotId, gtk::gdk::Rectangle),
+    SubjectBlockClicked(SubjectId, gtk::gdk::Rectangle),
+    EmptySubjectRowClicked(SubjectId, gtk::gdk::Rectangle),
     TeachersCornerClicked(gtk::gdk::Rectangle),
+    SubjectsCornerClicked(gtk::gdk::Rectangle),
     CanvasScrolled,
     WindowPressedOutsidePopover,
     DismissPopover,
@@ -88,6 +101,15 @@ pub enum DisplayInput {
     PopoverMoveSlotUp(SlotId),
     PopoverMoveSlotDown(SlotId),
     PopoverDeleteSlot(SlotId),
+    PopoverSetSubjectPeriodStatus(SubjectId, PeriodId, bool),
+    PopoverEditSubject(SubjectId),
+    PopoverAddSlot(SubjectId),
+    PopoverMoveVisibleSubjectUp(SubjectId),
+    PopoverMoveVisibleSubjectDown(SubjectId),
+    PopoverMoveSubjectUp(SubjectId),
+    PopoverMoveSubjectDown(SubjectId),
+    PopoverDeleteSubject(SubjectId),
+    PopoverAddSubject,
     PopoverClosed(PopoverKind),
 }
 
@@ -102,7 +124,6 @@ enum DisplayIssue {
     NoPeriods,
     NoWeeks,
     NoSubjects,
-    NoSlots,
 }
 
 pub struct Display {
@@ -118,7 +139,9 @@ pub struct Display {
     period_popover: Controller<period::Popover>,
     teacher_popover: Controller<teacher::Popover>,
     slot_popover: Controller<slot::Popover>,
+    subject_popover: Controller<subject::Popover>,
     teachers_list_popover: Controller<teachers_list::Popover>,
+    subjects_list_popover: Controller<subjects_list::Popover>,
     open_popover: Option<OpenPopoverTarget>,
     dismissed_target_on_press: Option<OpenPopoverTarget>,
 }
@@ -215,6 +238,20 @@ impl Component for Display {
                             #[watch]
                             set_label: model.empty_state_description(),
                         },
+
+                        gtk::Button {
+                            add_css_class: "suggested-action",
+                            set_halign: gtk::Align::Center,
+                            set_margin_top: 10,
+                            connect_clicked => DisplayInput::EmptyStateActionClicked,
+
+                            adw::ButtonContent {
+                                #[watch]
+                                set_icon_name: model.empty_state_action_icon(),
+                                #[watch]
+                                set_label: model.empty_state_action_label(),
+                            },
+                        },
                     },
                 },
             },
@@ -259,8 +296,26 @@ impl Component for Display {
         }
         {
             let input_sender = sender.input_sender().clone();
+            canvas.set_on_subject_block_clicked(move |subject_id, rect| {
+                input_sender.emit(DisplayInput::SubjectBlockClicked(subject_id, rect));
+            });
+        }
+        {
+            let input_sender = sender.input_sender().clone();
+            canvas.set_on_empty_subject_row_clicked(move |subject_id, rect| {
+                input_sender.emit(DisplayInput::EmptySubjectRowClicked(subject_id, rect));
+            });
+        }
+        {
+            let input_sender = sender.input_sender().clone();
             canvas.set_on_teachers_corner_clicked(move |rect| {
                 input_sender.emit(DisplayInput::TeachersCornerClicked(rect));
+            });
+        }
+        {
+            let input_sender = sender.input_sender().clone();
+            canvas.set_on_subjects_corner_clicked(move |rect| {
+                input_sender.emit(DisplayInput::SubjectsCornerClicked(rect));
             });
         }
         {
@@ -354,6 +409,31 @@ impl Component for Display {
                     slot::PopoverOutput::Closed => DisplayInput::PopoverClosed(PopoverKind::Slot),
                 });
 
+        let subject_popover = subject::Popover::builder().launch(()).forward(
+            sender.input_sender(),
+            |msg| match msg {
+                subject::PopoverOutput::SetPeriodStatus(subject_id, period_id, active) => {
+                    DisplayInput::PopoverSetSubjectPeriodStatus(subject_id, period_id, active)
+                }
+                subject::PopoverOutput::Edit(subject_id) => {
+                    DisplayInput::PopoverEditSubject(subject_id)
+                }
+                subject::PopoverOutput::AddSlot(subject_id) => {
+                    DisplayInput::PopoverAddSlot(subject_id)
+                }
+                subject::PopoverOutput::MoveUp(subject_id) => {
+                    DisplayInput::PopoverMoveVisibleSubjectUp(subject_id)
+                }
+                subject::PopoverOutput::MoveDown(subject_id) => {
+                    DisplayInput::PopoverMoveVisibleSubjectDown(subject_id)
+                }
+                subject::PopoverOutput::Delete(subject_id) => {
+                    DisplayInput::PopoverDeleteSubject(subject_id)
+                }
+                subject::PopoverOutput::Closed => DisplayInput::PopoverClosed(PopoverKind::Subject),
+            },
+        );
+
         let teachers_list_popover =
             teachers_list::Popover::builder()
                 .launch(())
@@ -370,6 +450,28 @@ impl Component for Display {
                     }
                 });
 
+        let subjects_list_popover =
+            subjects_list::Popover::builder()
+                .launch(())
+                .forward(sender.input_sender(), |msg| match msg {
+                    subjects_list::PopoverOutput::EditSubject(subject_id) => {
+                        DisplayInput::PopoverEditSubject(subject_id)
+                    }
+                    subjects_list::PopoverOutput::MoveSubjectUp(subject_id) => {
+                        DisplayInput::PopoverMoveSubjectUp(subject_id)
+                    }
+                    subjects_list::PopoverOutput::MoveSubjectDown(subject_id) => {
+                        DisplayInput::PopoverMoveSubjectDown(subject_id)
+                    }
+                    subjects_list::PopoverOutput::DeleteSubject(subject_id) => {
+                        DisplayInput::PopoverDeleteSubject(subject_id)
+                    }
+                    subjects_list::PopoverOutput::AddSubject => DisplayInput::PopoverAddSubject,
+                    subjects_list::PopoverOutput::Closed => {
+                        DisplayInput::PopoverClosed(PopoverKind::SubjectsList)
+                    }
+                });
+
         let model = Display {
             params: Parameters::default(),
             colloscope: Colloscope::default(),
@@ -382,7 +484,9 @@ impl Component for Display {
             period_popover,
             teacher_popover,
             slot_popover,
+            subject_popover,
             teachers_list_popover,
+            subjects_list_popover,
             open_popover: None,
             dismissed_target_on_press: None,
         };
@@ -405,13 +509,17 @@ impl Component for Display {
         let period_widget = model.period_popover.widget().clone();
         let teacher_widget = model.teacher_popover.widget().clone();
         let slot_widget = model.slot_popover.widget().clone();
+        let subject_widget = model.subject_popover.widget().clone();
         let teachers_list_widget = model.teachers_list_popover.widget().clone();
+        let subjects_list_widget = model.subjects_list_popover.widget().clone();
         interrogation_widget.set_parent(&model.canvas);
         week_color_widget.set_parent(&model.canvas);
         period_widget.set_parent(&model.canvas);
         teacher_widget.set_parent(&model.canvas);
         slot_widget.set_parent(&model.canvas);
+        subject_widget.set_parent(&model.canvas);
         teachers_list_widget.set_parent(&model.canvas);
+        subjects_list_widget.set_parent(&model.canvas);
 
         let popover_weaks: Vec<gtk::glib::WeakRef<gtk::Widget>> = vec![
             interrogation_widget.upcast_ref::<gtk::Widget>().downgrade(),
@@ -419,7 +527,9 @@ impl Component for Display {
             period_widget.upcast_ref::<gtk::Widget>().downgrade(),
             teacher_widget.upcast_ref::<gtk::Widget>().downgrade(),
             slot_widget.upcast_ref::<gtk::Widget>().downgrade(),
+            subject_widget.upcast_ref::<gtk::Widget>().downgrade(),
             teachers_list_widget.upcast_ref::<gtk::Widget>().downgrade(),
+            subjects_list_widget.upcast_ref::<gtk::Widget>().downgrade(),
         ];
 
         model.canvas.connect_destroy(move |_| {
@@ -428,7 +538,9 @@ impl Component for Display {
             period_widget.unparent();
             teacher_widget.unparent();
             slot_widget.unparent();
+            subject_widget.unparent();
             teachers_list_widget.unparent();
+            subjects_list_widget.unparent();
         });
 
         {
@@ -510,6 +622,22 @@ impl Component for Display {
                 self.close_open_popover();
                 self.canvas.set_frozen(frozen);
             }
+            DisplayInput::EmptyStateActionClicked => {
+                let req = match self.issue {
+                    Some(DisplayIssue::NoPeriods) => Some(DirectEditRequest::AddPeriod),
+                    Some(DisplayIssue::NoWeeks) => self
+                        .params
+                        .periods
+                        .period_ids()
+                        .next()
+                        .map(DirectEditRequest::EditPeriodDuration),
+                    Some(DisplayIssue::NoSubjects) => Some(DirectEditRequest::AddSubject),
+                    None => None,
+                };
+                if let Some(req) = req {
+                    sender.output(DisplayOutput::DirectEdit(req)).unwrap();
+                }
+            }
             DisplayInput::CellClicked(slot_id, week_id, pointing_to) => {
                 let target = OpenPopoverTarget::Cell(slot_id, week_id);
                 if self.dismissed_target_on_press.take() == Some(target) {
@@ -545,12 +673,49 @@ impl Component for Display {
                 }
                 self.open_popover_for_slot(slot_id, pointing_to);
             }
+            DisplayInput::SubjectBlockClicked(subject_id, pointing_to) => {
+                let target = OpenPopoverTarget::SubjectBlock(subject_id);
+                if self.dismissed_target_on_press.take() == Some(target) {
+                    return;
+                }
+                self.open_popover_for_subject(subject_id, pointing_to);
+            }
+            DisplayInput::EmptySubjectRowClicked(subject_id, pointing_to) => {
+                let has_eligible_teacher = self
+                    .params
+                    .teachers
+                    .teacher_map
+                    .values()
+                    .any(|teacher| teacher.subjects.contains(&subject_id));
+                if has_eligible_teacher {
+                    self.dismissed_target_on_press = None;
+                    self.close_open_popover();
+                    sender
+                        .output(DisplayOutput::DirectEdit(DirectEditRequest::AddSlot(
+                            subject_id,
+                        )))
+                        .unwrap();
+                } else {
+                    let target = OpenPopoverTarget::SubjectBlock(subject_id);
+                    if self.dismissed_target_on_press.take() == Some(target) {
+                        return;
+                    }
+                    self.open_popover_for_subject(subject_id, pointing_to);
+                }
+            }
             DisplayInput::TeachersCornerClicked(pointing_to) => {
                 let target = OpenPopoverTarget::TeachersCorner;
                 if self.dismissed_target_on_press.take() == Some(target) {
                     return;
                 }
                 self.open_popover_for_teachers_list(pointing_to);
+            }
+            DisplayInput::SubjectsCornerClicked(pointing_to) => {
+                let target = OpenPopoverTarget::SubjectsCorner;
+                if self.dismissed_target_on_press.take() == Some(target) {
+                    return;
+                }
+                self.open_popover_for_subjects_list(pointing_to);
             }
             DisplayInput::CanvasScrolled => {
                 self.dismissed_target_on_press = None;
@@ -681,6 +846,75 @@ impl Component for Display {
                     )))
                     .unwrap();
             }
+            DisplayInput::PopoverSetSubjectPeriodStatus(subject_id, period_id, active) => {
+                sender
+                    .output(DisplayOutput::UpdateOp(UpdateOp::Subjects(
+                        SubjectsUpdateOp::UpdatePeriodStatus(subject_id, period_id, active),
+                    )))
+                    .unwrap();
+            }
+            DisplayInput::PopoverEditSubject(subject_id) => {
+                sender
+                    .output(DisplayOutput::DirectEdit(DirectEditRequest::EditSubject(
+                        subject_id,
+                    )))
+                    .unwrap();
+            }
+            DisplayInput::PopoverAddSlot(subject_id) => {
+                sender
+                    .output(DisplayOutput::DirectEdit(DirectEditRequest::AddSlot(
+                        subject_id,
+                    )))
+                    .unwrap();
+            }
+            DisplayInput::PopoverMoveVisibleSubjectUp(subject_id) => {
+                if let Some(target_pos) =
+                    visible_subject_move_targets(&self.params.subjects, subject_id).0
+                {
+                    sender
+                        .output(DisplayOutput::UpdateOp(UpdateOp::Subjects(
+                            SubjectsUpdateOp::ChangeSubjectPosition(subject_id, target_pos),
+                        )))
+                        .unwrap();
+                }
+            }
+            DisplayInput::PopoverMoveVisibleSubjectDown(subject_id) => {
+                if let Some(target_pos) =
+                    visible_subject_move_targets(&self.params.subjects, subject_id).1
+                {
+                    sender
+                        .output(DisplayOutput::UpdateOp(UpdateOp::Subjects(
+                            SubjectsUpdateOp::ChangeSubjectPosition(subject_id, target_pos),
+                        )))
+                        .unwrap();
+                }
+            }
+            DisplayInput::PopoverMoveSubjectUp(subject_id) => {
+                sender
+                    .output(DisplayOutput::UpdateOp(UpdateOp::Subjects(
+                        SubjectsUpdateOp::MoveSubjectUp(subject_id),
+                    )))
+                    .unwrap();
+            }
+            DisplayInput::PopoverMoveSubjectDown(subject_id) => {
+                sender
+                    .output(DisplayOutput::UpdateOp(UpdateOp::Subjects(
+                        SubjectsUpdateOp::MoveSubjectDown(subject_id),
+                    )))
+                    .unwrap();
+            }
+            DisplayInput::PopoverDeleteSubject(subject_id) => {
+                sender
+                    .output(DisplayOutput::UpdateOp(UpdateOp::Subjects(
+                        SubjectsUpdateOp::DeleteSubject(subject_id),
+                    )))
+                    .unwrap();
+            }
+            DisplayInput::PopoverAddSubject => {
+                sender
+                    .output(DisplayOutput::DirectEdit(DirectEditRequest::AddSubject))
+                    .unwrap();
+            }
             DisplayInput::PopoverClosed(kind) => {
                 if self.open_popover.is_some_and(|t| t.kind() == kind) {
                     self.open_popover = None;
@@ -714,9 +948,8 @@ impl Display {
     fn empty_state_title(&self) -> &'static str {
         match self.issue {
             Some(DisplayIssue::NoPeriods) => "Aucune période configurée",
-            Some(DisplayIssue::NoWeeks) => "Aucune semaine de colle",
-            Some(DisplayIssue::NoSubjects) => "Aucune matière configurée",
-            Some(DisplayIssue::NoSlots) => "Aucun créneau de colle",
+            Some(DisplayIssue::NoWeeks) => "Aucune semaine configurée",
+            Some(DisplayIssue::NoSubjects) => "Aucune matière avec colles",
             None => "",
         }
     }
@@ -724,15 +957,31 @@ impl Display {
     fn empty_state_description(&self) -> &'static str {
         match self.issue {
             Some(DisplayIssue::NoPeriods) => {
-                "Ajoutez au moins une période dans « Planning général » pour afficher le colloscope."
+                "Ajoutez une première période pour afficher le colloscope."
             }
             Some(DisplayIssue::NoWeeks) => {
-                "Activez au moins une semaine avec colles dans « Planning général »."
+                "Ajoutez au moins une semaine à une période pour afficher le colloscope."
             }
-            Some(DisplayIssue::NoSubjects) => "Ajoutez au moins une matière dans « Matières ».",
-            Some(DisplayIssue::NoSlots) => {
-                "Définissez des créneaux dans « Créneaux de colles » pour construire le colloscope."
+            Some(DisplayIssue::NoSubjects) => {
+                "Ajoutez une matière avec colles pour construire le colloscope."
             }
+            None => "",
+        }
+    }
+
+    fn empty_state_action_icon(&self) -> &'static str {
+        match self.issue {
+            Some(DisplayIssue::NoPeriods) | Some(DisplayIssue::NoSubjects) => "list-add-symbolic",
+            Some(DisplayIssue::NoWeeks) => "document-edit-symbolic",
+            None => "",
+        }
+    }
+
+    fn empty_state_action_label(&self) -> &'static str {
+        match self.issue {
+            Some(DisplayIssue::NoPeriods) => "Ajouter une période",
+            Some(DisplayIssue::NoWeeks) => "Modifier la durée de la période 1",
+            Some(DisplayIssue::NoSubjects) => "Ajouter une matière",
             None => "",
         }
     }
@@ -742,10 +991,14 @@ impl Display {
             Some(DisplayIssue::NoPeriods)
         } else if self.params.count_weeks() == 0 {
             Some(DisplayIssue::NoWeeks)
-        } else if self.params.subjects.ordered_subject_list.is_empty() {
+        } else if !self
+            .params
+            .subjects
+            .ordered_subject_list
+            .iter()
+            .any(|(_, s)| s.parameters.interrogation_parameters.is_some())
+        {
             Some(DisplayIssue::NoSubjects)
-        } else if self.params.slots.all_slots().next().is_none() {
-            Some(DisplayIssue::NoSlots)
         } else {
             None
         };
@@ -865,10 +1118,22 @@ impl Display {
                     .send(slot::PopoverInput::Close)
                     .unwrap();
             }
+            PopoverKind::Subject => {
+                self.subject_popover
+                    .sender()
+                    .send(subject::PopoverInput::Close)
+                    .unwrap();
+            }
             PopoverKind::TeachersList => {
                 self.teachers_list_popover
                     .sender()
                     .send(teachers_list::PopoverInput::Close)
+                    .unwrap();
+            }
+            PopoverKind::SubjectsList => {
+                self.subjects_list_popover
+                    .sender()
+                    .send(subjects_list::PopoverInput::Close)
                     .unwrap();
             }
         }
@@ -1101,6 +1366,112 @@ impl Display {
         Some(teachers_list::PopoverSyncData { subtitle, items })
     }
 
+    fn build_subject_popover_sync_data(
+        &self,
+        subject_id: SubjectId,
+    ) -> Option<subject::PopoverSyncData> {
+        let subj = self.params.subjects.find_subject(subject_id)?;
+        let interrog = subj.parameters.interrogation_parameters.as_ref()?;
+        let (summary_line, periodicity_line) = format_subject_interrogation_summary(interrog);
+        let week_pattern_line = subj
+            .week_pattern
+            .and_then(|wp_id| self.params.week_patterns.week_pattern_map.get(&wp_id))
+            .map(|wp| format!("Modèle : {}", wp.name));
+
+        let periods: Vec<subject::SubjectPeriodItem> = self
+            .params
+            .periods
+            .period_ids()
+            .enumerate()
+            .map(|(idx, period_id)| {
+                let rendered = collomatique_ui_text::rendering::render_period(
+                    &self.params.periods,
+                    &self.params.weeks,
+                    period_id,
+                )
+                .expect("the period comes from the document being displayed");
+                subject::SubjectPeriodItem {
+                    period_id,
+                    label: format!("Période {}", idx + 1),
+                    tooltip: format!("Période {rendered}"),
+                    active: !subj.excluded_periods.contains(&period_id),
+                }
+            })
+            .collect();
+
+        let has_eligible_teacher = self
+            .params
+            .teachers
+            .teacher_map
+            .values()
+            .any(|teacher| teacher.subjects.contains(&subject_id));
+        let (up_target, down_target) =
+            visible_subject_move_targets(&self.params.subjects, subject_id);
+
+        Some(subject::PopoverSyncData {
+            name: subj.parameters.name.clone(),
+            summary_line,
+            periodicity_line,
+            week_pattern_line,
+            periods,
+            has_eligible_teacher,
+            can_move_up: up_target.is_some(),
+            can_move_down: down_target.is_some(),
+        })
+    }
+
+    fn build_subjects_list_popover_sync_data(&self) -> Option<subjects_list::PopoverSyncData> {
+        let total = self.params.subjects.ordered_subject_list.len();
+        if total == 0 {
+            return None;
+        }
+
+        let mut no_interrogation_count = 0usize;
+        let items: Vec<subjects_list::SubjectListItem> = self
+            .params
+            .subjects
+            .ordered_subject_list
+            .iter()
+            .enumerate()
+            .map(|(idx, (subject_id, subj))| {
+                let has_interrogations = subj.parameters.interrogation_parameters.is_some();
+                if !has_interrogations {
+                    no_interrogation_count += 1;
+                }
+
+                let mut tooltip_lines = vec![subj.parameters.name.clone()];
+                match &subj.parameters.interrogation_parameters {
+                    Some(interrog) => {
+                        let (summary_line, periodicity_line) =
+                            format_subject_interrogation_summary(interrog);
+                        tooltip_lines.push(summary_line);
+                        tooltip_lines.push(periodicity_line);
+                        if let Some(wp_id) = subj.week_pattern
+                            && let Some(wp) = self.params.week_patterns.week_pattern_map.get(&wp_id)
+                        {
+                            tooltip_lines.push(format!("Modèle : {}", wp.name));
+                        }
+                    }
+                    None => {
+                        tooltip_lines.push("Pas de colles (cours uniquement)".to_string());
+                    }
+                }
+
+                subjects_list::SubjectListItem {
+                    subject_id,
+                    name: subj.parameters.name.clone(),
+                    tooltip: tooltip_lines.join("\n"),
+                    has_interrogations,
+                    can_move_up: idx > 0,
+                    can_move_down: idx + 1 < total,
+                }
+            })
+            .collect();
+
+        let subtitle = format_subjects_summary(total, no_interrogation_count);
+        Some(subjects_list::PopoverSyncData { subtitle, items })
+    }
+
     fn open_popover_for_cell(
         &mut self,
         slot_id: SlotId,
@@ -1252,6 +1623,41 @@ impl Display {
             .unwrap();
     }
 
+    fn open_popover_for_subject(
+        &mut self,
+        subject_id: SubjectId,
+        pointing_to: gtk::gdk::Rectangle,
+    ) {
+        let Some(sync_data) = self.build_subject_popover_sync_data(subject_id) else {
+            return;
+        };
+
+        if let Some(prev) = self.open_popover
+            && prev.kind() != PopoverKind::Subject
+        {
+            self.close_popover_kind(prev.kind());
+        }
+
+        let target = OpenPopoverTarget::SubjectBlock(subject_id);
+        self.open_popover = Some(target);
+        self.canvas.set_open_target(Some(target));
+        self.subject_popover
+            .sender()
+            .send(subject::PopoverInput::Open(subject::PopoverOpenData {
+                subject_id,
+                name: sync_data.name,
+                summary_line: sync_data.summary_line,
+                periodicity_line: sync_data.periodicity_line,
+                week_pattern_line: sync_data.week_pattern_line,
+                periods: sync_data.periods,
+                has_eligible_teacher: sync_data.has_eligible_teacher,
+                can_move_up: sync_data.can_move_up,
+                can_move_down: sync_data.can_move_down,
+                pointing_to,
+            }))
+            .unwrap();
+    }
+
     fn open_popover_for_teachers_list(&mut self, pointing_to: gtk::gdk::Rectangle) {
         let Some(sync_data) = self.build_teachers_list_popover_sync_data() else {
             return;
@@ -1270,6 +1676,32 @@ impl Display {
             .sender()
             .send(teachers_list::PopoverInput::Open(
                 teachers_list::PopoverOpenData {
+                    subtitle: sync_data.subtitle,
+                    items: sync_data.items,
+                    pointing_to,
+                },
+            ))
+            .unwrap();
+    }
+
+    fn open_popover_for_subjects_list(&mut self, pointing_to: gtk::gdk::Rectangle) {
+        let Some(sync_data) = self.build_subjects_list_popover_sync_data() else {
+            return;
+        };
+
+        if let Some(prev) = self.open_popover
+            && prev.kind() != PopoverKind::SubjectsList
+        {
+            self.close_popover_kind(prev.kind());
+        }
+
+        let target = OpenPopoverTarget::SubjectsCorner;
+        self.open_popover = Some(target);
+        self.canvas.set_open_target(Some(target));
+        self.subjects_list_popover
+            .sender()
+            .send(subjects_list::PopoverInput::Open(
+                subjects_list::PopoverOpenData {
                     subtitle: sync_data.subtitle,
                     items: sync_data.items,
                     pointing_to,
@@ -1352,12 +1784,38 @@ impl Display {
                     }
                 }
             }
+            OpenPopoverTarget::SubjectBlock(subject_id) => {
+                match self.build_subject_popover_sync_data(subject_id) {
+                    Some(sync_data) => {
+                        self.subject_popover
+                            .sender()
+                            .send(subject::PopoverInput::Sync(sync_data))
+                            .unwrap();
+                    }
+                    None => {
+                        self.close_open_popover();
+                    }
+                }
+            }
             OpenPopoverTarget::TeachersCorner => {
                 match self.build_teachers_list_popover_sync_data() {
                     Some(sync_data) => {
                         self.teachers_list_popover
                             .sender()
                             .send(teachers_list::PopoverInput::Sync(sync_data))
+                            .unwrap();
+                    }
+                    None => {
+                        self.close_open_popover();
+                    }
+                }
+            }
+            OpenPopoverTarget::SubjectsCorner => {
+                match self.build_subjects_list_popover_sync_data() {
+                    Some(sync_data) => {
+                        self.subjects_list_popover
+                            .sender()
+                            .send(subjects_list::PopoverInput::Sync(sync_data))
                             .unwrap();
                     }
                     None => {
@@ -1383,6 +1841,109 @@ fn format_teacher_subjects(subjects: &[&str]) -> String {
         [single] => format!("Matière : {single}"),
         many => format!("Matières : {}", many.join(", ")),
     }
+}
+
+/// Computes the target positions in `subjects.ordered_subject_list` for moving
+/// a visible (interrogation-bearing) subject one visible slot up or down,
+/// skipping any interleaved non-interrogation subjects so a single
+/// `ChangeSubjectPosition` visibly swaps it past the adjacent grid subject.
+fn visible_subject_move_targets(
+    subjects: &Subjects,
+    subject_id: SubjectId,
+) -> (Option<usize>, Option<usize>) {
+    let Some(current_pos) = subjects.find_subject_position(subject_id) else {
+        return (None, None);
+    };
+    let mut prev_visible = None;
+    let mut next_visible = None;
+    for (idx, (_, subj)) in subjects.ordered_subject_list.iter().enumerate() {
+        if subj.parameters.interrogation_parameters.is_none() {
+            continue;
+        }
+        if idx < current_pos {
+            prev_visible = Some(idx);
+        } else if idx > current_pos {
+            next_visible = Some(idx);
+            break;
+        }
+    }
+    (prev_visible, next_visible)
+}
+
+fn range_to_text<T: Eq + std::fmt::Display>(range: &std::ops::RangeInclusive<T>) -> String {
+    let min = range.start();
+    let max = range.end();
+    if min == max {
+        min.to_string()
+    } else {
+        format!("{min} à {max}")
+    }
+}
+
+/// Formats a subject's interrogation parameters into two compact lines matching
+/// `subjects_display.rs`: `(summary_line, periodicity_line)`.
+fn format_subject_interrogation_summary(
+    params: &SubjectInterrogationParameters,
+) -> (String, String) {
+    let students_range = range_to_text(&params.students_per_group);
+    let students_word = if *params.students_per_group.end() == std::num::NonZeroU32::MIN {
+        "élève/groupe"
+    } else {
+        "élèves/groupe"
+    };
+    let students = format!("{students_range} {students_word}");
+
+    let groups_range = range_to_text(&params.groups_per_interrogation);
+    let groups_word = if *params.groups_per_interrogation.end() == std::num::NonZeroU32::MIN {
+        "groupe/colle"
+    } else {
+        "groupes/colle"
+    };
+    let groups = format!("{groups_range} {groups_word}");
+
+    let duration = if params.take_duration_into_account {
+        format!("{} min", params.duration.get())
+    } else {
+        format!("{} min (non comptées)", params.duration.get())
+    };
+
+    let summary_line = format!("{students} · {groups} · {duration}");
+
+    let periodicity_line = match &params.periodicity {
+        SubjectPeriodicity::AmountInYear {
+            interrogation_count_in_year,
+            minimum_week_separation,
+        } => {
+            let count_txt = range_to_text(interrogation_count_in_year);
+            if *minimum_week_separation != 0 {
+                format!("{count_txt} colles/an (écart min. {minimum_week_separation} sem.)")
+            } else {
+                format!("{count_txt} colles/an")
+            }
+        }
+        SubjectPeriodicity::ExactlyPeriodic {
+            periodicity_in_weeks,
+        } => format!("Toutes les {periodicity_in_weeks} sem. (glissantes)"),
+        SubjectPeriodicity::OnceForEveryBlockOfWeeks {
+            weeks_per_block,
+            minimum_week_separation,
+        } => match minimum_week_separation.get() {
+            1 => format!("Toutes les {weeks_per_block} sem. (par bloc)"),
+            sep => {
+                format!("Toutes les {weeks_per_block} sem. (par bloc, écart min. {sep} sem.)")
+            }
+        },
+        SubjectPeriodicity::AmountForEveryArbitraryBlock {
+            blocks: _,
+            minimum_week_separation,
+        } => match *minimum_week_separation {
+            0 => String::from("Découpage en blocs"),
+            1 => String::from("Découpage en blocs (écart min. 1 sem.)"),
+            sep => format!("Découpage en blocs (écart min. {sep} sem.)"),
+        },
+    };
+
+    (summary_line, periodicity_line)
 }
 
 /// Builds the list of groups and their enrolled student names for the popover
@@ -1555,5 +2116,240 @@ mod tests {
         assert_eq!(groups[1].students, vec!["Diane Bernard"]);
         assert_eq!(groups[2].title, "Groupe 3");
         assert!(groups[2].students.is_empty());
+    }
+
+    #[test]
+    fn visible_subject_move_targets_skips_non_interrogation_subjects_and_matches_change_position() {
+        use collomatique_state::AppState;
+        use collomatique_state::traits::Manager;
+        use collomatique_state_colloscopes::subjects::{Subject, SubjectParameters};
+        use collomatique_state_colloscopes::{Data, NewId, NonEmptyRangeInclusive, Op, SubjectOp};
+        use collomatique_time::NonZeroMinutes;
+        use std::num::NonZeroU32;
+
+        let make_interrog = || SubjectInterrogationParameters {
+            students_per_group: NonEmptyRangeInclusive::new(
+                NonZeroU32::new(2).unwrap()..=NonZeroU32::new(3).unwrap(),
+            )
+            .unwrap(),
+            groups_per_interrogation: NonEmptyRangeInclusive::new(
+                NonZeroU32::new(1).unwrap()..=NonZeroU32::new(1).unwrap(),
+            )
+            .unwrap(),
+            duration: NonZeroMinutes::new(60).unwrap(),
+            take_duration_into_account: true,
+            periodicity: SubjectPeriodicity::OnceForEveryBlockOfWeeks {
+                weeks_per_block: NonZeroU32::new(1).unwrap(),
+                minimum_week_separation: NonZeroU32::new(1).unwrap(),
+            },
+        };
+
+        let mut state = AppState::<Data, String>::new(Data::default());
+        let mut add = |after: Option<SubjectId>, name: &str, with_interrog: bool| {
+            let subj = Subject {
+                parameters: SubjectParameters {
+                    name: name.into(),
+                    interrogation_parameters: with_interrog.then(make_interrog),
+                },
+                ..Default::default()
+            };
+            match state
+                .apply(Op::Subject(SubjectOp::AddAfter(after, subj)), "test".into())
+                .unwrap()
+            {
+                Some(NewId::SubjectId(id)) => id,
+                other => panic!("expected SubjectId, got {other:?}"),
+            }
+        };
+
+        // Order: [A(vis), X(hidden), B(vis), Y(hidden), C(vis)]
+        let a = add(None, "A", true);
+        let x = add(Some(a), "X", false);
+        let b = add(Some(x), "B", true);
+        let y = add(Some(b), "Y", false);
+        let c = add(Some(y), "C", true);
+
+        let subjects = &state.get_data().get_inner_data().params.subjects;
+        assert_eq!(visible_subject_move_targets(subjects, a), (None, Some(2)));
+        assert_eq!(
+            visible_subject_move_targets(subjects, b),
+            (Some(0), Some(4))
+        );
+        assert_eq!(visible_subject_move_targets(subjects, c), (Some(2), None));
+
+        // Applying Move Down on A swaps A past X and B -> visible order [B, A, C]
+        let down_target = visible_subject_move_targets(subjects, a).1.unwrap();
+        let mut moved_down = state.clone();
+        moved_down
+            .apply(
+                Op::Subject(SubjectOp::ChangePosition(a, down_target)),
+                "down".into(),
+            )
+            .unwrap();
+        let visible_after_down: Vec<SubjectId> = moved_down
+            .get_data()
+            .get_inner_data()
+            .params
+            .subjects
+            .ordered_subject_list
+            .iter()
+            .filter(|(_, s)| s.parameters.interrogation_parameters.is_some())
+            .map(|(id, _)| id)
+            .collect();
+        assert_eq!(visible_after_down, vec![b, a, c]);
+
+        // Applying Move Up on C swaps C past Y and B -> visible order [A, C, B]
+        let up_target =
+            visible_subject_move_targets(&state.get_data().get_inner_data().params.subjects, c)
+                .0
+                .unwrap();
+        let mut moved_up = state.clone();
+        moved_up
+            .apply(
+                Op::Subject(SubjectOp::ChangePosition(c, up_target)),
+                "up".into(),
+            )
+            .unwrap();
+        let visible_after_up: Vec<SubjectId> = moved_up
+            .get_data()
+            .get_inner_data()
+            .params
+            .subjects
+            .ordered_subject_list
+            .iter()
+            .filter(|(_, s)| s.parameters.interrogation_parameters.is_some())
+            .map(|(id, _)| id)
+            .collect();
+        assert_eq!(visible_after_up, vec![a, c, b]);
+    }
+
+    #[test]
+    fn format_subject_interrogation_summary_covers_all_periodicities() {
+        use collomatique_state_colloscopes::NonEmptyRangeInclusive;
+        use collomatique_time::NonZeroMinutes;
+        use std::num::NonZeroU32;
+
+        let base =
+            |periodicity: SubjectPeriodicity,
+             students: (u32, u32),
+             groups: (u32, u32),
+             duration: u32,
+             take_duration_into_account: bool| SubjectInterrogationParameters {
+                students_per_group: NonEmptyRangeInclusive::new(
+                    NonZeroU32::new(students.0).unwrap()..=NonZeroU32::new(students.1).unwrap(),
+                )
+                .unwrap(),
+                groups_per_interrogation: NonEmptyRangeInclusive::new(
+                    NonZeroU32::new(groups.0).unwrap()..=NonZeroU32::new(groups.1).unwrap(),
+                )
+                .unwrap(),
+                duration: NonZeroMinutes::new(duration).unwrap(),
+                take_duration_into_account,
+                periodicity,
+            };
+
+        let (s1, p1) = format_subject_interrogation_summary(&base(
+            SubjectPeriodicity::AmountInYear {
+                interrogation_count_in_year: NonEmptyRangeInclusive::new(4..=6).unwrap(),
+                minimum_week_separation: 2,
+            },
+            (1, 1),
+            (1, 1),
+            60,
+            true,
+        ));
+        assert_eq!(s1, "1 élève/groupe · 1 groupe/colle · 60 min");
+        assert_eq!(p1, "4 à 6 colles/an (écart min. 2 sem.)");
+
+        let (s2, p2) = format_subject_interrogation_summary(&base(
+            SubjectPeriodicity::AmountInYear {
+                interrogation_count_in_year: NonEmptyRangeInclusive::new(5..=5).unwrap(),
+                minimum_week_separation: 0,
+            },
+            (2, 3),
+            (1, 2),
+            45,
+            false,
+        ));
+        assert_eq!(
+            s2,
+            "2 à 3 élèves/groupe · 1 à 2 groupes/colle · 45 min (non comptées)"
+        );
+        assert_eq!(p2, "5 colles/an");
+
+        let (_, p3) = format_subject_interrogation_summary(&base(
+            SubjectPeriodicity::ExactlyPeriodic {
+                periodicity_in_weeks: NonZeroU32::new(2).unwrap(),
+            },
+            (3, 3),
+            (1, 1),
+            60,
+            true,
+        ));
+        assert_eq!(p3, "Toutes les 2 sem. (glissantes)");
+
+        let (_, p4) = format_subject_interrogation_summary(&base(
+            SubjectPeriodicity::OnceForEveryBlockOfWeeks {
+                weeks_per_block: NonZeroU32::new(2).unwrap(),
+                minimum_week_separation: NonZeroU32::new(1).unwrap(),
+            },
+            (3, 3),
+            (1, 1),
+            60,
+            true,
+        ));
+        assert_eq!(p4, "Toutes les 2 sem. (par bloc)");
+
+        let (_, p5) = format_subject_interrogation_summary(&base(
+            SubjectPeriodicity::OnceForEveryBlockOfWeeks {
+                weeks_per_block: NonZeroU32::new(3).unwrap(),
+                minimum_week_separation: NonZeroU32::new(2).unwrap(),
+            },
+            (3, 3),
+            (1, 1),
+            60,
+            true,
+        ));
+        assert_eq!(p5, "Toutes les 3 sem. (par bloc, écart min. 2 sem.)");
+
+        let (_, p6) = format_subject_interrogation_summary(&base(
+            SubjectPeriodicity::AmountForEveryArbitraryBlock {
+                blocks: vec![],
+                minimum_week_separation: 0,
+            },
+            (3, 3),
+            (1, 1),
+            60,
+            true,
+        ));
+        assert_eq!(p6, "Découpage en blocs");
+
+        let (_, p7) = format_subject_interrogation_summary(&base(
+            SubjectPeriodicity::AmountForEveryArbitraryBlock {
+                blocks: vec![],
+                minimum_week_separation: 1,
+            },
+            (3, 3),
+            (1, 1),
+            60,
+            true,
+        ));
+        assert_eq!(p7, "Découpage en blocs (écart min. 1 sem.)");
+
+        let (_, p8) = format_subject_interrogation_summary(&base(
+            SubjectPeriodicity::AmountForEveryArbitraryBlock {
+                blocks: vec![],
+                minimum_week_separation: 3,
+            },
+            (3, 3),
+            (1, 1),
+            60,
+            true,
+        ));
+        assert_eq!(p8, "Découpage en blocs (écart min. 3 sem.)");
+
+        for text in [&s1, &p1, &s2, &p2, &p3, &p4, &p5, &p6, &p7, &p8] {
+            assert!(!text.contains('—') && !text.contains('―'));
+        }
     }
 }

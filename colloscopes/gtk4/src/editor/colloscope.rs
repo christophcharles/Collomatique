@@ -511,8 +511,12 @@ impl Colloscope {
     fn has_colloscope_grid(&self) -> bool {
         !self.params.periods.is_empty()
             && self.params.count_weeks() > 0
-            && !self.params.subjects.ordered_subject_list.is_empty()
-            && self.params.slots.all_slots().next().is_some()
+            && self
+                .params
+                .subjects
+                .ordered_subject_list
+                .iter()
+                .any(|(_, s)| s.parameters.interrogation_parameters.is_some())
     }
 
     fn has_group_lists(&self) -> bool {
@@ -597,6 +601,29 @@ impl Component for Colloscope {
                                         set_halign: gtk::Align::Start,
                                         set_xalign: 0.0,
                                         set_label: "Nouvelle période…",
+                                    },
+                                },
+                            },
+
+                            #[name(add_subject_btn)]
+                            gtk::Button {
+                                add_css_class: "flat",
+                                set_hexpand: true,
+                                set_tooltip_text: Some("Ajouter une nouvelle matière"),
+
+                                gtk::Box {
+                                    set_orientation: gtk::Orientation::Horizontal,
+                                    set_spacing: 8,
+
+                                    gtk::Image {
+                                        set_icon_name: Some("accessories-dictionary-symbolic"),
+                                    },
+
+                                    gtk::Label {
+                                        set_use_markup: false,
+                                        set_halign: gtk::Align::Start,
+                                        set_xalign: 0.0,
+                                        set_label: "Nouvelle matière…",
                                     },
                                 },
                             },
@@ -996,6 +1023,16 @@ impl Component for Colloscope {
                     btn.popdown();
                 }
                 input_sender.emit(ColloscopeInput::DirectEdit(DirectEditRequest::AddPeriod));
+            });
+        }
+        {
+            let input_sender = sender.input_sender().clone();
+            let menu_weak = widgets.add_menu_button.downgrade();
+            widgets.add_subject_btn.connect_clicked(move |_| {
+                if let Some(btn) = menu_weak.upgrade() {
+                    btn.popdown();
+                }
+                input_sender.emit(ColloscopeInput::DirectEdit(DirectEditRequest::AddSubject));
             });
         }
         {
