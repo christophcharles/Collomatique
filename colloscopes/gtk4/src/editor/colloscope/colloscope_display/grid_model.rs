@@ -423,25 +423,43 @@ pub(crate) struct SlotRowModel {
     pub is_subject_last: bool,
     pub teacher_name: String,
     pub slot_time: String,
+    pub slot_details: Option<String>,
     pub orientation: TextOrientation,
     pub row_bg: Rgb,
     pub cells: Vec<GridCell>,
 }
 
 impl SlotRowModel {
-    pub fn teacher_tooltip(&self) -> String {
-        format!(
-            "{} : {}\nCliquer pour gérer le colleur",
-            self.subject_name, self.teacher_name,
-        )
+    pub fn row_header_tooltip(&self) -> String {
+        let mut lines = vec![format!(
+            "{} : {} · {}",
+            self.subject_name, self.teacher_name, self.slot_time,
+        )];
+        if let Some(details) = &self.slot_details {
+            lines.push(details.clone());
+        }
+        lines.push("Cliquer pour configurer le créneau ou le colleur".to_string());
+        lines.join("\n")
     }
+}
 
-    pub fn slot_tooltip(&self) -> String {
-        format!(
-            "{} : {}\nCliquer pour configurer le créneau",
-            self.teacher_name, self.slot_time,
-        )
+pub(crate) fn format_slot_details(
+    params: &Parameters,
+    slot: &collomatique_state_colloscopes::slots::Slot,
+) -> Option<String> {
+    let mut detail_parts = Vec::new();
+    if let Some(wp_id) = slot.week_pattern
+        && let Some(pattern) = params.week_patterns.week_pattern_map.get(&wp_id)
+    {
+        detail_parts.push(pattern.name.clone());
     }
+    if !slot.extra_info.is_empty() {
+        detail_parts.push(slot.extra_info.clone());
+    }
+    if slot.cost != 0 {
+        detail_parts.push(format!("coût : {}", slot.cost));
+    }
+    (!detail_parts.is_empty()).then(|| detail_parts.join(" · "))
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -764,6 +782,7 @@ impl GridModel {
                     .desc;
                 let teacher_name = format!("{} {}", teacher_desc.firstname, teacher_desc.surname);
                 let slot_time = slot.start_time.capitalize();
+                let slot_details = format_slot_details(params, slot);
                 let orientation = display_config.resolved_slot_orientation(*slot_id, subject);
 
                 let mut cells = Vec::with_capacity(weeks.len());
@@ -845,6 +864,7 @@ impl GridModel {
                     is_subject_last: slot_idx + 1 == row_count,
                     teacher_name,
                     slot_time,
+                    slot_details,
                     orientation,
                     row_bg,
                     cells,
@@ -2206,10 +2226,10 @@ mod tests {
     }
 
     #[test]
-    fn slot_row_teacher_and_slot_tooltips() {
+    fn slot_row_header_tooltip_combines_slot_and_teacher_info() {
         use collomatique_state_colloscopes::ids::Id;
 
-        let row = SlotRowModel {
+        let mut row = SlotRowModel {
             slot_id: unsafe { SlotId::new(1) },
             subject_id: unsafe { SubjectId::new(1) },
             subject_name: "Maths".to_string(),
@@ -2218,18 +2238,21 @@ mod tests {
             is_subject_last: true,
             teacher_name: "Alice Martin".to_string(),
             slot_time: "Lundi 14h00".to_string(),
+            slot_details: None,
             orientation: TextOrientation::Horizontal,
             row_bg: Rgb::new(255, 255, 255),
             cells: Vec::new(),
         };
 
         assert_eq!(
-            row.teacher_tooltip(),
-            "Maths : Alice Martin\nCliquer pour gérer le colleur"
+            row.row_header_tooltip(),
+            "Maths : Alice Martin · Lundi 14h00\nCliquer pour configurer le créneau ou le colleur"
         );
+
+        row.slot_details = Some("Semaines paires · Salle 102".to_string());
         assert_eq!(
-            row.slot_tooltip(),
-            "Alice Martin : Lundi 14h00\nCliquer pour configurer le créneau"
+            row.row_header_tooltip(),
+            "Maths : Alice Martin · Lundi 14h00\nSemaines paires · Salle 102\nCliquer pour configurer le créneau ou le colleur"
         );
     }
 

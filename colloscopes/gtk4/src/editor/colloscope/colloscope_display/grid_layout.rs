@@ -76,12 +76,6 @@ pub(crate) enum ResizeHandle {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) enum FixedColKind {
-    Teacher,
-    Time,
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum CornerColKind {
     Subject,
     Teacher,
@@ -104,7 +98,6 @@ pub(crate) enum HitTarget {
     },
     RowHeader {
         row: usize,
-        col: FixedColKind,
     },
     SubjectBlockHeader {
         block_idx: usize,
@@ -523,12 +516,7 @@ impl GridLayout {
                     if self.row_is_placeholder.get(row).copied().unwrap_or(false) {
                         HitTarget::EmptySubjectRow { row }
                     } else {
-                        let col = if content_x < self.subject_col_w + self.teacher_col_w {
-                            FixedColKind::Teacher
-                        } else {
-                            FixedColKind::Time
-                        };
-                        HitTarget::RowHeader { row, col }
+                        HitTarget::RowHeader { row }
                     }
                 } else {
                     HitTarget::None
@@ -769,14 +757,13 @@ impl GridLayout {
         })
     }
 
-    /// Widget-space rectangle of a row's Teacher or Time header cell, clipped
-    /// to the visible left pane. Returns `None` if completely scrolled out of
-    /// view.
+    /// Widget-space rectangle of a row's unified Teacher + Time header cell,
+    /// clipped to the visible left pane. Returns `None` if completely scrolled
+    /// out of view.
     #[allow(clippy::too_many_arguments)]
     pub fn row_header_viewport_rect(
         &self,
         row: usize,
-        col: FixedColKind,
         scroll_x: f64,
         scroll_y: f64,
         viewport_w: f64,
@@ -788,10 +775,8 @@ impl GridLayout {
         let freeze_left = self.effective_freeze_left(viewport_w, frozen);
         let freeze_top = self.effective_freeze_top(viewport_h, frozen);
 
-        let (cx, cw) = match col {
-            FixedColKind::Teacher => (self.subject_col_w, self.teacher_col_w),
-            FixedColKind::Time => (self.subject_col_w + self.teacher_col_w, self.time_col_w),
-        };
+        let cx = self.subject_col_w;
+        let cw = self.teacher_col_w + self.time_col_w;
 
         let vx = if freeze_left { cx } else { cx - scroll_x };
         let vy = ry - scroll_y;
@@ -1020,6 +1005,7 @@ mod tests {
                     is_subject_last: r + 1 == r_count,
                     teacher_name: "Alice Martin".to_string(),
                     slot_time: "Lundi 14h00".to_string(),
+                    slot_details: None,
                     orientation: TextOrientation::Horizontal,
                     row_bg: Rgb::new(255, 255, 255),
                     cells,
@@ -1136,7 +1122,7 @@ mod tests {
         );
         assert_eq!(target, HitTarget::WeekHeader { col: 2 });
 
-        // Frozen left column scrolls vertically only
+        // Frozen left columns (both Teacher and Time) resolve to the unified RowHeader
         let target = layout.hit_test(
             layout.subject_col_w + 10.0,
             layout.frozen_top_h + 5.0,
@@ -1146,13 +1132,17 @@ mod tests {
             vh,
             true,
         );
-        assert_eq!(
-            target,
-            HitTarget::RowHeader {
-                row: 2,
-                col: FixedColKind::Teacher
-            }
+        assert_eq!(target, HitTarget::RowHeader { row: 2 });
+        let target = layout.hit_test(
+            layout.subject_col_w + layout.teacher_col_w + 10.0,
+            layout.frozen_top_h + 5.0,
+            scroll_x,
+            scroll_y,
+            vw,
+            vh,
+            true,
         );
+        assert_eq!(target, HitTarget::RowHeader { row: 2 });
 
         // Body cell scrolls both ways
         let target = layout.hit_test(
@@ -1447,7 +1437,7 @@ mod tests {
     }
 
     #[test]
-    fn row_header_viewport_rect_respects_freeze_scroll_and_col_kind() {
+    fn row_header_viewport_rect_respects_freeze_and_scroll() {
         let mut model = dummy_model(&[8], &[4], false, false);
         if let GridRow::Slot(r) = &mut model.rows[1] {
             r.orientation = TextOrientation::Vertical;
@@ -1459,69 +1449,48 @@ mod tests {
         let layout = GridLayout::compute(&model, &hints, ColumnWidthOverrides::default());
         let vw = 900.0;
         let vh = 500.0;
+        let combined_w = layout.teacher_col_w + layout.time_col_w;
 
-        // Frozen: horizontal scroll leaves Teacher and Time at their fixed positions
-        // and respects variable row height on row 1 (60 + 12 = 72)
-        let teacher_rect = layout
-            .row_header_viewport_rect(1, FixedColKind::Teacher, 180.0, 0.0, vw, vh, true)
-            .expect("teacher header should be visible");
-        assert!((teacher_rect.x - layout.subject_col_w).abs() < 1e-6);
-        assert!((teacher_rect.width - layout.teacher_col_w).abs() < 1e-6);
-        assert!((teacher_rect.y - layout.row_y[1]).abs() < 1e-6);
-        assert!((teacher_rect.height - 72.0).abs() < 1e-6);
-
-        let time_rect = layout
-            .row_header_viewport_rect(1, FixedColKind::Time, 180.0, 0.0, vw, vh, true)
-            .expect("time header should be visible");
-        assert!((time_rect.x - (layout.subject_col_w + layout.teacher_col_w)).abs() < 1e-6);
-        assert!((time_rect.width - layout.time_col_w).abs() < 1e-6);
-        assert!((time_rect.height - 72.0).abs() < 1e-6);
+        // Frozen: horizontal scroll leaves the unified Teacher+Time header at its fixed
+        // position and respects variable row height on row 1 (60 + 12 = 72)
+        let unified_rect = layout
+            .row_header_viewport_rect(1, 180.0, 0.0, vw, vh, true)
+            .expect("unified row header should be visible");
+        assert!((unified_rect.x - layout.subject_col_w).abs() < 1e-6);
+        assert!((unified_rect.width - combined_w).abs() < 1e-6);
+        assert!((unified_rect.y - layout.row_y[1]).abs() < 1e-6);
+        assert!((unified_rect.height - 72.0).abs() < 1e-6);
 
         // Frozen: vertical scroll hides row 0 behind frozen_top_h and clips row 1
         assert!(
             layout
-                .row_header_viewport_rect(0, FixedColKind::Teacher, 0.0, ROW_HEIGHT, vw, vh, true)
+                .row_header_viewport_rect(0, 0.0, ROW_HEIGHT, vw, vh, true)
                 .is_none()
         );
         let clipped_row1 = layout
-            .row_header_viewport_rect(1, FixedColKind::Time, 0.0, ROW_HEIGHT + 20.0, vw, vh, true)
+            .row_header_viewport_rect(1, 0.0, ROW_HEIGHT + 20.0, vw, vh, true)
             .expect("partially visible row 1 should clip to frozen_top_h");
         assert!((clipped_row1.y - layout.frozen_top_h).abs() < 1e-6);
         assert!((clipped_row1.height - 52.0).abs() < 1e-6);
 
-        // Unfrozen: horizontal scroll can hide Teacher while Time stays visible
+        // Unfrozen: horizontal scroll clips past Teacher leaving Time visible, then hides past Time
         let scroll_past_teacher = layout.subject_col_w + layout.teacher_col_w;
+        let unfrozen_clipped = layout
+            .row_header_viewport_rect(0, scroll_past_teacher, 0.0, vw, vh, false)
+            .expect("remaining time portion should sit at x=0 when scrolled past teacher");
+        assert!((unfrozen_clipped.x - 0.0).abs() < 1e-6);
+        assert!((unfrozen_clipped.width - layout.time_col_w).abs() < 1e-6);
+
         assert!(
             layout
-                .row_header_viewport_rect(
-                    0,
-                    FixedColKind::Teacher,
-                    scroll_past_teacher,
-                    0.0,
-                    vw,
-                    vh,
-                    false
-                )
+                .row_header_viewport_rect(0, layout.frozen_left_w, 0.0, vw, vh, false)
                 .is_none()
         );
-        let unfrozen_time = layout
-            .row_header_viewport_rect(
-                0,
-                FixedColKind::Time,
-                scroll_past_teacher,
-                0.0,
-                vw,
-                vh,
-                false,
-            )
-            .expect("time header should sit at x=0 when scrolled past teacher");
-        assert!((unfrozen_time.x - 0.0).abs() < 1e-6);
-        assert!((unfrozen_time.width - layout.time_col_w).abs() < 1e-6);
 
         // Out-of-bounds row returns None
         assert!(
             layout
-                .row_header_viewport_rect(99, FixedColKind::Teacher, 0.0, 0.0, vw, vh, true)
+                .row_header_viewport_rect(99, 0.0, 0.0, vw, vh, true)
                 .is_none()
         );
     }

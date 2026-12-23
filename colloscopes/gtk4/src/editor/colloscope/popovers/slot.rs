@@ -8,14 +8,18 @@ use gtk::prelude::{
 use relm4::gtk;
 use relm4::{Component, ComponentParts, ComponentSender};
 
-use collomatique_state_colloscopes::{SlotId, TextOrientation};
+use collomatique_state_colloscopes::{SlotId, TeacherId, TextOrientation};
 
 #[derive(Debug, Clone)]
 pub struct PopoverOpenData {
     pub slot_id: SlotId,
     pub title: String,
-    pub subtitle: String,
+    pub time_subtitle: String,
     pub details: Option<String>,
+    pub teacher_id: TeacherId,
+    pub teacher_name: String,
+    pub teacher_slots_summary: String,
+    pub teacher_subjects_summary: String,
     pub default_orientation: TextOrientation,
     pub forced_orientation: Option<TextOrientation>,
     pub can_move_up: bool,
@@ -26,8 +30,12 @@ pub struct PopoverOpenData {
 #[derive(Debug, Clone)]
 pub struct PopoverSyncData {
     pub title: String,
-    pub subtitle: String,
+    pub time_subtitle: String,
     pub details: Option<String>,
+    pub teacher_id: TeacherId,
+    pub teacher_name: String,
+    pub teacher_slots_summary: String,
+    pub teacher_subjects_summary: String,
     pub default_orientation: TextOrientation,
     pub forced_orientation: Option<TextOrientation>,
     pub can_move_up: bool,
@@ -42,6 +50,7 @@ pub enum PopoverInput {
     Closed,
     SelectOrientation(Option<TextOrientation>),
     EditClicked,
+    EditTeacherClicked,
     MoveUpClicked,
     MoveDownClicked,
     DeleteClicked,
@@ -51,6 +60,7 @@ pub enum PopoverInput {
 pub enum PopoverOutput {
     SetSlotOrientation(SlotId, Option<TextOrientation>),
     Edit(SlotId),
+    EditTeacher(TeacherId),
     MoveUp(SlotId),
     MoveDown(SlotId),
     Delete(SlotId),
@@ -59,9 +69,13 @@ pub enum PopoverOutput {
 
 pub struct Popover {
     open_slot: Option<SlotId>,
+    teacher_id: Option<TeacherId>,
     title: String,
-    subtitle: String,
+    time_subtitle: String,
     details: Option<String>,
+    teacher_name: String,
+    teacher_slots_summary: String,
+    teacher_subjects_summary: String,
     default_orientation: TextOrientation,
     forced_orientation: Option<TextOrientation>,
     can_move_up: bool,
@@ -82,11 +96,31 @@ impl Popover {
         let Some(slot_id) = self.open_slot.take() else {
             return;
         };
+        self.teacher_id = None;
         self.suppress_closed.set(true);
         root.popdown();
         self.suppress_closed.set(false);
         sender.output(PopoverOutput::Closed).unwrap();
         sender.output(build_output(slot_id)).unwrap();
+    }
+
+    fn trigger_teacher_action(
+        &mut self,
+        root: &gtk::Popover,
+        sender: &ComponentSender<Self>,
+        build_output: impl FnOnce(TeacherId) -> PopoverOutput,
+    ) {
+        if self.open_slot.take().is_none() {
+            return;
+        }
+        let Some(teacher_id) = self.teacher_id.take() else {
+            return;
+        };
+        self.suppress_closed.set(true);
+        root.popdown();
+        self.suppress_closed.set(false);
+        sender.output(PopoverOutput::Closed).unwrap();
+        sender.output(build_output(teacher_id)).unwrap();
     }
 }
 
@@ -126,7 +160,7 @@ impl Component for Popover {
                 set_margin_start: 12,
                 set_margin_end: 12,
 
-                // Header (subject title + edit icon button, then teacher · time subtitle & optional details)
+                // Header (subject title + edit icon button, then time subtitle & optional details)
                 gtk::Box {
                     set_orientation: gtk::Orientation::Vertical,
                     set_spacing: 2,
@@ -168,9 +202,9 @@ impl Component for Popover {
                         set_xalign: 0.0,
                         set_ellipsize: pango::EllipsizeMode::End,
                         #[watch]
-                        set_label: &model.subtitle,
+                        set_label: &model.time_subtitle,
                         #[watch]
-                        set_tooltip_text: Some(&model.subtitle),
+                        set_tooltip_text: Some(&model.time_subtitle),
                     },
 
                     gtk::Label {
@@ -188,6 +222,90 @@ impl Component for Popover {
                         set_label: model.details.as_deref().unwrap_or(""),
                         #[watch]
                         set_tooltip_text: model.details.as_deref(),
+                    },
+                },
+
+                // Teacher card
+                gtk::Box {
+                    add_css_class: "card",
+
+                    gtk::Box {
+                        set_orientation: gtk::Orientation::Horizontal,
+                        set_spacing: 8,
+                        set_hexpand: true,
+                        set_margin_top: 8,
+                        set_margin_bottom: 8,
+                        set_margin_start: 10,
+                        set_margin_end: 8,
+
+                        gtk::Box {
+                            set_orientation: gtk::Orientation::Vertical,
+                            set_spacing: 2,
+                            set_hexpand: true,
+
+                            gtk::Box {
+                                set_orientation: gtk::Orientation::Horizontal,
+                                set_spacing: 6,
+
+                                gtk::Image {
+                                    set_icon_name: Some("avatar-default-symbolic"),
+                                    set_pixel_size: 16,
+                                    add_css_class: "dimmed",
+                                    set_valign: gtk::Align::Center,
+                                },
+
+                                gtk::Label {
+                                    add_css_class: "caption-heading",
+                                    set_use_markup: false,
+                                    set_hexpand: true,
+                                    set_halign: gtk::Align::Start,
+                                    set_valign: gtk::Align::Center,
+                                    set_xalign: 0.0,
+                                    set_ellipsize: pango::EllipsizeMode::End,
+                                    set_max_width_chars: 22,
+                                    #[watch]
+                                    set_label: &model.teacher_name,
+                                    #[watch]
+                                    set_tooltip_text: Some(&model.teacher_name),
+                                },
+                            },
+
+                            gtk::Label {
+                                add_css_class: "dimmed",
+                                add_css_class: "caption",
+                                set_use_markup: false,
+                                set_halign: gtk::Align::Start,
+                                set_xalign: 0.0,
+                                set_ellipsize: pango::EllipsizeMode::End,
+                                set_max_width_chars: 30,
+                                #[watch]
+                                set_label: &model.teacher_slots_summary,
+                                #[watch]
+                                set_tooltip_text: Some(&model.teacher_slots_summary),
+                            },
+
+                            gtk::Label {
+                                add_css_class: "dimmed",
+                                add_css_class: "caption",
+                                set_use_markup: false,
+                                set_halign: gtk::Align::Start,
+                                set_xalign: 0.0,
+                                set_wrap: true,
+                                set_wrap_mode: pango::WrapMode::WordChar,
+                                set_max_width_chars: 30,
+                                #[watch]
+                                set_label: &model.teacher_subjects_summary,
+                            },
+                        },
+
+                        gtk::Button {
+                            set_icon_name: "document-edit-symbolic",
+                            add_css_class: "flat",
+                            add_css_class: "circular",
+                            set_valign: gtk::Align::Center,
+                            set_tooltip_text: Some("Modifier les informations du colleur"),
+                            connect_clicked => PopoverInput::EditTeacherClicked,
+                        },
                     },
                 },
 
@@ -365,9 +483,13 @@ impl Component for Popover {
     ) -> ComponentParts<Self> {
         let model = Self {
             open_slot: None,
+            teacher_id: None,
             title: String::new(),
-            subtitle: String::new(),
+            time_subtitle: String::new(),
             details: None,
+            teacher_name: String::new(),
+            teacher_slots_summary: String::new(),
+            teacher_subjects_summary: String::new(),
             default_orientation: TextOrientation::Horizontal,
             forced_orientation: None,
             can_move_up: false,
@@ -415,9 +537,13 @@ impl Component for Popover {
         match msg {
             PopoverInput::Open(data) => {
                 self.open_slot = Some(data.slot_id);
+                self.teacher_id = Some(data.teacher_id);
                 self.title = data.title;
-                self.subtitle = data.subtitle;
+                self.time_subtitle = data.time_subtitle;
                 self.details = data.details;
+                self.teacher_name = data.teacher_name;
+                self.teacher_slots_summary = data.teacher_slots_summary;
+                self.teacher_subjects_summary = data.teacher_subjects_summary;
                 self.default_orientation = data.default_orientation;
                 self.forced_orientation = data.forced_orientation;
                 self.can_move_up = data.can_move_up;
@@ -428,9 +554,13 @@ impl Component for Popover {
                 if self.open_slot.is_none() {
                     return;
                 }
+                self.teacher_id = Some(data.teacher_id);
                 self.title = data.title;
-                self.subtitle = data.subtitle;
+                self.time_subtitle = data.time_subtitle;
                 self.details = data.details;
+                self.teacher_name = data.teacher_name;
+                self.teacher_slots_summary = data.teacher_slots_summary;
+                self.teacher_subjects_summary = data.teacher_subjects_summary;
                 self.default_orientation = data.default_orientation;
                 self.forced_orientation = data.forced_orientation;
                 self.can_move_up = data.can_move_up;
@@ -438,11 +568,13 @@ impl Component for Popover {
             }
             PopoverInput::Close => {
                 if self.open_slot.take().is_some() {
+                    self.teacher_id = None;
                     self.pending_popdown = true;
                 }
             }
             PopoverInput::Closed => {
                 if !root.is_visible() && self.open_slot.take().is_some() {
+                    self.teacher_id = None;
                     sender.output(PopoverOutput::Closed).unwrap();
                 }
             }
@@ -461,6 +593,9 @@ impl Component for Popover {
             }
             PopoverInput::EditClicked => {
                 self.trigger_action(root, &sender, PopoverOutput::Edit);
+            }
+            PopoverInput::EditTeacherClicked => {
+                self.trigger_teacher_action(root, &sender, PopoverOutput::EditTeacher);
             }
             PopoverInput::MoveUpClicked => {
                 if !self.can_move_up {

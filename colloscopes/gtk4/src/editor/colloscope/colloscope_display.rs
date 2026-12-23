@@ -27,7 +27,7 @@ use crate::editor::entity_dialogs::DirectEditRequest;
 use super::popovers::interrogation::{
     self, PopoverGroupInfo, PopoverInput, PopoverOpenData, PopoverSyncData,
 };
-use super::popovers::{period, slot, subject, subjects_list, teacher, teachers_list, week};
+use super::popovers::{period, slot, subject, subjects_list, teachers_list, week};
 
 mod grid_canvas;
 mod grid_layout;
@@ -36,7 +36,8 @@ mod grid_model;
 use grid_canvas::{ColloscopeGridCanvas, OpenPopoverTarget};
 pub(super) use grid_model::Rgb;
 use grid_model::{
-    GridModel, format_period_duration, format_subjects_summary, format_teachers_summary,
+    GridModel, format_period_duration, format_slot_details, format_subjects_summary,
+    format_teachers_summary,
 };
 
 const SCROLLBAR_SHOW_HYSTERESIS_PX: f64 = 16.0;
@@ -46,7 +47,6 @@ pub enum PopoverKind {
     Interrogation,
     WeekColor,
     Period,
-    Teacher,
     Slot,
     Subject,
     TeachersList,
@@ -59,7 +59,6 @@ impl OpenPopoverTarget {
             Self::Cell(_, _) => PopoverKind::Interrogation,
             Self::WeekHeader(_) => PopoverKind::WeekColor,
             Self::PeriodHeader(_) => PopoverKind::Period,
-            Self::TeacherCell(_) => PopoverKind::Teacher,
             Self::SlotCell(_) => PopoverKind::Slot,
             Self::SubjectBlock(_) => PopoverKind::Subject,
             Self::TeachersCorner => PopoverKind::TeachersList,
@@ -76,7 +75,6 @@ pub enum DisplayInput {
     CellClicked(SlotId, WeekId, gtk::gdk::Rectangle),
     WeekHeaderClicked(WeekId, gtk::gdk::Rectangle),
     PeriodHeaderClicked(PeriodId, gtk::gdk::Rectangle),
-    TeacherCellClicked(SlotId, gtk::gdk::Rectangle),
     SlotCellClicked(SlotId, gtk::gdk::Rectangle),
     SubjectBlockClicked(SubjectId, gtk::gdk::Rectangle),
     EmptySubjectRowClicked(SubjectId, gtk::gdk::Rectangle),
@@ -137,7 +135,6 @@ pub struct Display {
     interrogation_popover: Controller<interrogation::Popover>,
     week_color_popover: Controller<week::Popover>,
     period_popover: Controller<period::Popover>,
-    teacher_popover: Controller<teacher::Popover>,
     slot_popover: Controller<slot::Popover>,
     subject_popover: Controller<subject::Popover>,
     teachers_list_popover: Controller<teachers_list::Popover>,
@@ -284,12 +281,6 @@ impl Component for Display {
         }
         {
             let input_sender = sender.input_sender().clone();
-            canvas.set_on_teacher_cell_clicked(move |slot_id, rect| {
-                input_sender.emit(DisplayInput::TeacherCellClicked(slot_id, rect));
-            });
-        }
-        {
-            let input_sender = sender.input_sender().clone();
             canvas.set_on_slot_cell_clicked(move |slot_id, rect| {
                 input_sender.emit(DisplayInput::SlotCellClicked(slot_id, rect));
             });
@@ -376,19 +367,6 @@ impl Component for Display {
                     }
                 });
 
-        let teacher_popover = teacher::Popover::builder().launch(()).forward(
-            sender.input_sender(),
-            |msg| match msg {
-                teacher::PopoverOutput::Edit(teacher_id) => {
-                    DisplayInput::PopoverEditTeacher(teacher_id)
-                }
-                teacher::PopoverOutput::Delete(teacher_id) => {
-                    DisplayInput::PopoverDeleteTeacher(teacher_id)
-                }
-                teacher::PopoverOutput::Closed => DisplayInput::PopoverClosed(PopoverKind::Teacher),
-            },
-        );
-
         let slot_popover =
             slot::Popover::builder()
                 .launch(())
@@ -397,6 +375,9 @@ impl Component for Display {
                         DisplayInput::PopoverSetSlotOrientation(slot_id, orientation)
                     }
                     slot::PopoverOutput::Edit(slot_id) => DisplayInput::PopoverEditSlot(slot_id),
+                    slot::PopoverOutput::EditTeacher(teacher_id) => {
+                        DisplayInput::PopoverEditTeacher(teacher_id)
+                    }
                     slot::PopoverOutput::MoveUp(slot_id) => {
                         DisplayInput::PopoverMoveSlotUp(slot_id)
                     }
@@ -482,7 +463,6 @@ impl Component for Display {
             interrogation_popover,
             week_color_popover,
             period_popover,
-            teacher_popover,
             slot_popover,
             subject_popover,
             teachers_list_popover,
@@ -507,7 +487,6 @@ impl Component for Display {
         let interrogation_widget = model.interrogation_popover.widget().clone();
         let week_color_widget = model.week_color_popover.widget().clone();
         let period_widget = model.period_popover.widget().clone();
-        let teacher_widget = model.teacher_popover.widget().clone();
         let slot_widget = model.slot_popover.widget().clone();
         let subject_widget = model.subject_popover.widget().clone();
         let teachers_list_widget = model.teachers_list_popover.widget().clone();
@@ -515,7 +494,6 @@ impl Component for Display {
         interrogation_widget.set_parent(&model.canvas);
         week_color_widget.set_parent(&model.canvas);
         period_widget.set_parent(&model.canvas);
-        teacher_widget.set_parent(&model.canvas);
         slot_widget.set_parent(&model.canvas);
         subject_widget.set_parent(&model.canvas);
         teachers_list_widget.set_parent(&model.canvas);
@@ -525,7 +503,6 @@ impl Component for Display {
             interrogation_widget.upcast_ref::<gtk::Widget>().downgrade(),
             week_color_widget.upcast_ref::<gtk::Widget>().downgrade(),
             period_widget.upcast_ref::<gtk::Widget>().downgrade(),
-            teacher_widget.upcast_ref::<gtk::Widget>().downgrade(),
             slot_widget.upcast_ref::<gtk::Widget>().downgrade(),
             subject_widget.upcast_ref::<gtk::Widget>().downgrade(),
             teachers_list_widget.upcast_ref::<gtk::Widget>().downgrade(),
@@ -536,7 +513,6 @@ impl Component for Display {
             interrogation_widget.unparent();
             week_color_widget.unparent();
             period_widget.unparent();
-            teacher_widget.unparent();
             slot_widget.unparent();
             subject_widget.unparent();
             teachers_list_widget.unparent();
@@ -658,13 +634,6 @@ impl Component for Display {
                     return;
                 }
                 self.open_popover_for_period(period_id, pointing_to);
-            }
-            DisplayInput::TeacherCellClicked(slot_id, pointing_to) => {
-                let target = OpenPopoverTarget::TeacherCell(slot_id);
-                if self.dismissed_target_on_press.take() == Some(target) {
-                    return;
-                }
-                self.open_popover_for_teacher(slot_id, pointing_to);
             }
             DisplayInput::SlotCellClicked(slot_id, pointing_to) => {
                 let target = OpenPopoverTarget::SlotCell(slot_id);
@@ -1106,12 +1075,6 @@ impl Display {
                     .send(period::PopoverInput::Close)
                     .unwrap();
             }
-            PopoverKind::Teacher => {
-                self.teacher_popover
-                    .sender()
-                    .send(teacher::PopoverInput::Close)
-                    .unwrap();
-            }
             PopoverKind::Slot => {
                 self.slot_popover
                     .sender()
@@ -1216,19 +1179,26 @@ impl Display {
         })
     }
 
-    fn build_teacher_popover_sync_data(&self, slot_id: SlotId) -> Option<teacher::PopoverSyncData> {
-        let slot = self.params.slots.find_slot(slot_id)?;
+    fn build_slot_popover_sync_data(&self, slot_id: SlotId) -> Option<slot::PopoverSyncData> {
+        let (subject_id, slot) = self.params.slots.find_slot_with_subject(slot_id)?;
+        let subject = self.params.subjects.find_subject(subject_id)?;
         let teacher_id = slot.teacher_id;
         let teacher = self.params.teachers.teacher_map.get(&teacher_id)?;
+        let subject_slots = self.params.slots.slots_vec_for_subject(subject_id)?;
+        let slot_pos = subject_slots.iter().position(|(id, _)| *id == slot_id)?;
 
-        let name = format!("{} {}", teacher.desc.firstname, teacher.desc.surname);
-        let slot_count = self
+        let title = subject.parameters.name.clone();
+        let time_subtitle = slot.start_time.capitalize();
+        let details = format_slot_details(&self.params, slot);
+
+        let teacher_name = format!("{} {}", teacher.desc.firstname, teacher.desc.surname);
+        let teacher_slot_count = self
             .params
             .slots
             .all_slots()
             .filter(|(_, s)| s.teacher_id == teacher_id)
             .count();
-        let slots_summary = format_teacher_slot_count(slot_count);
+        let teacher_slots_summary = format_teacher_slot_count(teacher_slot_count);
         let taught_subjects: Vec<&str> = self
             .params
             .subjects
@@ -1237,56 +1207,7 @@ impl Display {
             .filter(|(sid, _)| teacher.subjects.contains(sid))
             .map(|(_, s)| s.parameters.name.as_str())
             .collect();
-        let subjects_summary = format_teacher_subjects(&taught_subjects);
-        let email = teacher
-            .desc
-            .email
-            .as_ref()
-            .map(|e| format!("E-mail : {}", e.as_str()));
-        let tel = teacher
-            .desc
-            .tel
-            .as_ref()
-            .map(|t| format!("Téléphone : {}", t.as_str()));
-
-        Some(teacher::PopoverSyncData {
-            teacher_id,
-            name,
-            slots_summary,
-            subjects_summary,
-            email,
-            tel,
-        })
-    }
-
-    fn build_slot_popover_sync_data(&self, slot_id: SlotId) -> Option<slot::PopoverSyncData> {
-        let (subject_id, slot) = self.params.slots.find_slot_with_subject(slot_id)?;
-        let subject = self.params.subjects.find_subject(subject_id)?;
-        let teacher = self.params.teachers.teacher_map.get(&slot.teacher_id)?;
-        let subject_slots = self.params.slots.slots_vec_for_subject(subject_id)?;
-        let slot_pos = subject_slots.iter().position(|(id, _)| *id == slot_id)?;
-
-        let title = subject.parameters.name.clone();
-        let subtitle = format!(
-            "{} {} · {}",
-            teacher.desc.firstname,
-            teacher.desc.surname,
-            slot.start_time.capitalize(),
-        );
-
-        let mut detail_parts = Vec::new();
-        if let Some(wp_id) = slot.week_pattern
-            && let Some(pattern) = self.params.week_patterns.week_pattern_map.get(&wp_id)
-        {
-            detail_parts.push(pattern.name.clone());
-        }
-        if !slot.extra_info.is_empty() {
-            detail_parts.push(slot.extra_info.clone());
-        }
-        if slot.cost != 0 {
-            detail_parts.push(format!("coût : {}", slot.cost));
-        }
-        let details = (!detail_parts.is_empty()).then(|| detail_parts.join(" · "));
+        let teacher_subjects_summary = format_teacher_subjects(&taught_subjects);
 
         let default_orientation = TextOrientation::default_for_subject(subject);
         let forced_orientation = self.display_config.forced_slot_orientation(slot_id);
@@ -1295,8 +1216,12 @@ impl Display {
 
         Some(slot::PopoverSyncData {
             title,
-            subtitle,
+            time_subtitle,
             details,
+            teacher_id,
+            teacher_name,
+            teacher_slots_summary,
+            teacher_subjects_summary,
             default_orientation,
             forced_orientation,
             can_move_up,
@@ -1565,34 +1490,6 @@ impl Display {
             .unwrap();
     }
 
-    fn open_popover_for_teacher(&mut self, slot_id: SlotId, pointing_to: gtk::gdk::Rectangle) {
-        let Some(sync_data) = self.build_teacher_popover_sync_data(slot_id) else {
-            return;
-        };
-
-        if let Some(prev) = self.open_popover
-            && prev.kind() != PopoverKind::Teacher
-        {
-            self.close_popover_kind(prev.kind());
-        }
-
-        let target = OpenPopoverTarget::TeacherCell(slot_id);
-        self.open_popover = Some(target);
-        self.canvas.set_open_target(Some(target));
-        self.teacher_popover
-            .sender()
-            .send(teacher::PopoverInput::Open(teacher::PopoverOpenData {
-                teacher_id: sync_data.teacher_id,
-                name: sync_data.name,
-                slots_summary: sync_data.slots_summary,
-                subjects_summary: sync_data.subjects_summary,
-                email: sync_data.email,
-                tel: sync_data.tel,
-                pointing_to,
-            }))
-            .unwrap();
-    }
-
     fn open_popover_for_slot(&mut self, slot_id: SlotId, pointing_to: gtk::gdk::Rectangle) {
         let Some(sync_data) = self.build_slot_popover_sync_data(slot_id) else {
             return;
@@ -1612,8 +1509,12 @@ impl Display {
             .send(slot::PopoverInput::Open(slot::PopoverOpenData {
                 slot_id,
                 title: sync_data.title,
-                subtitle: sync_data.subtitle,
+                time_subtitle: sync_data.time_subtitle,
                 details: sync_data.details,
+                teacher_id: sync_data.teacher_id,
+                teacher_name: sync_data.teacher_name,
+                teacher_slots_summary: sync_data.teacher_slots_summary,
+                teacher_subjects_summary: sync_data.teacher_subjects_summary,
                 default_orientation: sync_data.default_orientation,
                 forced_orientation: sync_data.forced_orientation,
                 can_move_up: sync_data.can_move_up,
@@ -1751,19 +1652,6 @@ impl Display {
                         self.period_popover
                             .sender()
                             .send(period::PopoverInput::Sync(sync_data))
-                            .unwrap();
-                    }
-                    None => {
-                        self.close_open_popover();
-                    }
-                }
-            }
-            OpenPopoverTarget::TeacherCell(slot_id) => {
-                match self.build_teacher_popover_sync_data(slot_id) {
-                    Some(sync_data) => {
-                        self.teacher_popover
-                            .sender()
-                            .send(teacher::PopoverInput::Sync(sync_data))
                             .unwrap();
                     }
                     None => {

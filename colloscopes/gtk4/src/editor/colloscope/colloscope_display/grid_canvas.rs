@@ -14,10 +14,9 @@ use relm4::gtk;
 use collomatique_state_colloscopes::{PeriodId, SlotId, SubjectId, TextOrientation, WeekId};
 
 use super::grid_layout::{
-    CELL_H_PADDING, ColumnWidthHints, ColumnWidthOverrides, CornerColKind, FixedColKind,
-    GridLayout, HitTarget, PERIOD_SEP_WIDTH, ROW_HEIGHT, Rect, ResizeHandle, USER_MAX_FIXED_COL_W,
-    USER_MAX_WEEK_COL_W, USER_MIN_FIXED_COL_W, USER_MIN_WEEK_COL_W, WEEK_CELL_H_PADDING,
-    WEEK_CELL_V_PADDING,
+    CELL_H_PADDING, ColumnWidthHints, ColumnWidthOverrides, CornerColKind, GridLayout, HitTarget,
+    PERIOD_SEP_WIDTH, ROW_HEIGHT, Rect, ResizeHandle, USER_MAX_FIXED_COL_W, USER_MAX_WEEK_COL_W,
+    USER_MIN_FIXED_COL_W, USER_MIN_WEEK_COL_W, WEEK_CELL_H_PADDING, WEEK_CELL_V_PADDING,
 };
 use super::grid_model::{CellState, GridModel, GridRow, Rgb};
 
@@ -29,7 +28,6 @@ pub(super) enum OpenPopoverTarget {
     Cell(SlotId, WeekId),
     WeekHeader(WeekId),
     PeriodHeader(PeriodId),
-    TeacherCell(SlotId),
     SlotCell(SlotId),
     SubjectBlock(SubjectId),
     TeachersCorner,
@@ -41,7 +39,6 @@ enum OpenCoords {
     Cell { row: usize, col: usize },
     WeekHeader { col: usize },
     PeriodHeader { period_idx: usize },
-    TeacherCell { row: usize },
     SlotCell { row: usize },
     SubjectBlock { block_idx: usize },
     TeachersCorner,
@@ -51,7 +48,6 @@ enum OpenCoords {
 type CellClickCallback = Box<dyn Fn(SlotId, WeekId, gdk::Rectangle)>;
 type WeekHeaderClickCallback = Box<dyn Fn(WeekId, gdk::Rectangle)>;
 type PeriodHeaderClickCallback = Box<dyn Fn(PeriodId, gdk::Rectangle)>;
-type TeacherCellClickCallback = Box<dyn Fn(SlotId, gdk::Rectangle)>;
 type SlotCellClickCallback = Box<dyn Fn(SlotId, gdk::Rectangle)>;
 type SubjectBlockClickCallback = Box<dyn Fn(SubjectId, gdk::Rectangle)>;
 type EmptySubjectRowClickCallback = Box<dyn Fn(SubjectId, gdk::Rectangle)>;
@@ -83,7 +79,6 @@ mod imp {
         pub(super) on_cell_clicked: RefCell<Option<CellClickCallback>>,
         pub(super) on_week_header_clicked: RefCell<Option<WeekHeaderClickCallback>>,
         pub(super) on_period_header_clicked: RefCell<Option<PeriodHeaderClickCallback>>,
-        pub(super) on_teacher_cell_clicked: RefCell<Option<TeacherCellClickCallback>>,
         pub(super) on_slot_cell_clicked: RefCell<Option<SlotCellClickCallback>>,
         pub(super) on_subject_block_clicked: RefCell<Option<SubjectBlockClickCallback>>,
         pub(super) on_empty_subject_row_clicked: RefCell<Option<EmptySubjectRowClickCallback>>,
@@ -115,7 +110,6 @@ mod imp {
                 on_cell_clicked: RefCell::new(None),
                 on_week_header_clicked: RefCell::new(None),
                 on_period_header_clicked: RefCell::new(None),
-                on_teacher_cell_clicked: RefCell::new(None),
                 on_slot_cell_clicked: RefCell::new(None),
                 on_subject_block_clicked: RefCell::new(None),
                 on_empty_subject_row_clicked: RefCell::new(None),
@@ -353,13 +347,6 @@ impl ColloscopeGridCanvas {
         *self.imp().on_period_header_clicked.borrow_mut() = Some(Box::new(f));
     }
 
-    pub fn set_on_teacher_cell_clicked<F>(&self, f: F)
-    where
-        F: Fn(SlotId, gdk::Rectangle) + 'static,
-    {
-        *self.imp().on_teacher_cell_clicked.borrow_mut() = Some(Box::new(f));
-    }
-
     pub fn set_on_slot_cell_clicked<F>(&self, f: F)
     where
         F: Fn(SlotId, gdk::Rectangle) + 'static,
@@ -467,9 +454,6 @@ impl ColloscopeGridCanvas {
                 OpenPopoverTarget::PeriodHeader(period_id) => model
                     .find_period_idx(period_id)
                     .map(|period_idx| OpenCoords::PeriodHeader { period_idx }),
-                OpenPopoverTarget::TeacherCell(slot_id) => model
-                    .find_slot_row(slot_id)
-                    .map(|row| OpenCoords::TeacherCell { row }),
                 OpenPopoverTarget::SlotCell(slot_id) => model
                     .find_slot_row(slot_id)
                     .map(|row| OpenCoords::SlotCell { row }),
@@ -671,7 +655,7 @@ impl ColloscopeGridCanvas {
                 HitTarget::PeriodHeader { period_idx } => {
                     period_idx < imp.model.borrow().periods.len()
                 }
-                HitTarget::RowHeader { row, .. } => imp
+                HitTarget::RowHeader { row } => imp
                     .model
                     .borrow()
                     .rows
@@ -930,7 +914,7 @@ impl ColloscopeGridCanvas {
                     cb(period_id, rect_to_gdk(rect));
                 }
             }
-            HitTarget::RowHeader { row, col } => {
+            HitTarget::RowHeader { row } => {
                 let Some(slot_id) = imp
                     .model
                     .borrow()
@@ -944,21 +928,12 @@ impl ColloscopeGridCanvas {
                 let Some(rect) = imp
                     .layout
                     .borrow()
-                    .row_header_viewport_rect(row, col, sx, sy, vw, vh, frozen)
+                    .row_header_viewport_rect(row, sx, sy, vw, vh, frozen)
                 else {
                     return;
                 };
-                match col {
-                    FixedColKind::Teacher => {
-                        if let Some(cb) = imp.on_teacher_cell_clicked.borrow().as_ref() {
-                            cb(slot_id, rect_to_gdk(rect));
-                        }
-                    }
-                    FixedColKind::Time => {
-                        if let Some(cb) = imp.on_slot_cell_clicked.borrow().as_ref() {
-                            cb(slot_id, rect_to_gdk(rect));
-                        }
-                    }
+                if let Some(cb) = imp.on_slot_cell_clicked.borrow().as_ref() {
+                    cb(slot_id, rect_to_gdk(rect));
                 }
             }
             HitTarget::SubjectBlockHeader { block_idx } => {
@@ -1140,44 +1115,40 @@ impl ColloscopeGridCanvas {
 
         let target = imp.layout.borrow().hit_test(x, y, sx, sy, vw, vh, frozen);
         let model = imp.model.borrow();
-        let text: Option<String> =
-            match target {
-                HitTarget::Cell { row, col } => model
-                    .rows
-                    .get(row)
-                    .and_then(|r| r.as_slot())
-                    .and_then(|r| r.cells.get(col))
-                    .zip(model.weeks.get(col))
-                    .map(|(cell, week)| cell.tooltip(week)),
-                HitTarget::WeekHeader { col } => model.weeks.get(col).map(|w| w.header_tooltip()),
-                HitTarget::PeriodHeader { period_idx } => {
-                    model.periods.get(period_idx).map(|p| p.header_tooltip())
-                }
-                HitTarget::RowHeader { row, col } => model
-                    .rows
-                    .get(row)
-                    .and_then(|r| r.as_slot())
-                    .map(|r| match col {
-                        FixedColKind::Teacher => r.teacher_tooltip(),
-                        FixedColKind::Time => r.slot_tooltip(),
-                    }),
-                HitTarget::SubjectBlockHeader { block_idx } => model
-                    .subject_blocks
-                    .get(block_idx)
-                    .map(|b| b.header_tooltip()),
-                HitTarget::EmptySubjectRow { row } => model
-                    .rows
-                    .get(row)
-                    .and_then(|r| r.as_placeholder())
-                    .map(|p| p.tooltip()),
-                HitTarget::CornerHeader {
-                    col: CornerColKind::Subject,
-                } => model.subject_corner_tooltip(),
-                HitTarget::CornerHeader {
-                    col: CornerColKind::Teacher,
-                } => model.teacher_corner_tooltip(),
-                HitTarget::CornerHeader { .. } | HitTarget::None => None,
-            };
+        let text: Option<String> = match target {
+            HitTarget::Cell { row, col } => model
+                .rows
+                .get(row)
+                .and_then(|r| r.as_slot())
+                .and_then(|r| r.cells.get(col))
+                .zip(model.weeks.get(col))
+                .map(|(cell, week)| cell.tooltip(week)),
+            HitTarget::WeekHeader { col } => model.weeks.get(col).map(|w| w.header_tooltip()),
+            HitTarget::PeriodHeader { period_idx } => {
+                model.periods.get(period_idx).map(|p| p.header_tooltip())
+            }
+            HitTarget::RowHeader { row } => model
+                .rows
+                .get(row)
+                .and_then(|r| r.as_slot())
+                .map(|r| r.row_header_tooltip()),
+            HitTarget::SubjectBlockHeader { block_idx } => model
+                .subject_blocks
+                .get(block_idx)
+                .map(|b| b.header_tooltip()),
+            HitTarget::EmptySubjectRow { row } => model
+                .rows
+                .get(row)
+                .and_then(|r| r.as_placeholder())
+                .map(|p| p.tooltip()),
+            HitTarget::CornerHeader {
+                col: CornerColKind::Subject,
+            } => model.subject_corner_tooltip(),
+            HitTarget::CornerHeader {
+                col: CornerColKind::Teacher,
+            } => model.teacher_corner_tooltip(),
+            HitTarget::CornerHeader { .. } | HitTarget::None => None,
+        };
 
         if let Some(t) = text {
             tooltip.set_text(Some(&t));
@@ -1224,11 +1195,7 @@ impl ColloscopeGridCanvas {
             _ => None,
         };
         let open_row = match open_target {
-            Some(
-                OpenCoords::Cell { row, .. }
-                | OpenCoords::TeacherCell { row }
-                | OpenCoords::SlotCell { row },
-            ) => Some(row),
+            Some(OpenCoords::Cell { row, .. } | OpenCoords::SlotCell { row }) => Some(row),
             _ => None,
         };
         let open_col = match open_target {
@@ -1238,7 +1205,7 @@ impl ColloscopeGridCanvas {
 
         let hovered_row = match hovered {
             HitTarget::Cell { row, .. }
-            | HitTarget::RowHeader { row, .. }
+            | HitTarget::RowHeader { row }
             | HitTarget::EmptySubjectRow { row } => Some(row),
             _ => None,
         };
@@ -1915,50 +1882,22 @@ impl ColloscopeGridCanvas {
                 }
                 GridRow::Slot(row) => {
                     let bg = row.row_bg;
-
-                    let teacher_rect = graphene::Rect::new(
-                        tx as f32,
-                        ry as f32,
-                        layout.teacher_col_w as f32,
-                        ch as f32,
-                    );
-                    let time_rect = graphene::Rect::new(
-                        hx as f32,
-                        ry as f32,
-                        layout.time_col_w as f32,
-                        ch as f32,
-                    );
-                    snapshot.append_color(&bg.to_rgba(1.0), &teacher_rect);
-                    snapshot.append_color(&bg.to_rgba(1.0), &time_rect);
+                    let combined_w = layout.teacher_col_w + layout.time_col_w;
+                    let combined_rect =
+                        graphene::Rect::new(tx as f32, ry as f32, combined_w as f32, ch as f32);
+                    snapshot.append_color(&bg.to_rgba(1.0), &combined_rect);
 
                     if active_row == Some(row_idx) {
-                        snapshot.append_color(&pal.accent.to_rgba(0.11), &teacher_rect);
-                        snapshot.append_color(&pal.accent.to_rgba(0.11), &time_rect);
+                        snapshot.append_color(&pal.accent.to_rgba(0.11), &combined_rect);
                     }
 
-                    let is_hovered_teacher = hovered
-                        == HitTarget::RowHeader {
-                            row: row_idx,
-                            col: FixedColKind::Teacher,
-                        };
-                    let is_open_teacher =
-                        open_target == Some(OpenCoords::TeacherCell { row: row_idx });
-                    if is_hovered_teacher {
-                        snapshot.append_color(&pal.accent.to_rgba(0.08), &teacher_rect);
-                    } else if is_open_teacher {
-                        snapshot.append_color(&pal.accent.to_rgba(0.06), &teacher_rect);
-                    }
-
-                    let is_hovered_time = hovered
-                        == HitTarget::RowHeader {
-                            row: row_idx,
-                            col: FixedColKind::Time,
-                        };
-                    let is_open_time = open_target == Some(OpenCoords::SlotCell { row: row_idx });
-                    if is_hovered_time {
-                        snapshot.append_color(&pal.accent.to_rgba(0.08), &time_rect);
-                    } else if is_open_time {
-                        snapshot.append_color(&pal.accent.to_rgba(0.06), &time_rect);
+                    let is_hovered_row_header = hovered == HitTarget::RowHeader { row: row_idx };
+                    let is_open_row_header =
+                        open_target == Some(OpenCoords::SlotCell { row: row_idx });
+                    if is_hovered_row_header {
+                        snapshot.append_color(&pal.accent.to_rgba(0.08), &combined_rect);
+                    } else if is_open_row_header {
+                        snapshot.append_color(&pal.accent.to_rgba(0.06), &combined_rect);
                     }
 
                     let fg = bg.contrasting_text();
@@ -2069,7 +2008,8 @@ impl ColloscopeGridCanvas {
             }
         }
 
-        // Focused / hovered outlines on Teacher and Time cells independently
+        // Focused / hovered outline spanning Teacher + Time as one unified row header
+        let combined_w = layout.teacher_col_w + layout.time_col_w;
         for row_idx in vis_rows.clone() {
             if model.rows[row_idx].is_placeholder() {
                 continue;
@@ -2077,34 +2017,11 @@ impl ColloscopeGridCanvas {
             let ry = layout.row_y[row_idx];
             let ch = layout.row_height(row_idx);
 
-            let is_open_teacher = open_target == Some(OpenCoords::TeacherCell { row: row_idx });
-            let is_hovered_teacher = hovered
-                == HitTarget::RowHeader {
-                    row: row_idx,
-                    col: FixedColKind::Teacher,
-                };
-            if is_open_teacher || is_hovered_teacher {
-                let width = if is_open_teacher { 2.0 } else { 1.5 };
-                draw_cell_outline(
-                    snapshot,
-                    tx,
-                    ry,
-                    layout.teacher_col_w,
-                    ch,
-                    pal.accent,
-                    width,
-                );
-            }
-
-            let is_open_time = open_target == Some(OpenCoords::SlotCell { row: row_idx });
-            let is_hovered_time = hovered
-                == HitTarget::RowHeader {
-                    row: row_idx,
-                    col: FixedColKind::Time,
-                };
-            if is_open_time || is_hovered_time {
-                let width = if is_open_time { 2.0 } else { 1.5 };
-                draw_cell_outline(snapshot, hx, ry, layout.time_col_w, ch, pal.accent, width);
+            let is_open_row_header = open_target == Some(OpenCoords::SlotCell { row: row_idx });
+            let is_hovered_row_header = hovered == HitTarget::RowHeader { row: row_idx };
+            if is_open_row_header || is_hovered_row_header {
+                let width = if is_open_row_header { 2.0 } else { 1.5 };
+                draw_cell_outline(snapshot, tx, ry, combined_w, ch, pal.accent, width);
             }
         }
     }
