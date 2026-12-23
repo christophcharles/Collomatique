@@ -321,7 +321,7 @@ colloscope, export config).
 | Incompatibilities (3) | `doc.incompats.add/update/remove` |
 | Pairings (3) | `doc.pairings.add/update/remove` |
 | SlotPairings (3) | `doc.slot_pairings.add/update/remove` |
-| GroupLists (8) | `doc.group_lists.add/update/remove/remove_all`, `.set_association(p, subj, gl_or_None)`, `.duplicate_previous_period(p)`, `.clear_associations(p)`, `.add_generated(entries)` |
+| GroupLists (9) | `doc.group_lists.add/update/duplicate/remove/remove_all`, `.set_association(p, subj, gl_or_None)`, `.duplicate_previous_period(p)`, `.clear_associations(p)`, `.add_generated(entries)` |
 | Settings (3) | `doc.settings.set_global_limits(LimitsData)`, `.set_student_limits(student, LimitsData)`, `.remove_student_limits(student)` |
 | Balancing (3) | `doc.balancing.set_global(BalancingData)`, `.set_subject(subj, BalancingData)`, `.remove_subject(subj)` |
 | Colloscope (4 + 1 new) | `doc.colloscope.set_group_list(gl, {student: group})`, `.set_interrogation(slot, week, groups)`, `.erase()`, `.erase_group_list(gl)`, `.install(ColloscopeData)` (`InstallColloscope`, §11.1) |
@@ -343,6 +343,12 @@ colloscope, export config).
 > It sits on `Document` rather than on a collection, since it renames the
 > students and the teachers at once. Left out, the seed comes from python's
 > `random`.
+>
+> **Added since**, on the `direct_colloscope` branch: `group_lists.duplicate(key, name=None)`,
+> mirroring `DuplicateGroupList`. Copies the list's parameters and colloscope
+> placements into a new list (without copying subject associations), returning
+> an `AddResult` with the new handle; when `name` is omitted, disambiguates the
+> source's name against existing lists.
 >
 > **Changed since**, with unified group lists: there is no longer any
 > distinction between automatic and prefilled group lists (`Filling`,

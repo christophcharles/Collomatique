@@ -9,9 +9,10 @@
 //! associations keyed by `(period, subject)` — the hop every script makes
 //! between a colloscope cell and the names it should print.
 //!
-//! Written through `add`, `update`, `remove` and `remove_all` for the lists
-//! themselves, and through `set_association`, `duplicate_previous_period` and
-//! `clear_associations` for the table beside them.
+//! Written through `add`, `update`, `duplicate`, `remove` and `remove_all` for
+//! the lists themselves, and through `set_association`,
+//! `duplicate_previous_period` and `clear_associations` for the table beside
+//! them.
 //!
 //! Both surfaces reach the colloscope, since the list is what bounds it. A
 //! colle names a *group number*, and the number is an index into the list the
@@ -230,6 +231,68 @@ impl GroupLists {
         )
     }
 
+    /// Duplicates a group list, and hands back the handle of the copy
+    ///
+    /// Copies the list's structural parameters (`students_per_group` and
+    /// `group_names`) and any colloscope placements it holds into a newly
+    /// minted list, answering an `AddResult` whose `created` is the copy's
+    /// `GroupList` handle.
+    ///
+    /// ```python
+    /// copy = doc.group_lists.duplicate(principale).created
+    /// renamed = doc.group_lists.duplicate(principale, "Groupe B").created
+    /// ```
+    ///
+    /// When `name` is omitted (or `None`), the copy is named by disambiguating
+    /// the source's name against every existing group list (`"Name (2)"`,
+    /// `"Name (3)"`, and so on). Passing a `name` uses it verbatim.
+    ///
+    /// Like [GroupLists::add], the copy is not associated to any `(period,
+    /// subject)` pair — associations stay on the source list, and wiring the
+    /// copy is [GroupLists::set_association]'s business. Because nothing points
+    /// at the new list yet and the copied placements already fit its group
+    /// count, the cascade repairs nothing and `warnings` is empty.
+    #[pyo3(signature = (key, name = None))]
+    fn duplicate(
+        &self,
+        py: Python<'_>,
+        key: &Bound<'_, PyAny>,
+        name: Option<String>,
+    ) -> PyResult<Py<AddResult>> {
+        let id = argument::<GroupList>(&self.doc, key)?;
+        let new_name = match name {
+            Some(name) => name,
+            None => self.with_data(py, |data| {
+                let source_name = data
+                    .params
+                    .group_lists
+                    .group_list_map
+                    .get(&id)
+                    .expect("argument verified that the group list exists")
+                    .params()
+                    .name
+                    .as_str();
+                let existing_names = data
+                    .params
+                    .group_lists
+                    .group_list_map
+                    .values()
+                    .map(|gl| gl.params().name.as_str());
+                collomatique_ops::disambiguate_group_list_name(source_name, existing_names)
+            }),
+        };
+
+        crate::results::created::<GroupList>(
+            py,
+            &self.doc,
+            UpdateOp::GroupLists(GroupListsUpdateOp::DuplicateGroupList(id, new_name)),
+            |new_id| match new_id {
+                NewId::GroupListId(id) => Some(id),
+                _ => None,
+            },
+        )
+    }
+
     /// Removes a group list
     ///
     /// The list goes and everything that named it goes with it: every
@@ -427,7 +490,8 @@ impl GroupLists {
     ///
     /// The seven mutators that report no created id end here — six that
     /// create nothing, and [GroupLists::add_generated], whose op mints a list
-    /// per entry and hands none of their ids back. The one that does ends in
+    /// per entry and hands none of their ids back. The two that do —
+    /// [GroupLists::add] and [GroupLists::duplicate] — end in
     /// [crate::results::created], which takes the same borrow and keeps the id
     /// the op issued as well.
     fn write(&self, py: Python<'_>, op: UpdateOp) -> PyResult<OpResult> {

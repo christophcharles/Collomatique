@@ -8924,6 +8924,80 @@ fn group_lists_are_added_rewritten_associated_and_removed() {
     std::fs::remove_dir_all(&dir).expect("the temporary directory should be removable");
 }
 
+/// Group lists can be duplicated from python with explicit or auto-disambiguated names
+///
+/// Exercises `doc.group_lists.duplicate(key, name=None)`: copying structural
+/// parameters and colloscope placements into a new list without copying subject
+/// associations, auto-disambiguating names when `name` is omitted, handling
+/// lists without placements, single-step undo with the op's own label, and
+/// rejecting stale, foreign, or mistyped arguments.
+#[test]
+fn group_lists_are_duplicated() {
+    use collomatique_ops::GroupListsUpdateOp;
+
+    let dir = workspace("group-lists-duplicate");
+    let source = example_copy(&dir, "source.collomatique");
+    let target = dir.join("duplicated.collomatique");
+
+    let before = reload(&source);
+    let before_inner = before.get_inner_data();
+    let sample_id = before_inner
+        .params
+        .group_lists
+        .group_list_map
+        .keys()
+        .next()
+        .expect("the example has at least one group list");
+    let duplicate_list_label =
+        GroupListsUpdateOp::DuplicateGroupList(sample_id, String::new()).get_desc();
+
+    run(
+        include_str!("scripts/group_lists_duplicate.py"),
+        |globals| {
+            globals.set_item("source", &source)?;
+            globals.set_item("target", &target)?;
+            globals.set_item("duplicate_list_label", &duplicate_list_label)?;
+            Ok(())
+        },
+    );
+
+    // Verify what the script persisted after duplicating the source list with
+    // an explicit name: one new list with matching placements and unchanged
+    // associations.
+    let written = reload(&target);
+    let after_inner = written.get_inner_data();
+    let added: Vec<_> = after_inner
+        .params
+        .group_lists
+        .group_list_map
+        .iter()
+        .filter(|(id, _)| !before_inner.params.group_lists.group_list_map.contains(id))
+        .collect();
+    assert_eq!(added.len(), 1);
+    let (added_id, added_list) = added[0];
+    assert_eq!(added_list.params().name, "Nouveau nom");
+    assert!(
+        after_inner.colloscope.group_list(added_id).is_some(),
+        "placements from the source list must be persisted on the duplicate"
+    );
+    assert_eq!(
+        after_inner
+            .params
+            .group_lists
+            .subjects_associations
+            .iter()
+            .collect::<Vec<_>>(),
+        before_inner
+            .params
+            .group_lists
+            .subjects_associations
+            .iter()
+            .collect::<Vec<_>>(),
+    );
+
+    std::fs::remove_dir_all(&dir).expect("the temporary directory should be removable");
+}
+
 /// The colloscope is written row by row, erased, and refuses what cannot sit
 /// in it
 ///
