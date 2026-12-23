@@ -1048,7 +1048,7 @@ fn gen_group_lists(
 ) -> GroupListsUpdateOp {
     if invalid {
         let ghost = unsafe { GroupListId::new(dangling(rng)) };
-        return match rng.random_range(0..4) {
+        return match rng.random_range(0..5) {
             0 => GroupListsUpdateOp::DeleteGroupList(ghost),
             1 => GroupListsUpdateOp::AssignGroupListToSubject(
                 some_period(rng, pools),
@@ -1058,6 +1058,14 @@ fn gen_group_lists(
             2 => GroupListsUpdateOp::DuplicateGroupList(
                 ghost,
                 synth::group_list_parameters(rng, 1).name,
+            ),
+            3 => GroupListsUpdateOp::AssignGroupListToSubjectAllPeriods(
+                if rng.random_bool(0.5) {
+                    unsafe { SubjectId::new(dangling(rng)) }
+                } else {
+                    some_subject(rng, pools)
+                },
+                Some(ghost),
             ),
             _ => GroupListsUpdateOp::UpdateGroupList(
                 ghost,
@@ -1086,6 +1094,7 @@ fn gen_group_lists(
         0
     };
     let duplicate_list_w = if n > 0 { 2 } else { 0 };
+    let assign_all_periods_w = if !pools.subject_ids.is_empty() { 3 } else { 0 };
 
     match weighted(
         rng,
@@ -1099,6 +1108,7 @@ fn gen_group_lists(
             clear_period_w,
             generate_w,
             duplicate_list_w,
+            assign_all_periods_w,
         ],
     ) {
         0 => {
@@ -1162,7 +1172,7 @@ fn gen_group_lists(
                 .collect();
             GroupListsUpdateOp::AddGeneratedGroupLists(entries)
         }
-        _ => {
+        8 => {
             let source_id = pick(rng, &pools.group_list_ids);
             let source_name = &inner
                 .params
@@ -1183,6 +1193,10 @@ fn gen_group_lists(
             );
             GroupListsUpdateOp::DuplicateGroupList(source_id, new_name)
         }
+        _ => GroupListsUpdateOp::AssignGroupListToSubjectAllPeriods(
+            some_interrogation_subject(rng, pools),
+            (n > 0 && rng.random_bool(0.8)).then(|| pick(rng, &pools.group_list_ids)),
+        ),
     }
 }
 

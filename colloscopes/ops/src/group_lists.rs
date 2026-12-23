@@ -22,6 +22,12 @@ pub enum GroupListsUpdateOp {
         collomatique_state_colloscopes::SubjectId,
         Option<collomatique_state_colloscopes::GroupListId>,
     ),
+    /// Assigns a group list (or clears it with `None`) for a subject on every
+    /// period where that subject is active, in one undo slot.
+    AssignGroupListToSubjectAllPeriods(
+        collomatique_state_colloscopes::SubjectId,
+        Option<collomatique_state_colloscopes::GroupListId>,
+    ),
     DuplicatePreviousPeriod(collomatique_state_colloscopes::PeriodId),
     /// Removes every group list the document holds, one `DeleteGroupList` at a
     /// time. Everything that named a list goes with it — the associations, the
@@ -59,6 +65,8 @@ pub enum GroupListsUpdateError {
     DeleteGroupList(#[from] DeleteGroupListError),
     #[error(transparent)]
     AssignGroupListToSubject(#[from] AssignGroupListToSubjectError),
+    #[error(transparent)]
+    AssignGroupListToSubjectAllPeriods(#[from] AssignGroupListToSubjectAllPeriodsError),
     #[error(transparent)]
     DuplicatePreviousPeriod(#[from] DuplicatePreviousPeriodAssociationsError),
     #[error(transparent)]
@@ -100,6 +108,16 @@ pub enum AssignGroupListToSubjectError {
         collomatique_state_colloscopes::SubjectId,
         collomatique_state_colloscopes::PeriodId,
     ),
+}
+
+#[derive(Clone, Debug, Error, Serialize, Deserialize, PartialEq, Eq)]
+pub enum AssignGroupListToSubjectAllPeriodsError {
+    #[error("Group list ID {0:?} is invalid")]
+    InvalidGroupListId(collomatique_state_colloscopes::GroupListId),
+    #[error("Subject ID {0:?} is invalid")]
+    InvalidSubjectId(collomatique_state_colloscopes::SubjectId),
+    #[error("Subject {0:?} has no interrogation and does not need a group list")]
+    SubjectHasNoInterrogation(collomatique_state_colloscopes::SubjectId),
 }
 
 #[derive(Clone, Debug, Error, Serialize, Deserialize, PartialEq, Eq)]
@@ -336,6 +354,62 @@ impl GroupListsUpdateOp {
                     // of range, and the cascade trims them one group at a time.
                     .expect("the cascade trims whatever colles the new bound leaves out of range");
                 assert!(result.is_none());
+
+                Ok(None)
+            }
+            Self::AssignGroupListToSubjectAllPeriods(subject_id, group_list_id_opt) => {
+                let active_periods: Vec<_> = {
+                    let params = &session.get_data().get_inner_data().params;
+                    let Some(subject) = params.subjects.find_subject(*subject_id) else {
+                        return Err(AssignGroupListToSubjectAllPeriodsError::InvalidSubjectId(
+                            *subject_id,
+                        )
+                        .into());
+                    };
+
+                    if subject.parameters.interrogation_parameters.is_none() {
+                        return Err(
+                            AssignGroupListToSubjectAllPeriodsError::SubjectHasNoInterrogation(
+                                *subject_id,
+                            )
+                            .into(),
+                        );
+                    }
+
+                    if let Some(group_list_id) = group_list_id_opt
+                        && !params.group_lists.group_list_map.contains(group_list_id)
+                    {
+                        return Err(AssignGroupListToSubjectAllPeriodsError::InvalidGroupListId(
+                            *group_list_id,
+                        )
+                        .into());
+                    }
+
+                    // Read once, before the loop (the frame rule): no repair a
+                    // cascade can make alters periods, subject exclusions, or
+                    // group list existence, so the active periods planned
+                    // against the pre-state stay valid op after op.
+                    params
+                        .periods
+                        .period_ids()
+                        .filter(|period_id| !subject.excluded_periods.contains(period_id))
+                        .collect()
+                };
+
+                for period_id in active_periods {
+                    let result = session
+                        .apply(collomatique_state_colloscopes::Op::GroupList(
+                            collomatique_state_colloscopes::GroupListOp::AssignToSubject(
+                                period_id,
+                                *subject_id,
+                                *group_list_id_opt,
+                            ),
+                        ))
+                        .expect(
+                            "the cascade trims whatever colles the new bound leaves out of range",
+                        );
+                    assert!(result.is_none());
+                }
 
                 Ok(None)
             }
@@ -643,6 +717,14 @@ impl GroupListsUpdateOp {
                     "Affecter une liste de groupes à une matière".into()
                 } else {
                     "Supprimer l'affectation d'une liste de groupes à une matière".into()
+                }
+            }
+            GroupListsUpdateOp::AssignGroupListToSubjectAllPeriods(_subject_id, group_list_id) => {
+                if group_list_id.is_some() {
+                    "Affecter une liste de groupes à une matière (toutes périodes)".into()
+                } else {
+                    "Supprimer l'affectation d'une liste de groupes à une matière (toutes périodes)"
+                        .into()
                 }
             }
             GroupListsUpdateOp::DuplicatePreviousPeriod(_period_id) => {
@@ -2322,5 +2404,348 @@ mod tests {
         assert_eq!(disambiguate_group_list_name("", [""]), "(2)");
         assert_eq!(disambiguate_group_list_name("", ["", "(2)"]), "(3)");
         assert_eq!(disambiguate_group_list_name("(2)", ["(2)"]), "(2) (2)");
+    }
+
+    #[test]
+    fn assigning_all_periods_sets_active_periods_and_skips_excluded_in_one_undo_slot() {
+        let mut base = hogwarts();
+        let first = period_at(base.get_data(), 0);
+        let second = period_at(base.get_data(), 1);
+        let third = period_at(base.get_data(), 2);
+        let divination = subject_by_name(base.get_data(), "Divination");
+        let main = group_list_by_name(base.get_data(), "Liste principale");
+
+        // Exclude the middle period from Divination.
+        prepare(
+            &mut base,
+            Op::Assignment(AssignmentOp::SetRow(second, divination, BTreeSet::new())),
+        );
+        prepare(
+            &mut base,
+            Op::GroupList(GroupListOp::AssignToSubject(second, divination, None)),
+        );
+        let excluding = Subject {
+            excluded_periods: BTreeSet::from([second]),
+            ..base
+                .get_data()
+                .get_inner_data()
+                .params
+                .subjects
+                .find_subject(divination)
+                .expect("the fixture's Divination subject should be live")
+                .clone()
+        };
+        prepare(
+            &mut base,
+            Op::Subject(SubjectOp::Update(divination, excluding)),
+        );
+
+        let op = GroupListsUpdateOp::AssignGroupListToSubjectAllPeriods(divination, Some(main));
+        let (mut state, warnings) = apply_alone(&base, &op);
+
+        assert!(warnings.is_empty(), "nothing to repair: {warnings:?}");
+        assert_eq!(
+            state.get_undo_name().map(String::as_str),
+            Some("Affecter une liste de groupes à une matière (toutes périodes)"),
+        );
+        assert_eq!(
+            landed_ops(&state),
+            vec![
+                AnnotatedOp::GroupList(AnnotatedGroupListOp::AssignToSubject(
+                    first,
+                    divination,
+                    Some(main),
+                )),
+                AnnotatedOp::GroupList(AnnotatedGroupListOp::AssignToSubject(
+                    third,
+                    divination,
+                    Some(main),
+                )),
+            ],
+        );
+        assert_eq!(
+            state.get_data(),
+            expected_document(
+                &base,
+                vec![
+                    Op::GroupList(GroupListOp::AssignToSubject(first, divination, Some(main))),
+                    Op::GroupList(GroupListOp::AssignToSubject(third, divination, Some(main))),
+                ],
+            )
+            .get_data(),
+        );
+        let assocs = &state
+            .get_data()
+            .get_inner_data()
+            .params
+            .group_lists
+            .subjects_associations;
+        assert_eq!(assocs.get(&(first, divination)), Some(&main));
+        assert_eq!(assocs.get(&(second, divination)), None);
+        assert_eq!(assocs.get(&(third, divination)), Some(&main));
+
+        // Single undo restores all active periods at once.
+        state
+            .undo()
+            .expect("assigning across all periods lands as a single undo slot");
+        assert_eq!(state.get_data(), base.get_data());
+    }
+
+    #[test]
+    fn clearing_all_periods_unassigns_active_periods_trims_colles_and_undoes_cleanly() {
+        let placed = placed_list();
+        let mut base = placed.base;
+        let first = placed.period;
+        let second = period_at(base.get_data(), 1);
+        let third = period_at(base.get_data(), 2);
+        let divination = placed.subject;
+
+        let week_second = writable_weeks(base.get_data(), placed.slot, second)[0];
+        prepare(
+            &mut base,
+            Op::Colloscope(ColloscopeOp::SetInterrogation(
+                placed.slot,
+                week_second,
+                BTreeSet::from([1, 3]),
+            )),
+        );
+
+        let op = GroupListsUpdateOp::AssignGroupListToSubjectAllPeriods(divination, None);
+        let (mut state, warnings) = apply_alone(&base, &op);
+
+        assert_eq!(
+            state.get_undo_name().map(String::as_str),
+            Some("Supprimer l'affectation d'une liste de groupes à une matière (toutes périodes)"),
+        );
+        assert_eq!(
+            fixes(&warnings),
+            vec![
+                Fix::RemoveGroupsFromInterrogationCell {
+                    slot: placed.slot,
+                    week: placed.week,
+                    groups: BTreeSet::from([0, 2]),
+                    rebuilt: BTreeSet::new(),
+                },
+                Fix::RemoveGroupsFromInterrogationCell {
+                    slot: placed.slot,
+                    week: week_second,
+                    groups: BTreeSet::from([1, 3]),
+                    rebuilt: BTreeSet::new(),
+                },
+            ],
+        );
+        assert_eq!(
+            state.get_data(),
+            expected_document(
+                &base,
+                vec![
+                    Op::Colloscope(ColloscopeOp::SetInterrogation(
+                        placed.slot,
+                        placed.week,
+                        BTreeSet::new(),
+                    )),
+                    Op::GroupList(GroupListOp::AssignToSubject(first, divination, None)),
+                    Op::Colloscope(ColloscopeOp::SetInterrogation(
+                        placed.slot,
+                        week_second,
+                        BTreeSet::new(),
+                    )),
+                    Op::GroupList(GroupListOp::AssignToSubject(second, divination, None)),
+                    Op::GroupList(GroupListOp::AssignToSubject(third, divination, None)),
+                ],
+            )
+            .get_data(),
+        );
+        let assocs = &state
+            .get_data()
+            .get_inner_data()
+            .params
+            .group_lists
+            .subjects_associations;
+        assert_eq!(assocs.get(&(first, divination)), None);
+        assert_eq!(assocs.get(&(second, divination)), None);
+        assert_eq!(assocs.get(&(third, divination)), None);
+
+        // Single undo restores both the associations and the trimmed colles.
+        state
+            .undo()
+            .expect("clearing across all periods lands as a single undo slot");
+        assert_eq!(state.get_data(), base.get_data());
+    }
+
+    #[test]
+    fn assigning_all_periods_reports_every_validation_error() {
+        let base = hogwarts();
+        let divination = subject_by_name(base.get_data(), "Divination");
+        let quidditch = subject_by_name(base.get_data(), "Entrainement de Quidditch");
+        let list = group_list_by_name(base.get_data(), "Liste principale");
+
+        let mut session = CascadeSession::new(base.clone());
+        for (op, expected) in [
+            (
+                GroupListsUpdateOp::AssignGroupListToSubjectAllPeriods(
+                    dangling_subject(),
+                    Some(list),
+                ),
+                AssignGroupListToSubjectAllPeriodsError::InvalidSubjectId(dangling_subject()),
+            ),
+            (
+                GroupListsUpdateOp::AssignGroupListToSubjectAllPeriods(
+                    dangling_subject(),
+                    Some(dangling_group_list()),
+                ),
+                AssignGroupListToSubjectAllPeriodsError::InvalidSubjectId(dangling_subject()),
+            ),
+            (
+                GroupListsUpdateOp::AssignGroupListToSubjectAllPeriods(dangling_subject(), None),
+                AssignGroupListToSubjectAllPeriodsError::InvalidSubjectId(dangling_subject()),
+            ),
+            (
+                GroupListsUpdateOp::AssignGroupListToSubjectAllPeriods(quidditch, Some(list)),
+                AssignGroupListToSubjectAllPeriodsError::SubjectHasNoInterrogation(quidditch),
+            ),
+            (
+                GroupListsUpdateOp::AssignGroupListToSubjectAllPeriods(
+                    quidditch,
+                    Some(dangling_group_list()),
+                ),
+                AssignGroupListToSubjectAllPeriodsError::SubjectHasNoInterrogation(quidditch),
+            ),
+            (
+                GroupListsUpdateOp::AssignGroupListToSubjectAllPeriods(quidditch, None),
+                AssignGroupListToSubjectAllPeriodsError::SubjectHasNoInterrogation(quidditch),
+            ),
+            (
+                GroupListsUpdateOp::AssignGroupListToSubjectAllPeriods(
+                    divination,
+                    Some(dangling_group_list()),
+                ),
+                AssignGroupListToSubjectAllPeriodsError::InvalidGroupListId(dangling_group_list()),
+            ),
+        ] {
+            assert_eq!(
+                op.apply_to_session(&mut session).unwrap_err(),
+                GroupListsUpdateError::AssignGroupListToSubjectAllPeriods(expected),
+                "{op:?}",
+            );
+        }
+        assert_eq!(session.get_data(), base.get_data());
+    }
+
+    #[test]
+    fn assigning_all_periods_is_a_no_op_without_active_periods_but_still_validates() {
+        // Case 1: subject excluded from all existing periods.
+        let mut base = hogwarts();
+        let all_periods: BTreeSet<_> = base
+            .get_data()
+            .get_inner_data()
+            .params
+            .periods
+            .period_ids()
+            .collect();
+        let divination = subject_by_name(base.get_data(), "Divination");
+        let main = group_list_by_name(base.get_data(), "Liste principale");
+
+        for &period_id in &all_periods {
+            prepare(
+                &mut base,
+                Op::Assignment(AssignmentOp::SetRow(period_id, divination, BTreeSet::new())),
+            );
+            prepare(
+                &mut base,
+                Op::GroupList(GroupListOp::AssignToSubject(period_id, divination, None)),
+            );
+        }
+        let excluding_all = Subject {
+            excluded_periods: all_periods,
+            ..base
+                .get_data()
+                .get_inner_data()
+                .params
+                .subjects
+                .find_subject(divination)
+                .expect("the fixture's Divination subject should be live")
+                .clone()
+        };
+        prepare(
+            &mut base,
+            Op::Subject(SubjectOp::Update(divination, excluding_all)),
+        );
+
+        let mut session = CascadeSession::new(base.clone());
+        assert_eq!(
+            GroupListsUpdateOp::AssignGroupListToSubjectAllPeriods(
+                divination,
+                Some(dangling_group_list()),
+            )
+            .apply_to_session(&mut session)
+            .unwrap_err(),
+            GroupListsUpdateError::AssignGroupListToSubjectAllPeriods(
+                AssignGroupListToSubjectAllPeriodsError::InvalidGroupListId(dangling_group_list()),
+            ),
+        );
+
+        let (state, warnings) = apply_alone(
+            &base,
+            &GroupListsUpdateOp::AssignGroupListToSubjectAllPeriods(divination, Some(main)),
+        );
+        assert!(warnings.is_empty(), "nothing to repair: {warnings:?}");
+        assert_eq!(state.get_data(), base.get_data());
+
+        let (state, warnings) = apply_alone(
+            &base,
+            &GroupListsUpdateOp::AssignGroupListToSubjectAllPeriods(divination, None),
+        );
+        assert!(warnings.is_empty(), "nothing to repair: {warnings:?}");
+        assert_eq!(state.get_data(), base.get_data());
+
+        // Case 2: document with zero periods.
+        let mut empty_periods = AppState::<Data, String>::new(Data::default());
+        let subject_payload = Subject {
+            excluded_periods: BTreeSet::new(),
+            week_pattern: None,
+            ..base
+                .get_data()
+                .get_inner_data()
+                .params
+                .subjects
+                .find_subject(divination)
+                .expect("the fixture's Divination subject should be live")
+                .clone()
+        };
+        let subject_id = match empty_periods.apply(
+            Op::Subject(SubjectOp::AddAfter(None, subject_payload)),
+            "Préparation".into(),
+        ) {
+            Ok(Some(NewId::SubjectId(id))) => id,
+            other => panic!("adding a subject should hand back its id, got {other:?}"),
+        };
+        let list_id = match empty_periods.apply(
+            Op::GroupList(GroupListOp::Add(make_group_list("Liste", 2))),
+            "Préparation".into(),
+        ) {
+            Ok(Some(NewId::GroupListId(id))) => id,
+            other => panic!("adding a group list should hand back its id, got {other:?}"),
+        };
+
+        let mut session = CascadeSession::new(empty_periods.clone());
+        assert_eq!(
+            GroupListsUpdateOp::AssignGroupListToSubjectAllPeriods(
+                subject_id,
+                Some(dangling_group_list()),
+            )
+            .apply_to_session(&mut session)
+            .unwrap_err(),
+            GroupListsUpdateError::AssignGroupListToSubjectAllPeriods(
+                AssignGroupListToSubjectAllPeriodsError::InvalidGroupListId(dangling_group_list()),
+            ),
+        );
+
+        let (state, warnings) = apply_alone(
+            &empty_periods,
+            &GroupListsUpdateOp::AssignGroupListToSubjectAllPeriods(subject_id, Some(list_id)),
+        );
+        assert!(warnings.is_empty(), "nothing to repair: {warnings:?}");
+        assert_eq!(state.get_data(), empty_periods.get_data());
     }
 }
