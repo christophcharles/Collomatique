@@ -174,11 +174,13 @@ impl SimpleComponent for Dialog {
         #[root]
         root_window = adw::Window {
             set_modal: true,
-            set_resizable: true,
+            set_resizable: false,
             #[watch]
             set_visible: !model.hidden,
             set_title: Some("Dupliquer la liste de groupes"),
-            set_default_size: (440, -1),
+            // Reset AdwWindow's built-in 360x200 minimum size so this compact
+            // dialog hugs its content vertically.
+            set_size_request: (-1, -1),
             connect_close_request[sender] => move |_| {
                 sender.input(DialogInput::Cancel);
                 gtk::glib::Propagation::Stop
@@ -213,6 +215,7 @@ impl SimpleComponent for Dialog {
                     set_orientation: gtk::Orientation::Vertical,
                     set_hexpand: true,
                     set_valign: gtk::Align::Start,
+                    set_width_request: 440,
                     set_margin_top: 16,
                     set_margin_bottom: 20,
                     set_margin_start: 16,
@@ -266,14 +269,15 @@ impl SimpleComponent for Dialog {
                             },
                             attach[1, 0, 1, 1] = &gtk::Label {
                                 set_use_markup: false,
-                                set_halign: gtk::Align::Start,
+                                set_halign: gtk::Align::Fill,
                                 set_valign: gtk::Align::Start,
                                 set_xalign: 0.0,
                                 set_hexpand: true,
-                                set_wrap: true,
-                                set_wrap_mode: pango::WrapMode::WordChar,
+                                set_ellipsize: pango::EllipsizeMode::End,
                                 #[watch]
                                 set_label: model.source_name(),
+                                #[watch]
+                                set_tooltip_text: Some(model.source_name()),
                             },
 
                             attach[0, 1, 1, 1] = &gtk::Label {
@@ -285,14 +289,15 @@ impl SimpleComponent for Dialog {
                             },
                             attach[1, 1, 1, 1] = &gtk::Label {
                                 set_use_markup: false,
-                                set_halign: gtk::Align::Start,
+                                set_halign: gtk::Align::Fill,
                                 set_valign: gtk::Align::Start,
                                 set_xalign: 0.0,
                                 set_hexpand: true,
-                                set_wrap: true,
-                                set_wrap_mode: pango::WrapMode::WordChar,
+                                set_ellipsize: pango::EllipsizeMode::End,
                                 #[watch]
                                 set_label: &model.structure_summary(),
+                                #[watch]
+                                set_tooltip_text: Some(&model.structure_summary()),
                             },
 
                             attach[0, 2, 1, 1] = &gtk::Label {
@@ -304,12 +309,11 @@ impl SimpleComponent for Dialog {
                             },
                             attach[1, 2, 1, 1] = &gtk::Label {
                                 set_use_markup: false,
-                                set_halign: gtk::Align::Start,
+                                set_halign: gtk::Align::Fill,
                                 set_valign: gtk::Align::Start,
                                 set_xalign: 0.0,
                                 set_hexpand: true,
-                                set_wrap: true,
-                                set_wrap_mode: pango::WrapMode::WordChar,
+                                set_ellipsize: pango::EllipsizeMode::End,
                                 #[watch]
                                 set_label: &model.placements_summary(),
                             },
@@ -320,8 +324,6 @@ impl SimpleComponent for Dialog {
                             add_css_class: "caption",
                             set_halign: gtk::Align::Start,
                             set_xalign: 0.0,
-                            set_wrap: true,
-                            set_wrap_mode: pango::WrapMode::WordChar,
                             set_margin_top: 2,
                             set_label: "Les associations aux matières ne sont pas copiées.",
                         },
