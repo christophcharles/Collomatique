@@ -99,24 +99,40 @@ impl Component for Popover {
                 set_margin_start: 10,
                 set_margin_end: 10,
 
-                // Header (teacher name + slots summary)
+                // Header (teacher name + edit icon button, then slots summary)
                 gtk::Box {
                     set_orientation: gtk::Orientation::Vertical,
                     set_spacing: 2,
                     set_margin_start: 4,
                     set_margin_end: 4,
 
-                    gtk::Label {
-                        add_css_class: "heading",
-                        set_use_markup: false,
-                        set_halign: gtk::Align::Start,
-                        set_xalign: 0.0,
-                        set_ellipsize: pango::EllipsizeMode::End,
-                        set_max_width_chars: 32,
-                        #[watch]
-                        set_label: &model.name,
-                        #[watch]
-                        set_tooltip_text: Some(&model.name),
+                    gtk::Box {
+                        set_orientation: gtk::Orientation::Horizontal,
+                        set_spacing: 6,
+
+                        gtk::Label {
+                            add_css_class: "heading",
+                            set_use_markup: false,
+                            set_hexpand: true,
+                            set_halign: gtk::Align::Start,
+                            set_valign: gtk::Align::Center,
+                            set_xalign: 0.0,
+                            set_ellipsize: pango::EllipsizeMode::End,
+                            set_max_width_chars: 22,
+                            #[watch]
+                            set_label: &model.name,
+                            #[watch]
+                            set_tooltip_text: Some(&model.name),
+                        },
+
+                        gtk::Button {
+                            set_icon_name: "document-edit-symbolic",
+                            add_css_class: "flat",
+                            add_css_class: "circular",
+                            set_valign: gtk::Align::Center,
+                            set_tooltip_text: Some("Modifier les informations du colleur"),
+                            connect_clicked => PopoverInput::EditClicked,
+                        },
                     },
 
                     gtk::Label {
@@ -194,61 +210,27 @@ impl Component for Popover {
                     set_orientation: gtk::Orientation::Horizontal,
                 },
 
-                // Actions
-                gtk::Box {
-                    set_orientation: gtk::Orientation::Vertical,
-                    set_spacing: 2,
+                // Destructive action
+                gtk::Button {
+                    add_css_class: "flat",
+                    add_css_class: "error",
+                    set_hexpand: true,
+                    set_tooltip_text: Some("Supprimer ce colleur et ses créneaux"),
+                    connect_clicked => PopoverInput::DeleteClicked,
 
-                    gtk::Button {
-                        add_css_class: "flat",
-                        set_hexpand: true,
-                        set_tooltip_text: Some("Modifier les informations du colleur"),
-                        connect_clicked => PopoverInput::EditClicked,
-
-                        gtk::Box {
-                            set_orientation: gtk::Orientation::Horizontal,
-                            set_spacing: 8,
-
-                            gtk::Image {
-                                set_icon_name: Some("document-edit-symbolic"),
-                            },
-
-                            gtk::Label {
-                                set_use_markup: false,
-                                set_halign: gtk::Align::Start,
-                                set_xalign: 0.0,
-                                set_label: "Modifier…",
-                            },
-                        },
-                    },
-
-                    gtk::Separator {
+                    gtk::Box {
                         set_orientation: gtk::Orientation::Horizontal,
-                        set_margin_top: 4,
-                        set_margin_bottom: 4,
-                    },
+                        set_spacing: 8,
 
-                    gtk::Button {
-                        add_css_class: "flat",
-                        add_css_class: "error",
-                        set_hexpand: true,
-                        set_tooltip_text: Some("Supprimer ce colleur et ses créneaux"),
-                        connect_clicked => PopoverInput::DeleteClicked,
+                        gtk::Image {
+                            set_icon_name: Some("user-trash-symbolic"),
+                        },
 
-                        gtk::Box {
-                            set_orientation: gtk::Orientation::Horizontal,
-                            set_spacing: 8,
-
-                            gtk::Image {
-                                set_icon_name: Some("user-trash-symbolic"),
-                            },
-
-                            gtk::Label {
-                                set_use_markup: false,
-                                set_halign: gtk::Align::Start,
-                                set_xalign: 0.0,
-                                set_label: "Supprimer le colleur",
-                            },
+                        gtk::Label {
+                            set_use_markup: false,
+                            set_halign: gtk::Align::Start,
+                            set_xalign: 0.0,
+                            set_label: "Supprimer le colleur",
                         },
                     },
                 },

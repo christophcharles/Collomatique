@@ -126,21 +126,38 @@ impl Component for Popover {
                 set_margin_start: 12,
                 set_margin_end: 12,
 
-                // Header (subject title + teacher · time subtitle)
+                // Header (subject title + edit icon button, then teacher · time subtitle & optional details)
                 gtk::Box {
                     set_orientation: gtk::Orientation::Vertical,
                     set_spacing: 2,
 
-                    gtk::Label {
-                        add_css_class: "heading",
-                        set_use_markup: false,
-                        set_halign: gtk::Align::Start,
-                        set_xalign: 0.0,
-                        set_ellipsize: pango::EllipsizeMode::End,
-                        #[watch]
-                        set_label: &model.title,
-                        #[watch]
-                        set_tooltip_text: Some(&model.title),
+                    gtk::Box {
+                        set_orientation: gtk::Orientation::Horizontal,
+                        set_spacing: 6,
+
+                        gtk::Label {
+                            add_css_class: "heading",
+                            set_use_markup: false,
+                            set_hexpand: true,
+                            set_halign: gtk::Align::Start,
+                            set_valign: gtk::Align::Center,
+                            set_xalign: 0.0,
+                            set_ellipsize: pango::EllipsizeMode::End,
+                            set_max_width_chars: 24,
+                            #[watch]
+                            set_label: &model.title,
+                            #[watch]
+                            set_tooltip_text: Some(&model.title),
+                        },
+
+                        gtk::Button {
+                            set_icon_name: "document-edit-symbolic",
+                            add_css_class: "flat",
+                            add_css_class: "circular",
+                            set_valign: gtk::Align::Center,
+                            set_tooltip_text: Some("Modifier les paramètres du créneau"),
+                            connect_clicked => PopoverInput::EditClicked,
+                        },
                     },
 
                     gtk::Label {
@@ -246,29 +263,6 @@ impl Component for Popover {
                 gtk::Box {
                     set_orientation: gtk::Orientation::Vertical,
                     set_spacing: 2,
-
-                    gtk::Button {
-                        add_css_class: "flat",
-                        set_hexpand: true,
-                        set_tooltip_text: Some("Modifier les paramètres du créneau"),
-                        connect_clicked => PopoverInput::EditClicked,
-
-                        gtk::Box {
-                            set_orientation: gtk::Orientation::Horizontal,
-                            set_spacing: 8,
-
-                            gtk::Image {
-                                set_icon_name: Some("document-edit-symbolic"),
-                            },
-
-                            gtk::Label {
-                                set_use_markup: false,
-                                set_halign: gtk::Align::Start,
-                                set_xalign: 0.0,
-                                set_label: "Modifier…",
-                            },
-                        },
-                    },
 
                     gtk::Button {
                         add_css_class: "flat",

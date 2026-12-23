@@ -128,24 +128,60 @@ impl Component for Popover {
                 set_margin_start: 10,
                 set_margin_end: 10,
 
-                // Header (subject name + summary + periodicity + optional week pattern)
+                // Header (subject name + add-slot/edit icon buttons, then summary + periodicity + optional week pattern)
                 gtk::Box {
                     set_orientation: gtk::Orientation::Vertical,
                     set_spacing: 2,
                     set_margin_start: 4,
                     set_margin_end: 4,
 
-                    gtk::Label {
-                        add_css_class: "heading",
-                        set_use_markup: false,
-                        set_halign: gtk::Align::Start,
-                        set_xalign: 0.0,
-                        set_ellipsize: pango::EllipsizeMode::End,
-                        set_max_width_chars: 34,
-                        #[watch]
-                        set_label: &model.name,
-                        #[watch]
-                        set_tooltip_text: Some(&model.name),
+                    gtk::Box {
+                        set_orientation: gtk::Orientation::Horizontal,
+                        set_spacing: 6,
+
+                        gtk::Label {
+                            add_css_class: "heading",
+                            set_use_markup: false,
+                            set_hexpand: true,
+                            set_halign: gtk::Align::Start,
+                            set_valign: gtk::Align::Center,
+                            set_xalign: 0.0,
+                            set_ellipsize: pango::EllipsizeMode::End,
+                            set_max_width_chars: 20,
+                            #[watch]
+                            set_label: &model.name,
+                            #[watch]
+                            set_tooltip_text: Some(&model.name),
+                        },
+
+                        gtk::Box {
+                            set_orientation: gtk::Orientation::Horizontal,
+                            set_spacing: 2,
+                            set_valign: gtk::Align::Center,
+
+                            gtk::Button {
+                                set_icon_name: "list-add-symbolic",
+                                add_css_class: "flat",
+                                add_css_class: "circular",
+                                #[watch]
+                                set_sensitive: model.has_eligible_teacher,
+                                #[watch]
+                                set_tooltip_text: Some(if model.has_eligible_teacher {
+                                    "Ajouter un créneau de colle pour cette matière"
+                                } else {
+                                    "Associez d'abord un colleur à cette matière"
+                                }),
+                                connect_clicked => PopoverInput::AddSlotClicked,
+                            },
+
+                            gtk::Button {
+                                set_icon_name: "document-edit-symbolic",
+                                add_css_class: "flat",
+                                add_css_class: "circular",
+                                set_tooltip_text: Some("Modifier les paramètres de la matière"),
+                                connect_clicked => PopoverInput::EditClicked,
+                            },
+                        },
                     },
 
                     gtk::Label {
@@ -219,7 +255,13 @@ impl Component for Popover {
                         set_hexpand: true,
                         set_propagate_natural_height: true,
                         set_max_content_height: 160,
-                        set_policy: (gtk::PolicyType::Never, gtk::PolicyType::Automatic),
+                        set_hscrollbar_policy: gtk::PolicyType::Never,
+                        #[watch]
+                        set_vscrollbar_policy: if model.periods.len() > 4 {
+                            gtk::PolicyType::Automatic
+                        } else {
+                            gtk::PolicyType::Never
+                        },
 
                         #[local_ref]
                         periods_widget -> gtk::Box {
@@ -237,59 +279,6 @@ impl Component for Popover {
                 gtk::Box {
                     set_orientation: gtk::Orientation::Vertical,
                     set_spacing: 2,
-
-                    gtk::Button {
-                        add_css_class: "flat",
-                        set_hexpand: true,
-                        set_tooltip_text: Some("Modifier les paramètres de la matière"),
-                        connect_clicked => PopoverInput::EditClicked,
-
-                        gtk::Box {
-                            set_orientation: gtk::Orientation::Horizontal,
-                            set_spacing: 8,
-
-                            gtk::Image {
-                                set_icon_name: Some("document-edit-symbolic"),
-                            },
-
-                            gtk::Label {
-                                set_use_markup: false,
-                                set_halign: gtk::Align::Start,
-                                set_xalign: 0.0,
-                                set_label: "Modifier…",
-                            },
-                        },
-                    },
-
-                    gtk::Button {
-                        add_css_class: "flat",
-                        set_hexpand: true,
-                        #[watch]
-                        set_sensitive: model.has_eligible_teacher,
-                        #[watch]
-                        set_tooltip_text: Some(if model.has_eligible_teacher {
-                            "Ajouter un créneau de colle pour cette matière"
-                        } else {
-                            "Associez d'abord un colleur à cette matière"
-                        }),
-                        connect_clicked => PopoverInput::AddSlotClicked,
-
-                        gtk::Box {
-                            set_orientation: gtk::Orientation::Horizontal,
-                            set_spacing: 8,
-
-                            gtk::Image {
-                                set_icon_name: Some("list-add-symbolic"),
-                            },
-
-                            gtk::Label {
-                                set_use_markup: false,
-                                set_halign: gtk::Align::Start,
-                                set_xalign: 0.0,
-                                set_label: "Ajouter un créneau…",
-                            },
-                        },
-                    },
 
                     gtk::Button {
                         add_css_class: "flat",

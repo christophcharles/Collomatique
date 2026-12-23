@@ -165,39 +165,46 @@ impl Component for Display {
                             },
                         },
 
-                        gtk::Button {
-                            set_hexpand: true,
-                            set_tooltip_text: Some("Modifier les paramètres de cette liste"),
-                            connect_clicked => DisplayInput::EditClicked,
-                            adw::ButtonContent {
-                                set_icon_name: "document-edit-symbolic",
-                                set_label: "Paramètres…",
-                            },
-                        },
-
                         gtk::Box {
                             set_orientation: gtk::Orientation::Horizontal,
                             set_spacing: 6,
                             set_hexpand: true,
 
-                            gtk::Button {
+                            gtk::Box {
+                                set_orientation: gtk::Orientation::Horizontal,
+                                set_spacing: 6,
                                 set_hexpand: true,
-                                set_label: "Vider",
-                                #[watch]
-                                set_sensitive: model.has_assignments(),
-                                #[watch]
-                                set_tooltip_text: Some(if model.has_assignments() {
-                                    "Effacer toutes les affectations de cette liste"
-                                } else {
-                                    "Aucune affectation à effacer"
-                                }),
-                                connect_clicked => DisplayInput::ClearClicked,
+                                set_halign: gtk::Align::Start,
+
+                                gtk::Button {
+                                    set_icon_name: "document-edit-symbolic",
+                                    add_css_class: "circular",
+                                    set_valign: gtk::Align::Center,
+                                    set_tooltip_text: Some("Modifier les paramètres de cette liste"),
+                                    connect_clicked => DisplayInput::EditClicked,
+                                },
+
+                                gtk::Button {
+                                    set_icon_name: "edit-delete-symbolic",
+                                    add_css_class: "circular",
+                                    set_valign: gtk::Align::Center,
+                                    #[watch]
+                                    set_sensitive: model.has_assignments(),
+                                    #[watch]
+                                    set_tooltip_text: Some(if model.has_assignments() {
+                                        "Effacer toutes les affectations de cette liste"
+                                    } else {
+                                        "Aucune affectation à effacer"
+                                    }),
+                                    connect_clicked => DisplayInput::ClearClicked,
+                                },
                             },
 
                             gtk::Button {
+                                set_icon_name: "user-trash-symbolic",
+                                add_css_class: "circular",
                                 add_css_class: "destructive-action",
-                                set_hexpand: true,
-                                set_label: "Supprimer",
+                                set_valign: gtk::Align::Center,
                                 set_tooltip_text: Some("Supprimer cette liste de groupes"),
                                 connect_clicked => DisplayInput::DeleteClicked,
                             },

@@ -71,24 +71,60 @@ impl Component for Popover {
                 set_margin_start: 10,
                 set_margin_end: 10,
 
-                // Header (group list name + status)
+                // Header (group list name + clear/edit icon buttons, then status)
                 gtk::Box {
                     set_orientation: gtk::Orientation::Vertical,
                     set_spacing: 2,
                     set_margin_start: 4,
                     set_margin_end: 4,
 
-                    gtk::Label {
-                        add_css_class: "heading",
-                        set_use_markup: false,
-                        set_halign: gtk::Align::Start,
-                        set_xalign: 0.0,
-                        set_ellipsize: pango::EllipsizeMode::End,
-                        set_max_width_chars: 32,
-                        #[watch]
-                        set_label: &model.summary.name,
-                        #[watch]
-                        set_tooltip_text: Some(&model.summary.name),
+                    gtk::Box {
+                        set_orientation: gtk::Orientation::Horizontal,
+                        set_spacing: 6,
+
+                        gtk::Label {
+                            add_css_class: "heading",
+                            set_use_markup: false,
+                            set_hexpand: true,
+                            set_halign: gtk::Align::Start,
+                            set_valign: gtk::Align::Center,
+                            set_xalign: 0.0,
+                            set_ellipsize: pango::EllipsizeMode::End,
+                            set_max_width_chars: 20,
+                            #[watch]
+                            set_label: &model.summary.name,
+                            #[watch]
+                            set_tooltip_text: Some(&model.summary.name),
+                        },
+
+                        gtk::Box {
+                            set_orientation: gtk::Orientation::Horizontal,
+                            set_spacing: 2,
+                            set_valign: gtk::Align::Center,
+
+                            gtk::Button {
+                                set_icon_name: "edit-delete-symbolic",
+                                add_css_class: "flat",
+                                add_css_class: "circular",
+                                #[watch]
+                                set_sensitive: model.summary.has_assignments,
+                                #[watch]
+                                set_tooltip_text: Some(if model.summary.has_assignments {
+                                    "Effacer toutes les affectations de cette liste"
+                                } else {
+                                    "Aucune affectation à effacer"
+                                }),
+                                connect_clicked => HeaderPopoverInput::ClearClicked,
+                            },
+
+                            gtk::Button {
+                                set_icon_name: "document-edit-symbolic",
+                                add_css_class: "flat",
+                                add_css_class: "circular",
+                                set_tooltip_text: Some("Modifier les paramètres de cette liste"),
+                                connect_clicked => HeaderPopoverInput::EditClicked,
+                            },
+                        },
                     },
 
                     gtk::Label {
@@ -147,85 +183,27 @@ impl Component for Popover {
                     set_orientation: gtk::Orientation::Horizontal,
                 },
 
-                // Actions
-                gtk::Box {
-                    set_orientation: gtk::Orientation::Vertical,
-                    set_spacing: 2,
+                // Destructive action
+                gtk::Button {
+                    add_css_class: "flat",
+                    add_css_class: "error",
+                    set_hexpand: true,
+                    set_tooltip_text: Some("Supprimer cette liste de groupes"),
+                    connect_clicked => HeaderPopoverInput::DeleteClicked,
 
-                    gtk::Button {
-                        add_css_class: "flat",
-                        set_hexpand: true,
-                        set_tooltip_text: Some("Modifier les paramètres de cette liste"),
-                        connect_clicked => HeaderPopoverInput::EditClicked,
+                    gtk::Box {
+                        set_orientation: gtk::Orientation::Horizontal,
+                        set_spacing: 8,
 
-                        gtk::Box {
-                            set_orientation: gtk::Orientation::Horizontal,
-                            set_spacing: 8,
-
-                            gtk::Image {
-                                set_icon_name: Some("document-edit-symbolic"),
-                            },
-
-                            gtk::Label {
-                                set_use_markup: false,
-                                set_halign: gtk::Align::Start,
-                                set_xalign: 0.0,
-                                set_label: "Paramètres…",
-                            },
+                        gtk::Image {
+                            set_icon_name: Some("user-trash-symbolic"),
                         },
-                    },
 
-                    gtk::Button {
-                        add_css_class: "flat",
-                        set_hexpand: true,
-                        #[watch]
-                        set_sensitive: model.summary.has_assignments,
-                        #[watch]
-                        set_tooltip_text: Some(if model.summary.has_assignments {
-                            "Effacer toutes les affectations de cette liste"
-                        } else {
-                            "Aucune affectation à effacer"
-                        }),
-                        connect_clicked => HeaderPopoverInput::ClearClicked,
-
-                        gtk::Box {
-                            set_orientation: gtk::Orientation::Horizontal,
-                            set_spacing: 8,
-
-                            gtk::Image {
-                                set_icon_name: Some("edit-delete-symbolic"),
-                            },
-
-                            gtk::Label {
-                                set_use_markup: false,
-                                set_halign: gtk::Align::Start,
-                                set_xalign: 0.0,
-                                set_label: "Vider les affectations",
-                            },
-                        },
-                    },
-
-                    gtk::Button {
-                        add_css_class: "flat",
-                        add_css_class: "error",
-                        set_hexpand: true,
-                        set_tooltip_text: Some("Supprimer cette liste de groupes"),
-                        connect_clicked => HeaderPopoverInput::DeleteClicked,
-
-                        gtk::Box {
-                            set_orientation: gtk::Orientation::Horizontal,
-                            set_spacing: 8,
-
-                            gtk::Image {
-                                set_icon_name: Some("user-trash-symbolic"),
-                            },
-
-                            gtk::Label {
-                                set_use_markup: false,
-                                set_halign: gtk::Align::Start,
-                                set_xalign: 0.0,
-                                set_label: "Supprimer la liste",
-                            },
+                        gtk::Label {
+                            set_use_markup: false,
+                            set_halign: gtk::Align::Start,
+                            set_xalign: 0.0,
+                            set_label: "Supprimer la liste",
                         },
                     },
                 },
