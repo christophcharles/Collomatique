@@ -21,6 +21,12 @@ use crate::editor::group_lists::{
     GeneratedList, duplicate_dialog, edit_dialog, generate_dialog, naming_dialog,
 };
 
+mod association_cell_popover;
+mod association_period_popover;
+mod associations_canvas;
+mod associations_display;
+mod associations_layout;
+mod associations_model;
 mod group_list_header_popover;
 mod group_members_popover;
 mod overview_canvas;
@@ -38,6 +44,7 @@ use overview_model::GroupListEdit;
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ActiveTab {
     Overview,
+    Associations,
     GroupList(GroupListId),
 }
 
@@ -54,6 +61,7 @@ pub struct ColloscopeGroupLists {
     colloscope: Colloscope,
     display_config: DisplayConfig,
     overview_display: Controller<overview_display::Display>,
+    associations_display: Controller<associations_display::Display>,
     per_list_display: Controller<per_list_display::Display>,
     tab_buttons: FactoryVecDeque<ListTabButton>,
     edit_dialog: Controller<edit_dialog::Dialog>,
@@ -110,7 +118,7 @@ impl ColloscopeGroupLists {
 
     fn selected_list_id(&self) -> Option<GroupListId> {
         match self.active_tab {
-            ActiveTab::Overview => None,
+            ActiveTab::Overview | ActiveTab::Associations => None,
             ActiveTab::GroupList(id) => Some(id),
         }
     }
@@ -158,6 +166,10 @@ impl ColloscopeGroupLists {
         self.overview_display
             .sender()
             .send(overview_display::DisplayInput::DismissPopover)
+            .unwrap();
+        self.associations_display
+            .sender()
+            .send(associations_display::DisplayInput::DismissPopover)
             .unwrap();
         self.per_list_display
             .sender()
@@ -313,6 +325,14 @@ impl SimpleComponent for ColloscopeGroupLists {
                 },
 
                 #[local_ref]
+                associations_display_box -> gtk::Box {
+                    set_hexpand: true,
+                    set_vexpand: true,
+                    #[watch]
+                    set_visible: model.active_tab == ActiveTab::Associations,
+                },
+
+                #[local_ref]
                 per_list_display_box -> gtk::Box {
                     set_hexpand: true,
                     set_vexpand: true,
@@ -348,6 +368,28 @@ impl SimpleComponent for ColloscopeGroupLists {
                             btn.set_active(true);
                         }
                     } @ overview_toggled,
+                },
+
+                #[name(associations_tab_btn)]
+                gtk::ToggleButton {
+                    add_css_class: "flat",
+                    set_label: "Associations",
+                    set_tooltip_text: Some(
+                        "Associations entre matières et listes de groupes par période",
+                    ),
+                    #[track(associations_tab_btn.is_active() != (model.active_tab == ActiveTab::Associations))]
+                    #[block_signal(associations_toggled)]
+                    set_active: model.active_tab == ActiveTab::Associations,
+                    connect_toggled[sender] => move |btn| {
+                        if btn.is_active() {
+                            sender.input(ColloscopeGroupListsInput::SelectTab(
+                                ActiveTab::Associations,
+                            ));
+                        } else {
+                            // Keep the current tab active instead of untoggling to nothing.
+                            btn.set_active(true);
+                        }
+                    } @ associations_toggled,
                 },
 
                 gtk::Separator {
@@ -400,6 +442,18 @@ impl SimpleComponent for ColloscopeGroupLists {
                         ColloscopeGroupListsInput::AddGroupList
                     }
                 });
+
+        let associations_display = associations_display::Display::builder().launch(()).forward(
+            sender.input_sender(),
+            |msg| match msg {
+                associations_display::DisplayOutput::UpdateGroupListsOp(op) => {
+                    ColloscopeGroupListsInput::UpdateGroupListsOp(op)
+                }
+                associations_display::DisplayOutput::AddGroupList => {
+                    ColloscopeGroupListsInput::AddGroupList
+                }
+            },
+        );
 
         let per_list_display =
             per_list_display::Display::builder()
@@ -494,6 +548,7 @@ impl SimpleComponent for ColloscopeGroupLists {
             colloscope: Colloscope::default(),
             display_config: DisplayConfig::default(),
             overview_display,
+            associations_display,
             per_list_display,
             tab_buttons,
             edit_dialog,
@@ -505,6 +560,7 @@ impl SimpleComponent for ColloscopeGroupLists {
         };
 
         let overview_display_box = model.overview_display.widget();
+        let associations_display_box = model.associations_display.widget();
         let per_list_display_box = model.per_list_display.widget();
         let tab_buttons_box = model.tab_buttons.widget();
         let widgets = view_output!();
@@ -578,6 +634,13 @@ impl SimpleComponent for ColloscopeGroupLists {
                         self.display_config.clone(),
                     ))
                     .unwrap();
+                self.associations_display
+                    .sender()
+                    .send(associations_display::DisplayInput::Update(
+                        self.params.clone(),
+                        self.display_config.clone(),
+                    ))
+                    .unwrap();
                 self.push_per_list_update();
             }
             ColloscopeGroupListsInput::ToggleFreezeHeaders(frozen) => {
@@ -588,6 +651,10 @@ impl SimpleComponent for ColloscopeGroupLists {
                 self.overview_display
                     .sender()
                     .send(overview_display::DisplayInput::SetFrozen(frozen))
+                    .unwrap();
+                self.associations_display
+                    .sender()
+                    .send(associations_display::DisplayInput::SetFrozen(frozen))
                     .unwrap();
                 self.per_list_display
                     .sender()
