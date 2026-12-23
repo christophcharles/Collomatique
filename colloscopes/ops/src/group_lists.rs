@@ -12,6 +12,10 @@ pub enum GroupListsUpdateOp {
         collomatique_state_colloscopes::GroupListId,
         collomatique_state_colloscopes::group_lists::GroupList,
     ),
+    /// Duplicates an existing group list's structural parameters with a new
+    /// name and copies all of its student placements, without copying subject
+    /// associations.
+    DuplicateGroupList(collomatique_state_colloscopes::GroupListId, String),
     DeleteGroupList(collomatique_state_colloscopes::GroupListId),
     AssignGroupListToSubject(
         collomatique_state_colloscopes::PeriodId,
@@ -50,6 +54,8 @@ pub enum GroupListsUpdateError {
     #[error(transparent)]
     UpdateGroupList(#[from] UpdateGroupListError),
     #[error(transparent)]
+    DuplicateGroupList(#[from] DuplicateGroupListError),
+    #[error(transparent)]
     DeleteGroupList(#[from] DeleteGroupListError),
     #[error(transparent)]
     AssignGroupListToSubject(#[from] AssignGroupListToSubjectError),
@@ -64,6 +70,12 @@ pub enum GroupListsUpdateError {
 #[derive(Clone, Debug, Error, Serialize, Deserialize, PartialEq, Eq)]
 pub enum UpdateGroupListError {
     #[error("Group list id ({0:?}) is invalid")]
+    InvalidGroupListId(collomatique_state_colloscopes::GroupListId),
+}
+
+#[derive(Clone, Debug, Error, Serialize, Deserialize, PartialEq, Eq)]
+pub enum DuplicateGroupListError {
+    #[error("Group list ID {0:?} is invalid")]
     InvalidGroupListId(collomatique_state_colloscopes::GroupListId),
 }
 
@@ -177,6 +189,53 @@ impl GroupListsUpdateOp {
                 assert!(result.is_none());
 
                 Ok(None)
+            }
+            Self::DuplicateGroupList(source_id, new_name) => {
+                let Some(source) = session
+                    .get_data()
+                    .get_inner_data()
+                    .params
+                    .group_lists
+                    .group_list_map
+                    .get(source_id)
+                else {
+                    return Err(DuplicateGroupListError::InvalidGroupListId(*source_id).into());
+                };
+
+                let mut copied = source.clone();
+                copied.params.name = new_name.clone();
+
+                let source_placements = session
+                    .get_data()
+                    .get_inner_data()
+                    .colloscope
+                    .group_list(*source_id)
+                    .cloned()
+                    .unwrap_or_default();
+
+                let result = session
+                    .apply(collomatique_state_colloscopes::Op::GroupList(
+                        collomatique_state_colloscopes::GroupListOp::Add(copied),
+                    ))
+                    .expect("a list nothing names yet contradicts nothing");
+                let Some(collomatique_state_colloscopes::NewId::GroupListId(new_id)) = result
+                else {
+                    panic!("Unexpected result from GroupListOp::Add");
+                };
+
+                if !source_placements.is_empty() {
+                    let result = session
+                        .apply(collomatique_state_colloscopes::Op::Colloscope(
+                            collomatique_state_colloscopes::ColloscopeOp::SetGroupList(
+                                new_id,
+                                source_placements,
+                            ),
+                        ))
+                        .expect("copied placements are in-bounds for the cloned group count");
+                    assert!(result.is_none());
+                }
+
+                Ok(Some(new_id))
             }
             Self::DeleteGroupList(group_list_id) => {
                 if !session
@@ -573,6 +632,7 @@ impl GroupListsUpdateOp {
             GroupListsUpdateOp::UpdateGroupList(_id, _group_list) => {
                 "Modifier une liste de groupes".into()
             }
+            GroupListsUpdateOp::DuplicateGroupList(_, _) => "Dupliquer une liste de groupes".into(),
             GroupListsUpdateOp::DeleteGroupList(_id) => "Supprimer une liste de groupes".into(),
             GroupListsUpdateOp::AssignGroupListToSubject(
                 _period_id,
@@ -598,6 +658,48 @@ impl GroupListsUpdateOp {
                 "Ajouter des listes de groupes générées automatiquement".into()
             }
         }
+    }
+}
+
+/// Computes a disambiguated name for a duplicated group list.
+///
+/// Strips a trailing `" (<N>)"` suffix from `source_name` only when `<N>` is
+/// non-empty ASCII digits parsing as a positive `u32` (`>= 1`) and the prefix
+/// before `" ("` is non-empty. Then finds the smallest `n >= 2` whose candidate
+/// (`format!("{base} ({n})")`, or `format!("({n})")` when `base` is empty) is
+/// not present in `existing_names`.
+pub fn disambiguate_group_list_name<'a>(
+    source_name: &str,
+    existing_names: impl IntoIterator<Item = &'a str>,
+) -> String {
+    let base = strip_numeric_duplicate_suffix(source_name);
+    let existing: std::collections::BTreeSet<&str> = existing_names.into_iter().collect();
+
+    for n in 2u32.. {
+        let candidate = if base.is_empty() {
+            format!("({n})")
+        } else {
+            format!("{base} ({n})")
+        };
+        if !existing.contains(candidate.as_str()) {
+            return candidate;
+        }
+    }
+
+    unreachable!("existing_names cannot contain every u32 suffix")
+}
+
+fn strip_numeric_duplicate_suffix(name: &str) -> &str {
+    if let Some(without_paren) = name.strip_suffix(')')
+        && let Some((prefix, digits)) = without_paren.rsplit_once(" (")
+        && !prefix.is_empty()
+        && !digits.is_empty()
+        && digits.bytes().all(|b| b.is_ascii_digit())
+        && matches!(digits.parse::<u32>(), Ok(n) if n >= 1)
+    {
+        prefix
+    } else {
+        name
     }
 }
 
@@ -644,9 +746,11 @@ mod tests {
     use collomatique_state::AppState;
     use collomatique_state::traits::Manager;
     use collomatique_state_colloscopes::{
-        AssignmentOp, ColloscopeOp, Fix, GroupListOp, NewId, NonEmptyRangeInclusive, Op, SubjectOp,
+        AnnotatedOp, AssignmentOp, ColloscopeOp, Fix, GroupListOp, NewId, NonEmptyRangeInclusive,
+        Op, SubjectOp,
         group_lists::{GroupList, GroupListParameters},
         ids::{GroupListId, Id, PeriodId, SlotId, StudentId, SubjectId, WeekId},
+        ops::{AnnotatedColloscopeOp, AnnotatedGroupListOp},
         subjects::Subject,
     };
     use std::collections::{BTreeMap, BTreeSet};
@@ -1962,5 +2066,261 @@ mod tests {
         );
 
         assert_eq!(session.get_data(), base.get_data());
+    }
+
+    fn landed_ops(state: &AppState<Data, String>) -> Vec<AnnotatedOp> {
+        state
+            .get_last_op()
+            .expect("a committed composite always leaves its history slot")
+            .inner()
+            .iter()
+            .map(|reversible| reversible.inner().clone())
+            .collect()
+    }
+
+    #[test]
+    fn duplicating_a_list_copies_parameters_and_placements_without_associations_in_one_undo_slot() {
+        let mut placed = placed_list();
+        let custom_params = GroupListParameters {
+            name: "Liste automatique".into(),
+            students_per_group: NonEmptyRangeInclusive::new(
+                NonZeroU32::new(3).unwrap()..=NonZeroU32::new(4).unwrap(),
+            )
+            .expect("statically non-empty"),
+            group_names: vec![
+                Some(non_empty_string::NonEmptyString::new("Gryffondor".into()).unwrap()),
+                None,
+                Some(non_empty_string::NonEmptyString::new("Serdaigle".into()).unwrap()),
+            ],
+        };
+        prepare(
+            &mut placed.base,
+            Op::GroupList(GroupListOp::Update(
+                placed.list,
+                GroupList::from_params(custom_params.clone()),
+            )),
+        );
+
+        let expected_placements = BTreeMap::from([(placed.harry, 0), (placed.ron, 1)]);
+        let expected_copied = GroupList::from_params(GroupListParameters {
+            name: "Liste automatique (2)".into(),
+            ..custom_params
+        });
+        let source_associations_before = associations_of(placed.base.get_data(), placed.list);
+        assert!(
+            !source_associations_before.is_empty(),
+            "the fixture's source list should have at least one association",
+        );
+
+        let op =
+            GroupListsUpdateOp::DuplicateGroupList(placed.list, "Liste automatique (2)".into());
+        let mut session = CascadeSession::new(placed.base.clone());
+        let new_id = op
+            .apply_to_session(&mut session)
+            .expect("duplicating a live list should succeed");
+        let (mut state, warnings) = session.commit(op.get_desc());
+
+        let new_id = new_id.expect("duplicating a group list returns the new id");
+        assert_ne!(new_id, placed.list);
+        assert!(warnings.is_empty(), "nothing to repair: {warnings:?}");
+        assert_eq!(
+            state.get_undo_name().map(String::as_str),
+            Some("Dupliquer une liste de groupes"),
+        );
+        assert_eq!(
+            landed_ops(&state),
+            vec![
+                AnnotatedOp::GroupList(AnnotatedGroupListOp::Add(new_id, expected_copied.clone())),
+                AnnotatedOp::Colloscope(AnnotatedColloscopeOp::SetGroupList(
+                    new_id,
+                    expected_placements.clone(),
+                )),
+            ],
+        );
+        assert_eq!(list_of(state.get_data(), new_id), expected_copied);
+        assert_eq!(
+            state
+                .get_data()
+                .get_inner_data()
+                .colloscope
+                .group_list(new_id),
+            Some(&expected_placements),
+        );
+        assert!(
+            associations_of(state.get_data(), new_id).is_empty(),
+            "subject associations must not be copied",
+        );
+        assert_eq!(
+            associations_of(state.get_data(), placed.list),
+            source_associations_before,
+            "source associations must remain untouched",
+        );
+
+        // Single undo restores the prior state completely.
+        state
+            .undo()
+            .expect("duplicating a group list lands as a single undo slot");
+        assert_eq!(state.get_data(), placed.base.get_data());
+    }
+
+    #[test]
+    fn duplicating_a_list_with_no_placements_emits_only_add() {
+        let mut base = hogwarts();
+        let source_params = GroupListParameters {
+            name: "Liste vide".into(),
+            students_per_group: NonEmptyRangeInclusive::new(
+                NonZeroU32::new(2).unwrap()..=NonZeroU32::new(2).unwrap(),
+            )
+            .expect("statically non-empty"),
+            group_names: vec![
+                Some(non_empty_string::NonEmptyString::new("Alpha".into()).unwrap()),
+                None,
+            ],
+        };
+        let source_id = match base.apply(
+            Op::GroupList(GroupListOp::Add(GroupList::from_params(
+                source_params.clone(),
+            ))),
+            "Préparation".into(),
+        ) {
+            Ok(Some(NewId::GroupListId(id))) => id,
+            other => panic!("adding a group list should hand back its id, got {other:?}"),
+        };
+        assert_eq!(
+            base.get_data()
+                .get_inner_data()
+                .colloscope
+                .group_list(source_id),
+            None,
+        );
+
+        let op = GroupListsUpdateOp::DuplicateGroupList(source_id, "Liste vide (2)".into());
+        let mut session = CascadeSession::new(base.clone());
+        let new_id = op
+            .apply_to_session(&mut session)
+            .expect("duplicating an empty live list should succeed");
+        let (mut state, warnings) = session.commit(op.get_desc());
+
+        let new_id = new_id.expect("duplicating a group list returns the new id");
+        assert_ne!(new_id, source_id);
+        assert!(warnings.is_empty(), "nothing to repair: {warnings:?}");
+
+        let expected_copied = GroupList::from_params(GroupListParameters {
+            name: "Liste vide (2)".into(),
+            ..source_params
+        });
+        assert_eq!(
+            landed_ops(&state),
+            vec![AnnotatedOp::GroupList(AnnotatedGroupListOp::Add(
+                new_id,
+                expected_copied.clone(),
+            ))],
+        );
+        assert_eq!(list_of(state.get_data(), new_id), expected_copied);
+        assert_eq!(
+            state
+                .get_data()
+                .get_inner_data()
+                .colloscope
+                .group_list(new_id),
+            None,
+        );
+
+        state.undo().expect("single undo should succeed");
+        assert_eq!(state.get_data(), base.get_data());
+    }
+
+    #[test]
+    fn duplicating_a_dangling_list_is_refused() {
+        let base = hogwarts();
+        let dead = dangling_group_list();
+        let mut session = CascadeSession::new(base.clone());
+
+        assert_eq!(
+            GroupListsUpdateOp::DuplicateGroupList(dead, "Copie".into())
+                .apply_to_session(&mut session)
+                .unwrap_err(),
+            GroupListsUpdateError::DuplicateGroupList(DuplicateGroupListError::InvalidGroupListId(
+                dead
+            ),),
+        );
+        assert_eq!(session.get_data(), base.get_data());
+    }
+
+    #[test]
+    fn disambiguate_group_list_name_handles_suffixes_gaps_and_edge_cases() {
+        // Plain name and repeated duplicates.
+        assert_eq!(
+            disambiguate_group_list_name("Maths", ["Maths"]),
+            "Maths (2)"
+        );
+        assert_eq!(
+            disambiguate_group_list_name("Maths", ["Maths", "Maths (2)"]),
+            "Maths (3)",
+        );
+
+        // Duplicating an already-numbered duplicate strips its trailing " (<N>)".
+        assert_eq!(
+            disambiguate_group_list_name("Maths (2)", ["Maths", "Maths (2)"]),
+            "Maths (3)",
+        );
+        assert_eq!(
+            disambiguate_group_list_name("Maths (2)", ["Maths"]),
+            "Maths (2)",
+        );
+        assert_eq!(
+            disambiguate_group_list_name("Maths (1)", ["Maths (1)"]),
+            "Maths (2)",
+        );
+
+        // Non-numeric parentheses are preserved verbatim.
+        assert_eq!(
+            disambiguate_group_list_name("Anglais (LV1)", ["Anglais (LV1)"]),
+            "Anglais (LV1) (2)",
+        );
+        assert_eq!(
+            disambiguate_group_list_name(
+                "Anglais (LV1) (2)",
+                ["Anglais (LV1)", "Anglais (LV1) (2)"],
+            ),
+            "Anglais (LV1) (3)",
+        );
+
+        // Zero, signed, empty, overflowing, or prefix-less suffixes are not stripped.
+        assert_eq!(
+            disambiguate_group_list_name("Maths (0)", ["Maths (0)"]),
+            "Maths (0) (2)",
+        );
+        assert_eq!(
+            disambiguate_group_list_name("Maths (+2)", ["Maths (+2)"]),
+            "Maths (+2) (2)",
+        );
+        assert_eq!(
+            disambiguate_group_list_name("Maths ()", ["Maths ()"]),
+            "Maths () (2)",
+        );
+        assert_eq!(
+            disambiguate_group_list_name(
+                "Maths (99999999999999999999)",
+                ["Maths (99999999999999999999)"],
+            ),
+            "Maths (99999999999999999999) (2)",
+        );
+        assert_eq!(disambiguate_group_list_name(" (2)", [" (2)"]), " (2) (2)",);
+
+        // Gaps pick the smallest available n >= 2.
+        assert_eq!(
+            disambiguate_group_list_name("Maths", ["Maths", "Maths (2)", "Maths (4)"]),
+            "Maths (3)",
+        );
+        assert_eq!(
+            disambiguate_group_list_name("Maths", ["Maths", "Maths (3)"]),
+            "Maths (2)",
+        );
+
+        // Empty source name.
+        assert_eq!(disambiguate_group_list_name("", [""]), "(2)");
+        assert_eq!(disambiguate_group_list_name("", ["", "(2)"]), "(3)");
+        assert_eq!(disambiguate_group_list_name("(2)", ["(2)"]), "(2) (2)");
     }
 }

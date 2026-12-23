@@ -1048,12 +1048,16 @@ fn gen_group_lists(
 ) -> GroupListsUpdateOp {
     if invalid {
         let ghost = unsafe { GroupListId::new(dangling(rng)) };
-        return match rng.random_range(0..3) {
+        return match rng.random_range(0..4) {
             0 => GroupListsUpdateOp::DeleteGroupList(ghost),
             1 => GroupListsUpdateOp::AssignGroupListToSubject(
                 some_period(rng, pools),
                 some_subject(rng, pools),
                 Some(ghost),
+            ),
+            2 => GroupListsUpdateOp::DuplicateGroupList(
+                ghost,
+                synth::group_list_parameters(rng, 1).name,
             ),
             _ => GroupListsUpdateOp::UpdateGroupList(
                 ghost,
@@ -1081,6 +1085,7 @@ fn gen_group_lists(
     } else {
         0
     };
+    let duplicate_list_w = if n > 0 { 2 } else { 0 };
 
     match weighted(
         rng,
@@ -1093,6 +1098,7 @@ fn gen_group_lists(
             remove_all_w,
             clear_period_w,
             generate_w,
+            duplicate_list_w,
         ],
     ) {
         0 => {
@@ -1133,7 +1139,7 @@ fn gen_group_lists(
         // excluded from the drawn period, so some of these ops are refused —
         // an `Err` outcome still exercises the atomicity assertion, exactly as
         // it does for the single assignment above.
-        _ => {
+        7 => {
             let entries = (0..rng.random_range(1..=2))
                 .map(|_| {
                     let group_count = rng.random_range(2..=5);
@@ -1155,6 +1161,27 @@ fn gen_group_lists(
                 })
                 .collect();
             GroupListsUpdateOp::AddGeneratedGroupLists(entries)
+        }
+        _ => {
+            let source_id = pick(rng, &pools.group_list_ids);
+            let source_name = &inner
+                .params
+                .group_lists
+                .group_list_map
+                .get(&source_id)
+                .expect("the group list id comes from the live pool")
+                .params()
+                .name;
+            let new_name = collomatique_ops::disambiguate_group_list_name(
+                source_name,
+                inner
+                    .params
+                    .group_lists
+                    .group_list_map
+                    .iter()
+                    .map(|(_, gl)| gl.params().name.as_str()),
+            );
+            GroupListsUpdateOp::DuplicateGroupList(source_id, new_name)
         }
     }
 }
