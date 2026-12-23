@@ -4,11 +4,11 @@ use gtk::prelude::{
     AdjustmentExt, BoxExt, ButtonExt, ObjectExt, OrientableExt, ToggleButtonExt, WidgetExt,
 };
 use relm4::FactorySender;
-use relm4::gtk;
 use relm4::prelude::{DynamicIndex, FactoryComponent, FactoryVecDeque};
 use relm4::{
     Component, ComponentController, ComponentParts, ComponentSender, Controller, SimpleComponent,
 };
+use relm4::{adw, gtk};
 
 use collomatique_ops::{ColloscopeUpdateOp, GroupListsUpdateOp};
 use collomatique_state_colloscopes::GroupListId;
@@ -17,7 +17,7 @@ use collomatique_state_colloscopes::colloscopes::Colloscope;
 use collomatique_state_colloscopes::display_config::DisplayConfig;
 use collomatique_state_colloscopes::group_lists::{GroupList, GroupListParameters};
 
-use crate::editor::group_lists::edit_dialog;
+use crate::editor::group_lists::{GeneratedList, edit_dialog, generate_dialog, naming_dialog};
 
 mod group_list_header_popover;
 mod group_members_popover;
@@ -56,6 +56,8 @@ pub struct ColloscopeGroupLists {
     tab_buttons: FactoryVecDeque<ListTabButton>,
     edit_dialog: Controller<edit_dialog::Dialog>,
     edit_dialog_mode: EditDialogMode,
+    generate_dialog: Controller<generate_dialog::Dialog>,
+    naming_dialog: Controller<naming_dialog::Dialog>,
     pending_new_list_prev_ids: Option<BTreeSet<GroupListId>>,
 }
 
@@ -68,8 +70,19 @@ pub enum ColloscopeGroupListsInput {
     ClearGroupList(GroupListId),
     AddGroupList,
     EditGroupList(GroupListId),
+    DuplicateGroupList(GroupListId),
     EditDialogAccepted(GroupList),
     DeleteGroupList(GroupListId),
+    DeleteAllGroupLists,
+    GenerateClicked,
+    GenerationConfigAccepted(
+        collomatique_greedy_groups::GenerationRequest,
+        Parameters,
+        Colloscope,
+    ),
+    GenerationConfigCancelled,
+    GenerationNamingAccepted(Vec<GeneratedList>),
+    GenerationNamingCancelled,
     UpdateGroupListsOp(GroupListsUpdateOp),
     PresentParent,
 }
@@ -217,6 +230,74 @@ impl SimpleComponent for ColloscopeGroupLists {
                             ));
                         },
                     },
+
+                    #[name(options_menu_button)]
+                    gtk::MenuButton {
+                        set_icon_name: "view-more-symbolic",
+                        add_css_class: "flat",
+                        add_css_class: "circular",
+                        set_valign: gtk::Align::Center,
+                        set_tooltip_text: Some("Options des listes de groupes"),
+                        #[wrap(Some)]
+                        set_popover = &gtk::Popover {
+                            gtk::Box {
+                                set_orientation: gtk::Orientation::Vertical,
+                                set_spacing: 2,
+                                set_margin_top: 6,
+                                set_margin_bottom: 6,
+                                set_margin_start: 6,
+                                set_margin_end: 6,
+                                set_width_request: 260,
+
+                                #[name(delete_all_lists_btn)]
+                                gtk::Button {
+                                    add_css_class: "flat",
+                                    add_css_class: "error",
+                                    set_hexpand: true,
+                                    #[watch]
+                                    set_sensitive: model.has_group_lists(),
+                                    #[watch]
+                                    set_tooltip_text: Some(if model.has_group_lists() {
+                                        "Supprimer toutes les listes de groupes"
+                                    } else {
+                                        "Aucune liste de groupes à supprimer"
+                                    }),
+
+                                    gtk::Box {
+                                        set_orientation: gtk::Orientation::Horizontal,
+                                        set_spacing: 8,
+
+                                        gtk::Image {
+                                            set_icon_name: Some("user-trash-symbolic"),
+                                        },
+
+                                        gtk::Label {
+                                            set_use_markup: false,
+                                            set_halign: gtk::Align::Start,
+                                            set_xalign: 0.0,
+                                            set_label: "Supprimer toutes les listes",
+                                        },
+                                    },
+                                },
+                            },
+                        },
+                    },
+
+                    gtk::Box {
+                        set_hexpand: true,
+                        set_orientation: gtk::Orientation::Horizontal,
+                    },
+
+                    gtk::Button {
+                        add_css_class: "suggested-action",
+                        set_valign: gtk::Align::Center,
+                        set_tooltip_text: Some("Générer automatiquement des listes de groupes"),
+                        adw::ButtonContent {
+                            set_icon_name: "system-run-symbolic",
+                            set_label: "Générer automatiquement",
+                        },
+                        connect_clicked => ColloscopeGroupListsInput::GenerateClicked,
+                    },
                 },
 
                 #[local_ref]
@@ -305,6 +386,9 @@ impl SimpleComponent for ColloscopeGroupLists {
                     overview_display::DisplayOutput::EditGroupList(id) => {
                         ColloscopeGroupListsInput::EditGroupList(id)
                     }
+                    overview_display::DisplayOutput::DuplicateGroupList(id) => {
+                        ColloscopeGroupListsInput::DuplicateGroupList(id)
+                    }
                     overview_display::DisplayOutput::DeleteGroupList(id) => {
                         ColloscopeGroupListsInput::DeleteGroupList(id)
                     }
@@ -325,6 +409,9 @@ impl SimpleComponent for ColloscopeGroupLists {
                     }
                     per_list_display::DisplayOutput::EditGroupList(id) => {
                         ColloscopeGroupListsInput::EditGroupList(id)
+                    }
+                    per_list_display::DisplayOutput::DuplicateGroupList(id) => {
+                        ColloscopeGroupListsInput::DuplicateGroupList(id)
                     }
                     per_list_display::DisplayOutput::DeleteGroupList(id) => {
                         ColloscopeGroupListsInput::DeleteGroupList(id)
@@ -354,6 +441,36 @@ impl SimpleComponent for ColloscopeGroupLists {
                 }
             });
 
+        let generate_dialog = generate_dialog::Dialog::builder()
+            .transient_for(&root)
+            .launch(())
+            .forward(sender.input_sender(), |msg| match msg {
+                generate_dialog::DialogOutput::Accepted(request, params, colloscope) => {
+                    ColloscopeGroupListsInput::GenerationConfigAccepted(request, params, colloscope)
+                }
+                generate_dialog::DialogOutput::Cancelled => {
+                    ColloscopeGroupListsInput::GenerationConfigCancelled
+                }
+                generate_dialog::DialogOutput::PresentParent => {
+                    ColloscopeGroupListsInput::PresentParent
+                }
+            });
+
+        let naming_dialog = naming_dialog::Dialog::builder()
+            .transient_for(&root)
+            .launch(())
+            .forward(sender.input_sender(), |msg| match msg {
+                naming_dialog::DialogOutput::Accepted(entries) => {
+                    ColloscopeGroupListsInput::GenerationNamingAccepted(entries)
+                }
+                naming_dialog::DialogOutput::Cancelled => {
+                    ColloscopeGroupListsInput::GenerationNamingCancelled
+                }
+                naming_dialog::DialogOutput::PresentParent => {
+                    ColloscopeGroupListsInput::PresentParent
+                }
+            });
+
         let model = ColloscopeGroupLists {
             freeze_headers: true,
             active_tab: ActiveTab::Overview,
@@ -365,6 +482,8 @@ impl SimpleComponent for ColloscopeGroupLists {
             tab_buttons,
             edit_dialog,
             edit_dialog_mode: EditDialogMode::New,
+            generate_dialog,
+            naming_dialog,
             pending_new_list_prev_ids: None,
         };
 
@@ -372,6 +491,17 @@ impl SimpleComponent for ColloscopeGroupLists {
         let per_list_display_box = model.per_list_display.widget();
         let tab_buttons_box = model.tab_buttons.widget();
         let widgets = view_output!();
+
+        {
+            let input_sender = sender.input_sender().clone();
+            let menu_weak = widgets.options_menu_button.downgrade();
+            widgets.delete_all_lists_btn.connect_clicked(move |_| {
+                if let Some(btn) = menu_weak.upgrade() {
+                    btn.popdown();
+                }
+                input_sender.emit(ColloscopeGroupListsInput::DeleteAllGroupLists);
+            });
+        }
 
         // Allow plain vertical wheel scrolling over the bottom tab strip to scroll horizontally.
         let tab_scroll_ctrl =
@@ -510,6 +640,28 @@ impl SimpleComponent for ColloscopeGroupLists {
                     .send(edit_dialog::DialogInput::Show(group_list))
                     .unwrap();
             }
+            ColloscopeGroupListsInput::DuplicateGroupList(id) => {
+                self.dismiss_all_popovers();
+                let Some(mut params) = self
+                    .params
+                    .group_lists
+                    .group_list_map
+                    .get(&id)
+                    .map(|gl| gl.params().clone())
+                else {
+                    return;
+                };
+                // The copy is a brand new list: it inherits the structural
+                // parameters, but neither the subject associations nor any
+                // colloscope placements.
+                params.name = format!("{} (copie)", params.name);
+                let group_list = GroupList::from_params(params);
+                self.edit_dialog_mode = EditDialogMode::New;
+                self.edit_dialog
+                    .sender()
+                    .send(edit_dialog::DialogInput::Show(group_list))
+                    .unwrap();
+            }
             ColloscopeGroupListsInput::EditDialogAccepted(group_list) => {
                 match self.edit_dialog_mode {
                     EditDialogMode::New => {
@@ -550,6 +702,46 @@ impl SimpleComponent for ColloscopeGroupLists {
                     ))
                     .unwrap();
             }
+            ColloscopeGroupListsInput::DeleteAllGroupLists => {
+                self.dismiss_all_popovers();
+                sender
+                    .output(ColloscopeGroupListsOutput::UpdateOp(
+                        collomatique_ops::UpdateOp::GroupLists(
+                            GroupListsUpdateOp::DeleteAllGroupLists,
+                        ),
+                    ))
+                    .unwrap();
+            }
+            ColloscopeGroupListsInput::GenerateClicked => {
+                self.dismiss_all_popovers();
+                self.generate_dialog
+                    .sender()
+                    .send(generate_dialog::DialogInput::Show(
+                        self.params.clone(),
+                        self.colloscope.clone(),
+                    ))
+                    .unwrap();
+            }
+            ColloscopeGroupListsInput::GenerationConfigAccepted(request, params, colloscope) => {
+                self.naming_dialog
+                    .sender()
+                    .send(naming_dialog::DialogInput::Show(
+                        request, params, colloscope,
+                    ))
+                    .unwrap();
+            }
+            ColloscopeGroupListsInput::GenerationConfigCancelled => {}
+            ColloscopeGroupListsInput::GenerationNamingAccepted(entries) => {
+                self.pending_new_list_prev_ids = None;
+                sender
+                    .output(ColloscopeGroupListsOutput::UpdateOp(
+                        collomatique_ops::UpdateOp::GroupLists(
+                            GroupListsUpdateOp::AddGeneratedGroupLists(entries),
+                        ),
+                    ))
+                    .unwrap();
+            }
+            ColloscopeGroupListsInput::GenerationNamingCancelled => {}
             ColloscopeGroupListsInput::UpdateGroupListsOp(op) => {
                 sender
                     .output(ColloscopeGroupListsOutput::UpdateOp(

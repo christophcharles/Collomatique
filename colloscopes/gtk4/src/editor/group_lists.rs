@@ -9,7 +9,7 @@ use crate::widgets::period_selector;
 
 /// One generated list: the group list, its placements, and the `(period, subject)` pairs it must be
 /// associated to — the payload `GroupListsUpdateOp::AddGeneratedGroupLists` takes.
-type GeneratedList = (
+pub(crate) type GeneratedList = (
     collomatique_state_colloscopes::group_lists::GroupList,
     std::collections::BTreeMap<collomatique_state_colloscopes::StudentId, u32>,
     std::collections::BTreeSet<(
@@ -20,9 +20,9 @@ type GeneratedList = (
 
 mod associations_display;
 pub(crate) mod edit_dialog;
-mod generate_dialog;
+pub(crate) mod generate_dialog;
 mod group_lists_display;
-mod naming_dialog;
+pub(crate) mod naming_dialog;
 
 #[derive(Debug)]
 pub enum GroupListsInput {

@@ -53,6 +53,7 @@ pub enum DisplayInput {
     GroupClicked(u32, gtk::gdk::Rectangle),
     StudentDropped(StudentId, DropTarget),
     EditClicked,
+    DuplicateClicked,
     ClearClicked,
     DeleteClicked,
     CanvasScrolled,
@@ -69,6 +70,7 @@ pub enum DisplayOutput {
     UpdateGroupList(GroupListEdit),
     ClearGroupList(GroupListId),
     EditGroupList(GroupListId),
+    DuplicateGroupList(GroupListId),
     DeleteGroupList(GroupListId),
     UpdateGroupListsOp(GroupListsUpdateOp),
 }
@@ -185,6 +187,20 @@ impl Component for Display {
                                 },
 
                                 gtk::Button {
+                                    set_icon_name: "edit-copy-symbolic",
+                                    add_css_class: "circular",
+                                    set_valign: gtk::Align::Center,
+                                    set_tooltip_text: Some("Dupliquer cette liste de groupes"),
+                                    connect_clicked => DisplayInput::DuplicateClicked,
+                                },
+                            },
+
+                            gtk::Box {
+                                set_orientation: gtk::Orientation::Horizontal,
+                                set_spacing: 6,
+                                set_halign: gtk::Align::End,
+
+                                gtk::Button {
                                     set_icon_name: "edit-delete-symbolic",
                                     add_css_class: "circular",
                                     set_valign: gtk::Align::Center,
@@ -198,15 +214,15 @@ impl Component for Display {
                                     }),
                                     connect_clicked => DisplayInput::ClearClicked,
                                 },
-                            },
 
-                            gtk::Button {
-                                set_icon_name: "user-trash-symbolic",
-                                add_css_class: "circular",
-                                add_css_class: "destructive-action",
-                                set_valign: gtk::Align::Center,
-                                set_tooltip_text: Some("Supprimer cette liste de groupes"),
-                                connect_clicked => DisplayInput::DeleteClicked,
+                                gtk::Button {
+                                    set_icon_name: "user-trash-symbolic",
+                                    add_css_class: "circular",
+                                    add_css_class: "destructive-action",
+                                    set_valign: gtk::Align::Center,
+                                    set_tooltip_text: Some("Supprimer cette liste de groupes"),
+                                    connect_clicked => DisplayInput::DeleteClicked,
+                                },
                             },
                         },
                     },
@@ -548,6 +564,15 @@ impl Component for Display {
                 if let Some(group_list_id) = self.group_list_id {
                     sender
                         .output(DisplayOutput::EditGroupList(group_list_id))
+                        .unwrap();
+                }
+            }
+            DisplayInput::DuplicateClicked => {
+                self.dismissed_target_on_press = None;
+                self.close_open_popover();
+                if let Some(group_list_id) = self.group_list_id {
+                    sender
+                        .output(DisplayOutput::DuplicateGroupList(group_list_id))
                         .unwrap();
                 }
             }

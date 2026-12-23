@@ -29,6 +29,7 @@ pub enum HeaderPopoverInput {
     Close,
     Closed,
     EditClicked,
+    DuplicateClicked,
     ClearClicked,
     DeleteClicked,
 }
@@ -36,6 +37,7 @@ pub enum HeaderPopoverInput {
 #[derive(Debug)]
 pub enum HeaderPopoverOutput {
     Edit(GroupListId),
+    Duplicate(GroupListId),
     Clear(GroupListId),
     Delete(GroupListId),
     Closed,
@@ -71,7 +73,7 @@ impl Component for Popover {
                 set_margin_start: 10,
                 set_margin_end: 10,
 
-                // Header (group list name + clear/edit icon buttons, then status)
+                // Header (group list name + duplicate/edit icon buttons, then status)
                 gtk::Box {
                     set_orientation: gtk::Orientation::Vertical,
                     set_spacing: 2,
@@ -103,18 +105,11 @@ impl Component for Popover {
                             set_valign: gtk::Align::Center,
 
                             gtk::Button {
-                                set_icon_name: "edit-delete-symbolic",
+                                set_icon_name: "edit-copy-symbolic",
                                 add_css_class: "flat",
                                 add_css_class: "circular",
-                                #[watch]
-                                set_sensitive: model.summary.has_assignments,
-                                #[watch]
-                                set_tooltip_text: Some(if model.summary.has_assignments {
-                                    "Effacer toutes les affectations de cette liste"
-                                } else {
-                                    "Aucune affectation à effacer"
-                                }),
-                                connect_clicked => HeaderPopoverInput::ClearClicked,
+                                set_tooltip_text: Some("Dupliquer cette liste"),
+                                connect_clicked => HeaderPopoverInput::DuplicateClicked,
                             },
 
                             gtk::Button {
@@ -183,27 +178,62 @@ impl Component for Popover {
                     set_orientation: gtk::Orientation::Horizontal,
                 },
 
-                // Destructive action
-                gtk::Button {
-                    add_css_class: "flat",
-                    add_css_class: "error",
-                    set_hexpand: true,
-                    set_tooltip_text: Some("Supprimer cette liste de groupes"),
-                    connect_clicked => HeaderPopoverInput::DeleteClicked,
+                // Destructive actions
+                gtk::Box {
+                    set_orientation: gtk::Orientation::Vertical,
+                    set_spacing: 2,
 
-                    gtk::Box {
-                        set_orientation: gtk::Orientation::Horizontal,
-                        set_spacing: 8,
+                    gtk::Button {
+                        add_css_class: "flat",
+                        set_hexpand: true,
+                        #[watch]
+                        set_sensitive: model.summary.has_assignments,
+                        #[watch]
+                        set_tooltip_text: Some(if model.summary.has_assignments {
+                            "Effacer toutes les affectations de cette liste"
+                        } else {
+                            "Aucune affectation à effacer"
+                        }),
+                        connect_clicked => HeaderPopoverInput::ClearClicked,
 
-                        gtk::Image {
-                            set_icon_name: Some("user-trash-symbolic"),
+                        gtk::Box {
+                            set_orientation: gtk::Orientation::Horizontal,
+                            set_spacing: 8,
+
+                            gtk::Image {
+                                set_icon_name: Some("edit-delete-symbolic"),
+                            },
+
+                            gtk::Label {
+                                set_use_markup: false,
+                                set_halign: gtk::Align::Start,
+                                set_xalign: 0.0,
+                                set_label: "Effacer toutes les affectations",
+                            },
                         },
+                    },
 
-                        gtk::Label {
-                            set_use_markup: false,
-                            set_halign: gtk::Align::Start,
-                            set_xalign: 0.0,
-                            set_label: "Supprimer la liste",
+                    gtk::Button {
+                        add_css_class: "flat",
+                        add_css_class: "error",
+                        set_hexpand: true,
+                        set_tooltip_text: Some("Supprimer cette liste de groupes"),
+                        connect_clicked => HeaderPopoverInput::DeleteClicked,
+
+                        gtk::Box {
+                            set_orientation: gtk::Orientation::Horizontal,
+                            set_spacing: 8,
+
+                            gtk::Image {
+                                set_icon_name: Some("user-trash-symbolic"),
+                            },
+
+                            gtk::Label {
+                                set_use_markup: false,
+                                set_halign: gtk::Align::Start,
+                                set_xalign: 0.0,
+                                set_label: "Supprimer la liste",
+                            },
                         },
                     },
                 },
@@ -298,6 +328,18 @@ impl Component for Popover {
                 sender.output(HeaderPopoverOutput::Closed).unwrap();
                 sender
                     .output(HeaderPopoverOutput::Edit(group_list_id))
+                    .unwrap();
+            }
+            HeaderPopoverInput::DuplicateClicked => {
+                let Some(group_list_id) = self.open_list.take() else {
+                    return;
+                };
+                self.suppress_closed.set(true);
+                root.popdown();
+                self.suppress_closed.set(false);
+                sender.output(HeaderPopoverOutput::Closed).unwrap();
+                sender
+                    .output(HeaderPopoverOutput::Duplicate(group_list_id))
                     .unwrap();
             }
             HeaderPopoverInput::ClearClicked => {
