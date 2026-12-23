@@ -2,7 +2,7 @@ use std::cell::Cell;
 use std::rc::Rc;
 
 use gtk::pango;
-use gtk::prelude::{BoxExt, ButtonExt, GridExt, ObjectExt, OrientableExt, PopoverExt, WidgetExt};
+use gtk::prelude::{BoxExt, ButtonExt, ObjectExt, OrientableExt, PopoverExt, WidgetExt};
 use relm4::gtk;
 use relm4::{Component, ComponentParts, ComponentSender};
 
@@ -107,106 +107,105 @@ impl Component for Popover {
                 set_margin_start: 10,
                 set_margin_end: 10,
 
-                // Header (period info on the left + 3-icon triangle on the right:
-                // [cut] [edit] on top row, [merge] underneath [edit])
+                // Header (period title + [merge] [cut] [edit] icon buttons, then date range + duration)
                 gtk::Box {
-                    set_orientation: gtk::Orientation::Horizontal,
-                    set_spacing: 6,
+                    set_orientation: gtk::Orientation::Vertical,
+                    set_spacing: 2,
                     set_margin_start: 4,
                     set_margin_end: 4,
 
                     gtk::Box {
-                        set_orientation: gtk::Orientation::Vertical,
-                        set_spacing: 2,
-                        set_hexpand: true,
-                        set_valign: gtk::Align::Start,
+                        set_orientation: gtk::Orientation::Horizontal,
+                        set_spacing: 6,
 
                         gtk::Label {
                             add_css_class: "heading",
                             set_use_markup: false,
+                            set_hexpand: true,
                             set_halign: gtk::Align::Start,
+                            set_valign: gtk::Align::Center,
                             set_xalign: 0.0,
                             set_ellipsize: pango::EllipsizeMode::End,
-                            set_max_width_chars: 20,
+                            set_max_width_chars: 18,
                             #[watch]
                             set_label: &model.title,
                             #[watch]
                             set_tooltip_text: Some(&model.title),
                         },
 
-                        gtk::Label {
-                            add_css_class: "dimmed",
-                            add_css_class: "caption",
-                            set_use_markup: false,
-                            set_halign: gtk::Align::Start,
-                            set_xalign: 0.0,
-                            set_ellipsize: pango::EllipsizeMode::End,
-                            set_max_width_chars: 24,
-                            #[watch]
-                            set_visible: model.date_range.is_some(),
-                            #[watch]
-                            set_label: model.date_range.as_deref().unwrap_or(""),
-                            #[watch]
-                            set_tooltip_text: model.date_range.as_deref(),
-                        },
+                        gtk::Box {
+                            set_orientation: gtk::Orientation::Horizontal,
+                            set_spacing: 2,
+                            set_valign: gtk::Align::Center,
 
-                        gtk::Label {
-                            add_css_class: "dimmed",
-                            add_css_class: "caption",
-                            set_use_markup: false,
-                            set_halign: gtk::Align::Start,
-                            set_xalign: 0.0,
-                            set_ellipsize: pango::EllipsizeMode::End,
-                            set_max_width_chars: 24,
-                            #[watch]
-                            set_label: &model.duration_summary,
-                            #[watch]
-                            set_tooltip_text: Some(&model.duration_summary),
+                            gtk::Button {
+                                set_icon_name: "go-previous-symbolic",
+                                add_css_class: "flat",
+                                add_css_class: "circular",
+                                #[watch]
+                                set_sensitive: model.can_merge,
+                                #[watch]
+                                set_tooltip_text: Some(if model.can_merge {
+                                    "Fusionner avec la période précédente"
+                                } else {
+                                    "Première période : aucune période précédente"
+                                }),
+                                connect_clicked => PopoverInput::MergeWithPreviousClicked,
+                            },
+
+                            gtk::Button {
+                                set_icon_name: "edit-cut-symbolic",
+                                add_css_class: "flat",
+                                add_css_class: "circular",
+                                #[watch]
+                                set_sensitive: model.can_cut,
+                                #[watch]
+                                set_tooltip_text: Some(if model.can_cut {
+                                    "Découper cette période en deux périodes"
+                                } else {
+                                    "La période doit contenir au moins 2 semaines pour être découpée"
+                                }),
+                                connect_clicked => PopoverInput::CutClicked,
+                            },
+
+                            gtk::Button {
+                                set_icon_name: "document-edit-symbolic",
+                                add_css_class: "flat",
+                                add_css_class: "circular",
+                                set_tooltip_text: Some("Modifier le nombre de semaines de la période"),
+                                connect_clicked => PopoverInput::EditDurationClicked,
+                            },
                         },
                     },
 
-                    gtk::Grid {
-                        set_row_spacing: 2,
-                        set_column_spacing: 2,
-                        set_valign: gtk::Align::Start,
+                    gtk::Label {
+                        add_css_class: "dimmed",
+                        add_css_class: "caption",
+                        set_use_markup: false,
+                        set_halign: gtk::Align::Start,
+                        set_xalign: 0.0,
+                        set_ellipsize: pango::EllipsizeMode::End,
+                        set_max_width_chars: 34,
+                        #[watch]
+                        set_visible: model.date_range.is_some(),
+                        #[watch]
+                        set_label: model.date_range.as_deref().unwrap_or(""),
+                        #[watch]
+                        set_tooltip_text: model.date_range.as_deref(),
+                    },
 
-                        attach[0, 0, 1, 1] = &gtk::Button {
-                            set_icon_name: "edit-cut-symbolic",
-                            add_css_class: "flat",
-                            add_css_class: "circular",
-                            #[watch]
-                            set_sensitive: model.can_cut,
-                            #[watch]
-                            set_tooltip_text: Some(if model.can_cut {
-                                "Découper cette période en deux périodes"
-                            } else {
-                                "La période doit contenir au moins 2 semaines pour être découpée"
-                            }),
-                            connect_clicked => PopoverInput::CutClicked,
-                        },
-
-                        attach[1, 0, 1, 1] = &gtk::Button {
-                            set_icon_name: "document-edit-symbolic",
-                            add_css_class: "flat",
-                            add_css_class: "circular",
-                            set_tooltip_text: Some("Modifier le nombre de semaines de la période"),
-                            connect_clicked => PopoverInput::EditDurationClicked,
-                        },
-
-                        attach[1, 1, 1, 1] = &gtk::Button {
-                            set_icon_name: "go-previous-symbolic",
-                            add_css_class: "flat",
-                            add_css_class: "circular",
-                            #[watch]
-                            set_sensitive: model.can_merge,
-                            #[watch]
-                            set_tooltip_text: Some(if model.can_merge {
-                                "Fusionner avec la période précédente"
-                            } else {
-                                "Première période : aucune période précédente"
-                            }),
-                            connect_clicked => PopoverInput::MergeWithPreviousClicked,
-                        },
+                    gtk::Label {
+                        add_css_class: "dimmed",
+                        add_css_class: "caption",
+                        set_use_markup: false,
+                        set_halign: gtk::Align::Start,
+                        set_xalign: 0.0,
+                        set_ellipsize: pango::EllipsizeMode::End,
+                        set_max_width_chars: 34,
+                        #[watch]
+                        set_label: &model.duration_summary,
+                        #[watch]
+                        set_tooltip_text: Some(&model.duration_summary),
                     },
                 },
 
