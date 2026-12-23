@@ -17,7 +17,9 @@ use collomatique_state_colloscopes::colloscopes::Colloscope;
 use collomatique_state_colloscopes::display_config::DisplayConfig;
 use collomatique_state_colloscopes::group_lists::{GroupList, GroupListParameters};
 
-use crate::editor::group_lists::{GeneratedList, edit_dialog, generate_dialog, naming_dialog};
+use crate::editor::group_lists::{
+    GeneratedList, duplicate_dialog, edit_dialog, generate_dialog, naming_dialog,
+};
 
 mod group_list_header_popover;
 mod group_members_popover;
@@ -56,6 +58,7 @@ pub struct ColloscopeGroupLists {
     tab_buttons: FactoryVecDeque<ListTabButton>,
     edit_dialog: Controller<edit_dialog::Dialog>,
     edit_dialog_mode: EditDialogMode,
+    duplicate_dialog: Controller<duplicate_dialog::Dialog>,
     generate_dialog: Controller<generate_dialog::Dialog>,
     naming_dialog: Controller<naming_dialog::Dialog>,
     pending_new_list_prev_ids: Option<BTreeSet<GroupListId>>,
@@ -71,6 +74,7 @@ pub enum ColloscopeGroupListsInput {
     AddGroupList,
     EditGroupList(GroupListId),
     DuplicateGroupList(GroupListId),
+    DuplicateDialogAccepted(GroupListId, String),
     EditDialogAccepted(GroupList),
     DeleteGroupList(GroupListId),
     DeleteAllGroupLists,
@@ -441,6 +445,18 @@ impl SimpleComponent for ColloscopeGroupLists {
                 }
             });
 
+        let duplicate_dialog = duplicate_dialog::Dialog::builder()
+            .transient_for(&root)
+            .launch(())
+            .forward(sender.input_sender(), |msg| match msg {
+                duplicate_dialog::DialogOutput::Accepted(source_id, new_name) => {
+                    ColloscopeGroupListsInput::DuplicateDialogAccepted(source_id, new_name)
+                }
+                duplicate_dialog::DialogOutput::PresentParent => {
+                    ColloscopeGroupListsInput::PresentParent
+                }
+            });
+
         let generate_dialog = generate_dialog::Dialog::builder()
             .transient_for(&root)
             .launch(())
@@ -482,6 +498,7 @@ impl SimpleComponent for ColloscopeGroupLists {
             tab_buttons,
             edit_dialog,
             edit_dialog_mode: EditDialogMode::New,
+            duplicate_dialog,
             generate_dialog,
             naming_dialog,
             pending_new_list_prev_ids: None,
@@ -642,24 +659,33 @@ impl SimpleComponent for ColloscopeGroupLists {
             }
             ColloscopeGroupListsInput::DuplicateGroupList(id) => {
                 self.dismiss_all_popovers();
-                let Some(mut params) = self
+                let Some(data) = duplicate_dialog::DuplicateDialogData::from_document(
+                    id,
+                    &self.params,
+                    &self.colloscope,
+                ) else {
+                    return;
+                };
+                self.duplicate_dialog
+                    .sender()
+                    .send(duplicate_dialog::DialogInput::Show(data))
+                    .unwrap();
+            }
+            ColloscopeGroupListsInput::DuplicateDialogAccepted(source_id, new_name) => {
+                let prev_ids: BTreeSet<GroupListId> = self
                     .params
                     .group_lists
                     .group_list_map
-                    .get(&id)
-                    .map(|gl| gl.params().clone())
-                else {
-                    return;
-                };
-                // The copy is a brand new list: it inherits the structural
-                // parameters, but neither the subject associations nor any
-                // colloscope placements.
-                params.name = format!("{} (copie)", params.name);
-                let group_list = GroupList::from_params(params);
-                self.edit_dialog_mode = EditDialogMode::New;
-                self.edit_dialog
-                    .sender()
-                    .send(edit_dialog::DialogInput::Show(group_list))
+                    .iter()
+                    .map(|(id, _)| id)
+                    .collect();
+                self.pending_new_list_prev_ids = Some(prev_ids);
+                sender
+                    .output(ColloscopeGroupListsOutput::UpdateOp(
+                        collomatique_ops::UpdateOp::GroupLists(
+                            GroupListsUpdateOp::DuplicateGroupList(source_id, new_name),
+                        ),
+                    ))
                     .unwrap();
             }
             ColloscopeGroupListsInput::EditDialogAccepted(group_list) => {

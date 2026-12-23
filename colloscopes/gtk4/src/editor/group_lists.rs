@@ -19,6 +19,7 @@ pub(crate) type GeneratedList = (
 );
 
 mod associations_display;
+pub(crate) mod duplicate_dialog;
 pub(crate) mod edit_dialog;
 pub(crate) mod generate_dialog;
 mod group_lists_display;
@@ -34,6 +35,7 @@ pub enum GroupListsInput {
 
     EditGroupList(collomatique_state_colloscopes::GroupListId),
     DuplicateGroupList(collomatique_state_colloscopes::GroupListId),
+    DuplicateDialogAccepted(collomatique_state_colloscopes::GroupListId, String),
     DeleteGroupList(collomatique_state_colloscopes::GroupListId),
     /// Removes every group list the document holds, in one operation.
     DeleteAllGroupLists,
@@ -82,6 +84,7 @@ pub struct GroupLists {
     period_selector: Controller<period_selector::Widget>,
     period_display: Controller<associations_display::PeriodDisplay>,
     edit_dialog: Controller<edit_dialog::Dialog>,
+    duplicate_dialog: Controller<duplicate_dialog::Dialog>,
     generate_dialog: Controller<generate_dialog::Dialog>,
     naming_dialog: Controller<naming_dialog::Dialog>,
 
@@ -385,6 +388,16 @@ impl Component for GroupLists {
                 edit_dialog::DialogOutput::PresentParent => GroupListsInput::PresentParent,
             });
 
+        let duplicate_dialog = duplicate_dialog::Dialog::builder()
+            .transient_for(&root)
+            .launch(())
+            .forward(sender.input_sender(), |msg| match msg {
+                duplicate_dialog::DialogOutput::Accepted(source_id, new_name) => {
+                    GroupListsInput::DuplicateDialogAccepted(source_id, new_name)
+                }
+                duplicate_dialog::DialogOutput::PresentParent => GroupListsInput::PresentParent,
+            });
+
         let generate_dialog = generate_dialog::Dialog::builder()
             .transient_for(&root)
             .launch(())
@@ -419,6 +432,7 @@ impl Component for GroupLists {
             period_selector,
             period_display,
             edit_dialog,
+            duplicate_dialog,
             generate_dialog,
             naming_dialog,
             selection_reason: GroupListSelectionReason::New,
@@ -521,25 +535,24 @@ impl Component for GroupLists {
                 self.show_edit_dialog(group_list);
             }
             GroupListsInput::DuplicateGroupList(group_list_id) => {
-                let mut params = self
-                    .params
-                    .group_lists
-                    .group_list_map
-                    .get(&group_list_id)
-                    .expect("Group list ID should be valid")
-                    .params()
-                    .clone();
-
-                // The copy is a brand new list: it inherits the structural
-                // parameters, but neither the subject associations nor any
-                // colloscope placements.
-                params.name = format!("{} (copie)", params.name);
-                let group_list =
-                    collomatique_state_colloscopes::group_lists::GroupList::from_params(params);
-
-                self.selection_reason = GroupListSelectionReason::New;
-
-                self.show_edit_dialog(group_list);
+                let Some(data) = duplicate_dialog::DuplicateDialogData::from_document(
+                    group_list_id,
+                    &self.params,
+                    &self.colloscope,
+                ) else {
+                    return;
+                };
+                self.duplicate_dialog
+                    .sender()
+                    .send(duplicate_dialog::DialogInput::Show(data))
+                    .unwrap();
+            }
+            GroupListsInput::DuplicateDialogAccepted(source_id, new_name) => {
+                sender
+                    .output(GroupListsOutput::UpdateOp(
+                        GroupListsUpdateOp::DuplicateGroupList(source_id, new_name),
+                    ))
+                    .unwrap();
             }
             GroupListsInput::DeleteGroupList(id) => {
                 sender
