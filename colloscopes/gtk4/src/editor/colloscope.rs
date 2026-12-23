@@ -69,6 +69,7 @@ pub enum ColloscopeInput {
     AppearanceDialogAccepted(collomatique_ops::DisplayConfigContents),
     UpdateOp(collomatique_ops::UpdateOp),
     DirectEdit(DirectEditRequest),
+    OpenImportPanel,
 
     UpdateGroupList(group_lists_window::GroupListEdit),
     ClearGroupList(collomatique_state_colloscopes::GroupListId),
@@ -137,6 +138,7 @@ pub enum ColloscopeCommandOutput {
 pub enum ColloscopeOutput {
     UpdateOp(collomatique_ops::UpdateOp),
     DirectEdit(DirectEditRequest),
+    OpenImportPanel,
     NewColloscope(
         SolveId,
         collomatique_state_colloscopes::colloscopes::Colloscope,
@@ -516,8 +518,9 @@ impl Colloscope {
         }
     }
 
-    /// Whether the colloscope grid can be displayed (mirrors
-    /// `colloscope_display::Display::update_display_issue`).
+    /// Whether the document has at least one week and one subject with
+    /// interrogations (used to gate the solver/verification controls on an
+    /// otherwise empty document).
     fn has_colloscope_grid(&self) -> bool {
         !self.params.periods.is_empty()
             && self.params.count_weeks() > 0
@@ -673,8 +676,6 @@ impl Component for Colloscope {
                 },
                 #[name(options_menu_button)]
                 gtk::MenuButton {
-                    #[watch]
-                    set_visible: model.has_colloscope_grid(),
                     set_icon_name: "view-more-symbolic",
                     add_css_class: "flat",
                     add_css_class: "circular",
@@ -989,6 +990,9 @@ impl Component for Colloscope {
                 colloscope_display::DisplayOutput::DirectEdit(req) => {
                     ColloscopeInput::DirectEdit(req)
                 }
+                colloscope_display::DisplayOutput::OpenImportPanel => {
+                    ColloscopeInput::OpenImportPanel
+                }
             },
         );
 
@@ -1196,6 +1200,9 @@ impl Component for Colloscope {
             }
             ColloscopeInput::DirectEdit(req) => {
                 sender.output(ColloscopeOutput::DirectEdit(req)).unwrap();
+            }
+            ColloscopeInput::OpenImportPanel => {
+                sender.output(ColloscopeOutput::OpenImportPanel).unwrap();
             }
             ColloscopeInput::ShowGroupLists => {
                 self.group_lists_window

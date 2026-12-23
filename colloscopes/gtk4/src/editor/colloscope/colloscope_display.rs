@@ -42,6 +42,32 @@ use grid_model::{
 
 const SCROLLBAR_SHOW_HYSTERESIS_PX: f64 = 16.0;
 
+/// Registers the lightweight CSS class used by the floating onboarding card
+/// once per display, built from Libadwaita's semantic theme colors so the card
+/// stands out cleanly over any colloscope canvas background.
+fn ensure_onboarding_card_css() {
+    static REGISTERED: std::sync::Once = std::sync::Once::new();
+    REGISTERED.call_once(|| {
+        if let Some(display) = gtk::gdk::Display::default() {
+            let provider = gtk::CssProvider::new();
+            #[allow(deprecated)]
+            provider.load_from_data(
+                ".colloscope-onboarding-card {\n\
+                    background-color: @card_bg_color;\n\
+                    border: 1px solid @borders;\n\
+                    border-radius: 12px;\n\
+                    box-shadow: 0 2px 10px rgba(0, 0, 0, 0.10), 0 0 1px rgba(0, 0, 0, 0.08);\n\
+                }",
+            );
+            gtk::style_context_add_provider_for_display(
+                &display,
+                &provider,
+                gtk::STYLE_PROVIDER_PRIORITY_APPLICATION,
+            );
+        }
+    });
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum PopoverKind {
     Interrogation,
@@ -71,7 +97,10 @@ impl OpenPopoverTarget {
 pub enum DisplayInput {
     Update(Parameters, Colloscope, DisplayConfig),
     SetFrozen(bool),
-    EmptyStateActionClicked,
+    OnboardingPeriodsActionClicked,
+    OnboardingAddSubjectClicked,
+    OnboardingAddTeacherClicked,
+    OpenImportPanelClicked,
     CellClicked(SlotId, WeekId, gtk::gdk::Rectangle),
     WeekHeaderClicked(WeekId, gtk::gdk::Rectangle),
     PeriodHeaderClicked(PeriodId, gtk::gdk::Rectangle),
@@ -118,13 +147,188 @@ pub enum DisplayInput {
 pub enum DisplayOutput {
     UpdateOp(UpdateOp),
     DirectEdit(DirectEditRequest),
+    OpenImportPanel,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
-enum DisplayIssue {
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum PeriodsOnboardingState {
     NoPeriods,
     NoWeeks,
-    NoSubjects,
+    Ready {
+        period_count: usize,
+        week_count: usize,
+    },
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum OnboardingHighlight {
+    Periods,
+    Subjects,
+    Teachers,
+    None,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct OnboardingStatus {
+    periods: PeriodsOnboardingState,
+    interrogation_subject_count: usize,
+    no_interrogation_subject_count: usize,
+    teacher_count: usize,
+}
+
+impl Default for OnboardingStatus {
+    fn default() -> Self {
+        Self {
+            periods: PeriodsOnboardingState::NoPeriods,
+            interrogation_subject_count: 0,
+            no_interrogation_subject_count: 0,
+            teacher_count: 0,
+        }
+    }
+}
+
+impl OnboardingStatus {
+    fn from_params(params: &Parameters) -> Self {
+        let period_count = params.periods.period_ids().count();
+        let week_count = params.count_weeks();
+        let periods = if period_count == 0 {
+            PeriodsOnboardingState::NoPeriods
+        } else if week_count == 0 {
+            PeriodsOnboardingState::NoWeeks
+        } else {
+            PeriodsOnboardingState::Ready {
+                period_count,
+                week_count,
+            }
+        };
+
+        let mut interrogation_subject_count = 0usize;
+        let mut no_interrogation_subject_count = 0usize;
+        for (_, subject) in params.subjects.ordered_subject_list.iter() {
+            if subject.parameters.interrogation_parameters.is_some() {
+                interrogation_subject_count += 1;
+            } else {
+                no_interrogation_subject_count += 1;
+            }
+        }
+
+        let teacher_count = params.teachers.teacher_map.len();
+
+        Self {
+            periods,
+            interrogation_subject_count,
+            no_interrogation_subject_count,
+            teacher_count,
+        }
+    }
+
+    fn periods_ready(&self) -> bool {
+        matches!(self.periods, PeriodsOnboardingState::Ready { .. })
+    }
+
+    fn subjects_ready(&self) -> bool {
+        self.interrogation_subject_count > 0
+    }
+
+    fn teachers_ready(&self) -> bool {
+        self.teacher_count > 0
+    }
+
+    fn should_show_card(&self) -> bool {
+        !self.periods_ready() || !self.subjects_ready() || !self.teachers_ready()
+    }
+
+    fn primary_step(&self) -> OnboardingHighlight {
+        if !self.periods_ready() {
+            OnboardingHighlight::Periods
+        } else if !self.subjects_ready() {
+            OnboardingHighlight::Subjects
+        } else if !self.teachers_ready() {
+            OnboardingHighlight::Teachers
+        } else {
+            OnboardingHighlight::None
+        }
+    }
+
+    fn periods_icon(&self) -> &'static str {
+        if self.periods_ready() {
+            "emblem-ok-symbolic"
+        } else {
+            "x-office-calendar-symbolic"
+        }
+    }
+
+    fn periods_summary(&self) -> String {
+        match self.periods {
+            PeriodsOnboardingState::NoPeriods => "Aucune période configurée".to_string(),
+            PeriodsOnboardingState::NoWeeks => "Aucune semaine configurée".to_string(),
+            PeriodsOnboardingState::Ready {
+                period_count,
+                week_count,
+            } => {
+                let p_word = if period_count == 1 {
+                    "période"
+                } else {
+                    "périodes"
+                };
+                let w_word = if week_count == 1 {
+                    "semaine"
+                } else {
+                    "semaines"
+                };
+                format!("{period_count} {p_word} · {week_count} {w_word}")
+            }
+        }
+    }
+
+    fn periods_action_label(&self) -> &'static str {
+        match self.periods {
+            PeriodsOnboardingState::NoWeeks => "Modifier…",
+            _ => "Ajouter…",
+        }
+    }
+
+    fn periods_action_tooltip(&self) -> &'static str {
+        match self.periods {
+            PeriodsOnboardingState::NoWeeks => "Modifier la durée de la période 1",
+            _ => "Ajouter une première période",
+        }
+    }
+
+    fn subjects_icon(&self) -> &'static str {
+        if self.subjects_ready() {
+            "emblem-ok-symbolic"
+        } else {
+            "accessories-dictionary-symbolic"
+        }
+    }
+
+    fn subjects_summary(&self) -> String {
+        match self.interrogation_subject_count {
+            0 => match self.no_interrogation_subject_count {
+                0 => "Aucune matière avec colles".to_string(),
+                n => format!("Aucune matière avec colles ({n} sans colle)"),
+            },
+            1 => "1 matière avec colles".to_string(),
+            n => format!("{n} matières avec colles"),
+        }
+    }
+
+    fn teachers_icon(&self) -> &'static str {
+        if self.teachers_ready() {
+            "emblem-ok-symbolic"
+        } else {
+            "avatar-default-symbolic"
+        }
+    }
+
+    fn teachers_summary(&self) -> String {
+        match self.teacher_count {
+            0 => "Aucun colleur configuré".to_string(),
+            1 => "1 colleur".to_string(),
+            n => format!("{n} colleurs"),
+        }
+    }
 }
 
 pub struct Display {
@@ -132,7 +336,7 @@ pub struct Display {
     colloscope: Colloscope,
     display_config: DisplayConfig,
 
-    issue: Option<DisplayIssue>,
+    onboarding: OnboardingStatus,
     grid_model: GridModel,
     canvas: ColloscopeGridCanvas,
     interrogation_popover: Controller<interrogation::Popover>,
@@ -166,17 +370,246 @@ impl Component for Display {
                 set_overflow: gtk::Overflow::Hidden,
                 set_hexpand: true,
                 set_vexpand: true,
-                #[watch]
-                set_visible: model.issue.is_none(),
 
                 gtk::Grid {
                     set_hexpand: true,
                     set_vexpand: true,
 
-                    #[local_ref]
-                    attach[0, 0, 1, 1] = canvas_widget -> ColloscopeGridCanvas {
+                    attach[0, 0, 1, 1] = &gtk::Overlay {
                         set_hexpand: true,
                         set_vexpand: true,
+
+                        #[local_ref]
+                        canvas_widget -> ColloscopeGridCanvas {
+                            set_hexpand: true,
+                            set_vexpand: true,
+                        },
+
+                        add_overlay = &gtk::Box {
+                            add_css_class: "colloscope-onboarding-card",
+                            set_orientation: gtk::Orientation::Vertical,
+                            set_halign: gtk::Align::Center,
+                            set_valign: gtk::Align::Center,
+                            set_hexpand: false,
+                            set_vexpand: false,
+                            set_width_request: 430,
+                            set_margin_top: 16,
+                            set_margin_bottom: 16,
+                            set_margin_start: 16,
+                            set_margin_end: 16,
+                            #[watch]
+                            set_visible: model.onboarding.should_show_card(),
+
+                            gtk::Box {
+                                set_orientation: gtk::Orientation::Vertical,
+                                set_spacing: 12,
+                                set_margin_top: 20,
+                                set_margin_bottom: 16,
+                                set_margin_start: 20,
+                                set_margin_end: 20,
+
+                                // Header
+                                gtk::Box {
+                                    set_orientation: gtk::Orientation::Vertical,
+                                    set_spacing: 4,
+
+                                    gtk::Label {
+                                        add_css_class: "title-4",
+                                        set_use_markup: false,
+                                        set_halign: gtk::Align::Start,
+                                        set_xalign: 0.0,
+                                        set_label: "Configurer le colloscope",
+                                    },
+
+                                    gtk::Label {
+                                        add_css_class: "dimmed",
+                                        set_use_markup: false,
+                                        set_halign: gtk::Align::Start,
+                                        set_xalign: 0.0,
+                                        set_wrap: true,
+                                        set_label: "Complétez ces étapes pour commencer à placer des créneaux de colle.",
+                                    },
+                                },
+
+                                // Checklist rows
+                                gtk::Box {
+                                    set_orientation: gtk::Orientation::Vertical,
+                                    set_spacing: 10,
+
+                                    // Step 1: Periods
+                                    gtk::Box {
+                                        set_orientation: gtk::Orientation::Horizontal,
+                                        set_spacing: 12,
+                                        set_valign: gtk::Align::Center,
+
+                                        #[name(periods_status_icon)]
+                                        gtk::Image {
+                                            set_pixel_size: 18,
+                                            set_valign: gtk::Align::Center,
+                                            #[watch]
+                                            set_icon_name: Some(model.onboarding.periods_icon()),
+                                        },
+
+                                        gtk::Box {
+                                            set_orientation: gtk::Orientation::Vertical,
+                                            set_spacing: 2,
+                                            set_hexpand: true,
+                                            set_valign: gtk::Align::Center,
+
+                                            gtk::Label {
+                                                add_css_class: "heading",
+                                                set_use_markup: false,
+                                                set_halign: gtk::Align::Start,
+                                                set_xalign: 0.0,
+                                                set_label: "Périodes",
+                                            },
+
+                                            gtk::Label {
+                                                add_css_class: "dimmed",
+                                                add_css_class: "caption",
+                                                set_use_markup: false,
+                                                set_halign: gtk::Align::Start,
+                                                set_xalign: 0.0,
+                                                #[watch]
+                                                set_label: &model.onboarding.periods_summary(),
+                                            },
+                                        },
+
+                                        #[name(periods_action_btn)]
+                                        gtk::Button {
+                                            set_valign: gtk::Align::Center,
+                                            #[watch]
+                                            set_visible: !model.onboarding.periods_ready(),
+                                            #[watch]
+                                            set_label: model.onboarding.periods_action_label(),
+                                            #[watch]
+                                            set_tooltip_text: Some(
+                                                model.onboarding.periods_action_tooltip(),
+                                            ),
+                                            connect_clicked => DisplayInput::OnboardingPeriodsActionClicked,
+                                        },
+                                    },
+
+                                    // Step 2: Subjects with interrogations
+                                    gtk::Box {
+                                        set_orientation: gtk::Orientation::Horizontal,
+                                        set_spacing: 12,
+                                        set_valign: gtk::Align::Center,
+
+                                        #[name(subjects_status_icon)]
+                                        gtk::Image {
+                                            set_pixel_size: 18,
+                                            set_valign: gtk::Align::Center,
+                                            #[watch]
+                                            set_icon_name: Some(model.onboarding.subjects_icon()),
+                                        },
+
+                                        gtk::Box {
+                                            set_orientation: gtk::Orientation::Vertical,
+                                            set_spacing: 2,
+                                            set_hexpand: true,
+                                            set_valign: gtk::Align::Center,
+
+                                            gtk::Label {
+                                                add_css_class: "heading",
+                                                set_use_markup: false,
+                                                set_halign: gtk::Align::Start,
+                                                set_xalign: 0.0,
+                                                set_label: "Matières avec colles",
+                                            },
+
+                                            gtk::Label {
+                                                add_css_class: "dimmed",
+                                                add_css_class: "caption",
+                                                set_use_markup: false,
+                                                set_halign: gtk::Align::Start,
+                                                set_xalign: 0.0,
+                                                #[watch]
+                                                set_label: &model.onboarding.subjects_summary(),
+                                            },
+                                        },
+
+                                        #[name(subjects_action_btn)]
+                                        gtk::Button {
+                                            set_valign: gtk::Align::Center,
+                                            set_label: "Ajouter…",
+                                            set_tooltip_text: Some("Ajouter une nouvelle matière"),
+                                            #[watch]
+                                            set_visible: !model.onboarding.subjects_ready(),
+                                            connect_clicked => DisplayInput::OnboardingAddSubjectClicked,
+                                        },
+                                    },
+
+                                    // Step 3: Teachers
+                                    gtk::Box {
+                                        set_orientation: gtk::Orientation::Horizontal,
+                                        set_spacing: 12,
+                                        set_valign: gtk::Align::Center,
+
+                                        #[name(teachers_status_icon)]
+                                        gtk::Image {
+                                            set_pixel_size: 18,
+                                            set_valign: gtk::Align::Center,
+                                            #[watch]
+                                            set_icon_name: Some(model.onboarding.teachers_icon()),
+                                        },
+
+                                        gtk::Box {
+                                            set_orientation: gtk::Orientation::Vertical,
+                                            set_spacing: 2,
+                                            set_hexpand: true,
+                                            set_valign: gtk::Align::Center,
+
+                                            gtk::Label {
+                                                add_css_class: "heading",
+                                                set_use_markup: false,
+                                                set_halign: gtk::Align::Start,
+                                                set_xalign: 0.0,
+                                                set_label: "Colleurs",
+                                            },
+
+                                            gtk::Label {
+                                                add_css_class: "dimmed",
+                                                add_css_class: "caption",
+                                                set_use_markup: false,
+                                                set_halign: gtk::Align::Start,
+                                                set_xalign: 0.0,
+                                                #[watch]
+                                                set_label: &model.onboarding.teachers_summary(),
+                                            },
+                                        },
+
+                                        #[name(teachers_action_btn)]
+                                        gtk::Button {
+                                            set_valign: gtk::Align::Center,
+                                            set_label: "Ajouter…",
+                                            set_tooltip_text: Some("Ajouter un nouveau colleur"),
+                                            #[watch]
+                                            set_visible: !model.onboarding.teachers_ready(),
+                                            connect_clicked => DisplayInput::OnboardingAddTeacherClicked,
+                                        },
+                                    },
+                                },
+
+                                gtk::Separator {
+                                    set_orientation: gtk::Orientation::Horizontal,
+                                },
+
+                                gtk::Button {
+                                    add_css_class: "flat",
+                                    set_halign: gtk::Align::Center,
+                                    set_tooltip_text: Some(
+                                        "Ouvrir le panneau Importer pour importer un document existant",
+                                    ),
+                                    connect_clicked => DisplayInput::OpenImportPanelClicked,
+
+                                    adw::ButtonContent {
+                                        set_icon_name: "document-open-symbolic",
+                                        set_label: "Ou utiliser l'assistant d'importation…",
+                                    },
+                                },
+                            },
+                        },
                     },
 
                     #[name(vscrollbar)]
@@ -192,69 +625,6 @@ impl Component for Display {
                     },
                 },
             },
-
-            adw::Clamp {
-                set_maximum_size: 560,
-                set_tightening_threshold: 420,
-                set_hexpand: true,
-                set_vexpand: true,
-                set_valign: gtk::Align::Center,
-                #[watch]
-                set_visible: model.issue.is_some(),
-
-                gtk::Box {
-                    add_css_class: "card",
-                    set_orientation: gtk::Orientation::Vertical,
-                    set_spacing: 6,
-                    set_margin_top: 24,
-                    set_margin_bottom: 24,
-                    set_margin_start: 16,
-                    set_margin_end: 16,
-
-                    gtk::Box {
-                        set_orientation: gtk::Orientation::Vertical,
-                        set_spacing: 6,
-                        set_margin_top: 28,
-                        set_margin_bottom: 28,
-                        set_margin_start: 24,
-                        set_margin_end: 24,
-
-                        gtk::Label {
-                            add_css_class: "title-4",
-                            set_use_markup: false,
-                            set_halign: gtk::Align::Center,
-                            set_justify: gtk::Justification::Center,
-                            set_wrap: true,
-                            #[watch]
-                            set_label: model.empty_state_title(),
-                        },
-
-                        gtk::Label {
-                            add_css_class: "dimmed",
-                            set_use_markup: false,
-                            set_halign: gtk::Align::Center,
-                            set_justify: gtk::Justification::Center,
-                            set_wrap: true,
-                            #[watch]
-                            set_label: model.empty_state_description(),
-                        },
-
-                        gtk::Button {
-                            add_css_class: "suggested-action",
-                            set_halign: gtk::Align::Center,
-                            set_margin_top: 10,
-                            connect_clicked => DisplayInput::EmptyStateActionClicked,
-
-                            adw::ButtonContent {
-                                #[watch]
-                                set_icon_name: model.empty_state_action_icon(),
-                                #[watch]
-                                set_label: model.empty_state_action_label(),
-                            },
-                        },
-                    },
-                },
-            },
         },
     }
 
@@ -263,6 +633,8 @@ impl Component for Display {
         root: Self::Root,
         sender: ComponentSender<Self>,
     ) -> ComponentParts<Self> {
+        ensure_onboarding_card_css();
+
         let canvas = ColloscopeGridCanvas::new();
         {
             let input_sender = sender.input_sender().clone();
@@ -473,7 +845,7 @@ impl Component for Display {
             params: Parameters::default(),
             colloscope: Colloscope::default(),
             display_config: DisplayConfig::default(),
-            issue: None,
+            onboarding: OnboardingStatus::default(),
             grid_model: GridModel::default(),
             canvas,
             interrogation_popover,
@@ -599,12 +971,9 @@ impl Component for Display {
                 self.colloscope = colloscope;
                 self.display_config = display_config;
 
-                self.update_display_issue();
-                self.grid_model = if self.issue.is_none() {
-                    GridModel::from_document(&self.params, &self.colloscope, &self.display_config)
-                } else {
-                    GridModel::default()
-                };
+                self.onboarding = OnboardingStatus::from_params(&self.params);
+                self.grid_model =
+                    GridModel::from_document(&self.params, &self.colloscope, &self.display_config);
                 self.canvas.set_model(self.grid_model.clone());
                 self.sync_open_popover();
                 self.canvas.set_open_target(self.open_popover);
@@ -614,21 +983,35 @@ impl Component for Display {
                 self.close_open_popover();
                 self.canvas.set_frozen(frozen);
             }
-            DisplayInput::EmptyStateActionClicked => {
-                let req = match self.issue {
-                    Some(DisplayIssue::NoPeriods) => Some(DirectEditRequest::AddPeriod),
-                    Some(DisplayIssue::NoWeeks) => self
+            DisplayInput::OnboardingPeriodsActionClicked => {
+                let req = match self.onboarding.periods {
+                    PeriodsOnboardingState::NoPeriods => Some(DirectEditRequest::AddPeriod),
+                    PeriodsOnboardingState::NoWeeks => self
                         .params
                         .periods
                         .period_ids()
                         .next()
                         .map(DirectEditRequest::EditPeriodDuration),
-                    Some(DisplayIssue::NoSubjects) => Some(DirectEditRequest::AddSubject),
-                    None => None,
+                    PeriodsOnboardingState::Ready { .. } => None,
                 };
                 if let Some(req) = req {
                     sender.output(DisplayOutput::DirectEdit(req)).unwrap();
                 }
+            }
+            DisplayInput::OnboardingAddSubjectClicked => {
+                sender
+                    .output(DisplayOutput::DirectEdit(DirectEditRequest::AddSubject))
+                    .unwrap();
+            }
+            DisplayInput::OnboardingAddTeacherClicked => {
+                sender
+                    .output(DisplayOutput::DirectEdit(DirectEditRequest::AddTeacher))
+                    .unwrap();
+            }
+            DisplayInput::OpenImportPanelClicked => {
+                self.dismissed_target_on_press = None;
+                self.close_open_popover();
+                sender.output(DisplayOutput::OpenImportPanel).unwrap();
             }
             DisplayInput::CellClicked(slot_id, week_id, pointing_to) => {
                 let target = OpenPopoverTarget::Cell(slot_id, week_id);
@@ -938,6 +1321,71 @@ impl Component for Display {
             }
         }
     }
+
+    fn post_view(&self, widgets: &mut Self::Widgets, _sender: ComponentSender<Self>) {
+        let primary = self.onboarding.primary_step();
+        set_css_class(
+            &widgets.periods_action_btn,
+            "suggested-action",
+            primary == OnboardingHighlight::Periods,
+        );
+        set_css_class(
+            &widgets.subjects_action_btn,
+            "suggested-action",
+            primary == OnboardingHighlight::Subjects,
+        );
+        set_css_class(
+            &widgets.teachers_action_btn,
+            "suggested-action",
+            primary == OnboardingHighlight::Teachers,
+        );
+
+        set_css_class(
+            &widgets.periods_status_icon,
+            "success",
+            self.onboarding.periods_ready(),
+        );
+        set_css_class(
+            &widgets.periods_status_icon,
+            "warning",
+            self.onboarding.periods == PeriodsOnboardingState::NoWeeks,
+        );
+        set_css_class(
+            &widgets.periods_status_icon,
+            "dimmed",
+            self.onboarding.periods == PeriodsOnboardingState::NoPeriods,
+        );
+
+        set_css_class(
+            &widgets.subjects_status_icon,
+            "success",
+            self.onboarding.subjects_ready(),
+        );
+        set_css_class(
+            &widgets.subjects_status_icon,
+            "dimmed",
+            !self.onboarding.subjects_ready(),
+        );
+
+        set_css_class(
+            &widgets.teachers_status_icon,
+            "success",
+            self.onboarding.teachers_ready(),
+        );
+        set_css_class(
+            &widgets.teachers_status_icon,
+            "dimmed",
+            !self.onboarding.teachers_ready(),
+        );
+    }
+}
+
+fn set_css_class(widget: &impl WidgetExt, class: &str, active: bool) {
+    if active {
+        widget.add_css_class(class);
+    } else {
+        widget.remove_css_class(class);
+    }
 }
 
 fn bind_scrollbar_auto_visibility(adj: &gtk::Adjustment, scrollbar: &gtk::Scrollbar) {
@@ -959,65 +1407,6 @@ fn bind_scrollbar_auto_visibility(adj: &gtk::Adjustment, scrollbar: &gtk::Scroll
 }
 
 impl Display {
-    fn empty_state_title(&self) -> &'static str {
-        match self.issue {
-            Some(DisplayIssue::NoPeriods) => "Aucune période configurée",
-            Some(DisplayIssue::NoWeeks) => "Aucune semaine configurée",
-            Some(DisplayIssue::NoSubjects) => "Aucune matière avec colles",
-            None => "",
-        }
-    }
-
-    fn empty_state_description(&self) -> &'static str {
-        match self.issue {
-            Some(DisplayIssue::NoPeriods) => {
-                "Ajoutez une première période pour afficher le colloscope."
-            }
-            Some(DisplayIssue::NoWeeks) => {
-                "Ajoutez au moins une semaine à une période pour afficher le colloscope."
-            }
-            Some(DisplayIssue::NoSubjects) => {
-                "Ajoutez une matière avec colles pour construire le colloscope."
-            }
-            None => "",
-        }
-    }
-
-    fn empty_state_action_icon(&self) -> &'static str {
-        match self.issue {
-            Some(DisplayIssue::NoPeriods) | Some(DisplayIssue::NoSubjects) => "list-add-symbolic",
-            Some(DisplayIssue::NoWeeks) => "document-edit-symbolic",
-            None => "",
-        }
-    }
-
-    fn empty_state_action_label(&self) -> &'static str {
-        match self.issue {
-            Some(DisplayIssue::NoPeriods) => "Ajouter une période",
-            Some(DisplayIssue::NoWeeks) => "Modifier la durée de la période 1",
-            Some(DisplayIssue::NoSubjects) => "Ajouter une matière",
-            None => "",
-        }
-    }
-
-    fn update_display_issue(&mut self) {
-        self.issue = if self.params.periods.is_empty() {
-            Some(DisplayIssue::NoPeriods)
-        } else if self.params.count_weeks() == 0 {
-            Some(DisplayIssue::NoWeeks)
-        } else if !self
-            .params
-            .subjects
-            .ordered_subject_list
-            .iter()
-            .any(|(_, s)| s.parameters.interrogation_parameters.is_some())
-        {
-            Some(DisplayIssue::NoSubjects)
-        } else {
-            None
-        };
-    }
-
     fn build_popover_sync_data(&self, slot_id: SlotId, week_id: WeekId) -> Option<PopoverSyncData> {
         if !self.params.is_interrogation_possible(slot_id, week_id) {
             return None;
@@ -1281,11 +1670,7 @@ impl Display {
         })
     }
 
-    fn build_teachers_list_popover_sync_data(&self) -> Option<teachers_list::PopoverSyncData> {
-        if self.params.teachers.teacher_map.is_empty() {
-            return None;
-        }
-
+    fn build_teachers_list_popover_sync_data(&self) -> teachers_list::PopoverSyncData {
         let mut slot_counts: BTreeMap<TeacherId, usize> = BTreeMap::new();
         for (_, slot) in self.params.slots.all_slots() {
             *slot_counts.entry(slot.teacher_id).or_default() += 1;
@@ -1340,7 +1725,7 @@ impl Display {
             .collect();
 
         let subtitle = format_teachers_summary(items.len(), unassigned_count);
-        Some(teachers_list::PopoverSyncData { subtitle, items })
+        teachers_list::PopoverSyncData { subtitle, items }
     }
 
     fn build_subject_popover_sync_data(
@@ -1397,11 +1782,8 @@ impl Display {
         })
     }
 
-    fn build_subjects_list_popover_sync_data(&self) -> Option<subjects_list::PopoverSyncData> {
+    fn build_subjects_list_popover_sync_data(&self) -> subjects_list::PopoverSyncData {
         let total = self.params.subjects.ordered_subject_list.len();
-        if total == 0 {
-            return None;
-        }
 
         let mut no_interrogation_count = 0usize;
         let items: Vec<subjects_list::SubjectListItem> = self
@@ -1446,7 +1828,7 @@ impl Display {
             .collect();
 
         let subtitle = format_subjects_summary(total, no_interrogation_count);
-        Some(subjects_list::PopoverSyncData { subtitle, items })
+        subjects_list::PopoverSyncData { subtitle, items }
     }
 
     fn open_popover_for_cell(
@@ -1613,9 +1995,7 @@ impl Display {
     }
 
     fn open_popover_for_teachers_list(&mut self, pointing_to: gtk::gdk::Rectangle) {
-        let Some(sync_data) = self.build_teachers_list_popover_sync_data() else {
-            return;
-        };
+        let sync_data = self.build_teachers_list_popover_sync_data();
 
         if let Some(prev) = self.open_popover
             && prev.kind() != PopoverKind::TeachersList
@@ -1639,9 +2019,7 @@ impl Display {
     }
 
     fn open_popover_for_subjects_list(&mut self, pointing_to: gtk::gdk::Rectangle) {
-        let Some(sync_data) = self.build_subjects_list_popover_sync_data() else {
-            return;
-        };
+        let sync_data = self.build_subjects_list_popover_sync_data();
 
         if let Some(prev) = self.open_popover
             && prev.kind() != PopoverKind::SubjectsList
@@ -1668,10 +2046,6 @@ impl Display {
         let Some(target) = self.open_popover else {
             return;
         };
-        if self.issue.is_some() {
-            self.close_open_popover();
-            return;
-        }
         match target {
             OpenPopoverTarget::Cell(slot_id, week_id) => {
                 match self.build_popover_sync_data(slot_id, week_id) {
@@ -1739,30 +2113,18 @@ impl Display {
                 }
             }
             OpenPopoverTarget::TeachersCorner => {
-                match self.build_teachers_list_popover_sync_data() {
-                    Some(sync_data) => {
-                        self.teachers_list_popover
-                            .sender()
-                            .send(teachers_list::PopoverInput::Sync(sync_data))
-                            .unwrap();
-                    }
-                    None => {
-                        self.close_open_popover();
-                    }
-                }
+                let sync_data = self.build_teachers_list_popover_sync_data();
+                self.teachers_list_popover
+                    .sender()
+                    .send(teachers_list::PopoverInput::Sync(sync_data))
+                    .unwrap();
             }
             OpenPopoverTarget::SubjectsCorner => {
-                match self.build_subjects_list_popover_sync_data() {
-                    Some(sync_data) => {
-                        self.subjects_list_popover
-                            .sender()
-                            .send(subjects_list::PopoverInput::Sync(sync_data))
-                            .unwrap();
-                    }
-                    None => {
-                        self.close_open_popover();
-                    }
-                }
+                let sync_data = self.build_subjects_list_popover_sync_data();
+                self.subjects_list_popover
+                    .sender()
+                    .send(subjects_list::PopoverInput::Sync(sync_data))
+                    .unwrap();
             }
         }
     }
@@ -2436,5 +2798,80 @@ mod tests {
         for text in [&s1, &p1, &s2, &p2, &p3, &p4, &p5, &p6, &p7, &p8] {
             assert!(!text.contains('—') && !text.contains('―'));
         }
+    }
+
+    #[test]
+    fn onboarding_status_tracks_periods_subjects_and_teachers() {
+        let empty = OnboardingStatus::default();
+        assert!(empty.should_show_card());
+        assert_eq!(empty.primary_step(), OnboardingHighlight::Periods);
+        assert_eq!(empty.periods_summary(), "Aucune période configurée");
+        assert_eq!(empty.subjects_summary(), "Aucune matière avec colles");
+        assert_eq!(empty.teachers_summary(), "Aucun colleur configuré");
+
+        let no_weeks = OnboardingStatus {
+            periods: PeriodsOnboardingState::NoWeeks,
+            interrogation_subject_count: 0,
+            no_interrogation_subject_count: 1,
+            teacher_count: 0,
+        };
+        assert!(no_weeks.should_show_card());
+        assert_eq!(no_weeks.primary_step(), OnboardingHighlight::Periods);
+        assert_eq!(no_weeks.periods_summary(), "Aucune semaine configurée");
+        assert_eq!(no_weeks.periods_action_label(), "Modifier…");
+        assert_eq!(
+            no_weeks.subjects_summary(),
+            "Aucune matière avec colles (1 sans colle)"
+        );
+
+        let missing_subjects = OnboardingStatus {
+            periods: PeriodsOnboardingState::Ready {
+                period_count: 1,
+                week_count: 10,
+            },
+            interrogation_subject_count: 0,
+            no_interrogation_subject_count: 0,
+            teacher_count: 0,
+        };
+        assert!(missing_subjects.should_show_card());
+        assert_eq!(
+            missing_subjects.primary_step(),
+            OnboardingHighlight::Subjects
+        );
+        assert_eq!(
+            missing_subjects.periods_summary(),
+            "1 période · 10 semaines"
+        );
+
+        let missing_teachers = OnboardingStatus {
+            periods: PeriodsOnboardingState::Ready {
+                period_count: 2,
+                week_count: 1,
+            },
+            interrogation_subject_count: 1,
+            no_interrogation_subject_count: 0,
+            teacher_count: 0,
+        };
+        assert!(missing_teachers.should_show_card());
+        assert_eq!(
+            missing_teachers.primary_step(),
+            OnboardingHighlight::Teachers
+        );
+        assert_eq!(missing_teachers.periods_summary(), "2 périodes · 1 semaine");
+        assert_eq!(missing_teachers.subjects_summary(), "1 matière avec colles");
+
+        let complete = OnboardingStatus {
+            periods: PeriodsOnboardingState::Ready {
+                period_count: 2,
+                week_count: 20,
+            },
+            interrogation_subject_count: 3,
+            no_interrogation_subject_count: 1,
+            teacher_count: 2,
+        };
+        assert!(!complete.should_show_card());
+        assert_eq!(complete.primary_step(), OnboardingHighlight::None);
+        assert_eq!(complete.subjects_summary(), "3 matières avec colles");
+        assert_eq!(complete.teachers_summary(), "2 colleurs");
     }
 }

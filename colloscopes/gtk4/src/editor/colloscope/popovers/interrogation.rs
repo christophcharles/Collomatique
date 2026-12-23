@@ -187,7 +187,13 @@ impl Component for Popover {
                     set_hexpand: true,
                     set_propagate_natural_height: true,
                     set_max_content_height: 360,
-                    set_policy: (gtk::PolicyType::Never, gtk::PolicyType::Automatic),
+                    set_hscrollbar_policy: gtk::PolicyType::Never,
+                    #[watch]
+                    set_vscrollbar_policy: if model.groups.len() > 6 {
+                        gtk::PolicyType::Automatic
+                    } else {
+                        gtk::PolicyType::Never
+                    },
                     #[watch]
                     set_visible: !model.groups.is_empty(),
 

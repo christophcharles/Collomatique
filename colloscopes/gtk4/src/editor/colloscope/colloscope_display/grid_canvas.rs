@@ -787,12 +787,8 @@ impl ColloscopeGridCanvas {
                 OpenPopoverTarget::SubjectBlock(subject_id) => model
                     .find_subject_block_idx(subject_id)
                     .map(|block_idx| OpenCoords::SubjectBlock { block_idx }),
-                OpenPopoverTarget::TeachersCorner => {
-                    (model.total_teacher_count > 0).then_some(OpenCoords::TeachersCorner)
-                }
-                OpenPopoverTarget::SubjectsCorner => {
-                    (model.total_subject_count > 0).then_some(OpenCoords::SubjectsCorner)
-                }
+                OpenPopoverTarget::TeachersCorner => Some(OpenCoords::TeachersCorner),
+                OpenPopoverTarget::SubjectsCorner => Some(OpenCoords::SubjectsCorner),
             }
         });
         if imp.open_target.get() != coords {
@@ -1038,11 +1034,8 @@ impl ColloscopeGridCanvas {
                         .is_some_and(|r| r.is_placeholder())
                         .then_some("pointer"),
                     HitTarget::CornerHeader {
-                        col: CornerColKind::Subject,
-                    } => (model.total_subject_count > 0).then_some("pointer"),
-                    HitTarget::CornerHeader {
-                        col: CornerColKind::Teacher,
-                    } => (model.total_teacher_count > 0).then_some("pointer"),
+                        col: CornerColKind::Subject | CornerColKind::Teacher,
+                    } => Some("pointer"),
                     _ => None,
                 }
             };
@@ -1954,9 +1947,6 @@ impl ColloscopeGridCanvas {
             HitTarget::CornerHeader {
                 col: CornerColKind::Subject,
             } => {
-                if imp.model.borrow().total_subject_count == 0 {
-                    return;
-                }
                 let Some(rect) = imp.layout.borrow().corner_header_viewport_rect(
                     CornerColKind::Subject,
                     sx,
@@ -1974,9 +1964,6 @@ impl ColloscopeGridCanvas {
             HitTarget::CornerHeader {
                 col: CornerColKind::Teacher,
             } => {
-                if imp.model.borrow().total_teacher_count == 0 {
-                    return;
-                }
                 let Some(rect) = imp.layout.borrow().corner_header_viewport_rect(
                     CornerColKind::Teacher,
                     sx,
@@ -2121,10 +2108,10 @@ impl ColloscopeGridCanvas {
                 .map(|p| p.tooltip()),
             HitTarget::CornerHeader {
                 col: CornerColKind::Subject,
-            } => model.subject_corner_tooltip(),
+            } => Some(model.subject_corner_tooltip()),
             HitTarget::CornerHeader {
                 col: CornerColKind::Teacher,
-            } => model.teacher_corner_tooltip(),
+            } => Some(model.teacher_corner_tooltip()),
             HitTarget::CornerHeader { .. } | HitTarget::None => None,
         };
 
@@ -2148,9 +2135,6 @@ impl ColloscopeGridCanvas {
 
         let model = imp.model.borrow();
         let layout = imp.layout.borrow();
-        if model.weeks.is_empty() || model.rows.is_empty() {
-            return;
-        }
 
         let scroll_x = imp.scroll_x.get();
         let scroll_y = imp.scroll_y.get();
@@ -3581,14 +3565,11 @@ impl ColloscopeGridCanvas {
         let tx = layout.subject_col_w;
         let hx = tx + layout.teacher_col_w;
 
-        let subject_clickable = model.total_subject_count > 0;
-        let is_hovered_subject_corner = subject_clickable
-            && hovered
-                == HitTarget::CornerHeader {
-                    col: CornerColKind::Subject,
-                };
-        let is_open_subject_corner =
-            subject_clickable && open_target == Some(OpenCoords::SubjectsCorner);
+        let is_hovered_subject_corner = hovered
+            == HitTarget::CornerHeader {
+                col: CornerColKind::Subject,
+            };
+        let is_open_subject_corner = open_target == Some(OpenCoords::SubjectsCorner);
         if is_hovered_subject_corner {
             snapshot.append_color(
                 &pal.accent.to_rgba(0.10),
@@ -3611,14 +3592,11 @@ impl ColloscopeGridCanvas {
             );
         }
 
-        let teacher_clickable = model.total_teacher_count > 0;
-        let is_hovered_teacher_corner = teacher_clickable
-            && hovered
-                == HitTarget::CornerHeader {
-                    col: CornerColKind::Teacher,
-                };
-        let is_open_teacher_corner =
-            teacher_clickable && open_target == Some(OpenCoords::TeachersCorner);
+        let is_hovered_teacher_corner = hovered
+            == HitTarget::CornerHeader {
+                col: CornerColKind::Teacher,
+            };
+        let is_open_teacher_corner = open_target == Some(OpenCoords::TeachersCorner);
         if is_hovered_teacher_corner {
             snapshot.append_color(
                 &pal.accent.to_rgba(0.10),

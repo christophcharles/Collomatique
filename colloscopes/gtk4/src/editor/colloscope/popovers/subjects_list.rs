@@ -142,12 +142,31 @@ impl Component for Popover {
                     set_orientation: gtk::Orientation::Horizontal,
                 },
 
+                gtk::Label {
+                    add_css_class: "dimmed",
+                    set_use_markup: false,
+                    set_halign: gtk::Align::Center,
+                    set_margin_top: 6,
+                    set_margin_bottom: 6,
+                    set_label: "Aucune matière configurée",
+                    #[watch]
+                    set_visible: model.entries.is_empty(),
+                },
+
                 #[name(scrolled_window)]
                 gtk::ScrolledWindow {
                     set_hexpand: true,
                     set_propagate_natural_height: true,
                     set_max_content_height: 360,
-                    set_policy: (gtk::PolicyType::Never, gtk::PolicyType::Automatic),
+                    set_hscrollbar_policy: gtk::PolicyType::Never,
+                    #[watch]
+                    set_vscrollbar_policy: if model.entries.len() > 8 {
+                        gtk::PolicyType::Automatic
+                    } else {
+                        gtk::PolicyType::Never
+                    },
+                    #[watch]
+                    set_visible: !model.entries.is_empty(),
 
                     #[local_ref]
                     entries_widget -> gtk::Box {

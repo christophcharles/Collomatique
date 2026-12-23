@@ -517,7 +517,10 @@ impl GridRow {
 }
 
 pub(crate) fn format_teachers_summary(total: usize, unassigned: usize) -> String {
-    let word = if total <= 1 { "colleur" } else { "colleurs" };
+    if total == 0 {
+        return "Aucun colleur".to_string();
+    }
+    let word = if total == 1 { "colleur" } else { "colleurs" };
     if unassigned == 0 {
         format!("{total} {word}")
     } else {
@@ -526,7 +529,10 @@ pub(crate) fn format_teachers_summary(total: usize, unassigned: usize) -> String
 }
 
 pub(crate) fn format_subjects_summary(total: usize, no_interrogation: usize) -> String {
-    let word = if total <= 1 { "matière" } else { "matières" };
+    if total == 0 {
+        return "Aucune matière".to_string();
+    }
+    let word = if total == 1 { "matière" } else { "matières" };
     if no_interrogation == 0 {
         format!("{total} {word}")
     } else {
@@ -906,15 +912,14 @@ impl GridModel {
             .then(|| format!("{} sans créneau", self.unassigned_teacher_count))
     }
 
-    pub fn teacher_corner_tooltip(&self) -> Option<String> {
+    pub fn teacher_corner_tooltip(&self) -> String {
         if self.total_teacher_count == 0 {
-            return None;
+            return "Colleurs\nAucun colleur configuré\nCliquer pour ajouter un colleur"
+                .to_string();
         }
         let summary =
             format_teachers_summary(self.total_teacher_count, self.unassigned_teacher_count);
-        Some(format!(
-            "Colleurs\n{summary}\nCliquer pour voir tous les colleurs"
-        ))
+        format!("Colleurs\n{summary}\nCliquer pour voir tous les colleurs")
     }
 
     pub fn no_interrogation_subjects_label(&self) -> Option<String> {
@@ -922,17 +927,16 @@ impl GridModel {
             .then(|| format!("{} sans colle", self.no_interrogation_subject_count))
     }
 
-    pub fn subject_corner_tooltip(&self) -> Option<String> {
+    pub fn subject_corner_tooltip(&self) -> String {
         if self.total_subject_count == 0 {
-            return None;
+            return "Matières\nAucune matière configurée\nCliquer pour ajouter une matière"
+                .to_string();
         }
         let summary = format_subjects_summary(
             self.total_subject_count,
             self.no_interrogation_subject_count,
         );
-        Some(format!(
-            "Matières\n{summary}\nCliquer pour voir toutes les matières"
-        ))
+        format!("Matières\n{summary}\nCliquer pour voir toutes les matières")
     }
 
     pub fn find_period_idx(&self, period_id: PeriodId) -> Option<usize> {
@@ -2105,7 +2109,7 @@ mod tests {
         use collomatique_state_colloscopes::{NonEmptyRangeInclusive, SlotOp, TeacherOp};
         use collomatique_time::{NonZeroMinutes, SlotStart, Weekday, WholeMinuteTime};
 
-        assert_eq!(format_teachers_summary(0, 0), "0 colleur");
+        assert_eq!(format_teachers_summary(0, 0), "Aucun colleur");
         assert_eq!(format_teachers_summary(1, 0), "1 colleur");
         assert_eq!(format_teachers_summary(1, 1), "1 colleur · 1 sans créneau");
         assert_eq!(format_teachers_summary(3, 0), "3 colleurs");
@@ -2113,14 +2117,17 @@ mod tests {
 
         let mut state = AppState::<Data, String>::new(Data::default());
 
-        // Empty document: 0 teachers, no subtitle, no corner tooltip
+        // Empty document: 0 teachers, no subtitle, clickable corner tooltip
         let inner = state.get_data().get_inner_data();
         let empty_model =
             GridModel::from_document(&inner.params, &inner.colloscope, &inner.display_config);
         assert_eq!(empty_model.total_teacher_count, 0);
         assert_eq!(empty_model.unassigned_teacher_count, 0);
         assert_eq!(empty_model.unassigned_teachers_label(), None);
-        assert_eq!(empty_model.teacher_corner_tooltip(), None);
+        assert_eq!(
+            empty_model.teacher_corner_tooltip(),
+            "Colleurs\nAucun colleur configuré\nCliquer pour ajouter un colleur"
+        );
 
         let subject = Subject {
             parameters: SubjectParameters {
@@ -2202,8 +2209,8 @@ mod tests {
         assert_eq!(one_assigned.unassigned_teacher_count, 0);
         assert_eq!(one_assigned.unassigned_teachers_label(), None);
         assert_eq!(
-            one_assigned.teacher_corner_tooltip().as_deref(),
-            Some("Colleurs\n1 colleur\nCliquer pour voir tous les colleurs")
+            one_assigned.teacher_corner_tooltip(),
+            "Colleurs\n1 colleur\nCliquer pour voir tous les colleurs"
         );
 
         // Add 2 teachers without slots
@@ -2220,8 +2227,8 @@ mod tests {
             Some("2 sans créneau")
         );
         assert_eq!(
-            with_unassigned.teacher_corner_tooltip().as_deref(),
-            Some("Colleurs\n3 colleurs · 2 sans créneau\nCliquer pour voir tous les colleurs")
+            with_unassigned.teacher_corner_tooltip(),
+            "Colleurs\n3 colleurs · 2 sans créneau\nCliquer pour voir tous les colleurs"
         );
     }
 
@@ -2266,7 +2273,7 @@ mod tests {
         use collomatique_state_colloscopes::{NonEmptyRangeInclusive, SlotOp, TeacherOp};
         use collomatique_time::{NonZeroMinutes, SlotStart, Weekday, WholeMinuteTime};
 
-        assert_eq!(format_subjects_summary(0, 0), "0 matière");
+        assert_eq!(format_subjects_summary(0, 0), "Aucune matière");
         assert_eq!(format_subjects_summary(1, 0), "1 matière");
         assert_eq!(format_subjects_summary(1, 1), "1 matière · 1 sans colle");
         assert_eq!(format_subjects_summary(4, 0), "4 matières");
@@ -2274,14 +2281,17 @@ mod tests {
 
         let mut state = AppState::<Data, String>::new(Data::default());
 
-        // Empty document: 0 subjects, no subtitle, no corner tooltip
+        // Empty document: 0 subjects, no subtitle, clickable corner tooltip
         let inner = state.get_data().get_inner_data();
         let empty =
             GridModel::from_document(&inner.params, &inner.colloscope, &inner.display_config);
         assert_eq!(empty.total_subject_count, 0);
         assert_eq!(empty.no_interrogation_subject_count, 0);
         assert_eq!(empty.no_interrogation_subjects_label(), None);
-        assert_eq!(empty.subject_corner_tooltip(), None);
+        assert_eq!(
+            empty.subject_corner_tooltip(),
+            "Matières\nAucune matière configurée\nCliquer pour ajouter une matière"
+        );
 
         let make_interrog_params = || SubjectInterrogationParameters {
             students_per_group: NonEmptyRangeInclusive::new(
@@ -2386,8 +2396,8 @@ mod tests {
             Some("1 sans colle")
         );
         assert_eq!(
-            model.subject_corner_tooltip().as_deref(),
-            Some("Matières\n4 matières · 1 sans colle\nCliquer pour voir toutes les matières")
+            model.subject_corner_tooltip(),
+            "Matières\n4 matières · 1 sans colle\nCliquer pour voir toutes les matières"
         );
 
         assert_eq!(model.subject_blocks.len(), 3);

@@ -135,6 +135,7 @@ pub enum EditorInput {
     RedoClicked,
     UpdateOp(collomatique_ops::UpdateOp, PanelNumbers),
     DirectEdit(entity_dialogs::DirectEditRequest, PanelNumbers),
+    OpenImportPanel,
     /// Install the colloscope a solver window produced. Unlike `UpdateOp`, the outcome is
     /// reported back to that window (through the colloscope panel, which named it with the
     /// id — echoed back verbatim), so a rejected install keeps the window open with an
@@ -1345,6 +1346,7 @@ impl Component for EditorPanel {
                     ColloscopeOutput::DirectEdit(req) => {
                         EditorInput::DirectEdit(req, PanelNumbers::Colloscope)
                     }
+                    ColloscopeOutput::OpenImportPanel => EditorInput::OpenImportPanel,
                     ColloscopeOutput::NewColloscope(id, colloscope) => {
                         EditorInput::InstallSolverColloscope(id, colloscope)
                     }
@@ -1935,6 +1937,9 @@ impl Component for EditorPanel {
                     .sender()
                     .send(entity_dialogs::EntityDialogsInput::Open(req, panel))
                     .unwrap();
+            }
+            EditorInput::OpenImportPanel => {
+                self.set_active_panel(PanelNumbers::Import, true);
             }
             EditorInput::InstallSolverColloscope(id, colloscope) => {
                 let op = collomatique_ops::UpdateOp::Colloscope(
