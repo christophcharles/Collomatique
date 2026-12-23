@@ -6,7 +6,7 @@ use collomatique_state_colloscopes::colloscope_params::Parameters;
 use collomatique_state_colloscopes::colloscopes::Colloscope;
 use collomatique_state_colloscopes::display_config::{self, DisplayConfig};
 use collomatique_state_colloscopes::{
-    IncompatViolation, PeriodId, SlotId, SubjectId, TextOrientation, WeekId,
+    IncompatViolation, PeriodId, SlotId, SubjectId, TeacherId, TextOrientation, WeekId,
 };
 
 /// sRGB color in 0..=255.
@@ -395,6 +395,31 @@ pub(crate) struct SlotRowModel {
     pub cells: Vec<GridCell>,
 }
 
+impl SlotRowModel {
+    pub fn teacher_tooltip(&self) -> String {
+        format!(
+            "{} : {}\nCliquer pour gérer le colleur",
+            self.subject_name, self.teacher_name,
+        )
+    }
+
+    pub fn slot_tooltip(&self) -> String {
+        format!(
+            "{} : {}\nCliquer pour configurer le créneau",
+            self.teacher_name, self.slot_time,
+        )
+    }
+}
+
+pub(crate) fn format_teachers_summary(total: usize, unassigned: usize) -> String {
+    let word = if total <= 1 { "colleur" } else { "colleurs" };
+    if unassigned == 0 {
+        format!("{total} {word}")
+    } else {
+        format!("{total} {word} · {unassigned} sans créneau")
+    }
+}
+
 /// Complete view model for the colloscope canvas.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct GridModel {
@@ -406,6 +431,8 @@ pub(crate) struct GridModel {
     pub has_week_dates: bool,
     pub has_annotations: bool,
     pub cell_violations: BTreeMap<(SlotId, WeekId), String>,
+    pub total_teacher_count: usize,
+    pub unassigned_teacher_count: usize,
 }
 
 impl Default for GridModel {
@@ -419,6 +446,8 @@ impl Default for GridModel {
             has_week_dates: false,
             has_annotations: false,
             cell_violations: BTreeMap::new(),
+            total_teacher_count: 0,
+            unassigned_teacher_count: 0,
         }
     }
 }
@@ -689,6 +718,19 @@ impl GridModel {
             }
         }
 
+        let assigned_teachers: BTreeSet<TeacherId> = params
+            .slots
+            .all_slots()
+            .map(|(_, slot)| slot.teacher_id)
+            .collect();
+        let total_teacher_count = params.teachers.teacher_map.len();
+        let unassigned_teacher_count = params
+            .teachers
+            .teacher_map
+            .keys()
+            .filter(|id| !assigned_teachers.contains(id))
+            .count();
+
         Self {
             palette,
             periods,
@@ -698,7 +740,25 @@ impl GridModel {
             has_week_dates,
             has_annotations,
             cell_violations,
+            total_teacher_count,
+            unassigned_teacher_count,
         }
+    }
+
+    pub fn unassigned_teachers_label(&self) -> Option<String> {
+        (self.unassigned_teacher_count > 0)
+            .then(|| format!("{} sans créneau", self.unassigned_teacher_count))
+    }
+
+    pub fn teacher_corner_tooltip(&self) -> Option<String> {
+        if self.total_teacher_count == 0 {
+            return None;
+        }
+        let summary =
+            format_teachers_summary(self.total_teacher_count, self.unassigned_teacher_count);
+        Some(format!(
+            "Colleurs\n{summary}\nCliquer pour voir tous les colleurs"
+        ))
     }
 
     pub fn find_period_idx(&self, period_id: PeriodId) -> Option<usize> {
@@ -1844,5 +1904,163 @@ mod tests {
         assert_eq!(model_no_dates.periods[0].active_week_count, 2);
         assert_eq!(model_no_dates.periods[1].date_range, None);
         assert_eq!(model_no_dates.periods[1].period_index, 2);
+    }
+
+    #[test]
+    fn unassigned_teacher_count_and_corner_tooltip() {
+        use collomatique_state_colloscopes::slots::Slot;
+        use collomatique_state_colloscopes::subjects::{
+            SubjectInterrogationParameters, SubjectPeriodicity,
+        };
+        use collomatique_state_colloscopes::teachers::Teacher;
+        use collomatique_state_colloscopes::{NonEmptyRangeInclusive, SlotOp, TeacherOp};
+        use collomatique_time::{NonZeroMinutes, SlotStart, Weekday, WholeMinuteTime};
+
+        assert_eq!(format_teachers_summary(0, 0), "0 colleur");
+        assert_eq!(format_teachers_summary(1, 0), "1 colleur");
+        assert_eq!(format_teachers_summary(1, 1), "1 colleur · 1 sans créneau");
+        assert_eq!(format_teachers_summary(3, 0), "3 colleurs");
+        assert_eq!(format_teachers_summary(3, 2), "3 colleurs · 2 sans créneau");
+
+        let mut state = AppState::<Data, String>::new(Data::default());
+
+        // Empty document: 0 teachers, no subtitle, no corner tooltip
+        let inner = state.get_data().get_inner_data();
+        let empty_model =
+            GridModel::from_document(&inner.params, &inner.colloscope, &inner.display_config);
+        assert_eq!(empty_model.total_teacher_count, 0);
+        assert_eq!(empty_model.unassigned_teacher_count, 0);
+        assert_eq!(empty_model.unassigned_teachers_label(), None);
+        assert_eq!(empty_model.teacher_corner_tooltip(), None);
+
+        let subject = Subject {
+            parameters: SubjectParameters {
+                name: "Maths".into(),
+                interrogation_parameters: Some(SubjectInterrogationParameters {
+                    students_per_group: NonEmptyRangeInclusive::new(
+                        NonZeroU32::new(2).unwrap()..=NonZeroU32::new(3).unwrap(),
+                    )
+                    .unwrap(),
+                    groups_per_interrogation: NonEmptyRangeInclusive::new(
+                        NonZeroU32::new(1).unwrap()..=NonZeroU32::new(1).unwrap(),
+                    )
+                    .unwrap(),
+                    duration: NonZeroMinutes::new(60).unwrap(),
+                    take_duration_into_account: true,
+                    periodicity: SubjectPeriodicity::OnceForEveryBlockOfWeeks {
+                        weeks_per_block: NonZeroU32::new(1).unwrap(),
+                        minimum_week_separation: NonZeroU32::new(1).unwrap(),
+                    },
+                }),
+            },
+            ..Default::default()
+        };
+        let subject_id = match state
+            .apply(Op::Subject(SubjectOp::AddAfter(None, subject)), make_desc())
+            .unwrap()
+        {
+            Some(NewId::SubjectId(id)) => id,
+            other => panic!("expected SubjectId, got {other:?}"),
+        };
+
+        let add_teacher = |state: &mut AppState<Data, String>, firstname: &str, surname: &str| {
+            let teacher = Teacher {
+                desc: PersonWithContact {
+                    firstname: firstname.into(),
+                    surname: surname.into(),
+                    ..Default::default()
+                },
+                subjects: BTreeSet::from([subject_id]),
+            };
+            match state
+                .apply(Op::Teacher(TeacherOp::Add(teacher)), make_desc())
+                .unwrap()
+            {
+                Some(NewId::TeacherId(id)) => id,
+                other => panic!("expected TeacherId, got {other:?}"),
+            }
+        };
+
+        let t1 = add_teacher(&mut state, "Alice", "Martin");
+        state
+            .apply(
+                Op::Slot(SlotOp::AddAfter(
+                    None,
+                    Slot {
+                        subject_id,
+                        teacher_id: t1,
+                        start_time: SlotStart {
+                            weekday: Weekday(chrono::Weekday::Mon),
+                            start_time: WholeMinuteTime::new(
+                                chrono::NaiveTime::from_hms_opt(14, 0, 0).unwrap(),
+                            )
+                            .unwrap(),
+                        },
+                        extra_info: String::new(),
+                        week_pattern: None,
+                        cost: 0,
+                    },
+                )),
+                make_desc(),
+            )
+            .unwrap();
+
+        // 1 teacher, all assigned
+        let inner = state.get_data().get_inner_data();
+        let one_assigned =
+            GridModel::from_document(&inner.params, &inner.colloscope, &inner.display_config);
+        assert_eq!(one_assigned.total_teacher_count, 1);
+        assert_eq!(one_assigned.unassigned_teacher_count, 0);
+        assert_eq!(one_assigned.unassigned_teachers_label(), None);
+        assert_eq!(
+            one_assigned.teacher_corner_tooltip().as_deref(),
+            Some("Colleurs\n1 colleur\nCliquer pour voir tous les colleurs")
+        );
+
+        // Add 2 teachers without slots
+        add_teacher(&mut state, "Bob", "Dupont");
+        add_teacher(&mut state, "Claire", "Bernard");
+
+        let inner = state.get_data().get_inner_data();
+        let with_unassigned =
+            GridModel::from_document(&inner.params, &inner.colloscope, &inner.display_config);
+        assert_eq!(with_unassigned.total_teacher_count, 3);
+        assert_eq!(with_unassigned.unassigned_teacher_count, 2);
+        assert_eq!(
+            with_unassigned.unassigned_teachers_label().as_deref(),
+            Some("2 sans créneau")
+        );
+        assert_eq!(
+            with_unassigned.teacher_corner_tooltip().as_deref(),
+            Some("Colleurs\n3 colleurs · 2 sans créneau\nCliquer pour voir tous les colleurs")
+        );
+    }
+
+    #[test]
+    fn slot_row_teacher_and_slot_tooltips() {
+        use collomatique_state_colloscopes::ids::Id;
+
+        let row = SlotRowModel {
+            slot_id: unsafe { SlotId::new(1) },
+            subject_id: unsafe { SubjectId::new(1) },
+            subject_name: "Maths".to_string(),
+            subject_block_index: 0,
+            is_subject_first: true,
+            is_subject_last: true,
+            teacher_name: "Alice Martin".to_string(),
+            slot_time: "Lundi 14h00".to_string(),
+            orientation: TextOrientation::Horizontal,
+            row_bg: Rgb::new(255, 255, 255),
+            cells: Vec::new(),
+        };
+
+        assert_eq!(
+            row.teacher_tooltip(),
+            "Maths : Alice Martin\nCliquer pour gérer le colleur"
+        );
+        assert_eq!(
+            row.slot_tooltip(),
+            "Alice Martin : Lundi 14h00\nCliquer pour configurer le créneau"
+        );
     }
 }

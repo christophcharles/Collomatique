@@ -2,7 +2,9 @@ use std::cell::Cell;
 use std::rc::Rc;
 
 use gtk::pango;
-use gtk::prelude::{BoxExt, CheckButtonExt, ObjectExt, OrientableExt, PopoverExt, WidgetExt};
+use gtk::prelude::{
+    BoxExt, ButtonExt, CheckButtonExt, ObjectExt, OrientableExt, PopoverExt, WidgetExt,
+};
 use relm4::gtk;
 use relm4::{Component, ComponentParts, ComponentSender};
 
@@ -13,8 +15,11 @@ pub struct PopoverOpenData {
     pub slot_id: SlotId,
     pub title: String,
     pub subtitle: String,
+    pub details: Option<String>,
     pub default_orientation: TextOrientation,
     pub forced_orientation: Option<TextOrientation>,
+    pub can_move_up: bool,
+    pub can_move_down: bool,
     pub pointing_to: gtk::gdk::Rectangle,
 }
 
@@ -22,8 +27,11 @@ pub struct PopoverOpenData {
 pub struct PopoverSyncData {
     pub title: String,
     pub subtitle: String,
+    pub details: Option<String>,
     pub default_orientation: TextOrientation,
     pub forced_orientation: Option<TextOrientation>,
+    pub can_move_up: bool,
+    pub can_move_down: bool,
 }
 
 #[derive(Debug)]
@@ -33,11 +41,19 @@ pub enum PopoverInput {
     Close,
     Closed,
     SelectOrientation(Option<TextOrientation>),
+    EditClicked,
+    MoveUpClicked,
+    MoveDownClicked,
+    DeleteClicked,
 }
 
 #[derive(Debug)]
 pub enum PopoverOutput {
     SetSlotOrientation(SlotId, Option<TextOrientation>),
+    Edit(SlotId),
+    MoveUp(SlotId),
+    MoveDown(SlotId),
+    Delete(SlotId),
     Closed,
 }
 
@@ -45,12 +61,33 @@ pub struct Popover {
     open_slot: Option<SlotId>,
     title: String,
     subtitle: String,
+    details: Option<String>,
     default_orientation: TextOrientation,
     forced_orientation: Option<TextOrientation>,
+    can_move_up: bool,
+    can_move_down: bool,
 
     pending_popup: Option<gtk::gdk::Rectangle>,
     pending_popdown: bool,
     suppress_closed: Rc<Cell<bool>>,
+}
+
+impl Popover {
+    fn trigger_action(
+        &mut self,
+        root: &gtk::Popover,
+        sender: &ComponentSender<Self>,
+        build_output: impl FnOnce(SlotId) -> PopoverOutput,
+    ) {
+        let Some(slot_id) = self.open_slot.take() else {
+            return;
+        };
+        self.suppress_closed.set(true);
+        root.popdown();
+        self.suppress_closed.set(false);
+        sender.output(PopoverOutput::Closed).unwrap();
+        sender.output(build_output(slot_id)).unwrap();
+    }
 }
 
 fn default_orientation_label(default_orientation: TextOrientation) -> &'static str {
@@ -118,6 +155,23 @@ impl Component for Popover {
                         #[watch]
                         set_tooltip_text: Some(&model.subtitle),
                     },
+
+                    gtk::Label {
+                        add_css_class: "dimmed",
+                        add_css_class: "caption",
+                        set_use_markup: false,
+                        set_halign: gtk::Align::Start,
+                        set_xalign: 0.0,
+                        set_wrap: true,
+                        set_wrap_mode: pango::WrapMode::WordChar,
+                        set_max_width_chars: 36,
+                        #[watch]
+                        set_visible: model.details.is_some(),
+                        #[watch]
+                        set_label: model.details.as_deref().unwrap_or(""),
+                        #[watch]
+                        set_tooltip_text: model.details.as_deref(),
+                    },
                 },
 
                 gtk::Separator {
@@ -183,6 +237,129 @@ impl Component for Popover {
                         } @vertical_toggled,
                     },
                 },
+
+                gtk::Separator {
+                    set_orientation: gtk::Orientation::Horizontal,
+                },
+
+                // Actions
+                gtk::Box {
+                    set_orientation: gtk::Orientation::Vertical,
+                    set_spacing: 2,
+
+                    gtk::Button {
+                        add_css_class: "flat",
+                        set_hexpand: true,
+                        set_tooltip_text: Some("Modifier les paramètres du créneau"),
+                        connect_clicked => PopoverInput::EditClicked,
+
+                        gtk::Box {
+                            set_orientation: gtk::Orientation::Horizontal,
+                            set_spacing: 8,
+
+                            gtk::Image {
+                                set_icon_name: Some("document-edit-symbolic"),
+                            },
+
+                            gtk::Label {
+                                set_use_markup: false,
+                                set_halign: gtk::Align::Start,
+                                set_xalign: 0.0,
+                                set_label: "Modifier…",
+                            },
+                        },
+                    },
+
+                    gtk::Button {
+                        add_css_class: "flat",
+                        set_hexpand: true,
+                        #[watch]
+                        set_sensitive: model.can_move_up,
+                        #[watch]
+                        set_tooltip_text: Some(if model.can_move_up {
+                            "Monter le créneau"
+                        } else {
+                            "Premier créneau de la matière"
+                        }),
+                        connect_clicked => PopoverInput::MoveUpClicked,
+
+                        gtk::Box {
+                            set_orientation: gtk::Orientation::Horizontal,
+                            set_spacing: 8,
+
+                            gtk::Image {
+                                set_icon_name: Some("go-up-symbolic"),
+                            },
+
+                            gtk::Label {
+                                set_use_markup: false,
+                                set_halign: gtk::Align::Start,
+                                set_xalign: 0.0,
+                                set_label: "Monter",
+                            },
+                        },
+                    },
+
+                    gtk::Button {
+                        add_css_class: "flat",
+                        set_hexpand: true,
+                        #[watch]
+                        set_sensitive: model.can_move_down,
+                        #[watch]
+                        set_tooltip_text: Some(if model.can_move_down {
+                            "Descendre le créneau"
+                        } else {
+                            "Dernier créneau de la matière"
+                        }),
+                        connect_clicked => PopoverInput::MoveDownClicked,
+
+                        gtk::Box {
+                            set_orientation: gtk::Orientation::Horizontal,
+                            set_spacing: 8,
+
+                            gtk::Image {
+                                set_icon_name: Some("go-down-symbolic"),
+                            },
+
+                            gtk::Label {
+                                set_use_markup: false,
+                                set_halign: gtk::Align::Start,
+                                set_xalign: 0.0,
+                                set_label: "Descendre",
+                            },
+                        },
+                    },
+
+                    gtk::Separator {
+                        set_orientation: gtk::Orientation::Horizontal,
+                        set_margin_top: 4,
+                        set_margin_bottom: 4,
+                    },
+
+                    gtk::Button {
+                        add_css_class: "flat",
+                        add_css_class: "error",
+                        set_hexpand: true,
+                        set_tooltip_text: Some("Supprimer ce créneau de colle"),
+                        connect_clicked => PopoverInput::DeleteClicked,
+
+                        gtk::Box {
+                            set_orientation: gtk::Orientation::Horizontal,
+                            set_spacing: 8,
+
+                            gtk::Image {
+                                set_icon_name: Some("user-trash-symbolic"),
+                            },
+
+                            gtk::Label {
+                                set_use_markup: false,
+                                set_halign: gtk::Align::Start,
+                                set_xalign: 0.0,
+                                set_label: "Supprimer le créneau",
+                            },
+                        },
+                    },
+                },
             },
         }
     }
@@ -196,8 +373,11 @@ impl Component for Popover {
             open_slot: None,
             title: String::new(),
             subtitle: String::new(),
+            details: None,
             default_orientation: TextOrientation::Horizontal,
             forced_orientation: None,
+            can_move_up: false,
+            can_move_down: false,
             pending_popup: None,
             pending_popdown: false,
             suppress_closed: Rc::new(Cell::new(false)),
@@ -243,8 +423,11 @@ impl Component for Popover {
                 self.open_slot = Some(data.slot_id);
                 self.title = data.title;
                 self.subtitle = data.subtitle;
+                self.details = data.details;
                 self.default_orientation = data.default_orientation;
                 self.forced_orientation = data.forced_orientation;
+                self.can_move_up = data.can_move_up;
+                self.can_move_down = data.can_move_down;
                 self.pending_popup = Some(data.pointing_to);
             }
             PopoverInput::Sync(data) => {
@@ -253,8 +436,11 @@ impl Component for Popover {
                 }
                 self.title = data.title;
                 self.subtitle = data.subtitle;
+                self.details = data.details;
                 self.default_orientation = data.default_orientation;
                 self.forced_orientation = data.forced_orientation;
+                self.can_move_up = data.can_move_up;
+                self.can_move_down = data.can_move_down;
             }
             PopoverInput::Close => {
                 if self.open_slot.take().is_some() {
@@ -278,6 +464,24 @@ impl Component for Popover {
                 sender
                     .output(PopoverOutput::SetSlotOrientation(slot_id, new_orientation))
                     .unwrap();
+            }
+            PopoverInput::EditClicked => {
+                self.trigger_action(root, &sender, PopoverOutput::Edit);
+            }
+            PopoverInput::MoveUpClicked => {
+                if !self.can_move_up {
+                    return;
+                }
+                self.trigger_action(root, &sender, PopoverOutput::MoveUp);
+            }
+            PopoverInput::MoveDownClicked => {
+                if !self.can_move_down {
+                    return;
+                }
+                self.trigger_action(root, &sender, PopoverOutput::MoveDown);
+            }
+            PopoverInput::DeleteClicked => {
+                self.trigger_action(root, &sender, PopoverOutput::Delete);
             }
         }
     }

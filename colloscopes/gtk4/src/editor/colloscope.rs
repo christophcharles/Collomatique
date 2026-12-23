@@ -4,9 +4,7 @@ use relm4::{
 };
 use relm4::{adw, gtk};
 
-use collomatique_ops::{
-    ColloscopeUpdateOp, DisplayConfigUpdateOp, GeneralPlanningUpdateOp, GroupListsUpdateOp,
-};
+use collomatique_ops::{ColloscopeUpdateOp, DisplayConfigUpdateOp, GroupListsUpdateOp};
 
 use crate::editor::build_model::{config_dialog, loading_dialog};
 use crate::editor::entity_dialogs::DirectEditRequest;
@@ -69,19 +67,12 @@ pub enum ColloscopeInput {
     ToggleFreezeHeaders(bool),
     ShowAppearanceDialog,
     AppearanceDialogAccepted(collomatique_ops::DisplayConfigContents),
-    UpdateGeneralPlanning(GeneralPlanningUpdateOp),
-    UpdateDisplayConfig(DisplayConfigUpdateOp),
+    UpdateOp(collomatique_ops::UpdateOp),
     DirectEdit(DirectEditRequest),
 
     UpdateGroupList(group_lists_window::GroupListEdit),
     ClearGroupList(collomatique_state_colloscopes::GroupListId),
     UpdateGroupLists(GroupListsUpdateOp),
-
-    UpdateInterrogation(
-        collomatique_state_colloscopes::SlotId,
-        collomatique_state_colloscopes::WeekId,
-        std::collections::BTreeSet<u32>,
-    ),
 
     SolveColloscopeClicked,
     ResetSolveConfig,
@@ -609,6 +600,29 @@ impl Component for Colloscope {
                                     },
                                 },
                             },
+
+                            #[name(add_teacher_btn)]
+                            gtk::Button {
+                                add_css_class: "flat",
+                                set_hexpand: true,
+                                set_tooltip_text: Some("Ajouter un nouveau colleur"),
+
+                                gtk::Box {
+                                    set_orientation: gtk::Orientation::Horizontal,
+                                    set_spacing: 8,
+
+                                    gtk::Image {
+                                        set_icon_name: Some("avatar-default-symbolic"),
+                                    },
+
+                                    gtk::Label {
+                                        set_use_markup: false,
+                                        set_halign: gtk::Align::Start,
+                                        set_xalign: 0.0,
+                                        set_label: "Nouveau colleur…",
+                                    },
+                                },
+                            },
                         },
                     },
                 },
@@ -910,17 +924,7 @@ impl Component for Colloscope {
         let colloscope_display = colloscope_display::Display::builder().launch(()).forward(
             sender.input_sender(),
             |msg| match msg {
-                colloscope_display::DisplayOutput::UpdateInterrogation(
-                    slot_id,
-                    week_id,
-                    assigned_groups,
-                ) => ColloscopeInput::UpdateInterrogation(slot_id, week_id, assigned_groups),
-                colloscope_display::DisplayOutput::UpdateGeneralPlanning(op) => {
-                    ColloscopeInput::UpdateGeneralPlanning(op)
-                }
-                colloscope_display::DisplayOutput::UpdateDisplayConfig(op) => {
-                    ColloscopeInput::UpdateDisplayConfig(op)
-                }
+                colloscope_display::DisplayOutput::UpdateOp(op) => ColloscopeInput::UpdateOp(op),
                 colloscope_display::DisplayOutput::DirectEdit(req) => {
                     ColloscopeInput::DirectEdit(req)
                 }
@@ -992,6 +996,16 @@ impl Component for Colloscope {
                     btn.popdown();
                 }
                 input_sender.emit(ColloscopeInput::DirectEdit(DirectEditRequest::AddPeriod));
+            });
+        }
+        {
+            let input_sender = sender.input_sender().clone();
+            let menu_weak = widgets.add_menu_button.downgrade();
+            widgets.add_teacher_btn.connect_clicked(move |_| {
+                if let Some(btn) = menu_weak.upgrade() {
+                    btn.popdown();
+                }
+                input_sender.emit(ColloscopeInput::DirectEdit(DirectEditRequest::AddTeacher));
             });
         }
         {
@@ -1094,19 +1108,8 @@ impl Component for Colloscope {
                     ))
                     .unwrap();
             }
-            ColloscopeInput::UpdateGeneralPlanning(op) => {
-                sender
-                    .output(ColloscopeOutput::UpdateOp(
-                        collomatique_ops::UpdateOp::GeneralPlanning(op),
-                    ))
-                    .unwrap();
-            }
-            ColloscopeInput::UpdateDisplayConfig(op) => {
-                sender
-                    .output(ColloscopeOutput::UpdateOp(
-                        collomatique_ops::UpdateOp::DisplayConfig(op),
-                    ))
-                    .unwrap();
+            ColloscopeInput::UpdateOp(op) => {
+                sender.output(ColloscopeOutput::UpdateOp(op)).unwrap();
             }
             ColloscopeInput::DirectEdit(req) => {
                 sender.output(ColloscopeOutput::DirectEdit(req)).unwrap();
@@ -1155,19 +1158,6 @@ impl Component for Colloscope {
                 sender
                     .output(ColloscopeOutput::UpdateOp(
                         collomatique_ops::UpdateOp::GroupLists(op),
-                    ))
-                    .unwrap();
-            }
-            ColloscopeInput::UpdateInterrogation(slot_id, week_id, assigned_groups) => {
-                sender
-                    .output(ColloscopeOutput::UpdateOp(
-                        collomatique_ops::UpdateOp::Colloscope(
-                            ColloscopeUpdateOp::UpdateColloscopeInterrogation(
-                                slot_id,
-                                week_id,
-                                assigned_groups,
-                            ),
-                        ),
                     ))
                     .unwrap();
             }

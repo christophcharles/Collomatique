@@ -81,6 +81,13 @@ pub(crate) enum FixedColKind {
     Time,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum CornerColKind {
+    Subject,
+    Teacher,
+    Time,
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub(crate) enum HitTarget {
     #[default]
@@ -102,7 +109,9 @@ pub(crate) enum HitTarget {
     SubjectBlockHeader {
         block_idx: usize,
     },
-    CornerHeader,
+    CornerHeader {
+        col: CornerColKind,
+    },
 }
 
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -473,7 +482,16 @@ impl GridLayout {
         let in_top_header = content_y < self.frozen_top_h;
 
         match (in_left_cols, in_top_header) {
-            (true, true) => HitTarget::CornerHeader,
+            (true, true) => {
+                let col = if content_x < self.subject_col_w {
+                    CornerColKind::Subject
+                } else if content_x < self.subject_col_w + self.teacher_col_w {
+                    CornerColKind::Teacher
+                } else {
+                    CornerColKind::Time
+                };
+                HitTarget::CornerHeader { col }
+            }
             (false, true) => {
                 if content_y < self.period_row_y + self.period_row_h {
                     match self.find_period_at_content_x(content_x) {
@@ -782,6 +800,64 @@ impl GridLayout {
             height: bottom - top,
         })
     }
+
+    /// Widget-space rectangle of a fixed column's corner header cell (Subject,
+    /// Teacher, or Time), clipped to the visible corner pane across all four
+    /// `(freeze_left, freeze_top)` combinations. Returns `None` if completely
+    /// scrolled out of view.
+    #[allow(clippy::too_many_arguments)]
+    pub fn corner_header_viewport_rect(
+        &self,
+        col: CornerColKind,
+        scroll_x: f64,
+        scroll_y: f64,
+        viewport_w: f64,
+        viewport_h: f64,
+        frozen: bool,
+    ) -> Option<Rect> {
+        let (cx, cw) = match col {
+            CornerColKind::Subject => (0.0, self.subject_col_w),
+            CornerColKind::Teacher => (self.subject_col_w, self.teacher_col_w),
+            CornerColKind::Time => (self.subject_col_w + self.teacher_col_w, self.time_col_w),
+        };
+        let ch = self.frozen_top_h;
+        if cw <= 0.0 || ch <= 0.0 {
+            return None;
+        }
+
+        let freeze_left = self.effective_freeze_left(viewport_w, frozen);
+        let freeze_top = self.effective_freeze_top(viewport_h, frozen);
+
+        let vx = if freeze_left { cx } else { cx - scroll_x };
+        let vy = if freeze_top { 0.0 } else { -scroll_y };
+
+        let max_x = if freeze_left {
+            self.frozen_left_w.min(viewport_w)
+        } else {
+            viewport_w
+        };
+        let max_y = if freeze_top {
+            self.frozen_top_h.min(viewport_h)
+        } else {
+            viewport_h
+        };
+
+        let left = vx.max(0.0);
+        let top = vy.max(0.0);
+        let right = (vx + cw).min(max_x);
+        let bottom = (vy + ch).min(max_y);
+
+        if right <= left || bottom <= top {
+            return None;
+        }
+
+        Some(Rect {
+            x: left,
+            y: top,
+            width: right - left,
+            height: bottom - top,
+        })
+    }
 }
 
 #[cfg(test)]
@@ -894,6 +970,8 @@ mod tests {
             has_week_dates: has_dates,
             has_annotations,
             cell_violations: Default::default(),
+            total_teacher_count: 1,
+            unassigned_teacher_count: 0,
         }
     }
 
@@ -941,10 +1019,40 @@ mod tests {
         let scroll_x = layout.week_col_w * 2.0;
         let scroll_y = ROW_HEIGHT * 2.0;
 
-        // Top-left corner stays CornerHeader even when scrolled
+        // Top-left corner stays CornerHeader split by column even when scrolled
         assert_eq!(
             layout.hit_test(10.0, 10.0, scroll_x, scroll_y, vw, vh, true),
-            HitTarget::CornerHeader
+            HitTarget::CornerHeader {
+                col: CornerColKind::Subject
+            }
+        );
+        assert_eq!(
+            layout.hit_test(
+                layout.subject_col_w + 10.0,
+                10.0,
+                scroll_x,
+                scroll_y,
+                vw,
+                vh,
+                true
+            ),
+            HitTarget::CornerHeader {
+                col: CornerColKind::Teacher
+            }
+        );
+        assert_eq!(
+            layout.hit_test(
+                layout.subject_col_w + layout.teacher_col_w + 10.0,
+                10.0,
+                scroll_x,
+                scroll_y,
+                vw,
+                vh,
+                true
+            ),
+            HitTarget::CornerHeader {
+                col: CornerColKind::Time
+            }
         );
 
         // Frozen top week header scrolls horizontally only
@@ -1410,6 +1518,139 @@ mod tests {
         assert!(
             layout
                 .period_header_viewport_rect(99, 0.0, 0.0, vw, vh, true)
+                .is_none()
+        );
+    }
+
+    #[test]
+    fn corner_header_viewport_rect_respects_freeze_and_scroll() {
+        let model = dummy_model(&[8], &[6], true, true);
+        let layout = GridLayout::compute(
+            &model,
+            &ColumnWidthHints::default(),
+            ColumnWidthOverrides::default(),
+        );
+        let vw = 900.0;
+        let vh = 500.0;
+
+        // 1. Both axes frozen: scrolling does not move any corner header
+        let subj = layout
+            .corner_header_viewport_rect(CornerColKind::Subject, 200.0, 150.0, vw, vh, true)
+            .expect("subject corner should stay visible when frozen");
+        assert!((subj.x - 0.0).abs() < 1e-6);
+        assert!((subj.y - 0.0).abs() < 1e-6);
+        assert!((subj.width - layout.subject_col_w).abs() < 1e-6);
+        assert!((subj.height - layout.frozen_top_h).abs() < 1e-6);
+
+        let teacher = layout
+            .corner_header_viewport_rect(CornerColKind::Teacher, 200.0, 150.0, vw, vh, true)
+            .expect("teacher corner should stay visible when frozen");
+        assert!((teacher.x - layout.subject_col_w).abs() < 1e-6);
+        assert!((teacher.y - 0.0).abs() < 1e-6);
+        assert!((teacher.width - layout.teacher_col_w).abs() < 1e-6);
+        assert!((teacher.height - layout.frozen_top_h).abs() < 1e-6);
+
+        let time = layout
+            .corner_header_viewport_rect(CornerColKind::Time, 200.0, 150.0, vw, vh, true)
+            .expect("time corner should stay visible when frozen");
+        assert!((time.x - (layout.subject_col_w + layout.teacher_col_w)).abs() < 1e-6);
+        assert!((time.y - 0.0).abs() < 1e-6);
+        assert!((time.width - layout.time_col_w).abs() < 1e-6);
+        assert!((time.height - layout.frozen_top_h).abs() < 1e-6);
+
+        // 2. Neither axis frozen: scrolls both horizontally and vertically
+        let scroll_past_subj = layout.subject_col_w;
+        assert!(
+            layout
+                .corner_header_viewport_rect(
+                    CornerColKind::Subject,
+                    scroll_past_subj,
+                    0.0,
+                    vw,
+                    vh,
+                    false
+                )
+                .is_none()
+        );
+        let teacher_scrolled = layout
+            .corner_header_viewport_rect(
+                CornerColKind::Teacher,
+                scroll_past_subj + 20.0,
+                15.0,
+                vw,
+                vh,
+                false,
+            )
+            .expect("partially scrolled unfrozen teacher corner should clip at (0, 0)");
+        assert!((teacher_scrolled.x - 0.0).abs() < 1e-6);
+        assert!((teacher_scrolled.y - 0.0).abs() < 1e-6);
+        assert!((teacher_scrolled.width - (layout.teacher_col_w - 20.0)).abs() < 1e-6);
+        assert!((teacher_scrolled.height - (layout.frozen_top_h - 15.0)).abs() < 1e-6);
+        assert!(
+            layout
+                .corner_header_viewport_rect(
+                    CornerColKind::Teacher,
+                    0.0,
+                    layout.frozen_top_h,
+                    vw,
+                    vh,
+                    false
+                )
+                .is_none()
+        );
+
+        // 3. freeze_left = true, freeze_top = false (short viewport disables top freeze)
+        let short_vh = layout.frozen_top_h + ROW_HEIGHT;
+        assert!(layout.effective_freeze_left(vw, true));
+        assert!(!layout.effective_freeze_top(short_vh, true));
+        let teacher_left_only = layout
+            .corner_header_viewport_rect(CornerColKind::Teacher, 200.0, 20.0, vw, short_vh, true)
+            .expect("teacher corner should stay fixed horizontally and scroll vertically");
+        assert!((teacher_left_only.x - layout.subject_col_w).abs() < 1e-6);
+        assert!((teacher_left_only.y - 0.0).abs() < 1e-6);
+        assert!((teacher_left_only.width - layout.teacher_col_w).abs() < 1e-6);
+        assert!((teacher_left_only.height - (layout.frozen_top_h - 20.0)).abs() < 1e-6);
+        assert!(
+            layout
+                .corner_header_viewport_rect(
+                    CornerColKind::Teacher,
+                    200.0,
+                    layout.frozen_top_h,
+                    vw,
+                    short_vh,
+                    true,
+                )
+                .is_none()
+        );
+
+        // 4. freeze_left = false, freeze_top = true (narrow viewport disables left freeze)
+        let narrow_vw = layout.frozen_left_w;
+        assert!(!layout.effective_freeze_left(narrow_vw, true));
+        assert!(layout.effective_freeze_top(vh, true));
+        let teacher_top_only = layout
+            .corner_header_viewport_rect(
+                CornerColKind::Teacher,
+                layout.subject_col_w + 15.0,
+                150.0,
+                narrow_vw,
+                vh,
+                true,
+            )
+            .expect("teacher corner should scroll horizontally and stay fixed vertically");
+        assert!((teacher_top_only.x - 0.0).abs() < 1e-6);
+        assert!((teacher_top_only.y - 0.0).abs() < 1e-6);
+        assert!((teacher_top_only.width - (layout.teacher_col_w - 15.0)).abs() < 1e-6);
+        assert!((teacher_top_only.height - layout.frozen_top_h).abs() < 1e-6);
+        assert!(
+            layout
+                .corner_header_viewport_rect(
+                    CornerColKind::Teacher,
+                    layout.subject_col_w + layout.teacher_col_w,
+                    150.0,
+                    narrow_vw,
+                    vh,
+                    true,
+                )
                 .is_none()
         );
     }
