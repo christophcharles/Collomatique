@@ -11,8 +11,8 @@
 //!
 //! Written through `add`, `update`, `duplicate`, `remove` and `remove_all` for
 //! the lists themselves, and through `set_association`,
-//! `duplicate_previous_period` and `clear_associations` for the table beside
-//! them.
+//! `set_association_for_all_periods`, `duplicate_previous_period` and
+//! `clear_associations` for the table beside them.
 //!
 //! Both surfaces reach the colloscope, since the list is what bounds it. A
 //! colle names a *group number*, and the number is an index into the list the
@@ -382,6 +382,49 @@ impl GroupLists {
         )
     }
 
+    /// Gives a subject a group list on every period it runs on, or takes it
+    /// away everywhere
+    ///
+    /// [GroupLists::set_association] run over every active period of `subject`
+    /// in one operation and one undo slot. Periods `subject` excludes are
+    /// skipped rather than refused.
+    ///
+    /// ```python
+    /// doc.group_lists.set_association_for_all_periods(maths, principale)
+    /// doc.group_lists.set_association_for_all_periods(maths, None)
+    /// ```
+    ///
+    /// `None` clears the association on every active period without removing
+    /// the list itself — a list nobody uses is an ordinary document. On every
+    /// updated period, the colles written at that coordinate are measured
+    /// against the new list: out-of-range group numbers are trimmed by the
+    /// cascade, and taking the list away empties those cells. Every repair
+    /// comes back on the `OpResult`.
+    ///
+    /// One refusal lives here, as `GroupListsError`: a subject that runs no
+    /// interrogations needs no group list and takes no association. This holds
+    /// for `None` as well — there is no row to clear where there could be none.
+    #[pyo3(signature = (subject, group_list))]
+    fn set_association_for_all_periods(
+        &self,
+        py: Python<'_>,
+        subject: &Bound<'_, PyAny>,
+        group_list: Option<&Bound<'_, PyAny>>,
+    ) -> PyResult<OpResult> {
+        let subject_id = argument::<Subject>(&self.doc, subject)?;
+        let group_list_id = group_list
+            .map(|group_list| argument::<GroupList>(&self.doc, group_list))
+            .transpose()?;
+
+        self.write(
+            py,
+            UpdateOp::GroupLists(GroupListsUpdateOp::AssignGroupListToSubjectAllPeriods(
+                subject_id,
+                group_list_id,
+            )),
+        )
+    }
+
     /// Copies the previous period's associations into this one
     ///
     /// The whole point of the op is the second period of a year looking like
@@ -488,7 +531,7 @@ impl GroupLists {
 impl GroupLists {
     /// Writes through the document the view came from
     ///
-    /// The seven mutators that report no created id end here — six that
+    /// The eight mutators that report no created id end here — seven that
     /// create nothing, and [GroupLists::add_generated], whose op mints a list
     /// per entry and hands none of their ids back. The two that do —
     /// [GroupLists::add] and [GroupLists::duplicate] — end in

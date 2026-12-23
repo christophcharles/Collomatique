@@ -8998,6 +8998,102 @@ fn group_lists_are_duplicated() {
     std::fs::remove_dir_all(&dir).expect("the temporary directory should be removable");
 }
 
+/// Group lists can be associated to a subject across all active periods in one op
+///
+/// Exercises `doc.group_lists.set_association_for_all_periods(subject, group_list)`:
+/// assigning a list across active periods while skipping an excluded period,
+/// single-step undo/redo with the op's own label, cascade trimming when switching
+/// to a narrower list, clearing with `None`, and rejecting subjects without
+/// interrogations (`GroupListsError`) as well as stale, foreign, or mistyped
+/// arguments.
+#[test]
+fn group_lists_are_assigned_to_subject_across_all_periods() {
+    use collomatique_ops::GroupListsUpdateOp;
+
+    let dir = workspace("group-lists-assign-all-periods");
+    let source = example_copy(&dir, "source.collomatique");
+    let target = dir.join("assigned.collomatique");
+
+    let before = reload(&source);
+    let before_inner = before.get_inner_data();
+    let sample_subject = before_inner
+        .params
+        .subjects
+        .ordered_subject_list
+        .keys()
+        .next()
+        .expect("the example has at least one subject");
+    let sample_group_list = before_inner
+        .params
+        .group_lists
+        .group_list_map
+        .keys()
+        .next()
+        .expect("the example has at least one group list");
+    let assign_all_label = GroupListsUpdateOp::AssignGroupListToSubjectAllPeriods(
+        sample_subject,
+        Some(sample_group_list),
+    )
+    .get_desc();
+    let unassign_all_label =
+        GroupListsUpdateOp::AssignGroupListToSubjectAllPeriods(sample_subject, None).get_desc();
+
+    run(
+        include_str!("scripts/group_lists_assign_all_periods.py"),
+        |globals| {
+            globals.set_item("source", &source)?;
+            globals.set_item("target", &target)?;
+            globals.set_item("assign_all_label", &assign_all_label)?;
+            globals.set_item("unassign_all_label", &unassign_all_label)?;
+            Ok(())
+        },
+    );
+
+    // Verify what the script persisted right after assigning `Liste large`
+    // across all active periods of the chosen subject.
+    let written = reload(&target);
+    let after_inner = written.get_inner_data();
+    let (wide_id, _) = after_inner
+        .params
+        .group_lists
+        .group_list_map
+        .iter()
+        .find(|(_, gl)| gl.params().name == "Liste large")
+        .expect("the persisted document holds the added wide list");
+    let period_ids: Vec<_> = after_inner.params.periods.period_ids().collect();
+    assert!(period_ids.len() >= 3);
+
+    let associated_for_wide: Vec<_> = after_inner
+        .params
+        .group_lists
+        .subjects_associations
+        .iter()
+        .filter(|&(_, &gl_id)| gl_id == wide_id)
+        .map(|((period_id, subject_id), _)| (period_id, subject_id))
+        .collect();
+    assert_eq!(associated_for_wide.len(), 2);
+    let subject_id = associated_for_wide[0].1;
+    assert!(associated_for_wide.iter().all(|(_, s)| *s == subject_id));
+    assert_eq!(
+        associated_for_wide
+            .iter()
+            .map(|(p, _)| *p)
+            .collect::<BTreeSet<_>>(),
+        BTreeSet::from([period_ids[0], period_ids[1]])
+    );
+    assert!(
+        after_inner
+            .params
+            .group_lists
+            .subjects_associations
+            .get(&(period_ids[2], subject_id))
+            .is_none(),
+        "the excluded period must have no association"
+    );
+
+    std::fs::remove_dir_all(&dir).expect("the temporary directory should be removable");
+}
+
 /// The colloscope is written row by row, erased, and refuses what cannot sit
 /// in it
 ///
