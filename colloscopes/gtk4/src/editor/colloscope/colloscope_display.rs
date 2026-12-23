@@ -92,6 +92,8 @@ pub enum DisplayInput {
     PopoverEditPeriodDuration(PeriodId),
     PopoverCutPeriod(PeriodId),
     PopoverMergePeriodWithPrevious(PeriodId),
+    PopoverEditFirstWeek,
+    PopoverDeleteFirstWeek,
     PopoverDeletePeriod(PeriodId),
     PopoverEditTeacher(TeacherId),
     PopoverDeleteTeacher(TeacherId),
@@ -373,6 +375,8 @@ impl Component for Display {
                     period::PopoverOutput::MergeWithPrevious(period_id) => {
                         DisplayInput::PopoverMergePeriodWithPrevious(period_id)
                     }
+                    period::PopoverOutput::EditFirstWeek => DisplayInput::PopoverEditFirstWeek,
+                    period::PopoverOutput::DeleteFirstWeek => DisplayInput::PopoverDeleteFirstWeek,
                     period::PopoverOutput::Delete(period_id) => {
                         DisplayInput::PopoverDeletePeriod(period_id)
                     }
@@ -792,6 +796,18 @@ impl Component for Display {
                     )))
                     .unwrap();
             }
+            DisplayInput::PopoverEditFirstWeek => {
+                sender
+                    .output(DisplayOutput::DirectEdit(DirectEditRequest::EditFirstWeek))
+                    .unwrap();
+            }
+            DisplayInput::PopoverDeleteFirstWeek => {
+                sender
+                    .output(DisplayOutput::UpdateOp(UpdateOp::GeneralPlanning(
+                        GeneralPlanningUpdateOp::DeleteFirstWeek,
+                    )))
+                    .unwrap();
+            }
             DisplayInput::PopoverDeletePeriod(period_id) => {
                 sender
                     .output(DisplayOutput::UpdateOp(UpdateOp::GeneralPlanning(
@@ -1208,10 +1224,17 @@ impl Display {
     ) -> Option<period::PopoverSyncData> {
         let period_idx = self.grid_model.find_period_idx(period_id)?;
         let period = &self.grid_model.periods[period_idx];
+        let first_week_text = self
+            .params
+            .periods
+            .first_week
+            .as_ref()
+            .map(|date| format!("Lundi {}", date.monday().format("%d/%m/%Y")));
         Some(period::PopoverSyncData {
             title: format!("Période {}", period.period_index + 1),
             date_range: period.date_range.clone(),
             duration_summary: format_period_duration(period.week_count, period.active_week_count),
+            first_week_text,
             can_cut: period.week_count >= 2,
             can_merge: period.period_index > 0,
         })
@@ -1521,6 +1544,7 @@ impl Display {
                 title: sync_data.title,
                 date_range: sync_data.date_range,
                 duration_summary: sync_data.duration_summary,
+                first_week_text: sync_data.first_week_text,
                 can_cut: sync_data.can_cut,
                 can_merge: sync_data.can_merge,
                 pointing_to,

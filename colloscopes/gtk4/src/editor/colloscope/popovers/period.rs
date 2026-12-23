@@ -14,6 +14,7 @@ pub struct PopoverOpenData {
     pub title: String,
     pub date_range: Option<String>,
     pub duration_summary: String,
+    pub first_week_text: Option<String>,
     pub can_cut: bool,
     pub can_merge: bool,
     pub pointing_to: gtk::gdk::Rectangle,
@@ -24,6 +25,7 @@ pub struct PopoverSyncData {
     pub title: String,
     pub date_range: Option<String>,
     pub duration_summary: String,
+    pub first_week_text: Option<String>,
     pub can_cut: bool,
     pub can_merge: bool,
 }
@@ -37,6 +39,8 @@ pub enum PopoverInput {
     EditDurationClicked,
     CutClicked,
     MergeWithPreviousClicked,
+    EditFirstWeekClicked,
+    DeleteFirstWeekClicked,
     DeleteClicked,
 }
 
@@ -45,6 +49,8 @@ pub enum PopoverOutput {
     EditDuration(PeriodId),
     Cut(PeriodId),
     MergeWithPrevious(PeriodId),
+    EditFirstWeek,
+    DeleteFirstWeek,
     Delete(PeriodId),
     Closed,
 }
@@ -54,6 +60,7 @@ pub struct Popover {
     title: String,
     date_range: Option<String>,
     duration_summary: String,
+    first_week_text: Option<String>,
     can_cut: bool,
     can_merge: bool,
 
@@ -92,7 +99,7 @@ impl Component for Popover {
         root_popover = gtk::Popover {
             set_autohide: false,
             set_has_arrow: true,
-            set_width_request: 260,
+            set_width_request: 270,
 
             gtk::Box {
                 set_orientation: gtk::Orientation::Vertical,
@@ -205,6 +212,95 @@ impl Component for Popover {
                     },
                 },
 
+                // Global planning start date card
+                gtk::Box {
+                    add_css_class: "card",
+
+                    gtk::Box {
+                        set_orientation: gtk::Orientation::Horizontal,
+                        set_spacing: 8,
+                        set_hexpand: true,
+                        set_margin_top: 8,
+                        set_margin_bottom: 8,
+                        set_margin_start: 10,
+                        set_margin_end: 8,
+
+                        gtk::Box {
+                            set_orientation: gtk::Orientation::Vertical,
+                            set_spacing: 2,
+                            set_hexpand: true,
+                            set_valign: gtk::Align::Center,
+
+                            gtk::Box {
+                                set_orientation: gtk::Orientation::Horizontal,
+                                set_spacing: 6,
+
+                                gtk::Image {
+                                    set_icon_name: Some("x-office-calendar-symbolic"),
+                                    set_pixel_size: 16,
+                                    add_css_class: "dimmed",
+                                    set_valign: gtk::Align::Center,
+                                },
+
+                                gtk::Label {
+                                    add_css_class: "caption-heading",
+                                    set_use_markup: false,
+                                    set_hexpand: true,
+                                    set_halign: gtk::Align::Start,
+                                    set_valign: gtk::Align::Center,
+                                    set_xalign: 0.0,
+                                    set_ellipsize: pango::EllipsizeMode::End,
+                                    set_label: "Début du planning",
+                                },
+                            },
+
+                            gtk::Label {
+                                add_css_class: "dimmed",
+                                add_css_class: "caption",
+                                set_use_markup: false,
+                                set_halign: gtk::Align::Start,
+                                set_xalign: 0.0,
+                                set_ellipsize: pango::EllipsizeMode::End,
+                                #[watch]
+                                set_label: model.first_week_text.as_deref().unwrap_or("Non défini"),
+                                #[watch]
+                                set_tooltip_text: Some(
+                                    model.first_week_text.as_deref().unwrap_or("Non défini"),
+                                ),
+                            },
+                        },
+
+                        gtk::Box {
+                            set_orientation: gtk::Orientation::Horizontal,
+                            set_spacing: 2,
+                            set_valign: gtk::Align::Center,
+
+                            gtk::Button {
+                                set_icon_name: "document-edit-symbolic",
+                                add_css_class: "flat",
+                                add_css_class: "circular",
+                                set_tooltip_text: Some("Modifier la première semaine du planning"),
+                                connect_clicked => PopoverInput::EditFirstWeekClicked,
+                            },
+
+                            gtk::Button {
+                                set_icon_name: "edit-delete-symbolic",
+                                add_css_class: "flat",
+                                add_css_class: "circular",
+                                #[watch]
+                                set_sensitive: model.first_week_text.is_some(),
+                                #[watch]
+                                set_tooltip_text: Some(if model.first_week_text.is_some() {
+                                    "Effacer la date de début du planning"
+                                } else {
+                                    "Aucune date de début n'est définie"
+                                }),
+                                connect_clicked => PopoverInput::DeleteFirstWeekClicked,
+                            },
+                        },
+                    },
+                },
+
                 gtk::Separator {
                     set_orientation: gtk::Orientation::Horizontal,
                 },
@@ -274,6 +370,7 @@ impl Component for Popover {
             title: String::new(),
             date_range: None,
             duration_summary: String::new(),
+            first_week_text: None,
             can_cut: false,
             can_merge: false,
             pending_popup: None,
@@ -296,6 +393,7 @@ impl Component for Popover {
                 self.title = data.title;
                 self.date_range = data.date_range;
                 self.duration_summary = data.duration_summary;
+                self.first_week_text = data.first_week_text;
                 self.can_cut = data.can_cut;
                 self.can_merge = data.can_merge;
                 self.pending_popup = Some(data.pointing_to);
@@ -307,6 +405,7 @@ impl Component for Popover {
                 self.title = data.title;
                 self.date_range = data.date_range;
                 self.duration_summary = data.duration_summary;
+                self.first_week_text = data.first_week_text;
                 self.can_cut = data.can_cut;
                 self.can_merge = data.can_merge;
             }
@@ -334,6 +433,15 @@ impl Component for Popover {
                     return;
                 }
                 self.trigger_action(root, &sender, PopoverOutput::MergeWithPrevious);
+            }
+            PopoverInput::EditFirstWeekClicked => {
+                self.trigger_action(root, &sender, |_| PopoverOutput::EditFirstWeek);
+            }
+            PopoverInput::DeleteFirstWeekClicked => {
+                if self.open_period.is_none() || self.first_week_text.is_none() {
+                    return;
+                }
+                sender.output(PopoverOutput::DeleteFirstWeek).unwrap();
             }
             PopoverInput::DeleteClicked => {
                 self.trigger_action(root, &sender, PopoverOutput::Delete);

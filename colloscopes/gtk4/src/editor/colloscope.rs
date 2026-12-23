@@ -480,6 +480,16 @@ impl Colloscope {
         }
     }
 
+    fn first_week_menu_tooltip(&self) -> String {
+        match &self.params.periods.first_week {
+            Some(date) => format!(
+                "Début actuel : lundi {} · Cliquer pour modifier ou effacer",
+                date.monday().format("%d/%m/%Y")
+            ),
+            None => "Définir la date de début de la première semaine du planning".into(),
+        }
+    }
+
     fn erase_colloscope_tooltip(&self) -> &'static str {
         if self.colloscope.are_interrogations_empty() {
             "Le colloscope est déjà vide"
@@ -679,7 +689,7 @@ impl Component for Colloscope {
                             set_margin_bottom: 6,
                             set_margin_start: 6,
                             set_margin_end: 6,
-                            set_width_request: 230,
+                            set_width_request: 260,
 
                             gtk::Box {
                                 set_orientation: gtk::Orientation::Horizontal,
@@ -707,6 +717,30 @@ impl Component for Colloscope {
                                     connect_state_set[sender] => move |_switch, state| {
                                         sender.input(ColloscopeInput::ToggleFreezeHeaders(state));
                                         gtk::glib::Propagation::Proceed
+                                    },
+                                },
+                            },
+
+                            #[name(first_week_btn)]
+                            gtk::Button {
+                                add_css_class: "flat",
+                                set_hexpand: true,
+                                #[watch]
+                                set_tooltip_text: Some(&model.first_week_menu_tooltip()),
+
+                                gtk::Box {
+                                    set_orientation: gtk::Orientation::Horizontal,
+                                    set_spacing: 8,
+
+                                    gtk::Image {
+                                        set_icon_name: Some("x-office-calendar-symbolic"),
+                                    },
+
+                                    gtk::Label {
+                                        set_use_markup: false,
+                                        set_halign: gtk::Align::Start,
+                                        set_xalign: 0.0,
+                                        set_label: "Première semaine du planning…",
                                     },
                                 },
                             },
@@ -1043,6 +1077,18 @@ impl Component for Colloscope {
                     btn.popdown();
                 }
                 input_sender.emit(ColloscopeInput::DirectEdit(DirectEditRequest::AddTeacher));
+            });
+        }
+        {
+            let input_sender = sender.input_sender().clone();
+            let menu_weak = widgets.options_menu_button.downgrade();
+            widgets.first_week_btn.connect_clicked(move |_| {
+                if let Some(btn) = menu_weak.upgrade() {
+                    btn.popdown();
+                }
+                input_sender.emit(ColloscopeInput::DirectEdit(
+                    DirectEditRequest::EditFirstWeek,
+                ));
             });
         }
         {

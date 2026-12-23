@@ -1,11 +1,12 @@
 //! Shared entity-editing dialogs hosted once at the editor level.
 //!
 //! Nothing here is visible. The component owns no widget of its own — its root
-//! is an unattached, invisible box — and hosts the five entity-editing dialog
-//! controllers (`period_duration`, `period_cut`, `subject_params`,
-//! `teachers::dialog`, `slot_params`) so that any panel (such as the colloscope
-//! direct-editing UI) can request an entity edit without duplicating dialog
-//! controllers or knowing how the dialogs map back to [`UpdateOp`]s.
+//! is an unattached, invisible box — and hosts the six entity-editing dialog
+//! controllers (`select_start_date`, `period_duration`, `period_cut`,
+//! `subject_params`, `teachers::dialog`, `slot_params`) so that any panel
+//! (such as the colloscope direct-editing UI) can request an entity edit
+//! without duplicating dialog controllers or knowing how the dialogs map back
+//! to [`UpdateOp`]s.
 
 use std::collections::BTreeMap;
 
@@ -26,7 +27,7 @@ use collomatique_state_colloscopes::teachers::Teacher;
 use collomatique_state_colloscopes::{PeriodId, SlotId, SubjectId, TeacherId, WeekPatternId};
 
 use crate::editor::PanelNumbers;
-use crate::editor::general_planning::{period_cut, period_duration};
+use crate::editor::general_planning::{period_cut, period_duration, select_start_date};
 use crate::editor::slots::slot_params;
 use crate::editor::subjects::subject_params;
 use crate::editor::teachers::dialog as teacher_dialog;
@@ -34,6 +35,7 @@ use crate::editor::week_patterns::WeekPatternContext;
 
 #[derive(Debug, Clone)]
 pub enum DirectEditRequest {
+    EditFirstWeek,
     AddPeriod,
     EditPeriodDuration(PeriodId),
     CutPeriod(PeriodId),
@@ -49,6 +51,7 @@ pub enum DirectEditRequest {
 pub enum EntityDialogsInput {
     Update(Parameters, WeekPatternContext),
     Open(DirectEditRequest, PanelNumbers),
+    FirstWeekAccepted(Option<collomatique_time::WeekStart>),
     PeriodDurationAccepted(usize),
     PeriodCutAccepted(usize),
     SubjectParamsAccepted(SubjectParameters, Option<WeekPatternId>),
@@ -66,6 +69,7 @@ pub enum EntityDialogsOutput {
 
 #[derive(Debug)]
 enum ActiveEditKind {
+    EditFirstWeek,
     AddPeriod,
     EditPeriodDuration(PeriodId),
     CutPeriod(PeriodId),
@@ -88,6 +92,7 @@ pub struct EntityDialogs {
     week_pattern_ctx: WeekPatternContext,
     active_edit: Option<ActiveEdit>,
 
+    select_start_date_dialog: Controller<select_start_date::Dialog>,
     period_duration_dialog: Controller<period_duration::Dialog>,
     period_cut_dialog: Controller<period_cut::Dialog>,
     subject_params_dialog: Controller<subject_params::Dialog>,
@@ -131,6 +136,16 @@ impl SimpleComponent for EntityDialogs {
         root: Self::Root,
         sender: ComponentSender<Self>,
     ) -> ComponentParts<Self> {
+        let select_start_date_dialog = select_start_date::Dialog::builder()
+            .transient_for(&parent)
+            .launch(())
+            .forward(sender.input_sender(), |msg| match msg {
+                select_start_date::DialogOutput::Accepted(date) => {
+                    EntityDialogsInput::FirstWeekAccepted(date)
+                }
+                select_start_date::DialogOutput::PresentParent => EntityDialogsInput::PresentParent,
+            });
+
         let period_duration_dialog = period_duration::Dialog::builder()
             .transient_for(&parent)
             .launch(())
@@ -191,6 +206,7 @@ impl SimpleComponent for EntityDialogs {
             params: Parameters::default(),
             week_pattern_ctx: WeekPatternContext::default(),
             active_edit: None,
+            select_start_date_dialog,
             period_duration_dialog,
             period_cut_dialog,
             subject_params_dialog,
@@ -223,6 +239,18 @@ impl SimpleComponent for EntityDialogs {
                     .unwrap();
             }
             EntityDialogsInput::Open(request, panel) => match request {
+                DirectEditRequest::EditFirstWeek => {
+                    self.active_edit = Some(ActiveEdit {
+                        kind: ActiveEditKind::EditFirstWeek,
+                        panel,
+                    });
+                    self.select_start_date_dialog
+                        .sender()
+                        .send(select_start_date::DialogInput::Show(
+                            self.params.periods.first_week.clone(),
+                        ))
+                        .unwrap();
+                }
                 DirectEditRequest::AddPeriod => {
                     self.active_edit = Some(ActiveEdit {
                         kind: ActiveEditKind::AddPeriod,
@@ -417,6 +445,28 @@ impl SimpleComponent for EntityDialogs {
                         .unwrap();
                 }
             },
+            EntityDialogsInput::FirstWeekAccepted(date) => {
+                let Some(ActiveEdit {
+                    kind: ActiveEditKind::EditFirstWeek,
+                    panel,
+                }) = self.active_edit.take()
+                else {
+                    return;
+                };
+                if self.params.periods.first_week == date {
+                    return;
+                }
+                let op = match date {
+                    Some(date) => GeneralPlanningUpdateOp::UpdateFirstWeek(date),
+                    None => GeneralPlanningUpdateOp::DeleteFirstWeek,
+                };
+                sender
+                    .output(EntityDialogsOutput::UpdateOp(
+                        UpdateOp::GeneralPlanning(op),
+                        panel,
+                    ))
+                    .unwrap();
+            }
             EntityDialogsInput::PeriodDurationAccepted(week_count) => {
                 let Some(ActiveEdit { kind, panel }) = self.active_edit.take() else {
                     return;

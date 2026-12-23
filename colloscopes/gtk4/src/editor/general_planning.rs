@@ -10,7 +10,7 @@ mod annotation_dialog;
 pub(crate) mod period_cut;
 pub(crate) mod period_duration;
 mod periods_display;
-mod select_start_date;
+pub(crate) mod select_start_date;
 
 #[derive(Debug)]
 pub enum GeneralPlanningInput {
@@ -21,7 +21,7 @@ pub enum GeneralPlanningInput {
 
     DeleteFirstWeekClicked,
     EditFirstWeekClicked,
-    FirstWeekChanged(collomatique_time::WeekStart),
+    FirstWeekChanged(Option<collomatique_time::WeekStart>),
 
     AddPeriodClicked,
     WeekCountSelected(usize),
@@ -437,19 +437,19 @@ impl Component for GeneralPlanning {
                 self.select_start_date_dialog
                     .sender()
                     .send(select_start_date::DialogInput::Show(
-                        match &self.periods.first_week {
-                            Some(date) => date.clone(),
-                            None => collomatique_time::WeekStart::from_today(),
-                        },
+                        self.periods.first_week.clone(),
                     ))
                     .unwrap();
             }
             GeneralPlanningInput::FirstWeekChanged(date) => {
-                sender
-                    .output(GeneralPlanningOutput::UpdateOp(
-                        GeneralPlanningUpdateOp::UpdateFirstWeek(date),
-                    ))
-                    .unwrap();
+                if self.periods.first_week == date {
+                    return;
+                }
+                let op = match date {
+                    Some(date) => GeneralPlanningUpdateOp::UpdateFirstWeek(date),
+                    None => GeneralPlanningUpdateOp::DeleteFirstWeek,
+                };
+                sender.output(GeneralPlanningOutput::UpdateOp(op)).unwrap();
             }
             GeneralPlanningInput::AddPeriodClicked => {
                 self.week_selection_reason = WeekCountSelectionReason::New;
