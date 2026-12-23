@@ -40,7 +40,6 @@ pub enum PopoverInput {
     CutClicked,
     MergeWithPreviousClicked,
     EditFirstWeekClicked,
-    DeleteFirstWeekClicked,
     DeleteClicked,
 }
 
@@ -50,7 +49,6 @@ pub enum PopoverOutput {
     Cut(PeriodId),
     MergeWithPrevious(PeriodId),
     EditFirstWeek,
-    DeleteFirstWeek,
     Delete(PeriodId),
     Closed,
 }
@@ -270,33 +268,13 @@ impl Component for Popover {
                             },
                         },
 
-                        gtk::Box {
-                            set_orientation: gtk::Orientation::Horizontal,
-                            set_spacing: 2,
+                        gtk::Button {
+                            set_icon_name: "document-edit-symbolic",
+                            add_css_class: "flat",
+                            add_css_class: "circular",
                             set_valign: gtk::Align::Center,
-
-                            gtk::Button {
-                                set_icon_name: "document-edit-symbolic",
-                                add_css_class: "flat",
-                                add_css_class: "circular",
-                                set_tooltip_text: Some("Modifier la première semaine du planning"),
-                                connect_clicked => PopoverInput::EditFirstWeekClicked,
-                            },
-
-                            gtk::Button {
-                                set_icon_name: "edit-delete-symbolic",
-                                add_css_class: "flat",
-                                add_css_class: "circular",
-                                #[watch]
-                                set_sensitive: model.first_week_text.is_some(),
-                                #[watch]
-                                set_tooltip_text: Some(if model.first_week_text.is_some() {
-                                    "Effacer la date de début du planning"
-                                } else {
-                                    "Aucune date de début n'est définie"
-                                }),
-                                connect_clicked => PopoverInput::DeleteFirstWeekClicked,
-                            },
+                            set_tooltip_text: Some("Modifier la première semaine du planning"),
+                            connect_clicked => PopoverInput::EditFirstWeekClicked,
                         },
                     },
                 },
@@ -436,12 +414,6 @@ impl Component for Popover {
             }
             PopoverInput::EditFirstWeekClicked => {
                 self.trigger_action(root, &sender, |_| PopoverOutput::EditFirstWeek);
-            }
-            PopoverInput::DeleteFirstWeekClicked => {
-                if self.open_period.is_none() || self.first_week_text.is_none() {
-                    return;
-                }
-                sender.output(PopoverOutput::DeleteFirstWeek).unwrap();
             }
             PopoverInput::DeleteClicked => {
                 self.trigger_action(root, &sender, PopoverOutput::Delete);

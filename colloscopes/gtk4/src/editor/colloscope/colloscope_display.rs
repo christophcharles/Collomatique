@@ -93,7 +93,6 @@ pub enum DisplayInput {
     PopoverCutPeriod(PeriodId),
     PopoverMergePeriodWithPrevious(PeriodId),
     PopoverEditFirstWeek,
-    PopoverDeleteFirstWeek,
     PopoverDeletePeriod(PeriodId),
     PopoverEditTeacher(TeacherId),
     PopoverDeleteTeacher(TeacherId),
@@ -376,7 +375,6 @@ impl Component for Display {
                         DisplayInput::PopoverMergePeriodWithPrevious(period_id)
                     }
                     period::PopoverOutput::EditFirstWeek => DisplayInput::PopoverEditFirstWeek,
-                    period::PopoverOutput::DeleteFirstWeek => DisplayInput::PopoverDeleteFirstWeek,
                     period::PopoverOutput::Delete(period_id) => {
                         DisplayInput::PopoverDeletePeriod(period_id)
                     }
@@ -799,13 +797,6 @@ impl Component for Display {
             DisplayInput::PopoverEditFirstWeek => {
                 sender
                     .output(DisplayOutput::DirectEdit(DirectEditRequest::EditFirstWeek))
-                    .unwrap();
-            }
-            DisplayInput::PopoverDeleteFirstWeek => {
-                sender
-                    .output(DisplayOutput::UpdateOp(UpdateOp::GeneralPlanning(
-                        GeneralPlanningUpdateOp::DeleteFirstWeek,
-                    )))
                     .unwrap();
             }
             DisplayInput::PopoverDeletePeriod(period_id) => {

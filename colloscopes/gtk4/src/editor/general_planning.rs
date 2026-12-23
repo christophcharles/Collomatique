@@ -19,7 +19,6 @@ pub enum GeneralPlanningInput {
         collomatique_state_colloscopes::weeks::Weeks,
     ),
 
-    DeleteFirstWeekClicked,
     EditFirstWeekClicked,
     FirstWeekChanged(Option<collomatique_time::WeekStart>),
 
@@ -215,17 +214,6 @@ impl Component for GeneralPlanning {
                                     set_valign: gtk::Align::Center,
                                     set_tooltip_text: Some("Modifier la date de début"),
                                     connect_clicked => GeneralPlanningInput::EditFirstWeekClicked,
-                                },
-
-                                gtk::Button {
-                                    #[watch]
-                                    set_sensitive: model.periods.first_week.is_some(),
-                                    set_icon_name: "edit-delete-symbolic",
-                                    add_css_class: "flat",
-                                    add_css_class: "circular",
-                                    set_valign: gtk::Align::Center,
-                                    set_tooltip_text: Some("Effacer la date de début"),
-                                    connect_clicked => GeneralPlanningInput::DeleteFirstWeekClicked,
                                 },
                             },
                         },
@@ -425,13 +413,6 @@ impl Component for GeneralPlanning {
                     new_data.into_iter(),
                     periods_display::EntryInput::UpdateData,
                 );
-            }
-            GeneralPlanningInput::DeleteFirstWeekClicked => {
-                sender
-                    .output(GeneralPlanningOutput::UpdateOp(
-                        GeneralPlanningUpdateOp::DeleteFirstWeek,
-                    ))
-                    .unwrap();
             }
             GeneralPlanningInput::EditFirstWeekClicked => {
                 self.select_start_date_dialog
