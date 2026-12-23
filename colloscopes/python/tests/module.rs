@@ -3700,7 +3700,7 @@ fn slots_are_added_rewritten_moved_and_removed() {
         .find(|(_index, week)| params.is_interrogation_possible(cell_slot, *week))
         .expect("the slot is active on at least one week");
 
-    // The french labels the five operations carry, so that the script's undo
+    // The french labels the six operations carry, so that the script's undo
     // assertions pin the operations' own names and not merely some strings. Only
     // the variant is read, so the payloads below are the nearest ones to hand.
     let label = |op: SlotsUpdateOp| op.get_desc();
@@ -3714,6 +3714,7 @@ fn slots_are_added_rewritten_moved_and_removed() {
     let remove_label = label(SlotsUpdateOp::DeleteSlot(cell_slot));
     let move_up_label = label(SlotsUpdateOp::MoveSlotUp(cell_slot));
     let move_down_label = label(SlotsUpdateOp::MoveSlotDown(cell_slot));
+    let move_to_label = label(SlotsUpdateOp::ChangeSlotPosition(cell_slot, 0));
 
     run_stages(
         &[
@@ -3729,6 +3730,7 @@ fn slots_are_added_rewritten_moved_and_removed() {
             globals.set_item("remove_label", &remove_label)?;
             globals.set_item("move_up_label", &move_up_label)?;
             globals.set_item("move_down_label", &move_down_label)?;
+            globals.set_item("move_to_label", &move_to_label)?;
             Ok(())
         },
         |py, globals| {

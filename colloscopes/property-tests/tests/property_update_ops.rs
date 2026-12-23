@@ -692,9 +692,28 @@ fn gen_slots(
 
     if invalid {
         let ghost = unsafe { SlotId::new(dangling(rng)) };
-        return match rng.random_range(0..3) {
+        return match rng.random_range(0..5) {
             0 => SlotsUpdateOp::DeleteSlot(ghost),
             1 => SlotsUpdateOp::MoveSlotDown(ghost),
+            2 => SlotsUpdateOp::ChangeSlotPosition(ghost, 0),
+            3 => {
+                if pools.slot_ids.is_empty() {
+                    SlotsUpdateOp::ChangeSlotPosition(ghost, rng.random_range(0..3))
+                } else {
+                    let target = pick(rng, &pools.slot_ids);
+                    let (subject_id, _pos) = inner
+                        .params
+                        .slots
+                        .find_slot_subject_and_position(target)
+                        .expect("the slot id comes from the live pool");
+                    let count = inner
+                        .params
+                        .slots
+                        .slot_count_for_subject(subject_id)
+                        .expect("the subject id comes from a live slot");
+                    SlotsUpdateOp::ChangeSlotPosition(target, count + rng.random_range(0..3))
+                }
+            }
             // A slot on a live subject, but taught by nobody.
             _ => {
                 let subject_id = some_interrogation_subject(rng, pools);
@@ -726,7 +745,7 @@ fn gen_slots(
         return SlotsUpdateOp::DeleteSlot(unsafe { SlotId::new(dangling(rng)) });
     }
 
-    match weighted(rng, &[add_w, update_w, delete_w, move_w, move_w]) {
+    match weighted(rng, &[add_w, update_w, delete_w, move_w, move_w, move_w]) {
         0 => {
             let subject_id = pick(rng, &addable);
             let teacher_id = pick(rng, &teachers_for_subject(inner, subject_id));
@@ -757,7 +776,21 @@ fn gen_slots(
         }
         2 => SlotsUpdateOp::DeleteSlot(pick(rng, &pools.slot_ids)),
         3 => SlotsUpdateOp::MoveSlotUp(pick(rng, &pools.slot_ids)),
-        _ => SlotsUpdateOp::MoveSlotDown(pick(rng, &pools.slot_ids)),
+        4 => SlotsUpdateOp::MoveSlotDown(pick(rng, &pools.slot_ids)),
+        _ => {
+            let slot_id = pick(rng, &pools.slot_ids);
+            let (subject_id, _pos) = inner
+                .params
+                .slots
+                .find_slot_subject_and_position(slot_id)
+                .expect("the slot id comes from the live pool");
+            let count = inner
+                .params
+                .slots
+                .slot_count_for_subject(subject_id)
+                .expect("the subject id comes from a live slot");
+            SlotsUpdateOp::ChangeSlotPosition(slot_id, rng.random_range(0..count))
+        }
     }
 }
 
