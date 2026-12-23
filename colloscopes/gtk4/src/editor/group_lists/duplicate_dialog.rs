@@ -2,10 +2,9 @@
 
 use std::num::NonZeroU32;
 
-use adw::prelude::{
-    ActionRowExt, EditableExt, EntryRowExt, PreferencesGroupExt, PreferencesRowExt,
-};
-use gtk::prelude::{BoxExt, ButtonExt, GtkWindowExt, ListBoxRowExt, OrientableExt, WidgetExt};
+use adw::prelude::{EditableExt, EntryRowExt, PreferencesRowExt};
+use gtk::prelude::{BoxExt, ButtonExt, GridExt, GtkWindowExt, OrientableExt, WidgetExt};
+use relm4::gtk::pango;
 use relm4::{ComponentParts, ComponentSender, SimpleComponent, adw, gtk};
 
 use collomatique_state_colloscopes::colloscope_params::Parameters;
@@ -238,36 +237,93 @@ impl SimpleComponent for Dialog {
                         },
                     },
 
-                    adw::PreferencesGroup {
+                    gtk::Box {
+                        set_orientation: gtk::Orientation::Vertical,
                         set_hexpand: true,
-                        set_title: "Paramètres copiés",
-                        set_description: Some("Les associations aux matières ne sont pas copiées."),
+                        set_margin_start: 4,
+                        set_margin_end: 4,
+                        set_spacing: 10,
 
-                        adw::ActionRow {
-                            add_css_class: "property",
-                            set_use_markup: false,
-                            set_activatable: false,
-                            set_title: "Liste source",
-                            #[watch]
-                            set_subtitle: model.source_name(),
+                        gtk::Label {
+                            add_css_class: "caption-heading",
+                            add_css_class: "dimmed",
+                            set_halign: gtk::Align::Start,
+                            set_xalign: 0.0,
+                            set_label: "Paramètres copiés",
                         },
 
-                        adw::ActionRow {
-                            add_css_class: "property",
-                            set_use_markup: false,
-                            set_activatable: false,
-                            set_title: "Structure",
-                            #[watch]
-                            set_subtitle: &model.structure_summary(),
+                        gtk::Grid {
+                            set_hexpand: true,
+                            set_column_spacing: 18,
+                            set_row_spacing: 6,
+
+                            attach[0, 0, 1, 1] = &gtk::Label {
+                                add_css_class: "dimmed",
+                                set_halign: gtk::Align::Start,
+                                set_valign: gtk::Align::Start,
+                                set_xalign: 0.0,
+                                set_label: "Liste source",
+                            },
+                            attach[1, 0, 1, 1] = &gtk::Label {
+                                set_use_markup: false,
+                                set_halign: gtk::Align::Start,
+                                set_valign: gtk::Align::Start,
+                                set_xalign: 0.0,
+                                set_hexpand: true,
+                                set_wrap: true,
+                                set_wrap_mode: pango::WrapMode::WordChar,
+                                #[watch]
+                                set_label: model.source_name(),
+                            },
+
+                            attach[0, 1, 1, 1] = &gtk::Label {
+                                add_css_class: "dimmed",
+                                set_halign: gtk::Align::Start,
+                                set_valign: gtk::Align::Start,
+                                set_xalign: 0.0,
+                                set_label: "Structure",
+                            },
+                            attach[1, 1, 1, 1] = &gtk::Label {
+                                set_use_markup: false,
+                                set_halign: gtk::Align::Start,
+                                set_valign: gtk::Align::Start,
+                                set_xalign: 0.0,
+                                set_hexpand: true,
+                                set_wrap: true,
+                                set_wrap_mode: pango::WrapMode::WordChar,
+                                #[watch]
+                                set_label: &model.structure_summary(),
+                            },
+
+                            attach[0, 2, 1, 1] = &gtk::Label {
+                                add_css_class: "dimmed",
+                                set_halign: gtk::Align::Start,
+                                set_valign: gtk::Align::Start,
+                                set_xalign: 0.0,
+                                set_label: "Affectations",
+                            },
+                            attach[1, 2, 1, 1] = &gtk::Label {
+                                set_use_markup: false,
+                                set_halign: gtk::Align::Start,
+                                set_valign: gtk::Align::Start,
+                                set_xalign: 0.0,
+                                set_hexpand: true,
+                                set_wrap: true,
+                                set_wrap_mode: pango::WrapMode::WordChar,
+                                #[watch]
+                                set_label: &model.placements_summary(),
+                            },
                         },
 
-                        adw::ActionRow {
-                            add_css_class: "property",
-                            set_use_markup: false,
-                            set_activatable: false,
-                            set_title: "Affectations",
-                            #[watch]
-                            set_subtitle: &model.placements_summary(),
+                        gtk::Label {
+                            add_css_class: "dimmed",
+                            add_css_class: "caption",
+                            set_halign: gtk::Align::Start,
+                            set_xalign: 0.0,
+                            set_wrap: true,
+                            set_wrap_mode: pango::WrapMode::WordChar,
+                            set_margin_top: 2,
+                            set_label: "Les associations aux matières ne sont pas copiées.",
                         },
                     },
                 },
