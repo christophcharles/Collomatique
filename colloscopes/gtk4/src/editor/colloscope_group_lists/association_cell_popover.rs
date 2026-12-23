@@ -13,21 +13,15 @@ use collomatique_state_colloscopes::{GroupListId, PeriodId, SubjectId};
 
 use super::associations_model::AssociationGroupListOption;
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum AssociationChoiceTarget {
-    Cell(SubjectId, PeriodId),
-    SubjectAllPeriods(SubjectId),
-}
-
 #[derive(Debug, Clone)]
 pub struct PopoverOpenData {
-    pub target: AssociationChoiceTarget,
+    pub subject_id: SubjectId,
+    pub period_id: PeriodId,
     pub title: String,
     pub subtitle: String,
+    pub students_per_group: String,
     pub group_lists: Vec<AssociationGroupListOption>,
-    /// `Some(Some(id))` checks that list; `Some(None)` checks "Aucune liste";
-    /// `None` leaves every choice unchecked (mixed across periods).
-    pub selected: Option<Option<GroupListId>>,
+    pub selected: Option<GroupListId>,
     pub pointing_to: gtk::gdk::Rectangle,
 }
 
@@ -35,8 +29,9 @@ pub struct PopoverOpenData {
 pub struct PopoverSyncData {
     pub title: String,
     pub subtitle: String,
+    pub students_per_group: String,
     pub group_lists: Vec<AssociationGroupListOption>,
-    pub selected: Option<Option<GroupListId>>,
+    pub selected: Option<GroupListId>,
 }
 
 #[derive(Debug)]
@@ -50,16 +45,17 @@ pub enum PopoverInput {
 
 #[derive(Debug)]
 pub enum PopoverOutput {
-    Select(AssociationChoiceTarget, Option<GroupListId>),
+    Select(SubjectId, PeriodId, Option<GroupListId>),
     Closed,
 }
 
 pub struct Popover {
-    open_target: Option<AssociationChoiceTarget>,
+    open_cell: Option<(SubjectId, PeriodId)>,
     title: String,
     subtitle: String,
+    students_per_group: String,
     group_lists: Vec<AssociationGroupListOption>,
-    selected: Option<Option<GroupListId>>,
+    selected: Option<GroupListId>,
     list_entries: FactoryVecDeque<GroupListChoiceEntry>,
 
     pending_popup: Option<gtk::gdk::Rectangle>,
@@ -90,7 +86,7 @@ impl Component for Popover {
                 set_margin_start: 10,
                 set_margin_end: 10,
 
-                // Header (subject name + period or all-periods subtitle)
+                // Header (subject name + period subtitle + students per group)
                 gtk::Box {
                     set_orientation: gtk::Orientation::Vertical,
                     set_spacing: 2,
@@ -122,6 +118,18 @@ impl Component for Popover {
                         set_label: &model.subtitle,
                         #[watch]
                         set_tooltip_text: Some(&model.subtitle),
+                    },
+
+                    gtk::Label {
+                        add_css_class: "dimmed",
+                        add_css_class: "caption",
+                        set_use_markup: false,
+                        set_halign: gtk::Align::Start,
+                        set_xalign: 0.0,
+                        set_ellipsize: pango::EllipsizeMode::End,
+                        set_max_width_chars: 36,
+                        #[watch]
+                        set_label: &model.students_per_group,
                     },
                 },
 
@@ -184,7 +192,7 @@ impl Component for Popover {
                             set_icon_name: Some("object-select-symbolic"),
                             set_valign: gtk::Align::Center,
                             #[watch]
-                            set_opacity: if model.selected == Some(None) { 1.0 } else { 0.0 },
+                            set_opacity: if model.selected.is_none() { 1.0 } else { 0.0 },
                         },
                     },
                 },
@@ -234,9 +242,10 @@ impl Component for Popover {
         root.add_controller(key_ctrl);
 
         let model = Popover {
-            open_target: None,
+            open_cell: None,
             title: String::new(),
             subtitle: String::new(),
+            students_per_group: String::new(),
             group_lists: Vec::new(),
             selected: None,
             list_entries,
@@ -259,9 +268,10 @@ impl Component for Popover {
 
         match msg {
             PopoverInput::Open(data) => {
-                self.open_target = Some(data.target);
+                self.open_cell = Some((data.subject_id, data.period_id));
                 self.title = data.title;
                 self.subtitle = data.subtitle;
+                self.students_per_group = data.students_per_group;
                 self.group_lists = data.group_lists;
                 self.selected = data.selected;
                 self.rebuild_factory();
@@ -269,33 +279,34 @@ impl Component for Popover {
                 self.reset_scroll = true;
             }
             PopoverInput::Sync(data) => {
-                if self.open_target.is_none() {
+                if self.open_cell.is_none() {
                     return;
                 }
                 self.title = data.title;
                 self.subtitle = data.subtitle;
+                self.students_per_group = data.students_per_group;
                 self.group_lists = data.group_lists;
                 self.selected = data.selected;
                 self.rebuild_factory();
             }
             PopoverInput::Close => {
-                if self.open_target.take().is_some() {
+                if self.open_cell.take().is_some() {
                     self.pending_popdown = true;
                 }
             }
             PopoverInput::Closed => {
-                if !root.is_visible() && self.open_target.take().is_some() {
+                if !root.is_visible() && self.open_cell.take().is_some() {
                     sender.output(PopoverOutput::Closed).unwrap();
                 }
             }
             PopoverInput::Choose(chosen) => {
-                let Some(target) = self.open_target.take() else {
+                let Some((subject_id, period_id)) = self.open_cell.take() else {
                     return;
                 };
-                self.selected = Some(chosen);
+                self.selected = chosen;
                 self.pending_popdown = true;
                 sender
-                    .output(PopoverOutput::Select(target, chosen))
+                    .output(PopoverOutput::Select(subject_id, period_id, chosen))
                     .unwrap();
                 sender.output(PopoverOutput::Closed).unwrap();
             }
@@ -323,7 +334,7 @@ impl Popover {
             group_list_id: opt.group_list_id,
             name: opt.name.clone(),
             compact_info: opt.compact_info.clone(),
-            selected: self.selected == Some(Some(opt.group_list_id)),
+            selected: self.selected == Some(opt.group_list_id),
         });
 
         crate::tools::factories::update_vec_deque(

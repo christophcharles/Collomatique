@@ -4,7 +4,9 @@ use collomatique_state_colloscopes::{GroupListId, PeriodId, SubjectId};
 
 use crate::editor::colloscope::Rgb;
 
-use super::overview_model::{OverviewPalette, format_group_list_compact_info};
+use super::overview_model::{
+    OverviewPalette, format_group_list_compact_info, format_students_per_group,
+};
 
 /// Option displayed in the group-list picker popover.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -97,12 +99,10 @@ impl AssociationPeriodColumn {
 pub(crate) struct AssociationSubjectRow {
     pub subject_id: SubjectId,
     pub name: String,
+    pub students_per_group_label: String,
     pub row_bg: Rgb,
     pub active_period_count: usize,
     pub associated_period_count: usize,
-    /// `Some(val)` when every active period shares the exact same `Option<GroupListId>`
-    /// (and `active_period_count > 0`); `None` when mixed or when inactive on every period.
-    pub uniform_group_list: Option<Option<GroupListId>>,
     pub cells: Vec<AssociationCellState>,
 }
 
@@ -115,13 +115,24 @@ impl AssociationSubjectRow {
         format_subject_association_summary(self.active_period_count, self.associated_period_count)
     }
 
+    /// Returns `true` when there is at least one active period and every active
+    /// period already has `chosen` as its associated group list.
+    pub fn all_active_periods_match(&self, chosen: Option<GroupListId>) -> bool {
+        self.active_period_count > 0
+            && self
+                .cells
+                .iter()
+                .filter(|c| !matches!(c, AssociationCellState::Inactive))
+                .all(|c| c.assigned_group_list() == chosen)
+    }
+
     pub fn header_tooltip(&self) -> String {
+        let header = format!("{} · {}", self.name, self.students_per_group_label);
         if self.active_period_count == 0 {
-            format!("{}\nMatière inactive sur toutes les périodes", self.name)
+            format!("{header}\nMatière inactive sur toutes les périodes")
         } else {
             format!(
-                "{}\n{}\nCliquer pour associer une liste à toutes les périodes actives",
-                self.name,
+                "{header}\n{}\nCliquer pour appliquer une action sur toutes les périodes actives",
                 self.summary()
             )
         }
@@ -295,9 +306,13 @@ impl AssociationsModel {
         // 3. Collect subjects with interrogations in colloscope order and build matrix rows.
         let mut rows = Vec::new();
         for (subject_id, subject) in params.subjects.ordered_subject_list.iter() {
-            if subject.parameters.interrogation_parameters.is_none() {
+            let Some(interrogation_params) = &subject.parameters.interrogation_parameters else {
                 continue;
-            }
+            };
+            let students_per_group_label = format_students_per_group(
+                interrogation_params.students_per_group.start().get(),
+                interrogation_params.students_per_group.end().get(),
+            );
 
             let row_idx = rows.len();
             let row_bg = if row_idx % 2 == 0 {
@@ -309,8 +324,6 @@ impl AssociationsModel {
             let mut cells = Vec::with_capacity(periods.len());
             let mut active_period_count = 0usize;
             let mut associated_period_count = 0usize;
-            let mut uniform_candidate: Option<Option<GroupListId>> = None;
-            let mut is_uniform = true;
 
             for period_col in &mut periods {
                 if subject.excluded_periods.contains(&period_col.period_id) {
@@ -347,27 +360,15 @@ impl AssociationsModel {
                         cells.push(AssociationCellState::Unassigned);
                     }
                 }
-
-                match uniform_candidate {
-                    None => uniform_candidate = Some(assigned_id),
-                    Some(prev) if prev != assigned_id => is_uniform = false,
-                    Some(_) => {}
-                }
             }
-
-            let uniform_group_list = if active_period_count > 0 && is_uniform {
-                uniform_candidate
-            } else {
-                None
-            };
 
             rows.push(AssociationSubjectRow {
                 subject_id,
                 name: subject.parameters.name.clone(),
+                students_per_group_label,
                 row_bg,
                 active_period_count,
                 associated_period_count,
-                uniform_group_list,
                 cells,
             });
         }
@@ -621,9 +622,14 @@ mod tests {
         assert_eq!(row_ids, vec![s_maths, s_phys, s_chimie, s_anglais]);
 
         // Maths: mixed
+        assert_eq!(
+            model.rows[0].students_per_group_label,
+            "2 à 3 élèves / groupe"
+        );
         assert_eq!(model.rows[0].active_period_count, 3);
         assert_eq!(model.rows[0].associated_period_count, 2);
-        assert_eq!(model.rows[0].uniform_group_list, None);
+        assert!(!model.rows[0].all_active_periods_match(Some(gl_a)));
+        assert!(!model.rows[0].all_active_periods_match(None));
         assert_eq!(
             model.rows[0].cells,
             vec![
@@ -639,22 +645,24 @@ mod tests {
             ]
         );
 
-        // Physique: uniform Some(Some(gl_a)) despite p2 inactive
+        // Physique: all active periods use gl_a despite p2 inactive
         assert_eq!(model.rows[1].active_period_count, 2);
         assert_eq!(model.rows[1].associated_period_count, 2);
-        assert_eq!(model.rows[1].uniform_group_list, Some(Some(gl_a)));
+        assert!(model.rows[1].all_active_periods_match(Some(gl_a)));
+        assert!(!model.rows[1].all_active_periods_match(Some(gl_m)));
         assert_eq!(model.rows[1].cells[1], AssociationCellState::Inactive);
         assert!(!model.rows[1].cells[1].is_clickable());
 
-        // Chimie: all active periods unassigned -> uniform Some(None)
+        // Chimie: all active periods unassigned
         assert_eq!(model.rows[2].active_period_count, 3);
         assert_eq!(model.rows[2].associated_period_count, 0);
-        assert_eq!(model.rows[2].uniform_group_list, Some(None));
+        assert!(model.rows[2].all_active_periods_match(None));
+        assert!(!model.rows[2].all_active_periods_match(Some(gl_a)));
 
-        // Anglais: inactive everywhere -> uniform None, not clickable
+        // Anglais: inactive everywhere -> not clickable, never matches all active periods
         assert_eq!(model.rows[3].active_period_count, 0);
         assert_eq!(model.rows[3].associated_period_count, 0);
-        assert_eq!(model.rows[3].uniform_group_list, None);
+        assert!(!model.rows[3].all_active_periods_match(None));
         assert!(!model.rows[3].is_clickable());
 
         // Lookups

@@ -13,10 +13,13 @@ use collomatique_state_colloscopes::display_config::DisplayConfig;
 use collomatique_state_colloscopes::{GroupListId, PeriodId, SubjectId};
 
 use super::association_cell_popover::{
-    self, AssociationChoiceTarget, PopoverInput, PopoverOpenData, PopoverOutput, PopoverSyncData,
+    self, PopoverInput, PopoverOpenData, PopoverOutput, PopoverSyncData,
 };
 use super::association_period_popover::{
     self, PeriodPopoverInput, PeriodPopoverOpenData, PeriodPopoverOutput, PeriodPopoverSyncData,
+};
+use super::association_subject_popover::{
+    self, SubjectPopoverInput, SubjectPopoverOpenData, SubjectPopoverOutput, SubjectPopoverSyncData,
 };
 use super::associations_canvas::{AssociationsCanvas, AssociationsPopoverTarget};
 use super::associations_model::{AssociationCellState, AssociationsModel};
@@ -26,13 +29,15 @@ const SCROLLBAR_SHOW_HYSTERESIS_PX: f64 = 16.0;
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum PopoverKind {
     Cell,
+    Subject,
     Period,
 }
 
 impl AssociationsPopoverTarget {
     fn kind(self) -> PopoverKind {
         match self {
-            Self::Cell(_, _) | Self::RowHeader(_) => PopoverKind::Cell,
+            Self::Cell(_, _) => PopoverKind::Cell,
+            Self::RowHeader(_) => PopoverKind::Subject,
             Self::ColHeader(_) => PopoverKind::Period,
         }
     }
@@ -49,7 +54,8 @@ pub enum DisplayInput {
     CanvasScrolled,
     WindowPressedOutsidePopover,
     DismissPopover,
-    PopoverSelect(AssociationChoiceTarget, Option<GroupListId>),
+    PopoverSelectCell(SubjectId, PeriodId, Option<GroupListId>),
+    SubjectPopoverApplyAll(SubjectId, Option<GroupListId>),
     PeriodPopoverCopyPrevious(PeriodId),
     PeriodPopoverClear(PeriodId),
     AddGroupListClicked,
@@ -77,6 +83,7 @@ pub struct Display {
     associations_model: AssociationsModel,
     canvas: AssociationsCanvas,
     cell_popover: Controller<association_cell_popover::Popover>,
+    subject_popover: Controller<association_subject_popover::Popover>,
     period_popover: Controller<association_period_popover::Popover>,
     open_popover: Option<AssociationsPopoverTarget>,
     dismissed_target_on_press: Option<AssociationsPopoverTarget>,
@@ -226,10 +233,19 @@ impl Component for Display {
         let cell_popover = association_cell_popover::Popover::builder()
             .launch(())
             .forward(sender.input_sender(), |msg| match msg {
-                PopoverOutput::Select(target, chosen) => {
-                    DisplayInput::PopoverSelect(target, chosen)
+                PopoverOutput::Select(subject_id, period_id, chosen) => {
+                    DisplayInput::PopoverSelectCell(subject_id, period_id, chosen)
                 }
                 PopoverOutput::Closed => DisplayInput::PopoverClosed(PopoverKind::Cell),
+            });
+
+        let subject_popover = association_subject_popover::Popover::builder()
+            .launch(())
+            .forward(sender.input_sender(), |msg| match msg {
+                SubjectPopoverOutput::ApplyAllPeriods(subject_id, chosen) => {
+                    DisplayInput::SubjectPopoverApplyAll(subject_id, chosen)
+                }
+                SubjectPopoverOutput::Closed => DisplayInput::PopoverClosed(PopoverKind::Subject),
             });
 
         let period_popover = association_period_popover::Popover::builder()
@@ -251,6 +267,7 @@ impl Component for Display {
             associations_model: AssociationsModel::default(),
             canvas,
             cell_popover,
+            subject_popover,
             period_popover,
             open_popover: None,
             dismissed_target_on_press: None,
@@ -268,12 +285,17 @@ impl Component for Display {
         bind_scrollbar_auto_visibility(&vadj, &widgets.vscrollbar);
 
         let cell_popover_widget = model.cell_popover.widget().clone();
+        let subject_popover_widget = model.subject_popover.widget().clone();
         let period_popover_widget = model.period_popover.widget().clone();
         cell_popover_widget.set_parent(&model.canvas);
+        subject_popover_widget.set_parent(&model.canvas);
         period_popover_widget.set_parent(&model.canvas);
 
         let popover_weaks = vec![
             cell_popover_widget.upcast_ref::<gtk::Widget>().downgrade(),
+            subject_popover_widget
+                .upcast_ref::<gtk::Widget>()
+                .downgrade(),
             period_popover_widget
                 .upcast_ref::<gtk::Widget>()
                 .downgrade(),
@@ -281,6 +303,7 @@ impl Component for Display {
 
         model.canvas.connect_destroy(move |_| {
             cell_popover_widget.unparent();
+            subject_popover_widget.unparent();
             period_popover_widget.unparent();
         });
 
@@ -400,43 +423,37 @@ impl Component for Display {
                 self.dismissed_target_on_press = None;
                 self.close_open_popover();
             }
-            DisplayInput::PopoverSelect(target, chosen) => match target {
-                AssociationChoiceTarget::Cell(subject_id, period_id) => {
-                    let current = self
-                        .params
-                        .group_lists
-                        .subjects_associations
-                        .get(&(period_id, subject_id))
-                        .copied();
-                    if current == chosen {
-                        return;
-                    }
-                    sender
-                        .output(DisplayOutput::UpdateGroupListsOp(
-                            GroupListsUpdateOp::AssignGroupListToSubject(
-                                period_id, subject_id, chosen,
-                            ),
-                        ))
-                        .unwrap();
+            DisplayInput::PopoverSelectCell(subject_id, period_id, chosen) => {
+                let current = self
+                    .params
+                    .group_lists
+                    .subjects_associations
+                    .get(&(period_id, subject_id))
+                    .copied();
+                if current == chosen {
+                    return;
                 }
-                AssociationChoiceTarget::SubjectAllPeriods(subject_id) => {
-                    if self
-                        .associations_model
-                        .find_row(subject_id)
-                        .and_then(|r| self.associations_model.rows.get(r))
-                        .is_some_and(|row| row.uniform_group_list == Some(chosen))
-                    {
-                        return;
-                    }
-                    sender
-                        .output(DisplayOutput::UpdateGroupListsOp(
-                            GroupListsUpdateOp::AssignGroupListToSubjectAllPeriods(
-                                subject_id, chosen,
-                            ),
-                        ))
-                        .unwrap();
+                sender
+                    .output(DisplayOutput::UpdateGroupListsOp(
+                        GroupListsUpdateOp::AssignGroupListToSubject(period_id, subject_id, chosen),
+                    ))
+                    .unwrap();
+            }
+            DisplayInput::SubjectPopoverApplyAll(subject_id, chosen) => {
+                if self
+                    .associations_model
+                    .find_row(subject_id)
+                    .and_then(|r| self.associations_model.rows.get(r))
+                    .is_some_and(|row| row.all_active_periods_match(chosen))
+                {
+                    return;
                 }
-            },
+                sender
+                    .output(DisplayOutput::UpdateGroupListsOp(
+                        GroupListsUpdateOp::AssignGroupListToSubjectAllPeriods(subject_id, chosen),
+                    ))
+                    .unwrap();
+            }
             DisplayInput::PeriodPopoverCopyPrevious(period_id) => {
                 sender
                     .output(DisplayOutput::UpdateGroupListsOp(
@@ -530,32 +547,29 @@ impl Display {
         Some(PopoverSyncData {
             title: row.name.clone(),
             subtitle,
+            students_per_group: row.students_per_group_label.clone(),
             group_lists: self.associations_model.group_lists.clone(),
-            selected: Some(cell.assigned_group_list()),
+            selected: cell.assigned_group_list(),
         })
     }
 
-    fn build_row_header_popover_sync_data(&self, subject_id: SubjectId) -> Option<PopoverSyncData> {
+    fn build_row_header_popover_sync_data(
+        &self,
+        subject_id: SubjectId,
+    ) -> Option<SubjectPopoverSyncData> {
         let row_idx = self.associations_model.find_row(subject_id)?;
         let row = self.associations_model.rows.get(row_idx)?;
         if row.active_period_count == 0 {
             return None;
         }
 
-        let subtitle = if row.active_period_count == 1 {
-            String::from("Toutes les périodes actives (1 période)")
-        } else {
-            format!(
-                "Toutes les périodes actives ({} périodes)",
-                row.active_period_count
-            )
-        };
-
-        Some(PopoverSyncData {
+        Some(SubjectPopoverSyncData {
             title: row.name.clone(),
-            subtitle,
+            students_per_group: row.students_per_group_label.clone(),
+            summary: row.summary(),
+            active_period_count: row.active_period_count,
+            associated_period_count: row.associated_period_count,
             group_lists: self.associations_model.group_lists.clone(),
-            selected: row.uniform_group_list,
         })
     }
 
@@ -594,9 +608,11 @@ impl Display {
         self.cell_popover
             .sender()
             .send(PopoverInput::Open(PopoverOpenData {
-                target: AssociationChoiceTarget::Cell(subject_id, period_id),
+                subject_id,
+                period_id,
                 title: sync.title,
                 subtitle: sync.subtitle,
+                students_per_group: sync.students_per_group,
                 group_lists: sync.group_lists,
                 selected: sync.selected,
                 pointing_to,
@@ -616,20 +632,22 @@ impl Display {
 
         if self
             .open_popover
-            .is_some_and(|t| t.kind() != PopoverKind::Cell)
+            .is_some_and(|t| t.kind() != PopoverKind::Subject)
         {
             self.close_open_popover();
         }
         self.open_popover = Some(AssociationsPopoverTarget::RowHeader(subject_id));
         self.canvas.set_open_target(self.open_popover);
-        self.cell_popover
+        self.subject_popover
             .sender()
-            .send(PopoverInput::Open(PopoverOpenData {
-                target: AssociationChoiceTarget::SubjectAllPeriods(subject_id),
+            .send(SubjectPopoverInput::Open(SubjectPopoverOpenData {
+                subject_id,
                 title: sync.title,
-                subtitle: sync.subtitle,
+                students_per_group: sync.students_per_group,
+                summary: sync.summary,
+                active_period_count: sync.active_period_count,
+                associated_period_count: sync.associated_period_count,
                 group_lists: sync.group_lists,
-                selected: sync.selected,
                 pointing_to,
             }))
             .unwrap();
@@ -689,9 +707,9 @@ impl Display {
             }
             AssociationsPopoverTarget::RowHeader(subject_id) => {
                 if let Some(sync) = self.build_row_header_popover_sync_data(subject_id) {
-                    self.cell_popover
+                    self.subject_popover
                         .sender()
-                        .send(PopoverInput::Sync(sync))
+                        .send(SubjectPopoverInput::Sync(sync))
                         .unwrap();
                 } else {
                     self.close_open_popover();
@@ -718,6 +736,12 @@ impl Display {
                 self.cell_popover
                     .sender()
                     .send(PopoverInput::Close)
+                    .unwrap();
+            }
+            PopoverKind::Subject => {
+                self.subject_popover
+                    .sender()
+                    .send(SubjectPopoverInput::Close)
                     .unwrap();
             }
             PopoverKind::Period => {

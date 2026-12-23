@@ -16,8 +16,8 @@ use collomatique_state_colloscopes::{PeriodId, SubjectId};
 
 use super::associations_layout::{
     AssociationsLayout, AssociationsWidthHints, AssociationsWidthOverrides, CELL_H_PADDING,
-    HEADER_SUBTITLE_HEIGHT, HEADER_TITLE_HEIGHT, HEADER_TOP_STRIPE_H, HitTarget, ROW_HEIGHT, Rect,
-    ResizeHandle, USER_MAX_COL_W, USER_MIN_COL_W,
+    HEADER_SUBTITLE_HEIGHT, HEADER_TITLE_HEIGHT, HEADER_TOP_STRIPE_H, HitTarget, ROW_HEIGHT,
+    ROW_SUBTITLE_HEIGHT, ROW_TITLE_HEIGHT, Rect, ResizeHandle, USER_MAX_COL_W, USER_MIN_COL_W,
 };
 use super::associations_model::{AssociationCellState, AssociationsModel};
 use crate::editor::colloscope::Rgb;
@@ -485,6 +485,8 @@ impl AssociationsCanvas {
         let mut max_subject_w = self.measure_text_width("Matière", &fonts.bold);
         for row in &model.rows {
             max_subject_w = max_subject_w.max(self.measure_text_width(&row.name, &fonts.bold));
+            max_subject_w = max_subject_w
+                .max(self.measure_text_width(&row.students_per_group_label, &fonts.small));
         }
 
         let unassigned_w = self.measure_text_width("Aucune", &fonts.regular)
@@ -1446,15 +1448,29 @@ impl AssociationsCanvas {
             } else {
                 bg.muted_text()
             };
+            let avail_w = (layout.subject_col_w - CELL_H_PADDING * 2.0).max(1.0);
+            let title_y = ry + (ROW_HEIGHT - (ROW_TITLE_HEIGHT + ROW_SUBTITLE_HEIGHT)) / 2.0;
+            let subtitle_y = title_y + ROW_TITLE_HEIGHT;
             self.draw_text(
                 snapshot,
                 &row.name,
                 &fonts.bold,
                 fg,
                 CELL_H_PADDING,
-                ry,
-                (layout.subject_col_w - CELL_H_PADDING * 2.0).max(1.0),
-                ROW_HEIGHT,
+                title_y,
+                avail_w,
+                ROW_TITLE_HEIGHT,
+                pango::Alignment::Left,
+            );
+            self.draw_text(
+                snapshot,
+                &row.students_per_group_label,
+                &fonts.small,
+                bg.muted_text(),
+                CELL_H_PADDING,
+                subtitle_y,
+                avail_w,
+                ROW_SUBTITLE_HEIGHT,
                 pango::Alignment::Left,
             );
         }

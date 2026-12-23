@@ -10,7 +10,9 @@ pub(crate) const HEADER_TITLE_HEIGHT: f64 = 22.0;
 pub(crate) const HEADER_SUBTITLE_HEIGHT: f64 = 16.0;
 pub(crate) const HEADER_HEIGHT: f64 =
     HEADER_TOP_STRIPE_H + HEADER_TITLE_HEIGHT + HEADER_SUBTITLE_HEIGHT + 6.0;
-pub(crate) const ROW_HEIGHT: f64 = 34.0;
+pub(crate) const ROW_TITLE_HEIGHT: f64 = 20.0;
+pub(crate) const ROW_SUBTITLE_HEIGHT: f64 = 16.0;
+pub(crate) const ROW_HEIGHT: f64 = 44.0;
 
 pub(crate) const MIN_SUBJECT_COL_W: f64 = 140.0;
 pub(crate) const MAX_SUBJECT_COL_W: f64 = 280.0;
@@ -522,10 +524,10 @@ mod tests {
             .map(|r| AssociationSubjectRow {
                 subject_id: unsafe { SubjectId::new((r + 1) as u64) },
                 name: format!("Matière {r}"),
+                students_per_group_label: String::from("3 élèves / groupe"),
                 row_bg: palette.background,
                 active_period_count: num_cols,
                 associated_period_count: 0,
-                uniform_group_list: Some(None),
                 cells: vec![AssociationCellState::Unassigned; num_cols],
             })
             .collect();

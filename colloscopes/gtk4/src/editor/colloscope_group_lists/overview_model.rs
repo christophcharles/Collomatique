@@ -60,6 +60,20 @@ pub(crate) struct GroupListSummary {
     pub has_assignments: bool,
 }
 
+/// Format a concise students-per-group range (e.g. `"3 élèves / groupe"` or
+/// `"2 à 3 élèves / groupe"`).
+pub(crate) fn format_students_per_group(start: u32, end: u32) -> String {
+    if start == end {
+        if start <= 1 {
+            format!("{start} élève / groupe")
+        } else {
+            format!("{start} élèves / groupe")
+        }
+    } else {
+        format!("{start} à {end} élèves / groupe")
+    }
+}
+
 /// Format a concise structural summary for a group list (group count and size range).
 pub(crate) fn format_group_list_compact_info(gl_params: &GroupListParameters) -> String {
     let group_count = gl_params.group_names.len();
@@ -69,17 +83,10 @@ pub(crate) fn format_group_list_compact_info(gl_params: &GroupListParameters) ->
         format!("{group_count} groupes")
     };
 
-    let start = gl_params.students_per_group.start().get();
-    let end = gl_params.students_per_group.end().get();
-    let size_part = if start == end {
-        if start <= 1 {
-            format!("{start} élève / groupe")
-        } else {
-            format!("{start} élèves / groupe")
-        }
-    } else {
-        format!("{start} à {end} élèves / groupe")
-    };
+    let size_part = format_students_per_group(
+        gl_params.students_per_group.start().get(),
+        gl_params.students_per_group.end().get(),
+    );
 
     format!("{group_part} · {size_part}")
 }

@@ -23,6 +23,7 @@ use crate::editor::group_lists::{
 
 mod association_cell_popover;
 mod association_period_popover;
+mod association_subject_popover;
 mod associations_canvas;
 mod associations_display;
 mod associations_layout;
