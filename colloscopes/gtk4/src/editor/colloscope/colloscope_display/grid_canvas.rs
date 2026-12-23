@@ -583,8 +583,14 @@ mod imp {
             self.viewport_h.set(vh);
 
             let (clamped_x, clamped_y) = {
+                let extra_h = self.obj().current_extra_height();
                 let layout = self.layout.borrow();
-                layout.clamp_scroll(self.scroll_x.get(), self.scroll_y.get(), vw, vh)
+                let max_x = layout.max_scroll_x(vw);
+                let max_y = (layout.total_height + extra_h - vh).max(0.0);
+                (
+                    self.scroll_x.get().clamp(0.0, max_x),
+                    self.scroll_y.get().clamp(0.0, max_y),
+                )
             };
             self.scroll_x.set(clamped_x);
             self.scroll_y.set(clamped_y);
@@ -801,9 +807,41 @@ impl ColloscopeGridCanvas {
         }
     }
 
+    fn current_extra_height(&self) -> f64 {
+        self.imp()
+            .gap_state
+            .borrow()
+            .as_ref()
+            .map_or(0.0, ReorderGapState::total_extra_height)
+    }
+
+    fn drag_content_y(&self, cur_y: f64) -> f64 {
+        let imp = self.imp();
+        let vh = imp.viewport_h.get();
+        let frozen = imp.frozen.get();
+        let eff_top = {
+            let layout = imp.layout.borrow();
+            if layout.effective_freeze_top(vh, frozen) {
+                layout.frozen_top_h
+            } else {
+                0.0
+            }
+        };
+        let clamped_y = if vh > eff_top {
+            cur_y.clamp(eff_top, vh)
+        } else {
+            cur_y
+        };
+        clamped_y + imp.scroll_y.get()
+    }
+
     fn sync_adjustments(&self) {
         let imp = self.imp();
-        let layout = imp.layout.borrow();
+        let (total_width, total_height, week_col_w) = {
+            let layout = imp.layout.borrow();
+            (layout.total_width, layout.total_height, layout.week_col_w)
+        };
+        let extra_h = self.current_extra_height();
         let vw = imp.viewport_w.get();
         let vh = imp.viewport_h.get();
         let sx = imp.scroll_x.get();
@@ -813,12 +851,12 @@ impl ColloscopeGridCanvas {
         Self::configure_adjustment_if_changed(
             &imp.hadj,
             sx,
-            layout.total_width.max(vw),
-            layout.week_col_w.max(40.0),
+            total_width.max(vw),
+            week_col_w.max(40.0),
             (vw * 0.85).max(80.0),
             vw,
         );
-        let v_upper = layout.total_height.max(sy + vh).max(vh);
+        let v_upper = (total_height + extra_h).max(sy + vh).max(vh);
         Self::configure_adjustment_if_changed(
             &imp.vadj,
             sy,
@@ -936,7 +974,7 @@ impl ColloscopeGridCanvas {
 
     fn handle_motion(&self, x: f64, y: f64) {
         let imp = self.imp();
-        if !matches!(*imp.drag_mode.borrow(), DragMode::None) {
+        if !matches!(*imp.drag_mode.borrow(), DragMode::None) || imp.gap_state.borrow().is_some() {
             return;
         }
 
@@ -1015,7 +1053,10 @@ impl ColloscopeGridCanvas {
 
     fn handle_leave(&self) {
         let imp = self.imp();
-        if !matches!(*imp.drag_mode.borrow(), DragMode::None) {
+        if matches!(
+            *imp.drag_mode.borrow(),
+            DragMode::Resize { .. } | DragMode::ActiveSlot { .. } | DragMode::ActiveSubject { .. }
+        ) {
             return;
         }
         let had_hover = imp.hovered.get() != HitTarget::None;
@@ -1155,7 +1196,7 @@ impl ColloscopeGridCanvas {
                 }
                 let cur_x = start_x + offset_x;
                 let cur_y = start_y + offset_y;
-                let content_y = cur_y + imp.scroll_y.get();
+                let content_y = self.drag_content_y(cur_y);
                 let active_insert = {
                     let layout = imp.layout.borrow();
                     compute_slot_insert_index(
@@ -1205,7 +1246,7 @@ impl ColloscopeGridCanvas {
             } => {
                 let cur_x = start_x + offset_x;
                 let cur_y = start_y + offset_y;
-                let content_y = cur_y + imp.scroll_y.get();
+                let content_y = self.drag_content_y(cur_y);
                 let first_row = imp
                     .model
                     .borrow()
@@ -1257,7 +1298,7 @@ impl ColloscopeGridCanvas {
                 }
                 let cur_x = start_x + offset_x;
                 let cur_y = start_y + offset_y;
-                let content_y = cur_y + imp.scroll_y.get();
+                let content_y = self.drag_content_y(cur_y);
                 let active_insert = {
                     let layout = imp.layout.borrow();
                     compute_subject_insert_index(&layout.subject_block_spans, block_idx, content_y)
@@ -1291,7 +1332,7 @@ impl ColloscopeGridCanvas {
             } => {
                 let cur_x = start_x + offset_x;
                 let cur_y = start_y + offset_y;
-                let content_y = cur_y + imp.scroll_y.get();
+                let content_y = self.drag_content_y(cur_y);
                 let active_insert = {
                     let layout = imp.layout.borrow();
                     compute_subject_insert_index(&layout.subject_block_spans, block_idx, content_y)
@@ -1449,6 +1490,7 @@ impl ColloscopeGridCanvas {
             DragMode::PendingSlot { .. } | DragMode::PendingSubject { .. } => {
                 *imp.drag_mode.borrow_mut() = DragMode::None;
                 imp.suppress_click.set(true);
+                self.notify_scrolled();
                 glib::Propagation::Stop
             }
             _ => glib::Propagation::Proceed,
@@ -1538,22 +1580,21 @@ impl ColloscopeGridCanvas {
 
     fn recompute_active_drag_target(&self) {
         let imp = self.imp();
-        let sy = imp.scroll_y.get();
-        let mut drag = imp.drag_mode.borrow_mut();
-        let new_target = match &mut *drag {
+        let drag_snapshot = imp.drag_mode.borrow().clone();
+        let new_target = match drag_snapshot {
             DragMode::ActiveSlot {
                 block_idx,
                 local_idx,
                 slot_count,
                 cur_y,
-                active_insert,
                 ..
             } => {
+                let content_y = self.drag_content_y(cur_y);
                 let first_row = imp
                     .model
                     .borrow()
                     .subject_blocks
-                    .get(*block_idx)
+                    .get(block_idx)
                     .map(|b| b.first_row);
                 let ins = first_row.and_then(|fr| {
                     let layout = imp.layout.borrow();
@@ -1561,32 +1602,39 @@ impl ColloscopeGridCanvas {
                         &layout.row_y,
                         &layout.row_heights,
                         fr,
-                        *slot_count,
-                        *local_idx,
-                        *cur_y + sy,
+                        slot_count,
+                        local_idx,
+                        content_y,
                     )
                 });
-                *active_insert = ins;
+                if let DragMode::ActiveSlot {
+                    active_insert: ref mut slot_ins,
+                    ..
+                } = *imp.drag_mode.borrow_mut()
+                {
+                    *slot_ins = ins;
+                }
                 Some(ins)
             }
             DragMode::ActiveSubject {
-                block_idx,
-                cur_y,
-                active_insert,
-                ..
+                block_idx, cur_y, ..
             } => {
-                let layout = imp.layout.borrow();
-                let ins = compute_subject_insert_index(
-                    &layout.subject_block_spans,
-                    *block_idx,
-                    *cur_y + sy,
-                );
-                *active_insert = ins;
+                let content_y = self.drag_content_y(cur_y);
+                let ins = {
+                    let layout = imp.layout.borrow();
+                    compute_subject_insert_index(&layout.subject_block_spans, block_idx, content_y)
+                };
+                if let DragMode::ActiveSubject {
+                    active_insert: ref mut subj_ins,
+                    ..
+                } = *imp.drag_mode.borrow_mut()
+                {
+                    *subj_ins = ins;
+                }
                 Some(ins)
             }
             _ => None,
         };
-        drop(drag);
         if let Some(target) = new_target
             && let Some(gs) = imp.gap_state.borrow_mut().as_mut()
         {
@@ -1607,32 +1655,47 @@ impl ColloscopeGridCanvas {
         let mut needs_redraw = false;
 
         // 1. Vertical auto-scroll near top/bottom body edges during active drag
-        let active_cur_y = match *imp.drag_mode.borrow() {
-            DragMode::ActiveSlot { cur_y, .. } | DragMode::ActiveSubject { cur_y, .. } => {
-                Some(cur_y)
-            }
+        let active_drag_info = match *imp.drag_mode.borrow() {
+            DragMode::ActiveSlot {
+                block_idx, cur_y, ..
+            } => Some((cur_y, Some(block_idx))),
+            DragMode::ActiveSubject { cur_y, .. } => Some((cur_y, None)),
             _ => None,
         };
-        let is_active_drag = active_cur_y.is_some();
+        let is_active_drag = active_drag_info.is_some();
 
-        if let Some(cur_y) = active_cur_y {
+        if let Some((cur_y, slot_block_idx)) = active_drag_info {
             let vh = imp.viewport_h.get();
             let frozen = imp.frozen.get();
-            let (eff_top, max_sy) = {
+            let extra_h = self.current_extra_height();
+            let (eff_top, global_max_sy, block_span) = {
                 let layout = imp.layout.borrow();
                 let eff_top = if layout.effective_freeze_top(vh, frozen) {
                     layout.frozen_top_h
                 } else {
                     0.0
                 };
-                let max_sy = (layout.total_height + INSERT_GAP_PX - vh).max(0.0);
-                (eff_top, max_sy)
+                let global_max_sy = (layout.total_height + extra_h - vh).max(0.0);
+                let block_span =
+                    slot_block_idx.and_then(|b| layout.subject_block_spans.get(b).copied());
+                (eff_top, global_max_sy, block_span)
             };
             let base_delta = edge_scroll_delta(cur_y, eff_top, vh);
             let delta = base_delta * (dt * 60.0);
             if delta.abs() > 0.001 {
                 let old_sy = imp.scroll_y.get();
-                let new_sy = (old_sy + delta).clamp(0.0, max_sy);
+                let mut new_sy = old_sy + delta;
+                if let Some((by, bh)) = block_span {
+                    // Keep slot auto-scroll bounded to the slot's own subject block.
+                    let block_min_sy = (by - eff_top).clamp(0.0, global_max_sy);
+                    let block_max_sy = (by + bh + extra_h - vh).clamp(0.0, global_max_sy);
+                    if delta < 0.0 {
+                        new_sy = new_sy.max(block_min_sy.min(old_sy));
+                    } else {
+                        new_sy = new_sy.min(block_max_sy.max(old_sy));
+                    }
+                }
+                new_sy = new_sy.clamp(0.0, global_max_sy);
                 if (new_sy - old_sy).abs() > 0.01 {
                     imp.scroll_y.set(new_sy);
                     self.sync_adjustments();
@@ -1656,6 +1719,20 @@ impl ColloscopeGridCanvas {
             *imp.gap_state.borrow_mut() = None;
             self.clamp_scroll_to_resting();
             needs_redraw = true;
+        } else if needs_redraw {
+            // Keep scroll_y smoothly clamped as gaps shrink (e.g. closing animation or
+            // returning to the no-op zone) so the table bottom stays glued with no jump.
+            let vh = imp.viewport_h.get();
+            let extra_h = self.current_extra_height();
+            let max_sy = (imp.layout.borrow().total_height + extra_h - vh).max(0.0);
+            let old_sy = imp.scroll_y.get();
+            if old_sy > max_sy + 0.01 {
+                imp.scroll_y.set(max_sy);
+                if is_active_drag {
+                    self.recompute_active_drag_target();
+                }
+            }
+            self.sync_adjustments();
         }
 
         if needs_redraw {
@@ -1939,16 +2016,7 @@ impl ColloscopeGridCanvas {
             .current_event_state()
             .contains(gdk::ModifierType::SHIFT_MASK);
 
-        let (eff_dx, eff_dy) = {
-            let layout = imp.layout.borrow();
-            let no_vertical_overflow = layout.max_scroll_y(vh) <= 0.5;
-            if (shift_held || no_vertical_overflow) && dx.abs() < 1e-6 {
-                (dy * scale, 0.0)
-            } else {
-                (dx * scale, dy * scale)
-            }
-        };
-
+        let extra_h = self.current_extra_height();
         let is_active_reorder_drag = matches!(
             *imp.drag_mode.borrow(),
             DragMode::ActiveSlot { .. } | DragMode::ActiveSubject { .. }
@@ -1957,12 +2025,13 @@ impl ColloscopeGridCanvas {
         let (new_x, new_y) = {
             let layout = imp.layout.borrow();
             let max_x = layout.max_scroll_x(vw);
-            let extra_h = if is_active_reorder_drag {
-                INSERT_GAP_PX
-            } else {
-                0.0
-            };
             let max_y = (layout.total_height + extra_h - vh).max(0.0);
+            let no_vertical_overflow = max_y <= 0.5;
+            let (eff_dx, eff_dy) = if (shift_held || no_vertical_overflow) && dx.abs() < 1e-6 {
+                (dy * scale, 0.0)
+            } else {
+                (dx * scale, dy * scale)
+            };
             (
                 (old_x + eff_dx).clamp(0.0, max_x),
                 (old_y + eff_dy).clamp(0.0, max_y),
@@ -3990,13 +4059,15 @@ fn insert_index_to_new_position(src_idx: usize, insert_idx: usize) -> Option<usi
 }
 
 fn edge_scroll_delta(cur_y: f64, top: f64, bottom: f64) -> f64 {
-    if cur_y < top + AUTO_SCROLL_MARGIN_PX {
-        let factor =
-            ((top + AUTO_SCROLL_MARGIN_PX - cur_y) / AUTO_SCROLL_MARGIN_PX).clamp(0.0, 1.0);
+    let margin = AUTO_SCROLL_MARGIN_PX.min(((bottom - top) * 0.25).max(0.0));
+    if margin <= 0.0 {
+        return 0.0;
+    }
+    if cur_y < top + margin {
+        let factor = ((top + margin - cur_y) / margin).clamp(0.0, 1.0);
         -AUTO_SCROLL_MAX_SPEED_PX * factor
-    } else if cur_y > bottom - AUTO_SCROLL_MARGIN_PX {
-        let factor =
-            ((cur_y - (bottom - AUTO_SCROLL_MARGIN_PX)) / AUTO_SCROLL_MARGIN_PX).clamp(0.0, 1.0);
+    } else if cur_y > bottom - margin {
+        let factor = ((cur_y - (bottom - margin)) / margin).clamp(0.0, 1.0);
         AUTO_SCROLL_MAX_SPEED_PX * factor
     } else {
         0.0

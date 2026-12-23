@@ -110,12 +110,11 @@ impl Popover {
         sender: &ComponentSender<Self>,
         build_output: impl FnOnce(TeacherId) -> PopoverOutput,
     ) {
-        if self.open_slot.take().is_none() {
-            return;
-        }
-        let Some(teacher_id) = self.teacher_id.take() else {
+        let (Some(_), Some(teacher_id)) = (self.open_slot, self.teacher_id) else {
             return;
         };
+        self.open_slot = None;
+        self.teacher_id = None;
         self.suppress_closed.set(true);
         root.popdown();
         self.suppress_closed.set(false);
