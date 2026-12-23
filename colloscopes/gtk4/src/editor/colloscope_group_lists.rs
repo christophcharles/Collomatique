@@ -1,17 +1,16 @@
 use std::collections::BTreeSet;
 
 use gtk::prelude::{
-    AdjustmentExt, BoxExt, ButtonExt, GtkWindowExt, ObjectExt, OrientableExt, ToggleButtonExt,
-    WidgetExt,
+    AdjustmentExt, BoxExt, ButtonExt, ObjectExt, OrientableExt, ToggleButtonExt, WidgetExt,
 };
 use relm4::FactorySender;
+use relm4::gtk;
 use relm4::prelude::{DynamicIndex, FactoryComponent, FactoryVecDeque};
 use relm4::{
     Component, ComponentController, ComponentParts, ComponentSender, Controller, SimpleComponent,
 };
-use relm4::{adw, gtk};
 
-use collomatique_ops::GroupListsUpdateOp;
+use collomatique_ops::{ColloscopeUpdateOp, GroupListsUpdateOp};
 use collomatique_state_colloscopes::GroupListId;
 use collomatique_state_colloscopes::colloscope_params::Parameters;
 use collomatique_state_colloscopes::colloscopes::Colloscope;
@@ -32,7 +31,7 @@ mod per_list_layout;
 mod per_list_model;
 mod student_group_popover;
 
-pub use overview_model::GroupListEdit;
+use overview_model::GroupListEdit;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ActiveTab {
@@ -46,9 +45,7 @@ enum EditDialogMode {
     Edit(GroupListId),
 }
 
-pub struct Dialog {
-    hidden: bool,
-    move_front: bool,
+pub struct ColloscopeGroupLists {
     freeze_headers: bool,
     active_tab: ActiveTab,
     params: Parameters,
@@ -63,9 +60,7 @@ pub struct Dialog {
 }
 
 #[derive(Debug)]
-pub enum DialogInput {
-    Show,
-    Close,
+pub enum ColloscopeGroupListsInput {
     Update(Parameters, Colloscope, DisplayConfig),
     ToggleFreezeHeaders(bool),
     SelectTab(ActiveTab),
@@ -76,64 +71,24 @@ pub enum DialogInput {
     EditDialogAccepted(GroupList),
     DeleteGroupList(GroupListId),
     UpdateGroupListsOp(GroupListsUpdateOp),
-    PresentSelf,
-}
-
-#[derive(Debug)]
-pub enum DialogOutput {
-    UpdateGroupList(GroupListEdit),
-    ClearGroupList(GroupListId),
-    UpdateGroupListsOp(GroupListsUpdateOp),
-    /// The dialog just closed: whoever owns the window underneath should bring
-    /// it back to the front, because Windows will not do it on its own.
     PresentParent,
 }
 
-impl Dialog {
+#[derive(Debug)]
+pub enum ColloscopeGroupListsOutput {
+    UpdateOp(collomatique_ops::UpdateOp),
+    /// A dialog of this panel just closed: the window underneath should be
+    /// brought back to the front, because Windows will not do it on its own.
+    PresentParent,
+}
+
+impl ColloscopeGroupLists {
     fn has_group_lists(&self) -> bool {
         !self.params.group_lists.group_list_map.is_empty()
     }
 
     fn is_valid_group_list(&self, id: GroupListId) -> bool {
         self.params.group_lists.group_list_map.contains(&id)
-    }
-
-    fn has_students(&self) -> bool {
-        !self.params.students.student_map.is_empty()
-    }
-
-    fn show_freeze_button(&self) -> bool {
-        match self.active_tab {
-            ActiveTab::Overview => self.has_group_lists() && self.has_students(),
-            ActiveTab::GroupList(id) => self
-                .params
-                .group_lists
-                .group_list_map
-                .get(&id)
-                .is_some_and(|gl| !gl.params().group_names.is_empty()),
-        }
-    }
-
-    fn window_subtitle(&self) -> String {
-        match self.active_tab {
-            ActiveTab::Overview => String::new(),
-            ActiveTab::GroupList(id) => match self.params.group_lists.group_list_map.get(&id) {
-                Some(gl) => {
-                    let is_associated = self
-                        .params
-                        .group_lists
-                        .subjects_associations
-                        .iter()
-                        .any(|(_, &gl_id)| gl_id == id);
-                    if is_associated {
-                        gl.params().name.clone()
-                    } else {
-                        format!("{} · Aucune matière associée", gl.params().name)
-                    }
-                }
-                None => String::new(),
-            },
-        }
     }
 
     fn selected_list_id(&self) -> Option<GroupListId> {
@@ -195,42 +150,55 @@ impl Dialog {
 }
 
 #[relm4::component(pub)]
-impl SimpleComponent for Dialog {
+impl SimpleComponent for ColloscopeGroupLists {
     type Init = ();
-    type Input = DialogInput;
-    type Output = DialogOutput;
+    type Input = ColloscopeGroupListsInput;
+    type Output = ColloscopeGroupListsOutput;
 
     view! {
         #[root]
-        root_window = adw::Window {
-            set_resizable: true,
-            #[watch]
-            set_visible: !model.hidden,
-            set_title: Some("Groupes de colle"),
-            set_default_size: (760, 580),
-            set_size_request: (440, 340),
-            connect_close_request[sender] => move |_| {
-                sender.input(DialogInput::Close);
-                gtk::glib::Propagation::Stop
-            },
+        gtk::Box {
+            set_hexpand: true,
+            set_vexpand: true,
+            set_orientation: gtk::Orientation::Vertical,
 
-            adw::ToolbarView {
-                add_top_bar = &adw::HeaderBar {
-                    set_show_start_title_buttons: false,
-                    set_show_end_title_buttons: false,
-                    #[wrap(Some)]
-                    set_title_widget = &adw::WindowTitle {
-                        set_title: "Groupes de colle",
-                        #[watch]
-                        set_subtitle: &model.window_subtitle(),
+            gtk::Box {
+                set_hexpand: true,
+                set_vexpand: true,
+                set_orientation: gtk::Orientation::Vertical,
+                set_margin_top: 16,
+                set_margin_bottom: 12,
+                set_margin_start: 18,
+                set_margin_end: 18,
+                set_spacing: 12,
+
+                gtk::Box {
+                    set_hexpand: true,
+                    set_orientation: gtk::Orientation::Horizontal,
+                    set_spacing: 8,
+                    set_valign: gtk::Align::Center,
+
+                    gtk::Label {
+                        add_css_class: "title-3",
+                        set_halign: gtk::Align::Start,
+                        set_valign: gtk::Align::Center,
+                        set_label: "Groupes de colle",
                     },
-                    pack_start = &gtk::ToggleButton {
+
+                    gtk::Button {
+                        set_icon_name: "list-add-symbolic",
+                        add_css_class: "flat",
+                        add_css_class: "circular",
+                        set_valign: gtk::Align::Center,
+                        set_tooltip_text: Some("Ajouter une liste de groupes"),
+                        connect_clicked => ColloscopeGroupListsInput::AddGroupList,
+                    },
+
+                    gtk::ToggleButton {
                         set_active: true,
                         add_css_class: "flat",
                         add_css_class: "circular",
                         set_valign: gtk::Align::Center,
-                        #[watch]
-                        set_visible: model.show_freeze_button(),
                         #[watch]
                         set_icon_name: if model.freeze_headers {
                             "changes-prevent-symbolic"
@@ -244,91 +212,78 @@ impl SimpleComponent for Dialog {
                             "Volets libres : cliquer pour figer les en-têtes"
                         }),
                         connect_toggled[sender] => move |btn| {
-                            sender.input(DialogInput::ToggleFreezeHeaders(btn.is_active()));
+                            sender.input(ColloscopeGroupListsInput::ToggleFreezeHeaders(
+                                btn.is_active(),
+                            ));
                         },
                     },
-                    pack_end = &gtk::Button {
-                        set_label: "Fermer",
-                        add_css_class: "suggested-action",
-                        connect_clicked => DialogInput::Close,
-                    },
                 },
-                #[wrap(Some)]
-                set_content = &gtk::Box {
-                    set_orientation: gtk::Orientation::Vertical,
+
+                #[local_ref]
+                overview_display_box -> gtk::Box {
                     set_hexpand: true,
                     set_vexpand: true,
-                    set_margin_top: 12,
-                    set_margin_bottom: 12,
-                    set_margin_start: 12,
-                    set_margin_end: 12,
+                    #[watch]
+                    set_visible: model.active_tab == ActiveTab::Overview,
+                },
+
+                #[local_ref]
+                per_list_display_box -> gtk::Box {
+                    set_hexpand: true,
+                    set_vexpand: true,
+                    #[watch]
+                    set_visible: matches!(model.active_tab, ActiveTab::GroupList(_)),
+                },
+            },
+
+            gtk::Separator {
+                set_orientation: gtk::Orientation::Horizontal,
+            },
+
+            gtk::Box {
+                add_css_class: "toolbar",
+                set_orientation: gtk::Orientation::Horizontal,
+                set_spacing: 6,
+
+                #[name(overview_tab_btn)]
+                gtk::ToggleButton {
+                    add_css_class: "flat",
+                    set_label: "Vue générale",
+                    set_tooltip_text: Some("Tableau de toutes les listes de groupes"),
+                    #[track(overview_tab_btn.is_active() != (model.active_tab == ActiveTab::Overview))]
+                    #[block_signal(overview_toggled)]
+                    set_active: model.active_tab == ActiveTab::Overview,
+                    connect_toggled[sender] => move |btn| {
+                        if btn.is_active() {
+                            sender.input(ColloscopeGroupListsInput::SelectTab(
+                                ActiveTab::Overview,
+                            ));
+                        } else {
+                            // Keep the current tab active instead of untoggling to nothing.
+                            btn.set_active(true);
+                        }
+                    } @ overview_toggled,
+                },
+
+                gtk::Separator {
+                    set_orientation: gtk::Orientation::Vertical,
+                    #[watch]
+                    set_visible: model.has_group_lists(),
+                },
+
+                #[name(tabs_scroller)]
+                gtk::ScrolledWindow {
+                    set_hexpand: true,
+                    set_propagate_natural_height: true,
+                    set_policy: (gtk::PolicyType::Automatic, gtk::PolicyType::Never),
 
                     #[local_ref]
-                    overview_display_box -> gtk::Box {
-                        set_hexpand: true,
-                        set_vexpand: true,
-                        #[watch]
-                        set_visible: model.active_tab == ActiveTab::Overview,
-                    },
-
-                    #[local_ref]
-                    per_list_display_box -> gtk::Box {
-                        set_hexpand: true,
-                        set_vexpand: true,
-                        #[watch]
-                        set_visible: matches!(model.active_tab, ActiveTab::GroupList(_)),
+                    tab_buttons_box -> gtk::Box {
+                        set_orientation: gtk::Orientation::Horizontal,
+                        set_spacing: 4,
                     },
                 },
-                add_bottom_bar = &gtk::Box {
-                    add_css_class: "toolbar",
-                    set_orientation: gtk::Orientation::Horizontal,
-                    set_spacing: 6,
-
-                    #[name(overview_tab_btn)]
-                    gtk::ToggleButton {
-                        add_css_class: "flat",
-                        set_label: "Vue générale",
-                        set_tooltip_text: Some("Tableau de toutes les listes de groupes"),
-                        #[track(overview_tab_btn.is_active() != (model.active_tab == ActiveTab::Overview))]
-                        #[block_signal(overview_toggled)]
-                        set_active: model.active_tab == ActiveTab::Overview,
-                        connect_toggled[sender] => move |btn| {
-                            if btn.is_active() {
-                                sender.input(DialogInput::SelectTab(ActiveTab::Overview));
-                            } else {
-                                // Keep the current tab active instead of untoggling to nothing.
-                                btn.set_active(true);
-                            }
-                        } @ overview_toggled,
-                    },
-
-                    gtk::Separator {
-                        set_orientation: gtk::Orientation::Vertical,
-                        #[watch]
-                        set_visible: model.has_group_lists(),
-                    },
-
-                    #[name(tabs_scroller)]
-                    gtk::ScrolledWindow {
-                        set_hexpand: true,
-                        set_propagate_natural_height: true,
-                        set_policy: (gtk::PolicyType::Automatic, gtk::PolicyType::Never),
-
-                        #[local_ref]
-                        tab_buttons_box -> gtk::Box {
-                            set_orientation: gtk::Orientation::Horizontal,
-                            set_spacing: 4,
-                        },
-                    },
-
-                    gtk::Button {
-                        add_css_class: "flat",
-                        set_icon_name: "list-add-symbolic",
-                        set_tooltip_text: Some("Ajouter une liste de groupes"),
-                        connect_clicked => DialogInput::AddGroupList,
-                    },
-                },
-            }
+            },
         }
     }
 
@@ -342,18 +297,20 @@ impl SimpleComponent for Dialog {
                 .launch(())
                 .forward(sender.input_sender(), |msg| match msg {
                     overview_display::DisplayOutput::UpdateGroupList(edit) => {
-                        DialogInput::UpdateGroupList(edit)
+                        ColloscopeGroupListsInput::UpdateGroupList(edit)
                     }
                     overview_display::DisplayOutput::ClearGroupList(id) => {
-                        DialogInput::ClearGroupList(id)
+                        ColloscopeGroupListsInput::ClearGroupList(id)
                     }
                     overview_display::DisplayOutput::EditGroupList(id) => {
-                        DialogInput::EditGroupList(id)
+                        ColloscopeGroupListsInput::EditGroupList(id)
                     }
                     overview_display::DisplayOutput::DeleteGroupList(id) => {
-                        DialogInput::DeleteGroupList(id)
+                        ColloscopeGroupListsInput::DeleteGroupList(id)
                     }
-                    overview_display::DisplayOutput::AddGroupList => DialogInput::AddGroupList,
+                    overview_display::DisplayOutput::AddGroupList => {
+                        ColloscopeGroupListsInput::AddGroupList
+                    }
                 });
 
         let per_list_display =
@@ -361,26 +318,28 @@ impl SimpleComponent for Dialog {
                 .launch(())
                 .forward(sender.input_sender(), |msg| match msg {
                     per_list_display::DisplayOutput::UpdateGroupList(edit) => {
-                        DialogInput::UpdateGroupList(edit)
+                        ColloscopeGroupListsInput::UpdateGroupList(edit)
                     }
                     per_list_display::DisplayOutput::ClearGroupList(id) => {
-                        DialogInput::ClearGroupList(id)
+                        ColloscopeGroupListsInput::ClearGroupList(id)
                     }
                     per_list_display::DisplayOutput::EditGroupList(id) => {
-                        DialogInput::EditGroupList(id)
+                        ColloscopeGroupListsInput::EditGroupList(id)
                     }
                     per_list_display::DisplayOutput::DeleteGroupList(id) => {
-                        DialogInput::DeleteGroupList(id)
+                        ColloscopeGroupListsInput::DeleteGroupList(id)
                     }
                     per_list_display::DisplayOutput::UpdateGroupListsOp(op) => {
-                        DialogInput::UpdateGroupListsOp(op)
+                        ColloscopeGroupListsInput::UpdateGroupListsOp(op)
                     }
                 });
 
         let tab_buttons = FactoryVecDeque::builder()
             .launch(gtk::Box::default())
             .forward(sender.input_sender(), |msg| match msg {
-                ListTabOutput::Selected(id) => DialogInput::SelectTab(ActiveTab::GroupList(id)),
+                ListTabOutput::Selected(id) => {
+                    ColloscopeGroupListsInput::SelectTab(ActiveTab::GroupList(id))
+                }
             });
 
         let edit_dialog = edit_dialog::Dialog::builder()
@@ -388,14 +347,14 @@ impl SimpleComponent for Dialog {
             .launch(())
             .forward(sender.input_sender(), |msg| match msg {
                 edit_dialog::DialogOutput::Accepted(group_list) => {
-                    DialogInput::EditDialogAccepted(group_list)
+                    ColloscopeGroupListsInput::EditDialogAccepted(group_list)
                 }
-                edit_dialog::DialogOutput::PresentParent => DialogInput::PresentSelf,
+                edit_dialog::DialogOutput::PresentParent => {
+                    ColloscopeGroupListsInput::PresentParent
+                }
             });
 
-        let model = Dialog {
-            hidden: true,
-            move_front: false,
+        let model = ColloscopeGroupLists {
             freeze_headers: true,
             active_tab: ActiveTab::Overview,
             params: Parameters::default(),
@@ -439,21 +398,8 @@ impl SimpleComponent for Dialog {
     }
 
     fn update(&mut self, msg: Self::Input, sender: ComponentSender<Self>) {
-        self.move_front = false;
         match msg {
-            DialogInput::Show => {
-                self.hidden = false;
-                self.move_front = true;
-            }
-            DialogInput::Close => {
-                self.pending_new_list_prev_ids = None;
-                if !self.hidden {
-                    self.dismiss_all_popovers();
-                    self.hidden = true;
-                    sender.output(DialogOutput::PresentParent).unwrap();
-                }
-            }
-            DialogInput::Update(params, colloscope, display_config) => {
+            ColloscopeGroupListsInput::Update(params, colloscope, display_config) => {
                 self.params = params;
                 self.colloscope = colloscope;
                 self.display_config = display_config;
@@ -487,7 +433,10 @@ impl SimpleComponent for Dialog {
                     .unwrap();
                 self.push_per_list_update();
             }
-            DialogInput::ToggleFreezeHeaders(frozen) => {
+            ColloscopeGroupListsInput::ToggleFreezeHeaders(frozen) => {
+                if self.freeze_headers == frozen {
+                    return;
+                }
                 self.freeze_headers = frozen;
                 self.overview_display
                     .sender()
@@ -498,7 +447,7 @@ impl SimpleComponent for Dialog {
                     .send(per_list_display::DisplayInput::SetFrozen(frozen))
                     .unwrap();
             }
-            DialogInput::SelectTab(new_tab) => {
+            ColloscopeGroupListsInput::SelectTab(new_tab) => {
                 self.pending_new_list_prev_ids = None;
                 if self.active_tab == new_tab {
                     return;
@@ -508,14 +457,32 @@ impl SimpleComponent for Dialog {
                 self.rebuild_tab_buttons();
                 self.push_per_list_update();
             }
-            DialogInput::UpdateGroupList(edit) => {
-                sender.output(DialogOutput::UpdateGroupList(edit)).unwrap();
+            ColloscopeGroupListsInput::UpdateGroupList(GroupListEdit {
+                group_list_id,
+                placements,
+            }) => {
+                sender
+                    .output(ColloscopeGroupListsOutput::UpdateOp(
+                        collomatique_ops::UpdateOp::Colloscope(
+                            ColloscopeUpdateOp::UpdateColloscopeGroupList(
+                                group_list_id,
+                                placements,
+                            ),
+                        ),
+                    ))
+                    .unwrap();
             }
-            DialogInput::ClearGroupList(id) => {
+            ColloscopeGroupListsInput::ClearGroupList(group_list_id) => {
                 self.dismiss_all_popovers();
-                sender.output(DialogOutput::ClearGroupList(id)).unwrap();
+                sender
+                    .output(ColloscopeGroupListsOutput::UpdateOp(
+                        collomatique_ops::UpdateOp::Colloscope(ColloscopeUpdateOp::EraseGroupList(
+                            group_list_id,
+                        )),
+                    ))
+                    .unwrap();
             }
-            DialogInput::AddGroupList => {
+            ColloscopeGroupListsInput::AddGroupList => {
                 self.dismiss_all_popovers();
                 self.edit_dialog_mode = EditDialogMode::New;
 
@@ -531,7 +498,7 @@ impl SimpleComponent for Dialog {
                     .send(edit_dialog::DialogInput::Show(group_list))
                     .unwrap();
             }
-            DialogInput::EditGroupList(id) => {
+            ColloscopeGroupListsInput::EditGroupList(id) => {
                 self.dismiss_all_popovers();
                 let Some(group_list) = self.params.group_lists.group_list_map.get(&id).cloned()
                 else {
@@ -543,52 +510,58 @@ impl SimpleComponent for Dialog {
                     .send(edit_dialog::DialogInput::Show(group_list))
                     .unwrap();
             }
-            DialogInput::EditDialogAccepted(group_list) => match self.edit_dialog_mode {
-                EditDialogMode::New => {
-                    let prev_ids: BTreeSet<GroupListId> = self
-                        .params
-                        .group_lists
-                        .group_list_map
-                        .iter()
-                        .map(|(id, _)| id)
-                        .collect();
-                    self.pending_new_list_prev_ids = Some(prev_ids);
-                    sender
-                        .output(DialogOutput::UpdateGroupListsOp(
-                            GroupListsUpdateOp::AddNewGroupList(group_list),
-                        ))
-                        .unwrap();
+            ColloscopeGroupListsInput::EditDialogAccepted(group_list) => {
+                match self.edit_dialog_mode {
+                    EditDialogMode::New => {
+                        let prev_ids: BTreeSet<GroupListId> = self
+                            .params
+                            .group_lists
+                            .group_list_map
+                            .iter()
+                            .map(|(id, _)| id)
+                            .collect();
+                        self.pending_new_list_prev_ids = Some(prev_ids);
+                        sender
+                            .output(ColloscopeGroupListsOutput::UpdateOp(
+                                collomatique_ops::UpdateOp::GroupLists(
+                                    GroupListsUpdateOp::AddNewGroupList(group_list),
+                                ),
+                            ))
+                            .unwrap();
+                    }
+                    EditDialogMode::Edit(id) => {
+                        sender
+                            .output(ColloscopeGroupListsOutput::UpdateOp(
+                                collomatique_ops::UpdateOp::GroupLists(
+                                    GroupListsUpdateOp::UpdateGroupList(id, group_list),
+                                ),
+                            ))
+                            .unwrap();
+                    }
                 }
-                EditDialogMode::Edit(id) => {
-                    sender
-                        .output(DialogOutput::UpdateGroupListsOp(
-                            GroupListsUpdateOp::UpdateGroupList(id, group_list),
-                        ))
-                        .unwrap();
-                }
-            },
-            DialogInput::DeleteGroupList(id) => {
+            }
+            ColloscopeGroupListsInput::DeleteGroupList(id) => {
                 self.dismiss_all_popovers();
                 sender
-                    .output(DialogOutput::UpdateGroupListsOp(
-                        GroupListsUpdateOp::DeleteGroupList(id),
+                    .output(ColloscopeGroupListsOutput::UpdateOp(
+                        collomatique_ops::UpdateOp::GroupLists(
+                            GroupListsUpdateOp::DeleteGroupList(id),
+                        ),
                     ))
                     .unwrap();
             }
-            DialogInput::UpdateGroupListsOp(op) => {
-                sender.output(DialogOutput::UpdateGroupListsOp(op)).unwrap();
+            ColloscopeGroupListsInput::UpdateGroupListsOp(op) => {
+                sender
+                    .output(ColloscopeGroupListsOutput::UpdateOp(
+                        collomatique_ops::UpdateOp::GroupLists(op),
+                    ))
+                    .unwrap();
             }
-            DialogInput::PresentSelf => {
-                if !self.hidden {
-                    self.move_front = true;
-                }
+            ColloscopeGroupListsInput::PresentParent => {
+                sender
+                    .output(ColloscopeGroupListsOutput::PresentParent)
+                    .unwrap();
             }
-        }
-    }
-
-    fn post_view(&self, widgets: &mut Self::Widgets, _sender: ComponentSender<Self>) {
-        if self.move_front {
-            widgets.root_window.present();
         }
     }
 }

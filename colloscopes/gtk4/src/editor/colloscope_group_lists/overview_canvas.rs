@@ -13,13 +13,13 @@ use relm4::gtk;
 
 use collomatique_state_colloscopes::{GroupListId, StudentId};
 
-use super::super::colloscope_display::Rgb;
 use super::overview_layout::{
     CELL_H_PADDING, HEADER_NAME_HEIGHT, HEADER_STATUS_HEIGHT, HEADER_TOP_STRIPE_H, HitTarget,
     OverviewLayout, OverviewWidthHints, OverviewWidthOverrides, ROW_HEIGHT, Rect, ResizeHandle,
     USER_MAX_COL_W, USER_MIN_COL_W,
 };
 use super::overview_model::{OverviewCellState, OverviewModel};
+use crate::editor::colloscope::Rgb;
 
 const WHEEL_SCROLL_STEP_PX: f64 = 48.0;
 const FREEZE_SHADOW_SIZE: f64 = 6.0;

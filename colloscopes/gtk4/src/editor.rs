@@ -62,6 +62,7 @@ mod balancing;
 mod build_model;
 mod check_script;
 mod colloscope;
+mod colloscope_group_lists;
 mod diagnostics;
 mod entity_dialogs;
 mod export;
@@ -319,6 +320,7 @@ pub enum PanelNumbers {
     SlotPairings,
     Pairings,
     Colloscope,
+    ColloscopeGroupLists,
     Import,
     Export,
     AdvancedTools,
@@ -345,6 +347,7 @@ impl PanelNumbers {
             PanelNumbers::SlotPairings,
             PanelNumbers::Pairings,
             PanelNumbers::Colloscope,
+            PanelNumbers::ColloscopeGroupLists,
             PanelNumbers::Import,
             PanelNumbers::Export,
             PanelNumbers::AdvancedTools,
@@ -373,6 +376,7 @@ impl PanelNumbers {
             | PanelNumbers::SlotPairings
             | PanelNumbers::Pairings => SidebarSection::Constraints,
             PanelNumbers::Colloscope
+            | PanelNumbers::ColloscopeGroupLists
             | PanelNumbers::Import
             | PanelNumbers::Export
             | PanelNumbers::AdvancedTools => SidebarSection::ColloscopeAndTools,
@@ -396,6 +400,7 @@ impl PanelNumbers {
             PanelNumbers::ExtraSettings => "extra_settings",
             PanelNumbers::IncompatExceptions => "incompat_exceptions",
             PanelNumbers::Colloscope => "colloscope",
+            PanelNumbers::ColloscopeGroupLists => "colloscope_group_lists",
             PanelNumbers::Import => "import",
             PanelNumbers::Export => "export",
             PanelNumbers::AdvancedTools => "advanced_tools",
@@ -419,6 +424,7 @@ impl PanelNumbers {
             PanelNumbers::ExtraSettings => "Paramètres par élève",
             PanelNumbers::IncompatExceptions => "Exceptions d'incompatibilités",
             PanelNumbers::Colloscope => "Colloscope",
+            PanelNumbers::ColloscopeGroupLists => "Groupes de colle",
             PanelNumbers::Import => "Importer",
             PanelNumbers::Export => "Exporter",
             PanelNumbers::AdvancedTools => "Outils avancés",
@@ -442,6 +448,7 @@ impl PanelNumbers {
             PanelNumbers::SlotPairings => "insert-link-symbolic",
             PanelNumbers::Pairings => "view-dual-symbolic",
             PanelNumbers::Colloscope => "x-office-spreadsheet-symbolic",
+            PanelNumbers::ColloscopeGroupLists => "view-grid-symbolic",
             PanelNumbers::Import => "document-open-symbolic",
             PanelNumbers::Export => "document-send-symbolic",
             PanelNumbers::AdvancedTools => "applications-engineering-symbolic",
@@ -531,6 +538,7 @@ pub struct EditorPanel {
     settings: Controller<settings::Settings>,
     balancing: Controller<balancing::Balancing>,
     colloscope: Controller<colloscope::Colloscope>,
+    colloscope_group_lists: Controller<colloscope_group_lists::ColloscopeGroupLists>,
     import_panel: Controller<import_panel::ImportPanel>,
     export_panel: Controller<export_panel::ExportPanel>,
     advanced_tools: Controller<advanced_tools::AdvancedTools>,
@@ -868,6 +876,14 @@ impl EditorPanel {
         self.colloscope
             .sender()
             .send(colloscope::ColloscopeInput::Update(
+                self.data.get_data().get_inner_data().params.clone(),
+                self.data.get_data().get_inner_data().colloscope.clone(),
+                self.data.get_data().get_inner_data().display_config.clone(),
+            ))
+            .unwrap();
+        self.colloscope_group_lists
+            .sender()
+            .send(colloscope_group_lists::ColloscopeGroupListsInput::Update(
                 self.data.get_data().get_inner_data().params.clone(),
                 self.data.get_data().get_inner_data().colloscope.clone(),
                 self.data.get_data().get_inner_data().display_config.clone(),
@@ -1356,6 +1372,17 @@ impl Component for EditorPanel {
                     ColloscopeOutput::PresentParent => EditorInput::PresentParent,
                 });
 
+        let colloscope_group_lists = colloscope_group_lists::ColloscopeGroupLists::builder()
+            .launch(())
+            .forward(sender.input_sender(), |msg| match msg {
+                colloscope_group_lists::ColloscopeGroupListsOutput::UpdateOp(op) => {
+                    EditorInput::UpdateOp(op, PanelNumbers::ColloscopeGroupLists)
+                }
+                colloscope_group_lists::ColloscopeGroupListsOutput::PresentParent => {
+                    EditorInput::PresentParent
+                }
+            });
+
         let import_panel =
             import_panel::ImportPanel::builder()
                 .launch(())
@@ -1603,6 +1630,7 @@ impl Component for EditorPanel {
             settings,
             balancing,
             colloscope,
+            colloscope_group_lists,
             import_panel,
             export_panel,
             advanced_tools,
@@ -1738,6 +1766,9 @@ impl Component for EditorPanel {
                     model.incompat_exceptions.widget().clone().upcast()
                 }
                 PanelNumbers::Colloscope => model.colloscope.widget().clone().upcast(),
+                PanelNumbers::ColloscopeGroupLists => {
+                    model.colloscope_group_lists.widget().clone().upcast()
+                }
                 PanelNumbers::Import => model.import_panel.widget().clone().upcast(),
                 PanelNumbers::Export => model.export_panel.widget().clone().upcast(),
                 PanelNumbers::AdvancedTools => model.advanced_tools.widget().clone().upcast(),

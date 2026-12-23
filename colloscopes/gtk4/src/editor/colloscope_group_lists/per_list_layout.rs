@@ -596,9 +596,9 @@ mod tests {
     use collomatique_state::Id;
     use collomatique_state_colloscopes::ids::{GroupListId, StudentId};
 
+    use super::super::overview_model::OverviewPalette;
+    use super::super::per_list_model::{GroupBlock, StudentEntry};
     use super::*;
-    use crate::editor::colloscope::group_lists_window::overview_model::OverviewPalette;
-    use crate::editor::colloscope::group_lists_window::per_list_model::{GroupBlock, StudentEntry};
 
     fn make_student(id: u64, surname: &str, firstname: &str) -> StudentEntry {
         StudentEntry {

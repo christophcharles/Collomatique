@@ -481,10 +481,10 @@ mod tests {
     use collomatique_state::Id;
     use collomatique_state_colloscopes::ids::{GroupListId, StudentId};
 
-    use super::*;
-    use crate::editor::colloscope::group_lists_window::overview_model::{
+    use super::super::overview_model::{
         OverviewCell, OverviewCellState, OverviewColumn, OverviewPalette, OverviewRow,
     };
+    use super::*;
 
     fn sample_model(num_rows: usize, num_cols: usize) -> OverviewModel {
         let palette = OverviewPalette::default();

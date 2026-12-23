@@ -6,7 +6,7 @@ use collomatique_state_colloscopes::display_config::DisplayConfig;
 use collomatique_state_colloscopes::group_lists::GroupList;
 use collomatique_state_colloscopes::{GroupListId, StudentId, SubjectId};
 
-use super::super::colloscope_display::Rgb;
+use crate::editor::colloscope::Rgb;
 
 /// Result of editing student placements in a group list.
 #[derive(Debug, Clone)]

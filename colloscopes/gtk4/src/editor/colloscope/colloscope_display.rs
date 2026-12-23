@@ -34,7 +34,7 @@ mod grid_layout;
 mod grid_model;
 
 use grid_canvas::{ColloscopeGridCanvas, OpenPopoverTarget};
-pub(super) use grid_model::Rgb;
+pub(crate) use grid_model::Rgb;
 use grid_model::{
     GridModel, format_period_duration, format_slot_details, format_subjects_summary,
     format_teachers_summary,

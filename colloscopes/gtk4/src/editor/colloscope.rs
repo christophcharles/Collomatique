@@ -1,10 +1,12 @@
-use gtk::prelude::{BoxExt, ButtonExt, GtkWindowExt, ObjectExt, OrientableExt, WidgetExt};
+use gtk::prelude::{
+    BoxExt, ButtonExt, GtkWindowExt, ObjectExt, OrientableExt, ToggleButtonExt, WidgetExt,
+};
 use relm4::{
     Component, ComponentController, ComponentParts, ComponentSender, Controller, RelmWidgetExt,
 };
 use relm4::{adw, gtk};
 
-use collomatique_ops::{ColloscopeUpdateOp, DisplayConfigUpdateOp, GroupListsUpdateOp};
+use collomatique_ops::{ColloscopeUpdateOp, DisplayConfigUpdateOp};
 
 use crate::editor::build_model::{config_dialog, loading_dialog};
 use crate::editor::entity_dialogs::DirectEditRequest;
@@ -40,8 +42,9 @@ type ConfigDialog = config_dialog::Dialog<run_solver::strategy_extension::Extens
 mod appearance_dialog;
 mod blame_dialog;
 mod colloscope_display;
-mod group_lists_window;
 mod popovers;
+
+pub(crate) use colloscope_display::Rgb;
 
 /// Build the incremental epoch payload from the freshly-built model: every `StudentInGroup` base
 /// variable is solved first (epoch 0), then each `GroupInInterrogation` variable is solved in the
@@ -63,17 +66,12 @@ pub enum ColloscopeInput {
         collomatique_state_colloscopes::colloscopes::Colloscope,
         collomatique_state_colloscopes::display_config::DisplayConfig,
     ),
-    ShowGroupLists,
     ToggleFreezeHeaders(bool),
     ShowAppearanceDialog,
     AppearanceDialogAccepted(collomatique_ops::DisplayConfigContents),
     UpdateOp(collomatique_ops::UpdateOp),
     DirectEdit(DirectEditRequest),
     OpenImportPanel,
-
-    UpdateGroupList(group_lists_window::GroupListEdit),
-    ClearGroupList(collomatique_state_colloscopes::GroupListId),
-    UpdateGroupLists(GroupListsUpdateOp),
 
     SolveColloscopeClicked,
     ResetSolveConfig,
@@ -299,7 +297,6 @@ pub struct Colloscope {
     freeze_headers: bool,
 
     appearance_dialog: Controller<appearance_dialog::Dialog>,
-    group_lists_window: Controller<group_lists_window::Dialog>,
     colloscope_display: Controller<colloscope_display::Display>,
     blame_dialog: Controller<blame_dialog::Dialog>,
     config_dialog: Controller<ConfigDialog>,
@@ -666,13 +663,26 @@ impl Component for Colloscope {
                         },
                     },
                 },
-                gtk::Button {
-                    set_icon_name: "system-users-symbolic",
+                gtk::ToggleButton {
+                    set_active: true,
                     add_css_class: "flat",
                     add_css_class: "circular",
                     set_valign: gtk::Align::Center,
-                    set_tooltip_text: Some("Afficher les groupes de colle"),
-                    connect_clicked => ColloscopeInput::ShowGroupLists,
+                    #[watch]
+                    set_icon_name: if model.freeze_headers {
+                        "changes-prevent-symbolic"
+                    } else {
+                        "changes-allow-symbolic"
+                    },
+                    #[watch]
+                    set_tooltip_text: Some(if model.freeze_headers {
+                        "Volets figés : cliquer pour déverrouiller les en-têtes et les colonnes de gauche"
+                    } else {
+                        "Volets libres : cliquer pour figer les en-têtes et les colonnes de gauche"
+                    }),
+                    connect_toggled[sender] => move |btn| {
+                        sender.input(ColloscopeInput::ToggleFreezeHeaders(btn.is_active()));
+                    },
                 },
                 #[name(options_menu_button)]
                 gtk::MenuButton {
@@ -691,36 +701,6 @@ impl Component for Colloscope {
                             set_margin_start: 6,
                             set_margin_end: 6,
                             set_width_request: 260,
-
-                            gtk::Box {
-                                set_orientation: gtk::Orientation::Horizontal,
-                                set_spacing: 12,
-                                set_margin_top: 4,
-                                set_margin_bottom: 4,
-                                set_margin_start: 8,
-                                set_margin_end: 8,
-
-                                gtk::Label {
-                                    set_label: "Figer les volets",
-                                    set_use_markup: false,
-                                    set_halign: gtk::Align::Start,
-                                    set_xalign: 0.0,
-                                    set_valign: gtk::Align::Center,
-                                    set_hexpand: true,
-                                },
-
-                                gtk::Switch {
-                                    set_valign: gtk::Align::Center,
-                                    set_active: true,
-                                    set_tooltip_text: Some(
-                                        "Figer les en-têtes et les colonnes de gauche lors du défilement",
-                                    ),
-                                    connect_state_set[sender] => move |_switch, state| {
-                                        sender.input(ColloscopeInput::ToggleFreezeHeaders(state));
-                                        gtk::glib::Propagation::Proceed
-                                    },
-                                },
-                            },
 
                             #[name(first_week_btn)]
                             gtk::Button {
@@ -967,22 +947,6 @@ impl Component for Colloscope {
                 appearance_dialog::DialogOutput::PresentParent => ColloscopeInput::PresentParent,
             });
 
-        let group_lists_window = group_lists_window::Dialog::builder()
-            .transient_for(&root)
-            .launch(())
-            .forward(sender.input_sender(), |msg| match msg {
-                group_lists_window::DialogOutput::UpdateGroupList(edit) => {
-                    ColloscopeInput::UpdateGroupList(edit)
-                }
-                group_lists_window::DialogOutput::ClearGroupList(id) => {
-                    ColloscopeInput::ClearGroupList(id)
-                }
-                group_lists_window::DialogOutput::UpdateGroupListsOp(op) => {
-                    ColloscopeInput::UpdateGroupLists(op)
-                }
-                group_lists_window::DialogOutput::PresentParent => ColloscopeInput::PresentParent,
-            });
-
         let colloscope_display = colloscope_display::Display::builder().launch(()).forward(
             sender.input_sender(),
             |msg| match msg {
@@ -1032,7 +996,6 @@ impl Component for Colloscope {
             ),
             freeze_headers: true,
             appearance_dialog,
-            group_lists_window,
             colloscope_display,
             blame_dialog,
             config_dialog,
@@ -1164,14 +1127,6 @@ impl Component for Colloscope {
                 }
 
                 if display_changed {
-                    self.group_lists_window
-                        .sender()
-                        .send(group_lists_window::DialogInput::Update(
-                            self.params.clone(),
-                            self.colloscope.clone(),
-                            self.display_config.clone(),
-                        ))
-                        .unwrap();
                     self.update_colloscope_display();
                 }
             }
@@ -1204,12 +1159,6 @@ impl Component for Colloscope {
             ColloscopeInput::OpenImportPanel => {
                 sender.output(ColloscopeOutput::OpenImportPanel).unwrap();
             }
-            ColloscopeInput::ShowGroupLists => {
-                self.group_lists_window
-                    .sender()
-                    .send(group_lists_window::DialogInput::Show)
-                    .unwrap();
-            }
             ColloscopeInput::ToggleFreezeHeaders(frozen) => {
                 if self.freeze_headers == frozen {
                     return;
@@ -1218,37 +1167,6 @@ impl Component for Colloscope {
                 self.colloscope_display
                     .sender()
                     .send(colloscope_display::DisplayInput::SetFrozen(frozen))
-                    .unwrap();
-            }
-            ColloscopeInput::UpdateGroupList(group_lists_window::GroupListEdit {
-                group_list_id,
-                placements,
-            }) => {
-                sender
-                    .output(ColloscopeOutput::UpdateOp(
-                        collomatique_ops::UpdateOp::Colloscope(
-                            ColloscopeUpdateOp::UpdateColloscopeGroupList(
-                                group_list_id,
-                                placements,
-                            ),
-                        ),
-                    ))
-                    .unwrap();
-            }
-            ColloscopeInput::ClearGroupList(group_list_id) => {
-                sender
-                    .output(ColloscopeOutput::UpdateOp(
-                        collomatique_ops::UpdateOp::Colloscope(ColloscopeUpdateOp::EraseGroupList(
-                            group_list_id,
-                        )),
-                    ))
-                    .unwrap();
-            }
-            ColloscopeInput::UpdateGroupLists(op) => {
-                sender
-                    .output(ColloscopeOutput::UpdateOp(
-                        collomatique_ops::UpdateOp::GroupLists(op),
-                    ))
                     .unwrap();
             }
             ColloscopeInput::EraseColloscopeClicked => {

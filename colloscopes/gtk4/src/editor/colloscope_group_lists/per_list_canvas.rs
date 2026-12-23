@@ -12,13 +12,13 @@ use relm4::gtk;
 
 use collomatique_state_colloscopes::StudentId;
 
-use super::super::colloscope_display::Rgb;
 use super::per_list_layout::{
     CELL_H_PADDING, HEADER_TOP_STRIPE_H, HitTarget, MIN_VESSEL_W, PANE_GAP, PerListLayout,
     PerListWidthHints, PerListWidthOverrides, Rect, ResizeHandle, SCROLLBAR_WIDTH, ScrollbarPane,
     USER_MAX_COL_W, USER_MIN_COL_W, VESSEL_ROW_HEIGHT,
 };
 use super::per_list_model::{DropTarget, PerListModel};
+use crate::editor::colloscope::Rgb;
 
 const WHEEL_SCROLL_STEP_PX: f64 = 48.0;
 const FREEZE_SHADOW_SIZE: f64 = 6.0;

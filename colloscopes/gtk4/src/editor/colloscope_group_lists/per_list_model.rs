@@ -5,10 +5,10 @@ use collomatique_state_colloscopes::colloscopes::Colloscope;
 use collomatique_state_colloscopes::display_config::DisplayConfig;
 use collomatique_state_colloscopes::{GroupListId, StudentId};
 
-use super::super::colloscope_display::Rgb;
 use super::overview_model::{
     OverviewPalette, format_group_full_label, format_group_short_label, group_list_placements,
 };
+use crate::editor::colloscope::Rgb;
 
 /// One student displayed either inside a group or in the floating "Sans groupe" vessel.
 #[derive(Debug, Clone, PartialEq, Eq)]
