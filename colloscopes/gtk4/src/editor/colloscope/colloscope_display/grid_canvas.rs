@@ -6,7 +6,7 @@ use gtk::graphene;
 use gtk::pango;
 use gtk::prelude::{
     AdjustmentExt, EventControllerExt, GestureDragExt, GestureExt, GestureSingleExt, SnapshotExt,
-    WidgetExt,
+    WidgetExt, WidgetExtManual,
 };
 use gtk::subclass::prelude::*;
 use relm4::gtk;
@@ -22,6 +22,267 @@ use super::grid_model::{CellState, GridModel, GridRow, Rgb};
 
 const WHEEL_SCROLL_STEP_PX: f64 = 48.0;
 const FREEZE_SHADOW_SIZE: f64 = 6.0;
+const DRAG_THRESHOLD_PX: f64 = 6.0;
+const AUTO_SCROLL_MARGIN_PX: f64 = 38.0;
+const AUTO_SCROLL_MAX_SPEED_PX: f64 = 12.0;
+const INSERT_GAP_PX: f64 = 22.0;
+const GAP_ANIM_TAU_SECS: f64 = 0.055;
+const GAP_SNAP_EPSILON: f64 = 0.002;
+const GAP_DRAW_THRESHOLD: f64 = 0.03;
+
+#[derive(Debug, Clone)]
+enum DragMode {
+    None,
+    Resize {
+        handle: ResizeHandle,
+        start_val: f64,
+        start_scroll_x: f64,
+    },
+    PendingSlot {
+        slot_id: SlotId,
+        row: usize,
+        block_idx: usize,
+        local_idx: usize,
+        label: String,
+        start_x: f64,
+        start_y: f64,
+    },
+    ActiveSlot {
+        slot_id: SlotId,
+        row: usize,
+        block_idx: usize,
+        local_idx: usize,
+        slot_count: usize,
+        label: String,
+        start_x: f64,
+        start_y: f64,
+        cur_x: f64,
+        cur_y: f64,
+        active_insert: Option<usize>,
+    },
+    PendingSubject {
+        subject_id: SubjectId,
+        block_idx: usize,
+        label: String,
+        start_x: f64,
+        start_y: f64,
+    },
+    ActiveSubject {
+        subject_id: SubjectId,
+        block_idx: usize,
+        label: String,
+        start_x: f64,
+        start_y: f64,
+        cur_x: f64,
+        cur_y: f64,
+        active_insert: Option<usize>,
+    },
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum GapKind {
+    Slot {
+        block_idx: usize,
+        first_row: usize,
+        slot_count: usize,
+    },
+    Subject {
+        block_count: usize,
+    },
+}
+
+#[derive(Debug, Clone)]
+struct ReorderGapState {
+    kind: GapKind,
+    /// Opening fraction in `[0.0, 1.0]` for each boundary `0..=count`.
+    gaps: Vec<f64>,
+    /// Currently targeted insertion boundary, or `None` when closing / in no-op zone.
+    target: Option<usize>,
+}
+
+impl ReorderGapState {
+    fn new_slot(
+        block_idx: usize,
+        first_row: usize,
+        slot_count: usize,
+        target: Option<usize>,
+    ) -> Self {
+        Self {
+            kind: GapKind::Slot {
+                block_idx,
+                first_row,
+                slot_count,
+            },
+            gaps: vec![0.0; slot_count + 1],
+            target,
+        }
+    }
+
+    fn new_subject(block_count: usize, target: Option<usize>) -> Self {
+        Self {
+            kind: GapKind::Subject { block_count },
+            gaps: vec![0.0; block_count + 1],
+            target,
+        }
+    }
+
+    /// Advances all boundary openings exponentially toward `self.target`.
+    /// Returns `true` if any gap value changed.
+    fn step(&mut self, dt_secs: f64) -> bool {
+        let dt = dt_secs.clamp(0.0, 0.05);
+        let factor = 1.0 - (-dt / GAP_ANIM_TAU_SECS).exp();
+        let mut changed = false;
+        for (i, g) in self.gaps.iter_mut().enumerate() {
+            let goal = if self.target == Some(i) { 1.0 } else { 0.0 };
+            let diff = goal - *g;
+            if diff.abs() == 0.0 {
+                continue;
+            }
+            if diff.abs() < GAP_SNAP_EPSILON {
+                *g = goal;
+            } else {
+                *g += diff * factor;
+            }
+            changed = true;
+        }
+        changed
+    }
+
+    fn is_all_zero(&self) -> bool {
+        self.gaps.iter().all(|&g| g <= 0.0)
+    }
+
+    fn total_extra_height(&self) -> f64 {
+        self.gaps.iter().sum::<f64>() * INSERT_GAP_PX
+    }
+
+    fn row_y_offset(&self, row_idx: usize, row_block_idx: usize) -> f64 {
+        match self.kind {
+            GapKind::Slot {
+                first_row,
+                slot_count,
+                ..
+            } => {
+                let r_end = first_row + slot_count;
+                if row_idx < first_row {
+                    0.0
+                } else if row_idx < r_end {
+                    let local = row_idx - first_row;
+                    self.gaps[0..=local].iter().sum::<f64>() * INSERT_GAP_PX
+                } else {
+                    self.total_extra_height()
+                }
+            }
+            GapKind::Subject { .. } => {
+                let end = (row_block_idx + 1).min(self.gaps.len());
+                self.gaps[0..end].iter().sum::<f64>() * INSERT_GAP_PX
+            }
+        }
+    }
+
+    fn subject_block_span_adjusted(&self, b_idx: usize, base_y: f64, base_h: f64) -> (f64, f64) {
+        match self.kind {
+            GapKind::Slot { block_idx, .. } => {
+                if b_idx < block_idx {
+                    (base_y, base_h)
+                } else if b_idx == block_idx {
+                    (base_y, base_h + self.total_extra_height())
+                } else {
+                    (base_y + self.total_extra_height(), base_h)
+                }
+            }
+            GapKind::Subject { .. } => {
+                let end = (b_idx + 1).min(self.gaps.len());
+                let shift = self.gaps[0..end].iter().sum::<f64>() * INSERT_GAP_PX;
+                (base_y + shift, base_h)
+            }
+        }
+    }
+
+    /// Vertical shift for inter-subject gap `gap_idx` (situated between subject
+    /// block `gap_idx` and subject block `gap_idx + 1`).
+    fn subject_gap_y_offset(&self, gap_idx: usize) -> f64 {
+        match self.kind {
+            GapKind::Slot { block_idx, .. } => {
+                if gap_idx < block_idx {
+                    0.0
+                } else {
+                    self.total_extra_height()
+                }
+            }
+            GapKind::Subject { .. } => {
+                let end = (gap_idx + 1).min(self.gaps.len());
+                self.gaps[0..end].iter().sum::<f64>() * INSERT_GAP_PX
+            }
+        }
+    }
+
+    /// Returns `(band_y, band_h)` in content space for insertion boundary `i`.
+    fn insertion_band_span(&self, layout: &GridLayout, boundary_idx: usize) -> Option<(f64, f64)> {
+        let opening = *self.gaps.get(boundary_idx)?;
+        if opening <= GAP_DRAW_THRESHOLD {
+            return None;
+        }
+        let h = opening * INSERT_GAP_PX;
+        let prior_shift = self.gaps[0..boundary_idx].iter().sum::<f64>() * INSERT_GAP_PX;
+        let base_y = match self.kind {
+            GapKind::Slot {
+                block_idx,
+                first_row,
+                slot_count,
+            } => {
+                if boundary_idx < slot_count {
+                    *layout.row_y.get(first_row + boundary_idx)?
+                } else {
+                    let &(by, bh) = layout.subject_block_spans.get(block_idx)?;
+                    by + bh
+                }
+            }
+            GapKind::Subject { block_count } => {
+                if boundary_idx < block_count {
+                    layout.subject_block_spans.get(boundary_idx)?.0
+                } else {
+                    let &(by, bh) = layout.subject_block_spans.last()?;
+                    by + bh
+                }
+            }
+        };
+        Some((base_y + prior_shift, h))
+    }
+
+    /// Whether a slot-drag insertion gap is visibly open immediately above `row_idx`.
+    fn has_open_slot_gap_above(&self, row_idx: usize) -> bool {
+        match self.kind {
+            GapKind::Slot {
+                first_row,
+                slot_count,
+                ..
+            } if row_idx >= first_row && row_idx < first_row + slot_count => {
+                let local = row_idx - first_row;
+                self.gaps
+                    .get(local)
+                    .is_some_and(|&g| g > GAP_DRAW_THRESHOLD)
+            }
+            _ => false,
+        }
+    }
+
+    /// Whether a slot-drag insertion gap is visibly open immediately below the
+    /// last row of its subject block.
+    fn has_open_slot_gap_below_last(&self, row_idx: usize) -> bool {
+        match self.kind {
+            GapKind::Slot {
+                first_row,
+                slot_count,
+                ..
+            } if slot_count > 0 && row_idx + 1 == first_row + slot_count => self
+                .gaps
+                .get(slot_count)
+                .is_some_and(|&g| g > GAP_DRAW_THRESHOLD),
+            _ => false,
+        }
+    }
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) enum OpenPopoverTarget {
@@ -53,6 +314,8 @@ type SubjectBlockClickCallback = Box<dyn Fn(SubjectId, gdk::Rectangle)>;
 type EmptySubjectRowClickCallback = Box<dyn Fn(SubjectId, gdk::Rectangle)>;
 type TeachersCornerClickCallback = Box<dyn Fn(gdk::Rectangle)>;
 type SubjectsCornerClickCallback = Box<dyn Fn(gdk::Rectangle)>;
+type SlotReorderedCallback = Box<dyn Fn(SlotId, usize)>;
+type SubjectReorderedCallback = Box<dyn Fn(SubjectId, usize)>;
 type ScrolledCallback = Box<dyn Fn()>;
 
 mod imp {
@@ -70,7 +333,10 @@ mod imp {
         pub(super) viewport_h: Cell<f64>,
         pub(super) hovered: Cell<HitTarget>,
         pub(super) hovered_resize: Cell<Option<ResizeHandle>>,
-        pub(super) active_resize: Cell<Option<(ResizeHandle, f64, f64)>>,
+        pub(super) drag_mode: RefCell<DragMode>,
+        pub(super) gap_state: RefCell<Option<ReorderGapState>>,
+        pub(super) tick_callback_id: RefCell<Option<gtk::TickCallbackId>>,
+        pub(super) last_frame_time_us: Cell<Option<i64>>,
         pub(super) suppress_click: Cell<bool>,
         pub(super) open_target: Cell<Option<OpenCoords>>,
         pub(super) hadj: gtk::Adjustment,
@@ -84,6 +350,8 @@ mod imp {
         pub(super) on_empty_subject_row_clicked: RefCell<Option<EmptySubjectRowClickCallback>>,
         pub(super) on_teachers_corner_clicked: RefCell<Option<TeachersCornerClickCallback>>,
         pub(super) on_subjects_corner_clicked: RefCell<Option<SubjectsCornerClickCallback>>,
+        pub(super) on_slot_reordered: RefCell<Option<SlotReorderedCallback>>,
+        pub(super) on_subject_reordered: RefCell<Option<SubjectReorderedCallback>>,
         pub(super) on_scrolled: RefCell<Option<ScrolledCallback>>,
     }
 
@@ -101,7 +369,10 @@ mod imp {
                 viewport_h: Cell::new(0.0),
                 hovered: Cell::new(HitTarget::None),
                 hovered_resize: Cell::new(None),
-                active_resize: Cell::new(None),
+                drag_mode: RefCell::new(DragMode::None),
+                gap_state: RefCell::new(None),
+                tick_callback_id: RefCell::new(None),
+                last_frame_time_us: Cell::new(None),
                 suppress_click: Cell::new(false),
                 open_target: Cell::new(None),
                 hadj: gtk::Adjustment::new(0.0, 0.0, 0.0, 48.0, 200.0, 0.0),
@@ -115,6 +386,8 @@ mod imp {
                 on_empty_subject_row_clicked: RefCell::new(None),
                 on_teachers_corner_clicked: RefCell::new(None),
                 on_subjects_corner_clicked: RefCell::new(None),
+                on_slot_reordered: RefCell::new(None),
+                on_subject_reordered: RefCell::new(None),
                 on_scrolled: RefCell::new(None),
             }
         }
@@ -195,22 +468,22 @@ mod imp {
             }
             obj.add_controller(motion);
 
-            // Drag gesture: resize column dividers
+            // Drag gesture: column divider resize & slot/subject drag-and-drop reordering
             let drag = gtk::GestureDrag::new();
             drag.set_button(gdk::BUTTON_PRIMARY);
             {
                 let obj_weak = obj.downgrade();
                 drag.connect_drag_begin(move |_, start_x, start_y| {
                     if let Some(obj) = obj_weak.upgrade() {
-                        obj.handle_resize_drag_begin(start_x, start_y);
+                        obj.handle_drag_begin(start_x, start_y);
                     }
                 });
             }
             {
                 let obj_weak = obj.downgrade();
-                drag.connect_drag_update(move |_, offset_x, _offset_y| {
+                drag.connect_drag_update(move |_, offset_x, offset_y| {
                     if let Some(obj) = obj_weak.upgrade() {
-                        obj.handle_resize_drag_update(offset_x);
+                        obj.handle_drag_update(offset_x, offset_y);
                     }
                 });
             }
@@ -218,7 +491,7 @@ mod imp {
                 let obj_weak = obj.downgrade();
                 drag.connect_drag_end(move |_, _offset_x, _offset_y| {
                     if let Some(obj) = obj_weak.upgrade() {
-                        obj.handle_resize_drag_end();
+                        obj.handle_drag_end(true);
                     }
                 });
             }
@@ -226,11 +499,28 @@ mod imp {
                 let obj_weak = obj.downgrade();
                 drag.connect_cancel(move |_, _| {
                     if let Some(obj) = obj_weak.upgrade() {
-                        obj.handle_resize_drag_end();
+                        obj.handle_drag_end(false);
                     }
                 });
             }
             obj.add_controller(drag);
+
+            // Key controller: Escape cancels an active reorder drag
+            let key = gtk::EventControllerKey::new();
+            {
+                let obj_weak = obj.downgrade();
+                key.connect_key_pressed(move |_, keyval, _keycode, _state| {
+                    let Some(obj) = obj_weak.upgrade() else {
+                        return glib::Propagation::Proceed;
+                    };
+                    if keyval == gdk::Key::Escape {
+                        obj.handle_escape_key()
+                    } else {
+                        glib::Propagation::Proceed
+                    }
+                });
+            }
+            obj.add_controller(key);
 
             // Click gesture: double-click divider reset & open interrogation popover
             let click = gtk::GestureClick::new();
@@ -271,6 +561,16 @@ mod imp {
             obj.connect_query_tooltip(|widget, x, y, _keyboard_mode, tooltip| {
                 widget.handle_query_tooltip(x as f64, y as f64, tooltip)
             });
+
+            obj.connect_unmap(|widget| {
+                widget.cancel_drag_immediate();
+            });
+        }
+
+        fn dispose(&self) {
+            self.obj().stop_tick_callback();
+            *self.drag_mode.borrow_mut() = DragMode::None;
+            *self.gap_state.borrow_mut() = None;
         }
     }
 
@@ -382,6 +682,20 @@ impl ColloscopeGridCanvas {
         *self.imp().on_subjects_corner_clicked.borrow_mut() = Some(Box::new(f));
     }
 
+    pub fn set_on_slot_reordered<F>(&self, f: F)
+    where
+        F: Fn(SlotId, usize) + 'static,
+    {
+        *self.imp().on_slot_reordered.borrow_mut() = Some(Box::new(f));
+    }
+
+    pub fn set_on_subject_reordered<F>(&self, f: F)
+    where
+        F: Fn(SubjectId, usize) + 'static,
+    {
+        *self.imp().on_subject_reordered.borrow_mut() = Some(Box::new(f));
+    }
+
     pub fn set_on_scrolled<F>(&self, f: F)
     where
         F: Fn() + 'static,
@@ -415,10 +729,17 @@ impl ColloscopeGridCanvas {
         let hints = self.measure_width_hints(&model);
 
         let imp = self.imp();
+        let is_resizing = matches!(*imp.drag_mode.borrow(), DragMode::Resize { .. });
+        if !is_resizing {
+            self.cancel_drag_immediate();
+        } else {
+            self.reset_gap_animation();
+        }
+
         *imp.width_hints.borrow_mut() = hints;
         *imp.model.borrow_mut() = model;
 
-        if imp.active_resize.get().is_none() {
+        if matches!(*imp.drag_mode.borrow(), DragMode::None) {
             imp.hovered.set(HitTarget::None);
             imp.hovered_resize.set(None);
             self.set_cursor_from_name(None);
@@ -432,7 +753,7 @@ impl ColloscopeGridCanvas {
         if imp.frozen.get() != frozen {
             imp.frozen.set(frozen);
             imp.hovered.set(HitTarget::None);
-            if imp.active_resize.get().is_none() {
+            if matches!(*imp.drag_mode.borrow(), DragMode::None) {
                 imp.hovered_resize.set(None);
                 self.set_cursor_from_name(None);
             }
@@ -497,10 +818,11 @@ impl ColloscopeGridCanvas {
             (vw * 0.85).max(80.0),
             vw,
         );
+        let v_upper = layout.total_height.max(sy + vh).max(vh);
         Self::configure_adjustment_if_changed(
             &imp.vadj,
             sy,
-            layout.total_height.max(vh),
+            v_upper,
             ROW_HEIGHT,
             (vh * 0.85).max(80.0),
             vh,
@@ -614,7 +936,7 @@ impl ColloscopeGridCanvas {
 
     fn handle_motion(&self, x: f64, y: f64) {
         let imp = self.imp();
-        if imp.active_resize.get().is_some() {
+        if !matches!(*imp.drag_mode.borrow(), DragMode::None) {
             return;
         }
 
@@ -642,50 +964,58 @@ impl ColloscopeGridCanvas {
         let target = imp.layout.borrow().hit_test(x, y, sx, sy, vw, vh, frozen);
         if cleared_resize || imp.hovered.get() != target {
             imp.hovered.set(target);
-            let clickable = match target {
-                HitTarget::Cell { row, col } => imp
-                    .model
-                    .borrow()
-                    .rows
-                    .get(row)
-                    .and_then(|r| r.as_slot())
-                    .and_then(|r| r.cells.get(col))
-                    .is_some_and(|c| c.is_clickable()),
-                HitTarget::WeekHeader { col } => col < imp.model.borrow().weeks.len(),
-                HitTarget::PeriodHeader { period_idx } => {
-                    period_idx < imp.model.borrow().periods.len()
+            let cursor = {
+                let model = imp.model.borrow();
+                match target {
+                    HitTarget::Cell { row, col } => model
+                        .rows
+                        .get(row)
+                        .and_then(|r| r.as_slot())
+                        .and_then(|r| r.cells.get(col))
+                        .is_some_and(|c| c.is_clickable())
+                        .then_some("pointer"),
+                    HitTarget::WeekHeader { col } => (col < model.weeks.len()).then_some("pointer"),
+                    HitTarget::PeriodHeader { period_idx } => {
+                        (period_idx < model.periods.len()).then_some("pointer")
+                    }
+                    HitTarget::RowHeader { row } => {
+                        model.rows.get(row).and_then(|r| r.as_slot()).map(|r| {
+                            let draggable = model
+                                .subject_blocks
+                                .get(r.subject_block_index)
+                                .is_some_and(|b| b.row_count >= 2);
+                            if draggable { "grab" } else { "pointer" }
+                        })
+                    }
+                    HitTarget::SubjectBlockHeader { block_idx } => (block_idx
+                        < model.subject_blocks.len())
+                    .then_some(if model.subject_blocks.len() >= 2 {
+                        "grab"
+                    } else {
+                        "pointer"
+                    }),
+                    HitTarget::EmptySubjectRow { row } => model
+                        .rows
+                        .get(row)
+                        .is_some_and(|r| r.is_placeholder())
+                        .then_some("pointer"),
+                    HitTarget::CornerHeader {
+                        col: CornerColKind::Subject,
+                    } => (model.total_subject_count > 0).then_some("pointer"),
+                    HitTarget::CornerHeader {
+                        col: CornerColKind::Teacher,
+                    } => (model.total_teacher_count > 0).then_some("pointer"),
+                    _ => None,
                 }
-                HitTarget::RowHeader { row } => imp
-                    .model
-                    .borrow()
-                    .rows
-                    .get(row)
-                    .is_some_and(|r| !r.is_placeholder()),
-                HitTarget::SubjectBlockHeader { block_idx } => {
-                    block_idx < imp.model.borrow().subject_blocks.len()
-                }
-                HitTarget::EmptySubjectRow { row } => imp
-                    .model
-                    .borrow()
-                    .rows
-                    .get(row)
-                    .is_some_and(|r| r.is_placeholder()),
-                HitTarget::CornerHeader {
-                    col: CornerColKind::Subject,
-                } => imp.model.borrow().total_subject_count > 0,
-                HitTarget::CornerHeader {
-                    col: CornerColKind::Teacher,
-                } => imp.model.borrow().total_teacher_count > 0,
-                _ => false,
             };
-            self.set_cursor_from_name(if clickable { Some("pointer") } else { None });
+            self.set_cursor_from_name(cursor);
             self.queue_draw();
         }
     }
 
     fn handle_leave(&self) {
         let imp = self.imp();
-        if imp.active_resize.get().is_some() {
+        if !matches!(*imp.drag_mode.borrow(), DragMode::None) {
             return;
         }
         let had_hover = imp.hovered.get() != HitTarget::None;
@@ -697,47 +1027,303 @@ impl ColloscopeGridCanvas {
         }
     }
 
-    fn handle_resize_drag_begin(&self, start_x: f64, start_y: f64) {
+    fn handle_drag_begin(&self, start_x: f64, start_y: f64) {
         let imp = self.imp();
-        let handle = imp.layout.borrow().hit_test_resize_handle(
-            start_x,
-            start_y,
-            imp.scroll_x.get(),
-            imp.scroll_y.get(),
-            imp.viewport_w.get(),
-            imp.viewport_h.get(),
-            imp.frozen.get(),
-        );
-        let Some(handle) = handle else {
-            return;
-        };
+        let sx = imp.scroll_x.get();
+        let sy = imp.scroll_y.get();
+        let vw = imp.viewport_w.get();
+        let vh = imp.viewport_h.get();
+        let frozen = imp.frozen.get();
 
-        let start_width = {
-            let layout = imp.layout.borrow();
-            match handle {
-                ResizeHandle::Subject => layout.subject_col_w,
-                ResizeHandle::Teacher => layout.teacher_col_w,
-                ResizeHandle::Time => layout.time_col_w,
-                ResizeHandle::Week { .. } => layout.week_col_w,
+        // Priority 1: Column resize handles always win.
+        if let Some(handle) = imp
+            .layout
+            .borrow()
+            .hit_test_resize_handle(start_x, start_y, sx, sy, vw, vh, frozen)
+        {
+            let start_val = {
+                let layout = imp.layout.borrow();
+                match handle {
+                    ResizeHandle::Subject => layout.subject_col_w,
+                    ResizeHandle::Teacher => layout.teacher_col_w,
+                    ResizeHandle::Time => layout.time_col_w,
+                    ResizeHandle::Week { .. } => layout.week_col_w,
+                }
+            };
+
+            *imp.drag_mode.borrow_mut() = DragMode::Resize {
+                handle,
+                start_val,
+                start_scroll_x: sx,
+            };
+            imp.hovered_resize.set(Some(handle));
+            imp.hovered.set(HitTarget::None);
+            imp.suppress_click.set(true);
+            self.set_cursor_from_name(Some("col-resize"));
+            self.notify_scrolled();
+            self.queue_draw();
+            return;
+        }
+
+        // Priority 2: Potential slot or subject drag (commits once moved past DRAG_THRESHOLD_PX).
+        let target = imp
+            .layout
+            .borrow()
+            .hit_test(start_x, start_y, sx, sy, vw, vh, frozen);
+        let pending = {
+            let model = imp.model.borrow();
+            match target {
+                HitTarget::RowHeader { row } => {
+                    model.rows.get(row).and_then(|r| r.as_slot()).and_then(|s| {
+                        let block = model.subject_blocks.get(s.subject_block_index)?;
+                        if block.row_count < 2 {
+                            return None;
+                        }
+                        let local_idx = row.checked_sub(block.first_row)?;
+                        Some(DragMode::PendingSlot {
+                            slot_id: s.slot_id,
+                            row,
+                            block_idx: s.subject_block_index,
+                            local_idx,
+                            label: format!("{} · {}", s.teacher_name, s.slot_time),
+                            start_x,
+                            start_y,
+                        })
+                    })
+                }
+                HitTarget::SubjectBlockHeader { block_idx } => {
+                    if model.subject_blocks.len() < 2 {
+                        None
+                    } else {
+                        model
+                            .subject_blocks
+                            .get(block_idx)
+                            .map(|b| DragMode::PendingSubject {
+                                subject_id: b.subject_id,
+                                block_idx,
+                                label: b.subject_name.clone(),
+                                start_x,
+                                start_y,
+                            })
+                    }
+                }
+                _ => None,
             }
         };
-
-        imp.active_resize
-            .set(Some((handle, start_width, imp.scroll_x.get())));
-        imp.hovered_resize.set(Some(handle));
-        imp.hovered.set(HitTarget::None);
-        imp.suppress_click.set(true);
-        self.set_cursor_from_name(Some("col-resize"));
-        self.notify_scrolled();
-        self.queue_draw();
+        if let Some(mode) = pending {
+            *imp.drag_mode.borrow_mut() = mode;
+        }
     }
 
-    fn handle_resize_drag_update(&self, offset_x: f64) {
+    fn handle_drag_update(&self, offset_x: f64, offset_y: f64) {
         let imp = self.imp();
-        let Some((handle, start_w, start_scroll_x)) = imp.active_resize.get() else {
-            return;
-        };
+        let mode_snapshot = imp.drag_mode.borrow().clone();
+        match mode_snapshot {
+            DragMode::None => {}
+            DragMode::Resize {
+                handle,
+                start_val,
+                start_scroll_x,
+            } => {
+                self.update_resize_drag(handle, start_val, start_scroll_x, offset_x);
+            }
+            DragMode::PendingSlot {
+                slot_id,
+                row,
+                block_idx,
+                local_idx,
+                label,
+                start_x,
+                start_y,
+            } => {
+                if offset_x.hypot(offset_y) < DRAG_THRESHOLD_PX {
+                    return;
+                }
+                let Some((first_row, slot_count)) = imp
+                    .model
+                    .borrow()
+                    .subject_blocks
+                    .get(block_idx)
+                    .map(|b| (b.first_row, b.row_count))
+                else {
+                    *imp.drag_mode.borrow_mut() = DragMode::None;
+                    return;
+                };
+                if slot_count < 2 {
+                    *imp.drag_mode.borrow_mut() = DragMode::None;
+                    return;
+                }
+                let cur_x = start_x + offset_x;
+                let cur_y = start_y + offset_y;
+                let content_y = cur_y + imp.scroll_y.get();
+                let active_insert = {
+                    let layout = imp.layout.borrow();
+                    compute_slot_insert_index(
+                        &layout.row_y,
+                        &layout.row_heights,
+                        first_row,
+                        slot_count,
+                        local_idx,
+                        content_y,
+                    )
+                };
+                *imp.drag_mode.borrow_mut() = DragMode::ActiveSlot {
+                    slot_id,
+                    row,
+                    block_idx,
+                    local_idx,
+                    slot_count,
+                    label,
+                    start_x,
+                    start_y,
+                    cur_x,
+                    cur_y,
+                    active_insert,
+                };
+                *imp.gap_state.borrow_mut() = Some(ReorderGapState::new_slot(
+                    block_idx,
+                    first_row,
+                    slot_count,
+                    active_insert,
+                ));
+                imp.suppress_click.set(true);
+                imp.hovered.set(HitTarget::None);
+                imp.hovered_resize.set(None);
+                self.set_cursor_from_name(Some("grabbing"));
+                self.grab_focus();
+                self.notify_scrolled();
+                self.ensure_tick_callback();
+                self.queue_draw();
+            }
+            DragMode::ActiveSlot {
+                block_idx,
+                local_idx,
+                slot_count,
+                start_x,
+                start_y,
+                ..
+            } => {
+                let cur_x = start_x + offset_x;
+                let cur_y = start_y + offset_y;
+                let content_y = cur_y + imp.scroll_y.get();
+                let first_row = imp
+                    .model
+                    .borrow()
+                    .subject_blocks
+                    .get(block_idx)
+                    .map(|b| b.first_row);
+                let active_insert = first_row.and_then(|fr| {
+                    let layout = imp.layout.borrow();
+                    compute_slot_insert_index(
+                        &layout.row_y,
+                        &layout.row_heights,
+                        fr,
+                        slot_count,
+                        local_idx,
+                        content_y,
+                    )
+                });
+                if let DragMode::ActiveSlot {
+                    cur_x: ref mut x,
+                    cur_y: ref mut y,
+                    active_insert: ref mut ins,
+                    ..
+                } = *imp.drag_mode.borrow_mut()
+                {
+                    *x = cur_x;
+                    *y = cur_y;
+                    *ins = active_insert;
+                }
+                if let Some(gs) = imp.gap_state.borrow_mut().as_mut() {
+                    gs.target = active_insert;
+                }
+                self.ensure_tick_callback();
+                self.queue_draw();
+            }
+            DragMode::PendingSubject {
+                subject_id,
+                block_idx,
+                label,
+                start_x,
+                start_y,
+            } => {
+                if offset_x.hypot(offset_y) < DRAG_THRESHOLD_PX {
+                    return;
+                }
+                let block_count = imp.model.borrow().subject_blocks.len();
+                if block_count < 2 || block_idx >= block_count {
+                    *imp.drag_mode.borrow_mut() = DragMode::None;
+                    return;
+                }
+                let cur_x = start_x + offset_x;
+                let cur_y = start_y + offset_y;
+                let content_y = cur_y + imp.scroll_y.get();
+                let active_insert = {
+                    let layout = imp.layout.borrow();
+                    compute_subject_insert_index(&layout.subject_block_spans, block_idx, content_y)
+                };
+                *imp.drag_mode.borrow_mut() = DragMode::ActiveSubject {
+                    subject_id,
+                    block_idx,
+                    label,
+                    start_x,
+                    start_y,
+                    cur_x,
+                    cur_y,
+                    active_insert,
+                };
+                *imp.gap_state.borrow_mut() =
+                    Some(ReorderGapState::new_subject(block_count, active_insert));
+                imp.suppress_click.set(true);
+                imp.hovered.set(HitTarget::None);
+                imp.hovered_resize.set(None);
+                self.set_cursor_from_name(Some("grabbing"));
+                self.grab_focus();
+                self.notify_scrolled();
+                self.ensure_tick_callback();
+                self.queue_draw();
+            }
+            DragMode::ActiveSubject {
+                block_idx,
+                start_x,
+                start_y,
+                ..
+            } => {
+                let cur_x = start_x + offset_x;
+                let cur_y = start_y + offset_y;
+                let content_y = cur_y + imp.scroll_y.get();
+                let active_insert = {
+                    let layout = imp.layout.borrow();
+                    compute_subject_insert_index(&layout.subject_block_spans, block_idx, content_y)
+                };
+                if let DragMode::ActiveSubject {
+                    cur_x: ref mut x,
+                    cur_y: ref mut y,
+                    active_insert: ref mut ins,
+                    ..
+                } = *imp.drag_mode.borrow_mut()
+                {
+                    *x = cur_x;
+                    *y = cur_y;
+                    *ins = active_insert;
+                }
+                if let Some(gs) = imp.gap_state.borrow_mut().as_mut() {
+                    gs.target = active_insert;
+                }
+                self.ensure_tick_callback();
+                self.queue_draw();
+            }
+        }
+    }
 
+    fn update_resize_drag(
+        &self,
+        handle: ResizeHandle,
+        start_w: f64,
+        start_scroll_x: f64,
+        offset_x: f64,
+    ) {
+        let imp = self.imp();
         let mut overrides = imp.width_overrides.get();
         let mut target_scroll_x: Option<f64> = None;
         match handle {
@@ -793,12 +1379,297 @@ impl ColloscopeGridCanvas {
         }
     }
 
-    fn handle_resize_drag_end(&self) {
+    fn handle_drag_end(&self, commit_drop: bool) {
         let imp = self.imp();
-        if imp.active_resize.take().is_some() {
-            imp.hovered_resize.set(None);
-            self.set_cursor_from_name(None);
+        let prev = std::mem::replace(&mut *imp.drag_mode.borrow_mut(), DragMode::None);
+        match prev {
+            DragMode::None => {}
+            DragMode::Resize { .. } => {
+                imp.hovered_resize.set(None);
+                self.set_cursor_from_name(None);
+                self.queue_draw();
+            }
+            DragMode::PendingSlot { .. } | DragMode::PendingSubject { .. } => {
+                // Did not cross drag threshold; click_released will open the popover.
+            }
+            DragMode::ActiveSlot {
+                slot_id,
+                local_idx,
+                active_insert,
+                ..
+            } => {
+                self.set_cursor_from_name(None);
+                if commit_drop
+                    && let Some(insert_idx) = active_insert
+                    && let Some(new_pos) = insert_index_to_new_position(local_idx, insert_idx)
+                {
+                    self.reset_gap_animation();
+                    self.clamp_scroll_to_resting();
+                    self.queue_draw();
+                    if let Some(cb) = imp.on_slot_reordered.borrow().as_ref() {
+                        cb(slot_id, new_pos);
+                    }
+                } else {
+                    self.start_closing_gap_animation();
+                }
+            }
+            DragMode::ActiveSubject {
+                subject_id,
+                block_idx,
+                active_insert,
+                ..
+            } => {
+                self.set_cursor_from_name(None);
+                if commit_drop
+                    && let Some(insert_idx) = active_insert
+                    && insert_idx != block_idx
+                    && insert_idx != block_idx + 1
+                {
+                    self.reset_gap_animation();
+                    self.clamp_scroll_to_resting();
+                    self.queue_draw();
+                    if let Some(cb) = imp.on_subject_reordered.borrow().as_ref() {
+                        cb(subject_id, insert_idx);
+                    }
+                } else {
+                    self.start_closing_gap_animation();
+                }
+            }
+        }
+    }
+
+    fn handle_escape_key(&self) -> glib::Propagation {
+        let imp = self.imp();
+        let mode = imp.drag_mode.borrow().clone();
+        match mode {
+            DragMode::ActiveSlot { .. } | DragMode::ActiveSubject { .. } => {
+                self.cancel_active_drag_animated();
+                glib::Propagation::Stop
+            }
+            DragMode::PendingSlot { .. } | DragMode::PendingSubject { .. } => {
+                *imp.drag_mode.borrow_mut() = DragMode::None;
+                imp.suppress_click.set(true);
+                glib::Propagation::Stop
+            }
+            _ => glib::Propagation::Proceed,
+        }
+    }
+
+    fn cancel_active_drag_animated(&self) {
+        let imp = self.imp();
+        *imp.drag_mode.borrow_mut() = DragMode::None;
+        imp.suppress_click.set(true);
+        self.set_cursor_from_name(None);
+        self.start_closing_gap_animation();
+    }
+
+    fn cancel_drag_immediate(&self) {
+        let imp = self.imp();
+        *imp.drag_mode.borrow_mut() = DragMode::None;
+        self.reset_gap_animation();
+        self.set_cursor_from_name(None);
+        self.clamp_scroll_to_resting();
+    }
+
+    fn start_closing_gap_animation(&self) {
+        let imp = self.imp();
+        let has_open_gaps = {
+            let mut gs_opt = imp.gap_state.borrow_mut();
+            if let Some(gs) = gs_opt.as_mut() {
+                gs.target = None;
+                if gs.is_all_zero() {
+                    *gs_opt = None;
+                    false
+                } else {
+                    true
+                }
+            } else {
+                false
+            }
+        };
+        if has_open_gaps {
+            self.ensure_tick_callback();
+        } else {
+            self.stop_tick_callback();
+            self.clamp_scroll_to_resting();
+        }
+        self.queue_draw();
+    }
+
+    fn reset_gap_animation(&self) {
+        self.stop_tick_callback();
+        *self.imp().gap_state.borrow_mut() = None;
+    }
+
+    fn clamp_scroll_to_resting(&self) {
+        let imp = self.imp();
+        let vw = imp.viewport_w.get();
+        let vh = imp.viewport_h.get();
+        let (clamped_x, clamped_y) =
+            imp.layout
+                .borrow()
+                .clamp_scroll(imp.scroll_x.get(), imp.scroll_y.get(), vw, vh);
+        if (clamped_x - imp.scroll_x.get()).abs() > 0.01
+            || (clamped_y - imp.scroll_y.get()).abs() > 0.01
+        {
+            imp.scroll_x.set(clamped_x);
+            imp.scroll_y.set(clamped_y);
+            self.sync_adjustments();
+        }
+    }
+
+    fn ensure_tick_callback(&self) {
+        let imp = self.imp();
+        if imp.tick_callback_id.borrow().is_some() {
+            return;
+        }
+        imp.last_frame_time_us.set(None);
+        let id = self.add_tick_callback(|widget, frame_clock| widget.on_frame_tick(frame_clock));
+        *imp.tick_callback_id.borrow_mut() = Some(id);
+    }
+
+    fn stop_tick_callback(&self) {
+        let imp = self.imp();
+        if let Some(id) = imp.tick_callback_id.borrow_mut().take() {
+            id.remove();
+        }
+        imp.last_frame_time_us.set(None);
+    }
+
+    fn recompute_active_drag_target(&self) {
+        let imp = self.imp();
+        let sy = imp.scroll_y.get();
+        let mut drag = imp.drag_mode.borrow_mut();
+        let new_target = match &mut *drag {
+            DragMode::ActiveSlot {
+                block_idx,
+                local_idx,
+                slot_count,
+                cur_y,
+                active_insert,
+                ..
+            } => {
+                let first_row = imp
+                    .model
+                    .borrow()
+                    .subject_blocks
+                    .get(*block_idx)
+                    .map(|b| b.first_row);
+                let ins = first_row.and_then(|fr| {
+                    let layout = imp.layout.borrow();
+                    compute_slot_insert_index(
+                        &layout.row_y,
+                        &layout.row_heights,
+                        fr,
+                        *slot_count,
+                        *local_idx,
+                        *cur_y + sy,
+                    )
+                });
+                *active_insert = ins;
+                Some(ins)
+            }
+            DragMode::ActiveSubject {
+                block_idx,
+                cur_y,
+                active_insert,
+                ..
+            } => {
+                let layout = imp.layout.borrow();
+                let ins = compute_subject_insert_index(
+                    &layout.subject_block_spans,
+                    *block_idx,
+                    *cur_y + sy,
+                );
+                *active_insert = ins;
+                Some(ins)
+            }
+            _ => None,
+        };
+        drop(drag);
+        if let Some(target) = new_target
+            && let Some(gs) = imp.gap_state.borrow_mut().as_mut()
+        {
+            gs.target = target;
+        }
+    }
+
+    fn on_frame_tick(&self, frame_clock: &gdk::FrameClock) -> glib::ControlFlow {
+        let imp = self.imp();
+        let now_us = frame_clock.frame_time();
+        let dt = match imp.last_frame_time_us.replace(Some(now_us)) {
+            Some(prev_us) if now_us > prev_us => {
+                ((now_us - prev_us) as f64 / 1_000_000.0).clamp(0.0, 0.05)
+            }
+            _ => 1.0 / 60.0,
+        };
+
+        let mut needs_redraw = false;
+
+        // 1. Vertical auto-scroll near top/bottom body edges during active drag
+        let active_cur_y = match *imp.drag_mode.borrow() {
+            DragMode::ActiveSlot { cur_y, .. } | DragMode::ActiveSubject { cur_y, .. } => {
+                Some(cur_y)
+            }
+            _ => None,
+        };
+        let is_active_drag = active_cur_y.is_some();
+
+        if let Some(cur_y) = active_cur_y {
+            let vh = imp.viewport_h.get();
+            let frozen = imp.frozen.get();
+            let (eff_top, max_sy) = {
+                let layout = imp.layout.borrow();
+                let eff_top = if layout.effective_freeze_top(vh, frozen) {
+                    layout.frozen_top_h
+                } else {
+                    0.0
+                };
+                let max_sy = (layout.total_height + INSERT_GAP_PX - vh).max(0.0);
+                (eff_top, max_sy)
+            };
+            let base_delta = edge_scroll_delta(cur_y, eff_top, vh);
+            let delta = base_delta * (dt * 60.0);
+            if delta.abs() > 0.001 {
+                let old_sy = imp.scroll_y.get();
+                let new_sy = (old_sy + delta).clamp(0.0, max_sy);
+                if (new_sy - old_sy).abs() > 0.01 {
+                    imp.scroll_y.set(new_sy);
+                    self.sync_adjustments();
+                    self.recompute_active_drag_target();
+                    needs_redraw = true;
+                }
+            }
+        }
+
+        // 2. Smooth exponential gap parting animation
+        let mut finished_closing = false;
+        if let Some(gs) = imp.gap_state.borrow_mut().as_mut() {
+            if gs.step(dt) {
+                needs_redraw = true;
+            }
+            if !is_active_drag && gs.is_all_zero() {
+                finished_closing = true;
+            }
+        }
+        if finished_closing {
+            *imp.gap_state.borrow_mut() = None;
+            self.clamp_scroll_to_resting();
+            needs_redraw = true;
+        }
+
+        if needs_redraw {
             self.queue_draw();
+        }
+
+        let keep_running = is_active_drag || imp.gap_state.borrow().is_some();
+        if keep_running {
+            glib::ControlFlow::Continue
+        } else {
+            // Returning Break removes the callback automatically; only clear the stored id.
+            let _ = imp.tick_callback_id.borrow_mut().take();
+            imp.last_frame_time_us.set(None);
+            glib::ControlFlow::Break
         }
     }
 
@@ -816,7 +1687,7 @@ impl ColloscopeGridCanvas {
         if let Some(handle) = handle {
             imp.suppress_click.set(true);
             if n_press == 2 {
-                imp.active_resize.set(None);
+                *imp.drag_mode.borrow_mut() = DragMode::None;
                 imp.hovered_resize.set(None);
                 self.set_cursor_from_name(None);
                 let mut overrides = imp.width_overrides.get();
@@ -838,7 +1709,13 @@ impl ColloscopeGridCanvas {
 
     fn handle_click_released(&self, x: f64, y: f64) {
         let imp = self.imp();
-        if imp.suppress_click.replace(false) || imp.active_resize.get().is_some() {
+        if imp.suppress_click.replace(false) {
+            return;
+        }
+        if matches!(
+            *imp.drag_mode.borrow(),
+            DragMode::Resize { .. } | DragMode::ActiveSlot { .. } | DragMode::ActiveSubject { .. }
+        ) {
             return;
         }
         self.handle_click(x, y);
@@ -1072,16 +1949,35 @@ impl ColloscopeGridCanvas {
             }
         };
 
-        let (new_x, new_y) =
-            imp.layout
-                .borrow()
-                .clamp_scroll(old_x + eff_dx, old_y + eff_dy, vw, vh);
+        let is_active_reorder_drag = matches!(
+            *imp.drag_mode.borrow(),
+            DragMode::ActiveSlot { .. } | DragMode::ActiveSubject { .. }
+        );
+
+        let (new_x, new_y) = {
+            let layout = imp.layout.borrow();
+            let max_x = layout.max_scroll_x(vw);
+            let extra_h = if is_active_reorder_drag {
+                INSERT_GAP_PX
+            } else {
+                0.0
+            };
+            let max_y = (layout.total_height + extra_h - vh).max(0.0);
+            (
+                (old_x + eff_dx).clamp(0.0, max_x),
+                (old_y + eff_dy).clamp(0.0, max_y),
+            )
+        };
 
         if (new_x - old_x).abs() > 0.01 || (new_y - old_y).abs() > 0.01 {
             imp.scroll_x.set(new_x);
             imp.scroll_y.set(new_y);
             self.sync_adjustments();
-            self.notify_scrolled();
+            if is_active_reorder_drag {
+                self.recompute_active_drag_target();
+            } else {
+                self.notify_scrolled();
+            }
             self.queue_draw();
             glib::Propagation::Stop
         } else {
@@ -1091,7 +1987,7 @@ impl ColloscopeGridCanvas {
 
     fn handle_query_tooltip(&self, x: f64, y: f64, tooltip: &gtk::Tooltip) -> bool {
         let imp = self.imp();
-        if imp.active_resize.get().is_some() {
+        if !matches!(*imp.drag_mode.borrow(), DragMode::None) {
             return false;
         }
 
@@ -1127,15 +2023,28 @@ impl ColloscopeGridCanvas {
             HitTarget::PeriodHeader { period_idx } => {
                 model.periods.get(period_idx).map(|p| p.header_tooltip())
             }
-            HitTarget::RowHeader { row } => model
-                .rows
-                .get(row)
-                .and_then(|r| r.as_slot())
-                .map(|r| r.row_header_tooltip()),
-            HitTarget::SubjectBlockHeader { block_idx } => model
-                .subject_blocks
-                .get(block_idx)
-                .map(|b| b.header_tooltip()),
+            HitTarget::RowHeader { row } => {
+                model.rows.get(row).and_then(|r| r.as_slot()).map(|r| {
+                    let mut tip = r.row_header_tooltip();
+                    let can_reorder = model
+                        .subject_blocks
+                        .get(r.subject_block_index)
+                        .is_some_and(|b| b.row_count >= 2);
+                    if can_reorder {
+                        tip.push_str(" · Glisser pour réordonner");
+                    }
+                    tip
+                })
+            }
+            HitTarget::SubjectBlockHeader { block_idx } => {
+                model.subject_blocks.get(block_idx).map(|b| {
+                    let mut tip = b.header_tooltip();
+                    if model.subject_blocks.len() >= 2 {
+                        tip.push_str(" · Glisser pour réordonner");
+                    }
+                    tip
+                })
+            }
             HitTarget::EmptySubjectRow { row } => model
                 .rows
                 .get(row)
@@ -1187,8 +2096,43 @@ impl ColloscopeGridCanvas {
         };
         let eff_top = if freeze_top { layout.frozen_top_h } else { 0.0 };
 
-        let hovered = imp.hovered.get();
-        let open_target = imp.open_target.get();
+        let drag_mode = imp.drag_mode.borrow().clone();
+        let gap_state_opt = imp.gap_state.borrow().clone();
+        let gap_state = gap_state_opt.as_ref();
+
+        let (dimmed_slot_row, dimmed_subject_block, active_pill) = match &drag_mode {
+            DragMode::ActiveSlot {
+                row,
+                label,
+                cur_x,
+                cur_y,
+                ..
+            } => (Some(*row), None, Some((label.as_str(), *cur_x, *cur_y))),
+            DragMode::ActiveSubject {
+                block_idx,
+                label,
+                cur_x,
+                cur_y,
+                ..
+            } => (
+                None,
+                Some(*block_idx),
+                Some((label.as_str(), *cur_x, *cur_y)),
+            ),
+            _ => (None, None, None),
+        };
+        let is_active_reorder = active_pill.is_some();
+
+        let hovered = if is_active_reorder {
+            HitTarget::None
+        } else {
+            imp.hovered.get()
+        };
+        let open_target = if is_active_reorder {
+            None
+        } else {
+            imp.open_target.get()
+        };
 
         let open_cell = match open_target {
             Some(OpenCoords::Cell { row, col }) => Some((row, col)),
@@ -1225,7 +2169,12 @@ impl ColloscopeGridCanvas {
 
         let fonts = Fonts::from_base(self.base_font());
         let vis_cols = layout.visible_col_range(scroll_x, vw, freeze_left);
-        let vis_rows = layout.visible_row_range(scroll_y, vh, freeze_top);
+        let extra_h = gap_state.map_or(0.0, ReorderGapState::total_extra_height);
+        let vis_rows = if extra_h > 0.0 {
+            layout.visible_row_range((scroll_y - extra_h).max(0.0), vh + extra_h, freeze_top)
+        } else {
+            layout.visible_row_range(scroll_y, vh, freeze_top)
+        };
 
         // 1. Body pane (cells)
         let body_clip = graphene::Rect::new(
@@ -1248,7 +2197,13 @@ impl ColloscopeGridCanvas {
             open_cell,
             active_row,
             scroll_x,
+            scroll_y,
+            eff_top,
+            vh,
             freeze_left,
+            gap_state,
+            dimmed_slot_row,
+            dimmed_subject_block,
         );
         // When not frozen, left columns and top headers scroll with the body
         if !freeze_left {
@@ -1264,6 +2219,9 @@ impl ColloscopeGridCanvas {
                 scroll_y,
                 eff_top,
                 vh,
+                gap_state,
+                dimmed_slot_row,
+                dimmed_subject_block,
             );
         }
         if !freeze_top {
@@ -1307,6 +2265,9 @@ impl ColloscopeGridCanvas {
                 scroll_y,
                 eff_top,
                 vh,
+                gap_state,
+                dimmed_slot_row,
+                dimmed_subject_block,
             );
             snapshot.restore();
             snapshot.pop();
@@ -1362,7 +2323,7 @@ impl ColloscopeGridCanvas {
                 eff_left,
                 0.0,
                 FREEZE_SHADOW_SIZE,
-                vh.min(layout.total_height),
+                vh.min(layout.total_height + extra_h),
             );
         }
         if freeze_top && scroll_y > 0.5 {
@@ -1376,8 +2337,11 @@ impl ColloscopeGridCanvas {
         }
 
         // 6. Visual indicator for hovered / active column resize handle
-        let active_handle = imp.active_resize.get().map(|(h, _, _)| h);
-        if let Some(handle) = active_handle.or(imp.hovered_resize.get()) {
+        let active_handle = match &drag_mode {
+            DragMode::Resize { handle, .. } => Some(*handle),
+            _ => None,
+        };
+        if !is_active_reorder && let Some(handle) = active_handle.or(imp.hovered_resize.get()) {
             self.draw_resize_indicator(
                 snapshot,
                 &layout,
@@ -1392,6 +2356,11 @@ impl ColloscopeGridCanvas {
                 freeze_top,
                 eff_left,
             );
+        }
+
+        // 7. Floating drag pill on top of everything
+        if let Some((label, cur_x, cur_y)) = active_pill {
+            self.draw_drag_pill(snapshot, &fonts, &pal.accent, label, cur_x, cur_y);
         }
     }
 
@@ -1496,7 +2465,13 @@ impl ColloscopeGridCanvas {
         open_cell: Option<(usize, usize)>,
         active_row: Option<usize>,
         scroll_x: f64,
+        scroll_y: f64,
+        eff_top: f64,
+        vh: f64,
         freeze_left: bool,
+        gap_state: Option<&ReorderGapState>,
+        dimmed_slot_row: Option<usize>,
+        dimmed_subject_block: Option<usize>,
     ) {
         if vis_rows.is_empty() || vis_cols.is_empty() {
             return;
@@ -1504,12 +2479,14 @@ impl ColloscopeGridCanvas {
         let pal = &model.palette;
         let first_x = layout.week_col_x[vis_cols.start];
         let last_x = layout.week_col_x[vis_cols.end - 1] + layout.week_col_w;
-        let top_y = layout.row_y[vis_rows.start];
-        let bottom_y = layout.row_y[vis_rows.end - 1] + layout.row_height(vis_rows.end - 1);
+        let (top_y, bottom_y) = visible_shifted_y_bounds(model, layout, gap_state, vis_rows);
+        let visible_body_top = scroll_y + eff_top;
+        let visible_body_bottom = scroll_y + vh;
 
         // Inter-subject gaps (tinted columns continue across gaps, like XLSX)
-        for &(gap_y, gap_h) in &layout.subject_gap_spans {
-            if gap_y + gap_h <= top_y || gap_y >= bottom_y {
+        for (gap_idx, &(base_gap_y, gap_h)) in layout.subject_gap_spans.iter().enumerate() {
+            let gap_y = base_gap_y + gap_state.map_or(0.0, |gs| gs.subject_gap_y_offset(gap_idx));
+            if gap_y + gap_h <= visible_body_top || gap_y >= visible_body_bottom {
                 continue;
             }
             snapshot.append_color(
@@ -1539,8 +2516,10 @@ impl ColloscopeGridCanvas {
 
         // Cells & empty-subject placeholder rows
         for row_idx in vis_rows.clone() {
-            let ry = layout.row_y[row_idx];
+            let ry = shifted_row_y(model, layout, gap_state, row_idx);
             let ch = layout.row_height(row_idx);
+            let is_dimmed = is_row_dimmed(model, row_idx, dimmed_slot_row, dimmed_subject_block);
+            let text_alpha = if is_dimmed { 0.42 } else { 1.0 };
 
             match &model.rows[row_idx] {
                 GridRow::EmptySubjectPlaceholder(placeholder) => {
@@ -1553,6 +2532,9 @@ impl ColloscopeGridCanvas {
                     if hovered == (HitTarget::EmptySubjectRow { row: row_idx }) {
                         snapshot.append_color(&pal.accent.to_rgba(0.09), &row_rect);
                     }
+                    if is_dimmed {
+                        snapshot.append_color(&pal.subject_gap_bg.to_rgba(0.45), &row_rect);
+                    }
 
                     let vis_left = if freeze_left {
                         (layout.frozen_left_w + scroll_x).max(layout.frozen_left_w)
@@ -1561,11 +2543,12 @@ impl ColloscopeGridCanvas {
                     };
                     let text_x = vis_left + CELL_H_PADDING;
                     let text_w = (layout.total_width - text_x - CELL_H_PADDING).max(1.0);
-                    self.draw_text(
+                    self.draw_text_alpha(
                         snapshot,
                         placeholder.body_hint(),
                         &fonts.italic_small,
                         placeholder.row_bg.muted_text(),
+                        text_alpha,
                         text_x,
                         ry,
                         text_w,
@@ -1608,6 +2591,18 @@ impl ColloscopeGridCanvas {
                             snapshot.append_color(&pal.accent.to_rgba(0.12), &rect);
                         }
 
+                        // Corner marker for incompatibility violations / future diagnostics
+                        if let Some(hl) = &cell.highlight
+                            && let Some(marker) = hl.corner_marker
+                        {
+                            draw_corner_triangle(snapshot, cx, ry, cw, marker);
+                        }
+
+                        // Dimming overlay on background when this slot/subject is lifted
+                        if is_dimmed {
+                            snapshot.append_color(&pal.subject_gap_bg.to_rgba(0.45), &rect);
+                        }
+
                         // Cell text
                         let text = cell.text();
                         if !text.is_empty() {
@@ -1617,11 +2612,12 @@ impl ColloscopeGridCanvas {
                             };
                             match row.orientation {
                                 TextOrientation::Horizontal => {
-                                    self.draw_text(
+                                    self.draw_text_alpha(
                                         snapshot,
                                         text,
                                         &fonts.regular,
                                         fg,
+                                        text_alpha,
                                         cx + WEEK_CELL_H_PADDING,
                                         ry,
                                         (cw - WEEK_CELL_H_PADDING * 2.0).max(1.0),
@@ -1630,11 +2626,12 @@ impl ColloscopeGridCanvas {
                                     );
                                 }
                                 TextOrientation::Vertical => {
-                                    self.draw_vertical_text(
+                                    self.draw_vertical_text_alpha(
                                         snapshot,
                                         text,
                                         &fonts.regular,
                                         fg,
+                                        text_alpha,
                                         cx,
                                         ry,
                                         cw,
@@ -1642,13 +2639,6 @@ impl ColloscopeGridCanvas {
                                     );
                                 }
                             }
-                        }
-
-                        // Corner marker for incompatibility violations / future diagnostics
-                        if let Some(hl) = &cell.highlight
-                            && let Some(marker) = hl.corner_marker
-                        {
-                            draw_corner_triangle(snapshot, cx, ry, cw, marker);
                         }
 
                         // Focused / hovered cell ring
@@ -1681,37 +2671,84 @@ impl ColloscopeGridCanvas {
         // Horizontal row borders
         for row_idx in vis_rows.clone() {
             let row = &model.rows[row_idx];
-            let ry = layout.row_y[row_idx];
+            let ry = shifted_row_y(model, layout, gap_state, row_idx);
             let rh = layout.row_height(row_idx);
             let line_start_x = if row.is_placeholder() {
                 placeholder_left_x
             } else {
                 first_x
             };
+            let gap_above = gap_state.is_some_and(|gs| gs.has_open_slot_gap_above(row_idx));
+            let gap_below_last =
+                gap_state.is_some_and(|gs| gs.has_open_slot_gap_below_last(row_idx));
 
             if row.is_subject_first() {
-                let (r, g, b) = pal.border_strong.to_cairo();
+                if gap_above {
+                    let b_idx = row.subject_block_index();
+                    let (base_by, base_bh) = layout.subject_block_spans[b_idx];
+                    let (by, _) = gap_state
+                        .map(|gs| gs.subject_block_span_adjusted(b_idx, base_by, base_bh))
+                        .unwrap_or((base_by, base_bh));
+                    let (r, g, b) = pal.border_strong.to_cairo();
+                    cr.set_source_rgb(r, g, b);
+                    cr.move_to(line_start_x, by + 0.5);
+                    cr.line_to(last_x, by + 0.5);
+                    let _ = cr.stroke();
+
+                    let (r, g, b) = pal.border_light.to_cairo();
+                    cr.set_source_rgb(r, g, b);
+                    cr.move_to(line_start_x, ry + 0.5);
+                    cr.line_to(last_x, ry + 0.5);
+                    let _ = cr.stroke();
+                } else {
+                    let (r, g, b) = pal.border_strong.to_cairo();
+                    cr.set_source_rgb(r, g, b);
+                    cr.move_to(line_start_x, ry + 0.5);
+                    cr.line_to(last_x, ry + 0.5);
+                    let _ = cr.stroke();
+                }
+            } else if gap_above {
+                let (r, g, b) = pal.border_light.to_cairo();
                 cr.set_source_rgb(r, g, b);
                 cr.move_to(line_start_x, ry + 0.5);
                 cr.line_to(last_x, ry + 0.5);
                 let _ = cr.stroke();
             }
 
-            let bot_color = if row.is_subject_last() {
-                pal.border_strong
+            if row.is_subject_last() && gap_below_last {
+                let (r, g, b) = pal.border_light.to_cairo();
+                cr.set_source_rgb(r, g, b);
+                cr.move_to(line_start_x, ry + rh - 0.5);
+                cr.line_to(last_x, ry + rh - 0.5);
+                let _ = cr.stroke();
+
+                let b_idx = row.subject_block_index();
+                let (base_by, base_bh) = layout.subject_block_spans[b_idx];
+                let (by, bh) = gap_state
+                    .map(|gs| gs.subject_block_span_adjusted(b_idx, base_by, base_bh))
+                    .unwrap_or((base_by, base_bh));
+                let (r, g, b) = pal.border_strong.to_cairo();
+                cr.set_source_rgb(r, g, b);
+                cr.move_to(line_start_x, by + bh - 0.5);
+                cr.line_to(last_x, by + bh - 0.5);
+                let _ = cr.stroke();
             } else {
-                pal.border_light
-            };
-            let (r, g, b) = bot_color.to_cairo();
-            cr.set_source_rgb(r, g, b);
-            cr.move_to(line_start_x, ry + rh - 0.5);
-            cr.line_to(last_x, ry + rh - 0.5);
-            let _ = cr.stroke();
+                let bot_color = if row.is_subject_last() {
+                    pal.border_strong
+                } else {
+                    pal.border_light
+                };
+                let (r, g, b) = bot_color.to_cairo();
+                cr.set_source_rgb(r, g, b);
+                cr.move_to(line_start_x, ry + rh - 0.5);
+                cr.line_to(last_x, ry + rh - 0.5);
+                let _ = cr.stroke();
+            }
         }
 
         // Vertical week borders & double period separators (skip placeholder rows for inner dividers)
         let non_placeholder_spans =
-            non_placeholder_y_spans(model, layout, vis_rows, top_y, bottom_y);
+            non_placeholder_y_spans(model, layout, gap_state, vis_rows, top_y, bottom_y);
 
         for col_idx in vis_cols.clone() {
             let week = &model.weeks[col_idx];
@@ -1762,6 +2799,32 @@ impl ColloscopeGridCanvas {
                 let _ = cr.stroke();
             }
         }
+
+        // Animated insertion bands across week columns
+        if let Some(gs) = gap_state {
+            let (band_x, band_w) = match gs.kind {
+                GapKind::Slot { .. } => (
+                    layout.frozen_left_w,
+                    (layout.total_width - layout.frozen_left_w - 1.0).max(0.0),
+                ),
+                GapKind::Subject { .. } => (
+                    layout.frozen_left_w,
+                    (layout.total_width - layout.frozen_left_w).max(0.0),
+                ),
+            };
+            draw_visible_insertion_bands(
+                snapshot,
+                layout,
+                gs,
+                pal.background,
+                pal.accent,
+                band_x,
+                band_w,
+                visible_body_top,
+                visible_body_bottom,
+                false,
+            );
+        }
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -1778,20 +2841,25 @@ impl ColloscopeGridCanvas {
         scroll_y: f64,
         eff_top: f64,
         vh: f64,
+        gap_state: Option<&ReorderGapState>,
+        dimmed_slot_row: Option<usize>,
+        dimmed_subject_block: Option<usize>,
     ) {
         if vis_rows.is_empty() {
             return;
         }
         let pal = &model.palette;
-        let top_y = layout.row_y[vis_rows.start];
-        let bottom_y = layout.row_y[vis_rows.end - 1] + layout.row_height(vis_rows.end - 1);
+        let (top_y, bottom_y) = visible_shifted_y_bounds(model, layout, gap_state, vis_rows);
         let sx = 0.0;
         let tx = layout.subject_col_w;
         let hx = tx + layout.teacher_col_w;
+        let visible_body_top = scroll_y + eff_top;
+        let visible_body_bottom = scroll_y + vh;
 
         // Inter-subject gaps in left columns
-        for &(gap_y, gap_h) in &layout.subject_gap_spans {
-            if gap_y + gap_h <= top_y || gap_y >= bottom_y {
+        for (gap_idx, &(base_gap_y, gap_h)) in layout.subject_gap_spans.iter().enumerate() {
+            let gap_y = base_gap_y + gap_state.map_or(0.0, |gs| gs.subject_gap_y_offset(gap_idx));
+            if gap_y + gap_h <= visible_body_top || gap_y >= visible_body_bottom {
                 continue;
             }
             snapshot.append_color(
@@ -1802,12 +2870,13 @@ impl ColloscopeGridCanvas {
 
         // Subject blocks (vertically merged!)
         let active_subject_block = active_row.map(|r| model.rows[r].subject_block_index());
-        let visible_body_top = scroll_y + eff_top;
-        let visible_body_bottom = scroll_y + vh;
 
         for (b_idx, block) in model.subject_blocks.iter().enumerate() {
-            let (by, bh) = layout.subject_block_spans[b_idx];
-            if by + bh <= top_y || by >= bottom_y {
+            let (base_by, base_bh) = layout.subject_block_spans[b_idx];
+            let (by, bh) = gap_state
+                .map(|gs| gs.subject_block_span_adjusted(b_idx, base_by, base_bh))
+                .unwrap_or((base_by, base_bh));
+            if by + bh <= visible_body_top || by >= visible_body_bottom {
                 continue;
             }
             let bg = pal.background;
@@ -1815,6 +2884,7 @@ impl ColloscopeGridCanvas {
                 graphene::Rect::new(sx as f32, by as f32, layout.subject_col_w as f32, bh as f32);
             snapshot.append_color(&bg.to_rgba(1.0), &block_rect);
 
+            let is_dimmed_block = dimmed_subject_block == Some(b_idx);
             let is_hovered_block = hovered == HitTarget::SubjectBlockHeader { block_idx: b_idx };
             let is_open_block = open_target == Some(OpenCoords::SubjectBlock { block_idx: b_idx });
             if is_hovered_block {
@@ -1828,6 +2898,9 @@ impl ColloscopeGridCanvas {
                     &graphene::Rect::new(sx as f32, by as f32, 3.0, bh as f32),
                 );
             }
+            if is_dimmed_block {
+                snapshot.append_color(&pal.subject_gap_bg.to_rgba(0.45), &block_rect);
+            }
 
             // Center subject title inside the visible portion of the block so
             // tall subjects stay readable while scrolling vertically.
@@ -1839,11 +2912,12 @@ impl ColloscopeGridCanvas {
                 (by, bh)
             };
 
-            self.draw_text(
+            self.draw_text_alpha(
                 snapshot,
                 &block.subject_name,
                 &fonts.bold,
                 bg.contrasting_text(),
+                if is_dimmed_block { 0.42 } else { 1.0 },
                 sx + CELL_H_PADDING,
                 label_y,
                 (layout.subject_col_w - CELL_H_PADDING * 2.0).max(1.0),
@@ -1854,8 +2928,10 @@ impl ColloscopeGridCanvas {
 
         // Teacher & Time cells per row (or merged placeholder cell)
         for row_idx in vis_rows.clone() {
-            let ry = layout.row_y[row_idx];
+            let ry = shifted_row_y(model, layout, gap_state, row_idx);
             let ch = layout.row_height(row_idx);
+            let is_dimmed = is_row_dimmed(model, row_idx, dimmed_slot_row, dimmed_subject_block);
+            let text_alpha = if is_dimmed { 0.42 } else { 1.0 };
 
             match &model.rows[row_idx] {
                 GridRow::EmptySubjectPlaceholder(placeholder) => {
@@ -1867,12 +2943,16 @@ impl ColloscopeGridCanvas {
                     if hovered == (HitTarget::EmptySubjectRow { row: row_idx }) {
                         snapshot.append_color(&pal.accent.to_rgba(0.09), &merged_rect);
                     }
+                    if is_dimmed {
+                        snapshot.append_color(&pal.subject_gap_bg.to_rgba(0.45), &merged_rect);
+                    }
 
-                    self.draw_text(
+                    self.draw_text_alpha(
                         snapshot,
                         "Aucun créneau",
                         &fonts.italic_small,
                         placeholder.row_bg.muted_text(),
+                        text_alpha,
                         tx + CELL_H_PADDING,
                         ry,
                         (merged_w - CELL_H_PADDING * 2.0).max(1.0),
@@ -1899,24 +2979,29 @@ impl ColloscopeGridCanvas {
                     } else if is_open_row_header {
                         snapshot.append_color(&pal.accent.to_rgba(0.06), &combined_rect);
                     }
+                    if is_dimmed {
+                        snapshot.append_color(&pal.subject_gap_bg.to_rgba(0.45), &combined_rect);
+                    }
 
                     let fg = bg.contrasting_text();
-                    self.draw_text(
+                    self.draw_text_alpha(
                         snapshot,
                         &row.teacher_name,
                         &fonts.regular,
                         fg,
+                        text_alpha,
                         tx + CELL_H_PADDING,
                         ry,
                         (layout.teacher_col_w - CELL_H_PADDING * 2.0).max(1.0),
                         ch,
                         pango::Alignment::Left,
                     );
-                    self.draw_text(
+                    self.draw_text_alpha(
                         snapshot,
                         &row.slot_time,
                         &fonts.regular,
                         bg.muted_text(),
+                        text_alpha,
                         hx + CELL_H_PADDING,
                         ry,
                         (layout.time_col_w - CELL_H_PADDING * 2.0).max(1.0),
@@ -1938,23 +3023,70 @@ impl ColloscopeGridCanvas {
 
         for row_idx in vis_rows.clone() {
             let row = &model.rows[row_idx];
-            let ry = layout.row_y[row_idx];
+            let ry = shifted_row_y(model, layout, gap_state, row_idx);
             let rh = layout.row_height(row_idx);
+            let gap_above = gap_state.is_some_and(|gs| gs.has_open_slot_gap_above(row_idx));
+            let gap_below_last =
+                gap_state.is_some_and(|gs| gs.has_open_slot_gap_below_last(row_idx));
 
             if row.is_subject_first() {
-                let (r, g, b) = pal.border_strong.to_cairo();
+                if gap_above {
+                    let b_idx = row.subject_block_index();
+                    let (base_by, base_bh) = layout.subject_block_spans[b_idx];
+                    let (by, _) = gap_state
+                        .map(|gs| gs.subject_block_span_adjusted(b_idx, base_by, base_bh))
+                        .unwrap_or((base_by, base_bh));
+                    let (r, g, b) = pal.border_strong.to_cairo();
+                    cr.set_source_rgb(r, g, b);
+                    cr.move_to(0.0, by + 0.5);
+                    cr.line_to(layout.frozen_left_w, by + 0.5);
+                    let _ = cr.stroke();
+
+                    let (r, g, b) = pal.border_light.to_cairo();
+                    cr.set_source_rgb(r, g, b);
+                    cr.move_to(tx, ry + 0.5);
+                    cr.line_to(layout.frozen_left_w, ry + 0.5);
+                    let _ = cr.stroke();
+                } else {
+                    let (r, g, b) = pal.border_strong.to_cairo();
+                    cr.set_source_rgb(r, g, b);
+                    cr.move_to(0.0, ry + 0.5);
+                    cr.line_to(layout.frozen_left_w, ry + 0.5);
+                    let _ = cr.stroke();
+                }
+            } else if gap_above {
+                let (r, g, b) = pal.border_light.to_cairo();
                 cr.set_source_rgb(r, g, b);
-                cr.move_to(0.0, ry + 0.5);
+                cr.move_to(tx, ry + 0.5);
                 cr.line_to(layout.frozen_left_w, ry + 0.5);
                 let _ = cr.stroke();
             }
 
             if row.is_subject_last() {
-                let (r, g, b) = pal.border_strong.to_cairo();
-                cr.set_source_rgb(r, g, b);
-                cr.move_to(0.0, ry + rh - 0.5);
-                cr.line_to(layout.frozen_left_w, ry + rh - 0.5);
-                let _ = cr.stroke();
+                if gap_below_last {
+                    let (r, g, b) = pal.border_light.to_cairo();
+                    cr.set_source_rgb(r, g, b);
+                    cr.move_to(tx, ry + rh - 0.5);
+                    cr.line_to(layout.frozen_left_w, ry + rh - 0.5);
+                    let _ = cr.stroke();
+
+                    let b_idx = row.subject_block_index();
+                    let (base_by, base_bh) = layout.subject_block_spans[b_idx];
+                    let (by, bh) = gap_state
+                        .map(|gs| gs.subject_block_span_adjusted(b_idx, base_by, base_bh))
+                        .unwrap_or((base_by, base_bh));
+                    let (r, g, b) = pal.border_strong.to_cairo();
+                    cr.set_source_rgb(r, g, b);
+                    cr.move_to(0.0, by + bh - 0.5);
+                    cr.line_to(layout.frozen_left_w, by + bh - 0.5);
+                    let _ = cr.stroke();
+                } else {
+                    let (r, g, b) = pal.border_strong.to_cairo();
+                    cr.set_source_rgb(r, g, b);
+                    cr.move_to(0.0, ry + rh - 0.5);
+                    cr.line_to(layout.frozen_left_w, ry + rh - 0.5);
+                    let _ = cr.stroke();
+                }
             } else {
                 // Only draw inner horizontal separator across Teacher + Time (Subject is merged)
                 let (r, g, b) = pal.border_light.to_cairo();
@@ -1968,7 +3100,7 @@ impl ColloscopeGridCanvas {
         // Vertical dividers between Subject / Teacher / Time / Body
         // The Teacher|Time divider is skipped through placeholder rows.
         let non_placeholder_spans =
-            non_placeholder_y_spans(model, layout, vis_rows, top_y, bottom_y);
+            non_placeholder_y_spans(model, layout, gap_state, vis_rows, top_y, bottom_y);
 
         let (r, g, b) = pal.border_light.to_cairo();
         cr.set_source_rgb(r, g, b);
@@ -1986,10 +3118,33 @@ impl ColloscopeGridCanvas {
         cr.line_to(layout.frozen_left_w - 0.5, bottom_y);
         let _ = cr.stroke();
 
+        // Animated insertion bands across left columns
+        if let Some(gs) = gap_state {
+            let (band_x, band_w) = match gs.kind {
+                GapKind::Slot { .. } => (tx + 1.0, (layout.frozen_left_w - (tx + 1.0)).max(0.0)),
+                GapKind::Subject { .. } => (0.0, layout.frozen_left_w),
+            };
+            draw_visible_insertion_bands(
+                snapshot,
+                layout,
+                gs,
+                pal.background,
+                pal.accent,
+                band_x,
+                band_w,
+                visible_body_top,
+                visible_body_bottom,
+                true,
+            );
+        }
+
         // Focused / hovered outlines on Subject blocks
         for b_idx in 0..model.subject_blocks.len() {
-            let (by, bh) = layout.subject_block_spans[b_idx];
-            if by + bh <= top_y || by >= bottom_y {
+            let (base_by, base_bh) = layout.subject_block_spans[b_idx];
+            let (by, bh) = gap_state
+                .map(|gs| gs.subject_block_span_adjusted(b_idx, base_by, base_bh))
+                .unwrap_or((base_by, base_bh));
+            if by + bh <= visible_body_top || by >= visible_body_bottom {
                 continue;
             }
             let is_open_block = open_target == Some(OpenCoords::SubjectBlock { block_idx: b_idx });
@@ -2014,7 +3169,7 @@ impl ColloscopeGridCanvas {
             if model.rows[row_idx].is_placeholder() {
                 continue;
             }
-            let ry = layout.row_y[row_idx];
+            let ry = shifted_row_y(model, layout, gap_state, row_idx);
             let ch = layout.row_height(row_idx);
 
             let is_open_row_header = open_target == Some(OpenCoords::SlotCell { row: row_idx });
@@ -2620,6 +3775,69 @@ impl ColloscopeGridCanvas {
         candidates.last().copied().unwrap_or("")
     }
 
+    fn measure_text_width(&self, text: &str, font: &pango::FontDescription) -> f64 {
+        if text.is_empty() {
+            return 0.0;
+        }
+        let layout = self.create_pango_layout(Some(text));
+        layout.set_font_description(Some(font));
+        layout.pixel_size().0 as f64
+    }
+
+    fn draw_drag_pill(
+        &self,
+        snapshot: &gtk::Snapshot,
+        fonts: &Fonts,
+        accent: &Rgb,
+        label: &str,
+        cur_x: f64,
+        cur_y: f64,
+    ) {
+        let text_w = self.measure_text_width(label, &fonts.bold);
+        let pill_w = (text_w + 24.0).clamp(80.0, 280.0);
+        let pill_h = 30.0;
+        let px = (cur_x - pill_w / 2.0)
+            .clamp(4.0, (self.imp().viewport_w.get() - pill_w - 4.0).max(4.0));
+        let py = (cur_y - pill_h / 2.0)
+            .clamp(4.0, (self.imp().viewport_h.get() - pill_h - 4.0).max(4.0));
+        let pill = Rect {
+            x: px,
+            y: py,
+            width: pill_w,
+            height: pill_h,
+        };
+
+        // Soft drop shadow
+        let shadow = Rect {
+            x: px + 2.0,
+            y: py + 3.0,
+            width: pill_w,
+            height: pill_h,
+        };
+        let shadow_rr = gsk_rounded_rect(shadow, 6.0);
+        snapshot.push_rounded_clip(&shadow_rr);
+        snapshot.append_color(&gdk::RGBA::new(0.0, 0.0, 0.0, 0.22), &to_graphene(shadow));
+        snapshot.pop();
+
+        // Pill fill
+        let rr = gsk_rounded_rect(pill, 6.0);
+        snapshot.push_rounded_clip(&rr);
+        snapshot.append_color(&accent.to_rgba(0.95), &to_graphene(pill));
+        snapshot.pop();
+
+        self.draw_text(
+            snapshot,
+            label,
+            &fonts.bold,
+            accent.contrasting_text(),
+            px + 10.0,
+            py,
+            pill_w - 20.0,
+            pill_h,
+            pango::Alignment::Center,
+        );
+    }
+
     #[allow(clippy::too_many_arguments)]
     fn draw_text(
         &self,
@@ -2627,6 +3845,25 @@ impl ColloscopeGridCanvas {
         text: &str,
         font: &pango::FontDescription,
         color: Rgb,
+        x: f64,
+        y: f64,
+        width: f64,
+        height: f64,
+        alignment: pango::Alignment,
+    ) {
+        self.draw_text_alpha(
+            snapshot, text, font, color, 1.0, x, y, width, height, alignment,
+        );
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn draw_text_alpha(
+        &self,
+        snapshot: &gtk::Snapshot,
+        text: &str,
+        font: &pango::FontDescription,
+        color: Rgb,
+        alpha: f32,
         x: f64,
         y: f64,
         width: f64,
@@ -2645,19 +3882,20 @@ impl ColloscopeGridCanvas {
 
         snapshot.save();
         snapshot.translate(&graphene::Point::new(x as f32, text_y as f32));
-        snapshot.append_layout(&pango_layout, &color.to_rgba(1.0));
+        snapshot.append_layout(&pango_layout, &color.to_rgba(alpha));
         snapshot.restore();
     }
 
     /// Draw text rotated 90 degrees counter-clockwise (reading bottom-to-top)
     /// centered inside the cell `(cx, ry, cw, ch)` and clipped to its bounds.
     #[allow(clippy::too_many_arguments)]
-    fn draw_vertical_text(
+    fn draw_vertical_text_alpha(
         &self,
         snapshot: &gtk::Snapshot,
         text: &str,
         font: &pango::FontDescription,
         color: Rgb,
+        alpha: f32,
         cx: f64,
         ry: f64,
         cw: f64,
@@ -2680,10 +3918,258 @@ impl ColloscopeGridCanvas {
         snapshot.save();
         snapshot.translate(&graphene::Point::new(tx as f32, ty as f32));
         snapshot.rotate(-90.0);
-        snapshot.append_layout(&pango_layout, &color.to_rgba(1.0));
+        snapshot.append_layout(&pango_layout, &color.to_rgba(alpha));
         snapshot.restore();
         snapshot.pop();
     }
+}
+
+/// Computes the insertion boundary `0..=slot_count` for a slot drag inside a
+/// subject block using the unshifted resting layout, returning `None` when the
+/// drop would be a no-op (`src_local` or `src_local + 1`).
+fn compute_slot_insert_index(
+    row_y: &[f64],
+    row_heights: &[f64],
+    first_row: usize,
+    slot_count: usize,
+    src_local: usize,
+    content_y: f64,
+) -> Option<usize> {
+    if slot_count < 2
+        || first_row + slot_count > row_y.len()
+        || first_row + slot_count > row_heights.len()
+    {
+        return None;
+    }
+    let raw = (0..slot_count)
+        .filter(|&k| {
+            let r = first_row + k;
+            let mid = row_y[r] + row_heights[r] * 0.5;
+            content_y >= mid
+        })
+        .count();
+    if raw == src_local || raw == src_local + 1 {
+        None
+    } else {
+        Some(raw)
+    }
+}
+
+/// Computes the insertion boundary `0..=subject_block_spans.len()` for a
+/// subject drag using the unshifted resting layout, returning `None` when the
+/// drop would be a no-op (`src_block` or `src_block + 1`).
+fn compute_subject_insert_index(
+    subject_block_spans: &[(f64, f64)],
+    src_block: usize,
+    content_y: f64,
+) -> Option<usize> {
+    if subject_block_spans.len() < 2 || src_block >= subject_block_spans.len() {
+        return None;
+    }
+    let raw = subject_block_spans
+        .iter()
+        .filter(|&&(top, h)| content_y >= top + h * 0.5)
+        .count();
+    if raw == src_block || raw == src_block + 1 {
+        None
+    } else {
+        Some(raw)
+    }
+}
+
+/// Converts a boundary insertion index `0..=len` for item at `src_idx` into the
+/// final 0-based index after moving, or `None` if it is a no-op.
+fn insert_index_to_new_position(src_idx: usize, insert_idx: usize) -> Option<usize> {
+    if insert_idx == src_idx || insert_idx == src_idx + 1 {
+        None
+    } else if insert_idx < src_idx {
+        Some(insert_idx)
+    } else {
+        Some(insert_idx - 1)
+    }
+}
+
+fn edge_scroll_delta(cur_y: f64, top: f64, bottom: f64) -> f64 {
+    if cur_y < top + AUTO_SCROLL_MARGIN_PX {
+        let factor =
+            ((top + AUTO_SCROLL_MARGIN_PX - cur_y) / AUTO_SCROLL_MARGIN_PX).clamp(0.0, 1.0);
+        -AUTO_SCROLL_MAX_SPEED_PX * factor
+    } else if cur_y > bottom - AUTO_SCROLL_MARGIN_PX {
+        let factor =
+            ((cur_y - (bottom - AUTO_SCROLL_MARGIN_PX)) / AUTO_SCROLL_MARGIN_PX).clamp(0.0, 1.0);
+        AUTO_SCROLL_MAX_SPEED_PX * factor
+    } else {
+        0.0
+    }
+}
+
+fn shifted_row_y(
+    model: &GridModel,
+    layout: &GridLayout,
+    gap_state: Option<&ReorderGapState>,
+    row_idx: usize,
+) -> f64 {
+    let base = layout.row_y[row_idx];
+    match gap_state {
+        Some(gs) => base + gs.row_y_offset(row_idx, model.rows[row_idx].subject_block_index()),
+        None => base,
+    }
+}
+
+fn is_row_dimmed(
+    model: &GridModel,
+    row_idx: usize,
+    dimmed_slot_row: Option<usize>,
+    dimmed_subject_block: Option<usize>,
+) -> bool {
+    dimmed_slot_row == Some(row_idx)
+        || dimmed_subject_block == Some(model.rows[row_idx].subject_block_index())
+}
+
+fn visible_shifted_y_bounds(
+    model: &GridModel,
+    layout: &GridLayout,
+    gap_state: Option<&ReorderGapState>,
+    vis_rows: &std::ops::Range<usize>,
+) -> (f64, f64) {
+    let first_r = vis_rows.start;
+    let last_r = vis_rows.end - 1;
+    let top_y = {
+        let b_idx = model.rows[first_r].subject_block_index();
+        let block = &model.subject_blocks[b_idx];
+        if first_r == block.first_row {
+            let (base_by, base_bh) = layout.subject_block_spans[b_idx];
+            gap_state
+                .map(|gs| gs.subject_block_span_adjusted(b_idx, base_by, base_bh).0)
+                .unwrap_or(base_by)
+        } else {
+            shifted_row_y(model, layout, gap_state, first_r)
+        }
+    };
+    let bottom_y = {
+        let b_idx = model.rows[last_r].subject_block_index();
+        let block = &model.subject_blocks[b_idx];
+        if last_r + 1 == block.first_row + block.row_count {
+            let (base_by, base_bh) = layout.subject_block_spans[b_idx];
+            let (by, bh) = gap_state
+                .map(|gs| gs.subject_block_span_adjusted(b_idx, base_by, base_bh))
+                .unwrap_or((base_by, base_bh));
+            by + bh
+        } else {
+            shifted_row_y(model, layout, gap_state, last_r) + layout.row_height(last_r)
+        }
+    };
+    (top_y, bottom_y)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn draw_visible_insertion_bands(
+    snapshot: &gtk::Snapshot,
+    layout: &GridLayout,
+    gap_state: &ReorderGapState,
+    bg: Rgb,
+    accent: Rgb,
+    x: f64,
+    w: f64,
+    vis_top: f64,
+    vis_bot: f64,
+    draw_left_dot: bool,
+) {
+    if w <= 0.5 {
+        return;
+    }
+    let last_idx = gap_state.gaps.len().saturating_sub(1);
+    let is_slot = matches!(gap_state.kind, GapKind::Slot { .. });
+
+    for i in 0..gap_state.gaps.len() {
+        let Some((raw_y, raw_h)) = gap_state.insertion_band_span(layout, i) else {
+            continue;
+        };
+        if raw_y + raw_h <= vis_top || raw_y >= vis_bot {
+            continue;
+        }
+        // Keep the enclosing subject block's strong top/bottom border crisp on slot drags.
+        let top_inset = if is_slot && i == 0 { 1.0 } else { 0.0 };
+        let bot_inset = if is_slot && i == last_idx { 1.0 } else { 0.0 };
+        let y = raw_y + top_inset;
+        let h = (raw_h - top_inset - bot_inset).max(0.0);
+        if h <= 0.5 {
+            continue;
+        }
+        draw_insertion_band_segment(
+            snapshot,
+            bg,
+            accent,
+            x,
+            y,
+            w,
+            h,
+            gap_state.gaps[i],
+            draw_left_dot,
+        );
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn draw_insertion_band_segment(
+    snapshot: &gtk::Snapshot,
+    bg: Rgb,
+    accent: Rgb,
+    x: f64,
+    y: f64,
+    w: f64,
+    h: f64,
+    opening: f64,
+    draw_left_dot: bool,
+) {
+    if w <= 0.5 || h <= 0.5 || opening <= GAP_DRAW_THRESHOLD {
+        return;
+    }
+    let op_f32 = opening as f32;
+    let band_rect = graphene::Rect::new(x as f32, y as f32, w as f32, h as f32);
+    snapshot.append_color(&bg.to_rgba(1.0), &band_rect);
+    snapshot.append_color(&accent.to_rgba(0.10 * op_f32), &band_rect);
+
+    let mid_y = y + h * 0.5;
+    let dot_r = 3.5 * opening.clamp(0.35, 1.0);
+    let bar_left = if draw_left_dot {
+        (x + dot_r + 3.0).min(x + w)
+    } else {
+        x
+    };
+    let bar_w = (x + w - bar_left).max(0.0);
+    if bar_w > 0.0 {
+        snapshot.append_color(
+            &accent.to_rgba(0.85 * op_f32),
+            &graphene::Rect::new(bar_left as f32, (mid_y - 1.0) as f32, bar_w as f32, 2.0),
+        );
+    }
+    if draw_left_dot && w >= dot_r * 2.0 + 2.0 {
+        let cx = x + dot_r + 2.0;
+        let cr = snapshot.append_cairo(&graphene::Rect::new(
+            (cx - dot_r - 1.0) as f32,
+            (mid_y - dot_r - 1.0) as f32,
+            (dot_r * 2.0 + 2.0) as f32,
+            (dot_r * 2.0 + 2.0) as f32,
+        ));
+        let (r, g, b) = accent.to_cairo();
+        cr.set_source_rgba(r, g, b, 0.90 * opening);
+        cr.arc(cx, mid_y, dot_r, 0.0, std::f64::consts::TAU);
+        let _ = cr.fill();
+    }
+}
+
+fn to_graphene(rect: Rect) -> graphene::Rect {
+    graphene::Rect::new(
+        rect.x as f32,
+        rect.y as f32,
+        rect.width.max(0.0) as f32,
+        rect.height.max(0.0) as f32,
+    )
+}
+
+fn gsk_rounded_rect(rect: Rect, radius: f32) -> gtk::gsk::RoundedRect {
+    gtk::gsk::RoundedRect::from_rect(to_graphene(rect), radius)
 }
 
 struct Fonts {
@@ -2724,6 +4210,7 @@ impl Fonts {
 fn non_placeholder_y_spans(
     model: &GridModel,
     layout: &GridLayout,
+    gap_state: Option<&ReorderGapState>,
     vis_rows: &std::ops::Range<usize>,
     top_y: f64,
     bottom_y: f64,
@@ -2732,7 +4219,7 @@ fn non_placeholder_y_spans(
     let mut cursor = top_y;
     for row_idx in vis_rows.clone() {
         if model.rows[row_idx].is_placeholder() {
-            let ry = layout.row_y[row_idx];
+            let ry = shifted_row_y(model, layout, gap_state, row_idx);
             let rh = layout.row_height(row_idx);
             if ry > cursor {
                 spans.push((cursor, ry));
@@ -2836,4 +4323,257 @@ fn draw_horizontal_shadow(snapshot: &gtk::Snapshot, x: f64, y: f64, w: f64, h: f
     let _ = cr.set_source(&grad);
     cr.rectangle(x, y, w, h);
     let _ = cr.fill();
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn assert_approx(a: f64, b: f64) {
+        assert!(
+            (a - b).abs() < 1e-6,
+            "expected {a} to be approximately {b} (diff = {})",
+            (a - b).abs()
+        );
+    }
+
+    #[test]
+    fn slot_insert_index_handles_heterogeneous_heights_and_noop_zone() {
+        // Block 0: 1 row (y=100, h=32)
+        // Block 1: 4 rows starting at row 1 (y=138): heights [32, 96, 32, 64]
+        // Row y ranges:
+        //   local 0 (row 1): [138, 170], mid = 154
+        //   local 1 (row 2): [170, 266], mid = 218
+        //   local 2 (row 3): [266, 298], mid = 282
+        //   local 3 (row 4): [298, 362], mid = 330
+        let row_y = vec![100.0, 138.0, 170.0, 266.0, 298.0];
+        let row_heights = vec![32.0, 32.0, 96.0, 32.0, 64.0];
+
+        // Dragging local 1 (row 2): no-op zone is raw insert 1 and 2 (content_y in [154, 282))
+        assert_eq!(
+            compute_slot_insert_index(&row_y, &row_heights, 1, 4, 1, 0.0),
+            Some(0)
+        );
+        assert_eq!(
+            compute_slot_insert_index(&row_y, &row_heights, 1, 4, 1, 153.9),
+            Some(0)
+        );
+        assert_eq!(
+            compute_slot_insert_index(&row_y, &row_heights, 1, 4, 1, 154.0),
+            None
+        );
+        assert_eq!(
+            compute_slot_insert_index(&row_y, &row_heights, 1, 4, 1, 218.0),
+            None
+        );
+        assert_eq!(
+            compute_slot_insert_index(&row_y, &row_heights, 1, 4, 1, 281.9),
+            None
+        );
+        assert_eq!(
+            compute_slot_insert_index(&row_y, &row_heights, 1, 4, 1, 282.0),
+            Some(3)
+        );
+        assert_eq!(
+            compute_slot_insert_index(&row_y, &row_heights, 1, 4, 1, 329.9),
+            Some(3)
+        );
+        assert_eq!(
+            compute_slot_insert_index(&row_y, &row_heights, 1, 4, 1, 330.0),
+            Some(4)
+        );
+        assert_eq!(
+            compute_slot_insert_index(&row_y, &row_heights, 1, 4, 1, 999.0),
+            Some(4)
+        );
+
+        // Single-slot block is never reorderable
+        assert_eq!(
+            compute_slot_insert_index(&row_y, &row_heights, 0, 1, 0, 50.0),
+            None
+        );
+    }
+
+    #[test]
+    fn subject_insert_index_handles_heterogeneous_blocks_and_noop_zone() {
+        // 3 subject blocks separated by 6px gaps:
+        //   block 0: [80, 112],  h=32,  mid=96
+        //   block 1: [118, 246], h=128, mid=182
+        //   block 2: [252, 316], h=64,  mid=284
+        let spans = vec![(80.0, 32.0), (118.0, 128.0), (252.0, 64.0)];
+
+        // Dragging block 0: no-op for raw 0 and 1 (y < 182)
+        assert_eq!(compute_subject_insert_index(&spans, 0, 10.0), None);
+        assert_eq!(compute_subject_insert_index(&spans, 0, 96.0), None);
+        assert_eq!(compute_subject_insert_index(&spans, 0, 181.9), None);
+        assert_eq!(compute_subject_insert_index(&spans, 0, 182.0), Some(2));
+        assert_eq!(compute_subject_insert_index(&spans, 0, 284.0), Some(3));
+
+        // Dragging block 1: no-op for raw 1 and 2 (96 <= y < 284)
+        assert_eq!(compute_subject_insert_index(&spans, 1, 95.9), Some(0));
+        assert_eq!(compute_subject_insert_index(&spans, 1, 96.0), None);
+        assert_eq!(compute_subject_insert_index(&spans, 1, 283.9), None);
+        assert_eq!(compute_subject_insert_index(&spans, 1, 284.0), Some(3));
+
+        // Dragging block 2: no-op for raw 2 and 3 (y >= 182)
+        assert_eq!(compute_subject_insert_index(&spans, 2, 95.9), Some(0));
+        assert_eq!(compute_subject_insert_index(&spans, 2, 96.0), Some(1));
+        assert_eq!(compute_subject_insert_index(&spans, 2, 181.9), Some(1));
+        assert_eq!(compute_subject_insert_index(&spans, 2, 182.0), None);
+        assert_eq!(compute_subject_insert_index(&spans, 2, 400.0), None);
+
+        // Single block returns None
+        assert_eq!(compute_subject_insert_index(&[(80.0, 32.0)], 0, 50.0), None);
+    }
+
+    #[test]
+    fn insert_index_to_new_position_maps_boundaries_correctly() {
+        // Items [0, 1, 2, 3], moving item 1:
+        assert_eq!(insert_index_to_new_position(1, 0), Some(0));
+        assert_eq!(insert_index_to_new_position(1, 1), None);
+        assert_eq!(insert_index_to_new_position(1, 2), None);
+        assert_eq!(insert_index_to_new_position(1, 3), Some(2));
+        assert_eq!(insert_index_to_new_position(1, 4), Some(3));
+
+        // Moving first item (0) to end (4):
+        assert_eq!(insert_index_to_new_position(0, 4), Some(3));
+        // Moving last item (3) to start (0):
+        assert_eq!(insert_index_to_new_position(3, 0), Some(0));
+    }
+
+    #[test]
+    fn slot_gap_offsets_and_block_expansion_are_exact() {
+        // 3 blocks:
+        //   block 0: row 0 [100..132]
+        //   block 1: rows 1, 2, 3 [138..170, 170..202, 202..234]
+        //   block 2: row 4 [240..272]
+        let mut layout = GridLayout::default();
+        layout.row_y = vec![100.0, 138.0, 170.0, 202.0, 240.0];
+        layout.row_heights = vec![32.0; 5];
+        layout.subject_block_spans = vec![(100.0, 32.0), (138.0, 96.0), (240.0, 32.0)];
+        layout.subject_gap_spans = vec![(132.0, 6.0), (234.0, 6.0)];
+
+        let mut gs = ReorderGapState::new_slot(1, 1, 3, Some(2));
+        gs.gaps = vec![0.25, 0.0, 0.75, 0.0]; // total = 1.0 * INSERT_GAP_PX
+
+        // Row before block 1: untouched
+        assert_approx(gs.row_y_offset(0, 0), 0.0);
+        // Rows inside block 1:
+        assert_approx(gs.row_y_offset(1, 1), 0.25 * INSERT_GAP_PX);
+        assert_approx(gs.row_y_offset(2, 1), 0.25 * INSERT_GAP_PX);
+        assert_approx(gs.row_y_offset(3, 1), 1.0 * INSERT_GAP_PX);
+        // Row after block 1: shifted by total
+        assert_approx(gs.row_y_offset(4, 2), 1.0 * INSERT_GAP_PX);
+
+        // Subject block spans:
+        let (b0_y, b0_h) = gs.subject_block_span_adjusted(0, 100.0, 32.0);
+        assert_approx(b0_y, 100.0);
+        assert_approx(b0_h, 32.0);
+
+        let (b1_y, b1_h) = gs.subject_block_span_adjusted(1, 138.0, 96.0);
+        assert_approx(b1_y, 138.0);
+        assert_approx(b1_h, 96.0 + INSERT_GAP_PX);
+
+        let (b2_y, b2_h) = gs.subject_block_span_adjusted(2, 240.0, 32.0);
+        assert_approx(b2_y, 240.0 + INSERT_GAP_PX);
+        assert_approx(b2_h, 32.0);
+
+        // Inter-subject gaps: gap 0 (before block 1) stays at 0, gap 1 (after block 1) shifts
+        assert_approx(gs.subject_gap_y_offset(0), 0.0);
+        assert_approx(gs.subject_gap_y_offset(1), INSERT_GAP_PX);
+
+        // Insertion bands fit exact gaps between adjacent shifted rows:
+        let (band0_y, band0_h) = gs.insertion_band_span(&layout, 0).unwrap();
+        assert_approx(band0_y, 138.0);
+        assert_approx(band0_h, 0.25 * INSERT_GAP_PX);
+        assert_approx(band0_y + band0_h, layout.row_y[1] + gs.row_y_offset(1, 1));
+
+        let (band2_y, band2_h) = gs.insertion_band_span(&layout, 2).unwrap();
+        assert_approx(
+            band2_y,
+            layout.row_y[2] + gs.row_y_offset(2, 1) + layout.row_heights[2],
+        );
+        assert_approx(band2_h, 0.75 * INSERT_GAP_PX);
+        assert_approx(band2_y + band2_h, layout.row_y[3] + gs.row_y_offset(3, 1));
+
+        // Boundary at bottom of block (i = m = 3):
+        gs.gaps = vec![0.0, 0.0, 0.0, 1.0];
+        let (band3_y, band3_h) = gs.insertion_band_span(&layout, 3).unwrap();
+        assert_approx(band3_y, 234.0);
+        assert_approx(band3_h, INSERT_GAP_PX);
+        assert_approx(band3_y + band3_h, 138.0 + 96.0 + INSERT_GAP_PX);
+    }
+
+    #[test]
+    fn subject_gap_offsets_and_bands_are_exact() {
+        let mut layout = GridLayout::default();
+        layout.subject_block_spans = vec![(80.0, 32.0), (118.0, 64.0), (188.0, 32.0)];
+        layout.subject_gap_spans = vec![(112.0, 6.0), (182.0, 6.0)];
+
+        let mut gs = ReorderGapState::new_subject(3, Some(2));
+        gs.gaps = vec![0.0, 0.4, 0.6, 0.0];
+
+        // Block 0: sum(gaps[0..=0]) = 0.0
+        assert_approx(gs.subject_block_span_adjusted(0, 80.0, 32.0).0, 80.0);
+        // Inter-subject gap 0 (after block 0, before block 1): sum(gaps[0..=0]) = 0.0
+        assert_approx(gs.subject_gap_y_offset(0), 0.0);
+        // Band 1 sits right after inter-subject gap 0 (112+6=118), height 0.4*G
+        let (b1_band_y, b1_band_h) = gs.insertion_band_span(&layout, 1).unwrap();
+        assert_approx(b1_band_y, 118.0);
+        assert_approx(b1_band_h, 0.4 * INSERT_GAP_PX);
+        // Block 1 starts right after band 1
+        let (blk1_y, blk1_h) = gs.subject_block_span_adjusted(1, 118.0, 64.0);
+        assert_approx(blk1_y, b1_band_y + b1_band_h);
+        assert_approx(blk1_h, 64.0);
+
+        // Inter-subject gap 1 (after block 1, before block 2): sum(gaps[0..=1]) = 0.4
+        assert_approx(gs.subject_gap_y_offset(1), 0.4 * INSERT_GAP_PX);
+        // Band 2 starts right after shifted inter-subject gap 1
+        let (b2_band_y, b2_band_h) = gs.insertion_band_span(&layout, 2).unwrap();
+        assert_approx(b2_band_y, 188.0 + 0.4 * INSERT_GAP_PX);
+        assert_approx(b2_band_h, 0.6 * INSERT_GAP_PX);
+        // Block 2 starts right after band 2
+        let (blk2_y, _) = gs.subject_block_span_adjusted(2, 188.0, 32.0);
+        assert_approx(blk2_y, b2_band_y + b2_band_h);
+
+        // Rows in block j shift identically to block j
+        assert_approx(gs.row_y_offset(0, 0), 0.0);
+        assert_approx(gs.row_y_offset(1, 1), 0.4 * INSERT_GAP_PX);
+        assert_approx(gs.row_y_offset(3, 2), 1.0 * INSERT_GAP_PX);
+
+        // Band at very end (i = k = 3)
+        gs.gaps = vec![0.0, 0.0, 0.0, 1.0];
+        let (end_y, end_h) = gs.insertion_band_span(&layout, 3).unwrap();
+        assert_approx(end_y, 188.0 + 32.0);
+        assert_approx(end_h, INSERT_GAP_PX);
+    }
+
+    #[test]
+    fn gap_animation_conserves_total_height_when_switching_targets() {
+        let mut gs = ReorderGapState::new_slot(0, 0, 4, Some(1));
+        gs.gaps[1] = 1.0;
+
+        // Switch target from boundary 1 to boundary 3: sum must stay 1.0 throughout!
+        gs.target = Some(3);
+        for _ in 0..10 {
+            gs.step(1.0 / 60.0);
+            assert_approx(gs.gaps[1] + gs.gaps[3], 1.0);
+            assert_approx(gs.total_extra_height(), INSERT_GAP_PX);
+        }
+
+        // Run until settled (~0.5s)
+        for _ in 0..40 {
+            gs.step(1.0 / 60.0);
+        }
+        assert_approx(gs.gaps[1], 0.0);
+        assert_approx(gs.gaps[3], 1.0);
+        assert!(!gs.step(1.0 / 60.0));
+
+        // Now close all gaps (cancel / no-op)
+        gs.target = None;
+        for _ in 0..50 {
+            gs.step(1.0 / 60.0);
+        }
+        assert!(gs.is_all_zero());
+    }
 }

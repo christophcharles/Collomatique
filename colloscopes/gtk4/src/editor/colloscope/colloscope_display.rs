@@ -80,6 +80,8 @@ pub enum DisplayInput {
     EmptySubjectRowClicked(SubjectId, gtk::gdk::Rectangle),
     TeachersCornerClicked(gtk::gdk::Rectangle),
     SubjectsCornerClicked(gtk::gdk::Rectangle),
+    SlotReordered(SlotId, usize),
+    SubjectReordered(SubjectId, usize),
     CanvasScrolled,
     WindowPressedOutsidePopover,
     DismissPopover,
@@ -307,6 +309,18 @@ impl Component for Display {
             let input_sender = sender.input_sender().clone();
             canvas.set_on_subjects_corner_clicked(move |rect| {
                 input_sender.emit(DisplayInput::SubjectsCornerClicked(rect));
+            });
+        }
+        {
+            let input_sender = sender.input_sender().clone();
+            canvas.set_on_slot_reordered(move |slot_id, new_position| {
+                input_sender.emit(DisplayInput::SlotReordered(slot_id, new_position));
+            });
+        }
+        {
+            let input_sender = sender.input_sender().clone();
+            canvas.set_on_subject_reordered(move |subject_id, insert_idx| {
+                input_sender.emit(DisplayInput::SubjectReordered(subject_id, insert_idx));
             });
         }
         {
@@ -685,6 +699,30 @@ impl Component for Display {
                     return;
                 }
                 self.open_popover_for_subjects_list(pointing_to);
+            }
+            DisplayInput::SlotReordered(slot_id, new_position) => {
+                if let Some((subject_id, _)) = self.params.slots.find_slot_with_subject(slot_id)
+                    && let Some(subject_slots) = self.params.slots.slots_vec_for_subject(subject_id)
+                    && new_position < subject_slots.len()
+                    && subject_slots.iter().position(|(id, _)| *id == slot_id) != Some(new_position)
+                {
+                    sender
+                        .output(DisplayOutput::UpdateOp(UpdateOp::Slots(
+                            SlotsUpdateOp::ChangeSlotPosition(slot_id, new_position),
+                        )))
+                        .unwrap();
+                }
+            }
+            DisplayInput::SubjectReordered(subject_id, insert_idx) => {
+                if let Some(target_pos) =
+                    visible_subject_reorder_target(&self.params.subjects, subject_id, insert_idx)
+                {
+                    sender
+                        .output(DisplayOutput::UpdateOp(UpdateOp::Subjects(
+                            SubjectsUpdateOp::ChangeSubjectPosition(subject_id, target_pos),
+                        )))
+                        .unwrap();
+                }
             }
             DisplayInput::CanvasScrolled => {
                 self.dismissed_target_on_press = None;
@@ -1758,6 +1796,40 @@ fn visible_subject_move_targets(
     (prev_visible, next_visible)
 }
 
+/// Computes the target position in `subjects.ordered_subject_list` when
+/// dragging visible (interrogation-bearing) subject `subject_id` to insertion
+/// boundary `insert_idx` (`0..=visible_count`) among visible subjects,
+/// accounting for any interleaved non-interrogation subjects.
+///
+/// Returns `None` if `subject_id` is not visible, `insert_idx` is out of range,
+/// or the drop lands in the no-op zone adjacent to `subject_id`.
+fn visible_subject_reorder_target(
+    subjects: &Subjects,
+    subject_id: SubjectId,
+    insert_idx: usize,
+) -> Option<usize> {
+    let vis_positions: Vec<(usize, SubjectId)> = subjects
+        .ordered_subject_list
+        .iter()
+        .enumerate()
+        .filter(|(_, (_, subj))| subj.parameters.interrogation_parameters.is_some())
+        .map(|(idx, (id, _))| (idx, id))
+        .collect();
+    let src_vis_idx = vis_positions.iter().position(|&(_, id)| id == subject_id)?;
+    if insert_idx > vis_positions.len()
+        || insert_idx == src_vis_idx
+        || insert_idx == src_vis_idx + 1
+    {
+        return None;
+    }
+    let target_pos = if insert_idx < src_vis_idx {
+        vis_positions[insert_idx].0
+    } else {
+        vis_positions[insert_idx - 1].0
+    };
+    Some(target_pos)
+}
+
 fn range_to_text<T: Eq + std::fmt::Display>(range: &std::ops::RangeInclusive<T>) -> String {
     let min = range.start();
     let max = range.end();
@@ -2109,6 +2181,116 @@ mod tests {
             .map(|(id, _)| id)
             .collect();
         assert_eq!(visible_after_up, vec![a, c, b]);
+    }
+
+    #[test]
+    fn visible_subject_reorder_target_handles_interleaved_hidden_subjects() {
+        use collomatique_state::AppState;
+        use collomatique_state::traits::Manager;
+        use collomatique_state_colloscopes::subjects::{Subject, SubjectParameters};
+        use collomatique_state_colloscopes::{Data, NewId, NonEmptyRangeInclusive, Op, SubjectOp};
+        use collomatique_time::NonZeroMinutes;
+        use std::num::NonZeroU32;
+
+        let make_interrog = || SubjectInterrogationParameters {
+            students_per_group: NonEmptyRangeInclusive::new(
+                NonZeroU32::new(2).unwrap()..=NonZeroU32::new(3).unwrap(),
+            )
+            .unwrap(),
+            groups_per_interrogation: NonEmptyRangeInclusive::new(
+                NonZeroU32::new(1).unwrap()..=NonZeroU32::new(1).unwrap(),
+            )
+            .unwrap(),
+            duration: NonZeroMinutes::new(60).unwrap(),
+            take_duration_into_account: true,
+            periodicity: SubjectPeriodicity::OnceForEveryBlockOfWeeks {
+                weeks_per_block: NonZeroU32::new(1).unwrap(),
+                minimum_week_separation: NonZeroU32::new(1).unwrap(),
+            },
+        };
+
+        let mut state = AppState::<Data, String>::new(Data::default());
+        let mut add = |after: Option<SubjectId>, name: &str, with_interrog: bool| {
+            let subj = Subject {
+                parameters: SubjectParameters {
+                    name: name.into(),
+                    interrogation_parameters: with_interrog.then(make_interrog),
+                },
+                ..Default::default()
+            };
+            match state
+                .apply(Op::Subject(SubjectOp::AddAfter(after, subj)), "test".into())
+                .unwrap()
+            {
+                Some(NewId::SubjectId(id)) => id,
+                other => panic!("expected SubjectId, got {other:?}"),
+            }
+        };
+
+        // Order: [H0(hid,0), A(vis,1), H1(hid,2), B(vis,3), H2(hid,4), H3(hid,5), C(vis,6), H4(hid,7)]
+        let h0 = add(None, "H0", false);
+        let a = add(Some(h0), "A", true);
+        let h1 = add(Some(a), "H1", false);
+        let b = add(Some(h1), "B", true);
+        let h2 = add(Some(b), "H2", false);
+        let h3 = add(Some(h2), "H3", false);
+        let c = add(Some(h3), "C", true);
+        let _h4 = add(Some(c), "H4", false);
+
+        let subjects = &state.get_data().get_inner_data().params.subjects;
+
+        // Hidden subject and out-of-bounds insert_idx return None
+        assert_eq!(visible_subject_reorder_target(subjects, h1, 0), None);
+        assert_eq!(visible_subject_reorder_target(subjects, a, 4), None);
+
+        // No-op zones
+        assert_eq!(visible_subject_reorder_target(subjects, a, 0), None);
+        assert_eq!(visible_subject_reorder_target(subjects, a, 1), None);
+        assert_eq!(visible_subject_reorder_target(subjects, b, 1), None);
+        assert_eq!(visible_subject_reorder_target(subjects, b, 2), None);
+        assert_eq!(visible_subject_reorder_target(subjects, c, 2), None);
+        assert_eq!(visible_subject_reorder_target(subjects, c, 3), None);
+
+        let apply_and_visible_order =
+            |subject_id: SubjectId, insert_idx: usize| -> Vec<SubjectId> {
+                let target = visible_subject_reorder_target(subjects, subject_id, insert_idx)
+                    .expect("expected valid target position");
+                let mut next = state.clone();
+                next.apply(
+                    Op::Subject(SubjectOp::ChangePosition(subject_id, target)),
+                    "reorder".into(),
+                )
+                .unwrap();
+                next.get_data()
+                    .get_inner_data()
+                    .params
+                    .subjects
+                    .ordered_subject_list
+                    .iter()
+                    .filter(|(_, s)| s.parameters.interrogation_parameters.is_some())
+                    .map(|(id, _)| id)
+                    .collect()
+            };
+
+        // Move down: A past B -> [B, A, C], A to end -> [B, C, A], B to end -> [A, C, B]
+        assert_eq!(visible_subject_reorder_target(subjects, a, 2), Some(3));
+        assert_eq!(apply_and_visible_order(a, 2), vec![b, a, c]);
+
+        assert_eq!(visible_subject_reorder_target(subjects, a, 3), Some(6));
+        assert_eq!(apply_and_visible_order(a, 3), vec![b, c, a]);
+
+        assert_eq!(visible_subject_reorder_target(subjects, b, 3), Some(6));
+        assert_eq!(apply_and_visible_order(b, 3), vec![a, c, b]);
+
+        // Move up: B to start -> [B, A, C], C past B -> [A, C, B], C to start -> [C, A, B]
+        assert_eq!(visible_subject_reorder_target(subjects, b, 0), Some(1));
+        assert_eq!(apply_and_visible_order(b, 0), vec![b, a, c]);
+
+        assert_eq!(visible_subject_reorder_target(subjects, c, 1), Some(3));
+        assert_eq!(apply_and_visible_order(c, 1), vec![a, c, b]);
+
+        assert_eq!(visible_subject_reorder_target(subjects, c, 0), Some(1));
+        assert_eq!(apply_and_visible_order(c, 0), vec![c, a, b]);
     }
 
     #[test]
