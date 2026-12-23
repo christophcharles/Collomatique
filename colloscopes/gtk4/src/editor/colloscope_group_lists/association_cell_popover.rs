@@ -2,7 +2,9 @@ use std::cell::Cell;
 use std::rc::Rc;
 
 use gtk::pango;
-use gtk::prelude::{AdjustmentExt, BoxExt, ButtonExt, OrientableExt, PopoverExt, WidgetExt};
+use gtk::prelude::{
+    AdjustmentExt, BoxExt, ButtonExt, ObjectExt, OrientableExt, PopoverExt, WidgetExt,
+};
 use relm4::gtk;
 use relm4::prelude::{DynamicIndex, FactoryComponent, FactoryVecDeque};
 use relm4::{Component, ComponentParts, ComponentSender, FactorySender};
@@ -101,6 +103,7 @@ impl Component for Popover {
                         set_halign: gtk::Align::Start,
                         set_xalign: 0.0,
                         set_ellipsize: pango::EllipsizeMode::End,
+                        set_max_width_chars: 28,
                         #[watch]
                         set_label: &model.title,
                         #[watch]
@@ -114,6 +117,7 @@ impl Component for Popover {
                         set_halign: gtk::Align::Start,
                         set_xalign: 0.0,
                         set_ellipsize: pango::EllipsizeMode::End,
+                        set_max_width_chars: 36,
                         #[watch]
                         set_label: &model.subtitle,
                         #[watch]
@@ -215,10 +219,12 @@ impl Component for Popover {
         // Escape dismisses the popover (since autohide is false)
         let key_ctrl = gtk::EventControllerKey::new();
         {
-            let input_sender = sender.input_sender().clone();
+            let popover_weak = root.downgrade();
             key_ctrl.connect_key_pressed(move |_, key, _keycode, _mods| {
                 if key == gtk::gdk::Key::Escape {
-                    input_sender.emit(PopoverInput::Close);
+                    if let Some(popover) = popover_weak.upgrade() {
+                        popover.popdown();
+                    }
                     gtk::glib::Propagation::Stop
                 } else {
                     gtk::glib::Propagation::Proceed
@@ -246,7 +252,7 @@ impl Component for Popover {
         ComponentParts { model, widgets }
     }
 
-    fn update(&mut self, msg: Self::Input, sender: ComponentSender<Self>, _root: &Self::Root) {
+    fn update(&mut self, msg: Self::Input, sender: ComponentSender<Self>, root: &Self::Root) {
         self.pending_popup = None;
         self.pending_popdown = false;
         self.reset_scroll = false;
@@ -275,11 +281,10 @@ impl Component for Popover {
             PopoverInput::Close => {
                 if self.open_target.take().is_some() {
                     self.pending_popdown = true;
-                    sender.output(PopoverOutput::Closed).unwrap();
                 }
             }
             PopoverInput::Closed => {
-                if self.open_target.take().is_some() {
+                if !root.is_visible() && self.open_target.take().is_some() {
                     sender.output(PopoverOutput::Closed).unwrap();
                 }
             }
@@ -385,8 +390,11 @@ impl FactoryComponent for GroupListChoiceEntry {
                         set_halign: gtk::Align::Start,
                         set_xalign: 0.0,
                         set_ellipsize: pango::EllipsizeMode::End,
+                        set_max_width_chars: 28,
                         #[watch]
                         set_label: &self.data.name,
+                        #[watch]
+                        set_tooltip_text: Some(&self.data.name),
                     },
 
                     gtk::Label {
@@ -396,6 +404,7 @@ impl FactoryComponent for GroupListChoiceEntry {
                         set_halign: gtk::Align::Start,
                         set_xalign: 0.0,
                         set_ellipsize: pango::EllipsizeMode::End,
+                        set_max_width_chars: 34,
                         #[watch]
                         set_label: &self.data.compact_info,
                     },

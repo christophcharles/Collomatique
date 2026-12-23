@@ -3,7 +3,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use collomatique_state_colloscopes::colloscope_params::Parameters;
 use collomatique_state_colloscopes::colloscopes::Colloscope;
 use collomatique_state_colloscopes::display_config::DisplayConfig;
-use collomatique_state_colloscopes::group_lists::GroupList;
+use collomatique_state_colloscopes::group_lists::{GroupList, GroupListParameters};
 use collomatique_state_colloscopes::{GroupListId, StudentId, SubjectId};
 
 use crate::editor::colloscope::Rgb;
@@ -60,16 +60,8 @@ pub(crate) struct GroupListSummary {
     pub has_assignments: bool,
 }
 
-/// Build a [`GroupListSummary`] for `group_list_id`, returning `None` if it does
-/// not exist in `params`.
-pub(crate) fn build_group_list_summary(
-    params: &Parameters,
-    colloscope: &Colloscope,
-    group_list_id: GroupListId,
-) -> Option<GroupListSummary> {
-    let gl = params.group_lists.group_list_map.get(&group_list_id)?;
-    let gl_params = gl.params();
-
+/// Format a concise structural summary for a group list (group count and size range).
+pub(crate) fn format_group_list_compact_info(gl_params: &GroupListParameters) -> String {
     let group_count = gl_params.group_names.len();
     let group_part = if group_count <= 1 {
         format!("{group_count} groupe")
@@ -88,7 +80,22 @@ pub(crate) fn build_group_list_summary(
     } else {
         format!("{start} à {end} élèves / groupe")
     };
-    let compact_info = format!("{group_part} · {size_part}");
+
+    format!("{group_part} · {size_part}")
+}
+
+/// Build a [`GroupListSummary`] for `group_list_id`, returning `None` if it does
+/// not exist in `params`.
+pub(crate) fn build_group_list_summary(
+    params: &Parameters,
+    colloscope: &Colloscope,
+    group_list_id: GroupListId,
+) -> Option<GroupListSummary> {
+    let gl = params.group_lists.group_list_map.get(&group_list_id)?;
+    let gl_params = gl.params();
+
+    let group_count = gl_params.group_names.len();
+    let compact_info = format_group_list_compact_info(gl_params);
 
     let associated_subject_ids: BTreeSet<SubjectId> = params
         .group_lists

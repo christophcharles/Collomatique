@@ -2,7 +2,7 @@ use std::cell::Cell;
 use std::rc::Rc;
 
 use gtk::pango;
-use gtk::prelude::{BoxExt, ButtonExt, OrientableExt, PopoverExt, WidgetExt};
+use gtk::prelude::{BoxExt, ButtonExt, ObjectExt, OrientableExt, PopoverExt, WidgetExt};
 use relm4::gtk;
 use relm4::{Component, ComponentParts, ComponentSender};
 
@@ -95,6 +95,7 @@ impl Component for Popover {
                         set_halign: gtk::Align::Start,
                         set_xalign: 0.0,
                         set_ellipsize: pango::EllipsizeMode::End,
+                        set_max_width_chars: 26,
                         #[watch]
                         set_label: &model.title,
                         #[watch]
@@ -108,6 +109,7 @@ impl Component for Popover {
                         set_halign: gtk::Align::Start,
                         set_xalign: 0.0,
                         set_ellipsize: pango::EllipsizeMode::End,
+                        set_max_width_chars: 34,
                         #[watch]
                         set_visible: !model.subtitle.is_empty(),
                         #[watch]
@@ -124,6 +126,7 @@ impl Component for Popover {
                         set_xalign: 0.0,
                         set_wrap: true,
                         set_wrap_mode: pango::WrapMode::WordChar,
+                        set_max_width_chars: 34,
                         #[watch]
                         set_label: &model.summary,
                     },
@@ -217,10 +220,12 @@ impl Component for Popover {
         // Escape dismisses the popover (since autohide is false)
         let key_ctrl = gtk::EventControllerKey::new();
         {
-            let input_sender = sender.input_sender().clone();
+            let popover_weak = root.downgrade();
             key_ctrl.connect_key_pressed(move |_, key, _keycode, _mods| {
                 if key == gtk::gdk::Key::Escape {
-                    input_sender.emit(PeriodPopoverInput::Close);
+                    if let Some(popover) = popover_weak.upgrade() {
+                        popover.popdown();
+                    }
                     gtk::glib::Propagation::Stop
                 } else {
                     gtk::glib::Propagation::Proceed
@@ -247,7 +252,7 @@ impl Component for Popover {
         ComponentParts { model, widgets }
     }
 
-    fn update(&mut self, msg: Self::Input, sender: ComponentSender<Self>, _root: &Self::Root) {
+    fn update(&mut self, msg: Self::Input, sender: ComponentSender<Self>, root: &Self::Root) {
         self.pending_popup = None;
         self.pending_popdown = false;
 
@@ -276,11 +281,10 @@ impl Component for Popover {
             PeriodPopoverInput::Close => {
                 if self.open_period.take().is_some() {
                     self.pending_popdown = true;
-                    sender.output(PeriodPopoverOutput::Closed).unwrap();
                 }
             }
             PeriodPopoverInput::Closed => {
-                if self.open_period.take().is_some() {
+                if !root.is_visible() && self.open_period.take().is_some() {
                     sender.output(PeriodPopoverOutput::Closed).unwrap();
                 }
             }

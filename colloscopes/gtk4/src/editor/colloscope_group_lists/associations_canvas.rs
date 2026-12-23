@@ -1262,7 +1262,7 @@ impl AssociationsCanvas {
                             cell.label(),
                             &fonts.regular,
                             pal.warning,
-                            bg.muted_text().blend(pal.warning, 0.55),
+                            bg.contrasting_text().blend(pal.warning, 0.55),
                             cx + CELL_H_PADDING,
                             ry,
                             avail_w,

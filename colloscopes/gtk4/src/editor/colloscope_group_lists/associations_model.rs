@@ -1,11 +1,10 @@
 use collomatique_state_colloscopes::colloscope_params::Parameters;
 use collomatique_state_colloscopes::display_config::DisplayConfig;
-use collomatique_state_colloscopes::group_lists::GroupListParameters;
 use collomatique_state_colloscopes::{GroupListId, PeriodId, SubjectId};
 
 use crate::editor::colloscope::Rgb;
 
-use super::overview_model::OverviewPalette;
+use super::overview_model::{OverviewPalette, format_group_list_compact_info};
 
 /// Option displayed in the group-list picker popover.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -198,29 +197,6 @@ pub(crate) fn format_subject_association_summary(
         };
         format!("{associated_period_count} {word} sur {active_period_count}")
     }
-}
-
-fn format_group_list_compact_info(gl_params: &GroupListParameters) -> String {
-    let group_count = gl_params.group_names.len();
-    let group_part = if group_count <= 1 {
-        format!("{group_count} groupe")
-    } else {
-        format!("{group_count} groupes")
-    };
-
-    let start = gl_params.students_per_group.start().get();
-    let end = gl_params.students_per_group.end().get();
-    let size_part = if start == end {
-        if start <= 1 {
-            format!("{start} élève / groupe")
-        } else {
-            format!("{start} élèves / groupe")
-        }
-    } else {
-        format!("{start} à {end} élèves / groupe")
-    };
-
-    format!("{group_part} · {size_part}")
 }
 
 fn format_period_subtitle(params: &Parameters, period_id: PeriodId) -> String {
