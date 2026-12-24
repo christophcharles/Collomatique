@@ -85,6 +85,7 @@ pub enum ColloscopeInput {
     OpenGeneralPlanning,
     OpenSubjects,
     OpenTeachers,
+    OpenSlots,
 
     SolveColloscopeClicked,
     ResetSolveConfig,
@@ -154,6 +155,7 @@ pub enum ColloscopeOutput {
     OpenGeneralPlanning,
     OpenSubjects,
     OpenTeachers,
+    OpenSlots,
     NewColloscope(
         SolveId,
         collomatique_state_colloscopes::colloscopes::Colloscope,
@@ -789,6 +791,29 @@ impl Component for Colloscope {
                                 },
                             },
 
+                            #[name(configure_slots_btn)]
+                            gtk::Button {
+                                add_css_class: "flat",
+                                set_hexpand: true,
+                                set_tooltip_text: Some("Ouvrir le panneau Créneaux de colle"),
+
+                                gtk::Box {
+                                    set_orientation: gtk::Orientation::Horizontal,
+                                    set_spacing: 8,
+
+                                    gtk::Image {
+                                        set_icon_name: Some("preferences-system-time-symbolic"),
+                                    },
+
+                                    gtk::Label {
+                                        set_use_markup: false,
+                                        set_halign: gtk::Align::Start,
+                                        set_xalign: 0.0,
+                                        set_label: "Configurer les créneaux",
+                                    },
+                                },
+                            },
+
                             gtk::Separator {
                                 set_orientation: gtk::Orientation::Horizontal,
                                 set_margin_top: 4,
@@ -1073,6 +1098,7 @@ impl Component for Colloscope {
                 }
                 colloscope_display::DisplayOutput::OpenSubjects => ColloscopeInput::OpenSubjects,
                 colloscope_display::DisplayOutput::OpenTeachers => ColloscopeInput::OpenTeachers,
+                colloscope_display::DisplayOutput::OpenSlots => ColloscopeInput::OpenSlots,
             },
         );
 
@@ -1191,6 +1217,16 @@ impl Component for Colloscope {
                     btn.popdown();
                 }
                 input_sender.emit(ColloscopeInput::OpenTeachers);
+            });
+        }
+        {
+            let input_sender = sender.input_sender().clone();
+            let menu_weak = widgets.options_menu_button.downgrade();
+            widgets.configure_slots_btn.connect_clicked(move |_| {
+                if let Some(btn) = menu_weak.upgrade() {
+                    btn.popdown();
+                }
+                input_sender.emit(ColloscopeInput::OpenSlots);
             });
         }
         {
@@ -1346,6 +1382,9 @@ impl Component for Colloscope {
             }
             ColloscopeInput::OpenTeachers => {
                 sender.output(ColloscopeOutput::OpenTeachers).unwrap();
+            }
+            ColloscopeInput::OpenSlots => {
+                sender.output(ColloscopeOutput::OpenSlots).unwrap();
             }
             ColloscopeInput::ToggleFreezeHeaders(frozen) => {
                 if self.freeze_headers == frozen {

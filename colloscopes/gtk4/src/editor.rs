@@ -141,6 +141,7 @@ pub enum EditorInput {
     OpenGeneralPlanning,
     OpenSubjects,
     OpenTeachers,
+    OpenSlots,
     /// Install the colloscope a solver window produced. Unlike `UpdateOp`, the outcome is
     /// reported back to that window (through the colloscope panel, which named it with the
     /// id — echoed back verbatim), so a rejected install keeps the window open with an
@@ -291,7 +292,6 @@ enum ToastInfo {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum SidebarSection {
     Colloscope,
-    Organization,
     StudentsAndGroups,
     Constraints,
     Tools,
@@ -301,7 +301,6 @@ impl SidebarSection {
     fn title(&self) -> &'static str {
         match self {
             SidebarSection::Colloscope => "Colloscope",
-            SidebarSection::Organization => "Organisation",
             SidebarSection::StudentsAndGroups => "Élèves et groupes",
             SidebarSection::Constraints => "Contraintes",
             SidebarSection::Tools => "Outils",
@@ -369,14 +368,13 @@ impl PanelNumbers {
 
     fn section(&self) -> SidebarSection {
         match self {
-            PanelNumbers::Colloscope | PanelNumbers::ColloscopeGroupLists => {
-                SidebarSection::Colloscope
-            }
-            PanelNumbers::GeneralPlanning
-            | PanelNumbers::WeekPatterns
+            PanelNumbers::Colloscope
+            | PanelNumbers::ColloscopeGroupLists
+            | PanelNumbers::GeneralPlanning
             | PanelNumbers::Subjects
             | PanelNumbers::Teachers
-            | PanelNumbers::Slots => SidebarSection::Organization,
+            | PanelNumbers::Slots
+            | PanelNumbers::WeekPatterns => SidebarSection::Colloscope,
             PanelNumbers::Students | PanelNumbers::Assignments | PanelNumbers::GroupLists => {
                 SidebarSection::StudentsAndGroups
             }
@@ -471,6 +469,7 @@ impl PanelNumbers {
             PanelNumbers::GeneralPlanning
                 | PanelNumbers::Subjects
                 | PanelNumbers::Teachers
+                | PanelNumbers::Slots
                 | PanelNumbers::WeekPatterns
                 | PanelNumbers::IncompatExceptions
                 | PanelNumbers::ExtraSettings
@@ -1381,6 +1380,7 @@ impl Component for EditorPanel {
                     ColloscopeOutput::OpenGeneralPlanning => EditorInput::OpenGeneralPlanning,
                     ColloscopeOutput::OpenSubjects => EditorInput::OpenSubjects,
                     ColloscopeOutput::OpenTeachers => EditorInput::OpenTeachers,
+                    ColloscopeOutput::OpenSlots => EditorInput::OpenSlots,
                     ColloscopeOutput::NewColloscope(id, colloscope) => {
                         EditorInput::InstallSolverColloscope(id, colloscope)
                     }
@@ -2009,6 +2009,9 @@ impl Component for EditorPanel {
             }
             EditorInput::OpenTeachers => {
                 self.set_active_panel(PanelNumbers::Teachers, true);
+            }
+            EditorInput::OpenSlots => {
+                self.set_active_panel(PanelNumbers::Slots, true);
             }
             EditorInput::InstallSolverColloscope(id, colloscope) => {
                 let op = collomatique_ops::UpdateOp::Colloscope(
@@ -2977,7 +2980,6 @@ mod tests {
             seen_sections,
             vec![
                 SidebarSection::Colloscope,
-                SidebarSection::Organization,
                 SidebarSection::StudentsAndGroups,
                 SidebarSection::Constraints,
                 SidebarSection::Tools,
@@ -2986,22 +2988,32 @@ mod tests {
         let titles: Vec<&str> = seen_sections.iter().map(SidebarSection::title).collect();
         assert_eq!(
             titles,
-            vec![
-                "Colloscope",
-                "Organisation",
-                "Élèves et groupes",
-                "Contraintes",
-                "Outils",
-            ]
+            vec!["Colloscope", "Élèves et groupes", "Contraintes", "Outils"]
         );
     }
 
     #[test]
     fn colloscope_section_comes_first_with_expected_panels() {
         let panels: Vec<PanelNumbers> = PanelNumbers::iter().collect();
-        assert_eq!(panels[0], PanelNumbers::Colloscope);
-        assert_eq!(panels[1], PanelNumbers::ColloscopeGroupLists);
-        assert_eq!(panels[2], PanelNumbers::GeneralPlanning);
+        let colloscope_panels: Vec<PanelNumbers> = PanelNumbers::iter()
+            .filter(|p| p.section() == SidebarSection::Colloscope)
+            .collect();
+        assert_eq!(
+            colloscope_panels,
+            vec![
+                PanelNumbers::Colloscope,
+                PanelNumbers::ColloscopeGroupLists,
+                PanelNumbers::GeneralPlanning,
+                PanelNumbers::Subjects,
+                PanelNumbers::Teachers,
+                PanelNumbers::Slots,
+                PanelNumbers::WeekPatterns,
+            ]
+        );
+        assert_eq!(
+            &panels[..colloscope_panels.len()],
+            colloscope_panels.as_slice()
+        );
 
         let tools_panels: Vec<PanelNumbers> = PanelNumbers::iter()
             .filter(|p| p.section() == SidebarSection::Tools)
@@ -3017,24 +3029,27 @@ mod tests {
     }
 
     #[test]
-    fn planning_subjects_and_teachers_are_advanced_without_auto_reveal() {
+    fn planning_subjects_teachers_and_slots_are_advanced_without_auto_reveal() {
         use collomatique_state::InMemoryData;
+        use collomatique_state_colloscopes::slots::Slot;
         use collomatique_state_colloscopes::subjects::{
             Subject, SubjectInterrogationParameters, SubjectParameters,
         };
         use collomatique_state_colloscopes::teachers::Teacher;
         use collomatique_state_colloscopes::{
-            Data, Op, PeriodOp, PersonWithContact, SubjectOp, TeacherOp,
+            Data, NewId, Op, PeriodOp, PersonWithContact, SlotOp, SubjectOp, TeacherOp,
         };
+        use collomatique_time::{SlotStart, Weekday, WholeMinuteTime};
         use std::collections::BTreeSet;
 
         let mut data = Data::new();
-        let apply = |data: &mut Data, op: Op| {
-            let (annotated, _) = data.annotate(op);
+        let apply = |data: &mut Data, op: Op| -> Option<NewId> {
+            let (annotated, new_id) = data.annotate(op);
             data.apply(&annotated).expect("test setup op should apply");
+            new_id
         };
         apply(&mut data, Op::Period(PeriodOp::AddFront));
-        apply(
+        let Some(NewId::SubjectId(subject_id)) = apply(
             &mut data,
             Op::Subject(SubjectOp::AddAfter(
                 None,
@@ -3047,8 +3062,10 @@ mod tests {
                     week_pattern: None,
                 },
             )),
-        );
-        apply(
+        ) else {
+            panic!("expected SubjectId");
+        };
+        let Some(NewId::TeacherId(teacher_id)) = apply(
             &mut data,
             Op::Teacher(TeacherOp::Add(Teacher {
                 desc: PersonWithContact {
@@ -3057,19 +3074,43 @@ mod tests {
                     tel: None,
                     email: None,
                 },
-                subjects: BTreeSet::new(),
+                subjects: BTreeSet::from([subject_id]),
             })),
+        ) else {
+            panic!("expected TeacherId");
+        };
+        apply(
+            &mut data,
+            Op::Slot(SlotOp::AddAfter(
+                None,
+                Slot {
+                    subject_id,
+                    teacher_id,
+                    start_time: SlotStart {
+                        weekday: Weekday(chrono::Weekday::Mon),
+                        start_time: WholeMinuteTime::new(
+                            chrono::NaiveTime::from_hms_opt(14, 0, 0).unwrap(),
+                        )
+                        .unwrap(),
+                    },
+                    extra_info: String::new(),
+                    week_pattern: None,
+                    cost: 0,
+                },
+            )),
         );
 
         let params = &data.get_inner_data().params;
         assert!(!params.periods.is_empty());
         assert!(!params.subjects.ordered_subject_list.is_empty());
         assert!(!params.teachers.teacher_map.is_empty());
+        assert!(!params.slots.is_empty());
 
         for panel in [
             PanelNumbers::GeneralPlanning,
             PanelNumbers::Subjects,
             PanelNumbers::Teachers,
+            PanelNumbers::Slots,
         ] {
             assert!(panel.is_advanced(), "{panel:?} should be advanced");
             assert!(
@@ -3083,7 +3124,6 @@ mod tests {
     fn every_sidebar_section_has_at_least_one_non_advanced_panel() {
         for section in [
             SidebarSection::Colloscope,
-            SidebarSection::Organization,
             SidebarSection::StudentsAndGroups,
             SidebarSection::Constraints,
             SidebarSection::Tools,

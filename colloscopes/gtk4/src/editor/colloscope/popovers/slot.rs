@@ -53,6 +53,7 @@ pub enum PopoverInput {
     EditTeacherClicked,
     MoveUpClicked,
     MoveDownClicked,
+    ConfigureSlotsClicked,
     DeleteClicked,
 }
 
@@ -63,6 +64,7 @@ pub enum PopoverOutput {
     EditTeacher(TeacherId),
     MoveUp(SlotId),
     MoveDown(SlotId),
+    ConfigureSlots,
     Delete(SlotId),
     Closed,
 }
@@ -449,6 +451,35 @@ impl Component for Popover {
 
                     gtk::Button {
                         add_css_class: "flat",
+                        set_hexpand: true,
+                        set_tooltip_text: Some("Ouvrir le panneau Créneaux de colle"),
+                        connect_clicked => PopoverInput::ConfigureSlotsClicked,
+
+                        gtk::Box {
+                            set_orientation: gtk::Orientation::Horizontal,
+                            set_spacing: 8,
+
+                            gtk::Image {
+                                set_icon_name: Some("go-next-symbolic"),
+                            },
+
+                            gtk::Label {
+                                set_use_markup: false,
+                                set_halign: gtk::Align::Start,
+                                set_xalign: 0.0,
+                                set_label: "Configurer les créneaux",
+                            },
+                        },
+                    },
+
+                    gtk::Separator {
+                        set_orientation: gtk::Orientation::Horizontal,
+                        set_margin_top: 4,
+                        set_margin_bottom: 4,
+                    },
+
+                    gtk::Button {
+                        add_css_class: "flat",
                         add_css_class: "error",
                         set_hexpand: true,
                         set_tooltip_text: Some("Supprimer ce créneau de colle"),
@@ -607,6 +638,9 @@ impl Component for Popover {
                     return;
                 }
                 self.trigger_action(root, &sender, PopoverOutput::MoveDown);
+            }
+            PopoverInput::ConfigureSlotsClicked => {
+                self.trigger_action(root, &sender, |_| PopoverOutput::ConfigureSlots);
             }
             PopoverInput::DeleteClicked => {
                 self.trigger_action(root, &sender, PopoverOutput::Delete);

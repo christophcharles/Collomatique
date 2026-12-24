@@ -132,6 +132,7 @@ pub enum DisplayInput {
     PopoverEditSlot(SlotId),
     PopoverMoveSlotUp(SlotId),
     PopoverMoveSlotDown(SlotId),
+    PopoverConfigureSlots,
     PopoverDeleteSlot(SlotId),
     PopoverSetSubjectPeriodStatus(SubjectId, PeriodId, bool),
     PopoverEditSubjectAssociations(SubjectId),
@@ -156,6 +157,7 @@ pub enum DisplayOutput {
     OpenGeneralPlanning,
     OpenSubjects,
     OpenTeachers,
+    OpenSlots,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -783,6 +785,7 @@ impl Component for Display {
                     slot::PopoverOutput::MoveDown(slot_id) => {
                         DisplayInput::PopoverMoveSlotDown(slot_id)
                     }
+                    slot::PopoverOutput::ConfigureSlots => DisplayInput::PopoverConfigureSlots,
                     slot::PopoverOutput::Delete(slot_id) => {
                         DisplayInput::PopoverDeleteSlot(slot_id)
                     }
@@ -1261,6 +1264,9 @@ impl Component for Display {
                         SlotsUpdateOp::MoveSlotDown(slot_id),
                     )))
                     .unwrap();
+            }
+            DisplayInput::PopoverConfigureSlots => {
+                sender.output(DisplayOutput::OpenSlots).unwrap();
             }
             DisplayInput::PopoverDeleteSlot(slot_id) => {
                 sender
