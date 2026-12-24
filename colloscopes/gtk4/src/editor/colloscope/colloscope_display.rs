@@ -132,6 +132,7 @@ pub enum DisplayInput {
     PopoverMoveSlotDown(SlotId),
     PopoverDeleteSlot(SlotId),
     PopoverSetSubjectPeriodStatus(SubjectId, PeriodId, bool),
+    PopoverEditSubjectAssociations(SubjectId),
     PopoverEditSubject(SubjectId),
     PopoverAddSlot(SubjectId),
     PopoverMoveVisibleSubjectUp(SubjectId),
@@ -147,6 +148,7 @@ pub enum DisplayInput {
 pub enum DisplayOutput {
     UpdateOp(UpdateOp),
     DirectEdit(DirectEditRequest),
+    EditSubjectAssociations(SubjectId),
     OpenImportPanel,
 }
 
@@ -784,6 +786,9 @@ impl Component for Display {
                 subject::PopoverOutput::SetPeriodStatus(subject_id, period_id, active) => {
                     DisplayInput::PopoverSetSubjectPeriodStatus(subject_id, period_id, active)
                 }
+                subject::PopoverOutput::EditAssociations(subject_id) => {
+                    DisplayInput::PopoverEditSubjectAssociations(subject_id)
+                }
                 subject::PopoverOutput::Edit(subject_id) => {
                     DisplayInput::PopoverEditSubject(subject_id)
                 }
@@ -1248,6 +1253,11 @@ impl Component for Display {
                     .output(DisplayOutput::UpdateOp(UpdateOp::Subjects(
                         SubjectsUpdateOp::UpdatePeriodStatus(subject_id, period_id, active),
                     )))
+                    .unwrap();
+            }
+            DisplayInput::PopoverEditSubjectAssociations(subject_id) => {
+                sender
+                    .output(DisplayOutput::EditSubjectAssociations(subject_id))
                     .unwrap();
             }
             DisplayInput::PopoverEditSubject(subject_id) => {
@@ -1761,6 +1771,9 @@ impl Display {
             })
             .collect();
 
+        let associations_summary =
+            subject::SubjectAssociationsSummary::from_document(&self.params, subject_id);
+
         let has_eligible_teacher = self
             .params
             .teachers
@@ -1776,6 +1789,7 @@ impl Display {
             periodicity_line,
             week_pattern_line,
             periods,
+            associations_summary,
             has_eligible_teacher,
             can_move_up: up_target.is_some(),
             can_move_down: down_target.is_some(),
@@ -1986,6 +2000,7 @@ impl Display {
                 periodicity_line: sync_data.periodicity_line,
                 week_pattern_line: sync_data.week_pattern_line,
                 periods: sync_data.periods,
+                associations_summary: sync_data.associations_summary,
                 has_eligible_teacher: sync_data.has_eligible_teacher,
                 can_move_up: sync_data.can_move_up,
                 can_move_down: sync_data.can_move_down,

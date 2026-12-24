@@ -210,7 +210,7 @@ pub(crate) fn format_subject_association_summary(
     }
 }
 
-fn format_period_subtitle(params: &Parameters, period_id: PeriodId) -> String {
+pub(crate) fn format_period_subtitle(params: &Parameters, period_id: PeriodId) -> String {
     let week_count = params.weeks.week_count_for_period(period_id).unwrap_or(0);
     if week_count == 0 {
         return String::from("Vide");

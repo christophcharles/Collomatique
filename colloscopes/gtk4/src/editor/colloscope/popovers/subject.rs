@@ -10,7 +10,8 @@ use relm4::gtk;
 use relm4::prelude::{DynamicIndex, FactoryComponent, FactoryVecDeque};
 use relm4::{Component, ComponentParts, ComponentSender, FactorySender};
 
-use collomatique_state_colloscopes::{PeriodId, SubjectId};
+use collomatique_state_colloscopes::colloscope_params::Parameters;
+use collomatique_state_colloscopes::{GroupListId, PeriodId, SubjectId};
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SubjectPeriodItem {
@@ -18,6 +19,124 @@ pub struct SubjectPeriodItem {
     pub label: String,
     pub tooltip: String,
     pub active: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SubjectPeriodAssociationItem {
+    pub period_id: PeriodId,
+    pub period_label: String,
+    pub period_tooltip: String,
+    pub group_list_name: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub enum SubjectAssociationsSummary {
+    #[default]
+    NoActivePeriods,
+    UniformAssigned {
+        name: String,
+        scope_note: Option<&'static str>,
+    },
+    UniformUnassigned,
+    PerPeriod(Vec<SubjectPeriodAssociationItem>),
+}
+
+impl SubjectAssociationsSummary {
+    pub fn from_document(params: &Parameters, subject_id: SubjectId) -> Self {
+        let Some(subject) = params.subjects.find_subject(subject_id) else {
+            return Self::NoActivePeriods;
+        };
+
+        let mut total_periods = 0usize;
+        let mut active_entries: Vec<(Option<GroupListId>, SubjectPeriodAssociationItem)> =
+            Vec::new();
+
+        for (idx, period_id) in params.periods.period_ids().enumerate() {
+            total_periods += 1;
+            if subject.excluded_periods.contains(&period_id) {
+                continue;
+            }
+
+            let rendered = collomatique_ui_text::rendering::render_period(
+                &params.periods,
+                &params.weeks,
+                period_id,
+            )
+            .unwrap_or_else(|_| (idx + 1).to_string());
+
+            let assigned = params
+                .group_lists
+                .subjects_associations
+                .get(&(period_id, subject_id))
+                .copied()
+                .and_then(|gl_id| {
+                    params
+                        .group_lists
+                        .group_list_map
+                        .get(&gl_id)
+                        .map(|gl| (gl_id, gl.params().name.clone()))
+                });
+
+            let (group_list_id, group_list_name) = match assigned {
+                Some((gl_id, name)) => (Some(gl_id), Some(name)),
+                None => (None, None),
+            };
+
+            active_entries.push((
+                group_list_id,
+                SubjectPeriodAssociationItem {
+                    period_id,
+                    period_label: format!("Période {}", idx + 1),
+                    period_tooltip: format!("Période {rendered}"),
+                    group_list_name,
+                },
+            ));
+        }
+
+        if active_entries.is_empty() {
+            return Self::NoActivePeriods;
+        }
+
+        let first_id = active_entries[0].0;
+        let all_same = active_entries.iter().all(|(gl_id, _)| *gl_id == first_id);
+
+        if all_same {
+            match first_id {
+                None => Self::UniformUnassigned,
+                Some(_) => {
+                    let name = active_entries[0]
+                        .1
+                        .group_list_name
+                        .clone()
+                        .unwrap_or_default();
+                    let scope_note = if active_entries.len() == 1 {
+                        None
+                    } else if active_entries.len() == total_periods {
+                        Some("toutes les périodes")
+                    } else {
+                        Some("toutes les périodes actives")
+                    };
+                    Self::UniformAssigned { name, scope_note }
+                }
+            }
+        } else {
+            Self::PerPeriod(active_entries.into_iter().map(|(_, item)| item).collect())
+        }
+    }
+
+    pub fn uniform_assigned_text(&self) -> Option<String> {
+        match self {
+            Self::UniformAssigned {
+                name,
+                scope_note: Some(note),
+            } => Some(format!("{name} ({note})")),
+            Self::UniformAssigned {
+                name,
+                scope_note: None,
+            } => Some(name.clone()),
+            _ => None,
+        }
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -28,6 +147,7 @@ pub struct PopoverOpenData {
     pub periodicity_line: String,
     pub week_pattern_line: Option<String>,
     pub periods: Vec<SubjectPeriodItem>,
+    pub associations_summary: SubjectAssociationsSummary,
     pub has_eligible_teacher: bool,
     pub can_move_up: bool,
     pub can_move_down: bool,
@@ -41,6 +161,7 @@ pub struct PopoverSyncData {
     pub periodicity_line: String,
     pub week_pattern_line: Option<String>,
     pub periods: Vec<SubjectPeriodItem>,
+    pub associations_summary: SubjectAssociationsSummary,
     pub has_eligible_teacher: bool,
     pub can_move_up: bool,
     pub can_move_down: bool,
@@ -53,6 +174,7 @@ pub enum PopoverInput {
     Close,
     Closed,
     PeriodToggled(PeriodId, bool),
+    EditAssociationsClicked,
     EditClicked,
     AddSlotClicked,
     MoveUpClicked,
@@ -63,6 +185,7 @@ pub enum PopoverInput {
 #[derive(Debug)]
 pub enum PopoverOutput {
     SetPeriodStatus(SubjectId, PeriodId, bool),
+    EditAssociations(SubjectId),
     Edit(SubjectId),
     AddSlot(SubjectId),
     MoveUp(SubjectId),
@@ -78,6 +201,8 @@ pub struct Popover {
     periodicity_line: String,
     week_pattern_line: Option<String>,
     periods: FactoryVecDeque<PeriodRowEntry>,
+    associations_summary: SubjectAssociationsSummary,
+    association_rows: FactoryVecDeque<AssociationRowEntry>,
     has_eligible_teacher: bool,
     can_move_up: bool,
     can_move_down: bool,
@@ -89,6 +214,25 @@ pub struct Popover {
 }
 
 impl Popover {
+    fn sync_association_rows(&mut self) {
+        match &self.associations_summary {
+            SubjectAssociationsSummary::PerPeriod(items) => {
+                crate::tools::factories::update_vec_deque(
+                    &mut self.association_rows,
+                    items.iter().cloned(),
+                    AssociationRowInput::UpdateData,
+                );
+            }
+            _ => {
+                crate::tools::factories::update_vec_deque(
+                    &mut self.association_rows,
+                    std::iter::empty(),
+                    AssociationRowInput::UpdateData,
+                );
+            }
+        }
+    }
+
     fn trigger_action(
         &mut self,
         root: &gtk::Popover,
@@ -273,6 +417,129 @@ impl Component for Popover {
 
                 gtk::Separator {
                     set_orientation: gtk::Orientation::Horizontal,
+                    #[watch]
+                    set_visible: !model.periods.is_empty(),
+                },
+
+                // Group lists associations summary section
+                gtk::Box {
+                    set_orientation: gtk::Orientation::Vertical,
+                    set_spacing: 4,
+                    #[watch]
+                    set_visible: !model.periods.is_empty(),
+
+                    gtk::Box {
+                        set_orientation: gtk::Orientation::Horizontal,
+                        set_spacing: 6,
+                        set_margin_start: 4,
+
+                        gtk::Label {
+                            add_css_class: "dimmed",
+                            add_css_class: "caption",
+                            set_use_markup: false,
+                            set_hexpand: true,
+                            set_halign: gtk::Align::Start,
+                            set_valign: gtk::Align::Center,
+                            set_xalign: 0.0,
+                            set_label: "Listes de groupes",
+                        },
+
+                        gtk::Button {
+                            set_icon_name: "document-edit-symbolic",
+                            add_css_class: "flat",
+                            add_css_class: "circular",
+                            set_valign: gtk::Align::Center,
+                            set_tooltip_text: Some("Modifier les listes de groupes associées"),
+                            connect_clicked => PopoverInput::EditAssociationsClicked,
+                        },
+                    },
+
+                    gtk::Label {
+                        add_css_class: "dimmed",
+                        add_css_class: "caption",
+                        set_use_markup: false,
+                        set_halign: gtk::Align::Start,
+                        set_xalign: 0.0,
+                        set_margin_start: 4,
+                        set_margin_end: 4,
+                        set_label: "Aucune période active",
+                        #[watch]
+                        set_visible: matches!(
+                            model.associations_summary,
+                            SubjectAssociationsSummary::NoActivePeriods
+                        ),
+                    },
+
+                    gtk::Label {
+                        add_css_class: "dimmed",
+                        add_css_class: "caption",
+                        set_use_markup: false,
+                        set_halign: gtk::Align::Start,
+                        set_xalign: 0.0,
+                        set_margin_start: 4,
+                        set_margin_end: 4,
+                        set_label: "Aucune liste associée",
+                        #[watch]
+                        set_visible: matches!(
+                            model.associations_summary,
+                            SubjectAssociationsSummary::UniformUnassigned
+                        ),
+                    },
+
+                    gtk::Label {
+                        set_use_markup: false,
+                        set_halign: gtk::Align::Start,
+                        set_xalign: 0.0,
+                        set_margin_start: 4,
+                        set_margin_end: 4,
+                        set_ellipsize: pango::EllipsizeMode::End,
+                        set_max_width_chars: 36,
+                        #[watch]
+                        set_visible: matches!(
+                            model.associations_summary,
+                            SubjectAssociationsSummary::UniformAssigned { .. }
+                        ),
+                        #[watch]
+                        set_label: model
+                            .associations_summary
+                            .uniform_assigned_text()
+                            .as_deref()
+                            .unwrap_or(""),
+                        #[watch]
+                        set_tooltip_text: model
+                            .associations_summary
+                            .uniform_assigned_text()
+                            .as_deref(),
+                    },
+
+                    #[name(associations_scrolled)]
+                    gtk::ScrolledWindow {
+                        set_hexpand: true,
+                        set_propagate_natural_height: true,
+                        set_max_content_height: 120,
+                        set_hscrollbar_policy: gtk::PolicyType::Never,
+                        #[watch]
+                        set_visible: matches!(
+                            model.associations_summary,
+                            SubjectAssociationsSummary::PerPeriod(_)
+                        ),
+                        #[watch]
+                        set_vscrollbar_policy: if model.association_rows.len() > 4 {
+                            gtk::PolicyType::Automatic
+                        } else {
+                            gtk::PolicyType::Never
+                        },
+
+                        #[local_ref]
+                        associations_widget -> gtk::Box {
+                            set_orientation: gtk::Orientation::Vertical,
+                            set_spacing: 2,
+                        },
+                    },
+                },
+
+                gtk::Separator {
+                    set_orientation: gtk::Orientation::Horizontal,
                 },
 
                 // Actions
@@ -387,6 +654,10 @@ impl Component for Popover {
                 }
             });
 
+        let association_rows = FactoryVecDeque::builder()
+            .launch(gtk::Box::default())
+            .detach();
+
         let suppress_closed = Rc::new(Cell::new(false));
         {
             let input_sender = sender.input_sender().clone();
@@ -421,6 +692,8 @@ impl Component for Popover {
             periodicity_line: String::new(),
             week_pattern_line: None,
             periods,
+            associations_summary: SubjectAssociationsSummary::NoActivePeriods,
+            association_rows,
             has_eligible_teacher: false,
             can_move_up: false,
             can_move_down: false,
@@ -431,6 +704,7 @@ impl Component for Popover {
         };
 
         let periods_widget = model.periods.widget();
+        let associations_widget = model.association_rows.widget();
         let widgets = view_output!();
 
         ComponentParts { model, widgets }
@@ -453,6 +727,8 @@ impl Component for Popover {
                     data.periods.into_iter(),
                     PeriodRowInput::UpdateData,
                 );
+                self.associations_summary = data.associations_summary;
+                self.sync_association_rows();
                 self.has_eligible_teacher = data.has_eligible_teacher;
                 self.can_move_up = data.can_move_up;
                 self.can_move_down = data.can_move_down;
@@ -472,6 +748,8 @@ impl Component for Popover {
                     data.periods.into_iter(),
                     PeriodRowInput::UpdateData,
                 );
+                self.associations_summary = data.associations_summary;
+                self.sync_association_rows();
                 self.has_eligible_teacher = data.has_eligible_teacher;
                 self.can_move_up = data.can_move_up;
                 self.can_move_down = data.can_move_down;
@@ -495,6 +773,9 @@ impl Component for Popover {
                         subject_id, period_id, active,
                     ))
                     .unwrap();
+            }
+            PopoverInput::EditAssociationsClicked => {
+                self.trigger_action(root, &sender, PopoverOutput::EditAssociations);
             }
             PopoverInput::EditClicked => {
                 self.trigger_action(root, &sender, PopoverOutput::Edit);
@@ -526,6 +807,7 @@ impl Component for Popover {
     fn post_view(&self, widgets: &mut Self::Widgets, _sender: ComponentSender<Self>) {
         if self.reset_scroll {
             widgets.periods_scrolled.vadjustment().set_value(0.0);
+            widgets.associations_scrolled.vadjustment().set_value(0.0);
         }
         if let Some(rect) = self.pending_popup {
             widgets.root_popover.set_pointing_to(Some(&rect));
@@ -672,6 +954,316 @@ impl FactoryComponent for PeriodRowEntry {
             widgets.label.remove_css_class("dimmed");
         } else {
             widgets.label.add_css_class("dimmed");
+        }
+    }
+}
+
+#[derive(Debug)]
+struct AssociationRowEntry {
+    data: SubjectPeriodAssociationItem,
+}
+
+#[derive(Debug, Clone)]
+enum AssociationRowInput {
+    UpdateData(SubjectPeriodAssociationItem),
+}
+
+#[relm4::factory]
+impl FactoryComponent for AssociationRowEntry {
+    type Init = SubjectPeriodAssociationItem;
+    type Input = AssociationRowInput;
+    type Output = ();
+    type CommandOutput = ();
+    type ParentWidget = gtk::Box;
+
+    view! {
+        #[root]
+        gtk::Box {
+            set_orientation: gtk::Orientation::Horizontal,
+            set_spacing: 8,
+            set_margin_start: 4,
+            set_margin_end: 4,
+            set_margin_top: 2,
+            set_margin_bottom: 2,
+            set_valign: gtk::Align::Center,
+
+            gtk::Label {
+                set_use_markup: false,
+                set_halign: gtk::Align::Start,
+                set_xalign: 0.0,
+                set_valign: gtk::Align::Center,
+                #[watch]
+                set_label: &self.data.period_label,
+                #[watch]
+                set_tooltip_text: Some(&self.data.period_tooltip),
+            },
+
+            #[name(list_label)]
+            gtk::Label {
+                set_use_markup: false,
+                set_hexpand: true,
+                set_halign: gtk::Align::End,
+                set_xalign: 1.0,
+                set_valign: gtk::Align::Center,
+                set_ellipsize: pango::EllipsizeMode::End,
+                set_max_width_chars: 20,
+                #[watch]
+                set_label: self.data.group_list_name.as_deref().unwrap_or("Aucune"),
+                #[watch]
+                set_tooltip_text: Some(
+                    self.data
+                        .group_list_name
+                        .as_deref()
+                        .unwrap_or("Aucune liste associée"),
+                ),
+            },
+        }
+    }
+
+    fn init_model(data: Self::Init, _index: &DynamicIndex, _sender: FactorySender<Self>) -> Self {
+        Self { data }
+    }
+
+    fn init_widgets(
+        &mut self,
+        _index: &DynamicIndex,
+        root: Self::Root,
+        _returned_widget: &<Self::ParentWidget as FactoryView>::ReturnedWidget,
+        _sender: FactorySender<Self>,
+    ) -> Self::Widgets {
+        let widgets = view_output!();
+        if self.data.group_list_name.is_none() {
+            widgets.list_label.add_css_class("dimmed");
+        }
+        widgets
+    }
+
+    fn update(&mut self, msg: Self::Input, _sender: FactorySender<Self>) {
+        match msg {
+            AssociationRowInput::UpdateData(new_data) => {
+                self.data = new_data;
+            }
+        }
+    }
+
+    fn post_view(&self, widgets: &mut Self::Widgets, _sender: ComponentSender<Self>) {
+        if self.data.group_list_name.is_some() {
+            widgets.list_label.remove_css_class("dimmed");
+        } else {
+            widgets.list_label.add_css_class("dimmed");
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::collections::BTreeSet;
+
+    use collomatique_state::InMemoryData;
+    use collomatique_state_colloscopes::group_lists::{GroupList, GroupListParameters};
+    use collomatique_state_colloscopes::ids::{GroupListId, NewId, PeriodId, SubjectId};
+    use collomatique_state_colloscopes::subjects::{
+        Subject, SubjectInterrogationParameters, SubjectParameters,
+    };
+    use collomatique_state_colloscopes::{Data, GroupListOp, Op, PeriodOp, SubjectOp};
+
+    use super::*;
+
+    fn apply(data: &mut Data, op: Op) -> Option<NewId> {
+        let (annotated, new_id) = data.annotate(op);
+        data.apply(&annotated)
+            .unwrap_or_else(|e| panic!("test setup op failed: {e}"));
+        new_id
+    }
+
+    fn add_period_after(data: &mut Data, after: Option<PeriodId>) -> PeriodId {
+        let op = match after {
+            None => PeriodOp::AddFront,
+            Some(prev) => PeriodOp::AddAfter(prev),
+        };
+        match apply(data, Op::Period(op)) {
+            Some(NewId::PeriodId(id)) => id,
+            other => panic!("expected PeriodId, got {other:?}"),
+        }
+    }
+
+    fn add_subject(data: &mut Data, name: &str, excluded_periods: BTreeSet<PeriodId>) -> SubjectId {
+        match apply(
+            data,
+            Op::Subject(SubjectOp::AddAfter(
+                None,
+                Subject {
+                    parameters: SubjectParameters {
+                        name: name.into(),
+                        interrogation_parameters: Some(SubjectInterrogationParameters::default()),
+                    },
+                    excluded_periods,
+                    week_pattern: None,
+                },
+            )),
+        ) {
+            Some(NewId::SubjectId(id)) => id,
+            other => panic!("expected SubjectId, got {other:?}"),
+        }
+    }
+
+    fn add_group_list(data: &mut Data, name: &str) -> GroupListId {
+        match apply(
+            data,
+            Op::GroupList(GroupListOp::Add(GroupList::from_params(
+                GroupListParameters {
+                    name: name.into(),
+                    ..Default::default()
+                },
+            ))),
+        ) {
+            Some(NewId::GroupListId(id)) => id,
+            other => panic!("expected GroupListId, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn summary_no_active_periods_when_all_excluded_or_no_periods() {
+        let mut data = Data::new();
+        let s_empty = add_subject(&mut data, "Maths", BTreeSet::new());
+        assert_eq!(
+            SubjectAssociationsSummary::from_document(&data.get_inner_data().params, s_empty),
+            SubjectAssociationsSummary::NoActivePeriods
+        );
+
+        let p1 = add_period_after(&mut data, None);
+        let p2 = add_period_after(&mut data, Some(p1));
+        let s_inactive = add_subject(&mut data, "Physique", BTreeSet::from([p1, p2]));
+        assert_eq!(
+            SubjectAssociationsSummary::from_document(&data.get_inner_data().params, s_inactive),
+            SubjectAssociationsSummary::NoActivePeriods
+        );
+    }
+
+    #[test]
+    fn summary_single_active_period_assigned_and_unassigned() {
+        let mut data = Data::new();
+        let p1 = add_period_after(&mut data, None);
+        let p2 = add_period_after(&mut data, Some(p1));
+        let subj = add_subject(&mut data, "Maths", BTreeSet::from([p2]));
+        let gl = add_group_list(&mut data, "Trinômes A");
+
+        assert_eq!(
+            SubjectAssociationsSummary::from_document(&data.get_inner_data().params, subj),
+            SubjectAssociationsSummary::UniformUnassigned
+        );
+
+        apply(
+            &mut data,
+            Op::GroupList(GroupListOp::AssignToSubject(p1, subj, Some(gl))),
+        );
+        let summary =
+            SubjectAssociationsSummary::from_document(&data.get_inner_data().params, subj);
+        assert_eq!(
+            summary,
+            SubjectAssociationsSummary::UniformAssigned {
+                name: "Trinômes A".into(),
+                scope_note: None,
+            }
+        );
+        assert_eq!(
+            summary.uniform_assigned_text().as_deref(),
+            Some("Trinômes A")
+        );
+    }
+
+    #[test]
+    fn summary_multiple_active_periods_uniform_all_active_vs_some_inactive() {
+        let mut data = Data::new();
+        let p1 = add_period_after(&mut data, None);
+        let p2 = add_period_after(&mut data, Some(p1));
+        let p3 = add_period_after(&mut data, Some(p2));
+        let gl = add_group_list(&mut data, "Groupes Maths");
+
+        // All 3 periods active and assigned to `gl`
+        let s_all = add_subject(&mut data, "Maths", BTreeSet::new());
+        for p in [p1, p2, p3] {
+            apply(
+                &mut data,
+                Op::GroupList(GroupListOp::AssignToSubject(p, s_all, Some(gl))),
+            );
+        }
+        let summary_all =
+            SubjectAssociationsSummary::from_document(&data.get_inner_data().params, s_all);
+        assert_eq!(
+            summary_all,
+            SubjectAssociationsSummary::UniformAssigned {
+                name: "Groupes Maths".into(),
+                scope_note: Some("toutes les périodes"),
+            }
+        );
+        assert_eq!(
+            summary_all.uniform_assigned_text().as_deref(),
+            Some("Groupes Maths (toutes les périodes)")
+        );
+
+        // 2 of 3 periods active, both assigned to `gl`
+        let s_partial = add_subject(&mut data, "Physique", BTreeSet::from([p2]));
+        for p in [p1, p3] {
+            apply(
+                &mut data,
+                Op::GroupList(GroupListOp::AssignToSubject(p, s_partial, Some(gl))),
+            );
+        }
+        let summary_partial =
+            SubjectAssociationsSummary::from_document(&data.get_inner_data().params, s_partial);
+        assert_eq!(
+            summary_partial,
+            SubjectAssociationsSummary::UniformAssigned {
+                name: "Groupes Maths".into(),
+                scope_note: Some("toutes les périodes actives"),
+            }
+        );
+        assert_eq!(
+            summary_partial.uniform_assigned_text().as_deref(),
+            Some("Groupes Maths (toutes les périodes actives)")
+        );
+    }
+
+    #[test]
+    fn summary_mixed_active_periods_produces_per_period_list_skipping_inactive() {
+        let mut data = Data::new();
+        let p1 = add_period_after(&mut data, None);
+        let p2 = add_period_after(&mut data, Some(p1));
+        let p3 = add_period_after(&mut data, Some(p2));
+        let p4 = add_period_after(&mut data, Some(p3));
+        let gl_a = add_group_list(&mut data, "Liste A");
+        let gl_b = add_group_list(&mut data, "Liste B");
+
+        // Active on p1 (gl_a), p3 (gl_b), p4 (unassigned); inactive on p2
+        let subj = add_subject(&mut data, "Chimie", BTreeSet::from([p2]));
+        apply(
+            &mut data,
+            Op::GroupList(GroupListOp::AssignToSubject(p1, subj, Some(gl_a))),
+        );
+        apply(
+            &mut data,
+            Op::GroupList(GroupListOp::AssignToSubject(p3, subj, Some(gl_b))),
+        );
+
+        let summary =
+            SubjectAssociationsSummary::from_document(&data.get_inner_data().params, subj);
+        match summary {
+            SubjectAssociationsSummary::PerPeriod(items) => {
+                assert_eq!(items.len(), 3);
+                assert_eq!(items[0].period_id, p1);
+                assert_eq!(items[0].period_label, "Période 1");
+                assert_eq!(items[0].group_list_name.as_deref(), Some("Liste A"));
+
+                assert_eq!(items[1].period_id, p3);
+                assert_eq!(items[1].period_label, "Période 3");
+                assert_eq!(items[1].group_list_name.as_deref(), Some("Liste B"));
+
+                assert_eq!(items[2].period_id, p4);
+                assert_eq!(items[2].period_label, "Période 4");
+                assert_eq!(items[2].group_list_name, None);
+            }
+            other => panic!("expected PerPeriod, got {other:?}"),
         }
     }
 }

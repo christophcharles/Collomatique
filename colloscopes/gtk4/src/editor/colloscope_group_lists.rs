@@ -40,7 +40,9 @@ mod per_list_layout;
 mod per_list_model;
 mod student_group_popover;
 
+pub(crate) use associations_model::format_period_subtitle;
 use overview_model::GroupListEdit;
+pub(crate) use overview_model::{format_group_list_compact_info, format_students_per_group};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ActiveTab {

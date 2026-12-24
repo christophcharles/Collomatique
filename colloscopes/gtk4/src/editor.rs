@@ -136,6 +136,7 @@ pub enum EditorInput {
     RedoClicked,
     UpdateOp(collomatique_ops::UpdateOp, PanelNumbers),
     DirectEdit(entity_dialogs::DirectEditRequest, PanelNumbers),
+    OpenGroupListsAssociations,
     OpenImportPanel,
     /// Install the colloscope a solver window produced. Unlike `UpdateOp`, the outcome is
     /// reported back to that window (through the colloscope panel, which named it with the
@@ -1362,6 +1363,9 @@ impl Component for EditorPanel {
                     ColloscopeOutput::DirectEdit(req) => {
                         EditorInput::DirectEdit(req, PanelNumbers::Colloscope)
                     }
+                    ColloscopeOutput::OpenGroupListsAssociations => {
+                        EditorInput::OpenGroupListsAssociations
+                    }
                     ColloscopeOutput::OpenImportPanel => EditorInput::OpenImportPanel,
                     ColloscopeOutput::NewColloscope(id, colloscope) => {
                         EditorInput::InstallSolverColloscope(id, colloscope)
@@ -1967,6 +1971,17 @@ impl Component for EditorPanel {
                 self.entity_dialogs
                     .sender()
                     .send(entity_dialogs::EntityDialogsInput::Open(req, panel))
+                    .unwrap();
+            }
+            EditorInput::OpenGroupListsAssociations => {
+                self.set_active_panel(PanelNumbers::ColloscopeGroupLists, true);
+                self.colloscope_group_lists
+                    .sender()
+                    .send(
+                        colloscope_group_lists::ColloscopeGroupListsInput::SelectTab(
+                            colloscope_group_lists::ActiveTab::Associations,
+                        ),
+                    )
                     .unwrap();
             }
             EditorInput::OpenImportPanel => {

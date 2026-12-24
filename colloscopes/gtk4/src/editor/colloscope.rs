@@ -6,7 +6,7 @@ use relm4::{
 };
 use relm4::{adw, gtk};
 
-use collomatique_ops::{ColloscopeUpdateOp, DisplayConfigUpdateOp};
+use collomatique_ops::{ColloscopeUpdateOp, DisplayConfigUpdateOp, GroupListsUpdateOp};
 
 use crate::editor::build_model::{config_dialog, loading_dialog};
 use crate::editor::entity_dialogs::DirectEditRequest;
@@ -43,6 +43,7 @@ mod appearance_dialog;
 mod blame_dialog;
 mod colloscope_display;
 mod popovers;
+mod subject_associations_dialog;
 
 pub(crate) use colloscope_display::Rgb;
 
@@ -71,6 +72,15 @@ pub enum ColloscopeInput {
     AppearanceDialogAccepted(collomatique_ops::DisplayConfigContents),
     UpdateOp(collomatique_ops::UpdateOp),
     DirectEdit(DirectEditRequest),
+    EditSubjectAssociations(collomatique_state_colloscopes::SubjectId),
+    SubjectAssociationsAccepted(
+        collomatique_state_colloscopes::SubjectId,
+        std::collections::BTreeMap<
+            collomatique_state_colloscopes::PeriodId,
+            Option<collomatique_state_colloscopes::GroupListId>,
+        >,
+    ),
+    OpenGroupListsAssociations,
     OpenImportPanel,
 
     SolveColloscopeClicked,
@@ -136,6 +146,7 @@ pub enum ColloscopeCommandOutput {
 pub enum ColloscopeOutput {
     UpdateOp(collomatique_ops::UpdateOp),
     DirectEdit(DirectEditRequest),
+    OpenGroupListsAssociations,
     OpenImportPanel,
     NewColloscope(
         SolveId,
@@ -297,6 +308,7 @@ pub struct Colloscope {
     freeze_headers: bool,
 
     appearance_dialog: Controller<appearance_dialog::Dialog>,
+    subject_associations_dialog: Controller<subject_associations_dialog::Dialog>,
     colloscope_display: Controller<colloscope_display::Display>,
     blame_dialog: Controller<blame_dialog::Dialog>,
     config_dialog: Controller<ConfigDialog>,
@@ -947,12 +959,30 @@ impl Component for Colloscope {
                 appearance_dialog::DialogOutput::PresentParent => ColloscopeInput::PresentParent,
             });
 
+        let subject_associations_dialog = subject_associations_dialog::Dialog::builder()
+            .transient_for(&root)
+            .launch(())
+            .forward(sender.input_sender(), |msg| match msg {
+                subject_associations_dialog::DialogOutput::Accepted(subject_id, changes) => {
+                    ColloscopeInput::SubjectAssociationsAccepted(subject_id, changes)
+                }
+                subject_associations_dialog::DialogOutput::OpenAllAssociations => {
+                    ColloscopeInput::OpenGroupListsAssociations
+                }
+                subject_associations_dialog::DialogOutput::PresentParent => {
+                    ColloscopeInput::PresentParent
+                }
+            });
+
         let colloscope_display = colloscope_display::Display::builder().launch(()).forward(
             sender.input_sender(),
             |msg| match msg {
                 colloscope_display::DisplayOutput::UpdateOp(op) => ColloscopeInput::UpdateOp(op),
                 colloscope_display::DisplayOutput::DirectEdit(req) => {
                     ColloscopeInput::DirectEdit(req)
+                }
+                colloscope_display::DisplayOutput::EditSubjectAssociations(subject_id) => {
+                    ColloscopeInput::EditSubjectAssociations(subject_id)
                 }
                 colloscope_display::DisplayOutput::OpenImportPanel => {
                     ColloscopeInput::OpenImportPanel
@@ -996,6 +1026,7 @@ impl Component for Colloscope {
             ),
             freeze_headers: true,
             appearance_dialog,
+            subject_associations_dialog,
             colloscope_display,
             blame_dialog,
             config_dialog,
@@ -1155,6 +1186,36 @@ impl Component for Colloscope {
             }
             ColloscopeInput::DirectEdit(req) => {
                 sender.output(ColloscopeOutput::DirectEdit(req)).unwrap();
+            }
+            ColloscopeInput::EditSubjectAssociations(subject_id) => {
+                if let Some(data) =
+                    subject_associations_dialog::SubjectAssociationsDialogData::from_document(
+                        &self.params,
+                        subject_id,
+                    )
+                {
+                    self.subject_associations_dialog
+                        .sender()
+                        .send(subject_associations_dialog::DialogInput::Show(data))
+                        .unwrap();
+                }
+            }
+            ColloscopeInput::SubjectAssociationsAccepted(subject_id, changes) => {
+                if changes.is_empty() {
+                    return;
+                }
+                sender
+                    .output(ColloscopeOutput::UpdateOp(
+                        collomatique_ops::UpdateOp::GroupLists(
+                            GroupListsUpdateOp::UpdateSubjectAssociations(subject_id, changes),
+                        ),
+                    ))
+                    .unwrap();
+            }
+            ColloscopeInput::OpenGroupListsAssociations => {
+                sender
+                    .output(ColloscopeOutput::OpenGroupListsAssociations)
+                    .unwrap();
             }
             ColloscopeInput::OpenImportPanel => {
                 sender.output(ColloscopeOutput::OpenImportPanel).unwrap();
