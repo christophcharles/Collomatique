@@ -1389,6 +1389,9 @@ impl Component for EditorPanel {
                 colloscope_students::ColloscopeStudentsOutput::OpenSubjects => {
                     EditorInput::OpenSubjects
                 }
+                colloscope_students::ColloscopeStudentsOutput::OpenGeneralPlanning => {
+                    EditorInput::OpenGeneralPlanning
+                }
             });
 
         let colloscope_group_lists = colloscope_group_lists::ColloscopeGroupLists::builder()

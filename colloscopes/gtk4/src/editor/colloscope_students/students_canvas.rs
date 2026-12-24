@@ -17,34 +17,40 @@ use super::students_layout::{
     Rect, ResizeHandle, StudentsHitTarget, StudentsLayout, StudentsWidthHints,
     StudentsWidthOverrides, USER_MAX_COL_W, USER_MIN_COL_W,
 };
-use super::students_model::{CellState, StudentsGridModel};
+use super::students_model::{CellState, StudentPresenceBadge, StudentsGridModel};
 use crate::editor::colloscope::Rgb;
 
-const WHEEL_SCROLL_STEP_PX: f64 = 48.0;
-const FREEZE_SHADOW_SIZE: f64 = 6.0;
+pub(super) const WHEEL_SCROLL_STEP_PX: f64 = 48.0;
+pub(super) const FREEZE_SHADOW_SIZE: f64 = 6.0;
+
+const PRESENCE_PILL_H_PADDING: f64 = 5.0;
+const PRESENCE_PILL_GAP: f64 = 6.0;
+const PRESENCE_PILL_HEIGHT: f64 = 18.0;
+const PRESENCE_PILL_RADIUS: f64 = 5.0;
+const PRESENCE_PILL_MIN_FIRSTNAME_W: f64 = 24.0;
 
 type TargetClickCallback = Box<dyn Fn(StudentsHitTarget, gdk::Rectangle)>;
 type ScrolledCallback = Box<dyn Fn()>;
 
 /// Theme-aware palette derived from Adwaita's [`adw::StyleManager`].
 #[derive(Debug, Clone, Copy)]
-struct StudentsPalette {
-    is_dark: bool,
-    background: Rgb,
-    stripe: Rgb,
-    header_bg: Rgb,
-    border_light: Rgb,
-    border_strong: Rgb,
-    text: Rgb,
-    muted_text: Rgb,
-    accent: Rgb,
-    check_fg: Rgb,
-    partial_tint: Rgb,
-    partial_text: Rgb,
+pub(super) struct StudentsPalette {
+    pub(super) is_dark: bool,
+    pub(super) background: Rgb,
+    pub(super) stripe: Rgb,
+    pub(super) header_bg: Rgb,
+    pub(super) border_light: Rgb,
+    pub(super) border_strong: Rgb,
+    pub(super) text: Rgb,
+    pub(super) muted_text: Rgb,
+    pub(super) accent: Rgb,
+    pub(super) check_fg: Rgb,
+    pub(super) partial_tint: Rgb,
+    pub(super) partial_text: Rgb,
 }
 
 impl StudentsPalette {
-    fn from_style_manager() -> Self {
+    pub(super) fn from_style_manager() -> Self {
         let style_manager = adw::StyleManager::default();
         let is_dark = style_manager.is_dark();
         let accent_rgba = style_manager.accent_color_rgba();
@@ -550,8 +556,13 @@ impl StudentsCanvas {
         for row in &model.students {
             max_surname_w =
                 max_surname_w.max(self.measure_text_width(&row.surname, &fonts.regular));
-            max_firstname_w =
-                max_firstname_w.max(self.measure_text_width(&row.firstname, &fonts.regular));
+            let mut firstname_w = self.measure_text_width(&row.firstname, &fonts.regular);
+            if let Some(badge) = &row.presence_badge {
+                let pill_w = self.measure_text_width(badge.label(), &fonts.badge_bold)
+                    + PRESENCE_PILL_H_PADDING * 2.0;
+                firstname_w += PRESENCE_PILL_GAP + pill_w;
+            }
+            max_firstname_w = max_firstname_w.max(firstname_w);
         }
 
         let mut subject_content_w = Vec::with_capacity(model.subjects.len());
@@ -1415,6 +1426,56 @@ impl StudentsCanvas {
     }
 
     #[allow(clippy::too_many_arguments)]
+    fn draw_presence_pill(
+        &self,
+        snapshot: &gtk::Snapshot,
+        badge: &StudentPresenceBadge,
+        font: &pango::FontDescription,
+        pal: &StudentsPalette,
+        pill_x: f64,
+        row_y: f64,
+        pill_w: f64,
+        row_h: f64,
+    ) {
+        let pango_layout = self.create_pango_layout(Some(badge.label()));
+        pango_layout.set_font_description(Some(font));
+        pango_layout.set_single_paragraph_mode(true);
+
+        let (tw, th) = pango_layout.pixel_size();
+        let pill_h = PRESENCE_PILL_HEIGHT.min(row_h - 6.0);
+        let pill_y = row_y + (row_h - pill_h) / 2.0;
+
+        let (tint, text_color, fill_alpha, border_alpha) = match badge {
+            StudentPresenceBadge::Partial(_) => (
+                pal.partial_tint,
+                pal.partial_text,
+                if pal.is_dark { 0.22 } else { 0.16 },
+                if pal.is_dark { 0.36 } else { 0.30 },
+            ),
+            StudentPresenceBadge::None => (pal.muted_text, pal.muted_text, 0.14, 0.22),
+        };
+
+        draw_rounded_pill(
+            snapshot,
+            pill_x,
+            pill_y,
+            pill_w,
+            pill_h,
+            PRESENCE_PILL_RADIUS,
+            tint,
+            fill_alpha,
+            border_alpha,
+        );
+
+        let tx = pill_x + (pill_w - tw as f64) / 2.0;
+        let ty = pill_y + (pill_h - th as f64) / 2.0;
+        snapshot.save();
+        snapshot.translate(&graphene::Point::new(tx as f32, ty as f32));
+        snapshot.append_layout(&pango_layout, &text_color.to_rgba(1.0));
+        snapshot.restore();
+    }
+
+    #[allow(clippy::too_many_arguments)]
     fn draw_left_columns(
         &self,
         snapshot: &gtk::Snapshot,
@@ -1483,17 +1544,62 @@ impl StudentsCanvas {
                 ROW_HEIGHT,
                 pango::Alignment::Left,
             );
-            self.draw_text(
-                snapshot,
-                &row.firstname,
-                &fonts.regular,
-                fg,
-                fx + CELL_H_PADDING,
-                ry,
-                (layout.firstname_col_w - CELL_H_PADDING * 2.0).max(1.0),
-                ROW_HEIGHT,
-                pango::Alignment::Left,
-            );
+            let full_firstname_w = (layout.firstname_col_w - CELL_H_PADDING * 2.0).max(1.0);
+            if let Some(badge) = &row.presence_badge {
+                let pill_text_w = self.measure_text_width(badge.label(), &fonts.badge_bold);
+                let pill_w = pill_text_w + PRESENCE_PILL_H_PADDING * 2.0;
+                let avail_firstname_w =
+                    (layout.firstname_col_w - CELL_H_PADDING * 2.0 - pill_w - PRESENCE_PILL_GAP)
+                        .max(0.0);
+                if avail_firstname_w >= PRESENCE_PILL_MIN_FIRSTNAME_W {
+                    self.draw_text(
+                        snapshot,
+                        &row.firstname,
+                        &fonts.regular,
+                        fg,
+                        fx + CELL_H_PADDING,
+                        ry,
+                        avail_firstname_w,
+                        ROW_HEIGHT,
+                        pango::Alignment::Left,
+                    );
+                    let pill_x = fx + layout.firstname_col_w - CELL_H_PADDING - pill_w;
+                    self.draw_presence_pill(
+                        snapshot,
+                        badge,
+                        &fonts.badge_bold,
+                        pal,
+                        pill_x,
+                        ry,
+                        pill_w,
+                        ROW_HEIGHT,
+                    );
+                } else {
+                    self.draw_text(
+                        snapshot,
+                        &row.firstname,
+                        &fonts.regular,
+                        fg,
+                        fx + CELL_H_PADDING,
+                        ry,
+                        full_firstname_w,
+                        ROW_HEIGHT,
+                        pango::Alignment::Left,
+                    );
+                }
+            } else {
+                self.draw_text(
+                    snapshot,
+                    &row.firstname,
+                    &fonts.regular,
+                    fg,
+                    fx + CELL_H_PADDING,
+                    ry,
+                    full_firstname_w,
+                    ROW_HEIGHT,
+                    pango::Alignment::Left,
+                );
+            }
         }
 
         // Borders in left columns
@@ -1833,17 +1939,19 @@ impl StudentsCanvas {
     }
 }
 
-struct Fonts {
-    regular: pango::FontDescription,
-    bold: pango::FontDescription,
-    small: pango::FontDescription,
-    small_bold: pango::FontDescription,
+pub(super) struct Fonts {
+    pub(super) regular: pango::FontDescription,
+    pub(super) bold: pango::FontDescription,
+    pub(super) small: pango::FontDescription,
+    pub(super) small_bold: pango::FontDescription,
+    pub(super) badge_bold: pango::FontDescription,
 }
 
 impl Fonts {
-    fn from_base(base: pango::FontDescription) -> Self {
+    pub(super) fn from_base(base: pango::FontDescription) -> Self {
         let base_size = base.size();
         let small_size = ((base_size as f64) * 0.84).round() as i32;
+        let badge_size = ((base_size as f64) * 0.78).round() as i32;
 
         let mut bold = base.clone();
         bold.set_weight(pango::Weight::Semibold);
@@ -1854,16 +1962,21 @@ impl Fonts {
         let mut small_bold = small.clone();
         small_bold.set_weight(pango::Weight::Semibold);
 
+        let mut badge_bold = base.clone();
+        badge_bold.set_size(badge_size);
+        badge_bold.set_weight(pango::Weight::Semibold);
+
         Self {
             regular: base,
             bold,
             small,
             small_bold,
+            badge_bold,
         }
     }
 }
 
-fn rect_to_gdk(rect: Rect) -> gdk::Rectangle {
+pub(super) fn rect_to_gdk(rect: Rect) -> gdk::Rectangle {
     gdk::Rectangle::new(
         rect.x.round() as i32,
         rect.y.round() as i32,
@@ -1872,7 +1985,14 @@ fn rect_to_gdk(rect: Rect) -> gdk::Rectangle {
     )
 }
 
-fn draw_checkmark(snapshot: &gtk::Snapshot, cx: f64, cy: f64, cw: f64, ch: f64, color: Rgb) {
+pub(super) fn draw_checkmark(
+    snapshot: &gtk::Snapshot,
+    cx: f64,
+    cy: f64,
+    cw: f64,
+    ch: f64,
+    color: Rgb,
+) {
     let cr = snapshot.append_cairo(&graphene::Rect::new(
         cx as f32, cy as f32, cw as f32, ch as f32,
     ));
@@ -1953,7 +2073,7 @@ fn draw_diagonal_hatching(snapshot: &gtk::Snapshot, x: f64, y: f64, w: f64, h: f
     let _ = cr.stroke();
 }
 
-fn draw_cell_outline(
+pub(super) fn draw_cell_outline(
     snapshot: &gtk::Snapshot,
     x: f64,
     y: f64,
@@ -1976,7 +2096,7 @@ fn draw_cell_outline(
     let _ = cr.stroke();
 }
 
-fn draw_vertical_shadow(snapshot: &gtk::Snapshot, x: f64, y: f64, w: f64, h: f64) {
+pub(super) fn draw_vertical_shadow(snapshot: &gtk::Snapshot, x: f64, y: f64, w: f64, h: f64) {
     let cr = snapshot.append_cairo(&graphene::Rect::new(x as f32, y as f32, w as f32, h as f32));
     let grad = gtk::cairo::LinearGradient::new(x, y, x + w, y);
     grad.add_color_stop_rgba(0.0, 0.0, 0.0, 0.0, 0.12);
@@ -1986,7 +2106,7 @@ fn draw_vertical_shadow(snapshot: &gtk::Snapshot, x: f64, y: f64, w: f64, h: f64
     let _ = cr.fill();
 }
 
-fn draw_horizontal_shadow(snapshot: &gtk::Snapshot, x: f64, y: f64, w: f64, h: f64) {
+pub(super) fn draw_horizontal_shadow(snapshot: &gtk::Snapshot, x: f64, y: f64, w: f64, h: f64) {
     let cr = snapshot.append_cairo(&graphene::Rect::new(x as f32, y as f32, w as f32, h as f32));
     let grad = gtk::cairo::LinearGradient::new(x, y, x, y + h);
     grad.add_color_stop_rgba(0.0, 0.0, 0.0, 0.0, 0.12);

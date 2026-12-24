@@ -25,7 +25,8 @@ use super::students_header_popover;
 use super::students_layout::StudentsHitTarget;
 use super::students_model::{
     StudentsGridModel, format_subject_enrollment_summary, subject_bulk_enroll_availability,
-    subject_bulk_unenroll_availability,
+    subject_bulk_enroll_availability_for_period, subject_bulk_unenroll_availability,
+    subject_bulk_unenroll_availability_for_period,
 };
 use super::subject_popover;
 
@@ -69,7 +70,11 @@ pub enum DisplayInput {
     SubjectSetPeriodStatus(SubjectId, PeriodId, bool),
     SubjectEditAssociations(SubjectId),
     SubjectEdit(SubjectId),
-    SubjectAssignAllForAllPeriods(SubjectId, bool),
+    SubjectAssignAll {
+        subject_id: SubjectId,
+        period_id: Option<PeriodId>,
+        assigned: bool,
+    },
     SubjectMoveLeft(SubjectId),
     SubjectMoveRight(SubjectId),
     SubjectDelete(SubjectId),
@@ -293,9 +298,15 @@ impl Component for Display {
                         DisplayInput::SubjectEditAssociations(subj)
                     }
                     subject_popover::PopoverOutput::Edit(subj) => DisplayInput::SubjectEdit(subj),
-                    subject_popover::PopoverOutput::AssignAllForAllPeriods(subj, active) => {
-                        DisplayInput::SubjectAssignAllForAllPeriods(subj, active)
-                    }
+                    subject_popover::PopoverOutput::AssignAll {
+                        subject_id,
+                        period_id,
+                        assigned,
+                    } => DisplayInput::SubjectAssignAll {
+                        subject_id,
+                        period_id,
+                        assigned,
+                    },
                     subject_popover::PopoverOutput::MoveLeft(subj) => {
                         DisplayInput::SubjectMoveLeft(subj)
                     }
@@ -523,11 +534,19 @@ impl Component for Display {
                     )))
                     .unwrap();
             }
-            DisplayInput::SubjectAssignAllForAllPeriods(subject_id, active) => {
+            DisplayInput::SubjectAssignAll {
+                subject_id,
+                period_id,
+                assigned,
+            } => {
+                let op = match period_id {
+                    Some(period_id) => {
+                        AssignmentsUpdateOp::AssignAll(period_id, subject_id, assigned)
+                    }
+                    None => AssignmentsUpdateOp::AssignAllForAllPeriods(subject_id, assigned),
+                };
                 sender
-                    .output(DisplayOutput::UpdateOp(UpdateOp::Assignments(
-                        AssignmentsUpdateOp::AssignAllForAllPeriods(subject_id, active),
-                    )))
+                    .output(DisplayOutput::UpdateOp(UpdateOp::Assignments(op)))
                     .unwrap();
             }
             DisplayInput::SubjectMoveLeft(subject_id) => {
@@ -733,9 +752,41 @@ impl Display {
             SubjectAssociationsSummary::NoActivePeriods
         };
 
-        let enroll_all_availability = subject_bulk_enroll_availability(&self.params, subject_id);
-        let unenroll_all_availability =
-            subject_bulk_unenroll_availability(&self.params, subject_id);
+        let mut bulk_scopes = Vec::with_capacity(self.params.periods.ordered_period_list.len() + 1);
+        bulk_scopes.push(subject_popover::BulkEnrollmentScopeOption {
+            period_id: None,
+            label: "Toutes les périodes".to_string(),
+            enroll_availability: subject_bulk_enroll_availability(&self.params, subject_id),
+            unenroll_availability: subject_bulk_unenroll_availability(&self.params, subject_id),
+        });
+        for (idx, period_id) in self.params.periods.period_ids().enumerate() {
+            let subtitle = crate::editor::colloscope_group_lists::format_period_subtitle(
+                &self.params,
+                period_id,
+            );
+            let mut label = if subtitle.is_empty() {
+                format!("P{}", idx + 1)
+            } else {
+                format!("P{} ({subtitle})", idx + 1)
+            };
+            if subj.excluded_periods.contains(&period_id) {
+                label.push_str(" (inactive)");
+            }
+            bulk_scopes.push(subject_popover::BulkEnrollmentScopeOption {
+                period_id: Some(period_id),
+                label,
+                enroll_availability: subject_bulk_enroll_availability_for_period(
+                    &self.params,
+                    period_id,
+                    subject_id,
+                ),
+                unenroll_availability: subject_bulk_unenroll_availability_for_period(
+                    &self.params,
+                    period_id,
+                    subject_id,
+                ),
+            });
+        }
 
         Some(subject_popover::PopoverSyncData {
             name: subj.parameters.name.clone(),
@@ -746,8 +797,7 @@ impl Display {
             enrollment_line,
             periods,
             associations_summary,
-            enroll_all_availability,
-            unenroll_all_availability,
+            bulk_scopes,
             can_move_left: pos > 0,
             can_move_right: pos + 1 < total_subjects,
         })
@@ -871,8 +921,7 @@ impl Display {
                     enrollment_line: sync.enrollment_line,
                     periods: sync.periods,
                     associations_summary: sync.associations_summary,
-                    enroll_all_availability: sync.enroll_all_availability,
-                    unenroll_all_availability: sync.unenroll_all_availability,
+                    bulk_scopes: sync.bulk_scopes,
                     can_move_left: sync.can_move_left,
                     can_move_right: sync.can_move_right,
                     pointing_to,

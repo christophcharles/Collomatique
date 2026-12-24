@@ -1,5 +1,55 @@
+use std::collections::BTreeSet;
+
 use collomatique_state_colloscopes::colloscope_params::Parameters;
 use collomatique_state_colloscopes::{PeriodId, StudentId, SubjectId};
+
+/// Compact presence badge shown next to a student's firstname when the student
+/// is not present across all document periods.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum StudentPresenceBadge {
+    /// Present on a non-empty strict subset of the document's periods.
+    Partial(String),
+    /// Excluded from all periods in the document (label: `"Aucune"`).
+    None,
+}
+
+impl StudentPresenceBadge {
+    pub(crate) fn label(&self) -> &str {
+        match self {
+            Self::Partial(label) => label.as_str(),
+            Self::None => "Aucune",
+        }
+    }
+}
+
+/// Compute the compact presence badge for a student given the document's ordered
+/// periods and the student's excluded periods.
+///
+/// Returns `None` when there are 0 periods or when the student is present on every period.
+pub(crate) fn compute_student_presence_badge(
+    ordered_periods: &[PeriodId],
+    excluded_periods: &BTreeSet<PeriodId>,
+) -> Option<StudentPresenceBadge> {
+    let period_count = ordered_periods.len();
+    if period_count == 0 {
+        return None;
+    }
+    let present_indices: Vec<usize> = ordered_periods
+        .iter()
+        .enumerate()
+        .filter(|(_, pid)| !excluded_periods.contains(pid))
+        .map(|(idx, _)| idx)
+        .collect();
+    if present_indices.len() == period_count {
+        None
+    } else if present_indices.is_empty() {
+        Some(StudentPresenceBadge::None)
+    } else {
+        Some(StudentPresenceBadge::Partial(
+            format_compact_period_indices(&present_indices, period_count),
+        ))
+    }
+}
 
 /// Enrollment state of a single `(student, subject)` cell across all document periods.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -119,6 +169,7 @@ pub(crate) struct StudentRow {
     pub tel: Option<String>,
     pub excluded_period_count: usize,
     pub all_periods_excluded: bool,
+    pub presence_badge: Option<StudentPresenceBadge>,
     pub row_tooltip: String,
     pub cells: Vec<StudentCell>,
 }
@@ -222,6 +273,8 @@ impl StudentsGridModel {
                 let excluded_period_count = excluded_period_indices.len();
                 let all_periods_excluded =
                     period_count > 0 && excluded_period_count == period_count;
+                let presence_badge =
+                    compute_student_presence_badge(&ordered_periods, &student.excluded_periods);
 
                 let row_tooltip = format_student_row_tooltip(
                     &full_name,
@@ -259,6 +312,7 @@ impl StudentsGridModel {
                     tel,
                     excluded_period_count,
                     all_periods_excluded,
+                    presence_badge,
                     row_tooltip,
                     cells,
                 }
@@ -305,7 +359,7 @@ impl StudentsGridModel {
     }
 }
 
-fn format_students_header_summary(total: usize, partial_absences: usize) -> String {
+pub(crate) fn format_students_header_summary(total: usize, partial_absences: usize) -> String {
     let count_str = match total {
         0 => "Aucun élève".to_string(),
         1 => "1 élève".to_string(),
@@ -560,6 +614,66 @@ pub(crate) fn subject_bulk_unenroll_availability(
         Ok(())
     } else {
         Err("Aucun élève inscrit dans cette matière")
+    }
+}
+
+/// Checks whether "Inscrire tous les élèves" is currently actionable for `(period_id, subject_id)`.
+pub(crate) fn subject_bulk_enroll_availability_for_period(
+    params: &Parameters,
+    period_id: PeriodId,
+    subject_id: SubjectId,
+) -> Result<(), &'static str> {
+    let Some(subject) = params.subjects.find_subject(subject_id) else {
+        return Err("Matière introuvable");
+    };
+    if subject.excluded_periods.contains(&period_id) {
+        return Err("La matière est inactive sur cette période");
+    }
+
+    let enrolled = params.assignments.students(period_id, subject_id);
+    let mut any_present = false;
+    let mut any_missing_enrollment = false;
+    for (student_id, student) in params.students.student_map.iter() {
+        if student.excluded_periods.contains(&period_id) {
+            continue;
+        }
+        any_present = true;
+        if !enrolled.is_some_and(|set| set.contains(&student_id)) {
+            any_missing_enrollment = true;
+            break;
+        }
+    }
+
+    if !any_present {
+        Err("Aucun élève présent sur cette période")
+    } else if !any_missing_enrollment {
+        Err("Tous les élèves présents sont déjà inscrits sur cette période")
+    } else {
+        Ok(())
+    }
+}
+
+/// Checks whether "Désinscrire tous les élèves" is currently actionable for `(period_id, subject_id)`.
+pub(crate) fn subject_bulk_unenroll_availability_for_period(
+    params: &Parameters,
+    period_id: PeriodId,
+    subject_id: SubjectId,
+) -> Result<(), &'static str> {
+    let Some(subject) = params.subjects.find_subject(subject_id) else {
+        return Err("Matière introuvable");
+    };
+    if subject.excluded_periods.contains(&period_id) {
+        return Err("La matière est inactive sur cette période");
+    }
+
+    let has_any_enrollment = params
+        .assignments
+        .students(period_id, subject_id)
+        .is_some_and(|set| !set.is_empty());
+    if has_any_enrollment {
+        Ok(())
+    } else {
+        Err("Aucun élève inscrit sur cette période")
     }
 }
 
@@ -920,5 +1034,171 @@ mod tests {
 
         let summary = model.students_header_summary();
         assert!(!summary.contains('—') && !summary.contains('―'));
+    }
+
+    #[test]
+    fn compute_student_presence_badge_covers_all_cases() {
+        use collomatique_state::Id;
+
+        let p1 = unsafe { PeriodId::new(1) };
+        let p2 = unsafe { PeriodId::new(2) };
+        let p3 = unsafe { PeriodId::new(3) };
+        let p4 = unsafe { PeriodId::new(4) };
+        let p5 = unsafe { PeriodId::new(5) };
+        let p6 = unsafe { PeriodId::new(6) };
+
+        // 0 periods -> None
+        assert_eq!(compute_student_presence_badge(&[], &BTreeSet::new()), None);
+
+        // All periods present -> None
+        assert_eq!(
+            compute_student_presence_badge(&[p1, p2, p3], &BTreeSet::new()),
+            None
+        );
+
+        // 1 of 3 periods (only P2 present) -> Partial("P2")
+        let badge_one = compute_student_presence_badge(&[p1, p2, p3], &BTreeSet::from([p1, p3]));
+        assert_eq!(badge_one, Some(StudentPresenceBadge::Partial("P2".into())));
+        assert_eq!(badge_one.as_ref().unwrap().label(), "P2");
+
+        // 2 of 3 periods (P1 and P3 present) -> Partial("P1, P3")
+        let badge_two = compute_student_presence_badge(&[p1, p2, p3], &BTreeSet::from([p2]));
+        assert_eq!(
+            badge_two,
+            Some(StudentPresenceBadge::Partial("P1, P3".into()))
+        );
+        assert_eq!(badge_two.as_ref().unwrap().label(), "P1, P3");
+
+        // 4 of 6 periods -> Partial("4/6")
+        let badge_four =
+            compute_student_presence_badge(&[p1, p2, p3, p4, p5, p6], &BTreeSet::from([p2, p5]));
+        assert_eq!(
+            badge_four,
+            Some(StudentPresenceBadge::Partial("4/6".into()))
+        );
+        assert_eq!(badge_four.as_ref().unwrap().label(), "4/6");
+
+        // 0 of 2 periods -> None ("Aucune")
+        let badge_none = compute_student_presence_badge(&[p1, p2], &BTreeSet::from([p1, p2]));
+        assert_eq!(badge_none, Some(StudentPresenceBadge::None));
+        assert_eq!(badge_none.as_ref().unwrap().label(), "Aucune");
+    }
+
+    #[test]
+    fn students_grid_model_populates_presence_badge() {
+        let mut data = Data::new();
+        let p1 = add_period_after(&mut data, None);
+        let p2 = add_period_after(&mut data, Some(p1));
+        let p3 = add_period_after(&mut data, Some(p2));
+
+        let st_all = add_student(&mut data, "Alpha", "Alice", BTreeSet::new());
+        let st_partial = add_student(&mut data, "Beta", "Bob", BTreeSet::from([p2]));
+        let st_none = add_student(&mut data, "Gamma", "Claire", BTreeSet::from([p1, p2, p3]));
+
+        let model = StudentsGridModel::from_document(&data.get_inner_data().params);
+        assert_eq!(
+            model.students[model.find_student(st_all).unwrap()].presence_badge,
+            None
+        );
+        assert_eq!(
+            model.students[model.find_student(st_partial).unwrap()].presence_badge,
+            Some(StudentPresenceBadge::Partial("P1, P3".into()))
+        );
+        assert_eq!(
+            model.students[model.find_student(st_none).unwrap()].presence_badge,
+            Some(StudentPresenceBadge::None)
+        );
+    }
+
+    #[test]
+    fn per_period_bulk_availability_checks_subject_presence_and_enrollments() {
+        use collomatique_state::Id;
+
+        let mut data = Data::new();
+        let p1 = add_period_after(&mut data, None);
+        let p2 = add_period_after(&mut data, Some(p1));
+        let p3 = add_period_after(&mut data, Some(p2));
+
+        let subj = add_subject(&mut data, None, "Maths", true, BTreeSet::from([p3]));
+        let missing_subj = unsafe { SubjectId::new(999_999) };
+
+        // Missing subject
+        let params = &data.get_inner_data().params;
+        assert_eq!(
+            subject_bulk_enroll_availability_for_period(params, p1, missing_subj),
+            Err("Matière introuvable")
+        );
+        assert_eq!(
+            subject_bulk_unenroll_availability_for_period(params, p1, missing_subj),
+            Err("Matière introuvable")
+        );
+
+        // Inactive subject on p3
+        assert_eq!(
+            subject_bulk_enroll_availability_for_period(params, p3, subj),
+            Err("La matière est inactive sur cette période")
+        );
+        assert_eq!(
+            subject_bulk_unenroll_availability_for_period(params, p3, subj),
+            Err("La matière est inactive sur cette période")
+        );
+
+        // No students at all -> 0 present on p1
+        assert_eq!(
+            subject_bulk_enroll_availability_for_period(params, p1, subj),
+            Err("Aucun élève présent sur cette période")
+        );
+        assert_eq!(
+            subject_bulk_unenroll_availability_for_period(params, p1, subj),
+            Err("Aucun élève inscrit sur cette période")
+        );
+
+        // st1 present on p1 only (absent on p2), st2 absent on p2 as well -> 0 present on p2
+        let st1 = add_student(&mut data, "Alpha", "Alice", BTreeSet::from([p2]));
+        let st2 = add_student(&mut data, "Beta", "Bob", BTreeSet::from([p2]));
+        let params = &data.get_inner_data().params;
+        assert_eq!(
+            subject_bulk_enroll_availability_for_period(params, p2, subj),
+            Err("Aucun élève présent sur cette période")
+        );
+        assert_eq!(
+            subject_bulk_enroll_availability_for_period(params, p1, subj),
+            Ok(())
+        );
+        assert_eq!(
+            subject_bulk_unenroll_availability_for_period(params, p1, subj),
+            Err("Aucun élève inscrit sur cette période")
+        );
+
+        // Enroll st1 on p1 -> partial enrollment on p1: both actions enabled
+        apply(
+            &mut data,
+            Op::Assignment(AssignmentOp::SetRow(p1, subj, BTreeSet::from([st1]))),
+        );
+        let params = &data.get_inner_data().params;
+        assert_eq!(
+            subject_bulk_enroll_availability_for_period(params, p1, subj),
+            Ok(())
+        );
+        assert_eq!(
+            subject_bulk_unenroll_availability_for_period(params, p1, subj),
+            Ok(())
+        );
+
+        // Add st3 absent on p1 and enroll st2 on p1 -> all present students on p1 are enrolled
+        let _st3 = add_student(&mut data, "Gamma", "Claire", BTreeSet::from([p1]));
+        apply(
+            &mut data,
+            Op::Assignment(AssignmentOp::SetRow(p1, subj, BTreeSet::from([st1, st2]))),
+        );
+        let params = &data.get_inner_data().params;
+        assert_eq!(
+            subject_bulk_enroll_availability_for_period(params, p1, subj),
+            Err("Tous les élèves présents sont déjà inscrits sur cette période")
+        );
+        assert_eq!(
+            subject_bulk_unenroll_availability_for_period(params, p1, subj),
+            Ok(())
+        );
     }
 }

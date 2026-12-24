@@ -16,6 +16,14 @@ use crate::editor::colloscope::{
     SubjectAssociationsSummary, SubjectPeriodAssociationItem, SubjectPeriodItem,
 };
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct BulkEnrollmentScopeOption {
+    pub period_id: Option<PeriodId>,
+    pub label: String,
+    pub enroll_availability: Result<(), &'static str>,
+    pub unenroll_availability: Result<(), &'static str>,
+}
+
 #[derive(Debug, Clone)]
 pub struct PopoverOpenData {
     pub subject_id: SubjectId,
@@ -27,8 +35,7 @@ pub struct PopoverOpenData {
     pub enrollment_line: String,
     pub periods: Vec<SubjectPeriodItem>,
     pub associations_summary: SubjectAssociationsSummary,
-    pub enroll_all_availability: Result<(), &'static str>,
-    pub unenroll_all_availability: Result<(), &'static str>,
+    pub bulk_scopes: Vec<BulkEnrollmentScopeOption>,
     pub can_move_left: bool,
     pub can_move_right: bool,
     pub pointing_to: gtk::gdk::Rectangle,
@@ -44,8 +51,7 @@ pub struct PopoverSyncData {
     pub enrollment_line: String,
     pub periods: Vec<SubjectPeriodItem>,
     pub associations_summary: SubjectAssociationsSummary,
-    pub enroll_all_availability: Result<(), &'static str>,
-    pub unenroll_all_availability: Result<(), &'static str>,
+    pub bulk_scopes: Vec<BulkEnrollmentScopeOption>,
     pub can_move_left: bool,
     pub can_move_right: bool,
 }
@@ -59,6 +65,7 @@ pub enum PopoverInput {
     PeriodToggled(PeriodId, bool),
     EditAssociationsClicked,
     EditClicked,
+    BulkScopeSelected(u32),
     EnrollAllClicked,
     UnenrollAllClicked,
     MoveLeftClicked,
@@ -71,7 +78,11 @@ pub enum PopoverOutput {
     SetPeriodStatus(SubjectId, PeriodId, bool),
     EditAssociations(SubjectId),
     Edit(SubjectId),
-    AssignAllForAllPeriods(SubjectId, bool),
+    AssignAll {
+        subject_id: SubjectId,
+        period_id: Option<PeriodId>,
+        assigned: bool,
+    },
     MoveLeft(SubjectId),
     MoveRight(SubjectId),
     Delete(SubjectId),
@@ -89,8 +100,12 @@ pub struct Popover {
     periods: FactoryVecDeque<PeriodRowEntry>,
     associations_summary: SubjectAssociationsSummary,
     association_rows: FactoryVecDeque<AssociationRowEntry>,
-    enroll_all_availability: Result<(), &'static str>,
-    unenroll_all_availability: Result<(), &'static str>,
+    bulk_scopes: Vec<BulkEnrollmentScopeOption>,
+    selected_bulk_scope: Option<PeriodId>,
+    scope_labels_cache: Vec<String>,
+    scope_model_dirty: bool,
+    scope_selection_dirty: bool,
+    suppress_scope_dropdown: Rc<Cell<bool>>,
     can_move_left: bool,
     can_move_right: bool,
 
@@ -101,6 +116,29 @@ pub struct Popover {
 }
 
 impl Popover {
+    fn selected_bulk_scope_index(&self) -> usize {
+        self.bulk_scopes
+            .iter()
+            .position(|s| s.period_id == self.selected_bulk_scope)
+            .unwrap_or(0)
+    }
+
+    fn current_bulk_scope(&self) -> Option<&BulkEnrollmentScopeOption> {
+        self.bulk_scopes.get(self.selected_bulk_scope_index())
+    }
+
+    fn current_enroll_availability(&self) -> Result<(), &'static str> {
+        self.current_bulk_scope()
+            .map_or(Err("Aucun élève enregistré"), |s| s.enroll_availability)
+    }
+
+    fn current_unenroll_availability(&self) -> Result<(), &'static str> {
+        self.current_bulk_scope()
+            .map_or(Err("Aucun élève inscrit dans cette matière"), |s| {
+                s.unenroll_availability
+            })
+    }
+
     fn sync_association_rows(&mut self) {
         match &self.associations_summary {
             SubjectAssociationsSummary::PerPeriod(items) => {
@@ -430,14 +468,31 @@ impl Component for Popover {
                     set_orientation: gtk::Orientation::Vertical,
                     set_spacing: 2,
 
+                    #[name(bulk_scope_dropdown)]
+                    gtk::DropDown {
+                        set_hexpand: true,
+                        set_margin_start: 4,
+                        set_margin_end: 4,
+                        set_margin_bottom: 4,
+                        set_tooltip_text: Some("Portée des inscriptions groupées"),
+                        #[watch]
+                        set_visible: model.bulk_scopes.len() > 2,
+                    },
+
                     gtk::Button {
                         add_css_class: "flat",
                         set_hexpand: true,
                         #[watch]
-                        set_sensitive: model.enroll_all_availability.is_ok(),
+                        set_sensitive: model.current_enroll_availability().is_ok(),
                         #[watch]
-                        set_tooltip_text: Some(match model.enroll_all_availability {
-                            Ok(()) => "Inscrire tous les élèves présents sur toutes les périodes actives",
+                        set_tooltip_text: Some(match model.current_enroll_availability() {
+                            Ok(()) => {
+                                if model.selected_bulk_scope.is_some() {
+                                    "Inscrire tous les élèves présents sur cette période"
+                                } else {
+                                    "Inscrire tous les élèves présents sur toutes les périodes actives"
+                                }
+                            }
                             Err(reason) => reason,
                         }),
                         connect_clicked => PopoverInput::EnrollAllClicked,
@@ -463,10 +518,16 @@ impl Component for Popover {
                         add_css_class: "flat",
                         set_hexpand: true,
                         #[watch]
-                        set_sensitive: model.unenroll_all_availability.is_ok(),
+                        set_sensitive: model.current_unenroll_availability().is_ok(),
                         #[watch]
-                        set_tooltip_text: Some(match model.unenroll_all_availability {
-                            Ok(()) => "Désinscrire tous les élèves sur toutes les périodes",
+                        set_tooltip_text: Some(match model.current_unenroll_availability() {
+                            Ok(()) => {
+                                if model.selected_bulk_scope.is_some() {
+                                    "Désinscrire tous les élèves sur cette période"
+                                } else {
+                                    "Désinscrire tous les élèves sur toutes les périodes"
+                                }
+                            }
                             Err(reason) => reason,
                         }),
                         connect_clicked => PopoverInput::UnenrollAllClicked,
@@ -635,6 +696,7 @@ impl Component for Popover {
         }
         root.add_controller(key_controller);
 
+        let suppress_scope_dropdown = Rc::new(Cell::new(false));
         let model = Self {
             open_subject: None,
             name: String::new(),
@@ -646,8 +708,12 @@ impl Component for Popover {
             periods,
             associations_summary: SubjectAssociationsSummary::NoActivePeriods,
             association_rows,
-            enroll_all_availability: Err("Aucun élève enregistré"),
-            unenroll_all_availability: Err("Aucun élève inscrit dans cette matière"),
+            bulk_scopes: Vec::new(),
+            selected_bulk_scope: None,
+            scope_labels_cache: Vec::new(),
+            scope_model_dirty: false,
+            scope_selection_dirty: false,
+            suppress_scope_dropdown: Rc::clone(&suppress_scope_dropdown),
             can_move_left: false,
             can_move_right: false,
             pending_popup: None,
@@ -660,6 +726,18 @@ impl Component for Popover {
         let associations_widget = model.association_rows.widget();
         let widgets = view_output!();
 
+        {
+            let input_sender = sender.input_sender().clone();
+            let suppress = Rc::clone(&suppress_scope_dropdown);
+            widgets
+                .bulk_scope_dropdown
+                .connect_selected_notify(move |dd| {
+                    if !suppress.get() {
+                        input_sender.emit(PopoverInput::BulkScopeSelected(dd.selected()));
+                    }
+                });
+        }
+
         ComponentParts { model, widgets }
     }
 
@@ -667,6 +745,8 @@ impl Component for Popover {
         self.pending_popup = None;
         self.pending_popdown = false;
         self.reset_scroll = false;
+        self.scope_model_dirty = false;
+        self.scope_selection_dirty = false;
 
         match msg {
             PopoverInput::Open(data) => {
@@ -684,8 +764,15 @@ impl Component for Popover {
                 );
                 self.associations_summary = data.associations_summary;
                 self.sync_association_rows();
-                self.enroll_all_availability = data.enroll_all_availability;
-                self.unenroll_all_availability = data.unenroll_all_availability;
+                self.bulk_scopes = data.bulk_scopes;
+                self.selected_bulk_scope = None;
+                let new_labels: Vec<String> =
+                    self.bulk_scopes.iter().map(|s| s.label.clone()).collect();
+                if new_labels != self.scope_labels_cache {
+                    self.scope_labels_cache = new_labels;
+                    self.scope_model_dirty = true;
+                }
+                self.scope_selection_dirty = true;
                 self.can_move_left = data.can_move_left;
                 self.can_move_right = data.can_move_right;
                 self.reset_scroll = true;
@@ -708,8 +795,24 @@ impl Component for Popover {
                 );
                 self.associations_summary = data.associations_summary;
                 self.sync_association_rows();
-                self.enroll_all_availability = data.enroll_all_availability;
-                self.unenroll_all_availability = data.unenroll_all_availability;
+                self.bulk_scopes = data.bulk_scopes;
+                if self.bulk_scopes.len() <= 2
+                    || !self
+                        .bulk_scopes
+                        .iter()
+                        .any(|s| s.period_id == self.selected_bulk_scope)
+                {
+                    self.selected_bulk_scope = None;
+                }
+                // Always verify dropdown visual index against the current period order
+                // (post_view only calls set_selected when the index actually changed).
+                self.scope_selection_dirty = true;
+                let new_labels: Vec<String> =
+                    self.bulk_scopes.iter().map(|s| s.label.clone()).collect();
+                if new_labels != self.scope_labels_cache {
+                    self.scope_labels_cache = new_labels;
+                    self.scope_model_dirty = true;
+                }
                 self.can_move_left = data.can_move_left;
                 self.can_move_right = data.can_move_right;
             }
@@ -739,26 +842,39 @@ impl Component for Popover {
             PopoverInput::EditClicked => {
                 self.trigger_action(root, &sender, PopoverOutput::Edit);
             }
+            PopoverInput::BulkScopeSelected(idx) => {
+                if let Some(scope) = self.bulk_scopes.get(idx as usize) {
+                    self.selected_bulk_scope = scope.period_id;
+                }
+            }
             PopoverInput::EnrollAllClicked => {
                 let Some(subject_id) = self.open_subject else {
                     return;
                 };
-                if self.enroll_all_availability.is_err() {
+                if self.current_enroll_availability().is_err() {
                     return;
                 }
                 sender
-                    .output(PopoverOutput::AssignAllForAllPeriods(subject_id, true))
+                    .output(PopoverOutput::AssignAll {
+                        subject_id,
+                        period_id: self.selected_bulk_scope,
+                        assigned: true,
+                    })
                     .unwrap();
             }
             PopoverInput::UnenrollAllClicked => {
                 let Some(subject_id) = self.open_subject else {
                     return;
                 };
-                if self.unenroll_all_availability.is_err() {
+                if self.current_unenroll_availability().is_err() {
                     return;
                 }
                 sender
-                    .output(PopoverOutput::AssignAllForAllPeriods(subject_id, false))
+                    .output(PopoverOutput::AssignAll {
+                        subject_id,
+                        period_id: self.selected_bulk_scope,
+                        assigned: false,
+                    })
                     .unwrap();
             }
             PopoverInput::MoveLeftClicked => {
@@ -780,6 +896,24 @@ impl Component for Popover {
     }
 
     fn post_view(&self, widgets: &mut Self::Widgets, _sender: ComponentSender<Self>) {
+        if self.scope_model_dirty {
+            self.suppress_scope_dropdown.set(true);
+            let refs: Vec<&str> = self.scope_labels_cache.iter().map(String::as_str).collect();
+            let list = gtk::StringList::new(&refs);
+            widgets.bulk_scope_dropdown.set_model(Some(&list));
+            let target_idx = self.selected_bulk_scope_index() as u32;
+            if widgets.bulk_scope_dropdown.selected() != target_idx {
+                widgets.bulk_scope_dropdown.set_selected(target_idx);
+            }
+            self.suppress_scope_dropdown.set(false);
+        } else if self.scope_selection_dirty {
+            let target_idx = self.selected_bulk_scope_index() as u32;
+            if widgets.bulk_scope_dropdown.selected() != target_idx {
+                self.suppress_scope_dropdown.set(true);
+                widgets.bulk_scope_dropdown.set_selected(target_idx);
+                self.suppress_scope_dropdown.set(false);
+            }
+        }
         if self.reset_scroll {
             widgets.periods_scrolled.vadjustment().set_value(0.0);
             widgets.associations_scrolled.vadjustment().set_value(0.0);

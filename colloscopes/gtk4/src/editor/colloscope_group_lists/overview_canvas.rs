@@ -1,4 +1,5 @@
 use std::cell::{Cell, RefCell};
+use std::f64::consts::FRAC_PI_2;
 
 use gtk::gdk;
 use gtk::glib;
@@ -20,9 +21,16 @@ use super::overview_layout::{
 };
 use super::overview_model::{OverviewCellState, OverviewModel};
 use crate::editor::colloscope::Rgb;
+use crate::editor::colloscope_students::students_model::StudentPresenceBadge;
 
 const WHEEL_SCROLL_STEP_PX: f64 = 48.0;
 const FREEZE_SHADOW_SIZE: f64 = 6.0;
+
+const PRESENCE_PILL_H_PADDING: f64 = 5.0;
+const PRESENCE_PILL_GAP: f64 = 6.0;
+const PRESENCE_PILL_HEIGHT: f64 = 18.0;
+const PRESENCE_PILL_RADIUS: f64 = 5.0;
+const PRESENCE_PILL_MIN_FIRSTNAME_W: f64 = 24.0;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) enum OverviewPopoverTarget {
@@ -514,8 +522,13 @@ impl GroupsOverviewCanvas {
         for row in &model.rows {
             max_surname_w =
                 max_surname_w.max(self.measure_text_width(&row.surname, &fonts.regular));
-            max_firstname_w =
-                max_firstname_w.max(self.measure_text_width(&row.firstname, &fonts.regular));
+            let mut firstname_w = self.measure_text_width(&row.firstname, &fonts.regular);
+            if let Some(badge) = &row.presence_badge {
+                let pill_w = self.measure_text_width(badge.label(), &fonts.badge_bold)
+                    + PRESENCE_PILL_H_PADDING * 2.0;
+                firstname_w += PRESENCE_PILL_GAP + pill_w;
+            }
+            max_firstname_w = max_firstname_w.max(firstname_w);
         }
 
         let mut col_content_w = Vec::with_capacity(model.columns.len());
@@ -1436,17 +1449,62 @@ impl GroupsOverviewCanvas {
                 ROW_HEIGHT,
                 pango::Alignment::Left,
             );
-            self.draw_text(
-                snapshot,
-                &row.firstname,
-                &fonts.regular,
-                fg,
-                fx + CELL_H_PADDING,
-                ry,
-                (layout.firstname_col_w - CELL_H_PADDING * 2.0).max(1.0),
-                ROW_HEIGHT,
-                pango::Alignment::Left,
-            );
+            let full_firstname_w = (layout.firstname_col_w - CELL_H_PADDING * 2.0).max(1.0);
+            if let Some(badge) = &row.presence_badge {
+                let pill_text_w = self.measure_text_width(badge.label(), &fonts.badge_bold);
+                let pill_w = pill_text_w + PRESENCE_PILL_H_PADDING * 2.0;
+                let avail_firstname_w =
+                    (layout.firstname_col_w - CELL_H_PADDING * 2.0 - pill_w - PRESENCE_PILL_GAP)
+                        .max(0.0);
+                if avail_firstname_w >= PRESENCE_PILL_MIN_FIRSTNAME_W {
+                    self.draw_text(
+                        snapshot,
+                        &row.firstname,
+                        &fonts.regular,
+                        fg,
+                        fx + CELL_H_PADDING,
+                        ry,
+                        avail_firstname_w,
+                        ROW_HEIGHT,
+                        pango::Alignment::Left,
+                    );
+                    let pill_x = fx + layout.firstname_col_w - CELL_H_PADDING - pill_w;
+                    self.draw_presence_pill(
+                        snapshot,
+                        badge,
+                        &fonts.badge_bold,
+                        bg,
+                        pill_x,
+                        ry,
+                        pill_w,
+                        ROW_HEIGHT,
+                    );
+                } else {
+                    self.draw_text(
+                        snapshot,
+                        &row.firstname,
+                        &fonts.regular,
+                        fg,
+                        fx + CELL_H_PADDING,
+                        ry,
+                        full_firstname_w,
+                        ROW_HEIGHT,
+                        pango::Alignment::Left,
+                    );
+                }
+            } else {
+                self.draw_text(
+                    snapshot,
+                    &row.firstname,
+                    &fonts.regular,
+                    fg,
+                    fx + CELL_H_PADDING,
+                    ry,
+                    full_firstname_w,
+                    ROW_HEIGHT,
+                    pango::Alignment::Left,
+                );
+            }
         }
 
         // Borders in left columns
@@ -1763,18 +1821,73 @@ impl GroupsOverviewCanvas {
         snapshot.append_layout(&pango_layout, &color.to_rgba(1.0));
         snapshot.restore();
     }
+
+    #[allow(clippy::too_many_arguments)]
+    fn draw_presence_pill(
+        &self,
+        snapshot: &gtk::Snapshot,
+        badge: &StudentPresenceBadge,
+        font: &pango::FontDescription,
+        row_bg: Rgb,
+        pill_x: f64,
+        row_y: f64,
+        pill_w: f64,
+        row_h: f64,
+    ) {
+        let pango_layout = self.create_pango_layout(Some(badge.label()));
+        pango_layout.set_font_description(Some(font));
+        pango_layout.set_single_paragraph_mode(true);
+
+        let (tw, th) = pango_layout.pixel_size();
+        let pill_h = PRESENCE_PILL_HEIGHT.min(row_h - 6.0);
+        let pill_y = row_y + (row_h - pill_h) / 2.0;
+
+        let is_dark = row_bg.is_dark();
+        let muted = row_bg.muted_text();
+        let (tint, text_color, fill_alpha, border_alpha) = match badge {
+            StudentPresenceBadge::Partial(_) => {
+                if is_dark {
+                    (Rgb::new(255, 163, 72), Rgb::new(255, 206, 148), 0.22, 0.36)
+                } else {
+                    (Rgb::new(230, 118, 0), Rgb::new(146, 68, 0), 0.16, 0.30)
+                }
+            }
+            StudentPresenceBadge::None => (muted, muted, 0.14, 0.22),
+        };
+
+        draw_rounded_pill(
+            snapshot,
+            pill_x,
+            pill_y,
+            pill_w,
+            pill_h,
+            PRESENCE_PILL_RADIUS,
+            tint,
+            fill_alpha,
+            border_alpha,
+        );
+
+        let tx = pill_x + (pill_w - tw as f64) / 2.0;
+        let ty = pill_y + (pill_h - th as f64) / 2.0;
+        snapshot.save();
+        snapshot.translate(&graphene::Point::new(tx as f32, ty as f32));
+        snapshot.append_layout(&pango_layout, &text_color.to_rgba(1.0));
+        snapshot.restore();
+    }
 }
 
 struct Fonts {
     regular: pango::FontDescription,
     bold: pango::FontDescription,
     small: pango::FontDescription,
+    badge_bold: pango::FontDescription,
 }
 
 impl Fonts {
     fn from_base(base: pango::FontDescription) -> Self {
         let base_size = base.size();
         let small_size = ((base_size as f64) * 0.86).round() as i32;
+        let badge_size = ((base_size as f64) * 0.78).round() as i32;
 
         let mut bold = base.clone();
         bold.set_weight(pango::Weight::Semibold);
@@ -1782,10 +1895,15 @@ impl Fonts {
         let mut small = base.clone();
         small.set_size(small_size);
 
+        let mut badge_bold = base.clone();
+        badge_bold.set_size(badge_size);
+        badge_bold.set_weight(pango::Weight::Semibold);
+
         Self {
             regular: base,
             bold,
             small,
+            badge_bold,
         }
     }
 }
@@ -1797,6 +1915,46 @@ fn rect_to_gdk(rect: Rect) -> gdk::Rectangle {
         rect.width.round().max(1.0) as i32,
         rect.height.round().max(1.0) as i32,
     )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn draw_rounded_pill(
+    snapshot: &gtk::Snapshot,
+    x: f64,
+    y: f64,
+    w: f64,
+    h: f64,
+    radius: f64,
+    color: Rgb,
+    fill_alpha: f64,
+    border_alpha: f64,
+) {
+    let cr = snapshot.append_cairo(&graphene::Rect::new(
+        (x - 1.0) as f32,
+        (y - 1.0) as f32,
+        (w + 2.0) as f32,
+        (h + 2.0) as f32,
+    ));
+    let r = radius.min(w / 2.0).min(h / 2.0);
+    let (cr_r, cr_g, cr_b) = color.to_cairo();
+
+    let trace = |cr: &gtk::cairo::Context| {
+        cr.new_sub_path();
+        cr.arc(x + w - r, y + r, r, -FRAC_PI_2, 0.0);
+        cr.arc(x + w - r, y + h - r, r, 0.0, FRAC_PI_2);
+        cr.arc(x + r, y + h - r, r, FRAC_PI_2, std::f64::consts::PI);
+        cr.arc(x + r, y + r, r, std::f64::consts::PI, 3.0 * FRAC_PI_2);
+        cr.close_path();
+    };
+
+    trace(&cr);
+    cr.set_source_rgba(cr_r, cr_g, cr_b, fill_alpha);
+    let _ = cr.fill();
+
+    trace(&cr);
+    cr.set_source_rgba(cr_r, cr_g, cr_b, border_alpha);
+    cr.set_line_width(1.0);
+    let _ = cr.stroke();
 }
 
 fn draw_diagonal_hatching(snapshot: &gtk::Snapshot, x: f64, y: f64, w: f64, h: f64, bg: Rgb) {

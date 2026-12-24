@@ -7,6 +7,9 @@ use collomatique_state_colloscopes::group_lists::{GroupList, GroupListParameters
 use collomatique_state_colloscopes::{GroupListId, PeriodId, StudentId};
 
 use crate::editor::colloscope::Rgb;
+use crate::editor::colloscope_students::students_model::{
+    StudentPresenceBadge, compute_student_presence_badge,
+};
 
 /// Result of editing student placements in a group list.
 #[derive(Debug, Clone)]
@@ -408,6 +411,7 @@ pub(crate) struct OverviewRow {
     pub firstname: String,
     pub full_name: String,
     pub all_periods_excluded: bool,
+    pub presence_badge: Option<StudentPresenceBadge>,
     pub row_tooltip: String,
     pub row_bg: Rgb,
     pub cells: Vec<OverviewCell>,
@@ -584,6 +588,8 @@ impl OverviewModel {
                 .collect();
             let all_periods_excluded =
                 period_count > 0 && excluded_period_indices.len() == period_count;
+            let presence_badge =
+                compute_student_presence_badge(&ordered_periods, &student.excluded_periods);
             let row_tooltip = crate::editor::colloscope_students::format_student_row_tooltip(
                 &full_name,
                 email.as_deref(),
@@ -637,6 +643,7 @@ impl OverviewModel {
                 firstname,
                 full_name,
                 all_periods_excluded,
+                presence_badge,
                 row_tooltip,
                 row_bg,
                 cells,
@@ -1374,6 +1381,7 @@ mod tests {
 
         // Alpha: present on all periods
         assert!(!model.rows[0].all_periods_excluded);
+        assert_eq!(model.rows[0].presence_badge, None);
         assert_eq!(
             model.rows[0].row_tooltip,
             "Alice Alpha\nCliquer pour gérer l'élève"
@@ -1382,12 +1390,20 @@ mod tests {
         // Beta: absent on P1, with contact info
         assert!(!model.rows[1].all_periods_excluded);
         assert_eq!(
+            model.rows[1].presence_badge,
+            Some(StudentPresenceBadge::Partial("P2".into()))
+        );
+        assert_eq!(
             model.rows[1].row_tooltip,
             "Bob Beta\nE-mail : bob@example.org\nTéléphone : 0601020304\nAbsent sur : P1\nCliquer pour gérer l'élève"
         );
 
         // Gamma: absent on all periods
         assert!(model.rows[2].all_periods_excluded);
+        assert_eq!(
+            model.rows[2].presence_badge,
+            Some(StudentPresenceBadge::None)
+        );
         assert_eq!(
             model.rows[2].row_tooltip,
             "Claire Gamma\nAbsent sur toutes les périodes\nCliquer pour gérer l'élève"

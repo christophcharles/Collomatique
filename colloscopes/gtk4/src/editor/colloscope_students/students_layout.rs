@@ -629,6 +629,7 @@ mod tests {
                     tel: None,
                     excluded_period_count: 0,
                     all_periods_excluded: false,
+                    presence_badge: None,
                     row_tooltip: format!("Prenom{r} Nom{r}"),
                     cells: subjects
                         .iter()

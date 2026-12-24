@@ -581,6 +581,7 @@ mod tests {
                     firstname: format!("Prenom{r}"),
                     full_name: format!("Prenom{r} Nom{r}"),
                     all_periods_excluded: false,
+                    presence_badge: None,
                     row_tooltip: format!("Prenom{r} Nom{r}"),
                     row_bg: palette.background,
                     cells: columns
