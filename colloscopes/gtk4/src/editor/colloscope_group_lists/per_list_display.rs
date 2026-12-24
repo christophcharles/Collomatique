@@ -2,10 +2,11 @@ use std::cell::Cell;
 
 use gtk::pango;
 use gtk::prelude::{
-    BoxExt, ButtonExt, Cast, CastNone, EventControllerExt, GestureSingleExt, GtkWindowExt,
-    ObjectExt, OrientableExt, WidgetExt,
+    AdjustmentExt, BoxExt, ButtonExt, Cast, CastNone, EventControllerExt, GestureSingleExt,
+    GtkWindowExt, ObjectExt, OrientableExt, WidgetExt,
 };
 use non_empty_string::NonEmptyString;
+use relm4::prelude::FactoryVecDeque;
 use relm4::{Component, ComponentController, ComponentParts, ComponentSender, Controller};
 use relm4::{adw, gtk};
 
@@ -15,6 +16,8 @@ use collomatique_state_colloscopes::colloscopes::Colloscope;
 use collomatique_state_colloscopes::display_config::DisplayConfig;
 use collomatique_state_colloscopes::group_lists::GroupList;
 use collomatique_state_colloscopes::{GroupListId, StudentId};
+
+use super::group_list_header_popover::{AssociatedSubjectRow, AssociatedSubjectRowInput};
 
 use super::group_members_popover::{
     self, GroupPopoverInput, GroupPopoverOpenData, GroupPopoverOutput, GroupPopoverSyncData,
@@ -52,6 +55,7 @@ pub enum DisplayInput {
     StudentClicked(StudentId, gtk::gdk::Rectangle),
     GroupClicked(u32, gtk::gdk::Rectangle),
     StudentDropped(StudentId, DropTarget),
+    OpenAssociationsClicked,
     EditClicked,
     DuplicateClicked,
     ClearClicked,
@@ -73,6 +77,7 @@ pub enum DisplayOutput {
     DuplicateGroupList(GroupListId),
     DeleteGroupList(GroupListId),
     UpdateGroupListsOp(GroupListsUpdateOp),
+    OpenAssociations,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -89,6 +94,9 @@ pub struct Display {
     empty_reason: Option<EmptyReason>,
     model_data: PerListModel,
     summary: Option<GroupListSummary>,
+    associated_subject_rows: FactoryVecDeque<AssociatedSubjectRow>,
+    reset_associations_scroll: bool,
+    queue_overlay_allocate: bool,
     canvas: PerGroupListCanvas,
     student_popover: Controller<student_group_popover::Popover>,
     group_popover: Controller<group_members_popover::Popover>,
@@ -123,105 +131,183 @@ impl Component for Display {
                     set_vexpand: true,
                 },
 
-                #[name(footer_card)]
+                #[name(footer_container)]
                 add_overlay = &gtk::Box {
-                    add_css_class: "card",
                     set_orientation: gtk::Orientation::Vertical,
+                    set_spacing: 12,
 
+                    // Top block: associated subjects card (when at least one subject is associated)
                     gtk::Box {
+                        add_css_class: "card",
                         set_orientation: gtk::Orientation::Vertical,
-                        set_spacing: 8,
-                        set_margin_top: 10,
-                        set_margin_bottom: 10,
-                        set_margin_start: 8,
-                        set_margin_end: 8,
+                        #[watch]
+                        set_visible: !model.associated_subject_rows.is_empty(),
 
                         gtk::Box {
                             set_orientation: gtk::Orientation::Vertical,
-                            set_spacing: 2,
+                            set_spacing: 6,
+                            set_margin_top: 10,
+                            set_margin_bottom: 10,
+                            set_margin_start: 8,
+                            set_margin_end: 8,
 
-                            gtk::Label {
-                                add_css_class: "caption",
-                                add_css_class: "dimmed",
-                                set_use_markup: false,
-                                set_halign: gtk::Align::Start,
-                                set_xalign: 0.0,
-                                set_wrap: true,
-                                set_wrap_mode: pango::WrapMode::WordChar,
-                                #[watch]
-                                set_label: model.summary.as_ref().map(|s| s.compact_info.as_str()).unwrap_or(""),
+                            gtk::Box {
+                                set_orientation: gtk::Orientation::Horizontal,
+                                set_spacing: 6,
+
+                                gtk::Label {
+                                    add_css_class: "caption-heading",
+                                    set_use_markup: false,
+                                    set_hexpand: true,
+                                    set_halign: gtk::Align::Start,
+                                    set_valign: gtk::Align::Center,
+                                    set_xalign: 0.0,
+                                    set_ellipsize: pango::EllipsizeMode::End,
+                                    set_label: "Matières associées",
+                                },
+
+                                gtk::Button {
+                                    set_icon_name: "document-edit-symbolic",
+                                    add_css_class: "flat",
+                                    add_css_class: "circular",
+                                    set_valign: gtk::Align::Center,
+                                    set_tooltip_text: Some(
+                                        "Modifier les associations de matières",
+                                    ),
+                                    connect_clicked => DisplayInput::OpenAssociationsClicked,
+                                },
                             },
 
-                            gtk::Label {
-                                add_css_class: "caption",
-                                add_css_class: "dimmed",
-                                set_use_markup: false,
-                                set_halign: gtk::Align::Start,
-                                set_xalign: 0.0,
-                                set_wrap: true,
-                                set_wrap_mode: pango::WrapMode::WordChar,
+                            #[name(associations_scrolled)]
+                            gtk::ScrolledWindow {
+                                set_hexpand: true,
+                                set_propagate_natural_height: true,
+                                set_max_content_height: 120,
+                                set_hscrollbar_policy: gtk::PolicyType::Never,
                                 #[watch]
-                                set_visible: model.summary.as_ref().and_then(|s| s.subjects_line.as_ref()).is_some(),
-                                #[watch]
-                                set_label: model.summary.as_ref().and_then(|s| s.subjects_line.as_deref()).unwrap_or(""),
+                                set_vscrollbar_policy: if model.associated_subject_rows.len() > 4 {
+                                    gtk::PolicyType::Automatic
+                                } else {
+                                    gtk::PolicyType::Never
+                                },
+
+                                #[local_ref]
+                                associated_subjects_widget -> gtk::Box {
+                                    set_orientation: gtk::Orientation::Vertical,
+                                    set_spacing: 2,
+                                },
                             },
                         },
+                    },
+
+                    // Top block alternative: full-width button when no subject is associated yet
+                    gtk::Button {
+                        add_css_class: "suggested-action",
+                        set_hexpand: true,
+                        set_tooltip_text: Some(
+                            "Ouvrir l'onglet Associations pour associer des matières",
+                        ),
+                        #[watch]
+                        set_visible: model.associated_subject_rows.is_empty(),
+                        connect_clicked => DisplayInput::OpenAssociationsClicked,
+
+                        adw::ButtonContent {
+                            set_icon_name: "view-grid-symbolic",
+                            set_label: "Associer des matières",
+                        },
+                    },
+
+                    // Bottom block: parameters & actions card
+                    gtk::Box {
+                        add_css_class: "card",
+                        set_orientation: gtk::Orientation::Vertical,
 
                         gtk::Box {
-                            set_orientation: gtk::Orientation::Horizontal,
-                            set_spacing: 6,
-                            set_hexpand: true,
+                            set_orientation: gtk::Orientation::Vertical,
+                            set_spacing: 8,
+                            set_margin_top: 10,
+                            set_margin_bottom: 10,
+                            set_margin_start: 8,
+                            set_margin_end: 8,
+
+                            gtk::Label {
+                                add_css_class: "caption",
+                                add_css_class: "dimmed",
+                                set_use_markup: false,
+                                set_halign: gtk::Align::Start,
+                                set_xalign: 0.0,
+                                set_wrap: true,
+                                set_wrap_mode: pango::WrapMode::WordChar,
+                                #[watch]
+                                set_label: model
+                                    .summary
+                                    .as_ref()
+                                    .map(|s| s.compact_info.as_str())
+                                    .unwrap_or(""),
+                            },
 
                             gtk::Box {
                                 set_orientation: gtk::Orientation::Horizontal,
                                 set_spacing: 6,
                                 set_hexpand: true,
-                                set_halign: gtk::Align::Start,
 
-                                gtk::Button {
-                                    set_icon_name: "document-edit-symbolic",
-                                    add_css_class: "circular",
-                                    set_valign: gtk::Align::Center,
-                                    set_tooltip_text: Some("Modifier les paramètres de cette liste"),
-                                    connect_clicked => DisplayInput::EditClicked,
+                                gtk::Box {
+                                    set_orientation: gtk::Orientation::Horizontal,
+                                    set_spacing: 6,
+                                    set_hexpand: true,
+                                    set_halign: gtk::Align::Start,
+
+                                    gtk::Button {
+                                        set_icon_name: "document-edit-symbolic",
+                                        add_css_class: "circular",
+                                        set_valign: gtk::Align::Center,
+                                        set_tooltip_text: Some(
+                                            "Modifier les paramètres de cette liste",
+                                        ),
+                                        connect_clicked => DisplayInput::EditClicked,
+                                    },
+
+                                    gtk::Button {
+                                        set_icon_name: "edit-copy-symbolic",
+                                        add_css_class: "circular",
+                                        set_valign: gtk::Align::Center,
+                                        set_tooltip_text: Some(
+                                            "Dupliquer cette liste de groupes",
+                                        ),
+                                        connect_clicked => DisplayInput::DuplicateClicked,
+                                    },
                                 },
 
-                                gtk::Button {
-                                    set_icon_name: "edit-copy-symbolic",
-                                    add_css_class: "circular",
-                                    set_valign: gtk::Align::Center,
-                                    set_tooltip_text: Some("Dupliquer cette liste de groupes"),
-                                    connect_clicked => DisplayInput::DuplicateClicked,
-                                },
-                            },
+                                gtk::Box {
+                                    set_orientation: gtk::Orientation::Horizontal,
+                                    set_spacing: 6,
+                                    set_halign: gtk::Align::End,
 
-                            gtk::Box {
-                                set_orientation: gtk::Orientation::Horizontal,
-                                set_spacing: 6,
-                                set_halign: gtk::Align::End,
+                                    gtk::Button {
+                                        set_icon_name: "edit-delete-symbolic",
+                                        add_css_class: "circular",
+                                        set_valign: gtk::Align::Center,
+                                        #[watch]
+                                        set_sensitive: model.has_assignments(),
+                                        #[watch]
+                                        set_tooltip_text: Some(if model.has_assignments() {
+                                            "Effacer toutes les affectations de cette liste"
+                                        } else {
+                                            "Aucune affectation à effacer"
+                                        }),
+                                        connect_clicked => DisplayInput::ClearClicked,
+                                    },
 
-                                gtk::Button {
-                                    set_icon_name: "edit-delete-symbolic",
-                                    add_css_class: "circular",
-                                    set_valign: gtk::Align::Center,
-                                    #[watch]
-                                    set_sensitive: model.has_assignments(),
-                                    #[watch]
-                                    set_tooltip_text: Some(if model.has_assignments() {
-                                        "Effacer toutes les affectations de cette liste"
-                                    } else {
-                                        "Aucune affectation à effacer"
-                                    }),
-                                    connect_clicked => DisplayInput::ClearClicked,
-                                },
-
-                                gtk::Button {
-                                    set_icon_name: "user-trash-symbolic",
-                                    add_css_class: "circular",
-                                    add_css_class: "destructive-action",
-                                    set_valign: gtk::Align::Center,
-                                    set_tooltip_text: Some("Supprimer cette liste de groupes"),
-                                    connect_clicked => DisplayInput::DeleteClicked,
+                                    gtk::Button {
+                                        set_icon_name: "user-trash-symbolic",
+                                        add_css_class: "circular",
+                                        add_css_class: "destructive-action",
+                                        set_valign: gtk::Align::Center,
+                                        set_tooltip_text: Some(
+                                            "Supprimer cette liste de groupes",
+                                        ),
+                                        connect_clicked => DisplayInput::DeleteClicked,
+                                    },
                                 },
                             },
                         },
@@ -361,6 +447,10 @@ impl Component for Display {
                 GroupPopoverOutput::Closed => DisplayInput::PopoverClosed(PopoverKind::Group),
             });
 
+        let associated_subject_rows = FactoryVecDeque::builder()
+            .launch(gtk::Box::default())
+            .detach();
+
         let model = Display {
             params: Parameters::default(),
             colloscope: Colloscope::default(),
@@ -369,6 +459,9 @@ impl Component for Display {
             empty_reason: Some(EmptyReason::NoListSelected),
             model_data: PerListModel::default(),
             summary: None,
+            associated_subject_rows,
+            reset_associations_scroll: false,
+            queue_overlay_allocate: false,
             canvas,
             student_popover,
             group_popover,
@@ -377,14 +470,15 @@ impl Component for Display {
         };
 
         let canvas_widget = &model.canvas;
+        let associated_subjects_widget = model.associated_subject_rows.widget();
         let widgets = view_output!();
 
         widgets
             .canvas_overlay
-            .set_measure_overlay(&widgets.footer_card, false);
+            .set_measure_overlay(&widgets.footer_container, false);
         widgets
             .canvas_overlay
-            .set_clip_overlay(&widgets.footer_card, true);
+            .set_clip_overlay(&widgets.footer_container, true);
         {
             let canvas = model.canvas.clone();
             widgets
@@ -396,11 +490,12 @@ impl Component for Display {
                         return None;
                     }
                     let (min_w, _, _, _) = child.measure(gtk::Orientation::Horizontal, -1);
+                    canvas.set_footer_min_width(min_w as f64);
                     let target_w = canvas.vessel_width().round() as i32;
-                    let alloc_w = target_w.max(min_w).min(ow).max(1);
+                    let alloc_w = target_w.min(ow).max(min_w).max(1);
                     let (min_h, nat_h, _, _) = child.measure(gtk::Orientation::Vertical, alloc_w);
-                    let alloc_h = nat_h.max(min_h).min(oh).max(1);
-                    canvas.set_footer_size(min_w as f64, alloc_h as f64);
+                    let alloc_h = nat_h.min(oh).max(min_h).max(1);
+                    canvas.set_footer_height(alloc_h as f64);
                     Some(gtk::gdk::Rectangle::new(
                         (ow - alloc_w).max(0),
                         (oh - alloc_h).max(0),
@@ -491,9 +586,13 @@ impl Component for Display {
     }
 
     fn update(&mut self, message: Self::Input, sender: ComponentSender<Self>, _root: &Self::Root) {
+        self.reset_associations_scroll = false;
+        self.queue_overlay_allocate = false;
+
         match message {
             DisplayInput::Update(params, colloscope, display_config, group_list_id) => {
                 let list_changed = self.group_list_id != group_list_id;
+                let prev_summary = self.summary.clone();
                 self.params = params;
                 self.colloscope = colloscope;
                 self.display_config = display_config;
@@ -502,6 +601,7 @@ impl Component for Display {
                 if list_changed {
                     self.dismissed_target_on_press = None;
                     self.close_open_popover();
+                    self.reset_associations_scroll = true;
                 }
 
                 if let Some(gl_id) = self.group_list_id
@@ -523,6 +623,20 @@ impl Component for Display {
                     self.model_data = PerListModel::default();
                     self.summary = None;
                     self.empty_reason = Some(EmptyReason::NoListSelected);
+                }
+
+                let subjects = self
+                    .summary
+                    .as_ref()
+                    .map(|s| s.associated_subjects.as_slice())
+                    .unwrap_or(&[]);
+                crate::tools::factories::update_vec_deque(
+                    &mut self.associated_subject_rows,
+                    subjects.iter().cloned(),
+                    AssociatedSubjectRowInput::UpdateData,
+                );
+                if list_changed || prev_summary != self.summary {
+                    self.queue_overlay_allocate = true;
                 }
 
                 self.canvas.set_model(self.model_data.clone());
@@ -557,6 +671,11 @@ impl Component for Display {
                     DropTarget::Unassigned => None,
                 };
                 self.apply_student_assignment(group_list_id, student_id, chosen, &sender);
+            }
+            DisplayInput::OpenAssociationsClicked => {
+                self.dismissed_target_on_press = None;
+                self.close_open_popover();
+                sender.output(DisplayOutput::OpenAssociations).unwrap();
             }
             DisplayInput::EditClicked => {
                 self.dismissed_target_on_press = None;
@@ -658,6 +777,15 @@ impl Component for Display {
                     self.canvas.set_open_target(None);
                 }
             }
+        }
+    }
+
+    fn post_view(&self, widgets: &mut Self::Widgets, _sender: ComponentSender<Self>) {
+        if self.reset_associations_scroll {
+            widgets.associations_scrolled.vadjustment().set_value(0.0);
+        }
+        if self.queue_overlay_allocate {
+            widgets.canvas_overlay.queue_allocate();
         }
     }
 }

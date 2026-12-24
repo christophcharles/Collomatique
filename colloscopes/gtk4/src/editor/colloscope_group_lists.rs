@@ -444,6 +444,12 @@ impl SimpleComponent for ColloscopeGroupLists {
                     overview_display::DisplayOutput::AddGroupList => {
                         ColloscopeGroupListsInput::AddGroupList
                     }
+                    overview_display::DisplayOutput::OpenAssociations => {
+                        ColloscopeGroupListsInput::SelectTab(ActiveTab::Associations)
+                    }
+                    overview_display::DisplayOutput::OpenGroupList(id) => {
+                        ColloscopeGroupListsInput::SelectTab(ActiveTab::GroupList(id))
+                    }
                 });
 
         let associations_display = associations_display::Display::builder().launch(()).forward(
@@ -479,6 +485,9 @@ impl SimpleComponent for ColloscopeGroupLists {
                     }
                     per_list_display::DisplayOutput::UpdateGroupListsOp(op) => {
                         ColloscopeGroupListsInput::UpdateGroupListsOp(op)
+                    }
+                    per_list_display::DisplayOutput::OpenAssociations => {
+                        ColloscopeGroupListsInput::SelectTab(ActiveTab::Associations)
                     }
                 });
 
@@ -666,6 +675,11 @@ impl SimpleComponent for ColloscopeGroupLists {
             }
             ColloscopeGroupListsInput::SelectTab(new_tab) => {
                 self.pending_new_list_prev_ids = None;
+                if let ActiveTab::GroupList(id) = new_tab
+                    && !self.is_valid_group_list(id)
+                {
+                    return;
+                }
                 if self.active_tab == new_tab {
                     return;
                 }

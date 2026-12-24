@@ -2,13 +2,16 @@ use std::cell::Cell;
 use std::rc::Rc;
 
 use gtk::pango;
-use gtk::prelude::{BoxExt, ButtonExt, ObjectExt, OrientableExt, PopoverExt, WidgetExt};
-use relm4::gtk;
-use relm4::{Component, ComponentParts, ComponentSender};
+use gtk::prelude::{
+    AdjustmentExt, BoxExt, ButtonExt, ObjectExt, OrientableExt, PopoverExt, WidgetExt,
+};
+use relm4::prelude::{DynamicIndex, FactoryComponent, FactoryVecDeque};
+use relm4::{Component, ComponentParts, ComponentSender, FactorySender};
+use relm4::{adw, gtk};
 
 use collomatique_state_colloscopes::GroupListId;
 
-use super::overview_model::GroupListSummary;
+use super::overview_model::{AssociatedSubjectInfo, GroupListSummary};
 
 #[derive(Debug, Clone)]
 pub struct HeaderPopoverOpenData {
@@ -28,6 +31,8 @@ pub enum HeaderPopoverInput {
     Sync(HeaderPopoverSyncData),
     Close,
     Closed,
+    OpenAssociationsClicked,
+    OpenTabClicked,
     EditClicked,
     DuplicateClicked,
     ClearClicked,
@@ -36,6 +41,8 @@ pub enum HeaderPopoverInput {
 
 #[derive(Debug)]
 pub enum HeaderPopoverOutput {
+    OpenAssociations,
+    OpenTab(GroupListId),
     Edit(GroupListId),
     Duplicate(GroupListId),
     Clear(GroupListId),
@@ -46,9 +53,37 @@ pub enum HeaderPopoverOutput {
 pub struct Popover {
     open_list: Option<GroupListId>,
     summary: GroupListSummary,
+    associated_subject_rows: FactoryVecDeque<AssociatedSubjectRow>,
     pending_popup: Option<gtk::gdk::Rectangle>,
     pending_popdown: bool,
+    reset_scroll: bool,
     suppress_closed: Rc<Cell<bool>>,
+}
+
+impl Popover {
+    fn sync_associated_subject_rows(&mut self) {
+        crate::tools::factories::update_vec_deque(
+            &mut self.associated_subject_rows,
+            self.summary.associated_subjects.iter().cloned(),
+            AssociatedSubjectRowInput::UpdateData,
+        );
+    }
+
+    fn trigger_action(
+        &mut self,
+        root: &gtk::Popover,
+        sender: &ComponentSender<Self>,
+        build_output: impl FnOnce(GroupListId) -> HeaderPopoverOutput,
+    ) {
+        let Some(group_list_id) = self.open_list.take() else {
+            return;
+        };
+        self.suppress_closed.set(true);
+        root.popdown();
+        self.suppress_closed.set(false);
+        sender.output(HeaderPopoverOutput::Closed).unwrap();
+        sender.output(build_output(group_list_id)).unwrap();
+    }
 }
 
 #[relm4::component(pub)]
@@ -142,35 +177,124 @@ impl Component for Popover {
                 },
 
                 // Compact summary
-                gtk::Box {
-                    set_orientation: gtk::Orientation::Vertical,
-                    set_spacing: 2,
+                gtk::Label {
+                    add_css_class: "caption",
+                    set_use_markup: false,
+                    set_halign: gtk::Align::Start,
+                    set_xalign: 0.0,
                     set_margin_start: 4,
                     set_margin_end: 4,
+                    set_wrap: true,
+                    set_wrap_mode: pango::WrapMode::WordChar,
+                    #[watch]
+                    set_label: &model.summary.compact_info,
+                },
 
-                    gtk::Label {
-                        add_css_class: "caption",
-                        set_use_markup: false,
-                        set_halign: gtk::Align::Start,
-                        set_xalign: 0.0,
-                        set_wrap: true,
-                        set_wrap_mode: pango::WrapMode::WordChar,
-                        #[watch]
-                        set_label: &model.summary.compact_info,
+                // Associated subjects card (when at least one subject is associated)
+                gtk::Box {
+                    add_css_class: "card",
+                    set_orientation: gtk::Orientation::Vertical,
+                    #[watch]
+                    set_visible: !model.summary.associated_subjects.is_empty(),
+
+                    gtk::Box {
+                        set_orientation: gtk::Orientation::Vertical,
+                        set_spacing: 4,
+                        set_hexpand: true,
+                        set_margin_top: 8,
+                        set_margin_bottom: 8,
+                        set_margin_start: 10,
+                        set_margin_end: 8,
+
+                        gtk::Box {
+                            set_orientation: gtk::Orientation::Horizontal,
+                            set_spacing: 6,
+
+                            gtk::Label {
+                                add_css_class: "caption-heading",
+                                set_use_markup: false,
+                                set_hexpand: true,
+                                set_halign: gtk::Align::Start,
+                                set_valign: gtk::Align::Center,
+                                set_xalign: 0.0,
+                                set_ellipsize: pango::EllipsizeMode::End,
+                                set_label: "Matières associées",
+                            },
+
+                            gtk::Button {
+                                set_icon_name: "document-edit-symbolic",
+                                add_css_class: "flat",
+                                add_css_class: "circular",
+                                set_valign: gtk::Align::Center,
+                                set_tooltip_text: Some("Modifier les associations de matières"),
+                                connect_clicked => HeaderPopoverInput::OpenAssociationsClicked,
+                            },
+                        },
+
+                        #[name(associations_scrolled)]
+                        gtk::ScrolledWindow {
+                            set_hexpand: true,
+                            set_propagate_natural_height: true,
+                            set_max_content_height: 120,
+                            set_hscrollbar_policy: gtk::PolicyType::Never,
+                            #[watch]
+                            set_vscrollbar_policy: if model.associated_subject_rows.len() > 4 {
+                                gtk::PolicyType::Automatic
+                            } else {
+                                gtk::PolicyType::Never
+                            },
+
+                            #[local_ref]
+                            associated_subjects_widget -> gtk::Box {
+                                set_orientation: gtk::Orientation::Vertical,
+                                set_spacing: 2,
+                            },
+                        },
                     },
+                },
 
-                    gtk::Label {
-                        add_css_class: "dimmed",
-                        add_css_class: "caption",
-                        set_use_markup: false,
-                        set_halign: gtk::Align::Start,
-                        set_xalign: 0.0,
-                        set_wrap: true,
-                        set_wrap_mode: pango::WrapMode::WordChar,
-                        #[watch]
-                        set_visible: model.summary.subjects_line.is_some(),
-                        #[watch]
-                        set_label: model.summary.subjects_line.as_deref().unwrap_or(""),
+                // Call-to-action button when no subject is associated yet
+                gtk::Button {
+                    add_css_class: "suggested-action",
+                    set_hexpand: true,
+                    set_tooltip_text: Some(
+                        "Ouvrir l'onglet Associations pour associer des matières",
+                    ),
+                    #[watch]
+                    set_visible: model.summary.associated_subjects.is_empty(),
+                    connect_clicked => HeaderPopoverInput::OpenAssociationsClicked,
+
+                    adw::ButtonContent {
+                        set_icon_name: "view-grid-symbolic",
+                        set_label: "Associer des matières",
+                    },
+                },
+
+                gtk::Separator {
+                    set_orientation: gtk::Orientation::Horizontal,
+                },
+
+                // Open dedicated list tab
+                gtk::Button {
+                    add_css_class: "flat",
+                    set_hexpand: true,
+                    set_tooltip_text: Some("Afficher l'onglet dédié à cette liste"),
+                    connect_clicked => HeaderPopoverInput::OpenTabClicked,
+
+                    gtk::Box {
+                        set_orientation: gtk::Orientation::Horizontal,
+                        set_spacing: 8,
+
+                        gtk::Image {
+                            set_icon_name: Some("go-next-symbolic"),
+                        },
+
+                        gtk::Label {
+                            set_use_markup: false,
+                            set_halign: gtk::Align::Start,
+                            set_xalign: 0.0,
+                            set_label: "Ouvrir l'onglet de la liste",
+                        },
                     },
                 },
 
@@ -273,20 +397,21 @@ impl Component for Popover {
         }
         root.add_controller(key_ctrl);
 
+        let associated_subject_rows = FactoryVecDeque::builder()
+            .launch(gtk::Box::default())
+            .detach();
+
         let model = Popover {
             open_list: None,
-            summary: GroupListSummary {
-                name: String::new(),
-                status: String::new(),
-                compact_info: String::new(),
-                subjects_line: None,
-                has_assignments: false,
-            },
+            summary: GroupListSummary::default(),
+            associated_subject_rows,
             pending_popup: None,
             pending_popdown: false,
+            reset_scroll: false,
             suppress_closed,
         };
 
+        let associated_subjects_widget = model.associated_subject_rows.widget();
         let widgets = view_output!();
 
         ComponentParts { model, widgets }
@@ -295,11 +420,14 @@ impl Component for Popover {
     fn update(&mut self, msg: Self::Input, sender: ComponentSender<Self>, root: &Self::Root) {
         self.pending_popup = None;
         self.pending_popdown = false;
+        self.reset_scroll = false;
 
         match msg {
             HeaderPopoverInput::Open(data) => {
                 self.open_list = Some(data.group_list_id);
                 self.summary = data.summary;
+                self.sync_associated_subject_rows();
+                self.reset_scroll = true;
                 self.pending_popup = Some(data.pointing_to);
             }
             HeaderPopoverInput::Sync(data) => {
@@ -307,6 +435,7 @@ impl Component for Popover {
                     return;
                 }
                 self.summary = data.summary;
+                self.sync_associated_subject_rows();
             }
             HeaderPopoverInput::Close => {
                 if self.open_list.take().is_some() {
@@ -318,58 +447,34 @@ impl Component for Popover {
                     sender.output(HeaderPopoverOutput::Closed).unwrap();
                 }
             }
+            HeaderPopoverInput::OpenAssociationsClicked => {
+                self.trigger_action(root, &sender, |_| HeaderPopoverOutput::OpenAssociations);
+            }
+            HeaderPopoverInput::OpenTabClicked => {
+                self.trigger_action(root, &sender, HeaderPopoverOutput::OpenTab);
+            }
             HeaderPopoverInput::EditClicked => {
-                let Some(group_list_id) = self.open_list.take() else {
-                    return;
-                };
-                self.suppress_closed.set(true);
-                root.popdown();
-                self.suppress_closed.set(false);
-                sender.output(HeaderPopoverOutput::Closed).unwrap();
-                sender
-                    .output(HeaderPopoverOutput::Edit(group_list_id))
-                    .unwrap();
+                self.trigger_action(root, &sender, HeaderPopoverOutput::Edit);
             }
             HeaderPopoverInput::DuplicateClicked => {
-                let Some(group_list_id) = self.open_list.take() else {
-                    return;
-                };
-                self.suppress_closed.set(true);
-                root.popdown();
-                self.suppress_closed.set(false);
-                sender.output(HeaderPopoverOutput::Closed).unwrap();
-                sender
-                    .output(HeaderPopoverOutput::Duplicate(group_list_id))
-                    .unwrap();
+                self.trigger_action(root, &sender, HeaderPopoverOutput::Duplicate);
             }
             HeaderPopoverInput::ClearClicked => {
-                let Some(group_list_id) = self.open_list.take() else {
+                if !self.summary.has_assignments {
                     return;
-                };
-                self.suppress_closed.set(true);
-                root.popdown();
-                self.suppress_closed.set(false);
-                sender.output(HeaderPopoverOutput::Closed).unwrap();
-                sender
-                    .output(HeaderPopoverOutput::Clear(group_list_id))
-                    .unwrap();
+                }
+                self.trigger_action(root, &sender, HeaderPopoverOutput::Clear);
             }
             HeaderPopoverInput::DeleteClicked => {
-                let Some(group_list_id) = self.open_list.take() else {
-                    return;
-                };
-                self.suppress_closed.set(true);
-                root.popdown();
-                self.suppress_closed.set(false);
-                sender.output(HeaderPopoverOutput::Closed).unwrap();
-                sender
-                    .output(HeaderPopoverOutput::Delete(group_list_id))
-                    .unwrap();
+                self.trigger_action(root, &sender, HeaderPopoverOutput::Delete);
             }
         }
     }
 
     fn post_view(&self, widgets: &mut Self::Widgets, _sender: ComponentSender<Self>) {
+        if self.reset_scroll {
+            widgets.associations_scrolled.vadjustment().set_value(0.0);
+        }
         if let Some(rect) = self.pending_popup {
             widgets.root_popover.set_pointing_to(Some(&rect));
             widgets.root_popover.popup();
@@ -377,6 +482,76 @@ impl Component for Popover {
             self.suppress_closed.set(true);
             widgets.root_popover.popdown();
             self.suppress_closed.set(false);
+        }
+    }
+}
+
+#[derive(Debug)]
+pub(super) struct AssociatedSubjectRow {
+    data: AssociatedSubjectInfo,
+}
+
+#[derive(Debug, Clone)]
+pub(super) enum AssociatedSubjectRowInput {
+    UpdateData(AssociatedSubjectInfo),
+}
+
+#[relm4::factory(pub(super))]
+impl FactoryComponent for AssociatedSubjectRow {
+    type Init = AssociatedSubjectInfo;
+    type Input = AssociatedSubjectRowInput;
+    type Output = ();
+    type CommandOutput = ();
+    type ParentWidget = gtk::Box;
+
+    view! {
+        #[root]
+        gtk::Box {
+            set_orientation: gtk::Orientation::Horizontal,
+            set_spacing: 8,
+            set_margin_top: 1,
+            set_margin_bottom: 1,
+            set_margin_end: 4,
+            set_valign: gtk::Align::Center,
+            #[watch]
+            set_tooltip_text: Some(&self.data.tooltip),
+
+            gtk::Label {
+                add_css_class: "caption",
+                set_use_markup: false,
+                set_hexpand: true,
+                set_halign: gtk::Align::Fill,
+                set_xalign: 0.0,
+                set_valign: gtk::Align::Center,
+                set_ellipsize: pango::EllipsizeMode::End,
+                #[watch]
+                set_label: &self.data.subject_name,
+            },
+
+            gtk::Label {
+                add_css_class: "caption",
+                add_css_class: "dimmed",
+                set_use_markup: false,
+                set_halign: gtk::Align::End,
+                set_xalign: 1.0,
+                set_valign: gtk::Align::Center,
+                #[watch]
+                set_visible: self.data.periods_label.is_some(),
+                #[watch]
+                set_label: self.data.periods_label.as_deref().unwrap_or(""),
+            },
+        }
+    }
+
+    fn init_model(data: Self::Init, _index: &DynamicIndex, _sender: FactorySender<Self>) -> Self {
+        Self { data }
+    }
+
+    fn update(&mut self, msg: Self::Input, _sender: FactorySender<Self>) {
+        match msg {
+            AssociatedSubjectRowInput::UpdateData(new_data) => {
+                self.data = new_data;
+            }
         }
     }
 }

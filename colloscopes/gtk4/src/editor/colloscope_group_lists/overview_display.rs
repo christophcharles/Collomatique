@@ -52,6 +52,8 @@ pub enum DisplayInput {
     WindowPressedOutsidePopover,
     DismissPopover,
     PopoverSelectGroup(StudentId, GroupListId, Option<u32>),
+    HeaderPopoverOpenAssociations,
+    HeaderPopoverOpenTab(GroupListId),
     HeaderPopoverEdit(GroupListId),
     HeaderPopoverDuplicate(GroupListId),
     HeaderPopoverClear(GroupListId),
@@ -68,6 +70,8 @@ pub enum DisplayOutput {
     DuplicateGroupList(GroupListId),
     DeleteGroupList(GroupListId),
     AddGroupList,
+    OpenAssociations,
+    OpenGroupList(GroupListId),
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -240,6 +244,10 @@ impl Component for Display {
         let header_popover = group_list_header_popover::Popover::builder()
             .launch(())
             .forward(sender.input_sender(), |msg| match msg {
+                HeaderPopoverOutput::OpenAssociations => {
+                    DisplayInput::HeaderPopoverOpenAssociations
+                }
+                HeaderPopoverOutput::OpenTab(id) => DisplayInput::HeaderPopoverOpenTab(id),
                 HeaderPopoverOutput::Edit(id) => DisplayInput::HeaderPopoverEdit(id),
                 HeaderPopoverOutput::Duplicate(id) => DisplayInput::HeaderPopoverDuplicate(id),
                 HeaderPopoverOutput::Clear(id) => DisplayInput::HeaderPopoverClear(id),
@@ -418,6 +426,14 @@ impl Component for Display {
                 {
                     sender.output(DisplayOutput::UpdateGroupList(edit)).unwrap();
                 }
+            }
+            DisplayInput::HeaderPopoverOpenAssociations => {
+                sender.output(DisplayOutput::OpenAssociations).unwrap();
+            }
+            DisplayInput::HeaderPopoverOpenTab(group_list_id) => {
+                sender
+                    .output(DisplayOutput::OpenGroupList(group_list_id))
+                    .unwrap();
             }
             DisplayInput::HeaderPopoverEdit(group_list_id) => {
                 sender

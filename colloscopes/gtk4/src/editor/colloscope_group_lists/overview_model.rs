@@ -4,7 +4,7 @@ use collomatique_state_colloscopes::colloscope_params::Parameters;
 use collomatique_state_colloscopes::colloscopes::Colloscope;
 use collomatique_state_colloscopes::display_config::DisplayConfig;
 use collomatique_state_colloscopes::group_lists::{GroupList, GroupListParameters};
-use collomatique_state_colloscopes::{GroupListId, StudentId, SubjectId};
+use collomatique_state_colloscopes::{GroupListId, PeriodId, StudentId};
 
 use crate::editor::colloscope::Rgb;
 
@@ -49,14 +49,27 @@ pub(crate) fn build_group_list_edit(
     })
 }
 
+/// One subject associated with a group list, along with its period scope.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct AssociatedSubjectInfo {
+    pub subject_name: String,
+    /// Period indicator shown on the right when the document has > 1 period:
+    /// - `None` when the document has <= 1 period
+    /// - `Some("Toutes".to_string())` when associated on all periods of the document
+    /// - `Some("P1, P2".to_string())` otherwise (1-based period indices in document order)
+    pub periods_label: Option<String>,
+    /// Full tooltip for the row (subject name + period labels/ranges when multiple periods exist).
+    pub tooltip: String,
+}
+
 /// Compact human-readable summary of a group list, shared by the overview header
 /// popover, the per-list footer card, and the bottom tab bar.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub(crate) struct GroupListSummary {
     pub name: String,
     pub status: String,
     pub compact_info: String,
-    pub subjects_line: Option<String>,
+    pub associated_subjects: Vec<AssociatedSubjectInfo>,
     pub has_assignments: bool,
 }
 
@@ -104,29 +117,70 @@ pub(crate) fn build_group_list_summary(
     let group_count = gl_params.group_names.len();
     let compact_info = format_group_list_compact_info(gl_params);
 
-    let associated_subject_ids: BTreeSet<SubjectId> = params
-        .group_lists
-        .subjects_associations
-        .iter()
-        .filter_map(|((_, subj_id), &gl_id)| (gl_id == group_list_id).then_some(subj_id))
-        .collect();
-    let is_associated = !associated_subject_ids.is_empty();
+    let ordered_periods: Vec<PeriodId> = params.periods.period_ids().collect();
+    let total_periods = ordered_periods.len();
 
-    let subject_names: Vec<&str> = params
-        .subjects
-        .ordered_subject_list
-        .iter()
-        .filter_map(|(subj_id, subj)| {
-            associated_subject_ids
-                .contains(&subj_id)
-                .then_some(subj.parameters.name.as_str())
-        })
-        .collect();
-    let subjects_line = match subject_names.len() {
-        0 => None,
-        1 => Some(format!("Matière : {}", subject_names[0])),
-        _ => Some(format!("Matières : {}", subject_names.join(", "))),
-    };
+    let mut associated_subjects = Vec::new();
+    for (subject_id, subject) in params.subjects.ordered_subject_list.iter() {
+        let matched_periods: Vec<(usize, PeriodId)> = ordered_periods
+            .iter()
+            .enumerate()
+            .filter_map(|(idx, &period_id)| {
+                (params
+                    .group_lists
+                    .subjects_associations
+                    .get(&(period_id, subject_id))
+                    == Some(&group_list_id))
+                .then_some((idx, period_id))
+            })
+            .collect();
+        if matched_periods.is_empty() {
+            continue;
+        }
+
+        let subject_name = subject.parameters.name.clone();
+        let periods_label = if total_periods <= 1 {
+            None
+        } else if matched_periods.len() == total_periods {
+            Some("Toutes".to_string())
+        } else {
+            Some(
+                matched_periods
+                    .iter()
+                    .map(|(idx, _)| format!("P{}", idx + 1))
+                    .collect::<Vec<_>>()
+                    .join(", "),
+            )
+        };
+
+        let tooltip = if total_periods <= 1 {
+            subject_name.clone()
+        } else if matched_periods.len() == total_periods {
+            format!("{subject_name}\nToutes les périodes")
+        } else {
+            let details = matched_periods
+                .iter()
+                .map(|&(idx, period_id)| {
+                    let subtitle =
+                        super::associations_model::format_period_subtitle(params, period_id);
+                    if subtitle.is_empty() {
+                        format!("P{}", idx + 1)
+                    } else {
+                        format!("P{} ({subtitle})", idx + 1)
+                    }
+                })
+                .collect::<Vec<_>>()
+                .join(", ");
+            format!("{subject_name}\n{details}")
+        };
+
+        associated_subjects.push(AssociatedSubjectInfo {
+            subject_name,
+            periods_label,
+            tooltip,
+        });
+    }
+    let is_associated = !associated_subjects.is_empty();
 
     let concerned = params.concerned_students_for_group_list(group_list_id);
     let placements = group_list_placements(params, colloscope, group_list_id);
@@ -157,7 +211,7 @@ pub(crate) fn build_group_list_summary(
         name: gl_params.name.clone(),
         status,
         compact_info,
-        subjects_line,
+        associated_subjects,
         has_assignments,
     })
 }
@@ -1031,7 +1085,7 @@ mod tests {
         assert_eq!(s_single.name, "Solo");
         assert_eq!(s_single.status, "Aucune matière associée");
         assert_eq!(s_single.compact_info, "1 groupe · 1 élève / groupe");
-        assert_eq!(s_single.subjects_line, None);
+        assert!(s_single.associated_subjects.is_empty());
         assert!(!s_single.has_assignments);
 
         let s_multi = build_group_list_summary(&inner.params, &inner.colloscope, gl_multi)
@@ -1040,17 +1094,40 @@ mod tests {
         assert_eq!(s_multi.status, "1 sans groupe");
         assert_eq!(s_multi.compact_info, "3 groupes · 2 à 3 élèves / groupe");
         // Canonical ordered_subject_list order (`add_subject` uses `AddAfter(None)`, so
-        // Physique is ordered before Maths), deduplicated across p1/p2.
+        // Physique is ordered before Maths), with p2 added before p1 via `AddFront`
+        // (so p2 is P1 and p1 is P2).
+        assert_eq!(s_multi.associated_subjects.len(), 2);
+        assert_eq!(s_multi.associated_subjects[0].subject_name, "Physique");
         assert_eq!(
-            s_multi.subjects_line.as_deref(),
-            Some("Matières : Physique, Maths")
+            s_multi.associated_subjects[0].periods_label.as_deref(),
+            Some("P2")
+        );
+        assert_eq!(
+            s_multi.associated_subjects[0].tooltip,
+            "Physique\nP2 (Vide)"
+        );
+        assert_eq!(s_multi.associated_subjects[1].subject_name, "Maths");
+        assert_eq!(
+            s_multi.associated_subjects[1].periods_label.as_deref(),
+            Some("Toutes")
+        );
+        assert_eq!(
+            s_multi.associated_subjects[1].tooltip,
+            "Maths\nToutes les périodes"
         );
         assert!(s_multi.has_assignments);
 
         let s_one = build_group_list_summary(&inner.params, &inner.colloscope, gl_one_subj)
             .expect("summary should exist");
         assert_eq!(s_one.compact_info, "2 groupes · 2 élèves / groupe");
-        assert_eq!(s_one.subjects_line.as_deref(), Some("Matière : Physique"));
+        assert_eq!(
+            s_one.associated_subjects,
+            vec![AssociatedSubjectInfo {
+                subject_name: "Physique".into(),
+                periods_label: Some("P1".into()),
+                tooltip: "Physique\nP1 (Vide)".into(),
+            }]
+        );
         assert_eq!(s_one.status, "Aucun élève inscrit");
         assert!(!s_one.has_assignments);
 
@@ -1063,5 +1140,153 @@ mod tests {
                     .ends_with("\nCliquer pour gérer la liste de groupes")
             );
         }
+    }
+
+    #[test]
+    fn associated_subjects_handles_single_period_and_multiple_period_subsets() {
+        use collomatique_state_colloscopes::weeks::WeekDesc;
+        use collomatique_state_colloscopes::{PeriodOp, WeekOp};
+
+        fn add_weeks(data: &mut Data, period_id: PeriodId, count: usize) {
+            let mut last = None;
+            for _ in 0..count {
+                let op = match last {
+                    None => WeekOp::AddFront(period_id, WeekDesc::default()),
+                    Some(prev) => WeekOp::AddAfter(prev, WeekDesc::default()),
+                };
+                match apply(data, Op::Week(op)) {
+                    Some(NewId::WeekId(id)) => last = Some(id),
+                    other => panic!("expected WeekId, got {other:?}"),
+                }
+            }
+        }
+
+        // 1. Single period: periods_label is None and tooltip is just the subject name.
+        let mut single_data = Data::new();
+        let p_only = add_period(&mut single_data);
+        let subj_a = add_subject(&mut single_data, "Maths");
+        let subj_b = add_subject(&mut single_data, "Physique");
+        let gl_single_period = match apply(
+            &mut single_data,
+            Op::GroupList(GroupListOp::Add(GroupList::from_params(
+                GroupListParameters {
+                    name: "Liste unique".into(),
+                    group_names: vec![None],
+                    ..Default::default()
+                },
+            ))),
+        ) {
+            Some(NewId::GroupListId(id)) => id,
+            other => panic!("expected GroupListId, got {other:?}"),
+        };
+        apply(
+            &mut single_data,
+            Op::GroupList(GroupListOp::AssignToSubject(
+                p_only,
+                subj_a,
+                Some(gl_single_period),
+            )),
+        );
+        apply(
+            &mut single_data,
+            Op::GroupList(GroupListOp::AssignToSubject(
+                p_only,
+                subj_b,
+                Some(gl_single_period),
+            )),
+        );
+        let single_inner = single_data.get_inner_data();
+        let summary_single_period = build_group_list_summary(
+            &single_inner.params,
+            &single_inner.colloscope,
+            gl_single_period,
+        )
+        .expect("summary should exist");
+        assert_eq!(
+            summary_single_period.associated_subjects,
+            vec![
+                AssociatedSubjectInfo {
+                    subject_name: "Physique".into(),
+                    periods_label: None,
+                    tooltip: "Physique".into(),
+                },
+                AssociatedSubjectInfo {
+                    subject_name: "Maths".into(),
+                    periods_label: None,
+                    tooltip: "Maths".into(),
+                },
+            ]
+        );
+
+        // 2. Three periods in document order P1, P2, P3 with weeks configured.
+        let mut multi_data = Data::new();
+        let p1 = add_period(&mut multi_data);
+        let p2 = match apply(&mut multi_data, Op::Period(PeriodOp::AddAfter(p1))) {
+            Some(NewId::PeriodId(id)) => id,
+            other => panic!("expected PeriodId, got {other:?}"),
+        };
+        let p3 = match apply(&mut multi_data, Op::Period(PeriodOp::AddAfter(p2))) {
+            Some(NewId::PeriodId(id)) => id,
+            other => panic!("expected PeriodId, got {other:?}"),
+        };
+        add_weeks(&mut multi_data, p1, 2);
+        add_weeks(&mut multi_data, p2, 1);
+        add_weeks(&mut multi_data, p3, 3);
+
+        // Add subjects in document order: Chimie, Info, Maths (each AddAfter(None) prepends).
+        let s_maths = add_subject(&mut multi_data, "Maths");
+        let s_info = add_subject(&mut multi_data, "Info");
+        let s_chimie = add_subject(&mut multi_data, "Chimie");
+
+        let gl = match apply(
+            &mut multi_data,
+            Op::GroupList(GroupListOp::Add(GroupList::from_params(
+                GroupListParameters {
+                    name: "Trinômes".into(),
+                    group_names: vec![None, None],
+                    ..Default::default()
+                },
+            ))),
+        ) {
+            Some(NewId::GroupListId(id)) => id,
+            other => panic!("expected GroupListId, got {other:?}"),
+        };
+
+        // Chimie -> P1 & P3; Info -> not associated; Maths -> all 3 periods.
+        apply(
+            &mut multi_data,
+            Op::GroupList(GroupListOp::AssignToSubject(p1, s_chimie, Some(gl))),
+        );
+        apply(
+            &mut multi_data,
+            Op::GroupList(GroupListOp::AssignToSubject(p3, s_chimie, Some(gl))),
+        );
+        for p in [p1, p2, p3] {
+            apply(
+                &mut multi_data,
+                Op::GroupList(GroupListOp::AssignToSubject(p, s_maths, Some(gl))),
+            );
+        }
+        let _ = s_info;
+
+        let multi_inner = multi_data.get_inner_data();
+        let summary_multi =
+            build_group_list_summary(&multi_inner.params, &multi_inner.colloscope, gl)
+                .expect("summary should exist");
+        assert_eq!(
+            summary_multi.associated_subjects,
+            vec![
+                AssociatedSubjectInfo {
+                    subject_name: "Chimie".into(),
+                    periods_label: Some("P1, P3".into()),
+                    tooltip: "Chimie\nP1 (Semaines 1 à 2), P3 (Semaines 4 à 6)".into(),
+                },
+                AssociatedSubjectInfo {
+                    subject_name: "Maths".into(),
+                    periods_label: Some("Toutes".into()),
+                    tooltip: "Maths\nToutes les périodes".into(),
+                },
+            ]
+        );
     }
 }

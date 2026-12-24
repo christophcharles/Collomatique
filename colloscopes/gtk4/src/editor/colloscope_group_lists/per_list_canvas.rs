@@ -331,14 +331,19 @@ impl PerGroupListCanvas {
         self.imp().layout.borrow().vessel_card.width
     }
 
-    pub fn set_footer_size(&self, min_w: f64, height: f64) {
+    pub fn set_footer_min_width(&self, min_w: f64) {
         let mw = min_w.max(0.0);
+        let imp = self.imp();
+        if (imp.footer_min_w.get() - mw).abs() > 0.5 {
+            imp.footer_min_w.set(mw);
+            self.recompute_layout(false);
+        }
+    }
+
+    pub fn set_footer_height(&self, height: f64) {
         let h = height.max(0.0);
         let imp = self.imp();
-        let w_changed = (imp.footer_min_w.get() - mw).abs() > 0.5;
-        let h_changed = (imp.footer_h.get() - h).abs() > 0.5;
-        if w_changed || h_changed {
-            imp.footer_min_w.set(mw);
+        if (imp.footer_h.get() - h).abs() > 0.5 {
             imp.footer_h.set(h);
             self.recompute_layout(false);
         }
