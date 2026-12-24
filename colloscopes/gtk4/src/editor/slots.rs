@@ -95,7 +95,7 @@ impl Component for Slots {
                         gtk::Label {
                             add_css_class: "title-3",
                             set_halign: gtk::Align::Start,
-                            set_label: "Créneaux de colles",
+                            set_label: "Créneaux de colle",
                         },
 
                         gtk::Label {

@@ -416,7 +416,7 @@ impl PanelNumbers {
             PanelNumbers::Teachers => "Colleurs",
             PanelNumbers::Students => "Élèves",
             PanelNumbers::Assignments => "Inscriptions dans les matières",
-            PanelNumbers::Slots => "Créneaux de colles",
+            PanelNumbers::Slots => "Créneaux de colle",
             PanelNumbers::SlotPairings => "Appariements de créneaux",
             PanelNumbers::Incompats => "Incompatibilités horaires",
             PanelNumbers::GroupLists => "Groupes de colles",
