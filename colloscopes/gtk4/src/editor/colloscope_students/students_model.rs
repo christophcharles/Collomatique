@@ -31,21 +31,10 @@ impl CellState {
             Self::Partial {
                 assigned_period_indices,
                 total_period_count,
-            } => {
-                if assigned_period_indices.len() <= 3 {
-                    let parts: Vec<String> = assigned_period_indices
-                        .iter()
-                        .map(|&idx| format!("P{}", idx + 1))
-                        .collect();
-                    Some(parts.join(", "))
-                } else {
-                    Some(format!(
-                        "{}/{}",
-                        assigned_period_indices.len(),
-                        total_period_count
-                    ))
-                }
-            }
+            } => Some(format_compact_period_indices(
+                assigned_period_indices,
+                *total_period_count,
+            )),
             Self::Unavailable | Self::None | Self::All => None,
         }
     }
@@ -113,6 +102,8 @@ pub(crate) struct SubjectColumn {
     pub has_interrogations: bool,
     pub active_period_count: usize,
     pub all_periods_inactive: bool,
+    pub has_partial_periods: bool,
+    pub periods_label: String,
     pub enrollment_summary: String,
     pub header_tooltip: String,
 }
@@ -168,11 +159,27 @@ impl StudentsGridModel {
             .iter()
             .map(|&(subject_id, subj)| {
                 let has_interrogations = subj.parameters.interrogation_parameters.is_some();
-                let active_period_count = ordered_periods
+                let active_period_indices: Vec<usize> = ordered_periods
                     .iter()
-                    .filter(|pid| !subj.excluded_periods.contains(pid))
-                    .count();
+                    .enumerate()
+                    .filter(|(_, pid)| !subj.excluded_periods.contains(pid))
+                    .map(|(idx, _)| idx)
+                    .collect();
+                let active_period_count = active_period_indices.len();
                 let all_periods_inactive = period_count > 0 && active_period_count == 0;
+                let has_partial_periods =
+                    active_period_count > 0 && active_period_count < period_count;
+                let periods_label = if period_count == 0 {
+                    "Aucune période".to_string()
+                } else if active_period_count == 0 {
+                    "Inactive".to_string()
+                } else {
+                    active_period_indices
+                        .iter()
+                        .map(|&idx| format!("P{}", idx + 1))
+                        .collect::<Vec<_>>()
+                        .join(", ")
+                };
                 let enrollment_summary = format_subject_enrollment_summary(params, subject_id);
 
                 let mut tooltip_lines = vec![subj.parameters.name.clone()];
@@ -188,6 +195,8 @@ impl StudentsGridModel {
                     has_interrogations,
                     active_period_count,
                     all_periods_inactive,
+                    has_partial_periods,
+                    periods_label,
                     enrollment_summary,
                     header_tooltip: tooltip_lines.join("\n"),
                 }
@@ -317,6 +326,18 @@ impl StudentsGridModel {
         } else {
             format!("{count_str} · {partial_absences} absents sur certaines périodes")
         }
+    }
+}
+
+fn format_compact_period_indices(indices: &[usize], total_period_count: usize) -> String {
+    if indices.len() <= 3 {
+        indices
+            .iter()
+            .map(|&idx| format!("P{}", idx + 1))
+            .collect::<Vec<_>>()
+            .join(", ")
+    } else {
+        format!("{}/{}", indices.len(), total_period_count)
     }
 }
 
@@ -693,6 +714,12 @@ mod tests {
         assert_eq!(model.period_count, 6);
         assert!(model.subjects[2].all_periods_inactive);
         assert!(!model.subjects[0].all_periods_inactive);
+        assert_eq!(model.subjects[0].periods_label, "P1, P2, P3, P4, P5, P6");
+        assert!(!model.subjects[0].has_partial_periods);
+        assert_eq!(model.subjects[1].periods_label, "P1");
+        assert!(model.subjects[1].has_partial_periods);
+        assert_eq!(model.subjects[2].periods_label, "Inactive");
+        assert!(!model.subjects[2].has_partial_periods);
 
         let cell = |st: StudentId, subj: SubjectId| {
             let (r, c) = model.find_cell(st, subj).unwrap();

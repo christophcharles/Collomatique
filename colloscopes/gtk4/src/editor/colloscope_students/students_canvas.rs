@@ -13,8 +13,9 @@ use gtk::subclass::prelude::*;
 use relm4::{adw, gtk};
 
 use super::students_layout::{
-    CELL_H_PADDING, HEADER_TOP_STRIPE_H, ROW_HEIGHT, Rect, ResizeHandle, StudentsHitTarget,
-    StudentsLayout, StudentsWidthHints, StudentsWidthOverrides, USER_MAX_COL_W, USER_MIN_COL_W,
+    CELL_H_PADDING, HEADER_NAME_HEIGHT, HEADER_STATUS_HEIGHT, HEADER_TOP_STRIPE_H, ROW_HEIGHT,
+    Rect, ResizeHandle, StudentsHitTarget, StudentsLayout, StudentsWidthHints,
+    StudentsWidthOverrides, USER_MAX_COL_W, USER_MIN_COL_W,
 };
 use super::students_model::{CellState, StudentsGridModel};
 use crate::editor::colloscope::Rgb;
@@ -555,7 +556,12 @@ impl StudentsCanvas {
 
         let mut subject_content_w = Vec::with_capacity(model.subjects.len());
         for (col_idx, col) in model.subjects.iter().enumerate() {
-            let mut max_w = self.measure_text_width(&col.name, &fonts.bold);
+            let periods_w = self
+                .measure_text_width(&col.periods_label, &fonts.small)
+                .min(110.0);
+            let mut max_w = self
+                .measure_text_width(&col.name, &fonts.bold)
+                .max(periods_w);
             for row in &model.students {
                 if let Some(cell) = row.cells.get(col_idx)
                     && let Some(label) = cell.state.partial_label()
@@ -1607,16 +1613,34 @@ impl StudentsCanvas {
             } else {
                 pal.text
             };
+            let periods_fg = if col.has_partial_periods {
+                pal.partial_text
+            } else {
+                pal.muted_text
+            };
             let avail_w = (cw - CELL_H_PADDING * 2.0).max(1.0);
+            let name_y = HEADER_TOP_STRIPE_H + 3.0;
+            let status_y = name_y + HEADER_NAME_HEIGHT;
             self.draw_text(
                 snapshot,
                 &col.name,
                 &fonts.bold,
                 fg,
                 cx + CELL_H_PADDING,
-                HEADER_TOP_STRIPE_H,
+                name_y,
                 avail_w,
-                (layout.frozen_top_h - HEADER_TOP_STRIPE_H).max(1.0),
+                HEADER_NAME_HEIGHT,
+                pango::Alignment::Center,
+            );
+            self.draw_text(
+                snapshot,
+                &col.periods_label,
+                &fonts.small,
+                periods_fg,
+                cx + CELL_H_PADDING,
+                status_y,
+                avail_w,
+                HEADER_STATUS_HEIGHT,
                 pango::Alignment::Center,
             );
 
@@ -1812,6 +1836,7 @@ impl StudentsCanvas {
 struct Fonts {
     regular: pango::FontDescription,
     bold: pango::FontDescription,
+    small: pango::FontDescription,
     small_bold: pango::FontDescription,
 }
 
@@ -1823,13 +1848,16 @@ impl Fonts {
         let mut bold = base.clone();
         bold.set_weight(pango::Weight::Semibold);
 
-        let mut small_bold = base.clone();
-        small_bold.set_size(small_size);
+        let mut small = base.clone();
+        small.set_size(small_size);
+
+        let mut small_bold = small.clone();
         small_bold.set_weight(pango::Weight::Semibold);
 
         Self {
             regular: base,
             bold,
+            small,
             small_bold,
         }
     }

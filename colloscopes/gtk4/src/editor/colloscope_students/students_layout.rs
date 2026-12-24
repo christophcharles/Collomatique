@@ -6,7 +6,10 @@ use collomatique_state_colloscopes::{StudentId, SubjectId};
 use super::students_model::StudentsGridModel;
 
 pub(crate) const HEADER_TOP_STRIPE_H: f64 = 3.0;
-pub(crate) const HEADER_HEIGHT: f64 = 40.0;
+pub(crate) const HEADER_NAME_HEIGHT: f64 = 22.0;
+pub(crate) const HEADER_STATUS_HEIGHT: f64 = 16.0;
+pub(crate) const HEADER_HEIGHT: f64 =
+    HEADER_TOP_STRIPE_H + HEADER_NAME_HEIGHT + HEADER_STATUS_HEIGHT + 6.0;
 pub(crate) const ROW_HEIGHT: f64 = 32.0;
 
 pub(crate) const MIN_SURNAME_COL_W: f64 = 100.0;
@@ -608,6 +611,8 @@ mod tests {
                 has_interrogations: true,
                 active_period_count: 2,
                 all_periods_inactive: false,
+                has_partial_periods: false,
+                periods_label: "P1, P2".into(),
                 enrollment_summary: "0 / 0".into(),
                 header_tooltip: format!("Matière {c}"),
             })
