@@ -57,7 +57,6 @@ impl FileName {
 mod error_dialog;
 
 mod advanced_tools;
-mod assignments;
 mod balancing;
 mod build_model;
 mod check_script;
@@ -81,7 +80,6 @@ mod run_solver;
 mod settings;
 mod slot_pairings;
 mod slots;
-mod students;
 mod subjects;
 mod teachers;
 mod week_patterns;
@@ -293,7 +291,6 @@ enum ToastInfo {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum SidebarSection {
     Colloscope,
-    StudentsAndGroups,
     Constraints,
     Tools,
 }
@@ -302,7 +299,6 @@ impl SidebarSection {
     fn title(&self) -> &'static str {
         match self {
             SidebarSection::Colloscope => "Colloscope",
-            SidebarSection::StudentsAndGroups => "Élèves et groupes",
             SidebarSection::Constraints => "Contraintes",
             SidebarSection::Tools => "Outils",
         }
@@ -319,8 +315,6 @@ pub enum PanelNumbers {
     Teachers,
     Slots,
     WeekPatterns,
-    Students,
-    Assignments,
     Incompats,
     IncompatExceptions,
     Balancing,
@@ -348,8 +342,6 @@ impl PanelNumbers {
             PanelNumbers::Teachers,
             PanelNumbers::Slots,
             PanelNumbers::WeekPatterns,
-            PanelNumbers::Students,
-            PanelNumbers::Assignments,
             PanelNumbers::Incompats,
             PanelNumbers::IncompatExceptions,
             PanelNumbers::Balancing,
@@ -377,7 +369,6 @@ impl PanelNumbers {
             | PanelNumbers::Teachers
             | PanelNumbers::Slots
             | PanelNumbers::WeekPatterns => SidebarSection::Colloscope,
-            PanelNumbers::Students | PanelNumbers::Assignments => SidebarSection::StudentsAndGroups,
             PanelNumbers::Incompats
             | PanelNumbers::IncompatExceptions
             | PanelNumbers::Balancing
@@ -396,8 +387,6 @@ impl PanelNumbers {
             PanelNumbers::WeekPatterns => "week_patterns",
             PanelNumbers::Subjects => "subjects",
             PanelNumbers::Teachers => "teachers",
-            PanelNumbers::Students => "students",
-            PanelNumbers::Assignments => "assignments",
             PanelNumbers::Slots => "slots",
             PanelNumbers::SlotPairings => "slot_pairings",
             PanelNumbers::Incompats => "incompats",
@@ -420,8 +409,6 @@ impl PanelNumbers {
             PanelNumbers::WeekPatterns => "Modèles de périodicité",
             PanelNumbers::Subjects => "Matières",
             PanelNumbers::Teachers => "Colleurs",
-            PanelNumbers::Students => "Élèves",
-            PanelNumbers::Assignments => "Inscriptions dans les matières",
             PanelNumbers::Slots => "Créneaux de colle",
             PanelNumbers::SlotPairings => "Appariements de créneaux",
             PanelNumbers::Incompats => "Incompatibilités horaires",
@@ -445,8 +432,6 @@ impl PanelNumbers {
             PanelNumbers::Subjects => "accessories-dictionary-symbolic",
             PanelNumbers::Teachers => "avatar-default-symbolic",
             PanelNumbers::Slots => "preferences-system-time-symbolic",
-            PanelNumbers::Students => "system-users-symbolic",
-            PanelNumbers::Assignments => "checkbox-checked-symbolic",
             PanelNumbers::Incompats => "action-unavailable-symbolic",
             PanelNumbers::IncompatExceptions => "emblem-important-symbolic",
             PanelNumbers::Balancing => "media-playlist-shuffle-symbolic",
@@ -537,8 +522,6 @@ pub struct EditorPanel {
     general_planning: Controller<general_planning::GeneralPlanning>,
     subjects: Controller<subjects::Subjects>,
     teachers: Controller<teachers::Teachers>,
-    students: Controller<students::Students>,
-    assignments: Controller<assignments::Assignments>,
     week_patterns: Controller<week_patterns::WeekPatterns>,
     slots: Controller<slots::Slots>,
     slot_pairings: Controller<slot_pairings::SlotPairings>,
@@ -685,44 +668,6 @@ impl EditorPanel {
                     .get_inner_data()
                     .params
                     .teachers
-                    .clone(),
-            ))
-            .unwrap();
-        self.students
-            .sender()
-            .send(students::StudentsInput::Update(
-                self.data.get_data().get_inner_data().params.periods.clone(),
-                self.data.get_data().get_inner_data().params.weeks.clone(),
-                self.data
-                    .get_data()
-                    .get_inner_data()
-                    .params
-                    .students
-                    .clone(),
-            ))
-            .unwrap();
-        self.assignments
-            .sender()
-            .send(assignments::AssignmentsInput::Update(
-                self.data.get_data().get_inner_data().params.periods.clone(),
-                self.data.get_data().get_inner_data().params.weeks.clone(),
-                self.data
-                    .get_data()
-                    .get_inner_data()
-                    .params
-                    .subjects
-                    .clone(),
-                self.data
-                    .get_data()
-                    .get_inner_data()
-                    .params
-                    .students
-                    .clone(),
-                self.data
-                    .get_data()
-                    .get_inner_data()
-                    .params
-                    .assignments
                     .clone(),
             ))
             .unwrap();
@@ -1232,27 +1177,6 @@ impl Component for EditorPanel {
             },
         );
 
-        let students = students::Students::builder().launch(()).forward(
-            sender.input_sender(),
-            |msg| match msg {
-                students::StudentsOutput::UpdateOp(op) => EditorInput::UpdateOp(
-                    collomatique_ops::UpdateOp::Students(op),
-                    PanelNumbers::Students,
-                ),
-                students::StudentsOutput::PresentParent => EditorInput::PresentParent,
-            },
-        );
-
-        let assignments =
-            assignments::Assignments::builder()
-                .launch(())
-                .forward(sender.input_sender(), |op| {
-                    EditorInput::UpdateOp(
-                        collomatique_ops::UpdateOp::Assignments(op),
-                        PanelNumbers::Assignments,
-                    )
-                });
-
         let week_patterns = week_patterns::WeekPatterns::builder().launch(()).forward(
             sender.input_sender(),
             |msg| match msg {
@@ -1659,8 +1583,6 @@ impl Component for EditorPanel {
             general_planning,
             subjects,
             teachers,
-            students,
-            assignments,
             week_patterns,
             slots,
             slot_pairings,
@@ -1794,8 +1716,6 @@ impl Component for EditorPanel {
                 PanelNumbers::WeekPatterns => model.week_patterns.widget().clone().upcast(),
                 PanelNumbers::Subjects => model.subjects.widget().clone().upcast(),
                 PanelNumbers::Teachers => model.teachers.widget().clone().upcast(),
-                PanelNumbers::Students => model.students.widget().clone().upcast(),
-                PanelNumbers::Assignments => model.assignments.widget().clone().upcast(),
                 PanelNumbers::Slots => model.slots.widget().clone().upcast(),
                 PanelNumbers::SlotPairings => model.slot_pairings.widget().clone().upcast(),
                 PanelNumbers::Incompats => model.incompats.widget().clone().upcast(),
@@ -3005,16 +2925,12 @@ mod tests {
             seen_sections,
             vec![
                 SidebarSection::Colloscope,
-                SidebarSection::StudentsAndGroups,
                 SidebarSection::Constraints,
                 SidebarSection::Tools,
             ]
         );
         let titles: Vec<&str> = seen_sections.iter().map(SidebarSection::title).collect();
-        assert_eq!(
-            titles,
-            vec!["Colloscope", "Élèves et groupes", "Contraintes", "Outils"]
-        );
+        assert_eq!(titles, vec!["Colloscope", "Contraintes", "Outils"]);
     }
 
     #[test]
@@ -3039,14 +2955,6 @@ mod tests {
         assert_eq!(
             &panels[..colloscope_panels.len()],
             colloscope_panels.as_slice()
-        );
-
-        let students_and_groups_panels: Vec<PanelNumbers> = PanelNumbers::iter()
-            .filter(|p| p.section() == SidebarSection::StudentsAndGroups)
-            .collect();
-        assert_eq!(
-            students_and_groups_panels,
-            vec![PanelNumbers::Students, PanelNumbers::Assignments]
         );
 
         let tools_panels: Vec<PanelNumbers> = PanelNumbers::iter()
@@ -3158,7 +3066,6 @@ mod tests {
     fn every_sidebar_section_has_at_least_one_non_advanced_panel() {
         for section in [
             SidebarSection::Colloscope,
-            SidebarSection::StudentsAndGroups,
             SidebarSection::Constraints,
             SidebarSection::Tools,
         ] {

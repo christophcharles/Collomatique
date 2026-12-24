@@ -3,11 +3,12 @@
 //! Nothing here is visible. The component owns no widget of its own — its root
 //! is an unattached, invisible box — and hosts the shared entity-editing dialog
 //! controllers (`select_start_date`, `period_duration`, `period_cut`,
-//! `subject_params`, `teachers::dialog`, `slot_params`, `students::dialog`,
+//! `subject_params`, `teachers::dialog`, `slot_params`, `student_dialog`,
 //! `subject_associations_dialog`) so that any panel (such as the colloscope or
 //! students direct-editing UI) can request an entity edit without duplicating
 //! dialog controllers or knowing how the dialogs map back to [`UpdateOp`]s.
 
+mod student_dialog;
 mod subject_associations_dialog;
 
 use std::collections::BTreeMap;
@@ -34,7 +35,6 @@ use collomatique_state_colloscopes::{
 use crate::editor::PanelNumbers;
 use crate::editor::general_planning::{period_cut, period_duration, select_start_date};
 use crate::editor::slots::slot_params;
-use crate::editor::students::dialog as student_dialog;
 use crate::editor::subjects::subject_params;
 use crate::editor::teachers::dialog as teacher_dialog;
 use crate::editor::week_patterns::WeekPatternContext;
