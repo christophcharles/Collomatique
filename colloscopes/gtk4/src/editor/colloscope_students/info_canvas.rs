@@ -502,10 +502,10 @@ impl StudentsInfoCanvas {
 
         let mut period_content_w = Vec::with_capacity(model.periods.len());
         for period in &model.periods {
-            let title_w = self.measure_text_width(&period.short_title, &fonts.bold);
+            let title_w = self.measure_text_width(&period.full_title, &fonts.bold);
             let sub_w = self
                 .measure_text_width(&period.subtitle, &fonts.small)
-                .min(100.0);
+                .min(120.0);
             period_content_w.push(title_w.max(sub_w));
         }
 
@@ -1000,7 +1000,7 @@ impl StudentsInfoCanvas {
             snapshot.pop();
         }
 
-        // 3. Frozen top headers (E-mail | Téléphone | P1 | P2 | ...)
+        // 3. Frozen top headers (E-mail | Téléphone | Période 1 | Période 2 | ...)
         if freeze_top {
             let top_clip = graphene::Rect::new(
                 eff_left as f32,
@@ -1645,7 +1645,7 @@ impl StudentsInfoCanvas {
             }
         }
 
-        // Clickable period headers: P1, P2, ...
+        // Clickable period headers: Période 1, Période 2, ...
         for col_idx in vis_period_cols.clone() {
             let period = &model.periods[col_idx];
             let cx = layout.period_col_x[col_idx];
@@ -1674,7 +1674,7 @@ impl StudentsInfoCanvas {
             let avail_w = (cw - CELL_H_PADDING * 2.0).max(1.0);
             self.draw_text(
                 snapshot,
-                &period.short_title,
+                &period.full_title,
                 &fonts.bold,
                 pal.text,
                 cx + CELL_H_PADDING,

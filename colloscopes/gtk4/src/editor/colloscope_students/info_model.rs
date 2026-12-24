@@ -12,7 +12,6 @@ use super::students_model::{format_student_row_tooltip, format_students_header_s
 pub(crate) struct InfoPeriodColumn {
     pub period_id: PeriodId,
     pub index: usize,
-    pub short_title: String,
     pub full_title: String,
     pub subtitle: String,
     pub full_label: String,
@@ -143,7 +142,6 @@ impl StudentsInfoModel {
             .into_iter()
             .enumerate()
             .map(|(index, period_id)| {
-                let short_title = format!("P{}", index + 1);
                 let full_title = format!("Période {}", index + 1);
                 let subtitle = crate::editor::colloscope_group_lists::format_period_subtitle(
                     params, period_id,
@@ -172,7 +170,6 @@ impl StudentsInfoModel {
                 InfoPeriodColumn {
                     period_id,
                     index,
-                    short_title,
                     full_title,
                     subtitle,
                     full_label,
@@ -292,7 +289,7 @@ impl StudentsInfoModel {
             .iter()
             .map(|p| DuplicatePeriodColumn {
                 period_id: p.period_id,
-                short_title: p.short_title.clone(),
+                short_title: p.full_title.clone(),
                 subtitle: p.subtitle.clone(),
                 full_label: p.full_label.clone(),
                 is_source: p.period_id == source_period_id,
@@ -316,10 +313,10 @@ impl StudentsInfoModel {
             .collect();
 
         Some(DuplicatePeriodDialogData {
-            title: format!("Dupliquer la période {}", source_col.short_title),
+            title: format!("Dupliquer la période {}", source_col.index + 1),
             subtitle: format!(
-                "Cochez les périodes vers lesquelles copier les présences de {}.",
-                source_col.short_title
+                "Cochez les périodes vers lesquelles copier les présences de la période {}.",
+                source_col.index + 1
             ),
             source_period_id,
             row_header_titles: vec![String::from("Nom"), String::from("Prénom")],
@@ -471,7 +468,6 @@ mod tests {
 
         // Period columns & presence counts
         assert_eq!(model.periods.len(), 2);
-        assert_eq!(model.periods[0].short_title, "P1");
         assert_eq!(model.periods[0].full_title, "Période 1");
         assert_eq!(model.periods[0].subtitle, "Semaines 1 à 2");
         assert_eq!(model.periods[0].present_count, 2);
@@ -487,7 +483,6 @@ mod tests {
                 .contains("Cliquer pour gérer la période")
         );
 
-        assert_eq!(model.periods[1].short_title, "P2");
         assert_eq!(model.periods[1].full_title, "Période 2");
         assert_eq!(model.periods[1].subtitle, "Semaine 3");
         assert_eq!(model.periods[1].present_count, 1);
@@ -574,14 +569,16 @@ mod tests {
         let dialog_data = model
             .build_duplicate_period_dialog_data(p1)
             .expect("2 periods allow duplication");
-        assert_eq!(dialog_data.title, "Dupliquer la période P1");
+        assert_eq!(dialog_data.title, "Dupliquer la période 1");
         assert_eq!(
             dialog_data.subtitle,
-            "Cochez les périodes vers lesquelles copier les présences de P1."
+            "Cochez les périodes vers lesquelles copier les présences de la période 1."
         );
         assert_eq!(dialog_data.source_period_id, p1);
         assert_eq!(dialog_data.row_header_titles, vec!["Nom", "Prénom"]);
         assert_eq!(dialog_data.periods.len(), 2);
+        assert_eq!(dialog_data.periods[0].short_title, "Période 1");
+        assert_eq!(dialog_data.periods[1].short_title, "Période 2");
         assert!(dialog_data.periods[0].is_source);
         assert!(!dialog_data.periods[1].is_source);
         assert_eq!(dialog_data.rows.len(), 2);

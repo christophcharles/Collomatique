@@ -13,8 +13,8 @@ pub(crate) const MIN_EMAIL_COL_W: f64 = 150.0;
 pub(crate) const MAX_EMAIL_COL_W: f64 = 280.0;
 pub(crate) const MIN_TEL_COL_W: f64 = 110.0;
 pub(crate) const MAX_TEL_COL_W: f64 = 170.0;
-pub(crate) const MIN_PERIOD_COL_W: f64 = 64.0;
-pub(crate) const MAX_PERIOD_COL_W: f64 = 120.0;
+pub(crate) const MIN_PERIOD_COL_W: f64 = 96.0;
+pub(crate) const MAX_PERIOD_COL_W: f64 = 144.0;
 
 /// Measured text width hints provided by the widget (or tests).
 #[derive(Debug, Clone)]
@@ -148,7 +148,7 @@ impl InfoLayout {
         let mut x = tel_col_x + tel_col_w;
 
         for (idx, period) in model.periods.iter().enumerate() {
-            let content_w = hints.period_content_w.get(idx).copied().unwrap_or(56.0);
+            let content_w = hints.period_content_w.get(idx).copied().unwrap_or(76.0);
             let auto_w =
                 (content_w + CELL_H_PADDING * 2.0).clamp(MIN_PERIOD_COL_W, MAX_PERIOD_COL_W);
             let w = overrides
@@ -397,7 +397,7 @@ impl InfoLayout {
             return Some(InfoResizeHandle::Firstname);
         }
 
-        // Scrollable column dividers (E-mail | Téléphone | P1 | P2 | ...)
+        // Scrollable column dividers (E-mail | Téléphone | Période 1 | Période 2 | ...)
         let eff_left = if freeze_left { self.frozen_left_w } else { 0.0 };
         if wx > eff_left {
             let content_x = wx + scroll_x;
@@ -676,7 +676,6 @@ mod tests {
             .map(|c| InfoPeriodColumn {
                 period_id: unsafe { PeriodId::new((c + 1) as u64) },
                 index: c,
-                short_title: format!("P{}", c + 1),
                 full_title: format!("Période {}", c + 1),
                 subtitle: format!("Semaine {}", c + 1),
                 full_label: format!("Période {}", c + 1),
@@ -718,7 +717,7 @@ mod tests {
             max_firstname_w: 80.0,
             max_email_w: 500.0, // clamped to MAX_EMAIL_COL_W
             max_tel_w: 30.0,    // clamped to MIN_TEL_COL_W
-            period_content_w: vec![20.0, 200.0, 70.0],
+            period_content_w: vec![20.0, 200.0, 90.0],
         };
         let layout = InfoLayout::compute(&model, &hints, &InfoWidthOverrides::default());
 
@@ -732,7 +731,7 @@ mod tests {
         assert_eq!(layout.period_col_x[0], layout.tel_col_x + layout.tel_col_w);
         assert_eq!(layout.period_col_widths[0], MIN_PERIOD_COL_W);
         assert_eq!(layout.period_col_widths[1], MAX_PERIOD_COL_W);
-        assert_eq!(layout.period_col_widths[2], 90.0);
+        assert_eq!(layout.period_col_widths[2], 110.0);
         assert_eq!(
             layout.total_width,
             layout.period_col_x[2] + layout.period_col_widths[2]

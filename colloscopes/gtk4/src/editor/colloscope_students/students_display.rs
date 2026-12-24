@@ -721,11 +721,11 @@ impl Display {
         let subject_active = !subject.excluded_periods.contains(&period_id);
         let unavailable_reason = match (student_present, subject_active) {
             (true, true) => None,
-            (false, true) => Some(format!("Élève absent en {}.", scope.short_label)),
-            (true, false) => Some(format!("Matière inactive en {}.", scope.short_label)),
+            (false, true) => Some(format!("Élève absent en {}.", scope.in_label)),
+            (true, false) => Some(format!("Matière inactive en {}.", scope.in_label)),
             (false, false) => Some(format!(
                 "Élève absent et matière inactive en {}.",
-                scope.short_label
+                scope.in_label
             )),
         };
         let assigned = unavailable_reason.is_none()
@@ -740,7 +740,7 @@ impl Display {
             period_cell_popover::PopoverSyncData {
                 student_name: format!("{} {}", student.desc.firstname, student.desc.surname),
                 subtitle: format!("{} · {}", subject.parameters.name, scope.full_label),
-                period_short_label: scope.short_label.clone(),
+                period_in_label: scope.in_label.clone(),
                 assigned,
                 unavailable_reason,
             },
@@ -873,7 +873,7 @@ impl Display {
                 let period_id = scope.period_id;
                 vec![subject_popover::BulkEnrollmentScopeOption {
                     period_id: Some(period_id),
-                    label: scope.short_label.clone(),
+                    label: scope.title.clone(),
                     enroll_availability: subject_bulk_enroll_availability_for_period(
                         &self.params,
                         period_id,
@@ -902,9 +902,9 @@ impl Display {
                     period_id,
                 );
                 let mut label = if subtitle.is_empty() {
-                    format!("P{}", idx + 1)
+                    format!("Période {}", idx + 1)
                 } else {
-                    format!("P{} ({subtitle})", idx + 1)
+                    format!("Période {} ({subtitle})", idx + 1)
                 };
                 if subj.excluded_periods.contains(&period_id) {
                     label.push_str(" (inactive)");
@@ -1007,7 +1007,7 @@ impl Display {
                             subject_id,
                             student_name: sync.student_name,
                             subtitle: sync.subtitle,
-                            period_short_label: sync.period_short_label,
+                            period_in_label: sync.period_in_label,
                             assigned: sync.assigned,
                             unavailable_reason: sync.unavailable_reason,
                             pointing_to,

@@ -416,7 +416,6 @@ impl AssociationsModel {
             .periods
             .iter()
             .find(|p| p.period_id == source_period_id)?;
-        let source_short = format!("P{}", source_col.index + 1);
 
         let periods = self
             .periods
@@ -465,9 +464,10 @@ impl AssociationsModel {
             .collect();
 
         Some(DuplicatePeriodDialogData {
-            title: format!("Dupliquer la période {source_short}"),
+            title: format!("Dupliquer la période {}", source_col.index + 1),
             subtitle: format!(
-                "Cochez les périodes vers lesquelles copier les associations de {source_short}."
+                "Cochez les périodes vers lesquelles copier les associations de la période {}.",
+                source_col.index + 1
             ),
             source_period_id,
             row_header_titles: vec![String::from("Matière")],
@@ -862,10 +862,10 @@ mod tests {
         let dialog_data = model
             .build_duplicate_period_dialog_data(p1)
             .expect("2 periods allow duplication");
-        assert_eq!(dialog_data.title, "Dupliquer la période P1");
+        assert_eq!(dialog_data.title, "Dupliquer la période 1");
         assert_eq!(
             dialog_data.subtitle,
-            "Cochez les périodes vers lesquelles copier les associations de P1."
+            "Cochez les périodes vers lesquelles copier les associations de la période 1."
         );
         assert_eq!(dialog_data.source_period_id, p1);
         assert_eq!(dialog_data.row_header_titles, vec!["Matière"]);

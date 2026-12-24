@@ -15,7 +15,7 @@ pub struct PopoverOpenData {
     pub subject_id: SubjectId,
     pub student_name: String,
     pub subtitle: String,
-    pub period_short_label: String,
+    pub period_in_label: String,
     pub assigned: bool,
     pub unavailable_reason: Option<String>,
     pub pointing_to: gtk::gdk::Rectangle,
@@ -25,7 +25,7 @@ pub struct PopoverOpenData {
 pub struct PopoverSyncData {
     pub student_name: String,
     pub subtitle: String,
-    pub period_short_label: String,
+    pub period_in_label: String,
     pub assigned: bool,
     pub unavailable_reason: Option<String>,
 }
@@ -49,7 +49,7 @@ pub struct Popover {
     open_cell: Option<(PeriodId, StudentId, SubjectId)>,
     student_name: String,
     subtitle: String,
-    period_short_label: String,
+    period_in_label: String,
     assigned: bool,
     unavailable_reason: Option<String>,
 
@@ -136,7 +136,7 @@ impl Component for Popover {
                         set_xalign: 0.0,
                         set_valign: gtk::Align::Center,
                         #[watch]
-                        set_label: &format!("Inscrit en {}", model.period_short_label),
+                        set_label: &format!("Inscrit en {}", model.period_in_label),
                     },
 
                     #[name(switch)]
@@ -210,7 +210,7 @@ impl Component for Popover {
             open_cell: None,
             student_name: String::new(),
             subtitle: String::new(),
-            period_short_label: String::new(),
+            period_in_label: String::new(),
             assigned: false,
             unavailable_reason: None,
             switch_dirty: false,
@@ -245,7 +245,7 @@ impl Component for Popover {
                 self.open_cell = Some((data.period_id, data.student_id, data.subject_id));
                 self.student_name = data.student_name;
                 self.subtitle = data.subtitle;
-                self.period_short_label = data.period_short_label;
+                self.period_in_label = data.period_in_label;
                 self.assigned = data.assigned;
                 self.unavailable_reason = data.unavailable_reason;
                 self.switch_dirty = true;
@@ -257,7 +257,7 @@ impl Component for Popover {
                 }
                 self.student_name = data.student_name;
                 self.subtitle = data.subtitle;
-                self.period_short_label = data.period_short_label;
+                self.period_in_label = data.period_in_label;
                 let prev_active = self.unavailable_reason.is_none() && self.assigned;
                 self.assigned = data.assigned;
                 self.unavailable_reason = data.unavailable_reason;

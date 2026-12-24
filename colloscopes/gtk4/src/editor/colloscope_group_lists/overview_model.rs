@@ -167,9 +167,9 @@ pub(crate) fn build_group_list_summary(
                     let subtitle =
                         super::associations_model::format_period_subtitle(params, period_id);
                     if subtitle.is_empty() {
-                        format!("P{}", idx + 1)
+                        format!("Période {}", idx + 1)
                     } else {
-                        format!("P{} ({subtitle})", idx + 1)
+                        format!("Période {} ({subtitle})", idx + 1)
                     }
                 })
                 .collect::<Vec<_>>()
@@ -1148,7 +1148,7 @@ mod tests {
         );
         assert_eq!(
             s_multi.associated_subjects[0].tooltip,
-            "Physique\nP2 (Vide)"
+            "Physique\nPériode 2 (Vide)"
         );
         assert_eq!(s_multi.associated_subjects[1].subject_name, "Maths");
         assert_eq!(
@@ -1169,7 +1169,7 @@ mod tests {
             vec![AssociatedSubjectInfo {
                 subject_name: "Physique".into(),
                 periods_label: Some("P1".into()),
-                tooltip: "Physique\nP1 (Vide)".into(),
+                tooltip: "Physique\nPériode 1 (Vide)".into(),
             }]
         );
         assert_eq!(s_one.status, "Aucun élève inscrit");
@@ -1323,7 +1323,8 @@ mod tests {
                 AssociatedSubjectInfo {
                     subject_name: "Chimie".into(),
                     periods_label: Some("P1, P3".into()),
-                    tooltip: "Chimie\nP1 (Semaines 1 à 2), P3 (Semaines 4 à 6)".into(),
+                    tooltip: "Chimie\nPériode 1 (Semaines 1 à 2), Période 3 (Semaines 4 à 6)"
+                        .into(),
                 },
                 AssociatedSubjectInfo {
                     subject_name: "Maths".into(),
@@ -1395,7 +1396,7 @@ mod tests {
         );
         assert_eq!(
             model.rows[1].row_tooltip,
-            "Bob Beta\nE-mail : bob@example.org\nTéléphone : 0601020304\nAbsent sur : P1\nCliquer pour gérer l'élève"
+            "Bob Beta\nE-mail : bob@example.org\nTéléphone : 0601020304\nAbsent sur : Période 1\nCliquer pour gérer l'élève"
         );
 
         // Gamma: absent on all periods

@@ -125,7 +125,7 @@ impl CellState {
             } => {
                 let periods_list: Vec<String> = assigned_period_indices
                     .iter()
-                    .map(|&idx| format!("P{}", idx + 1))
+                    .map(|&idx| format!("Période {}", idx + 1))
                     .collect();
                 format!(
                     "{header}\nInscrit sur {} / {} périodes ({})\nCliquer pour modifier",
@@ -183,7 +183,8 @@ pub(crate) struct StudentRow {
 pub(crate) struct PeriodScope {
     pub period_id: PeriodId,
     pub period_index: usize,
-    pub short_label: String,
+    pub title: String,
+    pub in_label: String,
     pub full_label: String,
 }
 
@@ -349,7 +350,8 @@ impl StudentsGridModel {
         };
         let period_count = ordered_periods.len();
 
-        let short_label = format!("P{}", period_index + 1);
+        let title = format!("Période {}", period_index + 1);
+        let in_label = format!("période {}", period_index + 1);
         let rendered = collomatique_ui_text::rendering::render_period(
             &params.periods,
             &params.weeks,
@@ -393,7 +395,7 @@ impl StudentsGridModel {
                             true,
                             0,
                             "Inactive".to_string(),
-                            format!("Matière inactive en {short_label}"),
+                            format!("Matière inactive en {in_label}"),
                         )
                     } else {
                         let enrolled_count = params
@@ -412,14 +414,14 @@ impl StudentsGridModel {
                             })
                             .unwrap_or(0);
                         let summary = if sorted_students.is_empty() {
-                            format!("Matière active en {short_label} · aucun élève enregistré")
+                            format!("Matière active en {in_label} · aucun élève enregistré")
                         } else if present_student_count == 0 {
-                            format!("Aucun élève présent en {short_label}")
+                            format!("Aucun élève présent en {in_label}")
                         } else if present_student_count == 1 {
-                            format!("{enrolled_count} / 1 élève inscrit en {short_label}")
+                            format!("{enrolled_count} / 1 élève inscrit en {in_label}")
                         } else {
                             format!(
-                                "{enrolled_count} / {present_student_count} élèves inscrits en {short_label}"
+                                "{enrolled_count} / {present_student_count} élèves inscrits en {in_label}"
                             )
                         };
                         (
@@ -528,7 +530,8 @@ impl StudentsGridModel {
             period_scope: Some(PeriodScope {
                 period_id,
                 period_index,
-                short_label,
+                title,
+                in_label,
                 full_label,
             }),
             subjects,
@@ -543,20 +546,22 @@ impl StudentsGridModel {
 
         if let Some(scope) = &self.period_scope {
             let header = format!("{} · {}", row.full_name, col.name);
-            let short = &scope.short_label;
+            let in_period = &scope.in_label;
             match state {
-                CellState::All => format!("{header}\nInscrit en {short}\nCliquer pour modifier"),
+                CellState::All => {
+                    format!("{header}\nInscrit en {in_period}\nCliquer pour modifier")
+                }
                 CellState::None => {
-                    format!("{header}\nNon inscrit en {short}\nCliquer pour modifier")
+                    format!("{header}\nNon inscrit en {in_period}\nCliquer pour modifier")
                 }
                 CellState::Unavailable => {
                     let reason = match (row.is_dimmed, col.all_periods_inactive) {
                         (true, true) => {
-                            format!("Élève absent et matière inactive en {short}")
+                            format!("Élève absent et matière inactive en {in_period}")
                         }
-                        (true, false) => format!("Élève absent en {short}"),
-                        (false, true) => format!("Matière inactive en {short}"),
-                        (false, false) => format!("Indisponible en {short}"),
+                        (true, false) => format!("Élève absent en {in_period}"),
+                        (false, true) => format!("Matière inactive en {in_period}"),
+                        (false, false) => format!("Indisponible en {in_period}"),
                     };
                     format!("{header}\n{reason}\nCliquer pour voir le détail")
                 }
@@ -604,11 +609,11 @@ impl StudentsGridModel {
             return if absent_on_period == 0 {
                 count_str
             } else if absent_on_period == 1 {
-                format!("{count_str} · 1 absent en {}", scope.short_label)
+                format!("{count_str} · 1 absent en {}", scope.in_label)
             } else {
                 format!(
                     "{count_str} · {absent_on_period} absents en {}",
-                    scope.short_label
+                    scope.in_label
                 )
             };
         }
@@ -676,7 +681,7 @@ pub(crate) fn format_student_row_tooltip(
     } else if !excluded_period_indices.is_empty() {
         let labels: Vec<String> = excluded_period_indices
             .iter()
-            .map(|&idx| format!("P{}", idx + 1))
+            .map(|&idx| format!("Période {}", idx + 1))
             .collect();
         tooltip_lines.push(format!("Absent sur : {}", labels.join(", ")));
     }
@@ -1288,7 +1293,7 @@ mod tests {
         let row = &model.students[0];
         assert!(row.row_tooltip.contains("marie@example.com"));
         assert!(row.row_tooltip.contains("0601020304"));
-        assert!(row.row_tooltip.contains("P1"));
+        assert!(row.row_tooltip.contains("Période 1"));
         assert!(!row.row_tooltip.contains('—') && !row.row_tooltip.contains('―'));
 
         let col = &model.subjects[model.find_subject(subj).unwrap()];
@@ -1516,7 +1521,8 @@ mod tests {
         let scope = model.period_scope.as_ref().expect("period scope present");
         assert_eq!(scope.period_id, p2);
         assert_eq!(scope.period_index, 1);
-        assert_eq!(scope.short_label, "P2");
+        assert_eq!(scope.title, "Période 2");
+        assert_eq!(scope.in_label, "période 2");
         assert!(scope.full_label.starts_with("Période 2"));
 
         // Student ordering matches from_document
@@ -1556,17 +1562,20 @@ mod tests {
         assert!(!model.subjects[c_active].all_periods_inactive);
         assert!(!model.subjects[c_active].has_partial_periods);
         assert_eq!(model.subjects[c_active].periods_label, "1/2");
-        assert!(model.subjects[c_active].header_tooltip.contains("P2"));
+        assert!(
+            model.subjects[c_active]
+                .header_tooltip
+                .contains("en période 2")
+        );
         assert!(model.subjects[c_active].header_tooltip.contains("1 / 2"));
 
         assert!(model.subjects[c_inactive].all_periods_inactive);
         assert!(!model.subjects[c_inactive].has_partial_periods);
         assert_eq!(model.subjects[c_inactive].periods_label, "Inactive");
-        assert!(model.subjects[c_inactive].header_tooltip.contains("P2"));
         assert!(
             model.subjects[c_inactive]
                 .header_tooltip
-                .contains("inactive")
+                .contains("Matière inactive en période 2")
         );
 
         // Cell states
@@ -1594,27 +1603,30 @@ mod tests {
         // Single-period cell tooltips
         assert_eq!(
             model.cell_tooltip(r_enrolled, c_active),
-            "Alice Adam · Maths\nInscrit en P2\nCliquer pour modifier"
+            "Alice Adam · Maths\nInscrit en période 2\nCliquer pour modifier"
         );
         assert_eq!(
             model.cell_tooltip(r_not_enrolled, c_active),
-            "Bob Beta · Maths\nNon inscrit en P2\nCliquer pour modifier"
+            "Bob Beta · Maths\nNon inscrit en période 2\nCliquer pour modifier"
         );
         assert_eq!(
             model.cell_tooltip(r_absent, c_active),
-            "Claire Gamma · Maths\nÉlève absent en P2\nCliquer pour voir le détail"
+            "Claire Gamma · Maths\nÉlève absent en période 2\nCliquer pour voir le détail"
         );
         assert_eq!(
             model.cell_tooltip(r_enrolled, c_inactive),
-            "Alice Adam · Option\nMatière inactive en P2\nCliquer pour voir le détail"
+            "Alice Adam · Option\nMatière inactive en période 2\nCliquer pour voir le détail"
         );
         assert_eq!(
             model.cell_tooltip(r_absent, c_inactive),
-            "Claire Gamma · Option\nÉlève absent et matière inactive en P2\nCliquer pour voir le détail"
+            "Claire Gamma · Option\nÉlève absent et matière inactive en période 2\nCliquer pour voir le détail"
         );
 
         // Header summary and no em-dashes
-        assert_eq!(model.students_header_summary(), "3 élèves · 1 absent en P2");
+        assert_eq!(
+            model.students_header_summary(),
+            "3 élèves · 1 absent en période 2"
+        );
         for col in &model.subjects {
             assert!(!col.header_tooltip.contains('—') && !col.header_tooltip.contains('―'));
         }

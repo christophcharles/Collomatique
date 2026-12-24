@@ -92,7 +92,7 @@ impl Dialog {
                     .iter()
                     .map(|target| TargetPeriodCheckData {
                         period_id: target.period_id,
-                        short_label: target.short_label.clone(),
+                        label: target.title.clone(),
                         full_label: target.full_label.clone(),
                         active: self.selected_targets.contains(&target.period_id),
                     })
@@ -478,7 +478,7 @@ impl SimpleComponent for Dialog {
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct TargetPeriodCheckData {
     period_id: PeriodId,
-    short_label: String,
+    label: String,
     full_label: String,
     active: bool,
 }
@@ -523,7 +523,7 @@ impl FactoryComponent for TargetPeriodCheck {
             set_child = &gtk::Label {
                 set_use_markup: false,
                 #[watch]
-                set_label: &self.data.short_label,
+                set_label: &self.data.label,
             },
         }
     }

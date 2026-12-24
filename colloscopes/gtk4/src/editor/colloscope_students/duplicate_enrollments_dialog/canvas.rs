@@ -1784,14 +1784,16 @@ mod tests {
     #[test]
     fn layout_hit_tests_frozen_headers_and_scrolled_cells() {
         let data = DuplicateEnrollmentsDialogData {
-            title: String::from("Dupliquer la période P1"),
+            title: String::from("Dupliquer la période 1"),
             subtitle: String::from("Test"),
             source_period_id: pid(1),
-            source_short_label: String::from("P1"),
+            source_index: 0,
+            source_title: String::from("Période 1"),
             source_full_label: String::from("Période 1"),
             target_periods: vec![TargetPeriodInfo {
                 period_id: pid(2),
                 period_index: 1,
+                title: String::from("Période 2"),
                 short_label: String::from("P2"),
                 full_label: String::from("Période 2"),
             }],

@@ -10,6 +10,7 @@ use collomatique_state_colloscopes::{PeriodId, StudentId, SubjectId};
 pub(crate) struct TargetPeriodInfo {
     pub period_id: PeriodId,
     pub period_index: usize,
+    pub title: String,
     pub short_label: String,
     pub full_label: String,
 }
@@ -94,7 +95,8 @@ pub(crate) struct DuplicateEnrollmentsDialogData {
     pub title: String,
     pub subtitle: String,
     pub source_period_id: PeriodId,
-    pub source_short_label: String,
+    pub source_index: usize,
+    pub source_title: String,
     pub source_full_label: String,
     pub target_periods: Vec<TargetPeriodInfo>,
     pub subjects: Vec<EnrollmentPreviewSubject>,
@@ -114,7 +116,7 @@ impl DuplicateEnrollmentsDialogData {
             .iter()
             .position(|&pid| pid == source_period_id)?;
 
-        let source_short_label = format!("P{}", source_index + 1);
+        let source_title = format!("Période {}", source_index + 1);
         let source_rendered = collomatique_ui_text::rendering::render_period(
             &params.periods,
             &params.weeks,
@@ -137,6 +139,7 @@ impl DuplicateEnrollmentsDialogData {
                 TargetPeriodInfo {
                     period_id,
                     period_index: idx,
+                    title: format!("Période {}", idx + 1),
                     short_label: format!("P{}", idx + 1),
                     full_label: format!("Période {rendered}"),
                 }
@@ -279,12 +282,14 @@ impl DuplicateEnrollmentsDialogData {
             .collect();
 
         Some(Self {
-            title: format!("Dupliquer la période {source_short_label}"),
+            title: format!("Dupliquer la période {}", source_index + 1),
             subtitle: format!(
-                "Sélectionnez les périodes vers lesquelles copier les inscriptions de {source_short_label}."
+                "Sélectionnez les périodes vers lesquelles copier les inscriptions de la période {}.",
+                source_index + 1
             ),
             source_period_id,
-            source_short_label,
+            source_index,
+            source_title,
             source_full_label,
             target_periods,
             subjects,
@@ -517,17 +522,17 @@ impl DuplicateEnrollmentsDialogData {
 
         let source_line = match cell.source {
             SourceCellState::Active { enrolled: true } => {
-                format!("Source ({}) : Inscrit", self.source_short_label)
+                format!("Source ({}) : Inscrit", self.source_title)
             }
             SourceCellState::Active { enrolled: false } => {
-                format!("Source ({}) : Non inscrit", self.source_short_label)
+                format!("Source ({}) : Non inscrit", self.source_title)
             }
             SourceCellState::Inactive {
                 student_absent,
                 subject_inactive,
             } => {
                 let reason = format_inactive_reason(student_absent, subject_inactive);
-                format!("Source ({}) : {reason}", self.source_short_label)
+                format!("Source ({}) : {reason}", self.source_title)
             }
         };
         lines.push(source_line);
@@ -542,16 +547,16 @@ impl DuplicateEnrollmentsDialogData {
                 TargetCellOutcome::Changed { before, after } => {
                     let b = if *before { "Inscrit" } else { "Non inscrit" };
                     let a = if *after { "Inscrit" } else { "Non inscrit" };
-                    format!("{} : {b} → {a}", target.short_label)
+                    format!("{} : {b} → {a}", target.title)
                 }
                 TargetCellOutcome::Unchanged { enrolled } => {
                     if source_is_inactive {
                         let st = if *enrolled { "Inscrit" } else { "Non inscrit" };
-                        format!("{} : {st} (inchangé)", target.short_label)
+                        format!("{} : {st} (inchangé)", target.title)
                     } else if *enrolled {
-                        format!("{} : Déjà inscrit (inchangé)", target.short_label)
+                        format!("{} : Déjà inscrit (inchangé)", target.title)
                     } else {
-                        format!("{} : Déjà non inscrit (inchangé)", target.short_label)
+                        format!("{} : Déjà non inscrit (inchangé)", target.title)
                     }
                 }
                 TargetCellOutcome::Inactive {
@@ -559,7 +564,7 @@ impl DuplicateEnrollmentsDialogData {
                     subject_inactive,
                 } => {
                     let reason = format_inactive_reason(*student_absent, *subject_inactive);
-                    format!("{} : {reason}", target.short_label)
+                    format!("{} : {reason}", target.title)
                 }
             };
             lines.push(target_line);
@@ -573,13 +578,16 @@ impl DuplicateEnrollmentsDialogData {
         let subj = self.subjects.get(col_idx)?;
         if subj.inactive_on_source {
             Some(format!(
-                "{}\nMatière inactive en {}",
-                subj.name, self.source_short_label
+                "{}\nMatière inactive en période {}",
+                subj.name,
+                self.source_index + 1
             ))
         } else {
             Some(format!(
-                "{}\nInscrits en {} : {}",
-                subj.name, self.source_short_label, subj.sublabel
+                "{}\nInscrits en période {} : {}",
+                subj.name,
+                self.source_index + 1,
+                subj.sublabel
             ))
         }
     }
@@ -589,8 +597,9 @@ impl DuplicateEnrollmentsDialogData {
         let row = self.rows.get(row_idx)?;
         if row.student_absent_on_source {
             Some(format!(
-                "{}\nAbsent en {}",
-                row.full_name, self.source_short_label
+                "{}\nÉlève absent en période {}",
+                row.full_name,
+                self.source_index + 1
             ))
         } else {
             Some(row.full_name.clone())
@@ -774,9 +783,19 @@ mod tests {
             DuplicateEnrollmentsDialogData::from_parameters(&doc.get_inner_data().params, p1)
                 .expect("should build dialog data");
 
-        assert_eq!(model.title, "Dupliquer la période P1");
-        assert_eq!(model.source_short_label, "P1");
+        assert_eq!(model.title, "Dupliquer la période 1");
+        assert_eq!(
+            model.subtitle,
+            "Sélectionnez les périodes vers lesquelles copier les inscriptions de la période 1."
+        );
+        assert_eq!(model.source_title, "Période 1");
         assert_eq!(model.target_count(), 3);
+        let target_titles: Vec<&str> = model
+            .target_periods
+            .iter()
+            .map(|t| t.title.as_str())
+            .collect();
+        assert_eq!(target_titles, vec!["Période 2", "Période 3", "Période 4"]);
         let target_labels: Vec<&str> = model
             .target_periods
             .iter()
@@ -923,31 +942,43 @@ mod tests {
             model.cell_tooltip(0, 0, &selected).as_deref(),
             Some(
                 "Alice Adam · Maths\n\
-                 Source (P1) : Inscrit\n\
-                 P2 : Non inscrit → Inscrit\n\
-                 P3 : Déjà inscrit (inchangé)\n\
-                 P4 : Élève absent (ignoré)"
+                 Source (Période 1) : Inscrit\n\
+                 Période 2 : Non inscrit → Inscrit\n\
+                 Période 3 : Déjà inscrit (inchangé)\n\
+                 Période 4 : Élève absent (ignoré)"
             )
         );
         assert_eq!(
             model.cell_tooltip(1, 1, &selected).as_deref(),
             Some(
                 "Bruno Benoit · Physique\n\
-                 Source (P1) : Inscrit\n\
-                 P2 : Déjà inscrit (inchangé)\n\
-                 P3 : Non inscrit → Inscrit\n\
-                 P4 : Matière inactive (ignorée)"
+                 Source (Période 1) : Inscrit\n\
+                 Période 2 : Déjà inscrit (inchangé)\n\
+                 Période 3 : Non inscrit → Inscrit\n\
+                 Période 4 : Matière inactive (ignorée)"
             )
         );
         assert_eq!(
             model.cell_tooltip(0, 2, &selected).as_deref(),
             Some(
                 "Alice Adam · Chimie\n\
-                 Source (P1) : Matière inactive (ignorée)\n\
-                 P2 : Inscrit (inchangé)\n\
-                 P3 : Non inscrit (inchangé)\n\
-                 P4 : Élève absent (ignoré)"
+                 Source (Période 1) : Matière inactive (ignorée)\n\
+                 Période 2 : Inscrit (inchangé)\n\
+                 Période 3 : Non inscrit (inchangé)\n\
+                 Période 4 : Élève absent (ignoré)"
             )
+        );
+        assert_eq!(
+            model.subject_header_tooltip(0).as_deref(),
+            Some("Maths\nInscrits en période 1 : 1/2")
+        );
+        assert_eq!(
+            model.subject_header_tooltip(2).as_deref(),
+            Some("Chimie\nMatière inactive en période 1")
+        );
+        assert_eq!(
+            model.row_header_tooltip(2).as_deref(),
+            Some("Charlie Curie\nÉlève absent en période 1")
         );
 
         // Deselect all

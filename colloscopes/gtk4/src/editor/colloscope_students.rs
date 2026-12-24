@@ -96,7 +96,7 @@ impl ColloscopeStudents {
             "Ajoutez au moins une autre période pour dupliquer".to_string()
         } else if let Some(idx) = self.selected_period_index() {
             format!(
-                "Dupliquer les inscriptions de P{} vers d'autres périodes",
+                "Dupliquer les inscriptions de la période {} vers d'autres périodes",
                 idx + 1
             )
         } else {
@@ -119,7 +119,7 @@ impl ColloscopeStudents {
                 .unwrap_or_else(|_| (idx + 1).to_string());
                 PeriodTabData {
                     period_id,
-                    label: format!("P{}", idx + 1),
+                    label: format!("Période {}", idx + 1),
                     tooltip: format!("Période {rendered}"),
                     active: self.active_tab == ActiveTab::Period(period_id),
                 }
