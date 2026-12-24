@@ -16,7 +16,8 @@
 //! Whether a subject *runs* in a period is not this table's question —
 //! `subject.excluded_periods` answers it.
 //!
-//! Written through `set`, `set_all` and `duplicate_previous_period`. There is
+//! Written through `set`, `set_all`, `set_for_all_periods`,
+//! `set_all_for_all_periods` and `duplicate_previous_period`. There is
 //! no value class here and no `add`: a row is nothing but the three ids it is
 //! made of, so the whole family is argument-convention wiring, and none of it
 //! creates an entity. It never removes one either — an emptied row is stored
@@ -220,6 +221,81 @@ impl Assignments {
         )
     }
 
+    /// Assigns one student to one subject across every period where both run,
+    /// or takes them off it everywhere
+    ///
+    /// [Assignments::set] run over every period where `subject` runs and
+    /// `student` takes part, in one operation and one undo slot. Periods
+    /// excluded by either the subject or the student are skipped rather than
+    /// refused.
+    ///
+    /// ```python
+    /// doc.assignments.set_for_all_periods(maths, student, True)
+    /// doc.assignments.set_for_all_periods(maths, student, False)
+    /// ```
+    ///
+    /// `assigned` says what each qualifying row must hold afterwards rather
+    /// than toggling anything: a student who is already in (or out of) every
+    /// qualifying period, or a pair that shares no active period at all, is
+    /// accepted and changes nothing.
+    ///
+    /// The two addresses are handles or ids, interchangeably, ordered
+    /// `(subject, student)` to match [Assignments::set] without the period. A
+    /// subject or student this document does not hold raises
+    /// `StaleHandleError` before the op is built.
+    fn set_for_all_periods(
+        &self,
+        py: Python<'_>,
+        subject: &Bound<'_, PyAny>,
+        student: &Bound<'_, PyAny>,
+        assigned: bool,
+    ) -> PyResult<OpResult> {
+        let subject_id = argument::<Subject>(&self.doc, subject)?;
+        let student_id = argument::<Student>(&self.doc, student)?;
+
+        // The op spells its two ids `(student, subject)`; the surface keeps
+        // `set`'s `(subject, student)` order and this is where the two meet.
+        self.write(
+            py,
+            UpdateOp::Assignments(AssignmentsUpdateOp::AssignAllPeriods(
+                student_id, subject_id, assigned,
+            )),
+        )
+    }
+
+    /// Assigns every student to one subject across every period it runs on,
+    /// or empties every row for that subject
+    ///
+    /// [Assignments::set_all] run over every active period of `subject` in one
+    /// operation and one undo slot. Periods `subject` excludes are skipped
+    /// rather than refused, and on each active period `True` assigns every
+    /// student that period does not exclude while `False` leaves nobody
+    /// assigned at all.
+    ///
+    /// ```python
+    /// doc.assignments.set_all_for_all_periods(maths, True)
+    /// doc.assignments.set_all_for_all_periods(maths, False)
+    /// ```
+    ///
+    /// A subject that runs on no period at all is accepted and changes
+    /// nothing. A subject this document does not hold raises
+    /// `StaleHandleError` before the op is built.
+    fn set_all_for_all_periods(
+        &self,
+        py: Python<'_>,
+        subject: &Bound<'_, PyAny>,
+        assigned: bool,
+    ) -> PyResult<OpResult> {
+        let subject_id = argument::<Subject>(&self.doc, subject)?;
+
+        self.write(
+            py,
+            UpdateOp::Assignments(AssignmentsUpdateOp::AssignAllForAllPeriods(
+                subject_id, assigned,
+            )),
+        )
+    }
+
     /// Copies the previous period's assignments into this one
     ///
     /// The whole point of the op is the second period of a year looking like
@@ -261,7 +337,7 @@ impl Assignments {
 impl Assignments {
     /// Writes through the document the view came from
     ///
-    /// The whole family ends here: none of its three ops creates anything, so
+    /// The whole family ends here: none of its five ops creates anything, so
     /// none of them needs [crate::results::created]'s second half.
     fn write(&self, py: Python<'_>, op: UpdateOp) -> PyResult<OpResult> {
         let mut doc = self.doc.borrow_mut(py);

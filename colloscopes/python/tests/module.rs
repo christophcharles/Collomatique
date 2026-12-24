@@ -3367,6 +3367,167 @@ fn the_assignments_are_written_one_student_a_row_and_a_period_at_a_time() {
     std::fs::remove_dir_all(&dir).expect("the temporary directory should be removable");
 }
 
+/// One student can be assigned or unassigned to a subject across all active periods in one op
+///
+/// Exercises `doc.assignments.set_for_all_periods(subject, student, assigned)`:
+/// assigning and unassigning across periods where both student and subject are
+/// active while skipping periods excluded by either, no-ops when already in the
+/// target state or sharing no active periods, single-step undo/redo with the
+/// op's own label and empty warnings, handles and raw ids interchangeably, and
+/// rejecting stale, foreign, or mistyped arguments.
+#[test]
+fn assignments_are_set_for_one_student_across_all_periods() {
+    use collomatique_ops::AssignmentsUpdateOp;
+
+    let dir = workspace("assignments-set-for-all-periods");
+    let source = example_copy(&dir, "source.collomatique");
+    let target = dir.join("assigned.collomatique");
+
+    let before = reload(&source);
+    let before_inner = before.get_inner_data();
+    let subject_id = before_inner
+        .params
+        .subjects
+        .ordered_subject_list
+        .keys()
+        .next()
+        .expect("the example has at least one subject");
+    let student_id = before_inner
+        .params
+        .students
+        .student_map
+        .keys()
+        .next()
+        .expect("the example has at least one student");
+
+    let assign_label =
+        AssignmentsUpdateOp::AssignAllPeriods(student_id, subject_id, true).get_desc();
+    let unassign_label =
+        AssignmentsUpdateOp::AssignAllPeriods(student_id, subject_id, false).get_desc();
+
+    run(
+        include_str!("scripts/assignments_set_for_all_periods.py"),
+        |globals| {
+            globals.set_item("source", &source)?;
+            globals.set_item("target", &target)?;
+            globals.set_item("assign_label", &assign_label)?;
+            globals.set_item("unassign_label", &unassign_label)?;
+            Ok(())
+        },
+    );
+
+    // Verify what the script persisted right after `set_for_all_periods(..., True)`.
+    let written = reload(&target);
+    let after_params = &written.get_inner_data().params;
+    let period_ids: Vec<_> = after_params.periods.period_ids().collect();
+    assert_eq!(period_ids.len(), 4);
+    let (p0, p1, p2, p3) = (period_ids[0], period_ids[1], period_ids[2], period_ids[3]);
+
+    assert!(
+        after_params
+            .assignments
+            .students(p0, subject_id)
+            .is_some_and(|s| s.contains(&student_id)),
+        "student must be assigned on active period p0"
+    );
+    assert!(
+        after_params
+            .assignments
+            .students(p1, subject_id)
+            .is_some_and(|s| s.contains(&student_id)),
+        "student must be assigned on active period p1"
+    );
+    assert!(
+        after_params.assignments.students(p2, subject_id).is_none(),
+        "excluded subject period p2 must remain empty"
+    );
+    assert!(
+        !after_params
+            .assignments
+            .students(p3, subject_id)
+            .is_some_and(|s| s.contains(&student_id)),
+        "excluded student period p3 must not contain the student"
+    );
+
+    std::fs::remove_dir_all(&dir).expect("the temporary directory should be removable");
+}
+
+/// All non-excluded students can be assigned or cleared for a subject across all active periods
+///
+/// Exercises `doc.assignments.set_all_for_all_periods(subject, assigned)`:
+/// filling and emptying every active period of a subject while skipping periods
+/// where the subject does not run and students excluded per period, no-ops when
+/// already in the target state or when a subject has no active periods,
+/// single-step undo/redo with the op's own label and empty warnings, handles
+/// and raw ids interchangeably, and rejecting stale, foreign, or mistyped
+/// arguments.
+#[test]
+fn assignments_are_set_for_all_students_across_all_periods() {
+    use collomatique_ops::AssignmentsUpdateOp;
+
+    let dir = workspace("assignments-set-all-for-all-periods");
+    let source = example_copy(&dir, "source.collomatique");
+    let target = dir.join("assigned_all.collomatique");
+
+    let before = reload(&source);
+    let before_inner = before.get_inner_data();
+    let subject_id = before_inner
+        .params
+        .subjects
+        .ordered_subject_list
+        .keys()
+        .next()
+        .expect("the example has at least one subject");
+    let students: Vec<_> = before_inner.params.students.student_map.keys().collect();
+    assert!(students.len() >= 4);
+    let everybody: BTreeSet<_> = students.iter().copied().collect();
+    let (excl_p0, excl_p1) = (students[0], students[1]);
+
+    let assign_all_label = AssignmentsUpdateOp::AssignAllForAllPeriods(subject_id, true).get_desc();
+    let unassign_all_label =
+        AssignmentsUpdateOp::AssignAllForAllPeriods(subject_id, false).get_desc();
+
+    run(
+        include_str!("scripts/assignments_set_all_for_all_periods.py"),
+        |globals| {
+            globals.set_item("source", &source)?;
+            globals.set_item("target", &target)?;
+            globals.set_item("assign_all_label", &assign_all_label)?;
+            globals.set_item("unassign_all_label", &unassign_all_label)?;
+            Ok(())
+        },
+    );
+
+    // Verify what the script persisted right after `set_all_for_all_periods(..., True)`.
+    let written = reload(&target);
+    let after_params = &written.get_inner_data().params;
+    let period_ids: Vec<_> = after_params.periods.period_ids().collect();
+    assert!(period_ids.len() >= 3);
+    let (p0, p1, p2) = (period_ids[0], period_ids[1], period_ids[2]);
+
+    let mut expected_p0 = everybody.clone();
+    expected_p0.remove(&excl_p0);
+    let mut expected_p1 = everybody;
+    expected_p1.remove(&excl_p1);
+
+    assert_eq!(
+        after_params.assignments.students(p0, subject_id),
+        Some(&expected_p0),
+        "p0 must hold every student except excl_p0"
+    );
+    assert_eq!(
+        after_params.assignments.students(p1, subject_id),
+        Some(&expected_p1),
+        "p1 must hold every student except excl_p1"
+    );
+    assert!(
+        after_params.assignments.students(p2, subject_id).is_none(),
+        "excluded subject period p2 must remain empty"
+    );
+
+    std::fs::remove_dir_all(&dir).expect("the temporary directory should be removable");
+}
+
 /// The week patterns are added, rewritten and removed from python
 ///
 /// The tenth family of the ops mirror, and the one whose removal *keeps* what

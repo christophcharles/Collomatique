@@ -315,7 +315,7 @@ colloscope, export config).
 | Subjects (6) | `doc.subjects.add(SubjectData)`, `.update(s, SubjectData)`, `.remove(s)`, `.move_up(s)`, `.move_down(s)`, `.set_period_status(s, p, active)` |
 | Teachers (3) | `doc.teachers.add/update/remove` |
 | Students (3) | `doc.students.add/update/remove` |
-| Assignments (3) | `doc.assignments.set(p, subj, student, assigned)`, `.set_all(p, subj, assigned)`, `.duplicate_previous_period(p)` |
+| Assignments (5) | `doc.assignments.set(p, subj, student, assigned)`, `.set_all(p, subj, assigned)`, `.set_for_all_periods(subj, student, assigned)`, `.set_all_for_all_periods(subj, assigned)`, `.duplicate_previous_period(p)` |
 | WeekPatterns (3) | `doc.week_patterns.add/update/remove` |
 | Slots (5) | `doc.slots.add(SlotData)`, `.update(slot, SlotData)`, `.remove(slot)`, `.move_up/.move_down` — the value names its subject (§2), which is fixed at creation |
 | Incompatibilities (3) | `doc.incompats.add/update/remove` |
@@ -361,6 +361,12 @@ colloscope, export config).
 > subject's group list for a mapping of `{period: group_list_or_None}` in one
 > undo slot, leaving omitted periods untouched, validating atomically, and
 > reporting any cascade repairs on the `OpResult`.
+>
+> **Added since**, on the `direct_colloscope` branch: `assignments.set_for_all_periods(subject, student, assigned)`
+> and `assignments.set_all_for_all_periods(subject, assigned)`, mirroring
+> `AssignAllPeriods` and `AssignAllForAllPeriods`. Assign or unassign one
+> student (or every non-excluded student) for a subject across every active
+> period in one undo slot, skipping periods excluded by the subject or student.
 >
 > **Changed since**, with unified group lists: there is no longer any
 > distinction between automatic and prefilled group lists (`Filling`,
