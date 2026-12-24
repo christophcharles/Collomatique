@@ -9,26 +9,28 @@ pub(crate) enum CellState {
     Unavailable,
     /// At least 1 common active period, enrolled in 0 of them.
     None,
-    /// At least 1 common active period, enrolled in all of them.
+    /// Enrolled in every period of the document (requires at least 1 period,
+    /// and both the student and subject active on all of them).
     All,
-    /// At least 2 common active periods, enrolled in a strict non-empty subset.
+    /// Enrolled in a non-empty strict subset of the document's periods
+    /// (whether due to selective enrollment, student absence, or subject inactivity).
     Partial {
         /// 0-based document period indices where the student is enrolled.
         assigned_period_indices: Vec<usize>,
-        /// Total number of periods where both the student and subject are active.
-        common_active_count: usize,
+        /// Total number of periods in the document.
+        total_period_count: usize,
     },
 }
 
 impl CellState {
     /// Compact label displayed inside the cell for [`CellState::Partial`]:
     /// `"P1, P3"` when `assigned_period_indices.len() <= 3` (1-based indices),
-    /// otherwise `"{k}/{n}"` (e.g. `"4/6"`).
+    /// otherwise `"{k}/{n}"` (e.g. `"4/6"` out of total document periods).
     pub fn partial_label(&self) -> Option<String> {
         match self {
             Self::Partial {
                 assigned_period_indices,
-                common_active_count,
+                total_period_count,
             } => {
                 if assigned_period_indices.len() <= 3 {
                     let parts: Vec<String> = assigned_period_indices
@@ -40,7 +42,7 @@ impl CellState {
                     Some(format!(
                         "{}/{}",
                         assigned_period_indices.len(),
-                        common_active_count
+                        total_period_count
                     ))
                 }
             }
@@ -72,23 +74,21 @@ impl CellState {
                 if period_count <= 1 {
                     format!("{header}\nInscrit\nCliquer pour modifier")
                 } else {
-                    format!(
-                        "{header}\nInscrit sur toutes les périodes disponibles\nCliquer pour modifier"
-                    )
+                    format!("{header}\nInscrit sur toutes les périodes\nCliquer pour modifier")
                 }
             }
             Self::Partial {
                 assigned_period_indices,
-                common_active_count,
+                total_period_count,
             } => {
                 let periods_list: Vec<String> = assigned_period_indices
                     .iter()
                     .map(|&idx| format!("P{}", idx + 1))
                     .collect();
                 format!(
-                    "{header}\nInscrit sur {} / {} périodes disponibles ({})\nCliquer pour modifier",
+                    "{header}\nInscrit sur {} / {} périodes ({})\nCliquer pour modifier",
                     assigned_period_indices.len(),
-                    common_active_count,
+                    total_period_count,
                     periods_list.join(", ")
                 )
             }
@@ -351,12 +351,12 @@ fn compute_cell_state(
         CellState::Unavailable
     } else if assigned_period_indices.is_empty() {
         CellState::None
-    } else if assigned_period_indices.len() == common_active_count {
+    } else if assigned_period_indices.len() == ordered_periods.len() {
         CellState::All
     } else {
         CellState::Partial {
             assigned_period_indices,
-            common_active_count,
+            total_period_count: ordered_periods.len(),
         }
     }
 }
@@ -670,6 +670,9 @@ mod tests {
             if p == p1 || p == p2 || p == p4 || p == p5 {
                 set.insert(st_partial_long);
             }
+            if p != p1 {
+                set.insert(st_absent_p1);
+            }
             apply(
                 &mut data,
                 Op::Assignment(AssignmentOp::SetRow(p, subj_all, set)),
@@ -702,7 +705,7 @@ mod tests {
             cell(st_partial_short, subj_all),
             &CellState::Partial {
                 assigned_period_indices: vec![0, 2],
-                common_active_count: 6,
+                total_period_count: 6,
             }
         );
         assert_eq!(
@@ -714,7 +717,7 @@ mod tests {
             cell(st_partial_long, subj_all),
             &CellState::Partial {
                 assigned_period_indices: vec![0, 1, 3, 4],
-                common_active_count: 6,
+                total_period_count: 6,
             }
         );
         assert_eq!(
@@ -722,10 +725,33 @@ mod tests {
             Some("4/6")
         );
 
+        // st_absent_p1 is enrolled on all 5 periods they are present, but absent on p1 -> Partial ("5/6"), not All.
+        assert_eq!(
+            cell(st_absent_p1, subj_all),
+            &CellState::Partial {
+                assigned_period_indices: vec![1, 2, 3, 4, 5],
+                total_period_count: 6,
+            }
+        );
+        assert_eq!(
+            cell(st_absent_p1, subj_all).partial_label().as_deref(),
+            Some("5/6")
+        );
+
         // st_absent_p1 has no common active period with subj_p1_only -> Unavailable.
         assert_eq!(cell(st_absent_p1, subj_p1_only), &CellState::Unavailable);
-        // st_all has 1 common active period with subj_p1_only and is enrolled -> All.
-        assert_eq!(cell(st_all, subj_p1_only), &CellState::All);
+        // st_all is enrolled on p1 (the only active period of subj_p1_only), out of 6 total periods -> Partial ("P1"), not All.
+        assert_eq!(
+            cell(st_all, subj_p1_only),
+            &CellState::Partial {
+                assigned_period_indices: vec![0],
+                total_period_count: 6,
+            }
+        );
+        assert_eq!(
+            cell(st_all, subj_p1_only).partial_label().as_deref(),
+            Some("P1")
+        );
         // subj_inactive has 0 active periods -> Unavailable for everyone.
         assert_eq!(cell(st_all, subj_inactive), &CellState::Unavailable);
         // st_absent_all is excluded from all periods -> Unavailable for every subject & dimmed row.
