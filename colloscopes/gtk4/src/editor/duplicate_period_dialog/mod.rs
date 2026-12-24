@@ -1,0 +1,372 @@
+//! Reusable modal dialog for duplicating a period's data (presences or group-list associations)
+//! onto one or more target periods with a live diff preview.
+
+mod canvas;
+mod model;
+
+use std::collections::BTreeSet;
+
+use gtk::prelude::{
+    AdjustmentExt, BoxExt, ButtonExt, GridExt, GtkWindowExt, OrientableExt, WidgetExt,
+};
+use relm4::{ComponentParts, ComponentSender, SimpleComponent, adw, gtk};
+
+use collomatique_state_colloscopes::PeriodId;
+
+use canvas::DuplicatePeriodCanvas;
+pub(crate) use model::{
+    DuplicateCell, DuplicatePeriodColumn, DuplicatePeriodDialogData, DuplicatePeriodRow,
+};
+
+const SCROLLBAR_SHOW_HYSTERESIS_PX: f64 = 16.0;
+
+pub struct Dialog {
+    hidden: bool,
+    move_front: bool,
+    data: Option<DuplicatePeriodDialogData>,
+    selected_targets: BTreeSet<PeriodId>,
+    canvas: DuplicatePeriodCanvas,
+}
+
+impl Dialog {
+    fn window_title(&self) -> &str {
+        self.data
+            .as_ref()
+            .map(|d| d.title.as_str())
+            .unwrap_or("Dupliquer la période")
+    }
+
+    fn subtitle(&self) -> &str {
+        self.data
+            .as_ref()
+            .map(|d| d.subtitle.as_str())
+            .unwrap_or("")
+    }
+
+    fn selection_summary(&self) -> String {
+        self.data
+            .as_ref()
+            .map(|d| d.selection_summary(&self.selected_targets))
+            .unwrap_or_default()
+    }
+
+    fn target_count(&self) -> usize {
+        self.data
+            .as_ref()
+            .map(DuplicatePeriodDialogData::target_count)
+            .unwrap_or(0)
+    }
+
+    fn all_targets_selected(&self) -> bool {
+        self.data
+            .as_ref()
+            .is_some_and(|d| d.all_targets_selected(&self.selected_targets))
+    }
+}
+
+#[derive(Debug)]
+pub enum DialogInput {
+    Open(DuplicatePeriodDialogData),
+    ToggleTarget(PeriodId),
+    SelectAll,
+    DeselectAll,
+    Cancel,
+    Accept,
+}
+
+#[derive(Debug)]
+pub enum DialogOutput {
+    Accepted(PeriodId, BTreeSet<PeriodId>),
+    /// The dialog just closed: whoever owns the window underneath should bring
+    /// it back to the front, because Windows will not do it on its own.
+    PresentParent,
+}
+
+#[relm4::component(pub)]
+impl SimpleComponent for Dialog {
+    type Init = ();
+    type Input = DialogInput;
+    type Output = DialogOutput;
+
+    view! {
+        #[root]
+        root_window = adw::Window {
+            set_modal: true,
+            set_resizable: true,
+            set_hide_on_close: true,
+            set_default_width: 880,
+            set_default_height: 540,
+            set_size_request: (-1, -1),
+            #[watch]
+            set_visible: !model.hidden,
+            #[watch]
+            set_title: Some(model.window_title()),
+            connect_close_request[sender] => move |_| {
+                sender.input(DialogInput::Cancel);
+                gtk::glib::Propagation::Stop
+            },
+            add_controller = gtk::EventControllerKey {
+                connect_key_pressed[sender] => move |_, key, _, _| {
+                    if key == gtk::gdk::Key::Escape {
+                        sender.input(DialogInput::Cancel);
+                        gtk::glib::Propagation::Stop
+                    } else {
+                        gtk::glib::Propagation::Proceed
+                    }
+                }
+            },
+
+            adw::ToolbarView {
+                add_top_bar = &adw::HeaderBar {
+                    set_show_start_title_buttons: false,
+                    set_show_end_title_buttons: false,
+                    #[wrap(Some)]
+                    set_title_widget = &adw::WindowTitle {
+                        #[watch]
+                        set_title: model.window_title(),
+                    },
+                    pack_start = &gtk::Button {
+                        set_label: "Annuler",
+                        connect_clicked => DialogInput::Cancel,
+                    },
+                    pack_end = &gtk::Button {
+                        set_label: "Valider",
+                        add_css_class: "suggested-action",
+                        #[watch]
+                        set_sensitive: !model.selected_targets.is_empty(),
+                        #[watch]
+                        set_tooltip_text: if model.selected_targets.is_empty() {
+                            Some("Sélectionnez au moins une période cible")
+                        } else {
+                            None
+                        },
+                        connect_clicked => DialogInput::Accept,
+                    },
+                },
+
+                #[wrap(Some)]
+                set_content = &gtk::Box {
+                    set_orientation: gtk::Orientation::Vertical,
+                    set_hexpand: true,
+                    set_vexpand: true,
+                    set_margin_top: 14,
+                    set_margin_bottom: 16,
+                    set_margin_start: 16,
+                    set_margin_end: 16,
+                    set_spacing: 12,
+
+                    // Top bar above table: subtitle + live summary on left, bulk selection actions on right
+                    gtk::Box {
+                        set_orientation: gtk::Orientation::Horizontal,
+                        set_hexpand: true,
+                        set_spacing: 12,
+                        set_valign: gtk::Align::Center,
+
+                        gtk::Box {
+                            set_orientation: gtk::Orientation::Vertical,
+                            set_hexpand: true,
+                            set_spacing: 2,
+
+                            gtk::Label {
+                                set_use_markup: false,
+                                set_halign: gtk::Align::Start,
+                                set_xalign: 0.0,
+                                set_wrap: true,
+                                #[watch]
+                                set_label: model.subtitle(),
+                            },
+
+                            gtk::Label {
+                                add_css_class: "dimmed",
+                                add_css_class: "caption",
+                                set_use_markup: false,
+                                set_halign: gtk::Align::Start,
+                                set_xalign: 0.0,
+                                #[watch]
+                                set_label: &model.selection_summary(),
+                            },
+                        },
+
+                        gtk::Box {
+                            set_orientation: gtk::Orientation::Horizontal,
+                            set_spacing: 6,
+                            set_valign: gtk::Align::Center,
+                            #[watch]
+                            set_visible: model.target_count() >= 2,
+
+                            gtk::Button {
+                                add_css_class: "flat",
+                                set_label: "Tout sélectionner",
+                                #[watch]
+                                set_sensitive: !model.all_targets_selected(),
+                                #[watch]
+                                set_tooltip_text: Some(if model.all_targets_selected() {
+                                    "Toutes les périodes cibles sont déjà sélectionnées"
+                                } else {
+                                    "Sélectionner toutes les périodes cibles"
+                                }),
+                                connect_clicked => DialogInput::SelectAll,
+                            },
+
+                            gtk::Button {
+                                add_css_class: "flat",
+                                set_label: "Tout désélectionner",
+                                #[watch]
+                                set_sensitive: !model.selected_targets.is_empty(),
+                                #[watch]
+                                set_tooltip_text: Some(if model.selected_targets.is_empty() {
+                                    "Aucune période cible sélectionnée"
+                                } else {
+                                    "Désélectionner toutes les périodes cibles"
+                                }),
+                                connect_clicked => DialogInput::DeselectAll,
+                            },
+                        },
+                    },
+
+                    // Preview table card
+                    gtk::Box {
+                        add_css_class: "card",
+                        set_overflow: gtk::Overflow::Hidden,
+                        set_hexpand: true,
+                        set_vexpand: true,
+
+                        gtk::Grid {
+                            set_hexpand: true,
+                            set_vexpand: true,
+
+                            #[local_ref]
+                            attach[0, 0, 1, 1] = canvas_widget -> DuplicatePeriodCanvas {
+                                set_hexpand: true,
+                                set_vexpand: true,
+                            },
+
+                            #[name(vscrollbar)]
+                            attach[1, 0, 1, 1] = &gtk::Scrollbar {
+                                set_orientation: gtk::Orientation::Vertical,
+                                set_vexpand: true,
+                            },
+
+                            #[name(hscrollbar)]
+                            attach[0, 1, 1, 1] = &gtk::Scrollbar {
+                                set_orientation: gtk::Orientation::Horizontal,
+                                set_hexpand: true,
+                            },
+                        },
+                    },
+                },
+            },
+        }
+    }
+
+    fn init(
+        _params: Self::Init,
+        root: Self::Root,
+        sender: ComponentSender<Self>,
+    ) -> ComponentParts<Self> {
+        let canvas = DuplicatePeriodCanvas::new();
+        {
+            let input_sender = sender.input_sender().clone();
+            canvas.set_on_toggle_period(move |period_id| {
+                input_sender.emit(DialogInput::ToggleTarget(period_id));
+            });
+        }
+
+        let model = Dialog {
+            hidden: true,
+            move_front: false,
+            data: None,
+            selected_targets: BTreeSet::new(),
+            canvas,
+        };
+
+        let canvas_widget = &model.canvas;
+        let widgets = view_output!();
+
+        let hadj = model.canvas.hadjustment();
+        let vadj = model.canvas.vadjustment();
+        widgets.hscrollbar.set_adjustment(Some(&hadj));
+        widgets.vscrollbar.set_adjustment(Some(&vadj));
+
+        bind_scrollbar_auto_visibility(&hadj, &widgets.hscrollbar);
+        bind_scrollbar_auto_visibility(&vadj, &widgets.vscrollbar);
+
+        ComponentParts { model, widgets }
+    }
+
+    fn update(&mut self, msg: Self::Input, sender: ComponentSender<Self>) {
+        self.move_front = false;
+        match msg {
+            DialogInput::Open(data) => {
+                // Intentionally start with no targets selected.
+                self.selected_targets.clear();
+                self.canvas
+                    .set_data(Some(data.clone()), &self.selected_targets);
+                self.data = Some(data);
+                self.hidden = false;
+                self.move_front = true;
+            }
+            DialogInput::ToggleTarget(period_id) => {
+                if let Some(data) = &self.data
+                    && data.toggle_target(&mut self.selected_targets, period_id)
+                {
+                    self.canvas.set_selected_targets(&self.selected_targets);
+                }
+            }
+            DialogInput::SelectAll => {
+                if let Some(data) = &self.data
+                    && data.select_all_targets(&mut self.selected_targets)
+                {
+                    self.canvas.set_selected_targets(&self.selected_targets);
+                }
+            }
+            DialogInput::DeselectAll => {
+                if DuplicatePeriodDialogData::deselect_all_targets(&mut self.selected_targets) {
+                    self.canvas.set_selected_targets(&self.selected_targets);
+                }
+            }
+            DialogInput::Cancel => {
+                if !self.hidden {
+                    self.hidden = true;
+                    sender.output(DialogOutput::PresentParent).unwrap();
+                }
+            }
+            DialogInput::Accept => {
+                if !self.hidden && !self.selected_targets.is_empty() {
+                    self.hidden = true;
+                    sender.output(DialogOutput::PresentParent).unwrap();
+                    if let Some(source_id) = self.data.as_ref().map(|d| d.source_period_id) {
+                        let targets = self.selected_targets.clone();
+                        sender
+                            .output(DialogOutput::Accepted(source_id, targets))
+                            .unwrap();
+                    }
+                }
+            }
+        }
+    }
+
+    fn post_view(&self, widgets: &mut Self::Widgets, _sender: ComponentSender<Self>) {
+        if self.move_front {
+            widgets.root_window.present();
+        }
+    }
+}
+
+fn bind_scrollbar_auto_visibility(adj: &gtk::Adjustment, scrollbar: &gtk::Scrollbar) {
+    let update = {
+        let sb = scrollbar.clone();
+        move |a: &gtk::Adjustment| {
+            let overflow = a.upper() - a.page_size();
+            if sb.is_visible() {
+                if overflow <= 0.5 {
+                    sb.set_visible(false);
+                }
+            } else if overflow > SCROLLBAR_SHOW_HYSTERESIS_PX {
+                sb.set_visible(true);
+            }
+        }
+    };
+    update(adj);
+    adj.connect_changed(update);
+}

@@ -16,8 +16,8 @@ pub struct PeriodPopoverOpenData {
     pub summary: String,
     pub can_merge: bool,
     pub can_cut: bool,
-    pub has_previous_period: bool,
-    pub copy_previous_tooltip: String,
+    pub can_duplicate: bool,
+    pub duplicate_tooltip: String,
     pub associated_subject_count: usize,
     pub pointing_to: gtk::gdk::Rectangle,
 }
@@ -29,8 +29,8 @@ pub struct PeriodPopoverSyncData {
     pub summary: String,
     pub can_merge: bool,
     pub can_cut: bool,
-    pub has_previous_period: bool,
-    pub copy_previous_tooltip: String,
+    pub can_duplicate: bool,
+    pub duplicate_tooltip: String,
     pub associated_subject_count: usize,
 }
 
@@ -43,7 +43,7 @@ pub enum PeriodPopoverInput {
     MergeWithPreviousClicked,
     CutClicked,
     EditDurationClicked,
-    CopyPreviousClicked,
+    DuplicateClicked,
     ClearClicked,
     ConfigurePeriodsClicked,
     DeleteClicked,
@@ -54,7 +54,7 @@ pub enum PeriodPopoverOutput {
     MergeWithPrevious(PeriodId),
     Cut(PeriodId),
     EditDuration(PeriodId),
-    CopyPrevious(PeriodId),
+    Duplicate(PeriodId),
     Clear(PeriodId),
     ConfigurePeriods,
     Delete(PeriodId),
@@ -68,8 +68,8 @@ pub struct Popover {
     summary: String,
     can_merge: bool,
     can_cut: bool,
-    has_previous_period: bool,
-    copy_previous_tooltip: String,
+    can_duplicate: bool,
+    duplicate_tooltip: String,
     associated_subject_count: usize,
     pending_popup: Option<gtk::gdk::Rectangle>,
     pending_popdown: bool,
@@ -230,10 +230,10 @@ impl Component for Popover {
                         add_css_class: "flat",
                         set_hexpand: true,
                         #[watch]
-                        set_sensitive: model.has_previous_period,
+                        set_sensitive: model.can_duplicate,
                         #[watch]
-                        set_tooltip_text: Some(&model.copy_previous_tooltip),
-                        connect_clicked => PeriodPopoverInput::CopyPreviousClicked,
+                        set_tooltip_text: Some(&model.duplicate_tooltip),
+                        connect_clicked => PeriodPopoverInput::DuplicateClicked,
 
                         gtk::Box {
                             set_orientation: gtk::Orientation::Horizontal,
@@ -247,7 +247,7 @@ impl Component for Popover {
                                 set_use_markup: false,
                                 set_halign: gtk::Align::Start,
                                 set_xalign: 0.0,
-                                set_label: "Copier la période précédente",
+                                set_label: "Dupliquer la période…",
                             },
                         },
                     },
@@ -382,8 +382,8 @@ impl Component for Popover {
             summary: String::new(),
             can_merge: false,
             can_cut: false,
-            has_previous_period: false,
-            copy_previous_tooltip: String::new(),
+            can_duplicate: false,
+            duplicate_tooltip: String::new(),
             associated_subject_count: 0,
             pending_popup: None,
             pending_popdown: false,
@@ -407,8 +407,8 @@ impl Component for Popover {
                 self.summary = data.summary;
                 self.can_merge = data.can_merge;
                 self.can_cut = data.can_cut;
-                self.has_previous_period = data.has_previous_period;
-                self.copy_previous_tooltip = data.copy_previous_tooltip;
+                self.can_duplicate = data.can_duplicate;
+                self.duplicate_tooltip = data.duplicate_tooltip;
                 self.associated_subject_count = data.associated_subject_count;
                 self.pending_popup = Some(data.pointing_to);
             }
@@ -421,8 +421,8 @@ impl Component for Popover {
                 self.summary = data.summary;
                 self.can_merge = data.can_merge;
                 self.can_cut = data.can_cut;
-                self.has_previous_period = data.has_previous_period;
-                self.copy_previous_tooltip = data.copy_previous_tooltip;
+                self.can_duplicate = data.can_duplicate;
+                self.duplicate_tooltip = data.duplicate_tooltip;
                 self.associated_subject_count = data.associated_subject_count;
             }
             PeriodPopoverInput::Close => {
@@ -450,11 +450,11 @@ impl Component for Popover {
             PeriodPopoverInput::EditDurationClicked => {
                 self.trigger_action(root, &sender, PeriodPopoverOutput::EditDuration);
             }
-            PeriodPopoverInput::CopyPreviousClicked => {
-                if !self.has_previous_period {
+            PeriodPopoverInput::DuplicateClicked => {
+                if !self.can_duplicate {
                     return;
                 }
-                self.trigger_action(root, &sender, PeriodPopoverOutput::CopyPrevious);
+                self.trigger_action(root, &sender, PeriodPopoverOutput::Duplicate);
             }
             PeriodPopoverInput::ClearClicked => {
                 if self.associated_subject_count == 0 {

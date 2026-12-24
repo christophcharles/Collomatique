@@ -679,8 +679,11 @@ mod tests {
                 short_title: format!("P{}", c + 1),
                 full_title: format!("Période {}", c + 1),
                 subtitle: format!("Semaine {}", c + 1),
+                full_label: format!("Période {}", c + 1),
                 present_count: num_students,
                 header_tooltip: format!("Période {}", c + 1),
+                can_duplicate: num_periods >= 2,
+                duplicate_tooltip: String::new(),
             })
             .collect();
         let students: Vec<_> = (0..num_students)

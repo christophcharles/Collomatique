@@ -45,6 +45,7 @@ pub enum ColloscopeStudentsInput {
     OpenImportPanel,
     OpenSubjects,
     OpenGeneralPlanning,
+    PresentParent,
 }
 
 #[derive(Debug)]
@@ -54,6 +55,7 @@ pub enum ColloscopeStudentsOutput {
     OpenImportPanel,
     OpenSubjects,
     OpenGeneralPlanning,
+    PresentParent,
 }
 
 pub struct ColloscopeStudents {
@@ -421,6 +423,9 @@ impl SimpleComponent for ColloscopeStudents {
                     info_display::DisplayOutput::OpenGeneralPlanning => {
                         ColloscopeStudentsInput::OpenGeneralPlanning
                     }
+                    info_display::DisplayOutput::PresentParent => {
+                        ColloscopeStudentsInput::PresentParent
+                    }
                 });
 
         let model = ColloscopeStudents {
@@ -564,6 +569,11 @@ impl SimpleComponent for ColloscopeStudents {
                 self.dismiss_all_popovers();
                 sender
                     .output(ColloscopeStudentsOutput::OpenGeneralPlanning)
+                    .unwrap();
+            }
+            ColloscopeStudentsInput::PresentParent => {
+                sender
+                    .output(ColloscopeStudentsOutput::PresentParent)
                     .unwrap();
             }
         }

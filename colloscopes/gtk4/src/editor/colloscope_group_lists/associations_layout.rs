@@ -549,8 +549,8 @@ mod tests {
                 full_label: format!("Période {}", c + 1),
                 active_subject_count: num_rows,
                 associated_subject_count: 0,
-                has_previous_period: c > 0,
-                copy_previous_tooltip: String::new(),
+                can_duplicate: num_cols >= 2,
+                duplicate_tooltip: String::new(),
             })
             .collect();
         let rows: Vec<_> = (0..num_rows)

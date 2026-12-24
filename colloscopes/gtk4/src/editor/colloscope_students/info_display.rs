@@ -1,4 +1,5 @@
 use std::cell::Cell;
+use std::collections::BTreeSet;
 
 use gtk::prelude::{
     AdjustmentExt, BoxExt, ButtonExt, Cast, CastNone, EventControllerExt, GestureSingleExt,
@@ -11,6 +12,7 @@ use collomatique_ops::{GeneralPlanningUpdateOp, StudentsUpdateOp, UpdateOp};
 use collomatique_state_colloscopes::colloscope_params::Parameters;
 use collomatique_state_colloscopes::{PeriodId, StudentId};
 
+use crate::editor::duplicate_period_dialog;
 use crate::editor::entity_dialogs::DirectEditRequest;
 
 use super::contact_popover::{self, ContactField};
@@ -66,8 +68,11 @@ pub enum DisplayInput {
     PeriodMergeWithPrevious(PeriodId),
     PeriodCut(PeriodId),
     PeriodEditDuration(PeriodId),
+    PeriodDuplicate(PeriodId),
     PeriodConfigurePeriods,
     PeriodDelete(PeriodId),
+    DuplicatePeriodAccepted(PeriodId, BTreeSet<PeriodId>),
+    PresentParent,
     PopoverClosed(PopoverKind),
 }
 
@@ -77,6 +82,7 @@ pub enum DisplayOutput {
     DirectEdit(DirectEditRequest),
     OpenImportPanel,
     OpenGeneralPlanning,
+    PresentParent,
 }
 
 pub struct Display {
@@ -88,6 +94,7 @@ pub struct Display {
     contact_popover: Controller<contact_popover::Popover>,
     period_popover: Controller<period_popover::Popover>,
     presence_popover: Controller<presence_popover::Popover>,
+    duplicate_period_dialog: Controller<duplicate_period_dialog::Dialog>,
     open_popover: Option<InfoHitTarget>,
     dismissed_target_on_press: Option<InfoHitTarget>,
 }
@@ -289,6 +296,9 @@ impl Component for Display {
                     period_popover::PeriodPopoverOutput::EditDuration(period_id) => {
                         DisplayInput::PeriodEditDuration(period_id)
                     }
+                    period_popover::PeriodPopoverOutput::Duplicate(period_id) => {
+                        DisplayInput::PeriodDuplicate(period_id)
+                    }
                     period_popover::PeriodPopoverOutput::ConfigurePeriods => {
                         DisplayInput::PeriodConfigurePeriods
                     }
@@ -312,6 +322,16 @@ impl Component for Display {
                     }
                 });
 
+        let duplicate_period_dialog = duplicate_period_dialog::Dialog::builder()
+            .transient_for(&root)
+            .launch(())
+            .forward(sender.input_sender(), |msg| match msg {
+                duplicate_period_dialog::DialogOutput::Accepted(source_id, targets) => {
+                    DisplayInput::DuplicatePeriodAccepted(source_id, targets)
+                }
+                duplicate_period_dialog::DialogOutput::PresentParent => DisplayInput::PresentParent,
+            });
+
         let model = Display {
             params: Parameters::default(),
             info_model: StudentsInfoModel::default(),
@@ -321,6 +341,7 @@ impl Component for Display {
             contact_popover,
             period_popover,
             presence_popover,
+            duplicate_period_dialog,
             open_popover: None,
             dismissed_target_on_press: None,
         };
@@ -547,6 +568,27 @@ impl Component for Display {
                     ))
                     .unwrap();
             }
+            DisplayInput::PeriodDuplicate(source_period_id) => {
+                if let Some(data) = self
+                    .info_model
+                    .build_duplicate_period_dialog_data(source_period_id)
+                {
+                    self.duplicate_period_dialog
+                        .sender()
+                        .send(duplicate_period_dialog::DialogInput::Open(data))
+                        .unwrap();
+                }
+            }
+            DisplayInput::DuplicatePeriodAccepted(source_id, targets) => {
+                sender
+                    .output(DisplayOutput::UpdateOp(UpdateOp::Students(
+                        StudentsUpdateOp::DuplicatePeriodPresence(source_id, targets),
+                    )))
+                    .unwrap();
+            }
+            DisplayInput::PresentParent => {
+                sender.output(DisplayOutput::PresentParent).unwrap();
+            }
             DisplayInput::PeriodConfigurePeriods => {
                 sender.output(DisplayOutput::OpenGeneralPlanning).unwrap();
             }
@@ -664,6 +706,8 @@ impl Display {
             summary: self.info_model.period_presence_summary(col_idx),
             can_merge: period.index > 0,
             can_cut: week_count >= 2,
+            can_duplicate: period.can_duplicate,
+            duplicate_tooltip: period.duplicate_tooltip.clone(),
         })
     }
 
@@ -797,6 +841,8 @@ impl Display {
                     summary: sync.summary,
                     can_merge: sync.can_merge,
                     can_cut: sync.can_cut,
+                    can_duplicate: sync.can_duplicate,
+                    duplicate_tooltip: sync.duplicate_tooltip,
                     pointing_to,
                 },
             ))

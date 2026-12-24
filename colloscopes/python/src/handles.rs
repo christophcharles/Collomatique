@@ -10,10 +10,13 @@
 //! the id it could not find, and the extraction that lets a method take an id
 //! or a handle interchangeably.
 
+use std::collections::BTreeSet;
+
 use pyo3::PyClass;
 use pyo3::exceptions::{PyKeyError, PyTypeError};
 use pyo3::prelude::*;
 use pyo3::pyclass::boolean_struct::True;
+use pyo3::types::{PyBytes, PyString};
 
 use collomatique_state_colloscopes::InnerData;
 
@@ -208,6 +211,44 @@ where
     };
 
     held.then_some(id).ok_or_else(|| not_here::<H>(id))
+}
+
+/// A set of entities passed as an iterable argument
+///
+/// Anything iterable (other than `str` and `bytes`) is accepted — a set, a
+/// list, a tuple, a generator — and every item goes through [argument], so
+/// handles and ids are interchangeable, foreign handles and dead ids raise
+/// `StaleHandleError`, and non-references raise `TypeError`. Two spellings of
+/// the same entity collapse into a single entry, matching `crate::data`'s
+/// `entity_set`.
+pub(crate) fn argument_set<H>(
+    doc: &Py<Document>,
+    what: &str,
+    obj: &Bound<'_, PyAny>,
+) -> PyResult<BTreeSet<RawId<H>>>
+where
+    H: Handle + PyClass<Frozen = True> + Sync,
+    H::IdClass: PyClass<Frozen = True> + Sync,
+{
+    if obj.is_instance_of::<PyString>() || obj.is_instance_of::<PyBytes>() {
+        return Err(PyTypeError::new_err(format!(
+            "{what} must be an iterable of {} or {}, and {} is not one",
+            H::CLASS,
+            <H::IdClass as IdClass>::CLASS,
+            shown(obj, "that value"),
+        )));
+    }
+
+    let items = obj.try_iter().map_err(|_| {
+        PyTypeError::new_err(format!(
+            "{what} must be an iterable of {} or {}, and {} cannot be iterated over",
+            H::CLASS,
+            <H::IdClass as IdClass>::CLASS,
+            shown(obj, "that value"),
+        ))
+    })?;
+
+    items.map(|item| argument::<H>(doc, &item?)).collect()
 }
 
 /// What an argument this document does not hold raises

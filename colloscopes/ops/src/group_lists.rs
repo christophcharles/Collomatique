@@ -37,7 +37,13 @@ pub enum GroupListsUpdateOp {
             Option<collomatique_state_colloscopes::GroupListId>,
         >,
     ),
-    DuplicatePreviousPeriod(collomatique_state_colloscopes::PeriodId),
+    /// Copies all group list associations from the source period to each target
+    /// period in one undo slot, skipping subjects excluded on either period or
+    /// without interrogations.
+    DuplicatePeriodAssociations(
+        collomatique_state_colloscopes::PeriodId,
+        std::collections::BTreeSet<collomatique_state_colloscopes::PeriodId>,
+    ),
     /// Removes every group list the document holds, one `DeleteGroupList` at a
     /// time. Everything that named a list goes with it — the associations, the
     /// colloscope placement rows, the colles left out of range — all of it the
@@ -79,7 +85,7 @@ pub enum GroupListsUpdateError {
     #[error(transparent)]
     UpdateSubjectAssociations(#[from] UpdateSubjectAssociationsError),
     #[error(transparent)]
-    DuplicatePreviousPeriod(#[from] DuplicatePreviousPeriodAssociationsError),
+    DuplicatePeriodAssociations(#[from] DuplicatePeriodAssociationsError),
     #[error(transparent)]
     ClearPeriodAssociations(#[from] ClearPeriodAssociationsError),
     #[error(transparent)]
@@ -149,13 +155,11 @@ pub enum UpdateSubjectAssociationsError {
 }
 
 #[derive(Clone, Debug, Error, Serialize, Deserialize, PartialEq, Eq)]
-pub enum DuplicatePreviousPeriodAssociationsError {
-    /// period id is invalid
+pub enum DuplicatePeriodAssociationsError {
     #[error("invalid period id ({0:?})")]
     InvalidPeriodId(collomatique_state_colloscopes::PeriodId),
-    /// trying to override first period
-    #[error("given period ({0:?}) is the first period")]
-    FirstPeriodHasNoPreviousPeriod(collomatique_state_colloscopes::PeriodId),
+    #[error("source period id ({0:?}) cannot also be a target period")]
+    SourceInTargets(collomatique_state_colloscopes::PeriodId),
 }
 
 /// The one way clearing a period can be wrong. Everything else the coordinates
@@ -505,37 +509,47 @@ impl GroupListsUpdateOp {
 
                 Ok(None)
             }
-            Self::DuplicatePreviousPeriod(period_id) => {
-                let Some(position) = session
-                    .get_data()
-                    .get_inner_data()
-                    .params
-                    .periods
-                    .find_period_position(*period_id)
-                else {
-                    return Err(DuplicatePreviousPeriodAssociationsError::InvalidPeriodId(
-                        *period_id,
-                    )
-                    .into());
-                };
-
-                if position == 0 {
-                    return Err(
-                        DuplicatePreviousPeriodAssociationsError::FirstPeriodHasNoPreviousPeriod(
-                            *period_id,
+            Self::DuplicatePeriodAssociations(source_period_id, target_period_ids) => {
+                {
+                    let params = &session.get_data().get_inner_data().params;
+                    if params
+                        .periods
+                        .find_period_position(*source_period_id)
+                        .is_none()
+                    {
+                        return Err(DuplicatePeriodAssociationsError::InvalidPeriodId(
+                            *source_period_id,
                         )
-                        .into(),
-                    );
+                        .into());
+                    }
+
+                    for target_id in target_period_ids {
+                        if params.periods.find_period_position(*target_id).is_none() {
+                            return Err(DuplicatePeriodAssociationsError::InvalidPeriodId(
+                                *target_id,
+                            )
+                            .into());
+                        }
+                    }
+
+                    if target_period_ids.contains(source_period_id) {
+                        return Err(DuplicatePeriodAssociationsError::SourceInTargets(
+                            *source_period_id,
+                        )
+                        .into());
+                    }
                 }
 
-                let previous_period_id = session
-                    .get_data()
-                    .get_inner_data()
-                    .params
-                    .periods
-                    .period_id_at(position - 1)
-                    .expect("position > 0 checked above");
-                let previous_period_assignments: std::collections::BTreeMap<_, _> = session
+                if target_period_ids.is_empty() {
+                    return Ok(None);
+                }
+
+                // Read once, before the loop: nothing a cascade can answer
+                // touches the subject list or the source period's associations
+                // — no fix creates a subject, excludes one from a period or
+                // removes a group list — so what the loop plans against the
+                // pre-state stays true op after op (the frame rule).
+                let source_period_associations: BTreeMap<_, _> = session
                     .get_data()
                     .get_inner_data()
                     .params
@@ -543,16 +557,10 @@ impl GroupListsUpdateOp {
                     .subjects_associations
                     .iter()
                     .filter_map(|((period, subject), group_list)| {
-                        (period == previous_period_id).then_some((subject, *group_list))
+                        (period == *source_period_id).then_some((subject, *group_list))
                     })
                     .collect();
 
-                // Read once, before the loop: nothing a cascade can answer
-                // touches the subject list or the previous period's
-                // associations — no fix creates a subject, excludes one from a
-                // period or removes a group list — so what the loop plans
-                // against the pre-state stays true op after op (the frame
-                // rule).
                 let subjects = session
                     .get_data()
                     .get_inner_data()
@@ -561,39 +569,40 @@ impl GroupListsUpdateOp {
                     .ordered_subject_list
                     .clone();
 
-                for (subject_id, subject) in subjects.iter() {
-                    let subject_id = &subject_id;
-                    if subject.excluded_periods.contains(period_id) {
-                        continue;
-                    }
-                    if subject.excluded_periods.contains(&previous_period_id) {
-                        continue;
-                    }
-                    if subject.parameters.interrogation_parameters.is_none() {
-                        continue;
-                    }
+                for &target_period_id in target_period_ids {
+                    for (subject_id, subject) in subjects.iter() {
+                        if subject.excluded_periods.contains(&target_period_id) {
+                            continue;
+                        }
+                        if subject.excluded_periods.contains(source_period_id) {
+                            continue;
+                        }
+                        if subject.parameters.interrogation_parameters.is_none() {
+                            continue;
+                        }
 
-                    let previous_group_list_id =
-                        previous_period_assignments.get(subject_id).cloned();
+                        let source_group_list_id =
+                            source_period_associations.get(&subject_id).copied();
 
-                    let result = session
-                        .apply(collomatique_state_colloscopes::Op::GroupList(
-                            collomatique_state_colloscopes::GroupListOp::AssignToSubject(
-                                *period_id,
-                                *subject_id,
-                                previous_group_list_id,
-                            ),
-                        ))
-                        // The same reasoning as the single assignment above,
-                        // with the three prechecks replaced by the loop's own
-                        // filters: the subject runs on both periods and holds
-                        // interrogations, and the group list comes out of a live
-                        // association. Only the colles of the target period can
-                        // be left out of range, and those the cascade trims.
-                        .expect(
-                            "the cascade trims whatever colles the new bound leaves out of range",
-                        );
-                    assert!(result.is_none());
+                        let result = session
+                            .apply(collomatique_state_colloscopes::Op::GroupList(
+                                collomatique_state_colloscopes::GroupListOp::AssignToSubject(
+                                    target_period_id,
+                                    subject_id,
+                                    source_group_list_id,
+                                ),
+                            ))
+                            // The same reasoning as the single assignment above,
+                            // with the three prechecks replaced by the loop's own
+                            // filters: the subject runs on both periods and holds
+                            // interrogations, and the group list comes out of a live
+                            // association. Only the colles of the target period can
+                            // be left out of range, and those the cascade trims.
+                            .expect(
+                                "the cascade trims whatever colles the new bound leaves out of range",
+                            );
+                        assert!(result.is_none());
+                    }
                 }
 
                 Ok(None)
@@ -822,9 +831,10 @@ impl GroupListsUpdateOp {
             GroupListsUpdateOp::UpdateSubjectAssociations(_subject_id, _associations) => {
                 "Modifier les affectations de listes de groupes d'une matière".into()
             }
-            GroupListsUpdateOp::DuplicatePreviousPeriod(_period_id) => {
-                "Dupliquer les listes de groupes d'une période".into()
-            }
+            GroupListsUpdateOp::DuplicatePeriodAssociations(
+                _source_period_id,
+                _target_period_ids,
+            ) => "Dupliquer les associations d'une période".into(),
             GroupListsUpdateOp::DeleteAllGroupLists => {
                 "Supprimer toutes les listes de groupes".into()
             }
@@ -1571,34 +1581,35 @@ mod tests {
         }
     }
 
-    /// The composite: one assignment per subject that runs on both periods and
-    /// holds interrogations, copying what the previous period says — including
-    /// when what it says is « no list at all ». The fixture perturbs three
-    /// coordinates and lets the duplication put two of them back.
+    /// The composite: one assignment per (target period, subject) that runs on
+    /// both source and target periods and holds interrogations, copying what
+    /// the source period says — including when what it says is « no list at all ».
     ///
     /// One of the loop's three filters is structurally shadowed, and no fixture
     /// can catch it: dropping the `interrogation_parameters.is_none()` skip
     /// changes nothing. A subject without interrogations may hold no
     /// association on *any* period — that is
-    /// `Conv:AssociationForSubjectWithoutInterrogations` — so the previous
-    /// period has nothing to copy for it and the assignment it would then write
-    /// is `None` onto a coordinate that is already empty: a perfect no-op. The
-    /// filter is kept because the old body had it, not because it guards
-    /// anything.
+    /// `Conv:AssociationForSubjectWithoutInterrogations` — so the source period
+    /// has nothing to copy for it and the assignment it would then write is
+    /// `None` onto a coordinate that is already empty: a perfect no-op.
     #[test]
-    fn duplicating_copies_the_previous_periods_associations_including_the_absent_ones() {
+    fn duplicating_copies_source_period_associations_to_multiple_targets_including_absent_ones() {
         let mut base = hogwarts();
         let first = period_at(base.get_data(), 0);
         let second = period_at(base.get_data(), 1);
+        let third = period_at(base.get_data(), 2);
         let potions = subject_by_name(base.get_data(), "Potions");
+        let defense = subject_by_name(base.get_data(), "Défense contre les forces du Mal");
+        let metamorphose = subject_by_name(base.get_data(), "Métamorphose");
         let arithmancie = subject_by_name(base.get_data(), "Arithmancie");
         let divination = subject_by_name(base.get_data(), "Divination");
+        let potions_tp = subject_by_name(base.get_data(), "Potions - TP");
         let main = group_list_by_name(base.get_data(), "Liste principale");
         let divination_list = group_list_by_name(base.get_data(), "Divination");
 
-        // Arithmancie uses no list on the first period, so the duplication has
-        // to *remove* the second period's; the two others are copied back onto
-        // coordinates the preparation moved away.
+        // Arithmancie uses no list on `first`, so duplicating `first` -> `{second, third}`
+        // removes Arithmancie's associations on both targets, while restoring modified
+        // associations on `second` and `third`.
         prepare(
             &mut base,
             Op::GroupList(GroupListOp::AssignToSubject(first, arithmancie, None)),
@@ -1611,44 +1622,156 @@ mod tests {
             &mut base,
             Op::GroupList(GroupListOp::AssignToSubject(second, divination, Some(main))),
         );
+        prepare(
+            &mut base,
+            Op::GroupList(GroupListOp::AssignToSubject(third, potions, None)),
+        );
+        prepare(
+            &mut base,
+            Op::GroupList(GroupListOp::AssignToSubject(third, divination, Some(main))),
+        );
 
-        let op = GroupListsUpdateOp::DuplicatePreviousPeriod(second);
-        let (state, warnings) = apply_alone(&base, &op);
+        let op =
+            GroupListsUpdateOp::DuplicatePeriodAssociations(first, BTreeSet::from([second, third]));
+        let (mut state, warnings) = apply_alone(&base, &op);
 
         assert!(warnings.is_empty(), "nothing to repair: {warnings:?}");
-        // The six subjects with interrogations, in list order: the composite
-        // writes every one of them, even where the value does not move.
+        assert_eq!(
+            state.get_undo_name().map(String::as_str),
+            Some("Dupliquer les associations d'une période"),
+        );
+
+        let mut expected_ops = Vec::new();
+        for target in [second, third] {
+            expected_ops.extend([
+                Op::GroupList(GroupListOp::AssignToSubject(target, potions, Some(main))),
+                Op::GroupList(GroupListOp::AssignToSubject(target, defense, Some(main))),
+                Op::GroupList(GroupListOp::AssignToSubject(
+                    target,
+                    metamorphose,
+                    Some(main),
+                )),
+                Op::GroupList(GroupListOp::AssignToSubject(target, arithmancie, None)),
+                Op::GroupList(GroupListOp::AssignToSubject(
+                    target,
+                    divination,
+                    Some(divination_list),
+                )),
+                Op::GroupList(GroupListOp::AssignToSubject(target, potions_tp, Some(main))),
+            ]);
+        }
+
         assert_eq!(
             state.get_data(),
-            expected_document(
-                &base,
-                vec![
-                    Op::GroupList(GroupListOp::AssignToSubject(second, potions, Some(main))),
-                    Op::GroupList(GroupListOp::AssignToSubject(
-                        second,
-                        subject_by_name(base.get_data(), "Défense contre les forces du Mal"),
-                        Some(main),
-                    )),
-                    Op::GroupList(GroupListOp::AssignToSubject(
-                        second,
-                        subject_by_name(base.get_data(), "Métamorphose"),
-                        Some(main),
-                    )),
-                    Op::GroupList(GroupListOp::AssignToSubject(second, arithmancie, None)),
-                    Op::GroupList(GroupListOp::AssignToSubject(
-                        second,
-                        divination,
-                        Some(divination_list),
-                    )),
-                    Op::GroupList(GroupListOp::AssignToSubject(
-                        second,
-                        subject_by_name(base.get_data(), "Potions - TP"),
-                        Some(main),
-                    )),
-                ],
-            )
-            .get_data(),
+            expected_document(&base, expected_ops).get_data(),
         );
+
+        // Single undo restores both target periods at once.
+        state
+            .undo()
+            .expect("duplicating period associations lands as a single undo slot");
+        assert_eq!(state.get_data(), base.get_data());
+    }
+
+    /// Duplicating works in any direction (backwards e.g. P2 -> P1, or
+    /// non-adjacent e.g. P1 -> P3) and skips subjects excluded on either the
+    /// source or the target period.
+    #[test]
+    fn duplicating_works_backwards_and_non_adjacently_and_skips_excluded_subjects() {
+        let mut base = hogwarts();
+        let first = period_at(base.get_data(), 0);
+        let second = period_at(base.get_data(), 1);
+        let third = period_at(base.get_data(), 2);
+        let potions = subject_by_name(base.get_data(), "Potions");
+        let arithmancie = subject_by_name(base.get_data(), "Arithmancie");
+        let divination = subject_by_name(base.get_data(), "Divination");
+        let main = group_list_by_name(base.get_data(), "Liste principale");
+        let divination_list = group_list_by_name(base.get_data(), "Divination");
+
+        // Exclude Arithmancie from `second` (source) and Divination from `first` (target).
+        for (period, subject) in [(second, arithmancie), (first, divination)] {
+            prepare(
+                &mut base,
+                Op::Assignment(AssignmentOp::SetRow(period, subject, BTreeSet::new())),
+            );
+            prepare(
+                &mut base,
+                Op::GroupList(GroupListOp::AssignToSubject(period, subject, None)),
+            );
+            let excluding = Subject {
+                excluded_periods: BTreeSet::from([period]),
+                ..base
+                    .get_data()
+                    .get_inner_data()
+                    .params
+                    .subjects
+                    .find_subject(subject)
+                    .expect("subject should be live")
+                    .clone()
+            };
+            prepare(
+                &mut base,
+                Op::Subject(SubjectOp::Update(subject, excluding)),
+            );
+        }
+
+        // Change Potions on `second` to `divination_list`, and clear Potions on `first` and `third`.
+        prepare(
+            &mut base,
+            Op::GroupList(GroupListOp::AssignToSubject(
+                second,
+                potions,
+                Some(divination_list),
+            )),
+        );
+        prepare(
+            &mut base,
+            Op::GroupList(GroupListOp::AssignToSubject(first, potions, None)),
+        );
+        prepare(
+            &mut base,
+            Op::GroupList(GroupListOp::AssignToSubject(third, potions, None)),
+        );
+
+        // Copy backwards from `second` -> `first`:
+        // - Potions gets `divination_list` on `first`
+        // - Arithmancie is excluded on `second`, so its `first` association (`main`) is untouched
+        // - Divination is excluded on `first`, so it is skipped (stays `None`)
+        let (state_back, warnings) = apply_alone(
+            &base,
+            &GroupListsUpdateOp::DuplicatePeriodAssociations(second, BTreeSet::from([first])),
+        );
+        assert!(warnings.is_empty(), "nothing to repair: {warnings:?}");
+        let assocs = &state_back
+            .get_data()
+            .get_inner_data()
+            .params
+            .group_lists
+            .subjects_associations;
+        assert_eq!(assocs.get(&(first, potions)), Some(&divination_list));
+        assert_eq!(assocs.get(&(first, arithmancie)), Some(&main));
+        assert_eq!(assocs.get(&(first, divination)), None);
+
+        // Copy non-adjacently from `first` -> `third`:
+        // - Potions is `None` on `first`, stays `None` on `third`
+        // - Divination is excluded on `first`, so its `third` association (`divination_list`) is untouched
+        prepare(
+            &mut base,
+            Op::GroupList(GroupListOp::AssignToSubject(third, potions, Some(main))),
+        );
+        let (state_skip, warnings) = apply_alone(
+            &base,
+            &GroupListsUpdateOp::DuplicatePeriodAssociations(first, BTreeSet::from([third])),
+        );
+        assert!(warnings.is_empty(), "nothing to repair: {warnings:?}");
+        let assocs = &state_skip
+            .get_data()
+            .get_inner_data()
+            .params
+            .group_lists
+            .subjects_associations;
+        assert_eq!(assocs.get(&(third, potions)), None);
+        assert_eq!(assocs.get(&(third, divination)), Some(&divination_list));
     }
 
     /// The composite's assignments cascade like any other: a copied list with
@@ -1656,6 +1779,7 @@ mod tests {
     #[test]
     fn duplicating_trims_the_colles_the_copied_lists_no_longer_bound() {
         let mut base = hogwarts();
+        let first = period_at(base.get_data(), 0);
         let second = period_at(base.get_data(), 1);
         let divination = subject_by_name(base.get_data(), "Divination");
         let main = group_list_by_name(base.get_data(), "Liste principale");
@@ -1679,7 +1803,7 @@ mod tests {
             )),
         );
 
-        let op = GroupListsUpdateOp::DuplicatePreviousPeriod(second);
+        let op = GroupListsUpdateOp::DuplicatePeriodAssociations(first, BTreeSet::from([second]));
         let (state, warnings) = apply_alone(&base, &op);
 
         assert_eq!(
@@ -1711,30 +1835,87 @@ mod tests {
         );
     }
 
-    /// The composite's two ops-level prechecks: a period that does not exist,
-    /// and the first period, which has no previous one to copy.
+    /// Empty targets on a valid source is a clean no-op, while invalid source,
+    /// invalid target, and source-in-targets are rejected atomically.
     #[test]
-    fn duplicating_the_first_period_or_a_dead_one_is_refused() {
-        let base = hogwarts();
+    fn duplicating_period_associations_validates_atomically_and_accepts_empty_targets() {
+        let mut base = hogwarts();
         let first = period_at(base.get_data(), 0);
-        let mut session = CascadeSession::new(base.clone());
+        let second = period_at(base.get_data(), 1);
+        let potions = subject_by_name(base.get_data(), "Potions");
 
-        assert_eq!(
-            GroupListsUpdateOp::DuplicatePreviousPeriod(dangling_period())
-                .apply_to_session(&mut session)
-                .unwrap_err(),
-            GroupListsUpdateError::DuplicatePreviousPeriod(
-                DuplicatePreviousPeriodAssociationsError::InvalidPeriodId(dangling_period())
-            ),
+        // Make `first` differ from `second` so any partial mutation would be observable.
+        prepare(
+            &mut base,
+            Op::GroupList(GroupListOp::AssignToSubject(first, potions, None)),
         );
-        assert_eq!(
-            GroupListsUpdateOp::DuplicatePreviousPeriod(first)
-                .apply_to_session(&mut session)
-                .unwrap_err(),
-            GroupListsUpdateError::DuplicatePreviousPeriod(
-                DuplicatePreviousPeriodAssociationsError::FirstPeriodHasNoPreviousPeriod(first)
-            ),
+
+        // Empty targets is a clean no-op.
+        let (state, warnings) = apply_alone(
+            &base,
+            &GroupListsUpdateOp::DuplicatePeriodAssociations(first, BTreeSet::new()),
         );
+        assert!(warnings.is_empty(), "nothing to repair: {warnings:?}");
+        assert_eq!(state.get_data(), base.get_data());
+        assert!(landed_ops(&state).is_empty());
+
+        let mut session = CascadeSession::new(base.clone());
+        for (op, expected) in [
+            (
+                GroupListsUpdateOp::DuplicatePeriodAssociations(dangling_period(), BTreeSet::new()),
+                DuplicatePeriodAssociationsError::InvalidPeriodId(dangling_period()),
+            ),
+            (
+                GroupListsUpdateOp::DuplicatePeriodAssociations(
+                    dangling_period(),
+                    BTreeSet::from([second]),
+                ),
+                DuplicatePeriodAssociationsError::InvalidPeriodId(dangling_period()),
+            ),
+            (
+                GroupListsUpdateOp::DuplicatePeriodAssociations(
+                    dangling_period(),
+                    BTreeSet::from([dangling_period()]),
+                ),
+                DuplicatePeriodAssociationsError::InvalidPeriodId(dangling_period()),
+            ),
+            (
+                GroupListsUpdateOp::DuplicatePeriodAssociations(
+                    first,
+                    BTreeSet::from([second, dangling_period()]),
+                ),
+                DuplicatePeriodAssociationsError::InvalidPeriodId(dangling_period()),
+            ),
+            (
+                GroupListsUpdateOp::DuplicatePeriodAssociations(first, BTreeSet::from([first])),
+                DuplicatePeriodAssociationsError::SourceInTargets(first),
+            ),
+            (
+                GroupListsUpdateOp::DuplicatePeriodAssociations(
+                    first,
+                    BTreeSet::from([second, first]),
+                ),
+                DuplicatePeriodAssociationsError::SourceInTargets(first),
+            ),
+            (
+                GroupListsUpdateOp::DuplicatePeriodAssociations(
+                    first,
+                    BTreeSet::from([first, dangling_period()]),
+                ),
+                DuplicatePeriodAssociationsError::InvalidPeriodId(dangling_period()),
+            ),
+        ] {
+            assert_eq!(
+                op.apply_to_session(&mut session).unwrap_err(),
+                GroupListsUpdateError::DuplicatePeriodAssociations(expected),
+                "{op:?}",
+            );
+            assert_eq!(
+                session.get_data(),
+                base.get_data(),
+                "failed op must not mutate session: {op:?}",
+            );
+        }
     }
 
     /// The wholesale removal, on the fixture that carries every dangle site at

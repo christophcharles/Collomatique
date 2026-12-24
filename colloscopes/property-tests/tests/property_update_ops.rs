@@ -607,28 +607,62 @@ fn gen_teachers(rng: &mut ChaCha8Rng, pools: &Pools, invalid: bool) -> TeachersU
 fn gen_students(rng: &mut ChaCha8Rng, pools: &Pools, invalid: bool) -> StudentsUpdateOp {
     if invalid {
         let ghost = unsafe { StudentId::new(dangling(rng)) };
-        return if rng.random_bool(0.5) {
-            StudentsUpdateOp::DeleteStudent(ghost)
-        } else {
-            let mut student = synth::student(rng, &pools.period_ids);
-            student
-                .excluded_periods
-                .insert(unsafe { PeriodId::new(dangling(rng)) });
-            StudentsUpdateOp::AddNewStudent(student)
+        return match rng.random_range(0..3) {
+            0 => StudentsUpdateOp::DeleteStudent(ghost),
+            1 => {
+                let mut student = synth::student(rng, &pools.period_ids);
+                student
+                    .excluded_periods
+                    .insert(unsafe { PeriodId::new(dangling(rng)) });
+                StudentsUpdateOp::AddNewStudent(student)
+            }
+            _ => {
+                let ghost_period = unsafe { PeriodId::new(dangling(rng)) };
+                if !pools.period_ids.is_empty() && rng.random_bool(0.5) {
+                    let source = pick(rng, &pools.period_ids);
+                    let mut targets = BTreeSet::new();
+                    if rng.random_bool(0.5) {
+                        targets.insert(source);
+                    } else {
+                        targets.insert(ghost_period);
+                    }
+                    StudentsUpdateOp::DuplicatePeriodPresence(source, targets)
+                } else {
+                    StudentsUpdateOp::DuplicatePeriodPresence(ghost_period, BTreeSet::new())
+                }
+            }
         };
     }
 
     let n = pools.student_ids.len();
     let add_w = if n < 10 { 6 } else { 2 };
     let live_w = if n > 0 { 3 } else { 0 };
+    let dup_w = if pools.period_ids.is_empty() { 0 } else { 2 };
 
-    match weighted(rng, &[add_w, live_w, live_w]) {
+    match weighted(rng, &[add_w, live_w, live_w, dup_w]) {
         0 => StudentsUpdateOp::AddNewStudent(synth::student(rng, &pools.period_ids)),
         1 => StudentsUpdateOp::UpdateStudent(
             pick(rng, &pools.student_ids),
             synth::student(rng, &pools.period_ids),
         ),
-        _ => StudentsUpdateOp::DeleteStudent(pick(rng, &pools.student_ids)),
+        2 => StudentsUpdateOp::DeleteStudent(pick(rng, &pools.student_ids)),
+        _ => {
+            let source = pick(rng, &pools.period_ids);
+            let others: Vec<_> = pools
+                .period_ids
+                .iter()
+                .copied()
+                .filter(|&p| p != source)
+                .collect();
+            let mut targets = BTreeSet::new();
+            if !others.is_empty() {
+                let count = rng.random_range(0..=others.len().min(3));
+                for _ in 0..count {
+                    targets.insert(pick(rng, &others));
+                }
+            }
+            StudentsUpdateOp::DuplicatePeriodPresence(source, targets)
+        }
     }
 }
 
@@ -1073,7 +1107,7 @@ fn gen_group_lists(
 ) -> GroupListsUpdateOp {
     if invalid {
         let ghost = unsafe { GroupListId::new(dangling(rng)) };
-        return match rng.random_range(0..6) {
+        return match rng.random_range(0..7) {
             0 => GroupListsUpdateOp::DeleteGroupList(ghost),
             1 => GroupListsUpdateOp::AssignGroupListToSubject(
                 some_period(rng, pools),
@@ -1127,6 +1161,21 @@ fn gen_group_lists(
                             map,
                         )
                     }
+                }
+            }
+            5 => {
+                let ghost_period = unsafe { PeriodId::new(dangling(rng)) };
+                if !pools.period_ids.is_empty() && rng.random_bool(0.5) {
+                    let source = pick(rng, &pools.period_ids);
+                    let mut targets = BTreeSet::new();
+                    if rng.random_bool(0.5) {
+                        targets.insert(source);
+                    } else {
+                        targets.insert(ghost_period);
+                    }
+                    GroupListsUpdateOp::DuplicatePeriodAssociations(source, targets)
+                } else {
+                    GroupListsUpdateOp::DuplicatePeriodAssociations(ghost_period, BTreeSet::new())
                 }
             }
             _ => GroupListsUpdateOp::UpdateGroupList(
@@ -1205,7 +1254,23 @@ fn gen_group_lists(
             (n > 0 && rng.random_bool(0.8)).then(|| pick(rng, &pools.group_list_ids)),
         ),
         3 => GroupListsUpdateOp::DeleteGroupList(pick(rng, &pools.group_list_ids)),
-        4 => GroupListsUpdateOp::DuplicatePreviousPeriod(pick(rng, &pools.period_ids)),
+        4 => {
+            let source = pick(rng, &pools.period_ids);
+            let others: Vec<_> = pools
+                .period_ids
+                .iter()
+                .copied()
+                .filter(|&p| p != source)
+                .collect();
+            let mut targets = BTreeSet::new();
+            if !others.is_empty() {
+                let count = rng.random_range(0..=others.len().min(3));
+                for _ in 0..count {
+                    targets.insert(pick(rng, &others));
+                }
+            }
+            GroupListsUpdateOp::DuplicatePeriodAssociations(source, targets)
+        }
         5 => GroupListsUpdateOp::DeleteAllGroupLists,
         6 => GroupListsUpdateOp::ClearPeriodAssociations(pick(rng, &pools.period_ids)),
         // The generation's composite: one or two fresh lists, each with the

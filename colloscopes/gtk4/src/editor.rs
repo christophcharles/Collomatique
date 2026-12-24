@@ -65,6 +65,7 @@ mod colloscope;
 mod colloscope_group_lists;
 mod colloscope_students;
 mod diagnostics;
+mod duplicate_period_dialog;
 mod entity_dialogs;
 mod export;
 mod export_panel;
@@ -1391,6 +1392,9 @@ impl Component for EditorPanel {
                 }
                 colloscope_students::ColloscopeStudentsOutput::OpenGeneralPlanning => {
                     EditorInput::OpenGeneralPlanning
+                }
+                colloscope_students::ColloscopeStudentsOutput::PresentParent => {
+                    EditorInput::PresentParent
                 }
             });
 

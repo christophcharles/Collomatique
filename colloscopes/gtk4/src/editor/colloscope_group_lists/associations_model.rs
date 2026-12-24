@@ -3,6 +3,9 @@ use collomatique_state_colloscopes::display_config::DisplayConfig;
 use collomatique_state_colloscopes::{GroupListId, PeriodId, SubjectId};
 
 use crate::editor::colloscope::Rgb;
+use crate::editor::duplicate_period_dialog::{
+    DuplicateCell, DuplicatePeriodColumn, DuplicatePeriodDialogData, DuplicatePeriodRow,
+};
 
 use super::overview_model::{
     OverviewPalette, format_group_list_compact_info, format_students_per_group,
@@ -76,8 +79,8 @@ pub(crate) struct AssociationPeriodColumn {
     pub full_label: String,
     pub active_subject_count: usize,
     pub associated_subject_count: usize,
-    pub has_previous_period: bool,
-    pub copy_previous_tooltip: String,
+    pub can_duplicate: bool,
+    pub duplicate_tooltip: String,
 }
 
 impl AssociationPeriodColumn {
@@ -272,8 +275,8 @@ impl AssociationsModel {
 
         // 2. Collect periods in ordered_period_list order.
         let ordered_periods: Vec<PeriodId> = params.periods.ordered_period_list.keys().collect();
+        let can_duplicate = ordered_periods.len() >= 2;
         let mut periods: Vec<AssociationPeriodColumn> = Vec::with_capacity(ordered_periods.len());
-        let mut prev_rendered: Option<String> = None;
 
         for (index, &period_id) in ordered_periods.iter().enumerate() {
             let title = format!("Période {}", index + 1);
@@ -285,10 +288,13 @@ impl AssociationsModel {
             )
             .unwrap_or_else(|_| (index + 1).to_string());
             let full_label = format!("Période {rendered}");
-            let has_previous_period = index > 0;
-            let copy_previous_tooltip = match &prev_rendered {
-                Some(prev) => format!("Copier les associations de la période {prev}"),
-                None => String::from("Première période du planning"),
+            let duplicate_tooltip = if can_duplicate {
+                format!(
+                    "Copier les associations de la période {} vers d'autres périodes",
+                    index + 1
+                )
+            } else {
+                String::from("Au moins deux périodes sont nécessaires pour dupliquer")
             };
 
             periods.push(AssociationPeriodColumn {
@@ -299,10 +305,9 @@ impl AssociationsModel {
                 full_label,
                 active_subject_count: 0,
                 associated_subject_count: 0,
-                has_previous_period,
-                copy_previous_tooltip,
+                can_duplicate,
+                duplicate_tooltip,
             });
-            prev_rendered = Some(rendered);
         }
 
         // 3. Collect subjects with interrogations in colloscope order and build matrix rows.
@@ -395,6 +400,80 @@ impl AssociationsModel {
         let row = self.find_row(subject_id)?;
         let col = self.find_col(period_id)?;
         Some((row, col))
+    }
+
+    /// Build the data payload for the reusable period-duplication modal dialog.
+    ///
+    /// Returns `None` if fewer than 2 periods exist or `source_period_id` is not found.
+    pub(crate) fn build_duplicate_period_dialog_data(
+        &self,
+        source_period_id: PeriodId,
+    ) -> Option<DuplicatePeriodDialogData> {
+        if self.periods.len() < 2 {
+            return None;
+        }
+        let source_col = self
+            .periods
+            .iter()
+            .find(|p| p.period_id == source_period_id)?;
+        let source_short = format!("P{}", source_col.index + 1);
+
+        let periods = self
+            .periods
+            .iter()
+            .map(|p| DuplicatePeriodColumn {
+                period_id: p.period_id,
+                short_title: p.title.clone(),
+                subtitle: p.subtitle.clone(),
+                full_label: p.full_label.clone(),
+                is_source: p.period_id == source_period_id,
+            })
+            .collect();
+
+        let rows = self
+            .rows
+            .iter()
+            .map(|row| {
+                let cells = row
+                    .cells
+                    .iter()
+                    .map(|cell| match cell {
+                        AssociationCellState::Inactive => DuplicateCell::Inactive,
+                        AssociationCellState::Unassigned => DuplicateCell::Text {
+                            key: None,
+                            label: String::from("Aucune"),
+                            is_empty: true,
+                        },
+                        AssociationCellState::Assigned {
+                            group_list_id,
+                            name,
+                        } => DuplicateCell::Text {
+                            key: Some(format!("{group_list_id:?}")),
+                            label: name.clone(),
+                            is_empty: false,
+                        },
+                    })
+                    .collect();
+                DuplicatePeriodRow {
+                    labels: vec![row.name.clone()],
+                    sublabel: Some(row.students_per_group_label.clone()),
+                    row_title: row.name.clone(),
+                    row_bg: None,
+                    cells,
+                }
+            })
+            .collect();
+
+        Some(DuplicatePeriodDialogData {
+            title: format!("Dupliquer la période {source_short}"),
+            subtitle: format!(
+                "Cochez les périodes vers lesquelles copier les associations de {source_short}."
+            ),
+            source_period_id,
+            row_header_titles: vec![String::from("Matière")],
+            periods,
+            rows,
+        })
     }
 }
 
@@ -596,26 +675,23 @@ mod tests {
         assert_eq!(model.periods[0].period_id, p1);
         assert_eq!(model.periods[0].title, "Période 1");
         assert_eq!(model.periods[0].subtitle, "Semaines 1 à 3");
-        assert!(!model.periods[0].has_previous_period);
-        assert_eq!(
-            model.periods[0].copy_previous_tooltip,
-            "Première période du planning"
-        );
+        assert!(model.periods[0].can_duplicate);
+        assert!(model.periods[0].duplicate_tooltip.contains("1"));
         assert_eq!(model.periods[0].active_subject_count, 3);
         assert_eq!(model.periods[0].associated_subject_count, 2);
 
         assert_eq!(model.periods[1].period_id, p2);
         assert_eq!(model.periods[1].title, "Période 2");
         assert_eq!(model.periods[1].subtitle, "Semaine 4");
-        assert!(model.periods[1].has_previous_period);
-        assert!(model.periods[1].copy_previous_tooltip.contains("1"));
+        assert!(model.periods[1].can_duplicate);
+        assert!(model.periods[1].duplicate_tooltip.contains("2"));
         assert_eq!(model.periods[1].active_subject_count, 2);
         assert_eq!(model.periods[1].associated_subject_count, 1);
 
         assert_eq!(model.periods[2].period_id, p3);
         assert_eq!(model.periods[2].title, "Période 3");
         assert_eq!(model.periods[2].subtitle, "Vide");
-        assert!(model.periods[2].has_previous_period);
+        assert!(model.periods[2].can_duplicate);
         assert_eq!(model.periods[2].active_subject_count, 3);
         assert_eq!(model.periods[2].associated_subject_count, 1);
 
@@ -745,5 +821,80 @@ mod tests {
             format_subject_association_summary(3, 2),
             "2 périodes associées sur 3"
         );
+    }
+
+    #[test]
+    fn duplicate_period_dialog_data_requires_at_least_two_periods_and_maps_cells() {
+        let mut data = Data::new();
+        let p1 = add_period_after(&mut data, None);
+        add_weeks(&mut data, p1, 2);
+        let s_maths = add_subject(&mut data, None, "Maths", true, BTreeSet::new());
+        let gl_a = add_group_list(&mut data, "Liste A", 4, 2, 3);
+        apply(
+            &mut data,
+            Op::GroupList(GroupListOp::AssignToSubject(p1, s_maths, Some(gl_a))),
+        );
+
+        // Single period -> cannot duplicate
+        let model_one = AssociationsModel::from_document(
+            &data.get_inner_data().params,
+            &data.get_inner_data().display_config,
+        );
+        assert!(!model_one.periods[0].can_duplicate);
+        assert!(model_one.build_duplicate_period_dialog_data(p1).is_none());
+
+        // Add second period and a subject excluded on p2
+        let p2 = add_period_after(&mut data, Some(p1));
+        add_weeks(&mut data, p2, 2);
+        let _s_phys = add_subject(
+            &mut data,
+            Some(s_maths),
+            "Physique",
+            true,
+            BTreeSet::from([p2]),
+        );
+
+        let inner = data.get_inner_data();
+        let model = AssociationsModel::from_document(&inner.params, &inner.display_config);
+        assert!(model.periods[0].can_duplicate);
+        assert!(model.periods[1].can_duplicate);
+
+        let dialog_data = model
+            .build_duplicate_period_dialog_data(p1)
+            .expect("2 periods allow duplication");
+        assert_eq!(dialog_data.title, "Dupliquer la période P1");
+        assert_eq!(
+            dialog_data.subtitle,
+            "Cochez les périodes vers lesquelles copier les associations de P1."
+        );
+        assert_eq!(dialog_data.source_period_id, p1);
+        assert_eq!(dialog_data.row_header_titles, vec!["Matière"]);
+        assert_eq!(dialog_data.periods.len(), 2);
+        assert!(dialog_data.periods[0].is_source);
+        assert!(!dialog_data.periods[1].is_source);
+        assert_eq!(dialog_data.rows.len(), 2);
+        assert_eq!(dialog_data.rows[0].labels, vec!["Maths"]);
+        assert_eq!(
+            dialog_data.rows[0].cells[0],
+            DuplicateCell::Text {
+                key: Some(format!("{gl_a:?}")),
+                label: String::from("Liste A"),
+                is_empty: false,
+            }
+        );
+        assert_eq!(
+            dialog_data.rows[0].cells[1],
+            DuplicateCell::Text {
+                key: None,
+                label: String::from("Aucune"),
+                is_empty: true,
+            }
+        );
+        assert_eq!(dialog_data.rows[1].labels, vec!["Physique"]);
+        assert_eq!(dialog_data.rows[1].cells[1], DuplicateCell::Inactive);
+
+        // Diff when selecting p2: Maths changes (Aucune -> Liste A), Physique stays inactive.
+        let targets = BTreeSet::from([p2]);
+        assert_eq!(dialog_data.count_modifications(&targets), 1);
     }
 }

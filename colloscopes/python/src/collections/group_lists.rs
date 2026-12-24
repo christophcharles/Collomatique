@@ -12,7 +12,7 @@
 //! Written through `add`, `update`, `duplicate`, `remove` and `remove_all` for
 //! the lists themselves, and through `set_association`,
 //! `set_association_for_all_periods`, `set_subject_associations`,
-//! `duplicate_previous_period` and `clear_associations` for the table beside
+//! `duplicate_period_associations` and `clear_associations` for the table beside
 //! them.
 //!
 //! Both surfaces reach the colloscope, since the list is what bounds it. A
@@ -26,7 +26,7 @@
 //! The family keeps three refusals for the model, and each reaches a script as
 //! `GroupListsError`: a subject that runs no interrogations needs no group list
 //! and takes no association, a subject that does not run on a period holds none
-//! there either, and the first period has no previous one to copy from. What
+//! there either, and a period cannot duplicate its associations onto itself. What
 //! the model could otherwise object to is caught above the write, where the
 //! message can say which argument was wrong: a dead group list, period or
 //! subject is the argument convention's business ([crate::handles::argument]).
@@ -52,7 +52,9 @@ use crate::collections::periods::Period;
 use crate::collections::students::Student;
 use crate::collections::subjects::Subject;
 use crate::data::{GroupListData, Value as _};
-use crate::handles::{Handle, argument, handle_iterator, named, no_such, quoted, shown};
+use crate::handles::{
+    Handle, argument, argument_set, handle_iterator, named, no_such, quoted, shown,
+};
 use crate::ids::{GroupListId, IdClass, PeriodId};
 use crate::results::{AddResult, OpResult};
 use crate::values::nonzero_range;
@@ -478,34 +480,46 @@ impl GroupLists {
         )
     }
 
-    /// Copies the previous period's associations into this one
+    /// Copies a period's associations into one or more target periods
     ///
-    /// The whole point of the op is the second period of a year looking like
-    /// the first: every subject that runs on both periods and holds
-    /// interrogations is given the list the *previous* period gives it — and
-    /// no list at all where the previous period has none, so this really is a
-    /// copy and not a merge.
+    /// For every period in `targets`, every subject that runs on both `source`
+    /// and that target period and holds interrogations is given the list
+    /// `source` gives it — and no list at all where `source` has none, so this
+    /// really is a copy and not a merge. Everything lands in one operation and
+    /// one undo slot.
     ///
-    /// A subject either of the two periods excludes is left exactly as it is,
-    /// and so is one that runs no interrogations: neither could take an
-    /// association here in the first place.
+    /// ```python
+    /// doc.group_lists.duplicate_period_associations(p1, [p2, p3])
+    /// ```
     ///
-    /// The colles of the period being written are measured against the lists
-    /// that land, so the cascade trims whatever they leave out of range, one
-    /// coordinate at a time.
+    /// A subject excluded from `source` or from a target period is left
+    /// untouched on that target, and so is one that runs no interrogations:
+    /// neither could take an association there in the first place. An empty
+    /// `targets` iterable is a valid no-op on a valid `source`.
     ///
-    /// The first period has nothing before it, and asking anyway is refused
-    /// with a `GroupListsError` rather than quietly doing nothing.
-    fn duplicate_previous_period(
+    /// The colles of every target period are measured against the lists that
+    /// land, so the cascade trims whatever they leave out of range, one
+    /// coordinate at a time. Every repair comes back on the `OpResult`.
+    ///
+    /// `source` and every element of `targets` accept `Period` handles or
+    /// `PeriodId`s interchangeably. Naming `source` inside `targets` is refused
+    /// atomically with `GroupListsError` (`op="DuplicatePeriodAssociations"`,
+    /// `case="SourceInTargets"`).
+    #[pyo3(signature = (source, targets))]
+    fn duplicate_period_associations(
         &self,
         py: Python<'_>,
-        period: &Bound<'_, PyAny>,
+        source: &Bound<'_, PyAny>,
+        targets: &Bound<'_, PyAny>,
     ) -> PyResult<OpResult> {
-        let period_id = argument::<Period>(&self.doc, period)?;
+        let source_id = argument::<Period>(&self.doc, source)?;
+        let target_ids = argument_set::<Period>(&self.doc, "targets", targets)?;
 
         self.write(
             py,
-            UpdateOp::GroupLists(GroupListsUpdateOp::DuplicatePreviousPeriod(period_id)),
+            UpdateOp::GroupLists(GroupListsUpdateOp::DuplicatePeriodAssociations(
+                source_id, target_ids,
+            )),
         )
     }
 

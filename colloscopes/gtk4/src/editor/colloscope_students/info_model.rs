@@ -1,6 +1,10 @@
 use collomatique_state_colloscopes::colloscope_params::Parameters;
 use collomatique_state_colloscopes::{PeriodId, StudentId};
 
+use crate::editor::duplicate_period_dialog::{
+    DuplicateCell, DuplicatePeriodColumn, DuplicatePeriodDialogData, DuplicatePeriodRow,
+};
+
 use super::students_model::{format_student_row_tooltip, format_students_header_summary};
 
 /// One period column in the students info & presence grid.
@@ -11,8 +15,11 @@ pub(crate) struct InfoPeriodColumn {
     pub short_title: String,
     pub full_title: String,
     pub subtitle: String,
+    pub full_label: String,
     pub present_count: usize,
     pub header_tooltip: String,
+    pub can_duplicate: bool,
+    pub duplicate_tooltip: String,
 }
 
 /// One student row in the students info & presence grid (sorted identically to
@@ -131,6 +138,7 @@ impl StudentsInfoModel {
             .collect();
 
         // 3. Build period columns in document order.
+        let can_duplicate = period_count >= 2;
         let periods: Vec<InfoPeriodColumn> = ordered_periods
             .into_iter()
             .enumerate()
@@ -146,12 +154,20 @@ impl StudentsInfoModel {
                     period_id,
                 )
                 .unwrap_or_else(|_| (index + 1).to_string());
+                let full_label = format!("Période {rendered}");
                 let present_count = present_counts[index];
                 let presence_summary =
                     format_period_presence_summary(present_count, total_students);
-                let header_tooltip = format!(
-                    "Période {rendered}\n{presence_summary}\nCliquer pour gérer la période"
-                );
+                let header_tooltip =
+                    format!("{full_label}\n{presence_summary}\nCliquer pour gérer la période");
+                let duplicate_tooltip = if can_duplicate {
+                    format!(
+                        "Copier les présences de la période {} vers d'autres périodes",
+                        index + 1
+                    )
+                } else {
+                    String::from("Au moins deux périodes sont nécessaires pour dupliquer")
+                };
 
                 InfoPeriodColumn {
                     period_id,
@@ -159,8 +175,11 @@ impl StudentsInfoModel {
                     short_title,
                     full_title,
                     subtitle,
+                    full_label,
                     present_count,
                     header_tooltip,
+                    can_duplicate,
+                    duplicate_tooltip,
                 }
             })
             .collect();
@@ -251,6 +270,62 @@ impl StudentsInfoModel {
 
     pub fn find_period(&self, id: PeriodId) -> Option<usize> {
         self.periods.iter().position(|p| p.period_id == id)
+    }
+
+    /// Build the data payload for the reusable period-duplication modal dialog.
+    ///
+    /// Returns `None` if fewer than 2 periods exist or `source_period_id` is not found.
+    pub(crate) fn build_duplicate_period_dialog_data(
+        &self,
+        source_period_id: PeriodId,
+    ) -> Option<DuplicatePeriodDialogData> {
+        if self.periods.len() < 2 {
+            return None;
+        }
+        let source_col = self
+            .periods
+            .iter()
+            .find(|p| p.period_id == source_period_id)?;
+
+        let periods = self
+            .periods
+            .iter()
+            .map(|p| DuplicatePeriodColumn {
+                period_id: p.period_id,
+                short_title: p.short_title.clone(),
+                subtitle: p.subtitle.clone(),
+                full_label: p.full_label.clone(),
+                is_source: p.period_id == source_period_id,
+            })
+            .collect();
+
+        let rows = self
+            .students
+            .iter()
+            .map(|student| DuplicatePeriodRow {
+                labels: vec![student.surname.clone(), student.firstname.clone()],
+                sublabel: None,
+                row_title: student.full_name.clone(),
+                row_bg: None,
+                cells: student
+                    .period_present
+                    .iter()
+                    .map(|&present| DuplicateCell::Presence(present))
+                    .collect(),
+            })
+            .collect();
+
+        Some(DuplicatePeriodDialogData {
+            title: format!("Dupliquer la période {}", source_col.short_title),
+            subtitle: format!(
+                "Cochez les périodes vers lesquelles copier les présences de {}.",
+                source_col.short_title
+            ),
+            source_period_id,
+            row_header_titles: vec![String::from("Nom"), String::from("Prénom")],
+            periods,
+            rows,
+        })
     }
 }
 
@@ -466,5 +541,66 @@ mod tests {
         assert_eq!(model.students_header_summary(), "1 élève");
         assert_eq!(model.email_header_summary(), "0/1");
         assert_eq!(model.tel_header_summary(), "0/1");
+    }
+
+    #[test]
+    fn duplicate_period_dialog_data_requires_at_least_two_periods_and_maps_presences() {
+        let mut data = Data::new();
+        let p1 = add_period_after(&mut data, None);
+        add_weeks(&mut data, p1, 2);
+        add_student(&mut data, "Adam", "Alice", None, None, BTreeSet::new());
+
+        // Single period -> cannot duplicate
+        let model_one = StudentsInfoModel::from_document(&data.get_inner_data().params);
+        assert!(!model_one.periods[0].can_duplicate);
+        assert!(model_one.build_duplicate_period_dialog_data(p1).is_none());
+
+        // Add second period and a student absent on P2
+        let p2 = add_period_after(&mut data, Some(p1));
+        add_weeks(&mut data, p2, 2);
+        add_student(
+            &mut data,
+            "Benoît",
+            "Bruno",
+            None,
+            None,
+            BTreeSet::from([p2]),
+        );
+
+        let model = StudentsInfoModel::from_document(&data.get_inner_data().params);
+        assert!(model.periods[0].can_duplicate);
+        assert!(model.periods[1].can_duplicate);
+
+        let dialog_data = model
+            .build_duplicate_period_dialog_data(p1)
+            .expect("2 periods allow duplication");
+        assert_eq!(dialog_data.title, "Dupliquer la période P1");
+        assert_eq!(
+            dialog_data.subtitle,
+            "Cochez les périodes vers lesquelles copier les présences de P1."
+        );
+        assert_eq!(dialog_data.source_period_id, p1);
+        assert_eq!(dialog_data.row_header_titles, vec!["Nom", "Prénom"]);
+        assert_eq!(dialog_data.periods.len(), 2);
+        assert!(dialog_data.periods[0].is_source);
+        assert!(!dialog_data.periods[1].is_source);
+        assert_eq!(dialog_data.rows.len(), 2);
+        assert_eq!(dialog_data.rows[0].labels, vec!["Adam", "Alice"]);
+        assert_eq!(
+            dialog_data.rows[0].cells,
+            vec![DuplicateCell::Presence(true), DuplicateCell::Presence(true)]
+        );
+        assert_eq!(dialog_data.rows[1].labels, vec!["Benoît", "Bruno"]);
+        assert_eq!(
+            dialog_data.rows[1].cells,
+            vec![
+                DuplicateCell::Presence(true),
+                DuplicateCell::Presence(false)
+            ]
+        );
+
+        // Selecting P2 produces 1 modification (Bruno becomes present on P2).
+        let targets = BTreeSet::from([p2]);
+        assert_eq!(dialog_data.count_modifications(&targets), 1);
     }
 }

@@ -16,6 +16,8 @@ pub struct PeriodPopoverOpenData {
     pub summary: String,
     pub can_merge: bool,
     pub can_cut: bool,
+    pub can_duplicate: bool,
+    pub duplicate_tooltip: String,
     pub pointing_to: gtk::gdk::Rectangle,
 }
 
@@ -26,6 +28,8 @@ pub struct PeriodPopoverSyncData {
     pub summary: String,
     pub can_merge: bool,
     pub can_cut: bool,
+    pub can_duplicate: bool,
+    pub duplicate_tooltip: String,
 }
 
 #[derive(Debug)]
@@ -37,6 +41,7 @@ pub enum PeriodPopoverInput {
     MergeWithPreviousClicked,
     CutClicked,
     EditDurationClicked,
+    DuplicateClicked,
     ConfigurePeriodsClicked,
     DeleteClicked,
 }
@@ -46,6 +51,7 @@ pub enum PeriodPopoverOutput {
     MergeWithPrevious(PeriodId),
     Cut(PeriodId),
     EditDuration(PeriodId),
+    Duplicate(PeriodId),
     ConfigurePeriods,
     Delete(PeriodId),
     Closed,
@@ -58,6 +64,8 @@ pub struct Popover {
     summary: String,
     can_merge: bool,
     can_cut: bool,
+    can_duplicate: bool,
+    duplicate_tooltip: String,
     pending_popup: Option<gtk::gdk::Rectangle>,
     pending_popdown: bool,
     suppress_closed: Rc<Cell<bool>>,
@@ -208,6 +216,37 @@ impl Component for Popover {
                     set_orientation: gtk::Orientation::Horizontal,
                 },
 
+                // Presence actions
+                gtk::Button {
+                    add_css_class: "flat",
+                    set_hexpand: true,
+                    #[watch]
+                    set_sensitive: model.can_duplicate,
+                    #[watch]
+                    set_tooltip_text: Some(&model.duplicate_tooltip),
+                    connect_clicked => PeriodPopoverInput::DuplicateClicked,
+
+                    gtk::Box {
+                        set_orientation: gtk::Orientation::Horizontal,
+                        set_spacing: 8,
+
+                        gtk::Image {
+                            set_icon_name: Some("edit-copy-symbolic"),
+                        },
+
+                        gtk::Label {
+                            set_use_markup: false,
+                            set_halign: gtk::Align::Start,
+                            set_xalign: 0.0,
+                            set_label: "Dupliquer la période…",
+                        },
+                    },
+                },
+
+                gtk::Separator {
+                    set_orientation: gtk::Orientation::Horizontal,
+                },
+
                 gtk::Button {
                     add_css_class: "flat",
                     set_hexpand: true,
@@ -303,6 +342,8 @@ impl Component for Popover {
             summary: String::new(),
             can_merge: false,
             can_cut: false,
+            can_duplicate: false,
+            duplicate_tooltip: String::new(),
             pending_popup: None,
             pending_popdown: false,
             suppress_closed,
@@ -325,6 +366,8 @@ impl Component for Popover {
                 self.summary = data.summary;
                 self.can_merge = data.can_merge;
                 self.can_cut = data.can_cut;
+                self.can_duplicate = data.can_duplicate;
+                self.duplicate_tooltip = data.duplicate_tooltip;
                 self.pending_popup = Some(data.pointing_to);
             }
             PeriodPopoverInput::Sync(data) => {
@@ -336,6 +379,8 @@ impl Component for Popover {
                 self.summary = data.summary;
                 self.can_merge = data.can_merge;
                 self.can_cut = data.can_cut;
+                self.can_duplicate = data.can_duplicate;
+                self.duplicate_tooltip = data.duplicate_tooltip;
             }
             PeriodPopoverInput::Close => {
                 if self.open_period.take().is_some() {
@@ -361,6 +406,12 @@ impl Component for Popover {
             }
             PeriodPopoverInput::EditDurationClicked => {
                 self.trigger_action(root, &sender, PeriodPopoverOutput::EditDuration);
+            }
+            PeriodPopoverInput::DuplicateClicked => {
+                if !self.can_duplicate {
+                    return;
+                }
+                self.trigger_action(root, &sender, PeriodPopoverOutput::Duplicate);
             }
             PeriodPopoverInput::ConfigurePeriodsClicked => {
                 self.trigger_action(root, &sender, |_| PeriodPopoverOutput::ConfigurePeriods);

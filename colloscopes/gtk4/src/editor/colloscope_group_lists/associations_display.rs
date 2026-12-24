@@ -1,4 +1,5 @@
 use std::cell::Cell;
+use std::collections::BTreeSet;
 
 use gtk::prelude::{
     AdjustmentExt, BoxExt, ButtonExt, Cast, CastNone, EventControllerExt, GestureSingleExt,
@@ -16,6 +17,7 @@ use crate::editor::colloscope::{
     SubjectPeriodItem, build_subjects_list_popover_sync_data, subjects_list,
     visible_subject_move_targets,
 };
+use crate::editor::duplicate_period_dialog;
 use crate::editor::entity_dialogs::DirectEditRequest;
 
 use super::association_cell_popover::{
@@ -73,10 +75,12 @@ pub enum DisplayInput {
     PeriodPopoverMergeWithPrevious(PeriodId),
     PeriodPopoverCut(PeriodId),
     PeriodPopoverEditDuration(PeriodId),
-    PeriodPopoverCopyPrevious(PeriodId),
+    PeriodPopoverDuplicate(PeriodId),
     PeriodPopoverClear(PeriodId),
     PeriodPopoverConfigurePeriods,
     PeriodPopoverDelete(PeriodId),
+    DuplicatePeriodAccepted(PeriodId, BTreeSet<PeriodId>),
+    PresentParent,
     SubjectsListEditSubject(SubjectId),
     SubjectsListMoveSubjectUp(SubjectId),
     SubjectsListMoveSubjectDown(SubjectId),
@@ -95,6 +99,7 @@ pub enum DisplayOutput {
     AddGroupList,
     OpenSubjects,
     OpenGeneralPlanning,
+    PresentParent,
 }
 
 #[allow(clippy::enum_variant_names)]
@@ -115,6 +120,7 @@ pub struct Display {
     subject_popover: Controller<association_subject_popover::Popover>,
     period_popover: Controller<association_period_popover::Popover>,
     subjects_list_popover: Controller<subjects_list::Popover>,
+    duplicate_period_dialog: Controller<duplicate_period_dialog::Dialog>,
     open_popover: Option<AssociationsPopoverTarget>,
     dismissed_target_on_press: Option<AssociationsPopoverTarget>,
 }
@@ -309,8 +315,8 @@ impl Component for Display {
                 PeriodPopoverOutput::EditDuration(period_id) => {
                     DisplayInput::PeriodPopoverEditDuration(period_id)
                 }
-                PeriodPopoverOutput::CopyPrevious(period_id) => {
-                    DisplayInput::PeriodPopoverCopyPrevious(period_id)
+                PeriodPopoverOutput::Duplicate(period_id) => {
+                    DisplayInput::PeriodPopoverDuplicate(period_id)
                 }
                 PeriodPopoverOutput::Clear(period_id) => {
                     DisplayInput::PeriodPopoverClear(period_id)
@@ -351,6 +357,16 @@ impl Component for Display {
                     }
                 });
 
+        let duplicate_period_dialog = duplicate_period_dialog::Dialog::builder()
+            .transient_for(&root)
+            .launch(())
+            .forward(sender.input_sender(), |msg| match msg {
+                duplicate_period_dialog::DialogOutput::Accepted(source_id, targets) => {
+                    DisplayInput::DuplicatePeriodAccepted(source_id, targets)
+                }
+                duplicate_period_dialog::DialogOutput::PresentParent => DisplayInput::PresentParent,
+            });
+
         let model = Display {
             params: Parameters::default(),
             display_config: DisplayConfig::default(),
@@ -361,6 +377,7 @@ impl Component for Display {
             subject_popover,
             period_popover,
             subjects_list_popover,
+            duplicate_period_dialog,
             open_popover: None,
             dismissed_target_on_press: None,
         };
@@ -623,12 +640,26 @@ impl Component for Display {
                     ))
                     .unwrap();
             }
-            DisplayInput::PeriodPopoverCopyPrevious(period_id) => {
+            DisplayInput::PeriodPopoverDuplicate(source_period_id) => {
+                if let Some(data) = self
+                    .associations_model
+                    .build_duplicate_period_dialog_data(source_period_id)
+                {
+                    self.duplicate_period_dialog
+                        .sender()
+                        .send(duplicate_period_dialog::DialogInput::Open(data))
+                        .unwrap();
+                }
+            }
+            DisplayInput::DuplicatePeriodAccepted(source_id, targets) => {
                 sender
                     .output(DisplayOutput::UpdateGroupListsOp(
-                        GroupListsUpdateOp::DuplicatePreviousPeriod(period_id),
+                        GroupListsUpdateOp::DuplicatePeriodAssociations(source_id, targets),
                     ))
                     .unwrap();
+            }
+            DisplayInput::PresentParent => {
+                sender.output(DisplayOutput::PresentParent).unwrap();
             }
             DisplayInput::PeriodPopoverClear(period_id) => {
                 sender
@@ -827,8 +858,8 @@ impl Display {
             summary: period.summary(),
             can_merge: period.index > 0,
             can_cut: week_count >= 2,
-            has_previous_period: period.has_previous_period,
-            copy_previous_tooltip: period.copy_previous_tooltip.clone(),
+            can_duplicate: period.can_duplicate,
+            duplicate_tooltip: period.duplicate_tooltip.clone(),
             associated_subject_count: period.associated_subject_count,
         })
     }
@@ -930,8 +961,8 @@ impl Display {
                 summary: sync.summary,
                 can_merge: sync.can_merge,
                 can_cut: sync.can_cut,
-                has_previous_period: sync.has_previous_period,
-                copy_previous_tooltip: sync.copy_previous_tooltip,
+                can_duplicate: sync.can_duplicate,
+                duplicate_tooltip: sync.duplicate_tooltip,
                 associated_subject_count: sync.associated_subject_count,
                 pointing_to,
             }))

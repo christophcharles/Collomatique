@@ -608,6 +608,9 @@ impl SimpleComponent for ColloscopeGroupLists {
                 associations_display::DisplayOutput::OpenGeneralPlanning => {
                     ColloscopeGroupListsInput::OpenGeneralPlanning
                 }
+                associations_display::DisplayOutput::PresentParent => {
+                    ColloscopeGroupListsInput::PresentParent
+                }
             },
         );
 

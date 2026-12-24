@@ -2992,10 +2992,12 @@ fn teachers_are_added_rewritten_and_removed() {
 /// The `update` cascades too, and without anybody being removed: a student who
 /// now sits a period out cannot be assigned in it.
 ///
-/// Unlike the teachers next door, this family keeps no refusal for the model:
-/// the two things `StudentsUpdateOp` can object to — a student id and an
-/// excluded period id — are both caught above the write, so the script asserts
-/// them as a stale handle and not as a `StudentsError`.
+/// Unlike the teachers next door, the three single-student writes keep no
+/// refusal for the model: the two things they can object to — a student id and
+/// an excluded period id — are both caught above the write, so the script
+/// asserts them as a stale handle and not as a `StudentsError`. (The family's
+/// one model refusal, `SourceInTargets` on `duplicate_period_presence`, is
+/// exercised in [students_period_presence_is_duplicated].)
 ///
 /// The example is picked over a fixture of its own because it already holds
 /// every shape this needs: one student with a limits override, students in
@@ -3155,6 +3157,81 @@ fn students_are_added_rewritten_and_removed() {
 
     assert_eq!(added, written_out);
     assert_eq!(after.len(), before.len() + 2);
+
+    std::fs::remove_dir_all(&dir).expect("the temporary directory should be removable");
+}
+
+/// Student presence/exclusion can be duplicated from one period to many in one op
+///
+/// Exercises `doc.students.duplicate_period_presence(source, targets)`: copying
+/// both exclusions (present → excluded, with `RemoveStudentFromAssignmentRow`
+/// cascade warnings) and inclusions (excluded → present) across multiple target
+/// periods while leaving omitted periods untouched, backwards/non-adjacent
+/// copies, empty targets no-op, single-step undo/redo with the op's own label,
+/// atomic `SourceInTargets` refusal (`StudentsError`), and stale, foreign, or
+/// mistyped arguments.
+#[test]
+fn students_period_presence_is_duplicated() {
+    use collomatique_ops::StudentsUpdateOp;
+
+    let dir = workspace("students-duplicate-period-presence");
+    let source = example_copy(&dir, "source.collomatique");
+    let target = dir.join("duplicated.collomatique");
+
+    let before = reload(&source);
+    let sample_period = before
+        .get_inner_data()
+        .params
+        .periods
+        .period_ids()
+        .next()
+        .expect("the example has at least one period");
+    let duplicate_presence_label =
+        StudentsUpdateOp::DuplicatePeriodPresence(sample_period, BTreeSet::new()).get_desc();
+
+    run(
+        include_str!("scripts/students_duplicate_period_presence.py"),
+        |globals| {
+            globals.set_item("source", &source)?;
+            globals.set_item("target", &target)?;
+            globals.set_item("duplicate_presence_label", &duplicate_presence_label)?;
+            Ok(())
+        },
+    );
+
+    // Verify what the script persisted right after duplicating p0 onto [p1, p2]:
+    // `Hermione Granger-Presence` became present on p1 & p2 (only p3 excluded),
+    // `Neville Longbottom-Presence` stayed excluded on p0, p1, p2, and every
+    // student's presence on p1 & p2 matches p0.
+    let written = reload(&target);
+    let after_inner = written.get_inner_data();
+    let period_ids: Vec<_> = after_inner.params.periods.period_ids().collect();
+    assert!(period_ids.len() >= 4);
+    let (p0, p1, p2, p3) = (period_ids[0], period_ids[1], period_ids[2], period_ids[3]);
+
+    for (_, student) in after_inner.params.students.student_map.iter() {
+        let in_p0 = student.excluded_periods.contains(&p0);
+        assert_eq!(student.excluded_periods.contains(&p1), in_p0);
+        assert_eq!(student.excluded_periods.contains(&p2), in_p0);
+    }
+
+    let (_, included) = after_inner
+        .params
+        .students
+        .student_map
+        .iter()
+        .find(|(_, s)| s.desc.surname == "Granger-Presence")
+        .expect("the persisted document holds the added included student");
+    assert_eq!(included.excluded_periods, BTreeSet::from([p3]));
+
+    let (_, untouched) = after_inner
+        .params
+        .students
+        .student_map
+        .iter()
+        .find(|(_, s)| s.desc.surname == "Longbottom-Presence")
+        .expect("the persisted document holds the added untouched student");
+    assert_eq!(untouched.excluded_periods, BTreeSet::from([p0, p1, p2]));
 
     std::fs::remove_dir_all(&dir).expect("the temporary directory should be removable");
 }
@@ -8825,8 +8902,8 @@ fn a_removed_group_list_stales_the_values_that_name_it() {
 ///
 /// The twelfth family of the ops mirror: `doc.group_lists` gains `add`,
 /// `update`, `remove` and `remove_all` for the lists themselves, and
-/// `set_association`, `duplicate_previous_period` and `clear_associations` for
-/// the table beside them. An `update` carries
+/// `set_association`, `duplicate_period_associations` and `clear_associations`
+/// for the table beside them. An `update` carries
 /// the whole list, parameters and filling together, because that is what the op
 /// carries — so a filling that changes shape is an ordinary rewrite here.
 ///
@@ -8850,7 +8927,7 @@ fn a_removed_group_list_stales_the_values_that_name_it() {
 /// the first stage: the list the example did not have is the one the script
 /// asked for, field by field, and the association table is exactly the one it
 /// opened with — the script cleared rows and put them back through both
-/// `set_association` and `duplicate_previous_period`.
+/// `set_association` and `duplicate_period_associations`.
 #[test]
 fn group_lists_are_added_rewritten_associated_and_removed() {
     use collomatique_ops::{ColloscopeUpdateOp, GroupListsUpdateOp, SubjectsUpdateOp, UpdateOp};
@@ -8985,7 +9062,10 @@ fn group_lists_are_added_rewritten_associated_and_removed() {
         served_subject,
         None,
     ));
-    let duplicate_label = label(GroupListsUpdateOp::DuplicatePreviousPeriod(cell_period));
+    let duplicate_label = label(GroupListsUpdateOp::DuplicatePeriodAssociations(
+        cell_period,
+        BTreeSet::new(),
+    ));
     let remove_all_label = label(GroupListsUpdateOp::DeleteAllGroupLists);
     let clear_label = label(GroupListsUpdateOp::ClearPeriodAssociations(cell_period));
 
@@ -9354,6 +9434,103 @@ fn group_lists_subject_associations_are_updated_in_batch() {
             .get(&(period_ids[3], subject_id)),
         None,
         "excluded period p3 must have no association"
+    );
+
+    std::fs::remove_dir_all(&dir).expect("the temporary directory should be removable");
+}
+
+/// Group list associations can be duplicated from one period to many in one op
+///
+/// Exercises `doc.group_lists.duplicate_period_associations(source, targets)`:
+/// copying both assigned lists and `None` across multiple target periods while
+/// leaving omitted periods untouched, backwards and non-adjacent copies,
+/// skipping subjects excluded on source/target or without interrogations, empty
+/// targets no-op, multi-target cascade trimming/clearing with single-step
+/// undo/redo using the op's own label, atomic `SourceInTargets` refusal
+/// (`GroupListsError`), and stale, foreign, or mistyped arguments.
+#[test]
+fn group_lists_period_associations_are_duplicated() {
+    use collomatique_ops::GroupListsUpdateOp;
+
+    let dir = workspace("group-lists-duplicate-period-associations");
+    let source = example_copy(&dir, "source.collomatique");
+    let target = dir.join("duplicated.collomatique");
+
+    let before = reload(&source);
+    let sample_period = before
+        .get_inner_data()
+        .params
+        .periods
+        .period_ids()
+        .next()
+        .expect("the example has at least one period");
+    let duplicate_associations_label =
+        GroupListsUpdateOp::DuplicatePeriodAssociations(sample_period, BTreeSet::new()).get_desc();
+
+    run(
+        include_str!("scripts/group_lists_duplicate_period_associations.py"),
+        |globals| {
+            globals.set_item("source", &source)?;
+            globals.set_item("target", &target)?;
+            globals.set_item(
+                "duplicate_associations_label",
+                &duplicate_associations_label,
+            )?;
+            Ok(())
+        },
+    );
+
+    // Verify what the script persisted right after copying p0 onto [p1, p2]:
+    // `Liste etroite` is associated on p0, p1, p2 for the same subject, while
+    // omitted period p3 kept `Liste autre`.
+    let written = reload(&target);
+    let after_inner = written.get_inner_data();
+    let (narrow_id, _) = after_inner
+        .params
+        .group_lists
+        .group_list_map
+        .iter()
+        .find(|(_, gl)| gl.params().name == "Liste etroite")
+        .expect("the persisted document holds the added narrow list");
+    let (other_id, _) = after_inner
+        .params
+        .group_lists
+        .group_list_map
+        .iter()
+        .find(|(_, gl)| gl.params().name == "Liste autre")
+        .expect("the persisted document holds the added other list");
+
+    let period_ids: Vec<_> = after_inner.params.periods.period_ids().collect();
+    assert!(period_ids.len() >= 4);
+    let (p0, p1, p2, p3) = (period_ids[0], period_ids[1], period_ids[2], period_ids[3]);
+
+    let narrow_coords: Vec<_> = after_inner
+        .params
+        .group_lists
+        .subjects_associations
+        .iter()
+        .filter(|&(_, &gl_id)| gl_id == narrow_id)
+        .map(|((period_id, subject_id), _)| (period_id, subject_id))
+        .collect();
+    assert_eq!(narrow_coords.len(), 3);
+    let subj_a = narrow_coords[0].1;
+    assert!(narrow_coords.iter().all(|(_, s)| *s == subj_a));
+    assert_eq!(
+        narrow_coords
+            .iter()
+            .map(|(p, _)| *p)
+            .collect::<BTreeSet<_>>(),
+        BTreeSet::from([p0, p1, p2])
+    );
+    assert_eq!(
+        after_inner
+            .params
+            .group_lists
+            .subjects_associations
+            .get(&(p3, subj_a))
+            .copied(),
+        Some(other_id),
+        "omitted period p3 should remain associated to other_list"
     );
 
     std::fs::remove_dir_all(&dir).expect("the temporary directory should be removable");
