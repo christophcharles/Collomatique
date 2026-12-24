@@ -1,12 +1,14 @@
 //! Shared entity-editing dialogs hosted once at the editor level.
 //!
 //! Nothing here is visible. The component owns no widget of its own — its root
-//! is an unattached, invisible box — and hosts the six entity-editing dialog
+//! is an unattached, invisible box — and hosts the shared entity-editing dialog
 //! controllers (`select_start_date`, `period_duration`, `period_cut`,
-//! `subject_params`, `teachers::dialog`, `slot_params`) so that any panel
-//! (such as the colloscope direct-editing UI) can request an entity edit
-//! without duplicating dialog controllers or knowing how the dialogs map back
-//! to [`UpdateOp`]s.
+//! `subject_params`, `teachers::dialog`, `slot_params`, `students::dialog`,
+//! `subject_associations_dialog`) so that any panel (such as the colloscope or
+//! students direct-editing UI) can request an entity edit without duplicating
+//! dialog controllers or knowing how the dialogs map back to [`UpdateOp`]s.
+
+mod subject_associations_dialog;
 
 use std::collections::BTreeMap;
 
@@ -17,18 +19,22 @@ use relm4::{
 };
 
 use collomatique_ops::{
-    GeneralPlanningUpdateOp, SlotsUpdateOp, SubjectsUpdateOp, TeachersUpdateOp, UpdateOp,
-    WeekPatternsUpdateOp,
+    GeneralPlanningUpdateOp, GroupListsUpdateOp, SlotsUpdateOp, StudentsUpdateOp, SubjectsUpdateOp,
+    TeachersUpdateOp, UpdateOp, WeekPatternsUpdateOp,
 };
 use collomatique_state_colloscopes::colloscope_params::Parameters;
 use collomatique_state_colloscopes::slots::Slot;
+use collomatique_state_colloscopes::students::Student;
 use collomatique_state_colloscopes::subjects::SubjectParameters;
 use collomatique_state_colloscopes::teachers::Teacher;
-use collomatique_state_colloscopes::{PeriodId, SlotId, SubjectId, TeacherId, WeekPatternId};
+use collomatique_state_colloscopes::{
+    GroupListId, PeriodId, SlotId, StudentId, SubjectId, TeacherId, WeekPatternId,
+};
 
 use crate::editor::PanelNumbers;
 use crate::editor::general_planning::{period_cut, period_duration, select_start_date};
 use crate::editor::slots::slot_params;
+use crate::editor::students::dialog as student_dialog;
 use crate::editor::subjects::subject_params;
 use crate::editor::teachers::dialog as teacher_dialog;
 use crate::editor::week_patterns::WeekPatternContext;
@@ -41,10 +47,13 @@ pub enum DirectEditRequest {
     CutPeriod(PeriodId),
     AddSubject,
     EditSubject(SubjectId),
+    EditSubjectAssociations(SubjectId),
     AddTeacher,
     EditTeacher(TeacherId),
     AddSlot(SubjectId),
     EditSlot(SlotId),
+    AddStudent,
+    EditStudent(StudentId),
 }
 
 #[derive(Debug)]
@@ -55,8 +64,11 @@ pub enum EntityDialogsInput {
     PeriodDurationAccepted(usize),
     PeriodCutAccepted(usize),
     SubjectParamsAccepted(SubjectParameters, Option<WeekPatternId>),
+    SubjectAssociationsAccepted(SubjectId, BTreeMap<PeriodId, Option<GroupListId>>),
+    OpenGroupListsAssociations,
     TeacherAccepted(Teacher),
     SlotParamsAccepted(Slot),
+    StudentAccepted(Student),
     WeekPatternOp(WeekPatternsUpdateOp),
     PresentParent,
 }
@@ -64,6 +76,7 @@ pub enum EntityDialogsInput {
 #[derive(Debug)]
 pub enum EntityDialogsOutput {
     UpdateOp(UpdateOp, PanelNumbers),
+    OpenGroupListsAssociations,
     PresentParent,
 }
 
@@ -75,10 +88,13 @@ enum ActiveEditKind {
     CutPeriod(PeriodId),
     AddSubject,
     EditSubject(SubjectId),
+    EditSubjectAssociations(SubjectId),
     AddTeacher,
     EditTeacher(TeacherId),
     AddSlot(SubjectId),
     EditSlot(SlotId),
+    AddStudent,
+    EditStudent(StudentId),
 }
 
 #[derive(Debug)]
@@ -96,8 +112,10 @@ pub struct EntityDialogs {
     period_duration_dialog: Controller<period_duration::Dialog>,
     period_cut_dialog: Controller<period_cut::Dialog>,
     subject_params_dialog: Controller<subject_params::Dialog>,
+    subject_associations_dialog: Controller<subject_associations_dialog::Dialog>,
     teacher_dialog: Controller<teacher_dialog::Dialog>,
     slot_params_dialog: Controller<slot_params::Dialog>,
+    student_dialog: Controller<student_dialog::Dialog>,
 }
 
 impl EntityDialogs {
@@ -179,6 +197,21 @@ impl SimpleComponent for EntityDialogs {
                 subject_params::DialogOutput::PresentParent => EntityDialogsInput::PresentParent,
             });
 
+        let subject_associations_dialog = subject_associations_dialog::Dialog::builder()
+            .transient_for(&parent)
+            .launch(())
+            .forward(sender.input_sender(), |msg| match msg {
+                subject_associations_dialog::DialogOutput::Accepted(subject_id, changes) => {
+                    EntityDialogsInput::SubjectAssociationsAccepted(subject_id, changes)
+                }
+                subject_associations_dialog::DialogOutput::OpenAllAssociations => {
+                    EntityDialogsInput::OpenGroupListsAssociations
+                }
+                subject_associations_dialog::DialogOutput::PresentParent => {
+                    EntityDialogsInput::PresentParent
+                }
+            });
+
         let teacher_dialog = teacher_dialog::Dialog::builder()
             .transient_for(&parent)
             .launch(())
@@ -202,6 +235,16 @@ impl SimpleComponent for EntityDialogs {
                 slot_params::DialogOutput::PresentParent => EntityDialogsInput::PresentParent,
             });
 
+        let student_dialog = student_dialog::Dialog::builder()
+            .transient_for(&parent)
+            .launch(())
+            .forward(sender.input_sender(), |msg| match msg {
+                student_dialog::DialogOutput::Accepted(student) => {
+                    EntityDialogsInput::StudentAccepted(student)
+                }
+                student_dialog::DialogOutput::PresentParent => EntityDialogsInput::PresentParent,
+            });
+
         let model = EntityDialogs {
             params: Parameters::default(),
             week_pattern_ctx: WeekPatternContext::default(),
@@ -210,8 +253,10 @@ impl SimpleComponent for EntityDialogs {
             period_duration_dialog,
             period_cut_dialog,
             subject_params_dialog,
+            subject_associations_dialog,
             teacher_dialog,
             slot_params_dialog,
+            student_dialog,
         };
 
         let widgets = view_output!();
@@ -343,6 +388,24 @@ impl SimpleComponent for EntityDialogs {
                         ))
                         .unwrap();
                 }
+                DirectEditRequest::EditSubjectAssociations(subject_id) => {
+                    let Some(data) =
+                        subject_associations_dialog::SubjectAssociationsDialogData::from_document(
+                            &self.params,
+                            subject_id,
+                        )
+                    else {
+                        return;
+                    };
+                    self.active_edit = Some(ActiveEdit {
+                        kind: ActiveEditKind::EditSubjectAssociations(subject_id),
+                        panel,
+                    });
+                    self.subject_associations_dialog
+                        .sender()
+                        .send(subject_associations_dialog::DialogInput::Show(data))
+                        .unwrap();
+                }
                 DirectEditRequest::AddTeacher => {
                     self.active_edit = Some(ActiveEdit {
                         kind: ActiveEditKind::AddTeacher,
@@ -444,6 +507,38 @@ impl SimpleComponent for EntityDialogs {
                         ))
                         .unwrap();
                 }
+                DirectEditRequest::AddStudent => {
+                    self.active_edit = Some(ActiveEdit {
+                        kind: ActiveEditKind::AddStudent,
+                        panel,
+                    });
+                    self.student_dialog
+                        .sender()
+                        .send(student_dialog::DialogInput::Show(
+                            self.params.periods.clone(),
+                            self.params.weeks.clone(),
+                            Student::default(),
+                        ))
+                        .unwrap();
+                }
+                DirectEditRequest::EditStudent(student_id) => {
+                    let Some(student_data) = self.params.students.student_map.get(&student_id)
+                    else {
+                        return;
+                    };
+                    self.active_edit = Some(ActiveEdit {
+                        kind: ActiveEditKind::EditStudent(student_id),
+                        panel,
+                    });
+                    self.student_dialog
+                        .sender()
+                        .send(student_dialog::DialogInput::Show(
+                            self.params.periods.clone(),
+                            self.params.weeks.clone(),
+                            student_data.clone(),
+                        ))
+                        .unwrap();
+                }
             },
             EntityDialogsInput::FirstWeekAccepted(date) => {
                 let Some(ActiveEdit {
@@ -519,6 +614,32 @@ impl SimpleComponent for EntityDialogs {
                     .output(EntityDialogsOutput::UpdateOp(UpdateOp::Subjects(op), panel))
                     .unwrap();
             }
+            EntityDialogsInput::SubjectAssociationsAccepted(subject_id, changes) => {
+                let Some(ActiveEdit {
+                    kind: ActiveEditKind::EditSubjectAssociations(active_subject_id),
+                    panel,
+                }) = self.active_edit.take()
+                else {
+                    return;
+                };
+                if active_subject_id != subject_id || changes.is_empty() {
+                    return;
+                }
+                sender
+                    .output(EntityDialogsOutput::UpdateOp(
+                        UpdateOp::GroupLists(GroupListsUpdateOp::UpdateSubjectAssociations(
+                            subject_id, changes,
+                        )),
+                        panel,
+                    ))
+                    .unwrap();
+            }
+            EntityDialogsInput::OpenGroupListsAssociations => {
+                self.active_edit = None;
+                sender
+                    .output(EntityDialogsOutput::OpenGroupListsAssociations)
+                    .unwrap();
+            }
             EntityDialogsInput::TeacherAccepted(teacher_data) => {
                 let Some(ActiveEdit { kind, panel }) = self.active_edit.take() else {
                     return;
@@ -547,6 +668,21 @@ impl SimpleComponent for EntityDialogs {
                 };
                 sender
                     .output(EntityDialogsOutput::UpdateOp(UpdateOp::Slots(op), panel))
+                    .unwrap();
+            }
+            EntityDialogsInput::StudentAccepted(student_data) => {
+                let Some(ActiveEdit { kind, panel }) = self.active_edit.take() else {
+                    return;
+                };
+                let op = match kind {
+                    ActiveEditKind::AddStudent => StudentsUpdateOp::AddNewStudent(student_data),
+                    ActiveEditKind::EditStudent(student_id) => {
+                        StudentsUpdateOp::UpdateStudent(student_id, student_data)
+                    }
+                    _ => return,
+                };
+                sender
+                    .output(EntityDialogsOutput::UpdateOp(UpdateOp::Students(op), panel))
                     .unwrap();
             }
             EntityDialogsInput::WeekPatternOp(op) => {

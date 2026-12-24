@@ -4,7 +4,7 @@ use relm4::{adw, gtk};
 
 use collomatique_ops::StudentsUpdateOp;
 
-mod dialog;
+pub(crate) mod dialog;
 
 #[derive(Debug)]
 pub enum StudentsInput {

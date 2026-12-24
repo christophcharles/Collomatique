@@ -63,6 +63,7 @@ mod build_model;
 mod check_script;
 mod colloscope;
 mod colloscope_group_lists;
+mod colloscope_students;
 mod diagnostics;
 mod entity_dialogs;
 mod export;
@@ -310,6 +311,7 @@ impl SidebarSection {
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub enum PanelNumbers {
     Colloscope,
+    ColloscopeStudents,
     ColloscopeGroupLists,
     GeneralPlanning,
     Subjects,
@@ -338,6 +340,7 @@ impl PanelNumbers {
     fn iter() -> impl Iterator<Item = PanelNumbers> {
         [
             PanelNumbers::Colloscope,
+            PanelNumbers::ColloscopeStudents,
             PanelNumbers::ColloscopeGroupLists,
             PanelNumbers::GeneralPlanning,
             PanelNumbers::Subjects,
@@ -366,6 +369,7 @@ impl PanelNumbers {
     fn section(&self) -> SidebarSection {
         match self {
             PanelNumbers::Colloscope
+            | PanelNumbers::ColloscopeStudents
             | PanelNumbers::ColloscopeGroupLists
             | PanelNumbers::GeneralPlanning
             | PanelNumbers::Subjects
@@ -401,6 +405,7 @@ impl PanelNumbers {
             PanelNumbers::ExtraSettings => "extra_settings",
             PanelNumbers::IncompatExceptions => "incompat_exceptions",
             PanelNumbers::Colloscope => "colloscope",
+            PanelNumbers::ColloscopeStudents => "colloscope_students",
             PanelNumbers::ColloscopeGroupLists => "colloscope_group_lists",
             PanelNumbers::Import => "import",
             PanelNumbers::Export => "export",
@@ -424,6 +429,7 @@ impl PanelNumbers {
             PanelNumbers::ExtraSettings => "Paramètres par élève",
             PanelNumbers::IncompatExceptions => "Exceptions d'incompatibilités",
             PanelNumbers::Colloscope => "Colloscope",
+            PanelNumbers::ColloscopeStudents => "Élèves",
             PanelNumbers::ColloscopeGroupLists => "Groupes de colle",
             PanelNumbers::Import => "Importer",
             PanelNumbers::Export => "Exporter",
@@ -447,6 +453,7 @@ impl PanelNumbers {
             PanelNumbers::SlotPairings => "insert-link-symbolic",
             PanelNumbers::Pairings => "view-dual-symbolic",
             PanelNumbers::Colloscope => "x-office-spreadsheet-symbolic",
+            PanelNumbers::ColloscopeStudents => "system-users-symbolic",
             PanelNumbers::ColloscopeGroupLists => "view-grid-symbolic",
             PanelNumbers::Import => "document-open-symbolic",
             PanelNumbers::Export => "document-send-symbolic",
@@ -540,6 +547,7 @@ pub struct EditorPanel {
     settings: Controller<settings::Settings>,
     balancing: Controller<balancing::Balancing>,
     colloscope: Controller<colloscope::Colloscope>,
+    colloscope_students: Controller<colloscope_students::ColloscopeStudents>,
     colloscope_group_lists: Controller<colloscope_group_lists::ColloscopeGroupLists>,
     import_panel: Controller<import_panel::ImportPanel>,
     export_panel: Controller<export_panel::ExportPanel>,
@@ -874,6 +882,12 @@ impl EditorPanel {
                 self.data.get_data().get_inner_data().params.clone(),
                 self.data.get_data().get_inner_data().colloscope.clone(),
                 self.data.get_data().get_inner_data().display_config.clone(),
+            ))
+            .unwrap();
+        self.colloscope_students
+            .sender()
+            .send(colloscope_students::ColloscopeStudentsInput::Update(
+                self.data.get_data().get_inner_data().params.clone(),
             ))
             .unwrap();
         self.colloscope_group_lists
@@ -1346,9 +1360,6 @@ impl Component for EditorPanel {
                     ColloscopeOutput::DirectEdit(req) => {
                         EditorInput::DirectEdit(req, PanelNumbers::Colloscope)
                     }
-                    ColloscopeOutput::OpenGroupListsAssociations => {
-                        EditorInput::OpenGroupListsAssociations
-                    }
                     ColloscopeOutput::OpenImportPanel => EditorInput::OpenImportPanel,
                     ColloscopeOutput::OpenGeneralPlanning => EditorInput::OpenGeneralPlanning,
                     ColloscopeOutput::OpenSubjects => EditorInput::OpenSubjects,
@@ -1362,6 +1373,20 @@ impl Component for EditorPanel {
                     }
                     ColloscopeOutput::PresentParent => EditorInput::PresentParent,
                 });
+
+        let colloscope_students = colloscope_students::ColloscopeStudents::builder()
+            .launch(())
+            .forward(sender.input_sender(), |msg| match msg {
+                colloscope_students::ColloscopeStudentsOutput::UpdateOp(op) => {
+                    EditorInput::UpdateOp(op, PanelNumbers::ColloscopeStudents)
+                }
+                colloscope_students::ColloscopeStudentsOutput::DirectEdit(req) => {
+                    EditorInput::DirectEdit(req, PanelNumbers::ColloscopeStudents)
+                }
+                colloscope_students::ColloscopeStudentsOutput::OpenImportPanel => {
+                    EditorInput::OpenImportPanel
+                }
+            });
 
         let colloscope_group_lists = colloscope_group_lists::ColloscopeGroupLists::builder()
             .launch(())
@@ -1550,6 +1575,9 @@ impl Component for EditorPanel {
                 entity_dialogs::EntityDialogsOutput::UpdateOp(op, panel) => {
                     EditorInput::UpdateOp(op, panel)
                 }
+                entity_dialogs::EntityDialogsOutput::OpenGroupListsAssociations => {
+                    EditorInput::OpenGroupListsAssociations
+                }
                 entity_dialogs::EntityDialogsOutput::PresentParent => EditorInput::PresentParent,
             });
 
@@ -1620,6 +1648,7 @@ impl Component for EditorPanel {
             settings,
             balancing,
             colloscope,
+            colloscope_students,
             colloscope_group_lists,
             import_panel,
             export_panel,
@@ -1755,6 +1784,9 @@ impl Component for EditorPanel {
                     model.incompat_exceptions.widget().clone().upcast()
                 }
                 PanelNumbers::Colloscope => model.colloscope.widget().clone().upcast(),
+                PanelNumbers::ColloscopeStudents => {
+                    model.colloscope_students.widget().clone().upcast()
+                }
                 PanelNumbers::ColloscopeGroupLists => {
                     model.colloscope_group_lists.widget().clone().upcast()
                 }
@@ -2973,6 +3005,7 @@ mod tests {
             colloscope_panels,
             vec![
                 PanelNumbers::Colloscope,
+                PanelNumbers::ColloscopeStudents,
                 PanelNumbers::ColloscopeGroupLists,
                 PanelNumbers::GeneralPlanning,
                 PanelNumbers::Subjects,

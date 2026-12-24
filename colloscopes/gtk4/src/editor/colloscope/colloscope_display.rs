@@ -152,7 +152,6 @@ pub enum DisplayInput {
 pub enum DisplayOutput {
     UpdateOp(UpdateOp),
     DirectEdit(DirectEditRequest),
-    EditSubjectAssociations(SubjectId),
     OpenImportPanel,
     OpenGeneralPlanning,
     OpenSubjects,
@@ -1284,7 +1283,9 @@ impl Component for Display {
             }
             DisplayInput::PopoverEditSubjectAssociations(subject_id) => {
                 sender
-                    .output(DisplayOutput::EditSubjectAssociations(subject_id))
+                    .output(DisplayOutput::DirectEdit(
+                        DirectEditRequest::EditSubjectAssociations(subject_id),
+                    ))
                     .unwrap();
             }
             DisplayInput::PopoverEditSubject(subject_id) => {
@@ -2264,7 +2265,7 @@ fn range_to_text<T: Eq + std::fmt::Display>(range: &std::ops::RangeInclusive<T>)
 
 /// Formats a subject's interrogation parameters into two compact lines matching
 /// `subjects_display.rs`: `(summary_line, periodicity_line)`.
-fn format_subject_interrogation_summary(
+pub(crate) fn format_subject_interrogation_summary(
     params: &SubjectInterrogationParameters,
 ) -> (String, String) {
     let students_range = range_to_text(&params.students_per_group);
