@@ -722,6 +722,61 @@ impl Component for Colloscope {
                             set_margin_end: 6,
                             set_width_request: 260,
 
+                            #[name(first_week_btn)]
+                            gtk::Button {
+                                add_css_class: "flat",
+                                set_hexpand: true,
+                                #[watch]
+                                set_tooltip_text: Some(&model.first_week_menu_tooltip()),
+
+                                gtk::Box {
+                                    set_orientation: gtk::Orientation::Horizontal,
+                                    set_spacing: 8,
+
+                                    gtk::Image {
+                                        set_icon_name: Some("x-office-calendar-symbolic"),
+                                    },
+
+                                    gtk::Label {
+                                        set_use_markup: false,
+                                        set_halign: gtk::Align::Start,
+                                        set_xalign: 0.0,
+                                        set_label: "Première semaine du planning…",
+                                    },
+                                },
+                            },
+
+                            #[name(appearance_btn)]
+                            gtk::Button {
+                                add_css_class: "flat",
+                                set_hexpand: true,
+                                set_tooltip_text: Some(
+                                    "Configurer les couleurs et l'apparence du colloscope",
+                                ),
+
+                                gtk::Box {
+                                    set_orientation: gtk::Orientation::Horizontal,
+                                    set_spacing: 8,
+
+                                    gtk::Image {
+                                        set_icon_name: Some("applications-graphics-symbolic"),
+                                    },
+
+                                    gtk::Label {
+                                        set_use_markup: false,
+                                        set_halign: gtk::Align::Start,
+                                        set_xalign: 0.0,
+                                        set_label: "Apparence du colloscope…",
+                                    },
+                                },
+                            },
+
+                            gtk::Separator {
+                                set_orientation: gtk::Orientation::Horizontal,
+                                set_margin_top: 4,
+                                set_margin_bottom: 4,
+                            },
+
                             #[name(configure_periods_btn)]
                             gtk::Button {
                                 add_css_class: "flat",
@@ -810,61 +865,6 @@ impl Component for Colloscope {
                                         set_halign: gtk::Align::Start,
                                         set_xalign: 0.0,
                                         set_label: "Configurer les créneaux",
-                                    },
-                                },
-                            },
-
-                            gtk::Separator {
-                                set_orientation: gtk::Orientation::Horizontal,
-                                set_margin_top: 4,
-                                set_margin_bottom: 4,
-                            },
-
-                            #[name(first_week_btn)]
-                            gtk::Button {
-                                add_css_class: "flat",
-                                set_hexpand: true,
-                                #[watch]
-                                set_tooltip_text: Some(&model.first_week_menu_tooltip()),
-
-                                gtk::Box {
-                                    set_orientation: gtk::Orientation::Horizontal,
-                                    set_spacing: 8,
-
-                                    gtk::Image {
-                                        set_icon_name: Some("x-office-calendar-symbolic"),
-                                    },
-
-                                    gtk::Label {
-                                        set_use_markup: false,
-                                        set_halign: gtk::Align::Start,
-                                        set_xalign: 0.0,
-                                        set_label: "Première semaine du planning…",
-                                    },
-                                },
-                            },
-
-                            #[name(appearance_btn)]
-                            gtk::Button {
-                                add_css_class: "flat",
-                                set_hexpand: true,
-                                set_tooltip_text: Some(
-                                    "Configurer les couleurs et l'apparence du colloscope",
-                                ),
-
-                                gtk::Box {
-                                    set_orientation: gtk::Orientation::Horizontal,
-                                    set_spacing: 8,
-
-                                    gtk::Image {
-                                        set_icon_name: Some("applications-graphics-symbolic"),
-                                    },
-
-                                    gtk::Label {
-                                        set_use_markup: false,
-                                        set_halign: gtk::Align::Start,
-                                        set_xalign: 0.0,
-                                        set_label: "Apparence du colloscope…",
                                     },
                                 },
                             },
