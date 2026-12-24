@@ -634,15 +634,31 @@ fn gen_students(rng: &mut ChaCha8Rng, pools: &Pools, invalid: bool) -> StudentsU
 
 fn gen_assignments(rng: &mut ChaCha8Rng, pools: &Pools, invalid: bool) -> AssignmentsUpdateOp {
     if invalid {
-        return AssignmentsUpdateOp::Assign(
-            some_period(rng, pools),
-            unsafe { StudentId::new(dangling(rng)) },
-            some_subject(rng, pools),
-            rng.random_bool(0.5),
-        );
+        return match rng.random_range(0..4) {
+            0 => AssignmentsUpdateOp::Assign(
+                some_period(rng, pools),
+                unsafe { StudentId::new(dangling(rng)) },
+                some_subject(rng, pools),
+                rng.random_bool(0.5),
+            ),
+            1 => AssignmentsUpdateOp::AssignAllPeriods(
+                unsafe { StudentId::new(dangling(rng)) },
+                some_subject(rng, pools),
+                rng.random_bool(0.5),
+            ),
+            2 => AssignmentsUpdateOp::AssignAllPeriods(
+                some_student(rng, pools),
+                unsafe { SubjectId::new(dangling(rng)) },
+                rng.random_bool(0.5),
+            ),
+            _ => AssignmentsUpdateOp::AssignAllForAllPeriods(
+                unsafe { SubjectId::new(dangling(rng)) },
+                rng.random_bool(0.5),
+            ),
+        };
     }
 
-    match weighted(rng, &[6, 2, 3]) {
+    match weighted(rng, &[6, 2, 3, 3, 2]) {
         0 => AssignmentsUpdateOp::Assign(
             some_period(rng, pools),
             some_student(rng, pools),
@@ -650,8 +666,17 @@ fn gen_assignments(rng: &mut ChaCha8Rng, pools: &Pools, invalid: bool) -> Assign
             rng.random_bool(0.6),
         ),
         1 => AssignmentsUpdateOp::DuplicatePreviousPeriod(some_period(rng, pools)),
-        _ => AssignmentsUpdateOp::AssignAll(
+        2 => AssignmentsUpdateOp::AssignAll(
             some_period(rng, pools),
+            some_subject(rng, pools),
+            rng.random_bool(0.6),
+        ),
+        3 => AssignmentsUpdateOp::AssignAllPeriods(
+            some_student(rng, pools),
+            some_subject(rng, pools),
+            rng.random_bool(0.6),
+        ),
+        _ => AssignmentsUpdateOp::AssignAllForAllPeriods(
             some_subject(rng, pools),
             rng.random_bool(0.6),
         ),

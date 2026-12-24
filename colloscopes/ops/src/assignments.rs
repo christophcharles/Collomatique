@@ -14,6 +14,12 @@ pub enum AssignmentsUpdateOp {
         collomatique_state_colloscopes::SubjectId,
         bool,
     ),
+    AssignAllPeriods(
+        collomatique_state_colloscopes::StudentId,
+        collomatique_state_colloscopes::SubjectId,
+        bool,
+    ),
+    AssignAllForAllPeriods(collomatique_state_colloscopes::SubjectId, bool),
 }
 
 #[derive(Clone, Debug, Error, Serialize, Deserialize, PartialEq, Eq)]
@@ -24,6 +30,10 @@ pub enum AssignmentsUpdateError {
     DuplicatePreviousPeriod(#[from] DuplicatePreviousPeriodError),
     #[error(transparent)]
     AssignAll(#[from] AssignAllError),
+    #[error(transparent)]
+    AssignAllPeriods(#[from] AssignAllPeriodsError),
+    #[error(transparent)]
+    AssignAllForAllPeriods(#[from] AssignAllForAllPeriodsError),
 }
 
 #[derive(Clone, Debug, Error, Serialize, Deserialize, PartialEq, Eq)]
@@ -82,6 +92,24 @@ pub enum DuplicatePreviousPeriodError {
     /// trying to override first period
     #[error("given period ({0:?}) is the first period")]
     FirstPeriodHasNoPreviousPeriod(collomatique_state_colloscopes::PeriodId),
+}
+
+#[derive(Clone, Debug, Error, Serialize, Deserialize, PartialEq, Eq)]
+pub enum AssignAllPeriodsError {
+    /// student id is invalid
+    #[error("invalid student id ({0:?})")]
+    InvalidStudentId(collomatique_state_colloscopes::StudentId),
+
+    /// subject id is invalid
+    #[error("invalid subject id ({0:?})")]
+    InvalidSubjectId(collomatique_state_colloscopes::SubjectId),
+}
+
+#[derive(Clone, Debug, Error, Serialize, Deserialize, PartialEq, Eq)]
+pub enum AssignAllForAllPeriodsError {
+    /// subject id is invalid
+    #[error("invalid subject id ({0:?})")]
+    InvalidSubjectId(collomatique_state_colloscopes::SubjectId),
 }
 
 impl AssignmentsUpdateOp {
@@ -394,6 +422,129 @@ impl AssignmentsUpdateOp {
 
                 Ok(())
             }
+            Self::AssignAllPeriods(student_id, subject_id, status) => {
+                // Prechecks follow parameter order: `student_id` before
+                // `subject_id`. Read once before the loop (the frame rule):
+                // nothing a cascade can answer alters periods, students, or
+                // subject exclusions, so the qualifying periods planned
+                // against the pre-state stay valid op after op.
+                let qualifying_periods: Vec<_> = {
+                    let params = &session.get_data().get_inner_data().params;
+                    let Some(student) = params.students.student_map.get(student_id) else {
+                        return Err(AssignAllPeriodsError::InvalidStudentId(*student_id).into());
+                    };
+                    let Some(subject) = params.subjects.find_subject(*subject_id) else {
+                        return Err(AssignAllPeriodsError::InvalidSubjectId(*subject_id).into());
+                    };
+
+                    params
+                        .periods
+                        .period_ids()
+                        .filter(|period_id| {
+                            !subject.excluded_periods.contains(period_id)
+                                && !student.excluded_periods.contains(period_id)
+                        })
+                        .collect()
+                };
+
+                for period_id in qualifying_periods {
+                    let current_row = session
+                        .get_data()
+                        .get_inner_data()
+                        .params
+                        .assignments
+                        .students(period_id, *subject_id)
+                        .cloned()
+                        .unwrap_or_default();
+                    let mut new_row = current_row.clone();
+                    let changed = if *status {
+                        new_row.insert(*student_id)
+                    } else {
+                        new_row.remove(student_id)
+                    };
+                    if !changed {
+                        continue;
+                    }
+
+                    let result = session
+                        .apply(collomatique_state_colloscopes::Op::Assignment(
+                            collomatique_state_colloscopes::AssignmentOp::SetRow(
+                                period_id,
+                                *subject_id,
+                                new_row,
+                            ),
+                        ))
+                        .expect(
+                            "the row names only live students present for an active period of the subject",
+                        );
+                    assert!(result.is_none());
+                }
+
+                Ok(())
+            }
+            Self::AssignAllForAllPeriods(subject_id, status) => {
+                // Read once before the loop (the frame rule): nothing a
+                // cascade can answer alters periods, students, or subject
+                // exclusions, so the active periods planned against the
+                // pre-state stay valid op after op.
+                let active_periods: Vec<_> = {
+                    let params = &session.get_data().get_inner_data().params;
+                    let Some(subject) = params.subjects.find_subject(*subject_id) else {
+                        return Err(
+                            AssignAllForAllPeriodsError::InvalidSubjectId(*subject_id).into()
+                        );
+                    };
+
+                    params
+                        .periods
+                        .period_ids()
+                        .filter(|period_id| !subject.excluded_periods.contains(period_id))
+                        .collect()
+                };
+
+                for period_id in active_periods {
+                    let current_row = session
+                        .get_data()
+                        .get_inner_data()
+                        .params
+                        .assignments
+                        .students(period_id, *subject_id)
+                        .cloned()
+                        .unwrap_or_default();
+                    let new_row: std::collections::BTreeSet<_> = if *status {
+                        session
+                            .get_data()
+                            .get_inner_data()
+                            .params
+                            .students
+                            .student_map
+                            .iter()
+                            .filter(|(_, student)| !student.excluded_periods.contains(&period_id))
+                            .map(|(student_id, _)| student_id)
+                            .collect()
+                    } else {
+                        std::collections::BTreeSet::new()
+                    };
+                    if new_row == current_row {
+                        continue;
+                    }
+
+                    let result = session
+                        .apply(collomatique_state_colloscopes::Op::Assignment(
+                            collomatique_state_colloscopes::AssignmentOp::SetRow(
+                                period_id,
+                                *subject_id,
+                                new_row,
+                            ),
+                        ))
+                        .expect(
+                            "the row names only live students present for an active period of the subject",
+                        );
+                    assert!(result.is_none());
+                }
+
+                Ok(())
+            }
         }
     }
 
@@ -414,6 +565,20 @@ impl AssignmentsUpdateOp {
                     "Inscrire tous les élèves à une matière".into()
                 } else {
                     "Désinscrire tous les élèves d'une matière".into()
+                }
+            }
+            AssignmentsUpdateOp::AssignAllPeriods(_, _, status) => {
+                if *status {
+                    "Inscrire un élève à une matière sur toutes les périodes".into()
+                } else {
+                    "Désinscrire un élève d'une matière sur toutes les périodes".into()
+                }
+            }
+            AssignmentsUpdateOp::AssignAllForAllPeriods(_, status) => {
+                if *status {
+                    "Inscrire tous les élèves à une matière sur toutes les périodes".into()
+                } else {
+                    "Désinscrire tous les élèves d'une matière sur toutes les périodes".into()
                 }
             }
         }
@@ -1238,6 +1403,398 @@ mod tests {
                 DuplicatePreviousPeriodError::FirstPeriodHasNoPreviousPeriod(first_period)
             ),
         );
+
+        assert_eq!(session.get_data(), base.get_data());
+        let (_state, warnings) = session.commit("Rien".into());
+        assert!(warnings.is_empty(), "nothing was applied: {warnings:?}");
+    }
+
+    #[test]
+    fn assign_all_periods_true_assigns_student_across_all_periods() {
+        let base = hogwarts();
+        let arithmancie = subject_by_name(base.get_data(), "Arithmancie");
+        let harry = student_by_surname(base.get_data(), "Potter", "Harry");
+        let periods: Vec<_> = (0..3).map(|i| period_at(base.get_data(), i)).collect();
+
+        let mut expected_ops = Vec::new();
+        for &period in &periods {
+            let before = live_row(base.get_data(), period, arithmancie);
+            assert!(
+                !before.contains(&harry),
+                "the fixture's Harry should not take Arithmancie on period {period:?} yet"
+            );
+            let mut after = before;
+            after.insert(harry);
+            expected_ops.push(Op::Assignment(AssignmentOp::SetRow(
+                period,
+                arithmancie,
+                after,
+            )));
+        }
+
+        let op = AssignmentsUpdateOp::AssignAllPeriods(harry, arithmancie, true);
+        assert_eq!(
+            op.get_desc(),
+            "Inscrire un élève à une matière sur toutes les périodes"
+        );
+        let (state, warnings) = apply_alone(&base, &op);
+
+        assert!(warnings.is_empty(), "nothing to repair: {warnings:?}");
+        assert_eq!(
+            state.get_data(),
+            expected_document(&base, expected_ops).get_data(),
+        );
+    }
+
+    #[test]
+    fn assign_all_periods_false_unassigns_student_across_all_periods() {
+        let base = hogwarts();
+        let arithmancie = subject_by_name(base.get_data(), "Arithmancie");
+        let hermione = student_by_surname(base.get_data(), "Granger", "Hermione");
+        let periods: Vec<_> = (0..3).map(|i| period_at(base.get_data(), i)).collect();
+
+        let mut expected_ops = Vec::new();
+        for &period in &periods {
+            let before = live_row(base.get_data(), period, arithmancie);
+            assert!(
+                before.contains(&hermione),
+                "the fixture's Hermione should take Arithmancie on period {period:?}"
+            );
+            let mut after = before;
+            after.remove(&hermione);
+            expected_ops.push(Op::Assignment(AssignmentOp::SetRow(
+                period,
+                arithmancie,
+                after,
+            )));
+        }
+
+        let op = AssignmentsUpdateOp::AssignAllPeriods(hermione, arithmancie, false);
+        assert_eq!(
+            op.get_desc(),
+            "Désinscrire un élève d'une matière sur toutes les périodes"
+        );
+        let (state, warnings) = apply_alone(&base, &op);
+
+        assert!(warnings.is_empty(), "nothing to repair: {warnings:?}");
+        assert_eq!(
+            state.get_data(),
+            expected_document(&base, expected_ops).get_data(),
+        );
+    }
+
+    #[test]
+    fn assign_all_periods_skips_excluded_subject_and_student_periods() {
+        let mut base = hogwarts();
+        let arithmancie = subject_by_name(base.get_data(), "Arithmancie");
+        let harry = student_by_surname(base.get_data(), "Potter", "Harry");
+        let first_period = period_at(base.get_data(), 0);
+        let second_period = period_at(base.get_data(), 1);
+        let third_period = period_at(base.get_data(), 2);
+
+        exclude_subject(&mut base, arithmancie, second_period);
+        exclude_student(&mut base, harry, third_period);
+
+        let mut expected_first = live_row(base.get_data(), first_period, arithmancie);
+        assert!(!expected_first.contains(&harry));
+        expected_first.insert(harry);
+
+        let assign_op = AssignmentsUpdateOp::AssignAllPeriods(harry, arithmancie, true);
+        let (assigned_state, warnings) = apply_alone(&base, &assign_op);
+
+        assert!(warnings.is_empty(), "nothing to repair: {warnings:?}");
+        assert_eq!(
+            row(assigned_state.get_data(), second_period, arithmancie),
+            None
+        );
+        assert!(
+            !live_row(assigned_state.get_data(), third_period, arithmancie).contains(&harry),
+            "Harry is excluded from the third period and must not be added there"
+        );
+        assert_eq!(
+            assigned_state.get_data(),
+            expected_document(
+                &base,
+                vec![Op::Assignment(AssignmentOp::SetRow(
+                    first_period,
+                    arithmancie,
+                    expected_first
+                ))],
+            )
+            .get_data(),
+        );
+
+        let unassign_op = AssignmentsUpdateOp::AssignAllPeriods(harry, arithmancie, false);
+        let (unassigned_state, warnings) = apply_alone(&assigned_state, &unassign_op);
+
+        assert!(warnings.is_empty(), "nothing to repair: {warnings:?}");
+        assert_eq!(unassigned_state.get_data(), base.get_data());
+    }
+
+    #[test]
+    fn assign_all_periods_is_a_noop_when_already_in_target_state_or_no_common_active_periods() {
+        // Already unassigned on every period.
+        let base = hogwarts();
+        let arithmancie = subject_by_name(base.get_data(), "Arithmancie");
+        let harry = student_by_surname(base.get_data(), "Potter", "Harry");
+
+        let (state, warnings) = apply_alone(
+            &base,
+            &AssignmentsUpdateOp::AssignAllPeriods(harry, arithmancie, false),
+        );
+        assert!(warnings.is_empty(), "nothing to repair: {warnings:?}");
+        assert_eq!(state.get_data(), base.get_data());
+
+        // No period where both student and subject are active.
+        let mut disjoint = hogwarts();
+        let first_period = period_at(disjoint.get_data(), 0);
+        let second_period = period_at(disjoint.get_data(), 1);
+        let third_period = period_at(disjoint.get_data(), 2);
+        exclude_subject(&mut disjoint, arithmancie, first_period);
+        exclude_student(&mut disjoint, harry, second_period);
+        exclude_student(&mut disjoint, harry, third_period);
+
+        for status in [true, false] {
+            let (state, warnings) = apply_alone(
+                &disjoint,
+                &AssignmentsUpdateOp::AssignAllPeriods(harry, arithmancie, status),
+            );
+            assert!(warnings.is_empty(), "nothing to repair: {warnings:?}");
+            assert_eq!(state.get_data(), disjoint.get_data());
+        }
+
+        // Document with zero periods.
+        let mut empty_periods = AppState::<Data, String>::new(Data::new());
+        let Some(collomatique_state_colloscopes::NewId::StudentId(student_id)) = empty_periods
+            .apply(
+                Op::Student(StudentOp::Add(
+                    collomatique_state_colloscopes::students::Student::default(),
+                )),
+                "Add student".into(),
+            )
+            .expect("adding student succeeds")
+        else {
+            panic!("expected StudentId");
+        };
+        let Some(collomatique_state_colloscopes::NewId::SubjectId(subject_id)) = empty_periods
+            .apply(
+                Op::Subject(SubjectOp::AddAfter(
+                    None,
+                    collomatique_state_colloscopes::Subject {
+                        parameters: collomatique_state_colloscopes::SubjectParameters {
+                            name: "Math".into(),
+                            interrogation_parameters: None,
+                        },
+                        excluded_periods: BTreeSet::new(),
+                        week_pattern: None,
+                    },
+                )),
+                "Add subject".into(),
+            )
+            .expect("adding subject succeeds")
+        else {
+            panic!("expected SubjectId");
+        };
+
+        for status in [true, false] {
+            let (state, warnings) = apply_alone(
+                &empty_periods,
+                &AssignmentsUpdateOp::AssignAllPeriods(student_id, subject_id, status),
+            );
+            assert!(warnings.is_empty(), "nothing to repair: {warnings:?}");
+            assert_eq!(state.get_data(), empty_periods.get_data());
+        }
+    }
+
+    #[test]
+    fn assign_all_periods_refuses_dead_student_and_dead_subject_in_parameter_order() {
+        let base = hogwarts();
+        let arithmancie = subject_by_name(base.get_data(), "Arithmancie");
+        let harry = student_by_surname(base.get_data(), "Potter", "Harry");
+
+        let mut session = CascadeSession::new(base.clone());
+
+        assert_eq!(
+            AssignmentsUpdateOp::AssignAllPeriods(dangling_student(), arithmancie, true)
+                .apply_to_session(&mut session)
+                .unwrap_err(),
+            AssignmentsUpdateError::AssignAllPeriods(AssignAllPeriodsError::InvalidStudentId(
+                dangling_student()
+            )),
+        );
+        assert_eq!(
+            AssignmentsUpdateOp::AssignAllPeriods(harry, dangling_subject(), true)
+                .apply_to_session(&mut session)
+                .unwrap_err(),
+            AssignmentsUpdateError::AssignAllPeriods(AssignAllPeriodsError::InvalidSubjectId(
+                dangling_subject()
+            )),
+        );
+        // When both ids are invalid, student_id is checked first (matching parameter order).
+        assert_eq!(
+            AssignmentsUpdateOp::AssignAllPeriods(dangling_student(), dangling_subject(), false)
+                .apply_to_session(&mut session)
+                .unwrap_err(),
+            AssignmentsUpdateError::AssignAllPeriods(AssignAllPeriodsError::InvalidStudentId(
+                dangling_student()
+            )),
+        );
+
+        assert_eq!(session.get_data(), base.get_data());
+        let (_state, warnings) = session.commit("Rien".into());
+        assert!(warnings.is_empty(), "nothing was applied: {warnings:?}");
+    }
+
+    #[test]
+    fn assign_all_for_all_periods_true_fills_active_periods_and_skips_exclusions() {
+        let mut base = hogwarts();
+        let arithmancie = subject_by_name(base.get_data(), "Arithmancie");
+        let first_period = period_at(base.get_data(), 0);
+        let second_period = period_at(base.get_data(), 1);
+        let third_period = period_at(base.get_data(), 2);
+        let ginny = student_by_surname(base.get_data(), "Weasley", "Ginny");
+
+        exclude_subject(&mut base, arithmancie, second_period);
+        exclude_student(&mut base, ginny, third_period);
+
+        let all = all_students(base.get_data());
+        let mut all_without_ginny = all.clone();
+        all_without_ginny.remove(&ginny);
+
+        let op = AssignmentsUpdateOp::AssignAllForAllPeriods(arithmancie, true);
+        assert_eq!(
+            op.get_desc(),
+            "Inscrire tous les élèves à une matière sur toutes les périodes"
+        );
+        let (state, warnings) = apply_alone(&base, &op);
+
+        assert!(warnings.is_empty(), "nothing to repair: {warnings:?}");
+        assert_eq!(row(state.get_data(), second_period, arithmancie), None);
+        assert_eq!(
+            state.get_data(),
+            expected_document(
+                &base,
+                vec![
+                    Op::Assignment(AssignmentOp::SetRow(first_period, arithmancie, all)),
+                    Op::Assignment(AssignmentOp::SetRow(
+                        third_period,
+                        arithmancie,
+                        all_without_ginny,
+                    )),
+                ],
+            )
+            .get_data(),
+        );
+    }
+
+    #[test]
+    fn assign_all_for_all_periods_false_clears_every_active_period() {
+        let mut base = hogwarts();
+        let arithmancie = subject_by_name(base.get_data(), "Arithmancie");
+        let first_period = period_at(base.get_data(), 0);
+        let second_period = period_at(base.get_data(), 1);
+        let third_period = period_at(base.get_data(), 2);
+
+        exclude_subject(&mut base, arithmancie, second_period);
+
+        let op = AssignmentsUpdateOp::AssignAllForAllPeriods(arithmancie, false);
+        assert_eq!(
+            op.get_desc(),
+            "Désinscrire tous les élèves d'une matière sur toutes les périodes"
+        );
+        let (state, warnings) = apply_alone(&base, &op);
+
+        assert!(warnings.is_empty(), "nothing to repair: {warnings:?}");
+        assert_eq!(row(state.get_data(), first_period, arithmancie), None);
+        assert_eq!(row(state.get_data(), second_period, arithmancie), None);
+        assert_eq!(row(state.get_data(), third_period, arithmancie), None);
+        assert_eq!(
+            state.get_data(),
+            expected_document(
+                &base,
+                vec![
+                    Op::Assignment(AssignmentOp::SetRow(
+                        first_period,
+                        arithmancie,
+                        BTreeSet::new(),
+                    )),
+                    Op::Assignment(AssignmentOp::SetRow(
+                        third_period,
+                        arithmancie,
+                        BTreeSet::new(),
+                    )),
+                ],
+            )
+            .get_data(),
+        );
+    }
+
+    #[test]
+    fn assign_all_for_all_periods_is_a_noop_when_subject_has_no_active_periods() {
+        // Subject excluded from every period in the document.
+        let mut base = hogwarts();
+        let arithmancie = subject_by_name(base.get_data(), "Arithmancie");
+        for i in 0..3 {
+            let period = period_at(base.get_data(), i);
+            exclude_subject(&mut base, arithmancie, period);
+        }
+
+        for status in [true, false] {
+            let (state, warnings) = apply_alone(
+                &base,
+                &AssignmentsUpdateOp::AssignAllForAllPeriods(arithmancie, status),
+            );
+            assert!(warnings.is_empty(), "nothing to repair: {warnings:?}");
+            assert_eq!(state.get_data(), base.get_data());
+        }
+
+        // Document with zero periods.
+        let mut empty_periods = AppState::<Data, String>::new(Data::new());
+        let Some(collomatique_state_colloscopes::NewId::SubjectId(subject_id)) = empty_periods
+            .apply(
+                Op::Subject(SubjectOp::AddAfter(
+                    None,
+                    collomatique_state_colloscopes::Subject {
+                        parameters: collomatique_state_colloscopes::SubjectParameters {
+                            name: "Math".into(),
+                            interrogation_parameters: None,
+                        },
+                        excluded_periods: BTreeSet::new(),
+                        week_pattern: None,
+                    },
+                )),
+                "Add subject".into(),
+            )
+            .expect("adding subject succeeds")
+        else {
+            panic!("expected SubjectId");
+        };
+
+        for status in [true, false] {
+            let (state, warnings) = apply_alone(
+                &empty_periods,
+                &AssignmentsUpdateOp::AssignAllForAllPeriods(subject_id, status),
+            );
+            assert!(warnings.is_empty(), "nothing to repair: {warnings:?}");
+            assert_eq!(state.get_data(), empty_periods.get_data());
+        }
+    }
+
+    #[test]
+    fn assign_all_for_all_periods_refuses_a_dead_subject() {
+        let base = hogwarts();
+        let mut session = CascadeSession::new(base.clone());
+
+        for status in [true, false] {
+            assert_eq!(
+                AssignmentsUpdateOp::AssignAllForAllPeriods(dangling_subject(), status)
+                    .apply_to_session(&mut session)
+                    .unwrap_err(),
+                AssignmentsUpdateError::AssignAllForAllPeriods(
+                    AssignAllForAllPeriodsError::InvalidSubjectId(dangling_subject())
+                ),
+            );
+        }
 
         assert_eq!(session.get_data(), base.get_data());
         let (_state, warnings) = session.commit("Rien".into());
