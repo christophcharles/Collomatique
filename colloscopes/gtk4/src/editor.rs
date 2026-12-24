@@ -68,7 +68,6 @@ mod entity_dialogs;
 mod export;
 mod export_panel;
 mod general_planning;
-mod group_lists;
 mod import_assistant;
 mod import_panel;
 mod incompat_exceptions;
@@ -319,7 +318,6 @@ pub enum PanelNumbers {
     WeekPatterns,
     Students,
     Assignments,
-    GroupLists,
     Incompats,
     IncompatExceptions,
     Balancing,
@@ -348,7 +346,6 @@ impl PanelNumbers {
             PanelNumbers::WeekPatterns,
             PanelNumbers::Students,
             PanelNumbers::Assignments,
-            PanelNumbers::GroupLists,
             PanelNumbers::Incompats,
             PanelNumbers::IncompatExceptions,
             PanelNumbers::Balancing,
@@ -375,9 +372,7 @@ impl PanelNumbers {
             | PanelNumbers::Teachers
             | PanelNumbers::Slots
             | PanelNumbers::WeekPatterns => SidebarSection::Colloscope,
-            PanelNumbers::Students | PanelNumbers::Assignments | PanelNumbers::GroupLists => {
-                SidebarSection::StudentsAndGroups
-            }
+            PanelNumbers::Students | PanelNumbers::Assignments => SidebarSection::StudentsAndGroups,
             PanelNumbers::Incompats
             | PanelNumbers::IncompatExceptions
             | PanelNumbers::Balancing
@@ -401,7 +396,6 @@ impl PanelNumbers {
             PanelNumbers::Slots => "slots",
             PanelNumbers::SlotPairings => "slot_pairings",
             PanelNumbers::Incompats => "incompats",
-            PanelNumbers::GroupLists => "group_lists",
             PanelNumbers::Pairings => "pairings",
             PanelNumbers::Balancing => "balancing",
             PanelNumbers::ExtraSettings => "extra_settings",
@@ -425,7 +419,6 @@ impl PanelNumbers {
             PanelNumbers::Slots => "Créneaux de colle",
             PanelNumbers::SlotPairings => "Appariements de créneaux",
             PanelNumbers::Incompats => "Incompatibilités horaires",
-            PanelNumbers::GroupLists => "Groupes de colles",
             PanelNumbers::Pairings => "Appariements des matières",
             PanelNumbers::Balancing => "Équilibrage des colles",
             PanelNumbers::ExtraSettings => "Paramètres par élève",
@@ -447,7 +440,6 @@ impl PanelNumbers {
             PanelNumbers::Slots => "preferences-system-time-symbolic",
             PanelNumbers::Students => "system-users-symbolic",
             PanelNumbers::Assignments => "checkbox-checked-symbolic",
-            PanelNumbers::GroupLists => "view-grid-symbolic",
             PanelNumbers::Incompats => "action-unavailable-symbolic",
             PanelNumbers::IncompatExceptions => "emblem-important-symbolic",
             PanelNumbers::Balancing => "media-playlist-shuffle-symbolic",
@@ -544,7 +536,6 @@ pub struct EditorPanel {
     slot_pairings: Controller<slot_pairings::SlotPairings>,
     incompats: Controller<incompats::Incompats>,
     incompat_exceptions: Controller<incompat_exceptions::IncompatExceptions>,
-    group_lists: Controller<group_lists::GroupLists>,
     pairings: Controller<pairings::Pairings>,
     settings: Controller<settings::Settings>,
     balancing: Controller<balancing::Balancing>,
@@ -841,13 +832,6 @@ impl EditorPanel {
                     .params
                     .pairings
                     .clone(),
-            ))
-            .unwrap();
-        self.group_lists
-            .sender()
-            .send(group_lists::GroupListsInput::Update(
-                self.data.get_data().get_inner_data().params.clone(),
-                self.data.get_data().get_inner_data().colloscope.clone(),
             ))
             .unwrap();
         self.settings
@@ -1319,17 +1303,6 @@ impl Component for EditorPanel {
                 }
             });
 
-        let group_lists =
-            group_lists::GroupLists::builder()
-                .launch(())
-                .forward(sender.input_sender(), |msg| match msg {
-                    group_lists::GroupListsOutput::UpdateOp(op) => EditorInput::UpdateOp(
-                        collomatique_ops::UpdateOp::GroupLists(op),
-                        PanelNumbers::GroupLists,
-                    ),
-                    group_lists::GroupListsOutput::PresentParent => EditorInput::PresentParent,
-                });
-
         let pairings = pairings::Pairings::builder().launch(()).forward(
             sender.input_sender(),
             |msg| match msg {
@@ -1643,7 +1616,6 @@ impl Component for EditorPanel {
             slot_pairings,
             incompats,
             incompat_exceptions,
-            group_lists,
             pairings,
             settings,
             balancing,
@@ -1776,7 +1748,6 @@ impl Component for EditorPanel {
                 PanelNumbers::Slots => model.slots.widget().clone().upcast(),
                 PanelNumbers::SlotPairings => model.slot_pairings.widget().clone().upcast(),
                 PanelNumbers::Incompats => model.incompats.widget().clone().upcast(),
-                PanelNumbers::GroupLists => model.group_lists.widget().clone().upcast(),
                 PanelNumbers::Pairings => model.pairings.widget().clone().upcast(),
                 PanelNumbers::Balancing => model.balancing.widget().clone().upcast(),
                 PanelNumbers::ExtraSettings => model.settings.widget().clone().upcast(),
@@ -3013,6 +2984,14 @@ mod tests {
         assert_eq!(
             &panels[..colloscope_panels.len()],
             colloscope_panels.as_slice()
+        );
+
+        let students_and_groups_panels: Vec<PanelNumbers> = PanelNumbers::iter()
+            .filter(|p| p.section() == SidebarSection::StudentsAndGroups)
+            .collect();
+        assert_eq!(
+            students_and_groups_panels,
+            vec![PanelNumbers::Students, PanelNumbers::Assignments]
         );
 
         let tools_panels: Vec<PanelNumbers> = PanelNumbers::iter()

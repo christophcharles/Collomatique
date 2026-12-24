@@ -1,4 +1,4 @@
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 
 use gtk::prelude::{
     AdjustmentExt, BoxExt, ButtonExt, ObjectExt, OrientableExt, ToggleButtonExt, WidgetExt,
@@ -11,15 +11,19 @@ use relm4::{
 use relm4::{adw, gtk};
 
 use collomatique_ops::{ColloscopeUpdateOp, GroupListsUpdateOp};
-use collomatique_state_colloscopes::GroupListId;
 use collomatique_state_colloscopes::colloscope_params::Parameters;
 use collomatique_state_colloscopes::colloscopes::Colloscope;
 use collomatique_state_colloscopes::display_config::DisplayConfig;
 use collomatique_state_colloscopes::group_lists::{GroupList, GroupListParameters};
+use collomatique_state_colloscopes::{GroupListId, PeriodId, StudentId, SubjectId};
 
-use crate::editor::group_lists::{
-    GeneratedList, duplicate_dialog, edit_dialog, generate_dialog, naming_dialog,
-};
+/// One generated list: the group list, its placements, and the `(period, subject)` pairs it must be
+/// associated to — the payload `GroupListsUpdateOp::AddGeneratedGroupLists` takes.
+type GeneratedList = (
+    GroupList,
+    BTreeMap<StudentId, u32>,
+    BTreeSet<(PeriodId, SubjectId)>,
+);
 
 mod association_cell_popover;
 mod association_period_popover;
@@ -28,8 +32,12 @@ mod associations_canvas;
 mod associations_display;
 mod associations_layout;
 mod associations_model;
+mod duplicate_dialog;
+mod edit_dialog;
+mod generate_dialog;
 mod group_list_header_popover;
 mod group_members_popover;
+mod naming_dialog;
 mod overview_canvas;
 mod overview_display;
 mod overview_layout;

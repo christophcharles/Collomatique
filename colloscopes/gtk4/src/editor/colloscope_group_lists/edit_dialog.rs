@@ -152,7 +152,7 @@ impl SimpleComponent for Dialog {
                             },
                         },
                         adw::PreferencesGroup {
-                            set_title: "Groupes de colles",
+                            set_title: "Groupes de colle",
                             set_description: Some("Nombre et noms des groupes"),
                             set_hexpand: true,
                             adw::SpinRow {

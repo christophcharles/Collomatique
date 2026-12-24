@@ -1,7 +1,7 @@
 mod result_display;
 mod spec_row;
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeSet;
 
 use adw::prelude::PreferencesGroupExt;
 use gtk::prelude::{
@@ -16,18 +16,10 @@ use collomatique_greedy_groups::{
 };
 use collomatique_state_colloscopes::colloscope_params::Parameters;
 use collomatique_state_colloscopes::colloscopes::Colloscope;
-use collomatique_state_colloscopes::group_lists::GroupList;
-use collomatique_state_colloscopes::{PeriodId, StudentId, SubjectId};
+use collomatique_state_colloscopes::{PeriodId, SubjectId};
 
+use super::GeneratedList;
 use crate::widgets::debug_view::{DebugView, DebugViewInput};
-
-/// One generated list: the group list, its placements, and the `(period, subject)` pairs it must be
-/// associated to — the payload `GroupListsUpdateOp::AddGeneratedGroupLists` takes.
-type GeneratedList = (
-    GroupList,
-    BTreeMap<StudentId, u32>,
-    BTreeSet<(PeriodId, SubjectId)>,
-);
 
 /// Modal naming dialog: the second step of the generation chain, and the one that actually
 /// generates. It turns the configured request into a
