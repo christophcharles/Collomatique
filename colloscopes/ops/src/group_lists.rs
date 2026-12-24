@@ -28,6 +28,15 @@ pub enum GroupListsUpdateOp {
         collomatique_state_colloscopes::SubjectId,
         Option<collomatique_state_colloscopes::GroupListId>,
     ),
+    /// Sets the associated group list (or clears it with `None`) for a subject on
+    /// a batch of periods in one undo slot.
+    UpdateSubjectAssociations(
+        collomatique_state_colloscopes::SubjectId,
+        BTreeMap<
+            collomatique_state_colloscopes::PeriodId,
+            Option<collomatique_state_colloscopes::GroupListId>,
+        >,
+    ),
     DuplicatePreviousPeriod(collomatique_state_colloscopes::PeriodId),
     /// Removes every group list the document holds, one `DeleteGroupList` at a
     /// time. Everything that named a list goes with it — the associations, the
@@ -67,6 +76,8 @@ pub enum GroupListsUpdateError {
     AssignGroupListToSubject(#[from] AssignGroupListToSubjectError),
     #[error(transparent)]
     AssignGroupListToSubjectAllPeriods(#[from] AssignGroupListToSubjectAllPeriodsError),
+    #[error(transparent)]
+    UpdateSubjectAssociations(#[from] UpdateSubjectAssociationsError),
     #[error(transparent)]
     DuplicatePreviousPeriod(#[from] DuplicatePreviousPeriodAssociationsError),
     #[error(transparent)]
@@ -118,6 +129,23 @@ pub enum AssignGroupListToSubjectAllPeriodsError {
     InvalidSubjectId(collomatique_state_colloscopes::SubjectId),
     #[error("Subject {0:?} has no interrogation and does not need a group list")]
     SubjectHasNoInterrogation(collomatique_state_colloscopes::SubjectId),
+}
+
+#[derive(Clone, Debug, Error, Serialize, Deserialize, PartialEq, Eq)]
+pub enum UpdateSubjectAssociationsError {
+    #[error("Group list ID {0:?} is invalid")]
+    InvalidGroupListId(collomatique_state_colloscopes::GroupListId),
+    #[error("Subject ID {0:?} is invalid")]
+    InvalidSubjectId(collomatique_state_colloscopes::SubjectId),
+    #[error("Period ID {0:?} is invalid")]
+    InvalidPeriodId(collomatique_state_colloscopes::PeriodId),
+    #[error("Subject {0:?} has no interrogation and does not need a group list")]
+    SubjectHasNoInterrogation(collomatique_state_colloscopes::SubjectId),
+    #[error("invalid subject id {0:?} for period {1:?}")]
+    SubjectDoesNotRunOnPeriod(
+        collomatique_state_colloscopes::SubjectId,
+        collomatique_state_colloscopes::PeriodId,
+    ),
 }
 
 #[derive(Clone, Debug, Error, Serialize, Deserialize, PartialEq, Eq)]
@@ -403,6 +431,70 @@ impl GroupListsUpdateOp {
                                 period_id,
                                 *subject_id,
                                 *group_list_id_opt,
+                            ),
+                        ))
+                        .expect(
+                            "the cascade trims whatever colles the new bound leaves out of range",
+                        );
+                    assert!(result.is_none());
+                }
+
+                Ok(None)
+            }
+            Self::UpdateSubjectAssociations(subject_id, associations) => {
+                {
+                    let params = &session.get_data().get_inner_data().params;
+                    let Some(subject) = params.subjects.find_subject(*subject_id) else {
+                        return Err(
+                            UpdateSubjectAssociationsError::InvalidSubjectId(*subject_id).into(),
+                        );
+                    };
+
+                    if subject.parameters.interrogation_parameters.is_none() {
+                        return Err(UpdateSubjectAssociationsError::SubjectHasNoInterrogation(
+                            *subject_id,
+                        )
+                        .into());
+                    }
+
+                    for (period_id, group_list_id_opt) in associations {
+                        if params.periods.find_period_position(*period_id).is_none() {
+                            return Err(UpdateSubjectAssociationsError::InvalidPeriodId(
+                                *period_id,
+                            )
+                            .into());
+                        }
+
+                        if subject.excluded_periods.contains(period_id) {
+                            return Err(UpdateSubjectAssociationsError::SubjectDoesNotRunOnPeriod(
+                                *subject_id,
+                                *period_id,
+                            )
+                            .into());
+                        }
+
+                        if let Some(group_list_id) = group_list_id_opt
+                            && !params.group_lists.group_list_map.contains(group_list_id)
+                        {
+                            return Err(UpdateSubjectAssociationsError::InvalidGroupListId(
+                                *group_list_id,
+                            )
+                            .into());
+                        }
+                    }
+                }
+
+                // All entries were validated against the pre-state (the frame
+                // rule): no repair a cascade can make alters periods, subject
+                // exclusions, or group list existence, so every entry stays
+                // valid op after op.
+                for (&period_id, &group_list_id_opt) in associations {
+                    let result = session
+                        .apply(collomatique_state_colloscopes::Op::GroupList(
+                            collomatique_state_colloscopes::GroupListOp::AssignToSubject(
+                                period_id,
+                                *subject_id,
+                                group_list_id_opt,
                             ),
                         ))
                         .expect(
@@ -726,6 +818,9 @@ impl GroupListsUpdateOp {
                     "Supprimer l'affectation d'une liste de groupes à une matière (toutes périodes)"
                         .into()
                 }
+            }
+            GroupListsUpdateOp::UpdateSubjectAssociations(_subject_id, _associations) => {
+                "Modifier les affectations de listes de groupes d'une matière".into()
             }
             GroupListsUpdateOp::DuplicatePreviousPeriod(_period_id) => {
                 "Dupliquer les listes de groupes d'une période".into()
@@ -2747,5 +2842,308 @@ mod tests {
         );
         assert!(warnings.is_empty(), "nothing to repair: {warnings:?}");
         assert_eq!(state.get_data(), empty_periods.get_data());
+    }
+
+    #[test]
+    fn updating_subject_associations_applies_mixed_entries_trims_colles_and_undoes_in_one_slot() {
+        let placed = placed_list();
+        let mut base = placed.base;
+        let first = placed.period;
+        let second = period_at(base.get_data(), 1);
+        let third = period_at(base.get_data(), 2);
+        let divination = placed.subject;
+
+        let small_list = match base.apply(
+            Op::GroupList(GroupListOp::Add(make_group_list("Petite liste", 2))),
+            "Préparation".into(),
+        ) {
+            Ok(Some(NewId::GroupListId(id))) => id,
+            other => panic!("adding a group list should hand back its id, got {other:?}"),
+        };
+        let other_list = match base.apply(
+            Op::GroupList(GroupListOp::Add(make_group_list("Autre liste", 4))),
+            "Préparation".into(),
+        ) {
+            Ok(Some(NewId::GroupListId(id))) => id,
+            other => panic!("adding a group list should hand back its id, got {other:?}"),
+        };
+
+        let week_second = writable_weeks(base.get_data(), placed.slot, second)[0];
+        prepare(
+            &mut base,
+            Op::Colloscope(ColloscopeOp::SetInterrogation(
+                placed.slot,
+                week_second,
+                BTreeSet::from([1, 3]),
+            )),
+        );
+
+        let batch = BTreeMap::from([
+            (first, Some(small_list)),
+            (second, None),
+            (third, Some(other_list)),
+        ]);
+        let op = GroupListsUpdateOp::UpdateSubjectAssociations(divination, batch);
+        let (mut state, warnings) = apply_alone(&base, &op);
+
+        assert_eq!(
+            state.get_undo_name().map(String::as_str),
+            Some("Modifier les affectations de listes de groupes d'une matière"),
+        );
+        assert_eq!(
+            fixes(&warnings),
+            vec![
+                Fix::RemoveGroupsFromInterrogationCell {
+                    slot: placed.slot,
+                    week: placed.week,
+                    groups: BTreeSet::from([2]),
+                    rebuilt: BTreeSet::from([0]),
+                },
+                Fix::RemoveGroupsFromInterrogationCell {
+                    slot: placed.slot,
+                    week: week_second,
+                    groups: BTreeSet::from([1, 3]),
+                    rebuilt: BTreeSet::new(),
+                },
+            ],
+        );
+        assert_eq!(
+            state.get_data(),
+            expected_document(
+                &base,
+                vec![
+                    Op::Colloscope(ColloscopeOp::SetInterrogation(
+                        placed.slot,
+                        placed.week,
+                        BTreeSet::from([0]),
+                    )),
+                    Op::GroupList(GroupListOp::AssignToSubject(
+                        first,
+                        divination,
+                        Some(small_list),
+                    )),
+                    Op::Colloscope(ColloscopeOp::SetInterrogation(
+                        placed.slot,
+                        week_second,
+                        BTreeSet::new(),
+                    )),
+                    Op::GroupList(GroupListOp::AssignToSubject(second, divination, None)),
+                    Op::GroupList(GroupListOp::AssignToSubject(
+                        third,
+                        divination,
+                        Some(other_list),
+                    )),
+                ],
+            )
+            .get_data(),
+        );
+        let assocs = &state
+            .get_data()
+            .get_inner_data()
+            .params
+            .group_lists
+            .subjects_associations;
+        assert_eq!(assocs.get(&(first, divination)), Some(&small_list));
+        assert_eq!(assocs.get(&(second, divination)), None);
+        assert_eq!(assocs.get(&(third, divination)), Some(&other_list));
+
+        // Single undo restores all updated associations and trimmed colles.
+        state
+            .undo()
+            .expect("updating subject associations lands as a single undo slot");
+        assert_eq!(state.get_data(), base.get_data());
+    }
+
+    #[test]
+    fn updating_subject_associations_handles_empty_map_and_leaves_omitted_periods_untouched() {
+        let mut base = hogwarts();
+        let first = period_at(base.get_data(), 0);
+        let second = period_at(base.get_data(), 1);
+        let third = period_at(base.get_data(), 2);
+        let divination = subject_by_name(base.get_data(), "Divination");
+        let original_second = base
+            .get_data()
+            .get_inner_data()
+            .params
+            .group_lists
+            .subjects_associations
+            .get(&(second, divination))
+            .copied();
+        let original_third = base
+            .get_data()
+            .get_inner_data()
+            .params
+            .group_lists
+            .subjects_associations
+            .get(&(third, divination))
+            .copied();
+
+        // Empty map on a valid subject with interrogations is a no-op.
+        let (state, warnings) = apply_alone(
+            &base,
+            &GroupListsUpdateOp::UpdateSubjectAssociations(divination, BTreeMap::new()),
+        );
+        assert!(warnings.is_empty(), "nothing to repair: {warnings:?}");
+        assert_eq!(state.get_data(), base.get_data());
+
+        // Partial map updates only the specified period and leaves others untouched.
+        let new_list = match base.apply(
+            Op::GroupList(GroupListOp::Add(make_group_list("Nouvelle liste", 4))),
+            "Préparation".into(),
+        ) {
+            Ok(Some(NewId::GroupListId(id))) => id,
+            other => panic!("adding a group list should hand back its id, got {other:?}"),
+        };
+        let (state, warnings) = apply_alone(
+            &base,
+            &GroupListsUpdateOp::UpdateSubjectAssociations(
+                divination,
+                BTreeMap::from([(first, Some(new_list))]),
+            ),
+        );
+        assert!(warnings.is_empty(), "nothing to repair: {warnings:?}");
+        let assocs = &state
+            .get_data()
+            .get_inner_data()
+            .params
+            .group_lists
+            .subjects_associations;
+        assert_eq!(assocs.get(&(first, divination)), Some(&new_list));
+        assert_eq!(assocs.get(&(second, divination)).copied(), original_second);
+        assert_eq!(assocs.get(&(third, divination)).copied(), original_third);
+    }
+
+    #[test]
+    fn updating_subject_associations_reports_every_validation_error_atomically() {
+        let mut base = hogwarts();
+        let first = period_at(base.get_data(), 0);
+        let second = period_at(base.get_data(), 1);
+        let third = period_at(base.get_data(), 2);
+        assert!(first < second && second < third);
+        assert!(third < dangling_period());
+
+        let divination = subject_by_name(base.get_data(), "Divination");
+        let quidditch = subject_by_name(base.get_data(), "Entrainement de Quidditch");
+        let main = group_list_by_name(base.get_data(), "Liste principale");
+        let other_list = match base.apply(
+            Op::GroupList(GroupListOp::Add(make_group_list("Autre liste", 4))),
+            "Préparation".into(),
+        ) {
+            Ok(Some(NewId::GroupListId(id))) => id,
+            other => panic!("adding a group list should hand back its id, got {other:?}"),
+        };
+
+        // Exclude the middle period from Divination so `first` is valid and precedes
+        // the excluded `second` in BTreeMap order.
+        prepare(
+            &mut base,
+            Op::Assignment(AssignmentOp::SetRow(second, divination, BTreeSet::new())),
+        );
+        prepare(
+            &mut base,
+            Op::GroupList(GroupListOp::AssignToSubject(second, divination, None)),
+        );
+        let excluding = Subject {
+            excluded_periods: BTreeSet::from([second]),
+            ..base
+                .get_data()
+                .get_inner_data()
+                .params
+                .subjects
+                .find_subject(divination)
+                .expect("the fixture's Divination subject should be live")
+                .clone()
+        };
+        prepare(
+            &mut base,
+            Op::Subject(SubjectOp::Update(divination, excluding)),
+        );
+
+        let mut session = CascadeSession::new(base.clone());
+        for (op, expected) in [
+            (
+                GroupListsUpdateOp::UpdateSubjectAssociations(dangling_subject(), BTreeMap::new()),
+                UpdateSubjectAssociationsError::InvalidSubjectId(dangling_subject()),
+            ),
+            (
+                GroupListsUpdateOp::UpdateSubjectAssociations(
+                    dangling_subject(),
+                    BTreeMap::from([(dangling_period(), Some(dangling_group_list()))]),
+                ),
+                UpdateSubjectAssociationsError::InvalidSubjectId(dangling_subject()),
+            ),
+            (
+                GroupListsUpdateOp::UpdateSubjectAssociations(quidditch, BTreeMap::new()),
+                UpdateSubjectAssociationsError::SubjectHasNoInterrogation(quidditch),
+            ),
+            (
+                GroupListsUpdateOp::UpdateSubjectAssociations(
+                    quidditch,
+                    BTreeMap::from([(dangling_period(), Some(dangling_group_list()))]),
+                ),
+                UpdateSubjectAssociationsError::SubjectHasNoInterrogation(quidditch),
+            ),
+            // Valid first entry followed by a dangling period: must fail atomically.
+            (
+                GroupListsUpdateOp::UpdateSubjectAssociations(
+                    divination,
+                    BTreeMap::from([(first, Some(other_list)), (dangling_period(), Some(main))]),
+                ),
+                UpdateSubjectAssociationsError::InvalidPeriodId(dangling_period()),
+            ),
+            // Dangling period with dangling group list reports InvalidPeriodId first.
+            (
+                GroupListsUpdateOp::UpdateSubjectAssociations(
+                    divination,
+                    BTreeMap::from([(dangling_period(), Some(dangling_group_list()))]),
+                ),
+                UpdateSubjectAssociationsError::InvalidPeriodId(dangling_period()),
+            ),
+            // Valid first entry followed by an excluded period: must fail atomically.
+            (
+                GroupListsUpdateOp::UpdateSubjectAssociations(
+                    divination,
+                    BTreeMap::from([(first, Some(other_list)), (second, Some(main))]),
+                ),
+                UpdateSubjectAssociationsError::SubjectDoesNotRunOnPeriod(divination, second),
+            ),
+            (
+                GroupListsUpdateOp::UpdateSubjectAssociations(
+                    divination,
+                    BTreeMap::from([(first, Some(other_list)), (second, None)]),
+                ),
+                UpdateSubjectAssociationsError::SubjectDoesNotRunOnPeriod(divination, second),
+            ),
+            // Excluded period with dangling group list reports SubjectDoesNotRunOnPeriod first.
+            (
+                GroupListsUpdateOp::UpdateSubjectAssociations(
+                    divination,
+                    BTreeMap::from([(second, Some(dangling_group_list()))]),
+                ),
+                UpdateSubjectAssociationsError::SubjectDoesNotRunOnPeriod(divination, second),
+            ),
+            // Valid first entry followed by a dangling group list: must fail atomically.
+            (
+                GroupListsUpdateOp::UpdateSubjectAssociations(
+                    divination,
+                    BTreeMap::from([
+                        (first, Some(other_list)),
+                        (third, Some(dangling_group_list())),
+                    ]),
+                ),
+                UpdateSubjectAssociationsError::InvalidGroupListId(dangling_group_list()),
+            ),
+        ] {
+            assert_eq!(
+                op.apply_to_session(&mut session).unwrap_err(),
+                GroupListsUpdateError::UpdateSubjectAssociations(expected),
+                "{op:?}",
+            );
+            assert_eq!(
+                session.get_data(),
+                base.get_data(),
+                "failed op must not mutate session: {op:?}",
+            );
+        }
     }
 }

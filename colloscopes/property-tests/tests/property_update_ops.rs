@@ -1048,7 +1048,7 @@ fn gen_group_lists(
 ) -> GroupListsUpdateOp {
     if invalid {
         let ghost = unsafe { GroupListId::new(dangling(rng)) };
-        return match rng.random_range(0..5) {
+        return match rng.random_range(0..6) {
             0 => GroupListsUpdateOp::DeleteGroupList(ghost),
             1 => GroupListsUpdateOp::AssignGroupListToSubject(
                 some_period(rng, pools),
@@ -1067,6 +1067,43 @@ fn gen_group_lists(
                 },
                 Some(ghost),
             ),
+            4 => {
+                let mut map = BTreeMap::new();
+                if !pools.period_ids.is_empty() && rng.random_bool(0.5) {
+                    map.insert(
+                        pick(rng, &pools.period_ids),
+                        (!pools.group_list_ids.is_empty() && rng.random_bool(0.5))
+                            .then(|| pick(rng, &pools.group_list_ids)),
+                    );
+                }
+                match rng.random_range(0..3) {
+                    0 => {
+                        map.insert(some_period(rng, pools), Some(ghost));
+                        GroupListsUpdateOp::UpdateSubjectAssociations(
+                            if rng.random_bool(0.5) {
+                                unsafe { SubjectId::new(dangling(rng)) }
+                            } else {
+                                some_subject(rng, pools)
+                            },
+                            map,
+                        )
+                    }
+                    1 => {
+                        map.insert(unsafe { PeriodId::new(dangling(rng)) }, None);
+                        GroupListsUpdateOp::UpdateSubjectAssociations(
+                            some_interrogation_subject(rng, pools),
+                            map,
+                        )
+                    }
+                    _ => {
+                        map.insert(some_period(rng, pools), Some(ghost));
+                        GroupListsUpdateOp::UpdateSubjectAssociations(
+                            some_interrogation_subject(rng, pools),
+                            map,
+                        )
+                    }
+                }
+            }
             _ => GroupListsUpdateOp::UpdateGroupList(
                 ghost,
                 GroupList::from_params(synth::group_list_parameters(rng, 2)),
@@ -1095,6 +1132,7 @@ fn gen_group_lists(
     };
     let duplicate_list_w = if n > 0 { 2 } else { 0 };
     let assign_all_periods_w = if !pools.subject_ids.is_empty() { 3 } else { 0 };
+    let update_subject_associations_w = if !pools.subject_ids.is_empty() { 3 } else { 0 };
 
     match weighted(
         rng,
@@ -1109,6 +1147,7 @@ fn gen_group_lists(
             generate_w,
             duplicate_list_w,
             assign_all_periods_w,
+            update_subject_associations_w,
         ],
     ) {
         0 => {
@@ -1193,10 +1232,42 @@ fn gen_group_lists(
             );
             GroupListsUpdateOp::DuplicateGroupList(source_id, new_name)
         }
-        _ => GroupListsUpdateOp::AssignGroupListToSubjectAllPeriods(
+        9 => GroupListsUpdateOp::AssignGroupListToSubjectAllPeriods(
             some_interrogation_subject(rng, pools),
             (n > 0 && rng.random_bool(0.8)).then(|| pick(rng, &pools.group_list_ids)),
         ),
+        _ => {
+            let subject_id = some_interrogation_subject(rng, pools);
+            let mut associations = BTreeMap::new();
+            if !pools.period_ids.is_empty() {
+                let active_periods: Vec<PeriodId> = inner
+                    .params
+                    .subjects
+                    .find_subject(subject_id)
+                    .map(|subject| {
+                        pools
+                            .period_ids
+                            .iter()
+                            .copied()
+                            .filter(|p| !subject.excluded_periods.contains(p))
+                            .collect()
+                    })
+                    .unwrap_or_default();
+                let source = if !active_periods.is_empty() && rng.random_bool(0.85) {
+                    &active_periods
+                } else {
+                    &pools.period_ids
+                };
+                let count = rng.random_range(0..=source.len().min(4));
+                for _ in 0..count {
+                    let period_id = pick(rng, source);
+                    let list_opt =
+                        (n > 0 && rng.random_bool(0.8)).then(|| pick(rng, &pools.group_list_ids));
+                    associations.insert(period_id, list_opt);
+                }
+            }
+            GroupListsUpdateOp::UpdateSubjectAssociations(subject_id, associations)
+        }
     }
 }
 
