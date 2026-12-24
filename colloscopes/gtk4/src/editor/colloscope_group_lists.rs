@@ -17,6 +17,8 @@ use collomatique_state_colloscopes::display_config::DisplayConfig;
 use collomatique_state_colloscopes::group_lists::{GroupList, GroupListParameters};
 use collomatique_state_colloscopes::{GroupListId, PeriodId, StudentId, SubjectId};
 
+use crate::editor::entity_dialogs::DirectEditRequest;
+
 /// One generated list: the group list, its placements, and the `(period, subject)` pairs it must be
 /// associated to — the payload `GroupListsUpdateOp::AddGeneratedGroupLists` takes.
 type GeneratedList = (
@@ -107,12 +109,21 @@ pub enum ColloscopeGroupListsInput {
     GenerationNamingAccepted(Vec<GeneratedList>),
     GenerationNamingCancelled,
     UpdateGroupListsOp(GroupListsUpdateOp),
+    UpdateOp(collomatique_ops::UpdateOp),
+    DirectEdit(DirectEditRequest),
+    OpenImportPanel,
+    OpenSubjects,
+    OpenGeneralPlanning,
     PresentParent,
 }
 
 #[derive(Debug)]
 pub enum ColloscopeGroupListsOutput {
     UpdateOp(collomatique_ops::UpdateOp),
+    DirectEdit(DirectEditRequest),
+    OpenImportPanel,
+    OpenSubjects,
+    OpenGeneralPlanning,
     /// A dialog of this panel just closed: the window underneath should be
     /// brought back to the front, because Windows will not do it on its own.
     PresentParent,
@@ -225,13 +236,120 @@ impl SimpleComponent for ColloscopeGroupLists {
                         set_label: "Groupes de colle",
                     },
 
-                    gtk::Button {
+                    #[name(add_menu_button)]
+                    gtk::MenuButton {
                         set_icon_name: "list-add-symbolic",
                         add_css_class: "flat",
                         add_css_class: "circular",
                         set_valign: gtk::Align::Center,
-                        set_tooltip_text: Some("Ajouter une liste de groupes"),
-                        connect_clicked => ColloscopeGroupListsInput::AddGroupList,
+                        set_tooltip_text: Some("Ajouter…"),
+                        #[wrap(Some)]
+                        set_popover = &gtk::Popover {
+                            gtk::Box {
+                                set_orientation: gtk::Orientation::Vertical,
+                                set_spacing: 2,
+                                set_margin_top: 6,
+                                set_margin_bottom: 6,
+                                set_margin_start: 6,
+                                set_margin_end: 6,
+
+                                #[name(add_group_list_btn)]
+                                gtk::Button {
+                                    add_css_class: "flat",
+                                    set_hexpand: true,
+                                    set_tooltip_text: Some(
+                                        "Ajouter une nouvelle liste de groupes",
+                                    ),
+
+                                    gtk::Box {
+                                        set_orientation: gtk::Orientation::Horizontal,
+                                        set_spacing: 8,
+
+                                        gtk::Image {
+                                            set_icon_name: Some("view-list-symbolic"),
+                                        },
+
+                                        gtk::Label {
+                                            set_use_markup: false,
+                                            set_halign: gtk::Align::Start,
+                                            set_xalign: 0.0,
+                                            set_label: "Nouvelle liste de groupes…",
+                                        },
+                                    },
+                                },
+
+                                #[name(add_student_btn)]
+                                gtk::Button {
+                                    add_css_class: "flat",
+                                    set_hexpand: true,
+                                    set_tooltip_text: Some("Ajouter un nouvel élève"),
+
+                                    gtk::Box {
+                                        set_orientation: gtk::Orientation::Horizontal,
+                                        set_spacing: 8,
+
+                                        gtk::Image {
+                                            set_icon_name: Some("avatar-default-symbolic"),
+                                        },
+
+                                        gtk::Label {
+                                            set_use_markup: false,
+                                            set_halign: gtk::Align::Start,
+                                            set_xalign: 0.0,
+                                            set_label: "Nouvel élève…",
+                                        },
+                                    },
+                                },
+
+                                #[name(add_subject_btn)]
+                                gtk::Button {
+                                    add_css_class: "flat",
+                                    set_hexpand: true,
+                                    set_tooltip_text: Some("Ajouter une nouvelle matière"),
+
+                                    gtk::Box {
+                                        set_orientation: gtk::Orientation::Horizontal,
+                                        set_spacing: 8,
+
+                                        gtk::Image {
+                                            set_icon_name: Some("accessories-dictionary-symbolic"),
+                                        },
+
+                                        gtk::Label {
+                                            set_use_markup: false,
+                                            set_halign: gtk::Align::Start,
+                                            set_xalign: 0.0,
+                                            set_label: "Nouvelle matière…",
+                                        },
+                                    },
+                                },
+
+                                #[name(add_period_btn)]
+                                gtk::Button {
+                                    add_css_class: "flat",
+                                    set_hexpand: true,
+                                    set_tooltip_text: Some(
+                                        "Ajouter une nouvelle période à la fin du planning",
+                                    ),
+
+                                    gtk::Box {
+                                        set_orientation: gtk::Orientation::Horizontal,
+                                        set_spacing: 8,
+
+                                        gtk::Image {
+                                            set_icon_name: Some("x-office-calendar-symbolic"),
+                                        },
+
+                                        gtk::Label {
+                                            set_use_markup: false,
+                                            set_halign: gtk::Align::Start,
+                                            set_xalign: 0.0,
+                                            set_label: "Nouvelle période…",
+                                        },
+                                    },
+                                },
+                            },
+                        },
                     },
 
                     gtk::ToggleButton {
@@ -434,6 +552,15 @@ impl SimpleComponent for ColloscopeGroupLists {
             overview_display::Display::builder()
                 .launch(())
                 .forward(sender.input_sender(), |msg| match msg {
+                    overview_display::DisplayOutput::UpdateOp(op) => {
+                        ColloscopeGroupListsInput::UpdateOp(op)
+                    }
+                    overview_display::DisplayOutput::DirectEdit(req) => {
+                        ColloscopeGroupListsInput::DirectEdit(req)
+                    }
+                    overview_display::DisplayOutput::OpenImportPanel => {
+                        ColloscopeGroupListsInput::OpenImportPanel
+                    }
                     overview_display::DisplayOutput::UpdateGroupList(edit) => {
                         ColloscopeGroupListsInput::UpdateGroupList(edit)
                     }
@@ -466,8 +593,20 @@ impl SimpleComponent for ColloscopeGroupLists {
                 associations_display::DisplayOutput::UpdateGroupListsOp(op) => {
                     ColloscopeGroupListsInput::UpdateGroupListsOp(op)
                 }
+                associations_display::DisplayOutput::UpdateOp(op) => {
+                    ColloscopeGroupListsInput::UpdateOp(op)
+                }
+                associations_display::DisplayOutput::DirectEdit(req) => {
+                    ColloscopeGroupListsInput::DirectEdit(req)
+                }
                 associations_display::DisplayOutput::AddGroupList => {
                     ColloscopeGroupListsInput::AddGroupList
+                }
+                associations_display::DisplayOutput::OpenSubjects => {
+                    ColloscopeGroupListsInput::OpenSubjects
+                }
+                associations_display::DisplayOutput::OpenGeneralPlanning => {
+                    ColloscopeGroupListsInput::OpenGeneralPlanning
                 }
             },
         );
@@ -585,6 +724,52 @@ impl SimpleComponent for ColloscopeGroupLists {
         let tab_buttons_box = model.tab_buttons.widget();
         let widgets = view_output!();
 
+        {
+            let input_sender = sender.input_sender().clone();
+            let menu_weak = widgets.add_menu_button.downgrade();
+            widgets.add_group_list_btn.connect_clicked(move |_| {
+                if let Some(btn) = menu_weak.upgrade() {
+                    btn.popdown();
+                }
+                input_sender.emit(ColloscopeGroupListsInput::AddGroupList);
+            });
+        }
+        {
+            let input_sender = sender.input_sender().clone();
+            let menu_weak = widgets.add_menu_button.downgrade();
+            widgets.add_student_btn.connect_clicked(move |_| {
+                if let Some(btn) = menu_weak.upgrade() {
+                    btn.popdown();
+                }
+                input_sender.emit(ColloscopeGroupListsInput::DirectEdit(
+                    DirectEditRequest::AddStudent,
+                ));
+            });
+        }
+        {
+            let input_sender = sender.input_sender().clone();
+            let menu_weak = widgets.add_menu_button.downgrade();
+            widgets.add_subject_btn.connect_clicked(move |_| {
+                if let Some(btn) = menu_weak.upgrade() {
+                    btn.popdown();
+                }
+                input_sender.emit(ColloscopeGroupListsInput::DirectEdit(
+                    DirectEditRequest::AddSubject,
+                ));
+            });
+        }
+        {
+            let input_sender = sender.input_sender().clone();
+            let menu_weak = widgets.add_menu_button.downgrade();
+            widgets.add_period_btn.connect_clicked(move |_| {
+                if let Some(btn) = menu_weak.upgrade() {
+                    btn.popdown();
+                }
+                input_sender.emit(ColloscopeGroupListsInput::DirectEdit(
+                    DirectEditRequest::AddPeriod,
+                ));
+            });
+        }
         {
             let input_sender = sender.input_sender().clone();
             let menu_weak = widgets.options_menu_button.downgrade();
@@ -865,6 +1050,35 @@ impl SimpleComponent for ColloscopeGroupLists {
                     .output(ColloscopeGroupListsOutput::UpdateOp(
                         collomatique_ops::UpdateOp::GroupLists(op),
                     ))
+                    .unwrap();
+            }
+            ColloscopeGroupListsInput::UpdateOp(op) => {
+                sender
+                    .output(ColloscopeGroupListsOutput::UpdateOp(op))
+                    .unwrap();
+            }
+            ColloscopeGroupListsInput::DirectEdit(req) => {
+                self.dismiss_all_popovers();
+                sender
+                    .output(ColloscopeGroupListsOutput::DirectEdit(req))
+                    .unwrap();
+            }
+            ColloscopeGroupListsInput::OpenImportPanel => {
+                self.dismiss_all_popovers();
+                sender
+                    .output(ColloscopeGroupListsOutput::OpenImportPanel)
+                    .unwrap();
+            }
+            ColloscopeGroupListsInput::OpenSubjects => {
+                self.dismiss_all_popovers();
+                sender
+                    .output(ColloscopeGroupListsOutput::OpenSubjects)
+                    .unwrap();
+            }
+            ColloscopeGroupListsInput::OpenGeneralPlanning => {
+                self.dismiss_all_popovers();
+                sender
+                    .output(ColloscopeGroupListsOutput::OpenGeneralPlanning)
                     .unwrap();
             }
             ColloscopeGroupListsInput::PresentParent => {

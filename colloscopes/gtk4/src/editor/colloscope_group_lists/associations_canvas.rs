@@ -6,8 +6,8 @@ use gtk::glib;
 use gtk::graphene;
 use gtk::pango;
 use gtk::prelude::{
-    AdjustmentExt, EventControllerExt, GestureDragExt, GestureExt, GestureSingleExt, SnapshotExt,
-    WidgetExt,
+    AdjustmentExt, Cast, EventControllerExt, GestureDragExt, GestureExt, GestureSingleExt,
+    PopoverExt, SnapshotExt, WidgetExt,
 };
 use gtk::subclass::prelude::*;
 use relm4::gtk;
@@ -32,6 +32,7 @@ pub(super) enum AssociationsPopoverTarget {
     Cell(SubjectId, PeriodId),
     RowHeader(SubjectId),
     ColHeader(PeriodId),
+    CornerHeader,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -39,11 +40,13 @@ enum OpenCoords {
     Cell(usize, usize),
     RowHeader(usize),
     ColHeader(usize),
+    CornerHeader,
 }
 
 type CellClickCallback = Box<dyn Fn(SubjectId, PeriodId, gdk::Rectangle)>;
 type RowHeaderClickCallback = Box<dyn Fn(SubjectId, gdk::Rectangle)>;
 type ColHeaderClickCallback = Box<dyn Fn(PeriodId, gdk::Rectangle)>;
+type CornerHeaderClickCallback = Box<dyn Fn(gdk::Rectangle)>;
 type ScrolledCallback = Box<dyn Fn()>;
 
 mod imp {
@@ -70,6 +73,7 @@ mod imp {
         pub(super) on_cell_clicked: RefCell<Option<CellClickCallback>>,
         pub(super) on_row_header_clicked: RefCell<Option<RowHeaderClickCallback>>,
         pub(super) on_col_header_clicked: RefCell<Option<ColHeaderClickCallback>>,
+        pub(super) on_corner_header_clicked: RefCell<Option<CornerHeaderClickCallback>>,
         pub(super) on_scrolled: RefCell<Option<ScrolledCallback>>,
     }
 
@@ -96,6 +100,7 @@ mod imp {
                 on_cell_clicked: RefCell::new(None),
                 on_row_header_clicked: RefCell::new(None),
                 on_col_header_clicked: RefCell::new(None),
+                on_corner_header_clicked: RefCell::new(None),
                 on_scrolled: RefCell::new(None),
             }
         }
@@ -253,11 +258,28 @@ mod imp {
                 widget.handle_query_tooltip(x as f64, y as f64, tooltip)
             });
         }
+
+        fn dispose(&self) {
+            while let Some(child) = self.obj().first_child() {
+                child.unparent();
+            }
+        }
     }
 
     impl WidgetImpl for AssociationsCanvas {
         fn size_allocate(&self, width: i32, height: i32, baseline: i32) {
             self.parent_size_allocate(width, height, baseline);
+
+            let mut child = self.obj().first_child();
+            while let Some(w) = child {
+                if let Some(popover) = w.downcast_ref::<gtk::Popover>()
+                    && popover.is_visible()
+                {
+                    popover.present();
+                }
+                child = w.next_sibling();
+            }
+
             let vw = width.max(0) as f64;
             let vh = height.max(0) as f64;
             self.viewport_w.set(vw);
@@ -326,6 +348,13 @@ impl AssociationsCanvas {
         F: Fn(PeriodId, gdk::Rectangle) + 'static,
     {
         *self.imp().on_col_header_clicked.borrow_mut() = Some(Box::new(f));
+    }
+
+    pub fn set_on_corner_header_clicked<F>(&self, f: F)
+    where
+        F: Fn(gdk::Rectangle) + 'static,
+    {
+        *self.imp().on_corner_header_clicked.borrow_mut() = Some(Box::new(f));
     }
 
     pub fn set_on_scrolled<F>(&self, f: F)
@@ -400,6 +429,7 @@ impl AssociationsCanvas {
                 AssociationsPopoverTarget::ColHeader(period_id) => {
                     model.find_col(period_id).map(OpenCoords::ColHeader)
                 }
+                AssociationsPopoverTarget::CornerHeader => Some(OpenCoords::CornerHeader),
             }
         });
         if imp.open_target.get() != coords {
@@ -564,7 +594,8 @@ impl AssociationsCanvas {
                     model.rows.get(row).is_some_and(|r| r.is_clickable())
                 }
                 HitTarget::ColHeader { col } => col < model.periods.len(),
-                _ => false,
+                HitTarget::CornerHeader => true,
+                HitTarget::None => false,
             }
         };
         self.set_cursor_from_name(is_clickable.then_some("pointer"));
@@ -790,7 +821,19 @@ impl AssociationsCanvas {
                     cb(period_id, rect_to_gdk(rect));
                 }
             }
-            HitTarget::CornerHeader | HitTarget::None => {}
+            HitTarget::CornerHeader => {
+                let Some(rect) = imp
+                    .layout
+                    .borrow()
+                    .corner_header_viewport_rect(sx, sy, vw, vh, frozen)
+                else {
+                    return;
+                };
+                if let Some(cb) = imp.on_corner_header_clicked.borrow().as_ref() {
+                    cb(rect_to_gdk(rect));
+                }
+            }
+            HitTarget::None => {}
         }
     }
 
@@ -877,7 +920,10 @@ impl AssociationsCanvas {
             }),
             HitTarget::RowHeader { row } => model.rows.get(row).map(|r| r.header_tooltip()),
             HitTarget::ColHeader { col } => model.periods.get(col).map(|p| p.header_tooltip()),
-            HitTarget::CornerHeader | HitTarget::None => None,
+            HitTarget::CornerHeader => {
+                Some("Matières\nCliquer pour gérer les matières".to_string())
+            }
+            HitTarget::None => None,
         };
 
         if let Some(t) = text {
@@ -993,7 +1039,7 @@ impl AssociationsCanvas {
             );
         }
         if !freeze_left && !freeze_top {
-            self.draw_corner_header(snapshot, &model, &layout, &fonts);
+            self.draw_corner_header(snapshot, &model, &layout, &fonts, hovered, open_target);
         }
         snapshot.restore();
         snapshot.pop();
@@ -1061,7 +1107,7 @@ impl AssociationsCanvas {
             snapshot.push_clip(&corner_clip);
             snapshot.save();
             snapshot.translate(&graphene::Point::new(corner_x as f32, corner_y as f32));
-            self.draw_corner_header(snapshot, &model, &layout, &fonts);
+            self.draw_corner_header(snapshot, &model, &layout, &fonts, hovered, open_target);
             snapshot.restore();
             snapshot.pop();
         }
@@ -1443,7 +1489,7 @@ impl AssociationsCanvas {
                 snapshot.append_color(&pal.accent.to_rgba(0.06), &rect);
             }
 
-            let fg = if row.is_clickable() {
+            let fg = if row.active_period_count > 0 {
                 bg.contrasting_text()
             } else {
                 bg.muted_text()
@@ -1673,19 +1719,26 @@ impl AssociationsCanvas {
         model: &AssociationsModel,
         layout: &AssociationsLayout,
         fonts: &Fonts,
+        hovered: HitTarget,
+        open_target: Option<OpenCoords>,
     ) {
         let pal = &model.palette;
         let bg = pal.header_bg;
+        let is_hovered = hovered == HitTarget::CornerHeader;
+        let is_open = open_target == Some(OpenCoords::CornerHeader);
 
-        snapshot.append_color(
-            &bg.to_rgba(1.0),
-            &graphene::Rect::new(
-                0.0,
-                0.0,
-                layout.frozen_left_w as f32,
-                layout.frozen_top_h as f32,
-            ),
+        let rect = graphene::Rect::new(
+            0.0,
+            0.0,
+            layout.frozen_left_w as f32,
+            layout.frozen_top_h as f32,
         );
+        snapshot.append_color(&bg.to_rgba(1.0), &rect);
+        if is_hovered {
+            snapshot.append_color(&pal.accent.to_rgba(0.11), &rect);
+        } else if is_open {
+            snapshot.append_color(&pal.accent.to_rgba(0.14), &rect);
+        }
 
         self.draw_text(
             snapshot,
@@ -1714,6 +1767,19 @@ impl AssociationsCanvas {
         cr.move_to(layout.frozen_left_w - 0.5, 0.0);
         cr.line_to(layout.frozen_left_w - 0.5, layout.frozen_top_h);
         let _ = cr.stroke();
+
+        if is_open || is_hovered {
+            let width = if is_open { 2.0 } else { 1.5 };
+            draw_cell_outline(
+                snapshot,
+                0.0,
+                0.0,
+                layout.frozen_left_w,
+                layout.frozen_top_h,
+                pal.accent,
+                width,
+            );
+        }
     }
 
     #[allow(clippy::too_many_arguments)]

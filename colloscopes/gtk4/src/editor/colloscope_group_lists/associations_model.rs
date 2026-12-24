@@ -87,7 +87,7 @@ impl AssociationPeriodColumn {
 
     pub fn header_tooltip(&self) -> String {
         format!(
-            "{}\n{}\nCliquer pour gérer les associations de la période",
+            "{}\n{}\nCliquer pour gérer la période",
             self.full_label,
             self.summary()
         )
@@ -108,7 +108,7 @@ pub(crate) struct AssociationSubjectRow {
 
 impl AssociationSubjectRow {
     pub fn is_clickable(&self) -> bool {
-        self.active_period_count > 0
+        true
     }
 
     pub fn summary(&self) -> String {
@@ -129,10 +129,12 @@ impl AssociationSubjectRow {
     pub fn header_tooltip(&self) -> String {
         let header = format!("{} · {}", self.name, self.students_per_group_label);
         if self.active_period_count == 0 {
-            format!("{header}\nMatière inactive sur toutes les périodes")
+            format!(
+                "{header}\nMatière inactive sur toutes les périodes\nCliquer pour gérer la matière"
+            )
         } else {
             format!(
-                "{header}\n{}\nCliquer pour appliquer une action sur toutes les périodes actives",
+                "{header}\n{}\nCliquer pour gérer la matière",
                 self.summary()
             )
         }
@@ -659,11 +661,11 @@ mod tests {
         assert!(model.rows[2].all_active_periods_match(None));
         assert!(!model.rows[2].all_active_periods_match(Some(gl_a)));
 
-        // Anglais: inactive everywhere -> not clickable, never matches all active periods
+        // Anglais: inactive everywhere -> still clickable (can be edited/re-activated), never matches all active periods
         assert_eq!(model.rows[3].active_period_count, 0);
         assert_eq!(model.rows[3].associated_period_count, 0);
         assert!(!model.rows[3].all_active_periods_match(None));
-        assert!(!model.rows[3].is_clickable());
+        assert!(model.rows[3].is_clickable());
 
         // Lookups
         assert_eq!(model.find_cell(s_phys, p2), Some((1, 1)));

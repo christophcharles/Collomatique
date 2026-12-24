@@ -44,10 +44,14 @@ mod blame_dialog;
 mod colloscope_display;
 mod popovers;
 
-pub(crate) use colloscope_display::{Rgb, format_subject_interrogation_summary};
+pub(crate) use colloscope_display::{
+    Rgb, build_subjects_list_popover_sync_data, format_subject_interrogation_summary,
+    visible_subject_move_targets,
+};
 pub(crate) use popovers::subject::{
     SubjectAssociationsSummary, SubjectPeriodAssociationItem, SubjectPeriodItem,
 };
+pub(crate) use popovers::subjects_list;
 
 /// Build the incremental epoch payload from the freshly-built model: every `StudentInGroup` base
 /// variable is solved first (epoch 0), then each `GroupInInterrogation` variable is solved in the

@@ -1828,52 +1828,7 @@ impl Display {
     }
 
     fn build_subjects_list_popover_sync_data(&self) -> subjects_list::PopoverSyncData {
-        let total = self.params.subjects.ordered_subject_list.len();
-
-        let mut no_interrogation_count = 0usize;
-        let items: Vec<subjects_list::SubjectListItem> = self
-            .params
-            .subjects
-            .ordered_subject_list
-            .iter()
-            .enumerate()
-            .map(|(idx, (subject_id, subj))| {
-                let has_interrogations = subj.parameters.interrogation_parameters.is_some();
-                if !has_interrogations {
-                    no_interrogation_count += 1;
-                }
-
-                let mut tooltip_lines = vec![subj.parameters.name.clone()];
-                match &subj.parameters.interrogation_parameters {
-                    Some(interrog) => {
-                        let (summary_line, periodicity_line) =
-                            format_subject_interrogation_summary(interrog);
-                        tooltip_lines.push(summary_line);
-                        tooltip_lines.push(periodicity_line);
-                        if let Some(wp_id) = subj.week_pattern
-                            && let Some(wp) = self.params.week_patterns.week_pattern_map.get(&wp_id)
-                        {
-                            tooltip_lines.push(format!("Modèle : {}", wp.name));
-                        }
-                    }
-                    None => {
-                        tooltip_lines.push("Pas de colles (cours uniquement)".to_string());
-                    }
-                }
-
-                subjects_list::SubjectListItem {
-                    subject_id,
-                    name: subj.parameters.name.clone(),
-                    tooltip: tooltip_lines.join("\n"),
-                    has_interrogations,
-                    can_move_up: idx > 0,
-                    can_move_down: idx + 1 < total,
-                }
-            })
-            .collect();
-
-        let subtitle = format_subjects_summary(total, no_interrogation_count);
-        subjects_list::PopoverSyncData { subtitle, items }
+        build_subjects_list_popover_sync_data(&self.params)
     }
 
     fn open_popover_for_cell(
@@ -2192,11 +2147,61 @@ fn format_teacher_subjects(subjects: &[&str]) -> String {
     }
 }
 
+pub(crate) fn build_subjects_list_popover_sync_data(
+    params: &Parameters,
+) -> subjects_list::PopoverSyncData {
+    let total = params.subjects.ordered_subject_list.len();
+
+    let mut no_interrogation_count = 0usize;
+    let items: Vec<subjects_list::SubjectListItem> = params
+        .subjects
+        .ordered_subject_list
+        .iter()
+        .enumerate()
+        .map(|(idx, (subject_id, subj))| {
+            let has_interrogations = subj.parameters.interrogation_parameters.is_some();
+            if !has_interrogations {
+                no_interrogation_count += 1;
+            }
+
+            let mut tooltip_lines = vec![subj.parameters.name.clone()];
+            match &subj.parameters.interrogation_parameters {
+                Some(interrog) => {
+                    let (summary_line, periodicity_line) =
+                        format_subject_interrogation_summary(interrog);
+                    tooltip_lines.push(summary_line);
+                    tooltip_lines.push(periodicity_line);
+                    if let Some(wp_id) = subj.week_pattern
+                        && let Some(wp) = params.week_patterns.week_pattern_map.get(&wp_id)
+                    {
+                        tooltip_lines.push(format!("Modèle : {}", wp.name));
+                    }
+                }
+                None => {
+                    tooltip_lines.push("Pas de colles (cours uniquement)".to_string());
+                }
+            }
+
+            subjects_list::SubjectListItem {
+                subject_id,
+                name: subj.parameters.name.clone(),
+                tooltip: tooltip_lines.join("\n"),
+                has_interrogations,
+                can_move_up: idx > 0,
+                can_move_down: idx + 1 < total,
+            }
+        })
+        .collect();
+
+    let subtitle = format_subjects_summary(total, no_interrogation_count);
+    subjects_list::PopoverSyncData { subtitle, items }
+}
+
 /// Computes the target positions in `subjects.ordered_subject_list` for moving
 /// a visible (interrogation-bearing) subject one visible slot up or down,
 /// skipping any interleaved non-interrogation subjects so a single
 /// `ChangeSubjectPosition` visibly swaps it past the adjacent grid subject.
-fn visible_subject_move_targets(
+pub(crate) fn visible_subject_move_targets(
     subjects: &Subjects,
     subject_id: SubjectId,
 ) -> (Option<usize>, Option<usize>) {

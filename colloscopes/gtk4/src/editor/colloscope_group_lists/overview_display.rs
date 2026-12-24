@@ -8,10 +8,14 @@ use gtk::prelude::{
 use relm4::{Component, ComponentController, ComponentParts, ComponentSender, Controller};
 use relm4::{adw, gtk};
 
+use collomatique_ops::{StudentsUpdateOp, UpdateOp};
 use collomatique_state_colloscopes::colloscope_params::Parameters;
 use collomatique_state_colloscopes::colloscopes::Colloscope;
 use collomatique_state_colloscopes::display_config::DisplayConfig;
-use collomatique_state_colloscopes::{GroupListId, StudentId};
+use collomatique_state_colloscopes::{GroupListId, PeriodId, StudentId};
+
+use crate::editor::colloscope_students::{self, student_popover, students_header_popover};
+use crate::editor::entity_dialogs::DirectEditRequest;
 
 use super::group_list_header_popover::{
     self, HeaderPopoverInput, HeaderPopoverOpenData, HeaderPopoverOutput, HeaderPopoverSyncData,
@@ -29,15 +33,19 @@ const SCROLLBAR_SHOW_HYSTERESIS_PX: f64 = 16.0;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum PopoverKind {
-    Student,
-    Header,
+    Cell,
+    ColHeader,
+    RowHeader,
+    CornerHeader,
 }
 
 impl OverviewPopoverTarget {
     fn kind(self) -> PopoverKind {
         match self {
-            Self::Cell(_, _) => PopoverKind::Student,
-            Self::ColHeader(_) => PopoverKind::Header,
+            Self::Cell(_, _) => PopoverKind::Cell,
+            Self::ColHeader(_) => PopoverKind::ColHeader,
+            Self::RowHeader(_) => PopoverKind::RowHeader,
+            Self::CornerHeader => PopoverKind::CornerHeader,
         }
     }
 }
@@ -48,6 +56,8 @@ pub enum DisplayInput {
     SetFrozen(bool),
     CellClicked(StudentId, GroupListId, gtk::gdk::Rectangle),
     HeaderClicked(GroupListId, gtk::gdk::Rectangle),
+    CornerHeaderClicked(gtk::gdk::Rectangle),
+    RowHeaderClicked(StudentId, gtk::gdk::Rectangle),
     CanvasScrolled,
     WindowPressedOutsidePopover,
     DismissPopover,
@@ -58,12 +68,20 @@ pub enum DisplayInput {
     HeaderPopoverDuplicate(GroupListId),
     HeaderPopoverClear(GroupListId),
     HeaderPopoverDelete(GroupListId),
+    StudentsHeaderAddStudent,
+    StudentsHeaderOpenImport,
+    StudentRowSetPeriodPresence(StudentId, PeriodId, bool),
+    StudentRowEdit(StudentId),
+    StudentRowDelete(StudentId),
     AddGroupListClicked,
     PopoverClosed(PopoverKind),
 }
 
 #[derive(Debug)]
 pub enum DisplayOutput {
+    UpdateOp(UpdateOp),
+    DirectEdit(DirectEditRequest),
+    OpenImportPanel,
     UpdateGroupList(GroupListEdit),
     ClearGroupList(GroupListId),
     EditGroupList(GroupListId),
@@ -89,6 +107,8 @@ pub struct Display {
     canvas: GroupsOverviewCanvas,
     popover: Controller<student_group_popover::Popover>,
     header_popover: Controller<group_list_header_popover::Popover>,
+    students_header_popover: Controller<students_header_popover::Popover>,
+    student_row_popover: Controller<student_popover::Popover>,
     open_popover: Option<OverviewPopoverTarget>,
     dismissed_target_on_press: Option<OverviewPopoverTarget>,
 }
@@ -223,6 +243,18 @@ impl Component for Display {
         }
         {
             let input_sender = sender.input_sender().clone();
+            canvas.set_on_corner_header_clicked(move |rect| {
+                input_sender.emit(DisplayInput::CornerHeaderClicked(rect));
+            });
+        }
+        {
+            let input_sender = sender.input_sender().clone();
+            canvas.set_on_row_header_clicked(move |student_id, rect| {
+                input_sender.emit(DisplayInput::RowHeaderClicked(student_id, rect));
+            });
+        }
+        {
+            let input_sender = sender.input_sender().clone();
             canvas.set_on_scrolled(move || {
                 input_sender.emit(DisplayInput::CanvasScrolled);
             });
@@ -237,7 +269,7 @@ impl Component for Display {
                     chosen,
                 ) => DisplayInput::PopoverSelectGroup(student_id, group_list_id, chosen),
                 student_group_popover::PopoverOutput::Closed => {
-                    DisplayInput::PopoverClosed(PopoverKind::Student)
+                    DisplayInput::PopoverClosed(PopoverKind::Cell)
                 }
             });
 
@@ -252,8 +284,38 @@ impl Component for Display {
                 HeaderPopoverOutput::Duplicate(id) => DisplayInput::HeaderPopoverDuplicate(id),
                 HeaderPopoverOutput::Clear(id) => DisplayInput::HeaderPopoverClear(id),
                 HeaderPopoverOutput::Delete(id) => DisplayInput::HeaderPopoverDelete(id),
-                HeaderPopoverOutput::Closed => DisplayInput::PopoverClosed(PopoverKind::Header),
+                HeaderPopoverOutput::Closed => DisplayInput::PopoverClosed(PopoverKind::ColHeader),
             });
+
+        let students_header_popover = students_header_popover::Popover::builder()
+            .launch(())
+            .forward(sender.input_sender(), |msg| match msg {
+                students_header_popover::PopoverOutput::AddStudent => {
+                    DisplayInput::StudentsHeaderAddStudent
+                }
+                students_header_popover::PopoverOutput::OpenImportPanel => {
+                    DisplayInput::StudentsHeaderOpenImport
+                }
+                students_header_popover::PopoverOutput::Closed => {
+                    DisplayInput::PopoverClosed(PopoverKind::CornerHeader)
+                }
+            });
+
+        let student_row_popover =
+            student_popover::Popover::builder()
+                .launch(())
+                .forward(sender.input_sender(), |msg| match msg {
+                    student_popover::PopoverOutput::SetPeriodPresence(st, period, present) => {
+                        DisplayInput::StudentRowSetPeriodPresence(st, period, present)
+                    }
+                    student_popover::PopoverOutput::Edit(st) => DisplayInput::StudentRowEdit(st),
+                    student_popover::PopoverOutput::Delete(st) => {
+                        DisplayInput::StudentRowDelete(st)
+                    }
+                    student_popover::PopoverOutput::Closed => {
+                        DisplayInput::PopoverClosed(PopoverKind::RowHeader)
+                    }
+                });
 
         let model = Display {
             params: Parameters::default(),
@@ -264,6 +326,8 @@ impl Component for Display {
             canvas,
             popover,
             header_popover,
+            students_header_popover,
+            student_row_popover,
             open_popover: None,
             dismissed_target_on_press: None,
         };
@@ -281,19 +345,29 @@ impl Component for Display {
 
         let popover_widget = model.popover.widget().clone();
         let header_popover_widget = model.header_popover.widget().clone();
+        let students_header_widget = model.students_header_popover.widget().clone();
+        let student_row_widget = model.student_row_popover.widget().clone();
         popover_widget.set_parent(&model.canvas);
         header_popover_widget.set_parent(&model.canvas);
+        students_header_widget.set_parent(&model.canvas);
+        student_row_widget.set_parent(&model.canvas);
 
         let popover_weaks = vec![
             popover_widget.upcast_ref::<gtk::Widget>().downgrade(),
             header_popover_widget
                 .upcast_ref::<gtk::Widget>()
                 .downgrade(),
+            students_header_widget
+                .upcast_ref::<gtk::Widget>()
+                .downgrade(),
+            student_row_widget.upcast_ref::<gtk::Widget>().downgrade(),
         ];
 
         model.canvas.connect_destroy(move |_| {
             popover_widget.unparent();
             header_popover_widget.unparent();
+            students_header_widget.unparent();
+            student_row_widget.unparent();
         });
 
         {
@@ -374,7 +448,11 @@ impl Component for Display {
                 };
 
                 self.canvas.set_model(self.overview_model.clone());
-                self.sync_open_popover();
+                if self.empty_reason.is_some() {
+                    self.close_open_popover();
+                } else {
+                    self.sync_open_popover();
+                }
                 self.canvas.set_open_target(self.open_popover);
             }
             DisplayInput::SetFrozen(frozen) => {
@@ -395,6 +473,20 @@ impl Component for Display {
                     return;
                 }
                 self.open_popover_for_header(group_list_id, pointing_to);
+            }
+            DisplayInput::CornerHeaderClicked(pointing_to) => {
+                let target = OverviewPopoverTarget::CornerHeader;
+                if self.dismissed_target_on_press.take() == Some(target) {
+                    return;
+                }
+                self.open_popover_for_corner_header(pointing_to);
+            }
+            DisplayInput::RowHeaderClicked(student_id, pointing_to) => {
+                let target = OverviewPopoverTarget::RowHeader(student_id);
+                if self.dismissed_target_on_press.take() == Some(target) {
+                    return;
+                }
+                self.open_popover_for_row_header(student_id, pointing_to);
             }
             DisplayInput::CanvasScrolled => {
                 self.dismissed_target_on_press = None;
@@ -453,6 +545,42 @@ impl Component for Display {
             DisplayInput::HeaderPopoverDelete(group_list_id) => {
                 sender
                     .output(DisplayOutput::DeleteGroupList(group_list_id))
+                    .unwrap();
+            }
+            DisplayInput::StudentsHeaderAddStudent => {
+                self.dismissed_target_on_press = None;
+                self.close_open_popover();
+                sender
+                    .output(DisplayOutput::DirectEdit(DirectEditRequest::AddStudent))
+                    .unwrap();
+            }
+            DisplayInput::StudentsHeaderOpenImport => {
+                self.dismissed_target_on_press = None;
+                self.close_open_popover();
+                sender.output(DisplayOutput::OpenImportPanel).unwrap();
+            }
+            DisplayInput::StudentRowSetPeriodPresence(student_id, period_id, present) => {
+                if let Some(op) = colloscope_students::build_student_period_presence_op(
+                    &self.params,
+                    student_id,
+                    period_id,
+                    present,
+                ) {
+                    sender.output(DisplayOutput::UpdateOp(op)).unwrap();
+                }
+            }
+            DisplayInput::StudentRowEdit(student_id) => {
+                sender
+                    .output(DisplayOutput::DirectEdit(DirectEditRequest::EditStudent(
+                        student_id,
+                    )))
+                    .unwrap();
+            }
+            DisplayInput::StudentRowDelete(student_id) => {
+                sender
+                    .output(DisplayOutput::UpdateOp(UpdateOp::Students(
+                        StudentsUpdateOp::DeleteStudent(student_id),
+                    )))
                     .unwrap();
             }
             DisplayInput::AddGroupListClicked => {
@@ -597,7 +725,7 @@ impl Display {
 
         if self
             .open_popover
-            .is_some_and(|t| t.kind() != PopoverKind::Student)
+            .is_some_and(|t| t.kind() != PopoverKind::Cell)
         {
             self.close_open_popover();
         }
@@ -629,7 +757,7 @@ impl Display {
         };
         if self
             .open_popover
-            .is_some_and(|t| t.kind() != PopoverKind::Header)
+            .is_some_and(|t| t.kind() != PopoverKind::ColHeader)
         {
             self.close_open_popover();
         }
@@ -642,6 +770,60 @@ impl Display {
                 summary,
                 pointing_to,
             }))
+            .unwrap();
+    }
+
+    fn open_popover_for_corner_header(&mut self, pointing_to: gtk::gdk::Rectangle) {
+        if self
+            .open_popover
+            .is_some_and(|t| t.kind() != PopoverKind::CornerHeader)
+        {
+            self.close_open_popover();
+        }
+        self.open_popover = Some(OverviewPopoverTarget::CornerHeader);
+        self.canvas.set_open_target(self.open_popover);
+        self.students_header_popover
+            .sender()
+            .send(students_header_popover::PopoverInput::Open(
+                students_header_popover::PopoverOpenData {
+                    summary: colloscope_students::students_header_summary(&self.params),
+                    pointing_to,
+                },
+            ))
+            .unwrap();
+    }
+
+    fn open_popover_for_row_header(
+        &mut self,
+        student_id: StudentId,
+        pointing_to: gtk::gdk::Rectangle,
+    ) {
+        let Some(sync) =
+            colloscope_students::build_student_popover_sync_data(&self.params, student_id)
+        else {
+            self.close_open_popover();
+            return;
+        };
+        if self
+            .open_popover
+            .is_some_and(|t| t.kind() != PopoverKind::RowHeader)
+        {
+            self.close_open_popover();
+        }
+        self.open_popover = Some(OverviewPopoverTarget::RowHeader(student_id));
+        self.canvas.set_open_target(self.open_popover);
+        self.student_row_popover
+            .sender()
+            .send(student_popover::PopoverInput::Open(
+                student_popover::PopoverOpenData {
+                    student_id,
+                    full_name: sync.full_name,
+                    email: sync.email,
+                    tel: sync.tel,
+                    periods: sync.periods,
+                    pointing_to,
+                },
+            ))
             .unwrap();
     }
 
@@ -672,6 +854,28 @@ impl Display {
                     self.close_open_popover();
                 }
             }
+            OverviewPopoverTarget::CornerHeader => {
+                self.students_header_popover
+                    .sender()
+                    .send(students_header_popover::PopoverInput::Sync(
+                        students_header_popover::PopoverSyncData {
+                            summary: colloscope_students::students_header_summary(&self.params),
+                        },
+                    ))
+                    .unwrap();
+            }
+            OverviewPopoverTarget::RowHeader(student_id) => {
+                if let Some(sync) =
+                    colloscope_students::build_student_popover_sync_data(&self.params, student_id)
+                {
+                    self.student_row_popover
+                        .sender()
+                        .send(student_popover::PopoverInput::Sync(sync))
+                        .unwrap();
+                } else {
+                    self.close_open_popover();
+                }
+            }
         }
     }
 
@@ -686,6 +890,18 @@ impl Display {
                 self.header_popover
                     .sender()
                     .send(HeaderPopoverInput::Close)
+                    .unwrap();
+            }
+            OverviewPopoverTarget::CornerHeader => {
+                self.students_header_popover
+                    .sender()
+                    .send(students_header_popover::PopoverInput::Close)
+                    .unwrap();
+            }
+            OverviewPopoverTarget::RowHeader(_) => {
+                self.student_row_popover
+                    .sender()
+                    .send(student_popover::PopoverInput::Close)
                     .unwrap();
             }
         }

@@ -455,6 +455,78 @@ impl OverviewLayout {
         })
     }
 
+    /// Widget-space rectangle of the unified `Nom` + `Prénom` corner header,
+    /// clipped to the visible viewport. Returns `None` if scrolled out of view.
+    #[allow(clippy::too_many_arguments)]
+    pub fn corner_header_viewport_rect(
+        &self,
+        scroll_x: f64,
+        scroll_y: f64,
+        viewport_w: f64,
+        viewport_h: f64,
+        frozen: bool,
+    ) -> Option<Rect> {
+        let freeze_left = self.effective_freeze_left(viewport_w, frozen);
+        let freeze_top = self.effective_freeze_top(viewport_h, frozen);
+
+        let x = if freeze_left { 0.0 } else { -scroll_x };
+        let y = if freeze_top { 0.0 } else { -scroll_y };
+
+        let vx0 = x.max(0.0);
+        let vy0 = y.max(0.0);
+        let vx1 = (x + self.frozen_left_w).min(viewport_w);
+        let vy1 = (y + self.frozen_top_h).min(viewport_h);
+
+        if vx1 <= vx0 || vy1 <= vy0 {
+            return None;
+        }
+        Some(Rect {
+            x: vx0,
+            y: vy0,
+            width: vx1 - vx0,
+            height: vy1 - vy0,
+        })
+    }
+
+    /// Widget-space rectangle of a student row header spanning BOTH `Nom` and `Prénom`,
+    /// clipped against the frozen top pane and viewport edges. Returns `None` if scrolled out of view.
+    #[allow(clippy::too_many_arguments)]
+    pub fn row_header_viewport_rect(
+        &self,
+        row: usize,
+        scroll_x: f64,
+        scroll_y: f64,
+        viewport_w: f64,
+        viewport_h: f64,
+        frozen: bool,
+    ) -> Option<Rect> {
+        if row >= self.row_count {
+            return None;
+        }
+        let freeze_left = self.effective_freeze_left(viewport_w, frozen);
+        let freeze_top = self.effective_freeze_top(viewport_h, frozen);
+
+        let x = if freeze_left { 0.0 } else { -scroll_x };
+        let y = self.row_y(row) - scroll_y;
+
+        let clip_top = if freeze_top { self.frozen_top_h } else { 0.0 };
+
+        let vx0 = x.max(0.0);
+        let vy0 = y.max(clip_top);
+        let vx1 = (x + self.frozen_left_w).min(viewport_w);
+        let vy1 = (y + ROW_HEIGHT).min(viewport_h);
+
+        if vx1 <= vx0 || vy1 <= vy0 {
+            return None;
+        }
+        Some(Rect {
+            x: vx0,
+            y: vy0,
+            width: vx1 - vx0,
+            height: vy1 - vy0,
+        })
+    }
+
     fn find_col_at(&self, content_x: f64) -> Option<usize> {
         if content_x < self.frozen_left_w {
             return None;
@@ -508,6 +580,8 @@ mod tests {
                     surname: format!("Nom{r}"),
                     firstname: format!("Prenom{r}"),
                     full_name: format!("Prenom{r} Nom{r}"),
+                    all_periods_excluded: false,
+                    row_tooltip: format!("Prenom{r} Nom{r}"),
                     row_bg: palette.background,
                     cells: columns
                         .iter()
@@ -522,6 +596,7 @@ mod tests {
             .collect();
         OverviewModel {
             palette,
+            students_header_summary: format!("{num_rows} élèves"),
             columns,
             rows,
         }
@@ -644,5 +719,118 @@ mod tests {
             .expect("partially visible right header should have a rect");
         assert_eq!(rect_right.x, layout.col_x[2]);
         assert!((rect_right.width - 30.0).abs() < 1e-6);
+    }
+
+    #[test]
+    fn corner_header_viewport_rect_handles_frozen_unfrozen_and_clipping() {
+        let model = sample_model(5, 3);
+        let hints = OverviewWidthHints {
+            max_surname_w: 100.0,
+            max_firstname_w: 80.0,
+            col_content_w: vec![100.0; 3],
+        };
+        let layout = OverviewLayout::compute(&model, &hints, &OverviewWidthOverrides::default());
+
+        let vw = 600.0;
+        let vh = 300.0;
+
+        // Frozen: pinned at (0, 0) covering BOTH Nom and Prénom regardless of scroll.
+        let frozen_rect = layout
+            .corner_header_viewport_rect(120.0, 90.0, vw, vh, true)
+            .expect("frozen corner header should stay visible");
+        assert_eq!(frozen_rect.x, 0.0);
+        assert_eq!(frozen_rect.y, 0.0);
+        assert_eq!(frozen_rect.width, layout.frozen_left_w);
+        assert_eq!(frozen_rect.height, layout.frozen_top_h);
+
+        // Unfrozen and partially scrolled both horizontally and vertically -> clipped to viewport origin.
+        let partial = layout
+            .corner_header_viewport_rect(50.0, 12.0, vw, vh, false)
+            .expect("partially scrolled unfrozen corner header should be visible");
+        assert_eq!(partial.x, 0.0);
+        assert_eq!(partial.y, 0.0);
+        assert!((partial.width - (layout.frozen_left_w - 50.0)).abs() < 1e-6);
+        assert!((partial.height - (layout.frozen_top_h - 12.0)).abs() < 1e-6);
+
+        // Unfrozen and scrolled completely past left or top edge -> None.
+        assert_eq!(
+            layout.corner_header_viewport_rect(layout.frozen_left_w, 0.0, vw, vh, false),
+            None
+        );
+        assert_eq!(
+            layout.corner_header_viewport_rect(0.0, layout.frozen_top_h, vw, vh, false),
+            None
+        );
+
+        // Narrow viewport clips width to viewport_w (and disables freeze_left automatically).
+        let narrow_w = 100.0;
+        let narrow = layout
+            .corner_header_viewport_rect(0.0, 0.0, narrow_w, vh, true)
+            .expect("corner header should clip to narrow viewport");
+        assert_eq!(narrow.x, 0.0);
+        assert_eq!(narrow.width, narrow_w);
+    }
+
+    #[test]
+    fn row_header_viewport_rect_handles_frozen_unfrozen_and_clipping() {
+        let model = sample_model(10, 3);
+        let hints = OverviewWidthHints {
+            max_surname_w: 100.0,
+            max_firstname_w: 80.0,
+            col_content_w: vec![100.0; 3],
+        };
+        let layout = OverviewLayout::compute(&model, &hints, &OverviewWidthOverrides::default());
+
+        let vw = 600.0;
+        let vh = 200.0;
+
+        // Out-of-bounds row -> None.
+        assert_eq!(
+            layout.row_header_viewport_rect(10, 0.0, 0.0, vw, vh, true),
+            None
+        );
+
+        // Frozen: row 2 with scroll_x = 120, scroll_y = ROW_HEIGHT stays at x = 0 and spans BOTH columns.
+        let rect = layout
+            .row_header_viewport_rect(2, 120.0, ROW_HEIGHT, vw, vh, true)
+            .expect("visible frozen row header should have a rect");
+        assert_eq!(rect.x, 0.0);
+        assert_eq!(rect.y, layout.frozen_top_h + ROW_HEIGHT);
+        assert_eq!(rect.width, layout.frozen_left_w);
+        assert_eq!(rect.height, ROW_HEIGHT);
+
+        // Frozen: row 0 partially scrolled under frozen top header -> clipped at frozen_top_h.
+        let clipped_top = layout
+            .row_header_viewport_rect(0, 0.0, 10.0, vw, vh, true)
+            .expect("partially visible row 0 should clip against frozen_top_h");
+        assert_eq!(clipped_top.y, layout.frozen_top_h);
+        assert!((clipped_top.height - (ROW_HEIGHT - 10.0)).abs() < 1e-6);
+
+        // Frozen: row 0 completely scrolled behind frozen top header -> None.
+        assert_eq!(
+            layout.row_header_viewport_rect(0, 0.0, ROW_HEIGHT, vw, vh, true),
+            None
+        );
+
+        // Row scrolled completely below viewport bottom -> None.
+        assert_eq!(
+            layout.row_header_viewport_rect(9, 0.0, 0.0, vw, vh, true),
+            None
+        );
+
+        // Unfrozen: scrolled partially horizontally and vertically -> clips at x=0 and y=0.
+        let unfrozen_partial = layout
+            .row_header_viewport_rect(0, 40.0, layout.frozen_top_h + 10.0, vw, vh, false)
+            .expect("partially visible unfrozen row header should have a rect");
+        assert_eq!(unfrozen_partial.x, 0.0);
+        assert!((unfrozen_partial.width - (layout.frozen_left_w - 40.0)).abs() < 1e-6);
+        assert_eq!(unfrozen_partial.y, 0.0);
+        assert!((unfrozen_partial.height - (ROW_HEIGHT - 10.0)).abs() < 1e-6);
+
+        // Unfrozen: scrolled completely past frozen_left_w -> None.
+        assert_eq!(
+            layout.row_header_viewport_rect(0, layout.frozen_left_w, 0.0, vw, vh, false),
+            None
+        );
     }
 }

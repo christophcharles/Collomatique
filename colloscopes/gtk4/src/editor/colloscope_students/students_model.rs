@@ -223,23 +223,13 @@ impl StudentsGridModel {
                 let all_periods_excluded =
                     period_count > 0 && excluded_period_count == period_count;
 
-                let mut tooltip_lines = vec![full_name.clone()];
-                if let Some(ref email_str) = email {
-                    tooltip_lines.push(format!("E-mail : {email_str}"));
-                }
-                if let Some(ref tel_str) = tel {
-                    tooltip_lines.push(format!("Téléphone : {tel_str}"));
-                }
-                if all_periods_excluded {
-                    tooltip_lines.push("Absent sur toutes les périodes".to_string());
-                } else if !excluded_period_indices.is_empty() {
-                    let labels: Vec<String> = excluded_period_indices
-                        .iter()
-                        .map(|&idx| format!("P{}", idx + 1))
-                        .collect();
-                    tooltip_lines.push(format!("Absent sur : {}", labels.join(", ")));
-                }
-                tooltip_lines.push("Cliquer pour gérer l'élève".to_string());
+                let row_tooltip = format_student_row_tooltip(
+                    &full_name,
+                    email.as_deref(),
+                    tel.as_deref(),
+                    &excluded_period_indices,
+                    all_periods_excluded,
+                );
 
                 let cells: Vec<StudentCell> = ordered_subjects
                     .iter()
@@ -269,7 +259,7 @@ impl StudentsGridModel {
                     tel,
                     excluded_period_count,
                     all_periods_excluded,
-                    row_tooltip: tooltip_lines.join("\n"),
+                    row_tooltip,
                     cells,
                 }
             })
@@ -306,27 +296,76 @@ impl StudentsGridModel {
 
     /// Summary string for the `Élèves` corner header popover and tooltip.
     pub fn students_header_summary(&self) -> String {
-        let total = self.students.len();
         let partial_absences = self
             .students
             .iter()
             .filter(|r| r.excluded_period_count > 0)
             .count();
-
-        let count_str = match total {
-            0 => "Aucun élève".to_string(),
-            1 => "1 élève".to_string(),
-            n => format!("{n} élèves"),
-        };
-
-        if partial_absences == 0 {
-            count_str
-        } else if partial_absences == 1 {
-            format!("{count_str} · 1 absent sur certaines périodes")
-        } else {
-            format!("{count_str} · {partial_absences} absents sur certaines périodes")
-        }
+        format_students_header_summary(self.students.len(), partial_absences)
     }
+}
+
+fn format_students_header_summary(total: usize, partial_absences: usize) -> String {
+    let count_str = match total {
+        0 => "Aucun élève".to_string(),
+        1 => "1 élève".to_string(),
+        n => format!("{n} élèves"),
+    };
+
+    if partial_absences == 0 {
+        count_str
+    } else if partial_absences == 1 {
+        format!("{count_str} · 1 absent sur certaines périodes")
+    } else {
+        format!("{count_str} · {partial_absences} absents sur certaines périodes")
+    }
+}
+
+/// Summary string for the `Élèves` corner header popover and tooltip,
+/// computed directly from the document [`Parameters`].
+pub(crate) fn students_header_summary(params: &Parameters) -> String {
+    let total = params.students.student_map.len();
+    let partial_absences = params
+        .students
+        .student_map
+        .iter()
+        .filter(|(_, st)| {
+            params
+                .periods
+                .period_ids()
+                .any(|pid| st.excluded_periods.contains(&pid))
+        })
+        .count();
+    format_students_header_summary(total, partial_absences)
+}
+
+/// Format the multi-line tooltip for a student row header (name, optional contact details,
+/// optional period absence summary, and click action hint).
+pub(crate) fn format_student_row_tooltip(
+    full_name: &str,
+    email: Option<&str>,
+    tel: Option<&str>,
+    excluded_period_indices: &[usize],
+    all_periods_excluded: bool,
+) -> String {
+    let mut tooltip_lines = vec![full_name.to_string()];
+    if let Some(email_str) = email {
+        tooltip_lines.push(format!("E-mail : {email_str}"));
+    }
+    if let Some(tel_str) = tel {
+        tooltip_lines.push(format!("Téléphone : {tel_str}"));
+    }
+    if all_periods_excluded {
+        tooltip_lines.push("Absent sur toutes les périodes".to_string());
+    } else if !excluded_period_indices.is_empty() {
+        let labels: Vec<String> = excluded_period_indices
+            .iter()
+            .map(|&idx| format!("P{}", idx + 1))
+            .collect();
+        tooltip_lines.push(format!("Absent sur : {}", labels.join(", ")));
+    }
+    tooltip_lines.push("Cliquer pour gérer l'élève".to_string());
+    tooltip_lines.join("\n")
 }
 
 fn format_compact_period_indices(indices: &[usize], total_period_count: usize) -> String {

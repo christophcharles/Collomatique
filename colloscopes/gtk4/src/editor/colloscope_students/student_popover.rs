@@ -10,7 +10,66 @@ use relm4::gtk;
 use relm4::prelude::{DynamicIndex, FactoryComponent, FactoryVecDeque};
 use relm4::{Component, ComponentParts, ComponentSender, FactorySender};
 
+use collomatique_ops::{StudentsUpdateOp, UpdateOp};
+use collomatique_state_colloscopes::colloscope_params::Parameters;
 use collomatique_state_colloscopes::{PeriodId, StudentId};
+
+/// Build [`PopoverSyncData`] for a student from the current document [`Parameters`],
+/// returning `None` if the student no longer exists.
+pub(crate) fn build_student_popover_sync_data(
+    params: &Parameters,
+    student_id: StudentId,
+) -> Option<PopoverSyncData> {
+    let student = params.students.student_map.get(&student_id)?;
+    let periods: Vec<StudentPeriodItem> = params
+        .periods
+        .period_ids()
+        .enumerate()
+        .map(|(idx, period_id)| {
+            let rendered = collomatique_ui_text::rendering::render_period(
+                &params.periods,
+                &params.weeks,
+                period_id,
+            )
+            .unwrap_or_else(|_| (idx + 1).to_string());
+            StudentPeriodItem {
+                period_id,
+                label: format!("Période {}", idx + 1),
+                tooltip: format!("Période {rendered}"),
+                present: !student.excluded_periods.contains(&period_id),
+            }
+        })
+        .collect();
+
+    Some(PopoverSyncData {
+        full_name: format!("{} {}", student.desc.firstname, student.desc.surname),
+        email: student.desc.email.as_ref().map(|e| e.to_string()),
+        tel: student.desc.tel.as_ref().map(|t| t.to_string()),
+        periods,
+    })
+}
+
+/// Build an [`UpdateOp`] toggling a student's presence on `period_id`,
+/// returning `None` if the student is missing or the state is already `present`.
+pub(crate) fn build_student_period_presence_op(
+    params: &Parameters,
+    student_id: StudentId,
+    period_id: PeriodId,
+    present: bool,
+) -> Option<UpdateOp> {
+    let mut updated = params.students.student_map.get(&student_id)?.clone();
+    let changed = if present {
+        updated.excluded_periods.remove(&period_id)
+    } else {
+        updated.excluded_periods.insert(period_id)
+    };
+    if !changed {
+        return None;
+    }
+    Some(UpdateOp::Students(StudentsUpdateOp::UpdateStudent(
+        student_id, updated,
+    )))
+}
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct StudentPeriodItem {

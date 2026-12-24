@@ -1,4 +1,4 @@
-use gtk::prelude::{BoxExt, ButtonExt, OrientableExt, ToggleButtonExt, WidgetExt};
+use gtk::prelude::{BoxExt, ButtonExt, ObjectExt, OrientableExt, ToggleButtonExt, WidgetExt};
 use relm4::gtk;
 use relm4::{
     Component, ComponentController, ComponentParts, ComponentSender, Controller, SimpleComponent,
@@ -9,13 +9,18 @@ use collomatique_state_colloscopes::colloscope_params::Parameters;
 use crate::editor::entity_dialogs::DirectEditRequest;
 
 mod cell_popover;
-mod student_popover;
+pub(crate) mod student_popover;
 mod students_canvas;
 mod students_display;
-mod students_header_popover;
+pub(crate) mod students_header_popover;
 mod students_layout;
 mod students_model;
 mod subject_popover;
+
+pub(crate) use student_popover::{
+    build_student_period_presence_op, build_student_popover_sync_data,
+};
+pub(crate) use students_model::{format_student_row_tooltip, students_header_summary};
 
 #[derive(Debug)]
 pub enum ColloscopeStudentsInput {
@@ -24,6 +29,7 @@ pub enum ColloscopeStudentsInput {
     UpdateOp(collomatique_ops::UpdateOp),
     DirectEdit(DirectEditRequest),
     OpenImportPanel,
+    OpenSubjects,
 }
 
 #[derive(Debug)]
@@ -31,6 +37,7 @@ pub enum ColloscopeStudentsOutput {
     UpdateOp(collomatique_ops::UpdateOp),
     DirectEdit(DirectEditRequest),
     OpenImportPanel,
+    OpenSubjects,
 }
 
 pub struct ColloscopeStudents {
@@ -69,15 +76,70 @@ impl SimpleComponent for ColloscopeStudents {
                     set_label: "Élèves",
                 },
 
-                gtk::Button {
+                #[name(add_menu_button)]
+                gtk::MenuButton {
                     set_icon_name: "list-add-symbolic",
                     add_css_class: "flat",
                     add_css_class: "circular",
                     set_valign: gtk::Align::Center,
-                    set_tooltip_text: Some("Ajouter un élève"),
-                    connect_clicked => ColloscopeStudentsInput::DirectEdit(
-                        DirectEditRequest::AddStudent,
-                    ),
+                    set_tooltip_text: Some("Ajouter…"),
+                    #[wrap(Some)]
+                    set_popover = &gtk::Popover {
+                        gtk::Box {
+                            set_orientation: gtk::Orientation::Vertical,
+                            set_spacing: 2,
+                            set_margin_top: 6,
+                            set_margin_bottom: 6,
+                            set_margin_start: 6,
+                            set_margin_end: 6,
+
+                            #[name(add_student_btn)]
+                            gtk::Button {
+                                add_css_class: "flat",
+                                set_hexpand: true,
+                                set_tooltip_text: Some("Ajouter un nouvel élève"),
+
+                                gtk::Box {
+                                    set_orientation: gtk::Orientation::Horizontal,
+                                    set_spacing: 8,
+
+                                    gtk::Image {
+                                        set_icon_name: Some("avatar-default-symbolic"),
+                                    },
+
+                                    gtk::Label {
+                                        set_use_markup: false,
+                                        set_halign: gtk::Align::Start,
+                                        set_xalign: 0.0,
+                                        set_label: "Nouvel élève…",
+                                    },
+                                },
+                            },
+
+                            #[name(add_subject_btn)]
+                            gtk::Button {
+                                add_css_class: "flat",
+                                set_hexpand: true,
+                                set_tooltip_text: Some("Ajouter une nouvelle matière"),
+
+                                gtk::Box {
+                                    set_orientation: gtk::Orientation::Horizontal,
+                                    set_spacing: 8,
+
+                                    gtk::Image {
+                                        set_icon_name: Some("accessories-dictionary-symbolic"),
+                                    },
+
+                                    gtk::Label {
+                                        set_use_markup: false,
+                                        set_halign: gtk::Align::Start,
+                                        set_xalign: 0.0,
+                                        set_label: "Nouvelle matière…",
+                                    },
+                                },
+                            },
+                        },
+                    },
                 },
 
                 gtk::ToggleButton {
@@ -101,6 +163,73 @@ impl SimpleComponent for ColloscopeStudents {
                         sender.input(ColloscopeStudentsInput::ToggleFreezeHeaders(
                             btn.is_active(),
                         ));
+                    },
+                },
+
+                #[name(options_menu_button)]
+                gtk::MenuButton {
+                    set_icon_name: "view-more-symbolic",
+                    add_css_class: "flat",
+                    add_css_class: "circular",
+                    set_valign: gtk::Align::Center,
+                    set_tooltip_text: Some("Options des élèves"),
+                    #[wrap(Some)]
+                    set_popover = &gtk::Popover {
+                        gtk::Box {
+                            set_orientation: gtk::Orientation::Vertical,
+                            set_spacing: 2,
+                            set_margin_top: 6,
+                            set_margin_bottom: 6,
+                            set_margin_start: 6,
+                            set_margin_end: 6,
+                            set_width_request: 260,
+
+                            #[name(import_students_btn)]
+                            gtk::Button {
+                                add_css_class: "flat",
+                                set_hexpand: true,
+                                set_tooltip_text: Some("Ouvrir le panneau Importer"),
+
+                                gtk::Box {
+                                    set_orientation: gtk::Orientation::Horizontal,
+                                    set_spacing: 8,
+
+                                    gtk::Image {
+                                        set_icon_name: Some("document-open-symbolic"),
+                                    },
+
+                                    gtk::Label {
+                                        set_use_markup: false,
+                                        set_halign: gtk::Align::Start,
+                                        set_xalign: 0.0,
+                                        set_label: "Importer des élèves",
+                                    },
+                                },
+                            },
+
+                            #[name(configure_subjects_btn)]
+                            gtk::Button {
+                                add_css_class: "flat",
+                                set_hexpand: true,
+                                set_tooltip_text: Some("Ouvrir le panneau Matières"),
+
+                                gtk::Box {
+                                    set_orientation: gtk::Orientation::Horizontal,
+                                    set_spacing: 8,
+
+                                    gtk::Image {
+                                        set_icon_name: Some("accessories-dictionary-symbolic"),
+                                    },
+
+                                    gtk::Label {
+                                        set_use_markup: false,
+                                        set_halign: gtk::Align::Start,
+                                        set_xalign: 0.0,
+                                        set_label: "Configurer les matières",
+                                    },
+                                },
+                            },
+                        },
                     },
                 },
             },
@@ -141,6 +270,51 @@ impl SimpleComponent for ColloscopeStudents {
         let students_display_box = model.students_display.widget();
         let widgets = view_output!();
 
+        {
+            let input_sender = sender.input_sender().clone();
+            let menu_weak = widgets.add_menu_button.downgrade();
+            widgets.add_student_btn.connect_clicked(move |_| {
+                if let Some(btn) = menu_weak.upgrade() {
+                    btn.popdown();
+                }
+                input_sender.emit(ColloscopeStudentsInput::DirectEdit(
+                    DirectEditRequest::AddStudent,
+                ));
+            });
+        }
+        {
+            let input_sender = sender.input_sender().clone();
+            let menu_weak = widgets.add_menu_button.downgrade();
+            widgets.add_subject_btn.connect_clicked(move |_| {
+                if let Some(btn) = menu_weak.upgrade() {
+                    btn.popdown();
+                }
+                input_sender.emit(ColloscopeStudentsInput::DirectEdit(
+                    DirectEditRequest::AddSubject,
+                ));
+            });
+        }
+        {
+            let input_sender = sender.input_sender().clone();
+            let menu_weak = widgets.options_menu_button.downgrade();
+            widgets.import_students_btn.connect_clicked(move |_| {
+                if let Some(btn) = menu_weak.upgrade() {
+                    btn.popdown();
+                }
+                input_sender.emit(ColloscopeStudentsInput::OpenImportPanel);
+            });
+        }
+        {
+            let input_sender = sender.input_sender().clone();
+            let menu_weak = widgets.options_menu_button.downgrade();
+            widgets.configure_subjects_btn.connect_clicked(move |_| {
+                if let Some(btn) = menu_weak.upgrade() {
+                    btn.popdown();
+                }
+                input_sender.emit(ColloscopeStudentsInput::OpenSubjects);
+            });
+        }
+
         ComponentParts { model, widgets }
     }
 
@@ -177,8 +351,21 @@ impl SimpleComponent for ColloscopeStudents {
                     .unwrap();
             }
             ColloscopeStudentsInput::OpenImportPanel => {
+                self.students_display
+                    .sender()
+                    .send(students_display::DisplayInput::DismissPopover)
+                    .unwrap();
                 sender
                     .output(ColloscopeStudentsOutput::OpenImportPanel)
+                    .unwrap();
+            }
+            ColloscopeStudentsInput::OpenSubjects => {
+                self.students_display
+                    .sender()
+                    .send(students_display::DisplayInput::DismissPopover)
+                    .unwrap();
+                sender
+                    .output(ColloscopeStudentsOutput::OpenSubjects)
                     .unwrap();
             }
         }

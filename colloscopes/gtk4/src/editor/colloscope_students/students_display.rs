@@ -17,7 +17,9 @@ use crate::editor::colloscope::{
 use crate::editor::entity_dialogs::DirectEditRequest;
 
 use super::cell_popover::{self, CellPeriodItem};
-use super::student_popover::{self, StudentPeriodItem};
+use super::student_popover::{
+    self, build_student_period_presence_op, build_student_popover_sync_data,
+};
 use super::students_canvas::StudentsCanvas;
 use super::students_header_popover;
 use super::students_layout::StudentsHitTarget;
@@ -480,23 +482,11 @@ impl Component for Display {
                     .unwrap();
             }
             DisplayInput::StudentSetPeriodPresence(student_id, period_id, present) => {
-                let Some(mut updated) = self.params.students.student_map.get(&student_id).cloned()
-                else {
-                    return;
-                };
-                let changed = if present {
-                    updated.excluded_periods.remove(&period_id)
-                } else {
-                    updated.excluded_periods.insert(period_id)
-                };
-                if !changed {
-                    return;
+                if let Some(op) =
+                    build_student_period_presence_op(&self.params, student_id, period_id, present)
+                {
+                    sender.output(DisplayOutput::UpdateOp(op)).unwrap();
                 }
-                sender
-                    .output(DisplayOutput::UpdateOp(UpdateOp::Students(
-                        StudentsUpdateOp::UpdateStudent(student_id, updated),
-                    )))
-                    .unwrap();
             }
             DisplayInput::StudentEdit(student_id) => {
                 sender
@@ -693,40 +683,6 @@ impl Display {
         })
     }
 
-    fn build_student_popover_sync_data(
-        &self,
-        student_id: StudentId,
-    ) -> Option<student_popover::PopoverSyncData> {
-        let student = self.params.students.student_map.get(&student_id)?;
-        let periods: Vec<StudentPeriodItem> = self
-            .params
-            .periods
-            .period_ids()
-            .enumerate()
-            .map(|(idx, period_id)| {
-                let rendered = collomatique_ui_text::rendering::render_period(
-                    &self.params.periods,
-                    &self.params.weeks,
-                    period_id,
-                )
-                .unwrap_or_else(|_| (idx + 1).to_string());
-                StudentPeriodItem {
-                    period_id,
-                    label: format!("Période {}", idx + 1),
-                    tooltip: format!("Période {rendered}"),
-                    present: !student.excluded_periods.contains(&period_id),
-                }
-            })
-            .collect();
-
-        Some(student_popover::PopoverSyncData {
-            full_name: format!("{} {}", student.desc.firstname, student.desc.surname),
-            email: student.desc.email.as_ref().map(|e| e.to_string()),
-            tel: student.desc.tel.as_ref().map(|t| t.to_string()),
-            periods,
-        })
-    }
-
     fn build_subject_popover_sync_data(
         &self,
         subject_id: SubjectId,
@@ -838,7 +794,7 @@ impl Display {
         student_id: StudentId,
         pointing_to: gtk::gdk::Rectangle,
     ) {
-        let Some(sync) = self.build_student_popover_sync_data(student_id) else {
+        let Some(sync) = build_student_popover_sync_data(&self.params, student_id) else {
             self.close_open_popover();
             return;
         };
@@ -945,7 +901,7 @@ impl Display {
                 }
             }
             StudentsHitTarget::StudentRow(student_id) => {
-                match self.build_student_popover_sync_data(student_id) {
+                match build_student_popover_sync_data(&self.params, student_id) {
                     Some(sync) => {
                         self.student_popover
                             .sender()

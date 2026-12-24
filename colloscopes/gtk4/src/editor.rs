@@ -1386,6 +1386,9 @@ impl Component for EditorPanel {
                 colloscope_students::ColloscopeStudentsOutput::OpenImportPanel => {
                     EditorInput::OpenImportPanel
                 }
+                colloscope_students::ColloscopeStudentsOutput::OpenSubjects => {
+                    EditorInput::OpenSubjects
+                }
             });
 
         let colloscope_group_lists = colloscope_group_lists::ColloscopeGroupLists::builder()
@@ -1393,6 +1396,18 @@ impl Component for EditorPanel {
             .forward(sender.input_sender(), |msg| match msg {
                 colloscope_group_lists::ColloscopeGroupListsOutput::UpdateOp(op) => {
                     EditorInput::UpdateOp(op, PanelNumbers::ColloscopeGroupLists)
+                }
+                colloscope_group_lists::ColloscopeGroupListsOutput::DirectEdit(req) => {
+                    EditorInput::DirectEdit(req, PanelNumbers::ColloscopeGroupLists)
+                }
+                colloscope_group_lists::ColloscopeGroupListsOutput::OpenImportPanel => {
+                    EditorInput::OpenImportPanel
+                }
+                colloscope_group_lists::ColloscopeGroupListsOutput::OpenSubjects => {
+                    EditorInput::OpenSubjects
+                }
+                colloscope_group_lists::ColloscopeGroupListsOutput::OpenGeneralPlanning => {
+                    EditorInput::OpenGeneralPlanning
                 }
                 colloscope_group_lists::ColloscopeGroupListsOutput::PresentParent => {
                     EditorInput::PresentParent

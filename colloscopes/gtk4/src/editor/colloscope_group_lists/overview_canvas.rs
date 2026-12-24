@@ -5,8 +5,8 @@ use gtk::glib;
 use gtk::graphene;
 use gtk::pango;
 use gtk::prelude::{
-    AdjustmentExt, EventControllerExt, GestureDragExt, GestureExt, GestureSingleExt, SnapshotExt,
-    WidgetExt,
+    AdjustmentExt, Cast, EventControllerExt, GestureDragExt, GestureExt, GestureSingleExt,
+    PopoverExt, SnapshotExt, WidgetExt,
 };
 use gtk::subclass::prelude::*;
 use relm4::gtk;
@@ -28,16 +28,22 @@ const FREEZE_SHADOW_SIZE: f64 = 6.0;
 pub(super) enum OverviewPopoverTarget {
     Cell(StudentId, GroupListId),
     ColHeader(GroupListId),
+    RowHeader(StudentId),
+    CornerHeader,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum OpenCoords {
     Cell(usize, usize),
     ColHeader(usize),
+    RowHeader(usize),
+    CornerHeader,
 }
 
 type CellClickCallback = Box<dyn Fn(StudentId, GroupListId, gdk::Rectangle)>;
 type HeaderClickCallback = Box<dyn Fn(GroupListId, gdk::Rectangle)>;
+type CornerHeaderClickCallback = Box<dyn Fn(gdk::Rectangle)>;
+type RowHeaderClickCallback = Box<dyn Fn(StudentId, gdk::Rectangle)>;
 type ScrolledCallback = Box<dyn Fn()>;
 
 mod imp {
@@ -63,6 +69,8 @@ mod imp {
         pub(super) syncing_adj: Cell<bool>,
         pub(super) on_cell_clicked: RefCell<Option<CellClickCallback>>,
         pub(super) on_header_clicked: RefCell<Option<HeaderClickCallback>>,
+        pub(super) on_corner_header_clicked: RefCell<Option<CornerHeaderClickCallback>>,
+        pub(super) on_row_header_clicked: RefCell<Option<RowHeaderClickCallback>>,
         pub(super) on_scrolled: RefCell<Option<ScrolledCallback>>,
     }
 
@@ -88,6 +96,8 @@ mod imp {
                 syncing_adj: Cell::new(false),
                 on_cell_clicked: RefCell::new(None),
                 on_header_clicked: RefCell::new(None),
+                on_corner_header_clicked: RefCell::new(None),
+                on_row_header_clicked: RefCell::new(None),
                 on_scrolled: RefCell::new(None),
             }
         }
@@ -245,11 +255,28 @@ mod imp {
                 widget.handle_query_tooltip(x as f64, y as f64, tooltip)
             });
         }
+
+        fn dispose(&self) {
+            while let Some(child) = self.obj().first_child() {
+                child.unparent();
+            }
+        }
     }
 
     impl WidgetImpl for GroupsOverviewCanvas {
         fn size_allocate(&self, width: i32, height: i32, baseline: i32) {
             self.parent_size_allocate(width, height, baseline);
+
+            let mut child = self.obj().first_child();
+            while let Some(w) = child {
+                if let Some(popover) = w.downcast_ref::<gtk::Popover>()
+                    && popover.is_visible()
+                {
+                    popover.present();
+                }
+                child = w.next_sibling();
+            }
+
             let vw = width.max(0) as f64;
             let vh = height.max(0) as f64;
             self.viewport_w.set(vw);
@@ -311,6 +338,20 @@ impl GroupsOverviewCanvas {
         F: Fn(GroupListId, gdk::Rectangle) + 'static,
     {
         *self.imp().on_header_clicked.borrow_mut() = Some(Box::new(f));
+    }
+
+    pub fn set_on_corner_header_clicked<F>(&self, f: F)
+    where
+        F: Fn(gdk::Rectangle) + 'static,
+    {
+        *self.imp().on_corner_header_clicked.borrow_mut() = Some(Box::new(f));
+    }
+
+    pub fn set_on_row_header_clicked<F>(&self, f: F)
+    where
+        F: Fn(StudentId, gdk::Rectangle) + 'static,
+    {
+        *self.imp().on_row_header_clicked.borrow_mut() = Some(Box::new(f));
     }
 
     pub fn set_on_scrolled<F>(&self, f: F)
@@ -382,6 +423,10 @@ impl GroupsOverviewCanvas {
                 OverviewPopoverTarget::ColHeader(group_list_id) => {
                     model.find_col(group_list_id).map(OpenCoords::ColHeader)
                 }
+                OverviewPopoverTarget::RowHeader(student_id) => {
+                    model.find_row(student_id).map(OpenCoords::RowHeader)
+                }
+                OverviewPopoverTarget::CornerHeader => Some(OpenCoords::CornerHeader),
             }
         });
         if imp.open_target.get() != coords {
@@ -532,7 +577,9 @@ impl GroupsOverviewCanvas {
                 .and_then(|r| r.cells.get(col))
                 .is_some_and(|c| c.is_clickable()),
             HitTarget::ColHeader { col } => col < imp.model.borrow().columns.len(),
-            _ => false,
+            HitTarget::RowHeader { row } => row < imp.model.borrow().rows.len(),
+            HitTarget::CornerHeader => true,
+            HitTarget::None => false,
         };
         self.set_cursor_from_name(is_clickable.then_some("pointer"));
 
@@ -740,7 +787,35 @@ impl GroupsOverviewCanvas {
                     cb(group_list_id, rect_to_gdk(rect));
                 }
             }
-            _ => {}
+            HitTarget::CornerHeader => {
+                let Some(rect) = imp
+                    .layout
+                    .borrow()
+                    .corner_header_viewport_rect(sx, sy, vw, vh, frozen)
+                else {
+                    return;
+                };
+                if let Some(cb) = imp.on_corner_header_clicked.borrow().as_ref() {
+                    cb(rect_to_gdk(rect));
+                }
+            }
+            HitTarget::RowHeader { row } => {
+                let student_id = imp.model.borrow().rows.get(row).map(|r| r.student_id);
+                let Some(student_id) = student_id else {
+                    return;
+                };
+                let Some(rect) = imp
+                    .layout
+                    .borrow()
+                    .row_header_viewport_rect(row, sx, sy, vw, vh, frozen)
+                else {
+                    return;
+                };
+                if let Some(cb) = imp.on_row_header_clicked.borrow().as_ref() {
+                    cb(student_id, rect_to_gdk(rect));
+                }
+            }
+            HitTarget::None => {}
         }
     }
 
@@ -828,8 +903,12 @@ impl GroupsOverviewCanvas {
                     })
             }),
             HitTarget::ColHeader { col } => model.columns.get(col).map(|c| c.header_tooltip()),
-            HitTarget::RowHeader { row } => model.rows.get(row).map(|r| r.full_name.clone()),
-            HitTarget::CornerHeader | HitTarget::None => None,
+            HitTarget::RowHeader { row } => model.rows.get(row).map(|r| r.row_tooltip.clone()),
+            HitTarget::CornerHeader => Some(format!(
+                "Élèves\n{}\nCliquer pour ajouter ou importer des élèves",
+                model.students_header_summary
+            )),
+            HitTarget::None => None,
         };
 
         if let Some(t) = text {
@@ -875,9 +954,13 @@ impl GroupsOverviewCanvas {
             Some(OpenCoords::Cell(r, c)) => Some((r, c)),
             _ => None,
         };
+        let open_row = match open_target {
+            Some(OpenCoords::Cell(r, _)) | Some(OpenCoords::RowHeader(r)) => Some(r),
+            _ => None,
+        };
         let open_col = match open_target {
             Some(OpenCoords::Cell(_, c)) | Some(OpenCoords::ColHeader(c)) => Some(c),
-            None => None,
+            _ => None,
         };
 
         let hovered_row = match hovered {
@@ -888,7 +971,7 @@ impl GroupsOverviewCanvas {
             HitTarget::Cell { col, .. } | HitTarget::ColHeader { col } => Some(col),
             _ => None,
         };
-        let active_row = hovered_row.or(open_cell.map(|(r, _)| r));
+        let active_row = hovered_row.or(open_row);
         let active_col = hovered_col.or(open_col);
 
         // Base canvas background
@@ -917,7 +1000,16 @@ impl GroupsOverviewCanvas {
             active_row, active_col,
         );
         if !freeze_left {
-            self.draw_left_columns(snapshot, &model, &layout, &fonts, &vis_rows, active_row);
+            self.draw_left_columns(
+                snapshot,
+                &model,
+                &layout,
+                &fonts,
+                &vis_rows,
+                active_row,
+                hovered,
+                open_target,
+            );
         }
         if !freeze_top {
             self.draw_top_headers(
@@ -932,7 +1024,7 @@ impl GroupsOverviewCanvas {
             );
         }
         if !freeze_left && !freeze_top {
-            self.draw_corner_header(snapshot, &model, &layout, &fonts);
+            self.draw_corner_header(snapshot, &model, &layout, &fonts, hovered, open_target);
         }
         snapshot.restore();
         snapshot.pop();
@@ -948,7 +1040,16 @@ impl GroupsOverviewCanvas {
             snapshot.push_clip(&left_clip);
             snapshot.save();
             snapshot.translate(&graphene::Point::new(0.0, -scroll_y as f32));
-            self.draw_left_columns(snapshot, &model, &layout, &fonts, &vis_rows, active_row);
+            self.draw_left_columns(
+                snapshot,
+                &model,
+                &layout,
+                &fonts,
+                &vis_rows,
+                active_row,
+                hovered,
+                open_target,
+            );
             snapshot.restore();
             snapshot.pop();
         }
@@ -991,7 +1092,7 @@ impl GroupsOverviewCanvas {
             snapshot.push_clip(&corner_clip);
             snapshot.save();
             snapshot.translate(&graphene::Point::new(corner_x as f32, corner_y as f32));
-            self.draw_corner_header(snapshot, &model, &layout, &fonts);
+            self.draw_corner_header(snapshot, &model, &layout, &fonts, hovered, open_target);
             snapshot.restore();
             snapshot.pop();
         }
@@ -1271,6 +1372,7 @@ impl GroupsOverviewCanvas {
         }
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn draw_left_columns(
         &self,
         snapshot: &gtk::Snapshot,
@@ -1279,6 +1381,8 @@ impl GroupsOverviewCanvas {
         fonts: &Fonts,
         vis_rows: &std::ops::Range<usize>,
         active_row: Option<usize>,
+        hovered: HitTarget,
+        open_target: Option<OpenCoords>,
     ) {
         if vis_rows.is_empty() {
             return;
@@ -1292,6 +1396,8 @@ impl GroupsOverviewCanvas {
             let row = &model.rows[row_idx];
             let ry = layout.row_y(row_idx);
             let is_active = active_row == Some(row_idx);
+            let is_hovered_row = hovered == HitTarget::RowHeader { row: row_idx };
+            let is_open_row = open_target == Some(OpenCoords::RowHeader(row_idx));
             let bg = row.row_bg;
 
             let rect = graphene::Rect::new(
@@ -1308,8 +1414,17 @@ impl GroupsOverviewCanvas {
                     &graphene::Rect::new(0.0, ry as f32, 3.0, ROW_HEIGHT as f32),
                 );
             }
+            if is_hovered_row {
+                snapshot.append_color(&pal.accent.to_rgba(0.07), &rect);
+            } else if is_open_row {
+                snapshot.append_color(&pal.accent.to_rgba(0.09), &rect);
+            }
 
-            let fg = bg.contrasting_text();
+            let fg = if row.all_periods_excluded {
+                bg.muted_text()
+            } else {
+                bg.contrasting_text()
+            };
             self.draw_text(
                 snapshot,
                 &row.surname,
@@ -1369,6 +1484,25 @@ impl GroupsOverviewCanvas {
         cr.move_to(layout.frozen_left_w - 0.5, top_y);
         cr.line_to(layout.frozen_left_w - 0.5, bottom_y);
         let _ = cr.stroke();
+
+        // Unified outline spanning BOTH Nom and Prénom on hover or open popover
+        for row_idx in vis_rows.clone() {
+            let is_open_row = open_target == Some(OpenCoords::RowHeader(row_idx));
+            let is_hovered_row = hovered == HitTarget::RowHeader { row: row_idx };
+            if is_open_row || is_hovered_row {
+                let ry = layout.row_y(row_idx);
+                let width = if is_open_row { 2.0 } else { 1.5 };
+                draw_cell_outline(
+                    snapshot,
+                    0.0,
+                    ry,
+                    layout.frozen_left_w,
+                    ROW_HEIGHT,
+                    pal.accent,
+                    width,
+                );
+            }
+        }
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -1517,19 +1651,26 @@ impl GroupsOverviewCanvas {
         model: &OverviewModel,
         layout: &OverviewLayout,
         fonts: &Fonts,
+        hovered: HitTarget,
+        open_target: Option<OpenCoords>,
     ) {
         let pal = &model.palette;
         let bg = pal.header_bg;
+        let is_hovered = hovered == HitTarget::CornerHeader;
+        let is_open = open_target == Some(OpenCoords::CornerHeader);
 
-        snapshot.append_color(
-            &bg.to_rgba(1.0),
-            &graphene::Rect::new(
-                0.0,
-                0.0,
-                layout.frozen_left_w as f32,
-                layout.frozen_top_h as f32,
-            ),
+        let rect = graphene::Rect::new(
+            0.0,
+            0.0,
+            layout.frozen_left_w as f32,
+            layout.frozen_top_h as f32,
         );
+        snapshot.append_color(&bg.to_rgba(1.0), &rect);
+        if is_hovered {
+            snapshot.append_color(&pal.accent.to_rgba(0.11), &rect);
+        } else if is_open {
+            snapshot.append_color(&pal.accent.to_rgba(0.14), &rect);
+        }
 
         let fg = bg.contrasting_text();
         let fx = layout.surname_col_w;
@@ -1578,6 +1719,20 @@ impl GroupsOverviewCanvas {
         cr.move_to(layout.frozen_left_w - 0.5, 0.0);
         cr.line_to(layout.frozen_left_w - 0.5, layout.frozen_top_h);
         let _ = cr.stroke();
+
+        // Unified outline spanning BOTH Nom and Prénom header cells
+        if is_open || is_hovered {
+            let width = if is_open { 2.0 } else { 1.5 };
+            draw_cell_outline(
+                snapshot,
+                0.0,
+                0.0,
+                layout.frozen_left_w,
+                layout.frozen_top_h,
+                pal.accent,
+                width,
+            );
+        }
     }
 
     #[allow(clippy::too_many_arguments)]

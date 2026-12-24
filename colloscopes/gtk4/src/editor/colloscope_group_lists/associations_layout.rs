@@ -473,6 +473,39 @@ impl AssociationsLayout {
         })
     }
 
+    /// Widget-space rectangle of the top-left `Matière` corner header,
+    /// clipped to the visible viewport. Returns `None` if scrolled out of view.
+    #[allow(clippy::too_many_arguments)]
+    pub fn corner_header_viewport_rect(
+        &self,
+        scroll_x: f64,
+        scroll_y: f64,
+        viewport_w: f64,
+        viewport_h: f64,
+        frozen: bool,
+    ) -> Option<Rect> {
+        let freeze_left = self.effective_freeze_left(viewport_w, frozen);
+        let freeze_top = self.effective_freeze_top(viewport_h, frozen);
+
+        let x = if freeze_left { 0.0 } else { -scroll_x };
+        let y = if freeze_top { 0.0 } else { -scroll_y };
+
+        let vx0 = x.max(0.0);
+        let vy0 = y.max(0.0);
+        let vx1 = (x + self.frozen_left_w).min(viewport_w);
+        let vy1 = (y + self.frozen_top_h).min(viewport_h);
+
+        if vx1 <= vx0 || vy1 <= vy0 {
+            return None;
+        }
+        Some(Rect {
+            x: vx0,
+            y: vy0,
+            width: vx1 - vx0,
+            height: vy1 - vy0,
+        })
+    }
+
     fn find_col_at(&self, content_x: f64) -> Option<usize> {
         if content_x < self.frozen_left_w {
             return None;
@@ -722,5 +755,66 @@ mod tests {
         assert_eq!(ch.x, layout.frozen_left_w);
         assert_eq!(ch.y, 0.0);
         assert!((ch.width - (layout.col_widths[0] - 40.0)).abs() < 1e-6);
+    }
+
+    #[test]
+    fn corner_header_viewport_rect_handles_frozen_unfrozen_and_clipping() {
+        let model = sample_model(6, 3);
+        let hints = AssociationsWidthHints {
+            max_subject_w: 150.0,
+            col_content_w: vec![120.0; 3],
+        };
+        let layout =
+            AssociationsLayout::compute(&model, &hints, &AssociationsWidthOverrides::default());
+
+        let vw = 420.0;
+        let vh = 240.0;
+
+        // Frozen: corner header stays pinned at (0, 0) regardless of scroll.
+        let frozen_rect = layout
+            .corner_header_viewport_rect(80.0, 60.0, vw, vh, true)
+            .expect("frozen corner header always visible");
+        assert_eq!(
+            frozen_rect,
+            Rect {
+                x: 0.0,
+                y: 0.0,
+                width: layout.frozen_left_w,
+                height: layout.frozen_top_h,
+            }
+        );
+
+        // Unfrozen & partially scrolled: clipped to the remaining visible corner.
+        let partial = layout
+            .corner_header_viewport_rect(30.0, 10.0, vw, vh, false)
+            .expect("partially visible corner header");
+        assert_eq!(partial.x, 0.0);
+        assert_eq!(partial.y, 0.0);
+        assert!((partial.width - (layout.frozen_left_w - 30.0)).abs() < 1e-6);
+        assert!((partial.height - (layout.frozen_top_h - 10.0)).abs() < 1e-6);
+
+        // Unfrozen & scrolled fully past horizontally or vertically -> None.
+        assert_eq!(
+            layout.corner_header_viewport_rect(layout.frozen_left_w, 0.0, vw, vh, false),
+            None
+        );
+        assert_eq!(
+            layout.corner_header_viewport_rect(0.0, layout.frozen_top_h, vw, vh, false),
+            None
+        );
+
+        // Small viewport clips corner header to viewport bounds.
+        let clipped = layout
+            .corner_header_viewport_rect(0.0, 0.0, 80.0, 20.0, true)
+            .expect("corner clipped to small viewport");
+        assert_eq!(
+            clipped,
+            Rect {
+                x: 0.0,
+                y: 0.0,
+                width: 80.0,
+                height: 20.0,
+            }
+        );
     }
 }

@@ -407,6 +407,8 @@ pub(crate) struct OverviewRow {
     pub surname: String,
     pub firstname: String,
     pub full_name: String,
+    pub all_periods_excluded: bool,
+    pub row_tooltip: String,
     pub row_bg: Rgb,
     pub cells: Vec<OverviewCell>,
 }
@@ -415,6 +417,7 @@ pub(crate) struct OverviewRow {
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub(crate) struct OverviewModel {
     pub palette: OverviewPalette,
+    pub students_header_summary: String,
     pub columns: Vec<OverviewColumn>,
     pub rows: Vec<OverviewRow>,
 }
@@ -455,15 +458,23 @@ impl OverviewModel {
         display_config: &DisplayConfig,
     ) -> Self {
         let palette = OverviewPalette::from_display_config(display_config);
+        let ordered_periods: Vec<PeriodId> = params.periods.period_ids().collect();
+        let period_count = ordered_periods.len();
+        let students_header_summary =
+            crate::editor::colloscope_students::students_header_summary(params);
 
         // 1. Collect students sorted by (surname, firstname, id).
-        let mut students: Vec<(StudentId, String, String)> = params
-            .students
-            .student_map
-            .iter()
-            .map(|(id, st)| (id, st.desc.surname.clone(), st.desc.firstname.clone()))
-            .collect();
-        students.sort_by(|a, b| (&a.1, &a.2, a.0).cmp(&(&b.1, &b.2, b.0)));
+        let mut students: Vec<(
+            StudentId,
+            &collomatique_state_colloscopes::students::Student,
+        )> = params.students.student_map.iter().collect();
+        students.sort_by(|&(id_a, st_a), &(id_b, st_b)| {
+            (&st_a.desc.surname, &st_a.desc.firstname, id_a).cmp(&(
+                &st_b.desc.surname,
+                &st_b.desc.firstname,
+                id_b,
+            ))
+        });
 
         // 2. Collect all group lists sorted uniformly by (name, id).
         let mut ordered_lists: Vec<(GroupListId, &GroupList)> =
@@ -526,14 +537,14 @@ impl OverviewModel {
                 .collect();
 
             let mut by_group: BTreeMap<u32, Vec<(StudentId, String)>> = BTreeMap::new();
-            for &(student_id, ref surname, ref firstname) in &students {
+            for &(student_id, student) in &students {
                 if let Some(&group_idx) = placements.get(&student_id)
                     && (group_idx as usize) < group_count
                 {
-                    by_group
-                        .entry(group_idx)
-                        .or_default()
-                        .push((student_id, format!("{firstname} {surname}")));
+                    by_group.entry(group_idx).or_default().push((
+                        student_id,
+                        format!("{} {}", student.desc.firstname, student.desc.surname),
+                    ));
                 }
             }
             placements_per_col.push(placements);
@@ -554,13 +565,32 @@ impl OverviewModel {
 
         // 3. Build rows.
         let mut rows = Vec::with_capacity(students.len());
-        for (row_idx, (student_id, surname, firstname)) in students.into_iter().enumerate() {
+        for (row_idx, (student_id, student)) in students.into_iter().enumerate() {
             let row_bg = if row_idx % 2 == 0 {
                 palette.stripe
             } else {
                 palette.background
             };
+            let surname = student.desc.surname.clone();
+            let firstname = student.desc.firstname.clone();
             let full_name = format!("{firstname} {surname}");
+            let email = student.desc.email.as_ref().map(|e| e.to_string());
+            let tel = student.desc.tel.as_ref().map(|t| t.to_string());
+            let excluded_period_indices: Vec<usize> = ordered_periods
+                .iter()
+                .enumerate()
+                .filter(|(_, pid)| student.excluded_periods.contains(pid))
+                .map(|(idx, _)| idx)
+                .collect();
+            let all_periods_excluded =
+                period_count > 0 && excluded_period_indices.len() == period_count;
+            let row_tooltip = crate::editor::colloscope_students::format_student_row_tooltip(
+                &full_name,
+                email.as_deref(),
+                tel.as_deref(),
+                &excluded_period_indices,
+                all_periods_excluded,
+            );
 
             let mut cells = Vec::with_capacity(ordered_lists.len());
             for (col_idx, &(gl_id, gl)) in ordered_lists.iter().enumerate() {
@@ -606,6 +636,8 @@ impl OverviewModel {
                 surname,
                 firstname,
                 full_name,
+                all_periods_excluded,
+                row_tooltip,
                 row_bg,
                 cells,
             });
@@ -613,9 +645,14 @@ impl OverviewModel {
 
         OverviewModel {
             palette,
+            students_header_summary,
             columns,
             rows,
         }
+    }
+
+    pub fn find_row(&self, student_id: StudentId) -> Option<usize> {
+        self.rows.iter().position(|r| r.student_id == student_id)
     }
 
     pub fn find_col(&self, group_list_id: GroupListId) -> Option<usize> {
@@ -629,7 +666,7 @@ impl OverviewModel {
         student_id: StudentId,
         group_list_id: GroupListId,
     ) -> Option<(usize, usize)> {
-        let row = self.rows.iter().position(|r| r.student_id == student_id)?;
+        let row = self.find_row(student_id)?;
         let col = self.find_col(group_list_id)?;
         Some((row, col))
     }
@@ -1287,6 +1324,73 @@ mod tests {
                     tooltip: "Maths\nToutes les périodes".into(),
                 },
             ]
+        );
+    }
+
+    #[test]
+    fn student_row_exclusions_tooltips_and_header_summary_match_students_panel() {
+        let mut data = Data::new();
+        let p1 = add_period(&mut data);
+        let p2 = match apply(&mut data, Op::Period(PeriodOp::AddAfter(p1))) {
+            Some(NewId::PeriodId(id)) => id,
+            other => panic!("expected PeriodId, got {other:?}"),
+        };
+
+        let _st_present = add_student(&mut data, "Alpha", "Alice");
+        let _st_partial = apply(
+            &mut data,
+            Op::Student(StudentOp::Add(Student {
+                desc: PersonWithContact {
+                    surname: "Beta".into(),
+                    firstname: "Bob".into(),
+                    tel: Some(NonEmptyString::new("0601020304".into()).unwrap()),
+                    email: Some(NonEmptyString::new("bob@example.org".into()).unwrap()),
+                },
+                excluded_periods: BTreeSet::from([p1]),
+            })),
+        );
+        let _st_all_absent = apply(
+            &mut data,
+            Op::Student(StudentOp::Add(Student {
+                desc: PersonWithContact {
+                    surname: "Gamma".into(),
+                    firstname: "Claire".into(),
+                    tel: None,
+                    email: None,
+                },
+                excluded_periods: BTreeSet::from([p1, p2]),
+            })),
+        );
+
+        let inner = data.get_inner_data();
+        let model =
+            OverviewModel::from_document(&inner.params, &inner.colloscope, &inner.display_config);
+
+        assert_eq!(
+            model.students_header_summary,
+            "3 élèves · 2 absents sur certaines périodes"
+        );
+        assert_eq!(model.rows.len(), 3);
+
+        // Alpha: present on all periods
+        assert!(!model.rows[0].all_periods_excluded);
+        assert_eq!(
+            model.rows[0].row_tooltip,
+            "Alice Alpha\nCliquer pour gérer l'élève"
+        );
+
+        // Beta: absent on P1, with contact info
+        assert!(!model.rows[1].all_periods_excluded);
+        assert_eq!(
+            model.rows[1].row_tooltip,
+            "Bob Beta\nE-mail : bob@example.org\nTéléphone : 0601020304\nAbsent sur : P1\nCliquer pour gérer l'élève"
+        );
+
+        // Gamma: absent on all periods
+        assert!(model.rows[2].all_periods_excluded);
+        assert_eq!(
+            model.rows[2].row_tooltip,
+            "Claire Gamma\nAbsent sur toutes les périodes\nCliquer pour gérer l'élève"
         );
     }
 }
