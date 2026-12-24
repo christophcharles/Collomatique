@@ -287,25 +287,29 @@ enum ToastInfo {
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum SidebarSection {
+    Colloscope,
     Organization,
     StudentsAndGroups,
     Constraints,
-    ColloscopeAndTools,
+    Tools,
 }
 
 impl SidebarSection {
     fn title(&self) -> &'static str {
         match self {
+            SidebarSection::Colloscope => "Colloscope",
             SidebarSection::Organization => "Organisation",
             SidebarSection::StudentsAndGroups => "Élèves et groupes",
             SidebarSection::Constraints => "Contraintes",
-            SidebarSection::ColloscopeAndTools => "Colloscope et outils",
+            SidebarSection::Tools => "Outils",
         }
     }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub enum PanelNumbers {
+    Colloscope,
+    ColloscopeGroupLists,
     GeneralPlanning,
     Subjects,
     Teachers,
@@ -320,8 +324,6 @@ pub enum PanelNumbers {
     ExtraSettings,
     SlotPairings,
     Pairings,
-    Colloscope,
-    ColloscopeGroupLists,
     Import,
     Export,
     AdvancedTools,
@@ -330,9 +332,13 @@ pub enum PanelNumbers {
 pub(crate) type EditorDesc = (Option<PanelNumbers>, String);
 
 impl PanelNumbers {
-    /// The panels in display order, respecting data dependencies between panels.
+    /// The panels in sidebar display order: the colloscope views first, then
+    /// configuration panels grouped by section (respecting data dependencies
+    /// within them), and finally tools.
     fn iter() -> impl Iterator<Item = PanelNumbers> {
         [
+            PanelNumbers::Colloscope,
+            PanelNumbers::ColloscopeGroupLists,
             PanelNumbers::GeneralPlanning,
             PanelNumbers::Subjects,
             PanelNumbers::Teachers,
@@ -347,8 +353,6 @@ impl PanelNumbers {
             PanelNumbers::ExtraSettings,
             PanelNumbers::SlotPairings,
             PanelNumbers::Pairings,
-            PanelNumbers::Colloscope,
-            PanelNumbers::ColloscopeGroupLists,
             PanelNumbers::Import,
             PanelNumbers::Export,
             PanelNumbers::AdvancedTools,
@@ -362,6 +366,9 @@ impl PanelNumbers {
 
     fn section(&self) -> SidebarSection {
         match self {
+            PanelNumbers::Colloscope | PanelNumbers::ColloscopeGroupLists => {
+                SidebarSection::Colloscope
+            }
             PanelNumbers::GeneralPlanning
             | PanelNumbers::WeekPatterns
             | PanelNumbers::Subjects
@@ -376,11 +383,9 @@ impl PanelNumbers {
             | PanelNumbers::ExtraSettings
             | PanelNumbers::SlotPairings
             | PanelNumbers::Pairings => SidebarSection::Constraints,
-            PanelNumbers::Colloscope
-            | PanelNumbers::ColloscopeGroupLists
-            | PanelNumbers::Import
-            | PanelNumbers::Export
-            | PanelNumbers::AdvancedTools => SidebarSection::ColloscopeAndTools,
+            PanelNumbers::Import | PanelNumbers::Export | PanelNumbers::AdvancedTools => {
+                SidebarSection::Tools
+            }
         }
     }
 
@@ -1606,7 +1611,7 @@ impl Component for EditorPanel {
             data: AppState::new(Data::new()),
             dirty: false,
             toast_info: None,
-            active_panel: PanelNumbers::GeneralPlanning,
+            active_panel: PanelNumbers::Colloscope,
             show_advanced_panels: false,
             sidebar_rows: BTreeMap::new(),
             sidebar_select_handler: None,
@@ -1813,7 +1818,7 @@ impl Component for EditorPanel {
                 self.file_name = file_name;
                 self.dirty = false;
                 self.bump_import_flow();
-                self.set_active_panel(PanelNumbers::GeneralPlanning, true);
+                self.set_active_panel(PanelNumbers::Colloscope, true);
                 self.update_data(DataUpdate::Replace(AppState::new(data)));
                 self.colloscope
                     .sender()
@@ -2930,5 +2935,66 @@ fn generate_week_succession_title(
                 format!("{} {} (semaine {})", name, index + 1, start_week,)
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{PanelNumbers, SidebarSection};
+
+    #[test]
+    fn sidebar_sections_are_contiguous_and_ordered() {
+        let mut seen_sections: Vec<SidebarSection> = Vec::new();
+        for panel in PanelNumbers::iter() {
+            let section = panel.section();
+            if seen_sections.last() != Some(&section) {
+                assert!(
+                    !seen_sections.contains(&section),
+                    "section {section:?} appears non-contiguously in PanelNumbers::iter()"
+                );
+                seen_sections.push(section);
+            }
+        }
+        assert_eq!(
+            seen_sections,
+            vec![
+                SidebarSection::Colloscope,
+                SidebarSection::Organization,
+                SidebarSection::StudentsAndGroups,
+                SidebarSection::Constraints,
+                SidebarSection::Tools,
+            ]
+        );
+        let titles: Vec<&str> = seen_sections.iter().map(SidebarSection::title).collect();
+        assert_eq!(
+            titles,
+            vec![
+                "Colloscope",
+                "Organisation",
+                "Élèves et groupes",
+                "Contraintes",
+                "Outils",
+            ]
+        );
+    }
+
+    #[test]
+    fn colloscope_section_comes_first_with_expected_panels() {
+        let panels: Vec<PanelNumbers> = PanelNumbers::iter().collect();
+        assert_eq!(panels[0], PanelNumbers::Colloscope);
+        assert_eq!(panels[1], PanelNumbers::ColloscopeGroupLists);
+        assert_eq!(panels[2], PanelNumbers::GeneralPlanning);
+
+        let tools_panels: Vec<PanelNumbers> = PanelNumbers::iter()
+            .filter(|p| p.section() == SidebarSection::Tools)
+            .collect();
+        assert_eq!(
+            tools_panels,
+            vec![
+                PanelNumbers::Import,
+                PanelNumbers::Export,
+                PanelNumbers::AdvancedTools,
+            ]
+        );
     }
 }
