@@ -11,6 +11,8 @@ pub(crate) enum StudentPresenceBadge {
     Partial(String),
     /// Excluded from all periods in the document (label: `"Aucune"`).
     None,
+    /// Excluded from the focused period in single-period view (label: `"Absent"`).
+    AbsentOnPeriod,
 }
 
 impl StudentPresenceBadge {
@@ -18,6 +20,7 @@ impl StudentPresenceBadge {
         match self {
             Self::Partial(label) => label.as_str(),
             Self::None => "Aucune",
+            Self::AbsentOnPeriod => "Absent",
         }
     }
 }
@@ -169,15 +172,26 @@ pub(crate) struct StudentRow {
     pub tel: Option<String>,
     pub excluded_period_count: usize,
     pub all_periods_excluded: bool,
+    pub is_dimmed: bool,
     pub presence_badge: Option<StudentPresenceBadge>,
     pub row_tooltip: String,
     pub cells: Vec<StudentCell>,
+}
+
+/// Scope metadata when [`StudentsGridModel`] represents a single period tab.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct PeriodScope {
+    pub period_id: PeriodId,
+    pub period_index: usize,
+    pub short_label: String,
+    pub full_label: String,
 }
 
 /// Pure data snapshot powering the students/subjects grid canvas.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub(crate) struct StudentsGridModel {
     pub period_count: usize,
+    pub period_scope: Option<PeriodScope>,
     pub subjects: Vec<SubjectColumn>,
     pub students: Vec<StudentRow>,
 }
@@ -312,6 +326,7 @@ impl StudentsGridModel {
                     tel,
                     excluded_period_count,
                     all_periods_excluded,
+                    is_dimmed: all_periods_excluded,
                     presence_badge,
                     row_tooltip,
                     cells,
@@ -321,8 +336,236 @@ impl StudentsGridModel {
 
         Self {
             period_count,
+            period_scope: None,
             subjects,
             students,
+        }
+    }
+
+    pub fn from_parameters_for_period(params: &Parameters, period_id: PeriodId) -> Self {
+        let ordered_periods: Vec<PeriodId> = params.periods.period_ids().collect();
+        let Some(period_index) = ordered_periods.iter().position(|&pid| pid == period_id) else {
+            return Self::default();
+        };
+        let period_count = ordered_periods.len();
+
+        let short_label = format!("P{}", period_index + 1);
+        let rendered = collomatique_ui_text::rendering::render_period(
+            &params.periods,
+            &params.weeks,
+            period_id,
+        )
+        .unwrap_or_else(|_| (period_index + 1).to_string());
+        let full_label = format!("Période {rendered}");
+
+        // 1. Collect all students sorted by (surname, firstname, student_id).
+        let mut sorted_students: Vec<(
+            StudentId,
+            &collomatique_state_colloscopes::students::Student,
+        )> = params.students.student_map.iter().collect();
+        sorted_students.sort_by(|&(id_a, st_a), &(id_b, st_b)| {
+            (&st_a.desc.surname, &st_a.desc.firstname, id_a).cmp(&(
+                &st_b.desc.surname,
+                &st_b.desc.firstname,
+                id_b,
+            ))
+        });
+
+        let present_student_count = sorted_students
+            .iter()
+            .filter(|(_, st)| !st.excluded_periods.contains(&period_id))
+            .count();
+
+        // 2. Collect all subjects in document display order.
+        let ordered_subjects: Vec<(
+            SubjectId,
+            &collomatique_state_colloscopes::subjects::Subject,
+        )> = params.subjects.ordered_subject_list.iter().collect();
+
+        let subjects: Vec<SubjectColumn> = ordered_subjects
+            .iter()
+            .map(|&(subject_id, subj)| {
+                let has_interrogations = subj.parameters.interrogation_parameters.is_some();
+                let subject_excluded = subj.excluded_periods.contains(&period_id);
+                let (all_periods_inactive, active_period_count, periods_label, enrollment_summary) =
+                    if subject_excluded {
+                        (
+                            true,
+                            0,
+                            "Inactive".to_string(),
+                            format!("Matière inactive en {short_label}"),
+                        )
+                    } else {
+                        let enrolled_count = params
+                            .assignments
+                            .students(period_id, subject_id)
+                            .map(|set| {
+                                set.iter()
+                                    .filter(|sid| {
+                                        params
+                                            .students
+                                            .student_map
+                                            .get(sid)
+                                            .is_some_and(|st| !st.excluded_periods.contains(&period_id))
+                                    })
+                                    .count()
+                            })
+                            .unwrap_or(0);
+                        let summary = if sorted_students.is_empty() {
+                            format!("Matière active en {short_label} · aucun élève enregistré")
+                        } else if present_student_count == 0 {
+                            format!("Aucun élève présent en {short_label}")
+                        } else if present_student_count == 1 {
+                            format!("{enrolled_count} / 1 élève inscrit en {short_label}")
+                        } else {
+                            format!(
+                                "{enrolled_count} / {present_student_count} élèves inscrits en {short_label}"
+                            )
+                        };
+                        (
+                            false,
+                            1,
+                            format!("{enrolled_count}/{present_student_count}"),
+                            summary,
+                        )
+                    };
+
+                let mut tooltip_lines = vec![subj.parameters.name.clone()];
+                if !has_interrogations {
+                    tooltip_lines.push("Matière sans colle".to_string());
+                }
+                tooltip_lines.push(enrollment_summary.clone());
+                tooltip_lines.push("Cliquer pour gérer la matière".to_string());
+
+                SubjectColumn {
+                    subject_id,
+                    name: subj.parameters.name.clone(),
+                    has_interrogations,
+                    active_period_count,
+                    all_periods_inactive,
+                    has_partial_periods: false,
+                    periods_label,
+                    enrollment_summary,
+                    header_tooltip: tooltip_lines.join("\n"),
+                }
+            })
+            .collect();
+
+        // 3. Build student rows and single-period cells.
+        let students: Vec<StudentRow> = sorted_students
+            .into_iter()
+            .map(|(student_id, student)| {
+                let surname = student.desc.surname.clone();
+                let firstname = student.desc.firstname.clone();
+                let full_name = format!("{firstname} {surname}");
+                let email = student.desc.email.as_ref().map(|e| e.to_string());
+                let tel = student.desc.tel.as_ref().map(|t| t.to_string());
+
+                let excluded_period_indices: Vec<usize> = ordered_periods
+                    .iter()
+                    .enumerate()
+                    .filter(|(_, pid)| student.excluded_periods.contains(pid))
+                    .map(|(idx, _)| idx)
+                    .collect();
+                let excluded_period_count = excluded_period_indices.len();
+                let all_periods_excluded =
+                    period_count > 0 && excluded_period_count == period_count;
+
+                let excluded_on_period = student.excluded_periods.contains(&period_id);
+                let presence_badge =
+                    excluded_on_period.then_some(StudentPresenceBadge::AbsentOnPeriod);
+
+                let row_tooltip = format_student_row_tooltip(
+                    &full_name,
+                    email.as_deref(),
+                    tel.as_deref(),
+                    &excluded_period_indices,
+                    all_periods_excluded,
+                );
+
+                let cells: Vec<StudentCell> = ordered_subjects
+                    .iter()
+                    .map(|&(subject_id, subj)| {
+                        let state =
+                            if excluded_on_period || subj.excluded_periods.contains(&period_id) {
+                                CellState::Unavailable
+                            } else if params
+                                .assignments
+                                .students(period_id, subject_id)
+                                .is_some_and(|set| set.contains(&student_id))
+                            {
+                                CellState::All
+                            } else {
+                                CellState::None
+                            };
+                        StudentCell {
+                            student_id,
+                            subject_id,
+                            state,
+                        }
+                    })
+                    .collect();
+
+                StudentRow {
+                    student_id,
+                    surname,
+                    firstname,
+                    full_name,
+                    email,
+                    tel,
+                    excluded_period_count,
+                    all_periods_excluded,
+                    is_dimmed: excluded_on_period,
+                    presence_badge,
+                    row_tooltip,
+                    cells,
+                }
+            })
+            .collect();
+
+        Self {
+            period_count,
+            period_scope: Some(PeriodScope {
+                period_id,
+                period_index,
+                short_label,
+                full_label,
+            }),
+            subjects,
+            students,
+        }
+    }
+
+    pub fn cell_tooltip(&self, row_idx: usize, col_idx: usize) -> String {
+        let row = &self.students[row_idx];
+        let col = &self.subjects[col_idx];
+        let state = &row.cells[col_idx].state;
+
+        if let Some(scope) = &self.period_scope {
+            let header = format!("{} · {}", row.full_name, col.name);
+            let short = &scope.short_label;
+            match state {
+                CellState::All => format!("{header}\nInscrit en {short}\nCliquer pour modifier"),
+                CellState::None => {
+                    format!("{header}\nNon inscrit en {short}\nCliquer pour modifier")
+                }
+                CellState::Unavailable => {
+                    let reason = match (row.is_dimmed, col.all_periods_inactive) {
+                        (true, true) => {
+                            format!("Élève absent et matière inactive en {short}")
+                        }
+                        (true, false) => format!("Élève absent en {short}"),
+                        (false, true) => format!("Matière inactive en {short}"),
+                        (false, false) => format!("Indisponible en {short}"),
+                    };
+                    format!("{header}\n{reason}\nCliquer pour voir le détail")
+                }
+                CellState::Partial { .. } => {
+                    state.tooltip(&row.full_name, &col.name, self.period_count)
+                }
+            }
+        } else {
+            state.tooltip(&row.full_name, &col.name, self.period_count)
         }
     }
 
@@ -350,6 +593,25 @@ impl StudentsGridModel {
 
     /// Summary string for the `Élèves` corner header popover and tooltip.
     pub fn students_header_summary(&self) -> String {
+        if let Some(scope) = &self.period_scope {
+            let total = self.students.len();
+            let absent_on_period = self.students.iter().filter(|r| r.is_dimmed).count();
+            let count_str = match total {
+                0 => "Aucun élève".to_string(),
+                1 => "1 élève".to_string(),
+                n => format!("{n} élèves"),
+            };
+            return if absent_on_period == 0 {
+                count_str
+            } else if absent_on_period == 1 {
+                format!("{count_str} · 1 absent en {}", scope.short_label)
+            } else {
+                format!(
+                    "{count_str} · {absent_on_period} absents en {}",
+                    scope.short_label
+                )
+            };
+        }
         let partial_absences = self
             .students
             .iter()
@@ -1200,5 +1462,161 @@ mod tests {
             subject_bulk_unenroll_availability_for_period(params, p1, subj),
             Ok(())
         );
+    }
+
+    #[test]
+    fn from_parameters_for_period_unknown_period_returns_empty_model() {
+        use collomatique_state::Id;
+
+        let mut data = Data::new();
+        let _p1 = add_period_after(&mut data, None);
+        let _st = add_student(&mut data, "Alpha", "Alice", BTreeSet::new());
+        let _subj = add_subject(&mut data, None, "Maths", true, BTreeSet::new());
+
+        let unknown = unsafe { PeriodId::new(999_999) };
+        let model =
+            StudentsGridModel::from_parameters_for_period(&data.get_inner_data().params, unknown);
+        assert!(model.period_scope.is_none());
+        assert!(model.students.is_empty());
+        assert!(model.subjects.is_empty());
+    }
+
+    #[test]
+    fn from_parameters_for_period_builds_single_period_grid_and_tooltips() {
+        let mut data = Data::new();
+        let p1 = add_period_after(&mut data, None);
+        let p2 = add_period_after(&mut data, Some(p1));
+
+        let subj_active = add_subject(&mut data, None, "Maths", true, BTreeSet::new());
+        let subj_inactive_p2 = add_subject(
+            &mut data,
+            Some(subj_active),
+            "Option",
+            false,
+            BTreeSet::from([p2]),
+        );
+
+        // Sorted order: Adam Alice (present), Beta Bob (present), Gamma Claire (absent on p2).
+        let st_absent_p2 = add_student(&mut data, "Gamma", "Claire", BTreeSet::from([p2]));
+        let st_enrolled = add_student(&mut data, "Adam", "Alice", BTreeSet::new());
+        let st_not_enrolled = add_student(&mut data, "Beta", "Bob", BTreeSet::new());
+
+        apply(
+            &mut data,
+            Op::Assignment(AssignmentOp::SetRow(
+                p2,
+                subj_active,
+                BTreeSet::from([st_enrolled]),
+            )),
+        );
+
+        let model =
+            StudentsGridModel::from_parameters_for_period(&data.get_inner_data().params, p2);
+
+        let scope = model.period_scope.as_ref().expect("period scope present");
+        assert_eq!(scope.period_id, p2);
+        assert_eq!(scope.period_index, 1);
+        assert_eq!(scope.short_label, "P2");
+        assert!(scope.full_label.starts_with("Période 2"));
+
+        // Student ordering matches from_document
+        let student_ids: Vec<StudentId> = model.students.iter().map(|r| r.student_id).collect();
+        assert_eq!(
+            student_ids,
+            vec![st_enrolled, st_not_enrolled, st_absent_p2]
+        );
+
+        // Present vs absent student metadata
+        let r_enrolled = model.find_student(st_enrolled).unwrap();
+        let r_not_enrolled = model.find_student(st_not_enrolled).unwrap();
+        let r_absent = model.find_student(st_absent_p2).unwrap();
+
+        assert!(!model.students[r_enrolled].is_dimmed);
+        assert_eq!(model.students[r_enrolled].presence_badge, None);
+        assert!(!model.students[r_not_enrolled].is_dimmed);
+        assert_eq!(model.students[r_not_enrolled].presence_badge, None);
+        assert!(model.students[r_absent].is_dimmed);
+        assert_eq!(
+            model.students[r_absent].presence_badge,
+            Some(StudentPresenceBadge::AbsentOnPeriod)
+        );
+        assert_eq!(
+            model.students[r_absent]
+                .presence_badge
+                .as_ref()
+                .unwrap()
+                .label(),
+            "Absent"
+        );
+
+        // Subject columns: active shows enrolled/present, inactive shows "Inactive"
+        let c_active = model.find_subject(subj_active).unwrap();
+        let c_inactive = model.find_subject(subj_inactive_p2).unwrap();
+
+        assert!(!model.subjects[c_active].all_periods_inactive);
+        assert!(!model.subjects[c_active].has_partial_periods);
+        assert_eq!(model.subjects[c_active].periods_label, "1/2");
+        assert!(model.subjects[c_active].header_tooltip.contains("P2"));
+        assert!(model.subjects[c_active].header_tooltip.contains("1 / 2"));
+
+        assert!(model.subjects[c_inactive].all_periods_inactive);
+        assert!(!model.subjects[c_inactive].has_partial_periods);
+        assert_eq!(model.subjects[c_inactive].periods_label, "Inactive");
+        assert!(model.subjects[c_inactive].header_tooltip.contains("P2"));
+        assert!(
+            model.subjects[c_inactive]
+                .header_tooltip
+                .contains("inactive")
+        );
+
+        // Cell states
+        assert_eq!(
+            model.students[r_enrolled].cells[c_active].state,
+            CellState::All
+        );
+        assert_eq!(
+            model.students[r_not_enrolled].cells[c_active].state,
+            CellState::None
+        );
+        assert_eq!(
+            model.students[r_absent].cells[c_active].state,
+            CellState::Unavailable
+        );
+        assert_eq!(
+            model.students[r_enrolled].cells[c_inactive].state,
+            CellState::Unavailable
+        );
+        assert_eq!(
+            model.students[r_absent].cells[c_inactive].state,
+            CellState::Unavailable
+        );
+
+        // Single-period cell tooltips
+        assert_eq!(
+            model.cell_tooltip(r_enrolled, c_active),
+            "Alice Adam · Maths\nInscrit en P2\nCliquer pour modifier"
+        );
+        assert_eq!(
+            model.cell_tooltip(r_not_enrolled, c_active),
+            "Bob Beta · Maths\nNon inscrit en P2\nCliquer pour modifier"
+        );
+        assert_eq!(
+            model.cell_tooltip(r_absent, c_active),
+            "Claire Gamma · Maths\nÉlève absent en P2\nCliquer pour voir le détail"
+        );
+        assert_eq!(
+            model.cell_tooltip(r_enrolled, c_inactive),
+            "Alice Adam · Option\nMatière inactive en P2\nCliquer pour voir le détail"
+        );
+        assert_eq!(
+            model.cell_tooltip(r_absent, c_inactive),
+            "Claire Gamma · Option\nÉlève absent et matière inactive en P2\nCliquer pour voir le détail"
+        );
+
+        // Header summary and no em-dashes
+        assert_eq!(model.students_header_summary(), "3 élèves · 1 absent en P2");
+        for col in &model.subjects {
+            assert!(!col.header_tooltip.contains('—') && !col.header_tooltip.contains('―'));
+        }
     }
 }

@@ -891,15 +891,9 @@ impl StudentsCanvas {
             StudentsHitTarget::SubjectHeader(subject_id) => model
                 .find_subject(subject_id)
                 .map(|c| model.subjects[c].header_tooltip.clone()),
-            StudentsHitTarget::Cell(student_id, subject_id) => {
-                model.find_cell(student_id, subject_id).map(|(r, c)| {
-                    let row = &model.students[r];
-                    let col = &model.subjects[c];
-                    row.cells[c]
-                        .state
-                        .tooltip(&row.full_name, &col.name, model.period_count)
-                })
-            }
+            StudentsHitTarget::Cell(student_id, subject_id) => model
+                .find_cell(student_id, subject_id)
+                .map(|(r, c)| model.cell_tooltip(r, c)),
         };
 
         if let Some(t) = text {
@@ -1452,7 +1446,9 @@ impl StudentsCanvas {
                 if pal.is_dark { 0.22 } else { 0.16 },
                 if pal.is_dark { 0.36 } else { 0.30 },
             ),
-            StudentPresenceBadge::None => (pal.muted_text, pal.muted_text, 0.14, 0.22),
+            StudentPresenceBadge::None | StudentPresenceBadge::AbsentOnPeriod => {
+                (pal.muted_text, pal.muted_text, 0.14, 0.22)
+            }
         };
 
         draw_rounded_pill(
@@ -1528,7 +1524,7 @@ impl StudentsCanvas {
                 snapshot.append_color(&pal.accent.to_rgba(0.09), &rect);
             }
 
-            let fg = if row.all_periods_excluded {
+            let fg = if row.is_dimmed {
                 pal.muted_text
             } else {
                 pal.text

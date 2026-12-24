@@ -8,7 +8,13 @@ pub enum AssignmentsUpdateOp {
         collomatique_state_colloscopes::SubjectId,
         bool,
     ),
-    DuplicatePreviousPeriod(collomatique_state_colloscopes::PeriodId),
+    /// Copies all student assignments from the source period to each target
+    /// period in one undo slot, skipping subjects excluded on either period and
+    /// preserving the current status of students excluded on either period.
+    DuplicatePeriod(
+        collomatique_state_colloscopes::PeriodId,
+        std::collections::BTreeSet<collomatique_state_colloscopes::PeriodId>,
+    ),
     AssignAll(
         collomatique_state_colloscopes::PeriodId,
         collomatique_state_colloscopes::SubjectId,
@@ -27,7 +33,7 @@ pub enum AssignmentsUpdateError {
     #[error(transparent)]
     Assign(#[from] AssignError),
     #[error(transparent)]
-    DuplicatePreviousPeriod(#[from] DuplicatePreviousPeriodError),
+    DuplicatePeriod(#[from] DuplicatePeriodError),
     #[error(transparent)]
     AssignAll(#[from] AssignAllError),
     #[error(transparent)]
@@ -84,14 +90,14 @@ pub enum AssignAllError {
 }
 
 #[derive(Clone, Debug, Error, Serialize, Deserialize, PartialEq, Eq)]
-pub enum DuplicatePreviousPeriodError {
+pub enum DuplicatePeriodError {
     /// period id is invalid
     #[error("invalid period id ({0:?})")]
     InvalidPeriodId(collomatique_state_colloscopes::PeriodId),
 
-    /// trying to override first period
-    #[error("given period ({0:?}) is the first period")]
-    FirstPeriodHasNoPreviousPeriod(collomatique_state_colloscopes::PeriodId),
+    /// source period is also listed among target periods
+    #[error("source period ({0:?}) cannot also be a target period")]
+    SourceInTargets(collomatique_state_colloscopes::PeriodId),
 }
 
 #[derive(Clone, Debug, Error, Serialize, Deserialize, PartialEq, Eq)]
@@ -238,47 +244,49 @@ impl AssignmentsUpdateOp {
 
                 Ok(())
             }
-            Self::DuplicatePreviousPeriod(period_id) => {
-                // Ops-level address checks: they decide whether there is
-                // anything to issue at all, so they stay here.
-                let Some(position) = session
-                    .get_data()
-                    .get_inner_data()
-                    .params
-                    .periods
-                    .find_period_position(*period_id)
-                else {
-                    return Err(DuplicatePreviousPeriodError::InvalidPeriodId(*period_id).into());
-                };
+            Self::DuplicatePeriod(source_period_id, target_period_ids) => {
+                // Ops-level address checks: two-pass deterministic atomic
+                // validation before any writes.
+                {
+                    let params = &session.get_data().get_inner_data().params;
+                    if params
+                        .periods
+                        .find_period_position(*source_period_id)
+                        .is_none()
+                    {
+                        return Err(DuplicatePeriodError::InvalidPeriodId(*source_period_id).into());
+                    }
 
-                if position == 0 {
-                    return Err(
-                        DuplicatePreviousPeriodError::FirstPeriodHasNoPreviousPeriod(*period_id)
-                            .into(),
-                    );
+                    for target_period_id in target_period_ids {
+                        if params
+                            .periods
+                            .find_period_position(*target_period_id)
+                            .is_none()
+                        {
+                            return Err(
+                                DuplicatePeriodError::InvalidPeriodId(*target_period_id).into()
+                            );
+                        }
+                    }
+
+                    if target_period_ids.contains(source_period_id) {
+                        return Err(DuplicatePeriodError::SourceInTargets(*source_period_id).into());
+                    }
                 }
 
-                let previous_period_id = session
-                    .get_data()
-                    .get_inner_data()
-                    .params
-                    .periods
-                    .period_id_at(position - 1)
-                    .expect("position > 0 checked above");
-                let current_period_assignments: std::collections::BTreeMap<_, _> = session
-                    .get_data()
-                    .get_inner_data()
-                    .params
-                    .assignments
-                    .subjects_for_period(*period_id)
-                    .map(|(subject_id, students)| (subject_id, students.clone()))
-                    .collect();
-                let previous_period_assignments: std::collections::BTreeMap<_, _> = session
+                if target_period_ids.is_empty() {
+                    return Ok(());
+                }
+
+                // Read once, before the loop (the frame rule): every iteration
+                // writes only assignment rows for distinct target periods,
+                // never touching the source period, subjects, or students.
+                let source_assignments: std::collections::BTreeMap<_, _> = session
                     .get_data()
                     .get_inner_data()
                     .params
                     .assignments
-                    .subjects_for_period(previous_period_id)
+                    .subjects_for_period(*source_period_id)
                     .map(|(subject_id, students)| (subject_id, students.clone()))
                     .collect();
 
@@ -298,61 +306,73 @@ impl AssignmentsUpdateOp {
                     .student_map
                     .clone();
 
-                // One SetRow per subject running on both periods: non-excluded
-                // students copy the previous period's membership; students
-                // excluded from either period keep their current status. The
-                // rows themselves decide nothing — the table is sparse, so a
-                // period with no enrolments yet has no rows at all; whether a
-                // subject runs on a period is `excluded_periods`' business.
-                //
-                // The reads above are snapshots taken once, and stay right:
-                // every iteration writes a different subject's row, so none of
-                // them reads what an earlier one wrote.
-                for (subject_id, subject) in subjects.iter() {
-                    let subject_id = &subject_id;
-                    if subject.excluded_periods.contains(period_id)
-                        || subject.excluded_periods.contains(&previous_period_id)
-                    {
-                        continue;
-                    }
+                // One SetRow per changed subject running on both periods:
+                // non-excluded students copy the source period's membership;
+                // students excluded from either period keep their current
+                // status. The rows themselves decide nothing — the table is
+                // sparse, so a period with no enrolments yet has no rows at
+                // all; whether a subject runs on a period is
+                // `excluded_periods`' business.
+                for target_period_id in target_period_ids {
+                    let current_period_assignments: std::collections::BTreeMap<_, _> = session
+                        .get_data()
+                        .get_inner_data()
+                        .params
+                        .assignments
+                        .subjects_for_period(*target_period_id)
+                        .map(|(subject_id, students)| (subject_id, students.clone()))
+                        .collect();
 
-                    let current_students = current_period_assignments
-                        .get(subject_id)
-                        .cloned()
-                        .unwrap_or_default();
-                    let previous_students = previous_period_assignments
-                        .get(subject_id)
-                        .cloned()
-                        .unwrap_or_default();
-
-                    let mut new_row = std::collections::BTreeSet::new();
-                    for (student_id, student) in student_map.iter() {
-                        let excluded = student.excluded_periods.contains(period_id)
-                            || student.excluded_periods.contains(&previous_period_id);
-                        let assigned = if excluded {
-                            current_students.contains(&student_id)
-                        } else {
-                            previous_students.contains(&student_id)
-                        };
-                        if assigned {
-                            new_row.insert(student_id);
+                    for (subject_id, subject) in subjects.iter() {
+                        if subject.excluded_periods.contains(source_period_id)
+                            || subject.excluded_periods.contains(target_period_id)
+                        {
+                            continue;
                         }
-                    }
 
-                    // Nothing here can be rejected and nothing can cascade: the
-                    // row is keyed on a subject the exclusion check above just
-                    // proved runs on this period, and every student it names is
-                    // live and, by the exclusion test above, present for the
-                    // period.
-                    session
-                        .apply(collomatique_state_colloscopes::Op::Assignment(
-                            collomatique_state_colloscopes::AssignmentOp::SetRow(
-                                *period_id,
-                                *subject_id,
-                                new_row,
-                            ),
-                        ))
-                        .expect("a copied row names only live, present students");
+                        let current_students = current_period_assignments
+                            .get(&subject_id)
+                            .cloned()
+                            .unwrap_or_default();
+                        let source_students = source_assignments
+                            .get(&subject_id)
+                            .cloned()
+                            .unwrap_or_default();
+
+                        let mut new_row = std::collections::BTreeSet::new();
+                        for (student_id, student) in student_map.iter() {
+                            let excluded = student.excluded_periods.contains(source_period_id)
+                                || student.excluded_periods.contains(target_period_id);
+                            let assigned = if excluded {
+                                current_students.contains(&student_id)
+                            } else {
+                                source_students.contains(&student_id)
+                            };
+                            if assigned {
+                                new_row.insert(student_id);
+                            }
+                        }
+
+                        if new_row == current_students {
+                            continue;
+                        }
+
+                        // Nothing here can be rejected and nothing can cascade:
+                        // the row is keyed on a subject the exclusion check
+                        // above just proved runs on this period, and every
+                        // student it names is live and, by the exclusion test
+                        // above, present for the period.
+                        let result = session
+                            .apply(collomatique_state_colloscopes::Op::Assignment(
+                                collomatique_state_colloscopes::AssignmentOp::SetRow(
+                                    *target_period_id,
+                                    subject_id,
+                                    new_row,
+                                ),
+                            ))
+                            .expect("a copied row names only live, present students");
+                        assert!(result.is_none());
+                    }
                 }
 
                 Ok(())
@@ -557,7 +577,7 @@ impl AssignmentsUpdateOp {
                     "Désinscrire un élève d'une matière".into()
                 }
             }
-            AssignmentsUpdateOp::DuplicatePreviousPeriod(_) => {
+            AssignmentsUpdateOp::DuplicatePeriod(_, _) => {
                 "Dupliquer les inscriptions d'une période".into()
             }
             AssignmentsUpdateOp::AssignAll(_, _, status) => {
@@ -608,9 +628,10 @@ mod tests {
     //! The three composites are read-modify-write, so their fixtures also pin
     //! *which* state they read: `Assign` builds its row from the one the
     //! session has now (two Assigns in a row accumulate), `AssignAll` skips the
-    //! students the period excludes, and `DuplicatePreviousPeriod` copies the
-    //! previous period's membership except for students either period excludes,
-    //! who keep what they have. The last two rules are what makes the two
+    //! students the period excludes, and `DuplicatePeriod` copies the
+    //! source period's membership to each target period except for students
+    //! either period excludes, who keep what they have. The last two rules are
+    //! what makes the two
     //! `.expect`s below true, and the mutations say so plainly: drop either one
     //! and the row it writes breaks a convergence *the cascade cannot repair* —
     //! the break is the op's own payload, so the map answers `None`, the engine
@@ -628,7 +649,7 @@ mod tests {
     use collomatique_state::AppState;
     use collomatique_state::traits::Manager;
     use collomatique_state_colloscopes::{
-        AssignmentOp, Op, StudentOp, SubjectOp,
+        AnnotatedOp, AssignmentOp, Op, StudentOp, SubjectOp,
         ids::{Id, PeriodId, StudentId, SubjectId},
     };
     use std::collections::BTreeSet;
@@ -772,6 +793,16 @@ mod tests {
             .unwrap_or_else(|e| panic!("{op:?} should land, got {e:?}"));
 
         session.commit(op.get_desc())
+    }
+
+    fn landed_ops(state: &AppState<Data, String>) -> Vec<AnnotatedOp> {
+        state
+            .get_last_op()
+            .expect("a committed composite always leaves its history slot")
+            .inner()
+            .iter()
+            .map(|reversible| reversible.inner().clone())
+            .collect()
     }
 
     /// The plain case: a student who was not in the row joins it, and nothing
@@ -1131,16 +1162,15 @@ mod tests {
         assert_eq!(session.get_data(), base.get_data());
     }
 
-    /// The composite: every subject that has a row on the target period takes
-    /// the previous period's membership. Hogwarts has the same table on all
-    /// three periods, so the fixture first makes the first period different —
-    /// otherwise the copy would be invisible.
+    /// The composite: copying to a single target works both forward (P1 -> P2)
+    /// and in reverse (P3 -> P1), skipping rows that are already identical.
     #[test]
-    fn duplicate_previous_period_copies_the_previous_periods_rows() {
+    fn duplicate_period_copies_to_single_target_forward_and_reverse() {
         let mut base = hogwarts();
         let arithmancie = subject_by_name(base.get_data(), "Arithmancie");
         let first_period = period_at(base.get_data(), 0);
         let second_period = period_at(base.get_data(), 1);
+        let third_period = period_at(base.get_data(), 2);
         let harry = student_by_surname(base.get_data(), "Potter", "Harry");
         let hermione = student_by_surname(base.get_data(), "Granger", "Hermione");
 
@@ -1162,13 +1192,16 @@ mod tests {
             "the two periods should differ before the copy"
         );
 
-        let op = AssignmentsUpdateOp::DuplicatePreviousPeriod(second_period);
-        let (state, warnings) = apply_alone(&base, &op);
+        // Forward copy: P1 -> {P2}.
+        let op =
+            AssignmentsUpdateOp::DuplicatePeriod(first_period, BTreeSet::from([second_period]));
+        assert_eq!(op.get_desc(), "Dupliquer les inscriptions d'une période");
+        let (mut state, warnings) = apply_alone(&base, &op);
 
         assert!(warnings.is_empty(), "nothing to repair: {warnings:?}");
-        // Only Arithmancie moves: the seven other subjects already had the
-        // first period's membership, so their rows are rewritten to what they
-        // already were.
+        // Only Arithmancie changed; the seven other subjects already matched
+        // and must not emit ops.
+        assert_eq!(landed_ops(&state).len(), 1);
         assert_eq!(
             state.get_data(),
             expected_document(
@@ -1176,11 +1209,112 @@ mod tests {
                 vec![Op::Assignment(AssignmentOp::SetRow(
                     second_period,
                     arithmancie,
-                    changed
+                    changed.clone(),
                 ))],
             )
             .get_data(),
         );
+
+        // Reverse copy: P3 -> {P1} restores P1's Arithmancie row from P3.
+        let p3_row = live_row(state.get_data(), third_period, arithmancie);
+        assert_ne!(p3_row, changed);
+        let reverse_op =
+            AssignmentsUpdateOp::DuplicatePeriod(third_period, BTreeSet::from([first_period]));
+        let (mut reversed, warnings) = apply_alone(&state, &reverse_op);
+
+        assert!(warnings.is_empty(), "nothing to repair: {warnings:?}");
+        assert_eq!(landed_ops(&reversed).len(), 1);
+        assert_eq!(
+            reversed.get_data(),
+            expected_document(
+                &state,
+                vec![Op::Assignment(AssignmentOp::SetRow(
+                    first_period,
+                    arithmancie,
+                    p3_row,
+                ))],
+            )
+            .get_data(),
+        );
+
+        reversed.undo().expect("single undo should restore P1");
+        assert_eq!(reversed.get_data(), state.get_data());
+        state.undo().expect("single undo should restore P2");
+        assert_eq!(state.get_data(), base.get_data());
+    }
+
+    /// Copying to multiple targets updates every target period in one undo
+    /// slot, while skipping unchanged rows.
+    #[test]
+    fn duplicate_period_copies_to_multiple_targets_in_one_op() {
+        let mut base = hogwarts();
+        let arithmancie = subject_by_name(base.get_data(), "Arithmancie");
+        let first_period = period_at(base.get_data(), 0);
+        let second_period = period_at(base.get_data(), 1);
+        let third_period = period_at(base.get_data(), 2);
+        let harry = student_by_surname(base.get_data(), "Potter", "Harry");
+        let hermione = student_by_surname(base.get_data(), "Granger", "Hermione");
+
+        let mut changed = live_row(base.get_data(), first_period, arithmancie);
+        changed.insert(harry);
+        changed.remove(&hermione);
+        seed(
+            &mut base,
+            Op::Assignment(AssignmentOp::SetRow(
+                first_period,
+                arithmancie,
+                changed.clone(),
+            )),
+        );
+
+        let op = AssignmentsUpdateOp::DuplicatePeriod(
+            first_period,
+            BTreeSet::from([second_period, third_period]),
+        );
+        let (mut state, warnings) = apply_alone(&base, &op);
+
+        assert!(warnings.is_empty(), "nothing to repair: {warnings:?}");
+        assert_eq!(
+            state.get_undo_name().map(String::as_str),
+            Some("Dupliquer les inscriptions d'une période"),
+        );
+        // Exactly two SetRows: Arithmancie on P2 and Arithmancie on P3.
+        assert_eq!(landed_ops(&state).len(), 2);
+        assert_eq!(
+            state.get_data(),
+            expected_document(
+                &base,
+                vec![
+                    Op::Assignment(AssignmentOp::SetRow(
+                        second_period,
+                        arithmancie,
+                        changed.clone(),
+                    )),
+                    Op::Assignment(AssignmentOp::SetRow(third_period, arithmancie, changed)),
+                ],
+            )
+            .get_data(),
+        );
+
+        // One undo restores both target periods at once.
+        state
+            .undo()
+            .expect("duplicating to multiple targets lands as a single undo slot");
+        assert_eq!(state.get_data(), base.get_data());
+    }
+
+    /// Empty target set on a valid source period is a clean no-op.
+    #[test]
+    fn duplicate_period_with_empty_targets_is_a_noop() {
+        let base = hogwarts();
+        let first_period = period_at(base.get_data(), 0);
+
+        let op = AssignmentsUpdateOp::DuplicatePeriod(first_period, BTreeSet::new());
+        let (state, warnings) = apply_alone(&base, &op);
+
+        assert!(warnings.is_empty(), "nothing to repair: {warnings:?}");
+        assert_eq!(state.get_data(), base.get_data());
+        assert!(landed_ops(&state).is_empty());
     }
 
     /// The reported bug: duplicating into a period with no enrolments yet —
@@ -1190,7 +1324,7 @@ mod tests {
     /// copy; an absent row was skipped, so the one situation the button
     /// exists for was the one it did nothing in.
     #[test]
-    fn duplicate_previous_period_fills_a_row_the_target_period_does_not_have_yet() {
+    fn duplicate_period_fills_a_row_the_target_period_does_not_have_yet() {
         let mut base = hogwarts();
         let arithmancie = subject_by_name(base.get_data(), "Arithmancie");
         let first_period = period_at(base.get_data(), 0);
@@ -1211,7 +1345,8 @@ mod tests {
             "an emptied row is stored as no row at all"
         );
 
-        let op = AssignmentsUpdateOp::DuplicatePreviousPeriod(second_period);
+        let op =
+            AssignmentsUpdateOp::DuplicatePeriod(first_period, BTreeSet::from([second_period]));
         let (state, warnings) = apply_alone(&base, &op);
 
         assert!(warnings.is_empty(), "nothing to repair: {warnings:?}");
@@ -1230,11 +1365,11 @@ mod tests {
         );
     }
 
-    /// The mirror image: duplication makes the target period match the
-    /// previous one, so a subject with nobody enrolled on the previous period
-    /// gets its target row cleared, not left as it was.
+    /// The mirror image: duplication makes the target period match the source
+    /// one, so a subject with nobody enrolled on the source period gets its
+    /// target row cleared, not left as it was.
     #[test]
-    fn duplicate_previous_period_clears_a_row_the_previous_period_does_not_have() {
+    fn duplicate_period_clears_a_row_the_source_period_does_not_have() {
         let mut base = hogwarts();
         let arithmancie = subject_by_name(base.get_data(), "Arithmancie");
         let first_period = period_at(base.get_data(), 0);
@@ -1254,7 +1389,8 @@ mod tests {
             "the target period should still have a row to clear"
         );
 
-        let op = AssignmentsUpdateOp::DuplicatePreviousPeriod(second_period);
+        let op =
+            AssignmentsUpdateOp::DuplicatePeriod(first_period, BTreeSet::from([second_period]));
         let (state, warnings) = apply_alone(&base, &op);
 
         assert!(warnings.is_empty(), "nothing to repair: {warnings:?}");
@@ -1273,25 +1409,28 @@ mod tests {
     }
 
     /// The exclusion rule: a student either period excludes keeps whatever
-    /// status they have instead of copying the previous period's. Copying
-    /// blindly would put Ginny — who is not there for the second period — back
-    /// into the first row it writes, and that row would be refused outright:
-    /// the break is the copied row's own doing, so the map answers `None`, the
-    /// engine convicts, and the composite dies on its `.expect`. The rule is
-    /// not a nicety, it is what makes that expect true.
+    /// status they have instead of copying the source period's. Copying
+    /// blindly would put Ginny — who is not there for the target period — back
+    /// into the row, which the state layer would refuse outright; and Ron —
+    /// who is excluded on the source period — must keep his enrolment on the
+    /// target period instead of being unenrolled.
     #[test]
-    fn duplicate_previous_period_keeps_the_current_status_of_an_excluded_student() {
+    fn duplicate_period_keeps_the_current_status_of_a_student_excluded_on_source_or_target() {
         let mut base = hogwarts();
         let quidditch = subject_by_name(base.get_data(), "Entrainement de Quidditch");
         let first_period = period_at(base.get_data(), 0);
         let second_period = period_at(base.get_data(), 1);
         let harry = student_by_surname(base.get_data(), "Potter", "Harry");
         let ginny = student_by_surname(base.get_data(), "Weasley", "Ginny");
+        let ron = student_by_surname(base.get_data(), "Weasley", "Ron");
 
-        // Ginny drops out of the second period entirely; the cascade takes her
-        // out of the rows she was in there.
+        // Ginny drops out of the target period; the cascade takes her out of
+        // the rows she was in there.
         exclude_student(&mut base, ginny, second_period);
-        // And Harry leaves the second period's Quidditch, so the copy has
+        // Ron drops out of the source period; he stays enrolled in Quidditch
+        // on the target period and must keep that enrolment.
+        exclude_student(&mut base, ron, first_period);
+        // Harry leaves the second period's Quidditch, so the copy has
         // something visible to restore.
         let mut without_harry = live_row(base.get_data(), second_period, quidditch);
         without_harry.remove(&harry);
@@ -1305,15 +1444,25 @@ mod tests {
         );
         assert!(
             live_row(base.get_data(), first_period, quidditch).contains(&ginny),
-            "Ginny should still be in the first period's row — the one being copied"
+            "Ginny should still be in the source period's row"
+        );
+        assert!(
+            !live_row(base.get_data(), first_period, quidditch).contains(&ron),
+            "Ron should be absent from the source period's row"
+        );
+        assert!(
+            live_row(base.get_data(), second_period, quidditch).contains(&ron),
+            "Ron should still be enrolled on the target period"
         );
 
-        let op = AssignmentsUpdateOp::DuplicatePreviousPeriod(second_period);
+        let op =
+            AssignmentsUpdateOp::DuplicatePeriod(first_period, BTreeSet::from([second_period]));
         let (state, warnings) = apply_alone(&base, &op);
 
         assert!(warnings.is_empty(), "nothing to repair: {warnings:?}");
         let mut expected_row = live_row(base.get_data(), first_period, quidditch);
         expected_row.remove(&ginny);
+        expected_row.insert(ron);
         assert_eq!(
             state.get_data(),
             expected_document(
@@ -1328,13 +1477,10 @@ mod tests {
         );
     }
 
-    /// The other half of the loop: a subject excluded from the target period
-    /// is skipped. It has to be — writing a row there would break
-    /// `AssignmentForSubjectNotRunningOnPeriod`. Here too the cascade is no
-    /// safety net: the offending row is the one the op just wrote, so the map
-    /// answers `None` and the composite dies on its `.expect` instead.
+    /// A subject excluded from the target period is skipped — writing a row
+    /// there would break `AssignmentForSubjectNotRunningOnPeriod`.
     #[test]
-    fn duplicate_previous_period_leaves_alone_a_subject_that_does_not_run() {
+    fn duplicate_period_leaves_alone_a_subject_excluded_from_target_period() {
         let mut base = hogwarts();
         let quidditch = subject_by_name(base.get_data(), "Entrainement de Quidditch");
         let first_period = period_at(base.get_data(), 0);
@@ -1343,22 +1489,24 @@ mod tests {
 
         assert!(
             row(base.get_data(), first_period, quidditch).is_some(),
-            "the previous period should still run Quidditch — that is what could be copied"
+            "the source period should still run Quidditch — that is what could be copied"
         );
 
-        let op = AssignmentsUpdateOp::DuplicatePreviousPeriod(second_period);
+        let op =
+            AssignmentsUpdateOp::DuplicatePeriod(first_period, BTreeSet::from([second_period]));
         let (state, warnings) = apply_alone(&base, &op);
 
         assert!(warnings.is_empty(), "nothing to repair: {warnings:?}");
         assert_eq!(row(state.get_data(), second_period, quidditch), None);
         assert_eq!(state.get_data(), base.get_data());
+        assert!(landed_ops(&state).is_empty());
     }
 
-    /// The other skip: a subject excluded from the *previous* period has
+    /// The other skip: a subject excluded from the *source* period has
     /// nothing to copy from, so its target row stays as it is instead of
     /// being cleared.
     #[test]
-    fn duplicate_previous_period_leaves_alone_a_subject_excluded_from_the_previous_period() {
+    fn duplicate_period_leaves_alone_a_subject_excluded_from_source_period() {
         let mut base = hogwarts();
         let quidditch = subject_by_name(base.get_data(), "Entrainement de Quidditch");
         let first_period = period_at(base.get_data(), 0);
@@ -1370,41 +1518,94 @@ mod tests {
             "the target period should still run Quidditch, row intact"
         );
 
-        let op = AssignmentsUpdateOp::DuplicatePreviousPeriod(second_period);
+        let op =
+            AssignmentsUpdateOp::DuplicatePeriod(first_period, BTreeSet::from([second_period]));
         let (state, warnings) = apply_alone(&base, &op);
 
         assert!(warnings.is_empty(), "nothing to repair: {warnings:?}");
         assert_eq!(state.get_data(), base.get_data());
+        assert!(landed_ops(&state).is_empty());
     }
 
-    /// The composite's own two prechecks. The first period has no previous one
-    /// to copy, which is a refusal rather than a no-op: the user asked for
-    /// something that does not exist.
+    /// Invalid source, invalid target, and source-in-targets are rejected
+    /// atomically before any row is mutated, with deterministic error
+    /// precedence (`InvalidPeriodId` before `SourceInTargets`).
     #[test]
-    fn duplicate_previous_period_refuses_a_dead_period_and_the_first_one() {
-        let base = hogwarts();
+    fn duplicate_period_rejects_invalid_periods_and_source_in_targets_atomically() {
+        let mut base = hogwarts();
+        let arithmancie = subject_by_name(base.get_data(), "Arithmancie");
         let first_period = period_at(base.get_data(), 0);
+        let second_period = period_at(base.get_data(), 1);
+        let harry = student_by_surname(base.get_data(), "Potter", "Harry");
+
+        // Make `first_period` differ from `second_period` so a non-atomic
+        // implementation would visibly mutate `second_period` before failing on
+        // a later target.
+        let mut changed = live_row(base.get_data(), first_period, arithmancie);
+        changed.insert(harry);
+        seed(
+            &mut base,
+            Op::Assignment(AssignmentOp::SetRow(first_period, arithmancie, changed)),
+        );
 
         let mut session = CascadeSession::new(base.clone());
-
-        assert_eq!(
-            AssignmentsUpdateOp::DuplicatePreviousPeriod(dangling_period())
-                .apply_to_session(&mut session)
-                .unwrap_err(),
-            AssignmentsUpdateError::DuplicatePreviousPeriod(
-                DuplicatePreviousPeriodError::InvalidPeriodId(dangling_period())
+        for (op, expected) in [
+            (
+                AssignmentsUpdateOp::DuplicatePeriod(dangling_period(), BTreeSet::new()),
+                DuplicatePeriodError::InvalidPeriodId(dangling_period()),
             ),
-        );
-        assert_eq!(
-            AssignmentsUpdateOp::DuplicatePreviousPeriod(first_period)
-                .apply_to_session(&mut session)
-                .unwrap_err(),
-            AssignmentsUpdateError::DuplicatePreviousPeriod(
-                DuplicatePreviousPeriodError::FirstPeriodHasNoPreviousPeriod(first_period)
+            (
+                AssignmentsUpdateOp::DuplicatePeriod(
+                    dangling_period(),
+                    BTreeSet::from([second_period]),
+                ),
+                DuplicatePeriodError::InvalidPeriodId(dangling_period()),
             ),
-        );
+            (
+                AssignmentsUpdateOp::DuplicatePeriod(
+                    dangling_period(),
+                    BTreeSet::from([dangling_period()]),
+                ),
+                DuplicatePeriodError::InvalidPeriodId(dangling_period()),
+            ),
+            (
+                AssignmentsUpdateOp::DuplicatePeriod(
+                    first_period,
+                    BTreeSet::from([second_period, dangling_period()]),
+                ),
+                DuplicatePeriodError::InvalidPeriodId(dangling_period()),
+            ),
+            (
+                AssignmentsUpdateOp::DuplicatePeriod(first_period, BTreeSet::from([first_period])),
+                DuplicatePeriodError::SourceInTargets(first_period),
+            ),
+            (
+                AssignmentsUpdateOp::DuplicatePeriod(
+                    first_period,
+                    BTreeSet::from([second_period, first_period]),
+                ),
+                DuplicatePeriodError::SourceInTargets(first_period),
+            ),
+            (
+                AssignmentsUpdateOp::DuplicatePeriod(
+                    first_period,
+                    BTreeSet::from([first_period, dangling_period()]),
+                ),
+                DuplicatePeriodError::InvalidPeriodId(dangling_period()),
+            ),
+        ] {
+            assert_eq!(
+                op.apply_to_session(&mut session).unwrap_err(),
+                AssignmentsUpdateError::DuplicatePeriod(expected),
+                "{op:?}",
+            );
+            assert_eq!(
+                session.get_data(),
+                base.get_data(),
+                "failed op must not mutate session: {op:?}",
+            );
+        }
 
-        assert_eq!(session.get_data(), base.get_data());
         let (_state, warnings) = session.commit("Rien".into());
         assert!(warnings.is_empty(), "nothing was applied: {warnings:?}");
     }

@@ -17,7 +17,7 @@
 //! `subject.excluded_periods` answers it.
 //!
 //! Written through `set`, `set_all`, `set_for_all_periods`,
-//! `set_all_for_all_periods` and `duplicate_previous_period`. There is
+//! `set_all_for_all_periods` and `duplicate_period`. There is
 //! no value class here and no `add`: a row is nothing but the three ids it is
 //! made of, so the whole family is argument-convention wiring, and none of it
 //! creates an entity. It never removes one either — an emptied row is stored
@@ -34,8 +34,8 @@
 //! The family keeps three refusals for the model, and they all reach a script
 //! as `AssignmentsError`: a subject that does not run on a period holds
 //! nobody there (`set` and `set_all`), a student who takes no part in a period
-//! cannot be assigned in it (`set`), and the first period has no previous one
-//! to copy from (`duplicate_previous_period`). All three are statements about
+//! cannot be assigned in it (`set`), and a period cannot duplicate its
+//! assignments onto itself (`duplicate_period`). All three are statements about
 //! the document rather than about an argument's shape — which is what tells
 //! them from the argument convention, where a period, a subject or a student
 //! this document does not hold is caught before the op is even built, and
@@ -56,7 +56,7 @@ use crate::Document;
 use crate::collections::periods::Period;
 use crate::collections::students::Student;
 use crate::collections::subjects::Subject;
-use crate::handles::{Handle, argument, shown};
+use crate::handles::{Handle, argument, argument_set, shown};
 use crate::results::OpResult;
 
 /// The assignments of one document
@@ -296,32 +296,41 @@ impl Assignments {
         )
     }
 
-    /// Copies the previous period's assignments into this one
+    /// Copies a period's assignments into one or more target periods
     ///
-    /// The whole point of the op is the second period of a year looking like
-    /// the first: every subject that has a row on `period` takes the
-    /// membership the *previous* period gives it. A subject with no row on
-    /// `period` is not given one, and neither is one the previous period
-    /// leaves empty — this rewrites the rows that are there rather than
-    /// rebuilding the table.
+    /// For every period in `targets`, every subject that runs on both `source`
+    /// and that target period takes the membership `source` gives it —
+    /// emptying a target row where `source` has none, so this really is a copy
+    /// and not a merge. Everything lands in one operation and one undo slot.
     ///
-    /// A student either of the two periods excludes is left exactly as they
-    /// are: they cannot be assigned in a period they take no part in, and what
-    /// the period they missed says about them is no reason to change what this
-    /// one does.
+    /// ```python
+    /// doc.assignments.duplicate_period(p1, [p2, p3])
+    /// ```
     ///
-    /// The first period has nothing before it, and asking anyway is refused
-    /// with an `AssignmentsError` rather than quietly doing nothing.
-    fn duplicate_previous_period(
+    /// A subject excluded from `source` or from a target period is left
+    /// untouched on that target. A student excluded from `source` or from a
+    /// target period keeps their current status on that target: they cannot be
+    /// assigned in a period they take no part in, and what a period they missed
+    /// says about them is no reason to change another one. An empty `targets`
+    /// iterable is a valid no-op on a valid `source`.
+    ///
+    /// `source` and every element of `targets` accept `Period` handles or
+    /// `PeriodId`s interchangeably. Naming `source` inside `targets` is refused
+    /// atomically with `AssignmentsError` (`op="DuplicatePeriod"`,
+    /// `case="SourceInTargets"`).
+    #[pyo3(signature = (source, targets))]
+    fn duplicate_period(
         &self,
         py: Python<'_>,
-        period: &Bound<'_, PyAny>,
+        source: &Bound<'_, PyAny>,
+        targets: &Bound<'_, PyAny>,
     ) -> PyResult<OpResult> {
-        let period_id = argument::<Period>(&self.doc, period)?;
+        let source_id = argument::<Period>(&self.doc, source)?;
+        let target_ids = argument_set::<Period>(&self.doc, "targets", targets)?;
 
         self.write(
             py,
-            UpdateOp::Assignments(AssignmentsUpdateOp::DuplicatePreviousPeriod(period_id)),
+            UpdateOp::Assignments(AssignmentsUpdateOp::DuplicatePeriod(source_id, target_ids)),
         )
     }
 

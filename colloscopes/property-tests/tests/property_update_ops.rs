@@ -668,7 +668,7 @@ fn gen_students(rng: &mut ChaCha8Rng, pools: &Pools, invalid: bool) -> StudentsU
 
 fn gen_assignments(rng: &mut ChaCha8Rng, pools: &Pools, invalid: bool) -> AssignmentsUpdateOp {
     if invalid {
-        return match rng.random_range(0..4) {
+        return match rng.random_range(0..5) {
             0 => AssignmentsUpdateOp::Assign(
                 some_period(rng, pools),
                 unsafe { StudentId::new(dangling(rng)) },
@@ -685,21 +685,54 @@ fn gen_assignments(rng: &mut ChaCha8Rng, pools: &Pools, invalid: bool) -> Assign
                 unsafe { SubjectId::new(dangling(rng)) },
                 rng.random_bool(0.5),
             ),
-            _ => AssignmentsUpdateOp::AssignAllForAllPeriods(
+            3 => AssignmentsUpdateOp::AssignAllForAllPeriods(
                 unsafe { SubjectId::new(dangling(rng)) },
                 rng.random_bool(0.5),
             ),
+            _ => {
+                let ghost_period = unsafe { PeriodId::new(dangling(rng)) };
+                if !pools.period_ids.is_empty() && rng.random_bool(0.5) {
+                    let source = pick(rng, &pools.period_ids);
+                    let mut targets = BTreeSet::new();
+                    if rng.random_bool(0.5) {
+                        targets.insert(source);
+                    } else {
+                        targets.insert(ghost_period);
+                    }
+                    AssignmentsUpdateOp::DuplicatePeriod(source, targets)
+                } else {
+                    AssignmentsUpdateOp::DuplicatePeriod(ghost_period, BTreeSet::new())
+                }
+            }
         };
     }
 
-    match weighted(rng, &[6, 2, 3, 3, 2]) {
+    let dup_w = if pools.period_ids.is_empty() { 0 } else { 2 };
+
+    match weighted(rng, &[6, dup_w, 3, 3, 2]) {
         0 => AssignmentsUpdateOp::Assign(
             some_period(rng, pools),
             some_student(rng, pools),
             some_subject(rng, pools),
             rng.random_bool(0.6),
         ),
-        1 => AssignmentsUpdateOp::DuplicatePreviousPeriod(some_period(rng, pools)),
+        1 => {
+            let source = pick(rng, &pools.period_ids);
+            let others: Vec<_> = pools
+                .period_ids
+                .iter()
+                .copied()
+                .filter(|&p| p != source)
+                .collect();
+            let mut targets = BTreeSet::new();
+            if !others.is_empty() {
+                let count = rng.random_range(0..=others.len().min(3));
+                for _ in 0..count {
+                    targets.insert(pick(rng, &others));
+                }
+            }
+            AssignmentsUpdateOp::DuplicatePeriod(source, targets)
+        }
         2 => AssignmentsUpdateOp::AssignAll(
             some_period(rng, pools),
             some_subject(rng, pools),

@@ -17,6 +17,7 @@ use crate::editor::colloscope::{
 use crate::editor::entity_dialogs::DirectEditRequest;
 
 use super::cell_popover::{self, CellPeriodItem};
+use super::period_cell_popover;
 use super::student_popover::{
     self, build_student_period_presence_op, build_student_popover_sync_data,
 };
@@ -33,28 +34,24 @@ use super::subject_popover;
 const SCROLLBAR_SHOW_HYSTERESIS_PX: f64 = 16.0;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DisplayMode {
+    AllPeriods,
+    SinglePeriod,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum PopoverKind {
     Cell,
+    PeriodCell,
     Student,
     StudentsHeader,
     Subject,
 }
 
-impl StudentsHitTarget {
-    fn popover_kind(self) -> Option<PopoverKind> {
-        match self {
-            Self::None => None,
-            Self::Cell(_, _) => Some(PopoverKind::Cell),
-            Self::StudentRow(_) => Some(PopoverKind::Student),
-            Self::StudentsHeader => Some(PopoverKind::StudentsHeader),
-            Self::SubjectHeader(_) => Some(PopoverKind::Subject),
-        }
-    }
-}
-
 #[derive(Debug)]
 pub enum DisplayInput {
     Update(Parameters),
+    UpdateForPeriod(Parameters, Option<PeriodId>),
     SetFrozen(bool),
     TargetClicked(StudentsHitTarget, gtk::gdk::Rectangle),
     CanvasScrolled,
@@ -89,10 +86,13 @@ pub enum DisplayOutput {
 }
 
 pub struct Display {
+    mode: DisplayMode,
+    selected_period: Option<PeriodId>,
     params: Parameters,
     grid_model: StudentsGridModel,
     canvas: StudentsCanvas,
     cell_popover: Controller<cell_popover::Popover>,
+    period_cell_popover: Controller<period_cell_popover::Popover>,
     student_popover: Controller<student_popover::Popover>,
     students_header_popover: Controller<students_header_popover::Popover>,
     subject_popover: Controller<subject_popover::Popover>,
@@ -104,7 +104,7 @@ pub struct Display {
 impl Component for Display {
     type Input = DisplayInput;
     type Output = DisplayOutput;
-    type Init = ();
+    type Init = DisplayMode;
     type CommandOutput = ();
 
     view! {
@@ -226,7 +226,7 @@ impl Component for Display {
     }
 
     fn init(
-        _params: Self::Init,
+        mode: Self::Init,
         root: Self::Root,
         sender: ComponentSender<Self>,
     ) -> ComponentParts<Self> {
@@ -258,6 +258,18 @@ impl Component for Display {
                         DisplayInput::PopoverClosed(PopoverKind::Cell)
                     }
                 });
+
+        let period_cell_popover = period_cell_popover::Popover::builder().launch(()).forward(
+            sender.input_sender(),
+            |msg| match msg {
+                period_cell_popover::PopoverOutput::SetAssigned(period, st, subj, assigned) => {
+                    DisplayInput::CellSetAssigned(st, subj, period, assigned)
+                }
+                period_cell_popover::PopoverOutput::Closed => {
+                    DisplayInput::PopoverClosed(PopoverKind::PeriodCell)
+                }
+            },
+        );
 
         let student_popover =
             student_popover::Popover::builder()
@@ -322,10 +334,13 @@ impl Component for Display {
                 });
 
         let model = Display {
+            mode,
+            selected_period: None,
             params: Parameters::default(),
             grid_model: StudentsGridModel::default(),
             canvas,
             cell_popover,
+            period_cell_popover,
             student_popover,
             students_header_popover,
             subject_popover,
@@ -345,16 +360,19 @@ impl Component for Display {
         bind_scrollbar_auto_visibility(&vadj, &widgets.vscrollbar);
 
         let cell_widget = model.cell_popover.widget().clone();
+        let period_cell_widget = model.period_cell_popover.widget().clone();
         let student_widget = model.student_popover.widget().clone();
         let header_widget = model.students_header_popover.widget().clone();
         let subject_widget = model.subject_popover.widget().clone();
         cell_widget.set_parent(&model.canvas);
+        period_cell_widget.set_parent(&model.canvas);
         student_widget.set_parent(&model.canvas);
         header_widget.set_parent(&model.canvas);
         subject_widget.set_parent(&model.canvas);
 
         let popover_weaks = vec![
             cell_widget.upcast_ref::<gtk::Widget>().downgrade(),
+            period_cell_widget.upcast_ref::<gtk::Widget>().downgrade(),
             student_widget.upcast_ref::<gtk::Widget>().downgrade(),
             header_widget.upcast_ref::<gtk::Widget>().downgrade(),
             subject_widget.upcast_ref::<gtk::Widget>().downgrade(),
@@ -421,7 +439,35 @@ impl Component for Display {
         match message {
             DisplayInput::Update(params) => {
                 self.params = params;
-                self.grid_model = StudentsGridModel::from_document(&self.params);
+                self.grid_model = match self.mode {
+                    DisplayMode::AllPeriods => StudentsGridModel::from_document(&self.params),
+                    DisplayMode::SinglePeriod => match self.selected_period {
+                        Some(pid) => {
+                            StudentsGridModel::from_parameters_for_period(&self.params, pid)
+                        }
+                        None => StudentsGridModel::default(),
+                    },
+                };
+                self.canvas.set_model(self.grid_model.clone());
+                if self.grid_model.students.is_empty() {
+                    self.close_open_popover();
+                } else {
+                    self.sync_open_popover();
+                }
+                self.canvas.set_open_target(self.open_popover);
+            }
+            DisplayInput::UpdateForPeriod(params, period_id) => {
+                let period_changed = self.selected_period != period_id;
+                self.params = params;
+                self.selected_period = period_id;
+                if period_changed {
+                    self.dismissed_target_on_press = None;
+                    self.close_open_popover();
+                }
+                self.grid_model = match self.selected_period {
+                    Some(pid) => StudentsGridModel::from_parameters_for_period(&self.params, pid),
+                    None => StudentsGridModel::default(),
+                };
                 self.canvas.set_model(self.grid_model.clone());
                 if self.grid_model.students.is_empty() {
                     self.close_open_popover();
@@ -571,7 +617,11 @@ impl Component for Display {
                     .unwrap();
             }
             DisplayInput::PopoverClosed(kind) => {
-                if self.open_popover.and_then(StudentsHitTarget::popover_kind) == Some(kind) {
+                if self
+                    .open_popover
+                    .and_then(|target| self.popover_kind_for(target))
+                    == Some(kind)
+                {
                     self.open_popover = None;
                     self.dismissed_target_on_press = None;
                     self.canvas.set_open_target(None);
@@ -600,12 +650,31 @@ fn bind_scrollbar_auto_visibility(adj: &gtk::Adjustment, scrollbar: &gtk::Scroll
 }
 
 impl Display {
+    fn popover_kind_for(&self, target: StudentsHitTarget) -> Option<PopoverKind> {
+        match target {
+            StudentsHitTarget::None => None,
+            StudentsHitTarget::Cell(_, _) => match self.mode {
+                DisplayMode::AllPeriods => Some(PopoverKind::Cell),
+                DisplayMode::SinglePeriod => Some(PopoverKind::PeriodCell),
+            },
+            StudentsHitTarget::StudentRow(_) => Some(PopoverKind::Student),
+            StudentsHitTarget::StudentsHeader => Some(PopoverKind::StudentsHeader),
+            StudentsHitTarget::SubjectHeader(_) => Some(PopoverKind::Subject),
+        }
+    }
+
     fn close_popover_kind(&self, kind: PopoverKind) {
         match kind {
             PopoverKind::Cell => {
                 self.cell_popover
                     .sender()
                     .send(cell_popover::PopoverInput::Close)
+                    .unwrap();
+            }
+            PopoverKind::PeriodCell => {
+                self.period_cell_popover
+                    .sender()
+                    .send(period_cell_popover::PopoverInput::Close)
                     .unwrap();
             }
             PopoverKind::Student => {
@@ -632,10 +701,50 @@ impl Display {
     fn close_open_popover(&mut self) -> Option<StudentsHitTarget> {
         let prev = self.open_popover.take()?;
         self.canvas.set_open_target(None);
-        if let Some(kind) = prev.popover_kind() {
+        if let Some(kind) = self.popover_kind_for(prev) {
             self.close_popover_kind(kind);
         }
         Some(prev)
+    }
+
+    fn build_period_cell_popover_sync_data(
+        &self,
+        student_id: StudentId,
+        subject_id: SubjectId,
+    ) -> Option<(PeriodId, period_cell_popover::PopoverSyncData)> {
+        let scope = self.grid_model.period_scope.as_ref()?;
+        let period_id = scope.period_id;
+        let student = self.params.students.student_map.get(&student_id)?;
+        let subject = self.params.subjects.find_subject(subject_id)?;
+
+        let student_present = !student.excluded_periods.contains(&period_id);
+        let subject_active = !subject.excluded_periods.contains(&period_id);
+        let unavailable_reason = match (student_present, subject_active) {
+            (true, true) => None,
+            (false, true) => Some(format!("Élève absent en {}.", scope.short_label)),
+            (true, false) => Some(format!("Matière inactive en {}.", scope.short_label)),
+            (false, false) => Some(format!(
+                "Élève absent et matière inactive en {}.",
+                scope.short_label
+            )),
+        };
+        let assigned = unavailable_reason.is_none()
+            && self
+                .params
+                .assignments
+                .students(period_id, subject_id)
+                .is_some_and(|set| set.contains(&student_id));
+
+        Some((
+            period_id,
+            period_cell_popover::PopoverSyncData {
+                student_name: format!("{} {}", student.desc.firstname, student.desc.surname),
+                subtitle: format!("{} · {}", subject.parameters.name, scope.full_label),
+                period_short_label: scope.short_label.clone(),
+                assigned,
+                unavailable_reason,
+            },
+        ))
     }
 
     fn build_cell_popover_sync_data(
@@ -723,7 +832,14 @@ impl Display {
                 None => (false, "Matière sans colle".to_string(), None, None),
             };
 
-        let enrollment_line = format_subject_enrollment_summary(&self.params, subject_id);
+        let enrollment_line = if self.mode == DisplayMode::SinglePeriod {
+            self.grid_model
+                .find_subject(subject_id)
+                .map(|c| self.grid_model.subjects[c].enrollment_summary.clone())
+                .unwrap_or_else(|| format_subject_enrollment_summary(&self.params, subject_id))
+        } else {
+            format_subject_enrollment_summary(&self.params, subject_id)
+        };
 
         let periods: Vec<SubjectPeriodItem> = self
             .params
@@ -752,41 +868,64 @@ impl Display {
             SubjectAssociationsSummary::NoActivePeriods
         };
 
-        let mut bulk_scopes = Vec::with_capacity(self.params.periods.ordered_period_list.len() + 1);
-        bulk_scopes.push(subject_popover::BulkEnrollmentScopeOption {
-            period_id: None,
-            label: "Toutes les périodes".to_string(),
-            enroll_availability: subject_bulk_enroll_availability(&self.params, subject_id),
-            unenroll_availability: subject_bulk_unenroll_availability(&self.params, subject_id),
-        });
-        for (idx, period_id) in self.params.periods.period_ids().enumerate() {
-            let subtitle = crate::editor::colloscope_group_lists::format_period_subtitle(
-                &self.params,
-                period_id,
-            );
-            let mut label = if subtitle.is_empty() {
-                format!("P{}", idx + 1)
+        let bulk_scopes = if self.mode == DisplayMode::SinglePeriod {
+            if let Some(scope) = &self.grid_model.period_scope {
+                let period_id = scope.period_id;
+                vec![subject_popover::BulkEnrollmentScopeOption {
+                    period_id: Some(period_id),
+                    label: scope.short_label.clone(),
+                    enroll_availability: subject_bulk_enroll_availability_for_period(
+                        &self.params,
+                        period_id,
+                        subject_id,
+                    ),
+                    unenroll_availability: subject_bulk_unenroll_availability_for_period(
+                        &self.params,
+                        period_id,
+                        subject_id,
+                    ),
+                }]
             } else {
-                format!("P{} ({subtitle})", idx + 1)
-            };
-            if subj.excluded_periods.contains(&period_id) {
-                label.push_str(" (inactive)");
+                Vec::new()
             }
-            bulk_scopes.push(subject_popover::BulkEnrollmentScopeOption {
-                period_id: Some(period_id),
-                label,
-                enroll_availability: subject_bulk_enroll_availability_for_period(
-                    &self.params,
-                    period_id,
-                    subject_id,
-                ),
-                unenroll_availability: subject_bulk_unenroll_availability_for_period(
-                    &self.params,
-                    period_id,
-                    subject_id,
-                ),
+        } else {
+            let mut scopes = Vec::with_capacity(self.params.periods.ordered_period_list.len() + 1);
+            scopes.push(subject_popover::BulkEnrollmentScopeOption {
+                period_id: None,
+                label: "Toutes les périodes".to_string(),
+                enroll_availability: subject_bulk_enroll_availability(&self.params, subject_id),
+                unenroll_availability: subject_bulk_unenroll_availability(&self.params, subject_id),
             });
-        }
+            for (idx, period_id) in self.params.periods.period_ids().enumerate() {
+                let subtitle = crate::editor::colloscope_group_lists::format_period_subtitle(
+                    &self.params,
+                    period_id,
+                );
+                let mut label = if subtitle.is_empty() {
+                    format!("P{}", idx + 1)
+                } else {
+                    format!("P{} ({subtitle})", idx + 1)
+                };
+                if subj.excluded_periods.contains(&period_id) {
+                    label.push_str(" (inactive)");
+                }
+                scopes.push(subject_popover::BulkEnrollmentScopeOption {
+                    period_id: Some(period_id),
+                    label,
+                    enroll_availability: subject_bulk_enroll_availability_for_period(
+                        &self.params,
+                        period_id,
+                        subject_id,
+                    ),
+                    unenroll_availability: subject_bulk_unenroll_availability_for_period(
+                        &self.params,
+                        period_id,
+                        subject_id,
+                    ),
+                });
+            }
+            scopes
+        };
 
         Some(subject_popover::PopoverSyncData {
             name: subj.parameters.name.clone(),
@@ -809,34 +948,74 @@ impl Display {
         subject_id: SubjectId,
         pointing_to: gtk::gdk::Rectangle,
     ) {
-        let Some(sync) = self.build_cell_popover_sync_data(student_id, subject_id) else {
-            self.close_open_popover();
-            return;
-        };
-        if let Some(prev_kind) = self.open_popover.and_then(StudentsHitTarget::popover_kind)
-            && prev_kind != PopoverKind::Cell
-        {
-            self.close_popover_kind(prev_kind);
+        match self.mode {
+            DisplayMode::AllPeriods => {
+                let Some(sync) = self.build_cell_popover_sync_data(student_id, subject_id) else {
+                    self.close_open_popover();
+                    return;
+                };
+                if let Some(prev_kind) = self
+                    .open_popover
+                    .and_then(|target| self.popover_kind_for(target))
+                    && prev_kind != PopoverKind::Cell
+                {
+                    self.close_popover_kind(prev_kind);
+                }
+                let target = StudentsHitTarget::Cell(student_id, subject_id);
+                self.open_popover = Some(target);
+                self.canvas.set_open_target(Some(target));
+                self.cell_popover
+                    .sender()
+                    .send(cell_popover::PopoverInput::Open(
+                        cell_popover::PopoverOpenData {
+                            student_id,
+                            subject_id,
+                            student_name: sync.student_name,
+                            subject_name: sync.subject_name,
+                            periods: sync.periods,
+                            common_active_count: sync.common_active_count,
+                            all_common_assigned: sync.all_common_assigned,
+                            none_common_assigned: sync.none_common_assigned,
+                            pointing_to,
+                        },
+                    ))
+                    .unwrap();
+            }
+            DisplayMode::SinglePeriod => {
+                let Some((period_id, sync)) =
+                    self.build_period_cell_popover_sync_data(student_id, subject_id)
+                else {
+                    self.close_open_popover();
+                    return;
+                };
+                if let Some(prev_kind) = self
+                    .open_popover
+                    .and_then(|target| self.popover_kind_for(target))
+                    && prev_kind != PopoverKind::PeriodCell
+                {
+                    self.close_popover_kind(prev_kind);
+                }
+                let target = StudentsHitTarget::Cell(student_id, subject_id);
+                self.open_popover = Some(target);
+                self.canvas.set_open_target(Some(target));
+                self.period_cell_popover
+                    .sender()
+                    .send(period_cell_popover::PopoverInput::Open(
+                        period_cell_popover::PopoverOpenData {
+                            period_id,
+                            student_id,
+                            subject_id,
+                            student_name: sync.student_name,
+                            subtitle: sync.subtitle,
+                            period_short_label: sync.period_short_label,
+                            assigned: sync.assigned,
+                            unavailable_reason: sync.unavailable_reason,
+                            pointing_to,
+                        },
+                    ))
+                    .unwrap();
+            }
         }
-        let target = StudentsHitTarget::Cell(student_id, subject_id);
-        self.open_popover = Some(target);
-        self.canvas.set_open_target(Some(target));
-        self.cell_popover
-            .sender()
-            .send(cell_popover::PopoverInput::Open(
-                cell_popover::PopoverOpenData {
-                    student_id,
-                    subject_id,
-                    student_name: sync.student_name,
-                    subject_name: sync.subject_name,
-                    periods: sync.periods,
-                    common_active_count: sync.common_active_count,
-                    all_common_assigned: sync.all_common_assigned,
-                    none_common_assigned: sync.none_common_assigned,
-                    pointing_to,
-                },
-            ))
-            .unwrap();
     }
 
     fn open_popover_for_student(
@@ -848,7 +1027,9 @@ impl Display {
             self.close_open_popover();
             return;
         };
-        if let Some(prev_kind) = self.open_popover.and_then(StudentsHitTarget::popover_kind)
+        if let Some(prev_kind) = self
+            .open_popover
+            .and_then(|target| self.popover_kind_for(target))
             && prev_kind != PopoverKind::Student
         {
             self.close_popover_kind(prev_kind);
@@ -872,7 +1053,9 @@ impl Display {
     }
 
     fn open_popover_for_students_header(&mut self, pointing_to: gtk::gdk::Rectangle) {
-        if let Some(prev_kind) = self.open_popover.and_then(StudentsHitTarget::popover_kind)
+        if let Some(prev_kind) = self
+            .open_popover
+            .and_then(|target| self.popover_kind_for(target))
             && prev_kind != PopoverKind::StudentsHeader
         {
             self.close_popover_kind(prev_kind);
@@ -900,7 +1083,9 @@ impl Display {
             self.close_open_popover();
             return;
         };
-        if let Some(prev_kind) = self.open_popover.and_then(StudentsHitTarget::popover_kind)
+        if let Some(prev_kind) = self
+            .open_popover
+            .and_then(|target| self.popover_kind_for(target))
             && prev_kind != PopoverKind::Subject
         {
             self.close_popover_kind(prev_kind);
@@ -936,19 +1121,34 @@ impl Display {
         };
         match target {
             StudentsHitTarget::None => {}
-            StudentsHitTarget::Cell(student_id, subject_id) => {
-                match self.build_cell_popover_sync_data(student_id, subject_id) {
-                    Some(sync) => {
-                        self.cell_popover
-                            .sender()
-                            .send(cell_popover::PopoverInput::Sync(sync))
-                            .unwrap();
-                    }
-                    None => {
-                        self.close_open_popover();
+            StudentsHitTarget::Cell(student_id, subject_id) => match self.mode {
+                DisplayMode::AllPeriods => {
+                    match self.build_cell_popover_sync_data(student_id, subject_id) {
+                        Some(sync) => {
+                            self.cell_popover
+                                .sender()
+                                .send(cell_popover::PopoverInput::Sync(sync))
+                                .unwrap();
+                        }
+                        None => {
+                            self.close_open_popover();
+                        }
                     }
                 }
-            }
+                DisplayMode::SinglePeriod => {
+                    match self.build_period_cell_popover_sync_data(student_id, subject_id) {
+                        Some((_period_id, sync)) => {
+                            self.period_cell_popover
+                                .sender()
+                                .send(period_cell_popover::PopoverInput::Sync(sync))
+                                .unwrap();
+                        }
+                        None => {
+                            self.close_open_popover();
+                        }
+                    }
+                }
+            },
             StudentsHitTarget::StudentRow(student_id) => {
                 match build_student_popover_sync_data(&self.params, student_id) {
                     Some(sync) => {

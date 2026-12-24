@@ -1852,7 +1852,9 @@ impl GroupsOverviewCanvas {
                     (Rgb::new(230, 118, 0), Rgb::new(146, 68, 0), 0.16, 0.30)
                 }
             }
-            StudentPresenceBadge::None => (muted, muted, 0.14, 0.22),
+            StudentPresenceBadge::None | StudentPresenceBadge::AbsentOnPeriod => {
+                (muted, muted, 0.14, 0.22)
+            }
         };
 
         draw_rounded_pill(

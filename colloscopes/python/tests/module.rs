@@ -3240,15 +3240,15 @@ fn students_period_presence_is_duplicated() {
 ///
 /// The ninth family of the ops mirror, and the only one with no value class at
 /// all: a row is the three ids it is made of, so `set`, `set_all` and
-/// `duplicate_previous_period` are argument-convention wiring and nothing else.
+/// `duplicate_period` are argument-convention wiring and nothing else.
 /// Nothing in the document points *at* a row either, so every one of those
 /// writes answers an empty warning list — which is what this test says of each
 /// of them, family by family being the point at which such a claim is worth
 /// making.
 ///
 /// The three refusals the model keeps are all here. Two are reachable from the
-/// write surface as it stands — a student the period excludes, and the first
-/// period having nothing before it — and the third is not: a subject stops
+/// write surface as it stands — a student the period excludes, and a period
+/// duplicating onto itself — and the third is not: a subject stops
 /// running on a period through the subjects family, which is a later piece. So
 /// this runs in two stages, with rust switching that period off in between, the
 /// way [a_refused_write_names_its_family_its_op_and_its_case] does.
@@ -3311,8 +3311,8 @@ fn the_assignments_are_written_one_student_a_row_and_a_period_at_a_time() {
         })
         .expect("the example has a subject not every student takes");
 
-    // `duplicate_previous_period` rewrites the rows the period already has, so
-    // the script's whole-table assertion needs one everywhere on both periods.
+    // `duplicate_period` rewrites the rows for every subject active on both
+    // periods, so the script's whole-table assertion checks them across both.
     for subject in &subject_ids {
         assert!(
             !row(first_period, *subject).is_empty(),
@@ -3354,7 +3354,10 @@ fn the_assignments_are_written_one_student_a_row_and_a_period_at_a_time() {
     ));
     let assign_all_label = label(AssignmentsUpdateOp::AssignAll(first_period, partial, true));
     let unassign_all_label = label(AssignmentsUpdateOp::AssignAll(first_period, partial, false));
-    let duplicate_label = label(AssignmentsUpdateOp::DuplicatePreviousPeriod(second_period));
+    let duplicate_label = label(AssignmentsUpdateOp::DuplicatePeriod(
+        first_period,
+        BTreeSet::from([second_period]),
+    ));
     // The one write of another family the script makes: the exclusion it needs
     // before it can be refused over an absent student.
     let student_update_label =
@@ -3601,6 +3604,110 @@ fn assignments_are_set_for_all_students_across_all_periods() {
         after_params.assignments.students(p2, subject_id).is_none(),
         "excluded subject period p2 must remain empty"
     );
+
+    std::fs::remove_dir_all(&dir).expect("the temporary directory should be removable");
+}
+
+/// Assignments can be duplicated from one period to one or more target periods in one op
+///
+/// Exercises `doc.assignments.duplicate_period(source, targets)`:
+/// copying to a single target (handles and raw ids) and to multiple targets in
+/// one undo slot while leaving omitted periods untouched, reverse direction,
+/// deduplicated targets and generator iterables, empty targets no-op,
+/// preserving excluded students' current status and leaving excluded subjects
+/// untouched, atomic `SourceInTargets` refusal (`AssignmentsError`), and
+/// stale, foreign, or mistyped arguments.
+#[test]
+fn assignments_period_is_duplicated() {
+    use collomatique_ops::AssignmentsUpdateOp;
+
+    let dir = workspace("assignments-duplicate-period");
+    let source = example_copy(&dir, "source.collomatique");
+    let target = dir.join("duplicated.collomatique");
+
+    let before = reload(&source);
+    let before_inner = before.get_inner_data();
+    let sample_period = before_inner
+        .params
+        .periods
+        .period_ids()
+        .next()
+        .expect("the example has at least one period");
+    let subjects: Vec<_> = before_inner
+        .params
+        .subjects
+        .ordered_subject_list
+        .keys()
+        .collect();
+    assert!(subjects.len() >= 3);
+    let (subj_a, subj_b, subj_c) = (subjects[0], subjects[1], subjects[2]);
+
+    let students: Vec<_> = before_inner.params.students.student_map.keys().collect();
+    assert!(students.len() >= 4);
+    let (s0, s1, s2, s3) = (students[0], students[1], students[2], students[3]);
+
+    let duplicate_label =
+        AssignmentsUpdateOp::DuplicatePeriod(sample_period, BTreeSet::new()).get_desc();
+
+    run(
+        include_str!("scripts/assignments_duplicate_period.py"),
+        |globals| {
+            globals.set_item("source", &source)?;
+            globals.set_item("target", &target)?;
+            globals.set_item("duplicate_label", &duplicate_label)?;
+            Ok(())
+        },
+    );
+
+    // Verify what the script persisted right after copying p0 onto [p1, p2].
+    let written = reload(&target);
+    let after_params = &written.get_inner_data().params;
+    let period_ids: Vec<_> = after_params.periods.period_ids().collect();
+    assert!(period_ids.len() >= 4);
+    let (p0, p1, p2, p3) = (period_ids[0], period_ids[1], period_ids[2], period_ids[3]);
+
+    assert_eq!(
+        after_params.assignments.students(p0, subj_a),
+        Some(&BTreeSet::from([s0, s3]))
+    );
+    assert_eq!(after_params.assignments.students(p0, subj_b), None);
+    assert_eq!(
+        after_params.assignments.students(p0, subj_c),
+        Some(&BTreeSet::from([s0, s1]))
+    );
+
+    assert_eq!(
+        after_params.assignments.students(p1, subj_a),
+        Some(&BTreeSet::from([s0, s2]))
+    );
+    assert_eq!(
+        after_params.assignments.students(p1, subj_b),
+        Some(&BTreeSet::from([s2]))
+    );
+    assert_eq!(
+        after_params.assignments.students(p1, subj_c),
+        Some(&BTreeSet::from([s0, s1]))
+    );
+
+    assert_eq!(
+        after_params.assignments.students(p2, subj_a),
+        Some(&BTreeSet::from([s0, s3]))
+    );
+    assert_eq!(after_params.assignments.students(p2, subj_b), None);
+    assert_eq!(
+        after_params.assignments.students(p2, subj_c),
+        Some(&BTreeSet::from([s0, s1, s2]))
+    );
+
+    assert_eq!(
+        after_params.assignments.students(p3, subj_a),
+        Some(&BTreeSet::from([s1, s2]))
+    );
+    assert_eq!(
+        after_params.assignments.students(p3, subj_b),
+        Some(&BTreeSet::from([s1]))
+    );
+    assert_eq!(after_params.assignments.students(p3, subj_c), None);
 
     std::fs::remove_dir_all(&dir).expect("the temporary directory should be removable");
 }

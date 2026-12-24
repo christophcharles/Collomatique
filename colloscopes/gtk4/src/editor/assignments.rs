@@ -241,9 +241,17 @@ impl Component for Assignments {
                     .unwrap();
             }
             AssignmentsInput::CopyPreviousPeriod(period_id) => {
-                sender
-                    .output(AssignmentsUpdateOp::DuplicatePreviousPeriod(period_id))
-                    .unwrap();
+                if let Some(pos) = self.periods.find_period_position(period_id)
+                    && pos > 0
+                    && let Some(prev_id) = self.periods.period_id_at(pos - 1)
+                {
+                    sender
+                        .output(AssignmentsUpdateOp::DuplicatePeriod(
+                            prev_id,
+                            std::collections::BTreeSet::from([period_id]),
+                        ))
+                        .unwrap();
+                }
             }
             AssignmentsInput::UpdateStatusAll(period_id, subject_id, new_status) => {
                 sender
