@@ -82,6 +82,9 @@ pub enum ColloscopeInput {
     ),
     OpenGroupListsAssociations,
     OpenImportPanel,
+    OpenGeneralPlanning,
+    OpenSubjects,
+    OpenTeachers,
 
     SolveColloscopeClicked,
     ResetSolveConfig,
@@ -148,6 +151,9 @@ pub enum ColloscopeOutput {
     DirectEdit(DirectEditRequest),
     OpenGroupListsAssociations,
     OpenImportPanel,
+    OpenGeneralPlanning,
+    OpenSubjects,
+    OpenTeachers,
     NewColloscope(
         SolveId,
         collomatique_state_colloscopes::colloscopes::Colloscope,
@@ -714,6 +720,81 @@ impl Component for Colloscope {
                             set_margin_end: 6,
                             set_width_request: 260,
 
+                            #[name(configure_periods_btn)]
+                            gtk::Button {
+                                add_css_class: "flat",
+                                set_hexpand: true,
+                                set_tooltip_text: Some("Ouvrir le panneau Planning général"),
+
+                                gtk::Box {
+                                    set_orientation: gtk::Orientation::Horizontal,
+                                    set_spacing: 8,
+
+                                    gtk::Image {
+                                        set_icon_name: Some("x-office-calendar-symbolic"),
+                                    },
+
+                                    gtk::Label {
+                                        set_use_markup: false,
+                                        set_halign: gtk::Align::Start,
+                                        set_xalign: 0.0,
+                                        set_label: "Configurer les périodes",
+                                    },
+                                },
+                            },
+
+                            #[name(configure_subjects_btn)]
+                            gtk::Button {
+                                add_css_class: "flat",
+                                set_hexpand: true,
+                                set_tooltip_text: Some("Ouvrir le panneau Matières"),
+
+                                gtk::Box {
+                                    set_orientation: gtk::Orientation::Horizontal,
+                                    set_spacing: 8,
+
+                                    gtk::Image {
+                                        set_icon_name: Some("accessories-dictionary-symbolic"),
+                                    },
+
+                                    gtk::Label {
+                                        set_use_markup: false,
+                                        set_halign: gtk::Align::Start,
+                                        set_xalign: 0.0,
+                                        set_label: "Configurer les matières",
+                                    },
+                                },
+                            },
+
+                            #[name(configure_teachers_btn)]
+                            gtk::Button {
+                                add_css_class: "flat",
+                                set_hexpand: true,
+                                set_tooltip_text: Some("Ouvrir le panneau Colleurs"),
+
+                                gtk::Box {
+                                    set_orientation: gtk::Orientation::Horizontal,
+                                    set_spacing: 8,
+
+                                    gtk::Image {
+                                        set_icon_name: Some("avatar-default-symbolic"),
+                                    },
+
+                                    gtk::Label {
+                                        set_use_markup: false,
+                                        set_halign: gtk::Align::Start,
+                                        set_xalign: 0.0,
+                                        set_label: "Configurer les colleurs",
+                                    },
+                                },
+                            },
+
+                            gtk::Separator {
+                                set_orientation: gtk::Orientation::Horizontal,
+                                set_margin_top: 4,
+                                set_margin_bottom: 4,
+                            },
+
                             #[name(first_week_btn)]
                             gtk::Button {
                                 add_css_class: "flat",
@@ -987,6 +1068,11 @@ impl Component for Colloscope {
                 colloscope_display::DisplayOutput::OpenImportPanel => {
                     ColloscopeInput::OpenImportPanel
                 }
+                colloscope_display::DisplayOutput::OpenGeneralPlanning => {
+                    ColloscopeInput::OpenGeneralPlanning
+                }
+                colloscope_display::DisplayOutput::OpenSubjects => ColloscopeInput::OpenSubjects,
+                colloscope_display::DisplayOutput::OpenTeachers => ColloscopeInput::OpenTeachers,
             },
         );
 
@@ -1075,6 +1161,36 @@ impl Component for Colloscope {
                     btn.popdown();
                 }
                 input_sender.emit(ColloscopeInput::DirectEdit(DirectEditRequest::AddTeacher));
+            });
+        }
+        {
+            let input_sender = sender.input_sender().clone();
+            let menu_weak = widgets.options_menu_button.downgrade();
+            widgets.configure_periods_btn.connect_clicked(move |_| {
+                if let Some(btn) = menu_weak.upgrade() {
+                    btn.popdown();
+                }
+                input_sender.emit(ColloscopeInput::OpenGeneralPlanning);
+            });
+        }
+        {
+            let input_sender = sender.input_sender().clone();
+            let menu_weak = widgets.options_menu_button.downgrade();
+            widgets.configure_subjects_btn.connect_clicked(move |_| {
+                if let Some(btn) = menu_weak.upgrade() {
+                    btn.popdown();
+                }
+                input_sender.emit(ColloscopeInput::OpenSubjects);
+            });
+        }
+        {
+            let input_sender = sender.input_sender().clone();
+            let menu_weak = widgets.options_menu_button.downgrade();
+            widgets.configure_teachers_btn.connect_clicked(move |_| {
+                if let Some(btn) = menu_weak.upgrade() {
+                    btn.popdown();
+                }
+                input_sender.emit(ColloscopeInput::OpenTeachers);
             });
         }
         {
@@ -1219,6 +1335,17 @@ impl Component for Colloscope {
             }
             ColloscopeInput::OpenImportPanel => {
                 sender.output(ColloscopeOutput::OpenImportPanel).unwrap();
+            }
+            ColloscopeInput::OpenGeneralPlanning => {
+                sender
+                    .output(ColloscopeOutput::OpenGeneralPlanning)
+                    .unwrap();
+            }
+            ColloscopeInput::OpenSubjects => {
+                sender.output(ColloscopeOutput::OpenSubjects).unwrap();
+            }
+            ColloscopeInput::OpenTeachers => {
+                sender.output(ColloscopeOutput::OpenTeachers).unwrap();
             }
             ColloscopeInput::ToggleFreezeHeaders(frozen) => {
                 if self.freeze_headers == frozen {

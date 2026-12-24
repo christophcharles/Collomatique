@@ -317,7 +317,7 @@ impl Component for GroupLists {
                                 set_halign: gtk::Align::Center,
                                 set_justify: gtk::Justification::Center,
                                 set_wrap: true,
-                                set_label: "Définissez d'abord des périodes dans le planning général pour associer vos listes de groupes.",
+                                set_label: "Définissez d'abord des périodes dans le panneau Colloscope pour associer vos listes de groupes.",
                             },
                         },
                     },

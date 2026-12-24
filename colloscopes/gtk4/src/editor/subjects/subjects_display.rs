@@ -263,7 +263,7 @@ impl FactoryComponent for Entry {
                     set_margin_bottom: 16,
                     set_margin_start: 16,
                     set_margin_end: 16,
-                    set_label: "Aucune période définie dans le planning général",
+                    set_label: "Aucune période définie",
                 },
             },
         },

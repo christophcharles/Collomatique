@@ -41,6 +41,7 @@ pub enum PopoverInput {
     EditTeacher(TeacherId),
     DeleteTeacher(TeacherId),
     AddTeacherClicked,
+    ConfigureTeachersClicked,
 }
 
 #[derive(Debug)]
@@ -48,6 +49,7 @@ pub enum PopoverOutput {
     EditTeacher(TeacherId),
     DeleteTeacher(TeacherId),
     AddTeacher,
+    ConfigureTeachers,
     Closed,
 }
 
@@ -173,25 +175,53 @@ impl Component for Popover {
                     set_orientation: gtk::Orientation::Horizontal,
                 },
 
-                gtk::Button {
-                    add_css_class: "flat",
-                    set_hexpand: true,
-                    set_tooltip_text: Some("Ajouter un nouveau colleur"),
-                    connect_clicked => PopoverInput::AddTeacherClicked,
+                gtk::Box {
+                    set_orientation: gtk::Orientation::Vertical,
+                    set_spacing: 2,
 
-                    gtk::Box {
-                        set_orientation: gtk::Orientation::Horizontal,
-                        set_spacing: 8,
+                    gtk::Button {
+                        add_css_class: "flat",
+                        set_hexpand: true,
+                        set_tooltip_text: Some("Ajouter un nouveau colleur"),
+                        connect_clicked => PopoverInput::AddTeacherClicked,
 
-                        gtk::Image {
-                            set_icon_name: Some("list-add-symbolic"),
+                        gtk::Box {
+                            set_orientation: gtk::Orientation::Horizontal,
+                            set_spacing: 8,
+
+                            gtk::Image {
+                                set_icon_name: Some("list-add-symbolic"),
+                            },
+
+                            gtk::Label {
+                                set_use_markup: false,
+                                set_halign: gtk::Align::Start,
+                                set_xalign: 0.0,
+                                set_label: "Nouveau colleur…",
+                            },
                         },
+                    },
 
-                        gtk::Label {
-                            set_use_markup: false,
-                            set_halign: gtk::Align::Start,
-                            set_xalign: 0.0,
-                            set_label: "Nouveau colleur…",
+                    gtk::Button {
+                        add_css_class: "flat",
+                        set_hexpand: true,
+                        set_tooltip_text: Some("Ouvrir le panneau Colleurs"),
+                        connect_clicked => PopoverInput::ConfigureTeachersClicked,
+
+                        gtk::Box {
+                            set_orientation: gtk::Orientation::Horizontal,
+                            set_spacing: 8,
+
+                            gtk::Image {
+                                set_icon_name: Some("go-next-symbolic"),
+                            },
+
+                            gtk::Label {
+                                set_use_markup: false,
+                                set_halign: gtk::Align::Start,
+                                set_xalign: 0.0,
+                                set_label: "Configurer les colleurs",
+                            },
                         },
                     },
                 },
@@ -302,6 +332,9 @@ impl Component for Popover {
             }
             PopoverInput::AddTeacherClicked => {
                 self.trigger_action(root, &sender, PopoverOutput::AddTeacher);
+            }
+            PopoverInput::ConfigureTeachersClicked => {
+                self.trigger_action(root, &sender, PopoverOutput::ConfigureTeachers);
             }
         }
     }

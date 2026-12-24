@@ -167,7 +167,7 @@ impl Component for Incompats {
                             set_halign: gtk::Align::Center,
                             set_justify: gtk::Justification::Center,
                             set_wrap: true,
-                            set_label: "Ajoutez d'abord des matières dans le panneau Matières pour déclarer des incompatibilités horaires.",
+                            set_label: "Ajoutez d'abord des matières dans le panneau Colloscope pour déclarer des incompatibilités horaires.",
                         },
                     },
                 },

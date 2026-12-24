@@ -187,7 +187,7 @@ impl Component for Balancing {
                                     set_halign: gtk::Align::Center,
                                     set_justify: gtk::Justification::Center,
                                     set_wrap: true,
-                                    set_label: "Configurez des colles dans le panneau Matières pour définir des paramètres d'équilibrage spécifiques.",
+                                    set_label: "Configurez des colles dans le panneau Colloscope pour définir des paramètres d'équilibrage spécifiques.",
                                 },
                             },
                         },

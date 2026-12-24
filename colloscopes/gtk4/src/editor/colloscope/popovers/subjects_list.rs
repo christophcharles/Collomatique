@@ -45,6 +45,7 @@ pub enum PopoverInput {
     MoveSubjectDown(SubjectId),
     DeleteSubject(SubjectId),
     AddSubjectClicked,
+    ConfigureSubjectsClicked,
 }
 
 #[derive(Debug)]
@@ -54,6 +55,7 @@ pub enum PopoverOutput {
     MoveSubjectDown(SubjectId),
     DeleteSubject(SubjectId),
     AddSubject,
+    ConfigureSubjects,
     Closed,
 }
 
@@ -179,25 +181,53 @@ impl Component for Popover {
                     set_orientation: gtk::Orientation::Horizontal,
                 },
 
-                gtk::Button {
-                    add_css_class: "flat",
-                    set_hexpand: true,
-                    set_tooltip_text: Some("Ajouter une nouvelle matière"),
-                    connect_clicked => PopoverInput::AddSubjectClicked,
+                gtk::Box {
+                    set_orientation: gtk::Orientation::Vertical,
+                    set_spacing: 2,
 
-                    gtk::Box {
-                        set_orientation: gtk::Orientation::Horizontal,
-                        set_spacing: 8,
+                    gtk::Button {
+                        add_css_class: "flat",
+                        set_hexpand: true,
+                        set_tooltip_text: Some("Ajouter une nouvelle matière"),
+                        connect_clicked => PopoverInput::AddSubjectClicked,
 
-                        gtk::Image {
-                            set_icon_name: Some("list-add-symbolic"),
+                        gtk::Box {
+                            set_orientation: gtk::Orientation::Horizontal,
+                            set_spacing: 8,
+
+                            gtk::Image {
+                                set_icon_name: Some("list-add-symbolic"),
+                            },
+
+                            gtk::Label {
+                                set_use_markup: false,
+                                set_halign: gtk::Align::Start,
+                                set_xalign: 0.0,
+                                set_label: "Nouvelle matière…",
+                            },
                         },
+                    },
 
-                        gtk::Label {
-                            set_use_markup: false,
-                            set_halign: gtk::Align::Start,
-                            set_xalign: 0.0,
-                            set_label: "Nouvelle matière…",
+                    gtk::Button {
+                        add_css_class: "flat",
+                        set_hexpand: true,
+                        set_tooltip_text: Some("Ouvrir le panneau Matières"),
+                        connect_clicked => PopoverInput::ConfigureSubjectsClicked,
+
+                        gtk::Box {
+                            set_orientation: gtk::Orientation::Horizontal,
+                            set_spacing: 8,
+
+                            gtk::Image {
+                                set_icon_name: Some("go-next-symbolic"),
+                            },
+
+                            gtk::Label {
+                                set_use_markup: false,
+                                set_halign: gtk::Align::Start,
+                                set_xalign: 0.0,
+                                set_label: "Configurer les matières",
+                            },
                         },
                     },
                 },
@@ -324,6 +354,9 @@ impl Component for Popover {
             }
             PopoverInput::AddSubjectClicked => {
                 self.trigger_action(root, &sender, PopoverOutput::AddSubject);
+            }
+            PopoverInput::ConfigureSubjectsClicked => {
+                self.trigger_action(root, &sender, PopoverOutput::ConfigureSubjects);
             }
         }
     }

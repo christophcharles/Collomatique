@@ -420,7 +420,7 @@ impl Pairings {
         if self.can_add_rule() {
             "Ajouter une nouvelle règle d'appariement entre deux matières"
         } else {
-            "Ajoutez au moins deux matières avec colles dans le panneau Matières pour créer une règle"
+            "Ajoutez au moins deux matières avec colles dans le panneau Colloscope pour créer une règle"
         }
     }
 
@@ -436,7 +436,7 @@ impl Pairings {
         if self.can_add_rule() {
             "Ajoutez une règle pour coordonner les semaines de colles entre deux matières."
         } else {
-            "Ajoutez au moins deux matières comportant des colles dans le panneau Matières pour définir des règles d'appariement."
+            "Ajoutez au moins deux matières comportant des colles dans le panneau Colloscope pour définir des règles d'appariement."
         }
     }
 

@@ -40,6 +40,7 @@ pub enum PopoverInput {
     CutClicked,
     MergeWithPreviousClicked,
     EditFirstWeekClicked,
+    ConfigurePeriodsClicked,
     DeleteClicked,
 }
 
@@ -49,6 +50,7 @@ pub enum PopoverOutput {
     Cut(PeriodId),
     MergeWithPrevious(PeriodId),
     EditFirstWeek,
+    ConfigurePeriods,
     Delete(PeriodId),
     Closed,
 }
@@ -278,6 +280,29 @@ impl Component for Popover {
                     },
                 },
 
+                gtk::Button {
+                    add_css_class: "flat",
+                    set_hexpand: true,
+                    set_tooltip_text: Some("Ouvrir le panneau Planning général"),
+                    connect_clicked => PopoverInput::ConfigurePeriodsClicked,
+
+                    gtk::Box {
+                        set_orientation: gtk::Orientation::Horizontal,
+                        set_spacing: 8,
+
+                        gtk::Image {
+                            set_icon_name: Some("go-next-symbolic"),
+                        },
+
+                        gtk::Label {
+                            set_use_markup: false,
+                            set_halign: gtk::Align::Start,
+                            set_xalign: 0.0,
+                            set_label: "Configurer les périodes",
+                        },
+                    },
+                },
+
                 gtk::Separator {
                     set_orientation: gtk::Orientation::Horizontal,
                 },
@@ -413,6 +438,9 @@ impl Component for Popover {
             }
             PopoverInput::EditFirstWeekClicked => {
                 self.trigger_action(root, &sender, |_| PopoverOutput::EditFirstWeek);
+            }
+            PopoverInput::ConfigurePeriodsClicked => {
+                self.trigger_action(root, &sender, |_| PopoverOutput::ConfigurePeriods);
             }
             PopoverInput::DeleteClicked => {
                 self.trigger_action(root, &sender, PopoverOutput::Delete);

@@ -384,7 +384,7 @@ impl IncompatExceptions {
 
     fn empty_state_body(&self) -> &'static str {
         if self.periods.is_empty() {
-            "Ajoutez d'abord des périodes dans le panneau Planning général pour gérer les exceptions."
+            "Ajoutez d'abord des périodes dans le panneau Colloscope pour gérer les exceptions."
         } else {
             "Définissez d'abord des incompatibilités dans le panneau Incompatibilités horaires pour y ajouter des exceptions."
         }

@@ -144,7 +144,7 @@ impl Component for Slots {
                             set_halign: gtk::Align::Center,
                             set_justify: gtk::Justification::Center,
                             set_wrap: true,
-                            set_label: "Ajoutez d'abord une matière comportant des colles dans le panneau Matières.",
+                            set_label: "Ajoutez d'abord une matière comportant des colles dans le panneau Colloscope.",
                         },
                     },
                 },

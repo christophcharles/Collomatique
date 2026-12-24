@@ -144,7 +144,7 @@ impl Component for Assignments {
                         set_halign: gtk::Align::Center,
                         set_justify: gtk::Justification::Center,
                         set_wrap: true,
-                        set_label: "Ajoutez d'abord des périodes dans le panneau Planning général pour gérer les inscriptions.",
+                        set_label: "Ajoutez d'abord des périodes dans le panneau Colloscope pour gérer les inscriptions.",
                     },
                 },
             },

@@ -122,10 +122,12 @@ pub enum DisplayInput {
     PopoverCutPeriod(PeriodId),
     PopoverMergePeriodWithPrevious(PeriodId),
     PopoverEditFirstWeek,
+    PopoverConfigurePeriods,
     PopoverDeletePeriod(PeriodId),
     PopoverEditTeacher(TeacherId),
     PopoverDeleteTeacher(TeacherId),
     PopoverAddTeacher,
+    PopoverConfigureTeachers,
     PopoverSetSlotOrientation(SlotId, Option<TextOrientation>),
     PopoverEditSlot(SlotId),
     PopoverMoveSlotUp(SlotId),
@@ -141,6 +143,7 @@ pub enum DisplayInput {
     PopoverMoveSubjectDown(SubjectId),
     PopoverDeleteSubject(SubjectId),
     PopoverAddSubject,
+    PopoverConfigureSubjects,
     PopoverClosed(PopoverKind),
 }
 
@@ -150,6 +153,9 @@ pub enum DisplayOutput {
     DirectEdit(DirectEditRequest),
     EditSubjectAssociations(SubjectId),
     OpenImportPanel,
+    OpenGeneralPlanning,
+    OpenSubjects,
+    OpenTeachers,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -749,6 +755,9 @@ impl Component for Display {
                         DisplayInput::PopoverMergePeriodWithPrevious(period_id)
                     }
                     period::PopoverOutput::EditFirstWeek => DisplayInput::PopoverEditFirstWeek,
+                    period::PopoverOutput::ConfigurePeriods => {
+                        DisplayInput::PopoverConfigurePeriods
+                    }
                     period::PopoverOutput::Delete(period_id) => {
                         DisplayInput::PopoverDeletePeriod(period_id)
                     }
@@ -819,6 +828,9 @@ impl Component for Display {
                         DisplayInput::PopoverDeleteTeacher(teacher_id)
                     }
                     teachers_list::PopoverOutput::AddTeacher => DisplayInput::PopoverAddTeacher,
+                    teachers_list::PopoverOutput::ConfigureTeachers => {
+                        DisplayInput::PopoverConfigureTeachers
+                    }
                     teachers_list::PopoverOutput::Closed => {
                         DisplayInput::PopoverClosed(PopoverKind::TeachersList)
                     }
@@ -841,6 +853,9 @@ impl Component for Display {
                         DisplayInput::PopoverDeleteSubject(subject_id)
                     }
                     subjects_list::PopoverOutput::AddSubject => DisplayInput::PopoverAddSubject,
+                    subjects_list::PopoverOutput::ConfigureSubjects => {
+                        DisplayInput::PopoverConfigureSubjects
+                    }
                     subjects_list::PopoverOutput::Closed => {
                         DisplayInput::PopoverClosed(PopoverKind::SubjectsList)
                     }
@@ -1187,6 +1202,9 @@ impl Component for Display {
                     .output(DisplayOutput::DirectEdit(DirectEditRequest::EditFirstWeek))
                     .unwrap();
             }
+            DisplayInput::PopoverConfigurePeriods => {
+                sender.output(DisplayOutput::OpenGeneralPlanning).unwrap();
+            }
             DisplayInput::PopoverDeletePeriod(period_id) => {
                 sender
                     .output(DisplayOutput::UpdateOp(UpdateOp::GeneralPlanning(
@@ -1212,6 +1230,9 @@ impl Component for Display {
                 sender
                     .output(DisplayOutput::DirectEdit(DirectEditRequest::AddTeacher))
                     .unwrap();
+            }
+            DisplayInput::PopoverConfigureTeachers => {
+                sender.output(DisplayOutput::OpenTeachers).unwrap();
             }
             DisplayInput::PopoverSetSlotOrientation(slot_id, orientation) => {
                 sender
@@ -1321,6 +1342,9 @@ impl Component for Display {
                 sender
                     .output(DisplayOutput::DirectEdit(DirectEditRequest::AddSubject))
                     .unwrap();
+            }
+            DisplayInput::PopoverConfigureSubjects => {
+                sender.output(DisplayOutput::OpenSubjects).unwrap();
             }
             DisplayInput::PopoverClosed(kind) => {
                 if self.open_popover.is_some_and(|t| t.kind() == kind) {

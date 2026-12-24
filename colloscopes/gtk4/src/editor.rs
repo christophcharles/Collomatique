@@ -138,6 +138,9 @@ pub enum EditorInput {
     DirectEdit(entity_dialogs::DirectEditRequest, PanelNumbers),
     OpenGroupListsAssociations,
     OpenImportPanel,
+    OpenGeneralPlanning,
+    OpenSubjects,
+    OpenTeachers,
     /// Install the colloscope a solver window produced. Unlike `UpdateOp`, the outcome is
     /// reported back to that window (through the colloscope panel, which named it with the
     /// id — echoed back verbatim), so a rejected install keeps the window open with an
@@ -461,11 +464,14 @@ impl PanelNumbers {
         }
     }
 
-    /// Whether this panel is hidden in simplified view unless it holds non-default data.
+    /// Whether this panel is hidden in simplified view unless it is active or holds non-default data.
     fn is_advanced(&self) -> bool {
         matches!(
             self,
-            PanelNumbers::WeekPatterns
+            PanelNumbers::GeneralPlanning
+                | PanelNumbers::Subjects
+                | PanelNumbers::Teachers
+                | PanelNumbers::WeekPatterns
                 | PanelNumbers::IncompatExceptions
                 | PanelNumbers::ExtraSettings
                 | PanelNumbers::SlotPairings
@@ -1372,6 +1378,9 @@ impl Component for EditorPanel {
                         EditorInput::OpenGroupListsAssociations
                     }
                     ColloscopeOutput::OpenImportPanel => EditorInput::OpenImportPanel,
+                    ColloscopeOutput::OpenGeneralPlanning => EditorInput::OpenGeneralPlanning,
+                    ColloscopeOutput::OpenSubjects => EditorInput::OpenSubjects,
+                    ColloscopeOutput::OpenTeachers => EditorInput::OpenTeachers,
                     ColloscopeOutput::NewColloscope(id, colloscope) => {
                         EditorInput::InstallSolverColloscope(id, colloscope)
                     }
@@ -1991,6 +2000,15 @@ impl Component for EditorPanel {
             }
             EditorInput::OpenImportPanel => {
                 self.set_active_panel(PanelNumbers::Import, true);
+            }
+            EditorInput::OpenGeneralPlanning => {
+                self.set_active_panel(PanelNumbers::GeneralPlanning, true);
+            }
+            EditorInput::OpenSubjects => {
+                self.set_active_panel(PanelNumbers::Subjects, true);
+            }
+            EditorInput::OpenTeachers => {
+                self.set_active_panel(PanelNumbers::Teachers, true);
             }
             EditorInput::InstallSolverColloscope(id, colloscope) => {
                 let op = collomatique_ops::UpdateOp::Colloscope(
@@ -2996,5 +3014,84 @@ mod tests {
                 PanelNumbers::AdvancedTools,
             ]
         );
+    }
+
+    #[test]
+    fn planning_subjects_and_teachers_are_advanced_without_auto_reveal() {
+        use collomatique_state::InMemoryData;
+        use collomatique_state_colloscopes::subjects::{
+            Subject, SubjectInterrogationParameters, SubjectParameters,
+        };
+        use collomatique_state_colloscopes::teachers::Teacher;
+        use collomatique_state_colloscopes::{
+            Data, Op, PeriodOp, PersonWithContact, SubjectOp, TeacherOp,
+        };
+        use std::collections::BTreeSet;
+
+        let mut data = Data::new();
+        let apply = |data: &mut Data, op: Op| {
+            let (annotated, _) = data.annotate(op);
+            data.apply(&annotated).expect("test setup op should apply");
+        };
+        apply(&mut data, Op::Period(PeriodOp::AddFront));
+        apply(
+            &mut data,
+            Op::Subject(SubjectOp::AddAfter(
+                None,
+                Subject {
+                    parameters: SubjectParameters {
+                        name: "Maths".into(),
+                        interrogation_parameters: Some(SubjectInterrogationParameters::default()),
+                    },
+                    excluded_periods: BTreeSet::new(),
+                    week_pattern: None,
+                },
+            )),
+        );
+        apply(
+            &mut data,
+            Op::Teacher(TeacherOp::Add(Teacher {
+                desc: PersonWithContact {
+                    firstname: "Alice".into(),
+                    surname: "Martin".into(),
+                    tel: None,
+                    email: None,
+                },
+                subjects: BTreeSet::new(),
+            })),
+        );
+
+        let params = &data.get_inner_data().params;
+        assert!(!params.periods.is_empty());
+        assert!(!params.subjects.ordered_subject_list.is_empty());
+        assert!(!params.teachers.teacher_map.is_empty());
+
+        for panel in [
+            PanelNumbers::GeneralPlanning,
+            PanelNumbers::Subjects,
+            PanelNumbers::Teachers,
+        ] {
+            assert!(panel.is_advanced(), "{panel:?} should be advanced");
+            assert!(
+                !panel.has_non_default_data(params),
+                "{panel:?} must not auto-appear on non-empty document data"
+            );
+        }
+    }
+
+    #[test]
+    fn every_sidebar_section_has_at_least_one_non_advanced_panel() {
+        for section in [
+            SidebarSection::Colloscope,
+            SidebarSection::Organization,
+            SidebarSection::StudentsAndGroups,
+            SidebarSection::Constraints,
+            SidebarSection::Tools,
+        ] {
+            assert!(
+                PanelNumbers::iter().any(|p| p.section() == section && !p.is_advanced()),
+                "section {section:?} has no non-advanced panel and would be orphaned in default view"
+            );
+        }
     }
 }
