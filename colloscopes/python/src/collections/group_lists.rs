@@ -11,8 +11,9 @@
 //!
 //! Written through `add`, `update`, `duplicate`, `remove` and `remove_all` for
 //! the lists themselves, and through `set_association`,
-//! `set_association_for_all_periods`, `duplicate_previous_period` and
-//! `clear_associations` for the table beside them.
+//! `set_association_for_all_periods`, `set_subject_associations`,
+//! `duplicate_previous_period` and `clear_associations` for the table beside
+//! them.
 //!
 //! Both surfaces reach the colloscope, since the list is what bounds it. A
 //! colle names a *group number*, and the number is an index into the list the
@@ -34,7 +35,9 @@
 //! group-list generation: `doc.generate_group_lists` builds the lists and writes
 //! nothing, and this door lands what it built as one undo slot.
 
-use pyo3::exceptions::PyIndexError;
+use std::collections::BTreeMap;
+
+use pyo3::exceptions::{PyIndexError, PyTypeError, PyValueError};
 use pyo3::prelude::*;
 use pyo3::types::{PyAny, PyFrozenSet, PyTuple};
 
@@ -49,8 +52,8 @@ use crate::collections::periods::Period;
 use crate::collections::students::Student;
 use crate::collections::subjects::Subject;
 use crate::data::{GroupListData, Value as _};
-use crate::handles::{Handle, argument, handle_iterator, named, no_such, quoted};
-use crate::ids::{GroupListId, IdClass};
+use crate::handles::{Handle, argument, handle_iterator, named, no_such, quoted, shown};
+use crate::ids::{GroupListId, IdClass, PeriodId};
 use crate::results::{AddResult, OpResult};
 use crate::values::nonzero_range;
 
@@ -425,6 +428,56 @@ impl GroupLists {
         )
     }
 
+    /// Updates a subject's group list on a batch of periods in one operation
+    ///
+    /// [GroupLists::set_association] run over every `(period, group_list)`
+    /// entry of `associations` in one operation and one undo slot. Periods left
+    /// out of `associations` are untouched, and an empty mapping is a no-op on
+    /// a valid subject.
+    ///
+    /// ```python
+    /// doc.group_lists.set_subject_associations(
+    ///     maths,
+    ///     {p1: principale, p2: None},
+    /// )
+    /// ```
+    ///
+    /// `None` clears the association on that period without removing the list
+    /// itself — a list nobody uses is an ordinary document. On every updated
+    /// period, the colles written at that coordinate are measured against the
+    /// new list: out-of-range group numbers are trimmed by the cascade, and
+    /// taking the list away empties those cells. Every repair comes back on
+    /// the `OpResult`.
+    ///
+    /// Periods and group lists accept handles or ids interchangeably. A period
+    /// named twice — once by handle and once by id — raises `ValueError`, and
+    /// a dead or foreign reference raises `StaleHandleError` before the write
+    /// runs.
+    ///
+    /// Two refusals live here, both `GroupListsError`: a subject that runs no
+    /// interrogations needs no group list and takes no association (even for an
+    /// empty mapping), and a period the subject excludes cannot be updated
+    /// (even with `None`). Validation is atomic: a refused call leaves every
+    /// period untouched.
+    #[pyo3(signature = (subject, associations))]
+    fn set_subject_associations(
+        &self,
+        py: Python<'_>,
+        subject: &Bound<'_, PyAny>,
+        associations: &Bound<'_, PyAny>,
+    ) -> PyResult<OpResult> {
+        let subject_id = argument::<Subject>(&self.doc, subject)?;
+        let associations = subject_associations(&self.doc, associations)?;
+
+        self.write(
+            py,
+            UpdateOp::GroupLists(GroupListsUpdateOp::UpdateSubjectAssociations(
+                subject_id,
+                associations,
+            )),
+        )
+    }
+
     /// Copies the previous period's associations into this one
     ///
     /// The whole point of the op is the second period of a year looking like
@@ -531,7 +584,7 @@ impl GroupLists {
 impl GroupLists {
     /// Writes through the document the view came from
     ///
-    /// The eight mutators that report no created id end here — seven that
+    /// The nine mutators that report no created id end here — eight that
     /// create nothing, and [GroupLists::add_generated], whose op mints a list
     /// per entry and hands none of their ids back. The two that do —
     /// [GroupLists::add] and [GroupLists::duplicate] — end in
@@ -829,4 +882,54 @@ fn students_frozenset<'py>(
         })
         .collect::<PyResult<_>>()?;
     PyFrozenSet::new(py, &students)
+}
+
+/// The per-period associations one subject is being given
+///
+/// A mapping of periods to group lists or `None`, read the way
+/// [crate::collections::colloscope::placement_row] reads a placement row: every
+/// period and group list is a handle or an id, resolved against this document,
+/// so a foreign handle and a dead id are refused here rather than by the model.
+/// A period named twice — once by handle and once by id, the only way a mapping
+/// can hold them both — is a call that says two things at once, and it is
+/// refused rather than settled by iteration order.
+fn subject_associations(
+    doc: &Py<Document>,
+    obj: &Bound<'_, PyAny>,
+) -> PyResult<BTreeMap<RawPeriodId, Option<RawGroupListId>>> {
+    let items = obj.call_method0("items").map_err(|_| {
+        PyTypeError::new_err(format!(
+            "the associations of a subject are a mapping of periods to group lists or None, and \
+             {} is not one",
+            shown(obj, "that value"),
+        ))
+    })?;
+
+    let mut associations = BTreeMap::new();
+    for entry in items.try_iter()? {
+        let entry = entry?;
+        let (period, group_list): (Bound<'_, PyAny>, Bound<'_, PyAny>) =
+            entry.extract().map_err(|_| {
+                PyTypeError::new_err(format!(
+                    "the associations of a subject are pairs of a period and a group list or \
+                     None, and {} is not one",
+                    shown(&entry, "that pair"),
+                ))
+            })?;
+        let period_id = argument::<Period>(doc, &period)?;
+        if associations.contains_key(&period_id) {
+            return Err(PyValueError::new_err(format!(
+                "the associations of a subject name {} twice",
+                PeriodId::text(period_id),
+            )));
+        }
+        let group_list_id = if group_list.is_none() {
+            None
+        } else {
+            Some(argument::<GroupList>(doc, &group_list)?)
+        };
+        associations.insert(period_id, group_list_id);
+    }
+
+    Ok(associations)
 }

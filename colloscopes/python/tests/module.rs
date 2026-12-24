@@ -9094,6 +9094,110 @@ fn group_lists_are_assigned_to_subject_across_all_periods() {
     std::fs::remove_dir_all(&dir).expect("the temporary directory should be removable");
 }
 
+/// Group lists can be updated for a subject across a batch of periods in one op
+///
+/// Exercises `doc.group_lists.set_subject_associations(subject, associations)`:
+/// updating multiple periods with mixed `GroupList` / `None` values while
+/// leaving omitted periods untouched, empty mapping no-op on a valid subject,
+/// single-step undo/redo with the op's own label, cascade trimming and clearing
+/// in one batch, and atomic rejection of subjects without interrogations,
+/// excluded periods (`GroupListsError`), duplicate period keys (`ValueError`),
+/// and stale, foreign, or mistyped arguments.
+#[test]
+fn group_lists_subject_associations_are_updated_in_batch() {
+    use collomatique_ops::GroupListsUpdateOp;
+
+    let dir = workspace("group-lists-update-subject-associations");
+    let source = example_copy(&dir, "source.collomatique");
+    let target = dir.join("updated.collomatique");
+
+    let before = reload(&source);
+    let before_inner = before.get_inner_data();
+    let sample_subject = before_inner
+        .params
+        .subjects
+        .ordered_subject_list
+        .keys()
+        .next()
+        .expect("the example has at least one subject");
+    let update_associations_label =
+        GroupListsUpdateOp::UpdateSubjectAssociations(sample_subject, BTreeMap::new()).get_desc();
+
+    run(
+        include_str!("scripts/group_lists_update_subject_associations.py"),
+        |globals| {
+            globals.set_item("source", &source)?;
+            globals.set_item("target", &target)?;
+            globals.set_item("update_associations_label", &update_associations_label)?;
+            Ok(())
+        },
+    );
+
+    // Verify what the script persisted right after updating `{p0: narrow, p1: None}`
+    // while omitting `p2` (which kept `wide`) and keeping `p3` excluded.
+    let written = reload(&target);
+    let after_inner = written.get_inner_data();
+    let (wide_id, _) = after_inner
+        .params
+        .group_lists
+        .group_list_map
+        .iter()
+        .find(|(_, gl)| gl.params().name == "Liste large")
+        .expect("the persisted document holds the added wide list");
+    let (narrow_id, _) = after_inner
+        .params
+        .group_lists
+        .group_list_map
+        .iter()
+        .find(|(_, gl)| gl.params().name == "Liste etroite")
+        .expect("the persisted document holds the added narrow list");
+
+    let period_ids: Vec<_> = after_inner.params.periods.period_ids().collect();
+    assert!(period_ids.len() >= 4);
+
+    let associated_for_narrow: Vec<_> = after_inner
+        .params
+        .group_lists
+        .subjects_associations
+        .iter()
+        .filter(|&(_, &gl_id)| gl_id == narrow_id)
+        .map(|((period_id, subject_id), _)| (period_id, subject_id))
+        .collect();
+    assert_eq!(associated_for_narrow.len(), 1);
+    let (p0, subject_id) = associated_for_narrow[0];
+    assert_eq!(p0, period_ids[0]);
+    assert_eq!(
+        after_inner
+            .params
+            .group_lists
+            .subjects_associations
+            .get(&(period_ids[1], subject_id)),
+        None,
+        "p1 should have been cleared to None"
+    );
+    assert_eq!(
+        after_inner
+            .params
+            .group_lists
+            .subjects_associations
+            .get(&(period_ids[2], subject_id))
+            .copied(),
+        Some(wide_id),
+        "omitted period p2 should remain associated to the wide list"
+    );
+    assert_eq!(
+        after_inner
+            .params
+            .group_lists
+            .subjects_associations
+            .get(&(period_ids[3], subject_id)),
+        None,
+        "excluded period p3 must have no association"
+    );
+
+    std::fs::remove_dir_all(&dir).expect("the temporary directory should be removable");
+}
+
 /// The colloscope is written row by row, erased, and refuses what cannot sit
 /// in it
 ///
