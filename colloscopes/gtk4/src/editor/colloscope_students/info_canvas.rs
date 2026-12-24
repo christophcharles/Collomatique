@@ -1294,6 +1294,8 @@ impl StudentsInfoCanvas {
                 let cell_target = InfoHitTarget::PeriodCell(row.student_id, period.period_id);
                 if hovered == cell_target {
                     snapshot.append_color(&pal.accent.to_rgba(0.11), &rect);
+                } else if open_target == Some(cell_target) {
+                    snapshot.append_color(&pal.accent.to_rgba(0.14), &rect);
                 }
 
                 if present {
@@ -1403,10 +1405,12 @@ impl StudentsInfoCanvas {
             for col_idx in vis_period_cols.clone() {
                 let period = &model.periods[col_idx];
                 let cell_target = InfoHitTarget::PeriodCell(row.student_id, period.period_id);
-                if hovered == cell_target {
+                let is_open = open_target == Some(cell_target);
+                if is_open || hovered == cell_target {
                     let cx = layout.period_col_x[col_idx];
                     let cw = layout.period_col_widths[col_idx];
-                    draw_cell_outline(snapshot, cx, ry, cw, ROW_HEIGHT, pal.accent, 1.5);
+                    let width = if is_open { 2.0 } else { 1.5 };
+                    draw_cell_outline(snapshot, cx, ry, cw, ROW_HEIGHT, pal.accent, width);
                 }
             }
         }

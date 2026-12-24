@@ -239,9 +239,9 @@ impl StudentsInfoModel {
             .unwrap_or(false);
         let header = format!("{} · {}", student.full_name, period.full_title);
         if present {
-            format!("{header}\nPrésent\nCliquer pour marquer absent")
+            format!("{header}\nPrésent\nCliquer pour modifier")
         } else {
-            format!("{header}\nAbsent\nCliquer pour marquer présent")
+            format!("{header}\nAbsent\nCliquer pour modifier")
         }
     }
 
@@ -445,11 +445,11 @@ mod tests {
         );
         assert_eq!(
             model.period_cell_tooltip(1, 0),
-            "Bruno Adam · Période 1\nPrésent\nCliquer pour marquer absent"
+            "Bruno Adam · Période 1\nPrésent\nCliquer pour modifier"
         );
         assert_eq!(
             model.period_cell_tooltip(1, 1),
-            "Bruno Adam · Période 2\nAbsent\nCliquer pour marquer présent"
+            "Bruno Adam · Période 2\nAbsent\nCliquer pour modifier"
         );
     }
 

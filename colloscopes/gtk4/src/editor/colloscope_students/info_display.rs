@@ -18,6 +18,7 @@ use super::info_canvas::StudentsInfoCanvas;
 use super::info_layout::InfoHitTarget;
 use super::info_model::StudentsInfoModel;
 use super::period_popover;
+use super::presence_popover;
 use super::student_popover::{
     self, build_student_period_presence_op, build_student_popover_sync_data,
 };
@@ -31,16 +32,18 @@ pub enum PopoverKind {
     StudentsHeader,
     Contact,
     Period,
+    Presence,
 }
 
 impl InfoHitTarget {
     fn popover_kind(self) -> Option<PopoverKind> {
         match self {
-            Self::None | Self::PeriodCell(_, _) => None,
+            Self::None => None,
             Self::StudentRow(_) => Some(PopoverKind::Student),
             Self::StudentsHeader => Some(PopoverKind::StudentsHeader),
             Self::EmailCell(_) | Self::TelCell(_) => Some(PopoverKind::Contact),
             Self::PeriodHeader(_) => Some(PopoverKind::Period),
+            Self::PeriodCell(_, _) => Some(PopoverKind::Presence),
         }
     }
 }
@@ -84,6 +87,7 @@ pub struct Display {
     students_header_popover: Controller<students_header_popover::Popover>,
     contact_popover: Controller<contact_popover::Popover>,
     period_popover: Controller<period_popover::Popover>,
+    presence_popover: Controller<presence_popover::Popover>,
     open_popover: Option<InfoHitTarget>,
     dismissed_target_on_press: Option<InfoHitTarget>,
 }
@@ -296,6 +300,18 @@ impl Component for Display {
                     }
                 });
 
+        let presence_popover =
+            presence_popover::Popover::builder()
+                .launch(())
+                .forward(sender.input_sender(), |msg| match msg {
+                    presence_popover::PopoverOutput::SetPresent(student_id, period_id, present) => {
+                        DisplayInput::StudentSetPeriodPresence(student_id, period_id, present)
+                    }
+                    presence_popover::PopoverOutput::Closed => {
+                        DisplayInput::PopoverClosed(PopoverKind::Presence)
+                    }
+                });
+
         let model = Display {
             params: Parameters::default(),
             info_model: StudentsInfoModel::default(),
@@ -304,6 +320,7 @@ impl Component for Display {
             students_header_popover,
             contact_popover,
             period_popover,
+            presence_popover,
             open_popover: None,
             dismissed_target_on_press: None,
         };
@@ -323,16 +340,19 @@ impl Component for Display {
         let header_widget = model.students_header_popover.widget().clone();
         let contact_widget = model.contact_popover.widget().clone();
         let period_widget = model.period_popover.widget().clone();
+        let presence_widget = model.presence_popover.widget().clone();
         student_widget.set_parent(&model.canvas);
         header_widget.set_parent(&model.canvas);
         contact_widget.set_parent(&model.canvas);
         period_widget.set_parent(&model.canvas);
+        presence_widget.set_parent(&model.canvas);
 
         let popover_weaks = vec![
             student_widget.upcast_ref::<gtk::Widget>().downgrade(),
             header_widget.upcast_ref::<gtk::Widget>().downgrade(),
             contact_widget.upcast_ref::<gtk::Widget>().downgrade(),
             period_widget.upcast_ref::<gtk::Widget>().downgrade(),
+            presence_widget.upcast_ref::<gtk::Widget>().downgrade(),
         ];
 
         {
@@ -411,8 +431,7 @@ impl Component for Display {
                 self.canvas.set_frozen(frozen);
             }
             DisplayInput::TargetClicked(target, pointing_to) => {
-                let dismissed = self.dismissed_target_on_press.take();
-                if dismissed == Some(target) {
+                if self.dismissed_target_on_press.take() == Some(target) {
                     return;
                 }
                 match target {
@@ -433,23 +452,7 @@ impl Component for Display {
                         self.open_popover_for_period(period_id, pointing_to);
                     }
                     InfoHitTarget::PeriodCell(student_id, period_id) => {
-                        if dismissed.is_some() {
-                            return;
-                        }
-                        self.close_open_popover();
-                        let Some(student) = self.params.students.student_map.get(&student_id)
-                        else {
-                            return;
-                        };
-                        let currently_present = !student.excluded_periods.contains(&period_id);
-                        if let Some(op) = build_student_period_presence_op(
-                            &self.params,
-                            student_id,
-                            period_id,
-                            !currently_present,
-                        ) {
-                            sender.output(DisplayOutput::UpdateOp(op)).unwrap();
-                        }
+                        self.open_popover_for_presence(student_id, period_id, pointing_to);
                     }
                 }
             }
@@ -610,6 +613,12 @@ impl Display {
                     .send(period_popover::PeriodPopoverInput::Close)
                     .unwrap();
             }
+            PopoverKind::Presence => {
+                self.presence_popover
+                    .sender()
+                    .send(presence_popover::PopoverInput::Close)
+                    .unwrap();
+            }
         }
     }
 
@@ -655,6 +664,26 @@ impl Display {
             summary: self.info_model.period_presence_summary(col_idx),
             can_merge: period.index > 0,
             can_cut: week_count >= 2,
+        })
+    }
+
+    fn build_presence_popover_sync_data(
+        &self,
+        student_id: StudentId,
+        period_id: PeriodId,
+    ) -> Option<presence_popover::PresencePopoverSyncData> {
+        let student = self.params.students.student_map.get(&student_id)?;
+        let col_idx = self.info_model.find_period(period_id)?;
+        let period = self.info_model.periods.get(col_idx)?;
+        let period_label = if period.subtitle.is_empty() {
+            period.full_title.clone()
+        } else {
+            format!("{} · {}", period.full_title, period.subtitle)
+        };
+        Some(presence_popover::PresencePopoverSyncData {
+            student_name: format!("{} {}", student.desc.firstname, student.desc.surname),
+            period_label,
+            present: !student.excluded_periods.contains(&period_id),
         })
     }
 
@@ -774,12 +803,58 @@ impl Display {
             .unwrap();
     }
 
+    fn open_popover_for_presence(
+        &mut self,
+        student_id: StudentId,
+        period_id: PeriodId,
+        pointing_to: gtk::gdk::Rectangle,
+    ) {
+        let Some(sync) = self.build_presence_popover_sync_data(student_id, period_id) else {
+            self.close_open_popover();
+            return;
+        };
+        if let Some(prev_kind) = self.open_popover.and_then(InfoHitTarget::popover_kind)
+            && prev_kind != PopoverKind::Presence
+        {
+            self.close_popover_kind(prev_kind);
+        }
+        let target = InfoHitTarget::PeriodCell(student_id, period_id);
+        self.open_popover = Some(target);
+        self.canvas.set_open_target(Some(target));
+        self.presence_popover
+            .sender()
+            .send(presence_popover::PopoverInput::Open(
+                presence_popover::PresencePopoverOpenData {
+                    student_id,
+                    period_id,
+                    student_name: sync.student_name,
+                    period_label: sync.period_label,
+                    present: sync.present,
+                    pointing_to,
+                },
+            ))
+            .unwrap();
+    }
+
     fn sync_open_popover(&mut self) {
         let Some(target) = self.open_popover else {
             return;
         };
         match target {
-            InfoHitTarget::None | InfoHitTarget::PeriodCell(_, _) => {}
+            InfoHitTarget::None => {}
+            InfoHitTarget::PeriodCell(student_id, period_id) => {
+                match self.build_presence_popover_sync_data(student_id, period_id) {
+                    Some(sync) => {
+                        self.presence_popover
+                            .sender()
+                            .send(presence_popover::PopoverInput::Sync(sync))
+                            .unwrap();
+                    }
+                    None => {
+                        self.close_open_popover();
+                    }
+                }
+            }
             InfoHitTarget::StudentRow(student_id) => {
                 match build_student_popover_sync_data(&self.params, student_id) {
                     Some(sync) => {

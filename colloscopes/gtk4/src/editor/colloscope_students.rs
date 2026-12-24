@@ -15,6 +15,7 @@ mod info_display;
 mod info_layout;
 mod info_model;
 mod period_popover;
+mod presence_popover;
 pub(crate) mod student_popover;
 mod students_canvas;
 mod students_display;

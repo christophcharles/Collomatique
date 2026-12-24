@@ -38,6 +38,15 @@ impl ContactField {
             Self::Tel => gtk::InputPurpose::Phone,
         }
     }
+
+    fn save_tooltip(self, dirty: bool) -> &'static str {
+        match (self, dirty) {
+            (Self::Email, true) => "Enregistrer l'e-mail",
+            (Self::Email, false) => "Modifiez l'e-mail pour l'enregistrer",
+            (Self::Tel, true) => "Enregistrer le téléphone",
+            (Self::Tel, false) => "Modifiez le téléphone pour l'enregistrer",
+        }
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -87,6 +96,21 @@ pub struct Popover {
     suppress_entry: Rc<Cell<bool>>,
 }
 
+impl Popover {
+    fn normalized_draft(&self) -> Option<String> {
+        let trimmed = self.current_text.trim();
+        if trimmed.is_empty() {
+            None
+        } else {
+            Some(trimmed.to_string())
+        }
+    }
+
+    fn is_value_dirty(&self) -> bool {
+        self.normalized_draft() != self.initial_value
+    }
+}
+
 #[relm4::component(pub)]
 impl Component for Popover {
     type Init = ();
@@ -106,14 +130,12 @@ impl Component for Popover {
                 set_spacing: 8,
                 set_margin_top: 10,
                 set_margin_bottom: 10,
-                set_margin_start: 10,
-                set_margin_end: 10,
+                set_margin_start: 12,
+                set_margin_end: 12,
 
                 gtk::Box {
                     set_orientation: gtk::Orientation::Vertical,
                     set_spacing: 2,
-                    set_margin_start: 2,
-                    set_margin_end: 2,
 
                     gtk::Label {
                         add_css_class: "heading",
@@ -139,9 +161,14 @@ impl Component for Popover {
                     },
                 },
 
+                gtk::Separator {
+                    set_orientation: gtk::Orientation::Horizontal,
+                },
+
                 gtk::Box {
                     set_orientation: gtk::Orientation::Horizontal,
-                    set_spacing: 6,
+                    add_css_class: "linked",
+                    set_hexpand: true,
 
                     #[name(entry)]
                     gtk::Entry {
@@ -155,8 +182,10 @@ impl Component for Popover {
 
                     gtk::Button {
                         set_icon_name: "object-select-symbolic",
-                        add_css_class: "suggested-action",
-                        set_tooltip_text: Some("Enregistrer"),
+                        #[watch]
+                        set_sensitive: model.is_value_dirty(),
+                        #[watch]
+                        set_tooltip_text: Some(model.field.save_tooltip(model.is_value_dirty())),
                         connect_clicked => PopoverInput::Submit,
                     },
                 },
@@ -276,12 +305,7 @@ impl Component for Popover {
                 let Some((student_id, field)) = self.open_target.take() else {
                     return;
                 };
-                let trimmed = self.current_text.trim();
-                let new_value = if trimmed.is_empty() {
-                    None
-                } else {
-                    Some(trimmed.to_string())
-                };
+                let new_value = self.normalized_draft();
                 let changed = new_value != self.initial_value;
                 self.dirty = false;
                 self.suppress_closed.set(true);
