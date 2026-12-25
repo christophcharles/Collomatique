@@ -2,8 +2,8 @@ use std::cell::Cell;
 use std::collections::BTreeSet;
 
 use gtk::prelude::{
-    AdjustmentExt, BoxExt, ButtonExt, Cast, CastNone, EventControllerExt, GestureSingleExt,
-    GridExt, GtkWindowExt, ObjectExt, OrientableExt, WidgetExt,
+    BoxExt, ButtonExt, Cast, CastNone, EventControllerExt, GestureSingleExt, GridExt, GtkWindowExt,
+    ObjectExt, OrientableExt, WidgetExt,
 };
 use relm4::{Component, ComponentController, ComponentParts, ComponentSender, Controller};
 use relm4::{adw, gtk};
@@ -32,8 +32,6 @@ use super::association_subject_popover::{
 use super::associations_canvas::{AssociationsCanvas, AssociationsPopoverTarget};
 use super::associations_model::{AssociationCellState, AssociationsModel};
 
-const SCROLLBAR_SHOW_HYSTERESIS_PX: f64 = 16.0;
-
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum PopoverKind {
     Cell,
@@ -58,11 +56,13 @@ impl AssociationsPopoverTarget {
 pub enum DisplayInput {
     Update(Parameters, DisplayConfig),
     SetFrozen(bool),
+    SetZoom(f64),
     CellClicked(SubjectId, PeriodId, gtk::gdk::Rectangle),
     RowHeaderClicked(SubjectId, gtk::gdk::Rectangle),
     ColHeaderClicked(PeriodId, gtk::gdk::Rectangle),
     CornerHeaderClicked(gtk::gdk::Rectangle),
     CanvasScrolled,
+    CanvasZoomChanged(f64),
     WindowPressedOutsidePopover,
     DismissPopover,
     PopoverSelectCell(SubjectId, PeriodId, Option<GroupListId>),
@@ -100,6 +100,7 @@ pub enum DisplayOutput {
     OpenSubjects,
     OpenGeneralPlanning,
     PresentParent,
+    ZoomChanged(f64),
 }
 
 #[allow(clippy::enum_variant_names)]
@@ -271,6 +272,12 @@ impl Component for Display {
                 input_sender.emit(DisplayInput::CanvasScrolled);
             });
         }
+        {
+            let input_sender = sender.input_sender().clone();
+            canvas.set_on_zoom_changed(move |zoom| {
+                input_sender.emit(DisplayInput::CanvasZoomChanged(zoom));
+            });
+        }
 
         let cell_popover = association_cell_popover::Popover::builder()
             .launch(())
@@ -390,8 +397,30 @@ impl Component for Display {
         widgets.hscrollbar.set_adjustment(Some(&hadj));
         widgets.vscrollbar.set_adjustment(Some(&vadj));
 
-        bind_scrollbar_auto_visibility(&hadj, &widgets.hscrollbar);
-        bind_scrollbar_auto_visibility(&vadj, &widgets.vscrollbar);
+        {
+            let canvas_weak = model.canvas.downgrade();
+            crate::editor::canvas_zoom::bind_scrollbar_auto_visibility(
+                &hadj,
+                &widgets.hscrollbar,
+                move || {
+                    canvas_weak
+                        .upgrade()
+                        .map_or(crate::editor::canvas_zoom::DEFAULT_ZOOM, |c| c.zoom())
+                },
+            );
+        }
+        {
+            let canvas_weak = model.canvas.downgrade();
+            crate::editor::canvas_zoom::bind_scrollbar_auto_visibility(
+                &vadj,
+                &widgets.vscrollbar,
+                move || {
+                    canvas_weak
+                        .upgrade()
+                        .map_or(crate::editor::canvas_zoom::DEFAULT_ZOOM, |c| c.zoom())
+                },
+            );
+        }
 
         let cell_popover_widget = model.cell_popover.widget().clone();
         let subject_popover_widget = model.subject_popover.widget().clone();
@@ -506,6 +535,11 @@ impl Component for Display {
                 self.close_open_popover();
                 self.canvas.set_frozen(frozen);
             }
+            DisplayInput::SetZoom(zoom) => {
+                self.dismissed_target_on_press = None;
+                self.close_open_popover();
+                self.canvas.set_zoom(zoom);
+            }
             DisplayInput::CellClicked(subject_id, period_id, pointing_to) => {
                 let target = AssociationsPopoverTarget::Cell(subject_id, period_id);
                 if self.dismissed_target_on_press.take() == Some(target) {
@@ -537,6 +571,9 @@ impl Component for Display {
             DisplayInput::CanvasScrolled => {
                 self.dismissed_target_on_press = None;
                 self.close_open_popover();
+            }
+            DisplayInput::CanvasZoomChanged(zoom) => {
+                sender.output(DisplayOutput::ZoomChanged(zoom)).unwrap();
             }
             DisplayInput::WindowPressedOutsidePopover => {
                 self.dismissed_target_on_press = self.close_open_popover();
@@ -726,24 +763,6 @@ impl Component for Display {
             }
         }
     }
-}
-
-fn bind_scrollbar_auto_visibility(adj: &gtk::Adjustment, scrollbar: &gtk::Scrollbar) {
-    let update = {
-        let sb = scrollbar.clone();
-        move |a: &gtk::Adjustment| {
-            let overflow = a.upper() - a.page_size();
-            if sb.is_visible() {
-                if overflow <= 0.5 {
-                    sb.set_visible(false);
-                }
-            } else if overflow > SCROLLBAR_SHOW_HYSTERESIS_PX {
-                sb.set_visible(true);
-            }
-        }
-    };
-    update(adj);
-    adj.connect_changed(update);
 }
 
 impl Display {

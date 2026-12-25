@@ -1,6 +1,6 @@
 use gtk::prelude::{
-    AdjustmentExt, BoxExt, ButtonExt, Cast, CastNone, EventControllerExt, GestureSingleExt,
-    GridExt, GtkWindowExt, ObjectExt, OrientableExt, WidgetExt,
+    BoxExt, ButtonExt, Cast, CastNone, EventControllerExt, GestureSingleExt, GridExt, GtkWindowExt,
+    ObjectExt, OrientableExt, WidgetExt,
 };
 use relm4::{Component, ComponentController, ComponentParts, ComponentSender, Controller};
 use relm4::{adw, gtk};
@@ -39,8 +39,6 @@ use grid_model::{
     GridModel, format_period_duration, format_slot_details, format_subjects_summary,
     format_teachers_summary,
 };
-
-const SCROLLBAR_SHOW_HYSTERESIS_PX: f64 = 16.0;
 
 /// Registers the lightweight CSS class used by the floating onboarding card
 /// once per display, built from Libadwaita's semantic theme colors so the card
@@ -97,6 +95,8 @@ impl OpenPopoverTarget {
 pub enum DisplayInput {
     Update(Parameters, Colloscope, DisplayConfig),
     SetFrozen(bool),
+    SetZoom(f64),
+    CanvasZoomChanged(f64),
     OnboardingPeriodsActionClicked,
     OnboardingAddSubjectClicked,
     OnboardingAddTeacherClicked,
@@ -152,6 +152,7 @@ pub enum DisplayInput {
 pub enum DisplayOutput {
     UpdateOp(UpdateOp),
     DirectEdit(DirectEditRequest),
+    ZoomChanged(f64),
     OpenImportPanel,
     OpenGeneralPlanning,
     OpenSubjects,
@@ -711,6 +712,12 @@ impl Component for Display {
                 input_sender.emit(DisplayInput::CanvasScrolled);
             });
         }
+        {
+            let input_sender = sender.input_sender().clone();
+            canvas.set_on_zoom_changed(move |zoom| {
+                input_sender.emit(DisplayInput::CanvasZoomChanged(zoom));
+            });
+        }
 
         let interrogation_popover =
             interrogation::Popover::builder()
@@ -891,8 +898,30 @@ impl Component for Display {
 
         // Hide scrollbars when the table fits inside the viewport, using a
         // small hysteresis band so borderline sizes never oscillate.
-        bind_scrollbar_auto_visibility(&hadj, &widgets.hscrollbar);
-        bind_scrollbar_auto_visibility(&vadj, &widgets.vscrollbar);
+        {
+            let canvas_weak = model.canvas.downgrade();
+            crate::editor::canvas_zoom::bind_scrollbar_auto_visibility(
+                &hadj,
+                &widgets.hscrollbar,
+                move || {
+                    canvas_weak
+                        .upgrade()
+                        .map_or(crate::editor::canvas_zoom::DEFAULT_ZOOM, |c| c.zoom())
+                },
+            );
+        }
+        {
+            let canvas_weak = model.canvas.downgrade();
+            crate::editor::canvas_zoom::bind_scrollbar_auto_visibility(
+                &vadj,
+                &widgets.vscrollbar,
+                move || {
+                    canvas_weak
+                        .upgrade()
+                        .map_or(crate::editor::canvas_zoom::DEFAULT_ZOOM, |c| c.zoom())
+                },
+            );
+        }
 
         let interrogation_widget = model.interrogation_popover.widget().clone();
         let week_color_widget = model.week_color_popover.widget().clone();
@@ -1004,6 +1033,14 @@ impl Component for Display {
                 self.dismissed_target_on_press = None;
                 self.close_open_popover();
                 self.canvas.set_frozen(frozen);
+            }
+            DisplayInput::SetZoom(zoom) => {
+                self.dismissed_target_on_press = None;
+                self.close_open_popover();
+                self.canvas.set_zoom(zoom);
+            }
+            DisplayInput::CanvasZoomChanged(zoom) => {
+                sender.output(DisplayOutput::ZoomChanged(zoom)).unwrap();
             }
             DisplayInput::OnboardingPeriodsActionClicked => {
                 let req = match self.onboarding.periods {
@@ -1427,24 +1464,6 @@ fn set_css_class(widget: &impl WidgetExt, class: &str, active: bool) {
     } else {
         widget.remove_css_class(class);
     }
-}
-
-fn bind_scrollbar_auto_visibility(adj: &gtk::Adjustment, scrollbar: &gtk::Scrollbar) {
-    let update = {
-        let sb = scrollbar.clone();
-        move |a: &gtk::Adjustment| {
-            let overflow = a.upper() - a.page_size();
-            if sb.is_visible() {
-                if overflow <= 0.5 {
-                    sb.set_visible(false);
-                }
-            } else if overflow > SCROLLBAR_SHOW_HYSTERESIS_PX {
-                sb.set_visible(true);
-            }
-        }
-    };
-    update(adj);
-    adj.connect_changed(update);
 }
 
 impl Display {

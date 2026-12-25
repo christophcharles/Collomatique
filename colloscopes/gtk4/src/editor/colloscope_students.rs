@@ -11,6 +11,9 @@ use relm4::{adw, gtk};
 use collomatique_state_colloscopes::PeriodId;
 use collomatique_state_colloscopes::colloscope_params::Parameters;
 
+use crate::editor::canvas_zoom::{
+    DEFAULT_ZOOM, ZoomControls, clamp_zoom, zoom_step_in, zoom_step_out,
+};
 use crate::editor::entity_dialogs::DirectEditRequest;
 
 mod cell_popover;
@@ -43,10 +46,21 @@ pub enum ActiveTab {
     Period(PeriodId),
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ZoomSource {
+    Enrollments,
+    Info,
+    Period,
+}
+
 #[derive(Debug)]
 pub enum ColloscopeStudentsInput {
     Update(Parameters),
     ToggleFreezeHeaders(bool),
+    ZoomIn,
+    ZoomOut,
+    ZoomReset,
+    CanvasZoomChanged(ZoomSource, f64),
     SelectTab(ActiveTab),
     DuplicateActivePeriod,
     UpdateOp(collomatique_ops::UpdateOp),
@@ -70,6 +84,8 @@ pub enum ColloscopeStudentsOutput {
 pub struct ColloscopeStudents {
     params: Parameters,
     freeze_headers: bool,
+    zoom: f64,
+    zoom_controls: ZoomControls,
     active_tab: ActiveTab,
     students_display: Controller<students_display::Display>,
     info_display: Controller<info_display::Display>,
@@ -156,6 +172,33 @@ impl ColloscopeStudents {
             .sender()
             .send(students_display::DisplayInput::DismissPopover)
             .unwrap();
+    }
+
+    fn apply_zoom(&mut self, zoom: f64, skip_source: Option<ZoomSource>) {
+        let z = clamp_zoom(zoom);
+        if (self.zoom - z).abs() < 1e-6 {
+            return;
+        }
+        self.zoom = z;
+        self.zoom_controls.set_zoom(z);
+        if skip_source != Some(ZoomSource::Enrollments) {
+            self.students_display
+                .sender()
+                .send(students_display::DisplayInput::SetZoom(z))
+                .unwrap();
+        }
+        if skip_source != Some(ZoomSource::Info) {
+            self.info_display
+                .sender()
+                .send(info_display::DisplayInput::SetZoom(z))
+                .unwrap();
+        }
+        if skip_source != Some(ZoomSource::Period) {
+            self.period_display
+                .sender()
+                .send(students_display::DisplayInput::SetZoom(z))
+                .unwrap();
+        }
     }
 }
 
@@ -309,6 +352,9 @@ impl SimpleComponent for ColloscopeStudents {
                             ));
                         },
                     },
+
+                    #[local_ref]
+                    zoom_controls_box -> gtk::Box {},
 
                     #[name(options_menu_button)]
                     gtk::MenuButton {
@@ -535,6 +581,9 @@ impl SimpleComponent for ColloscopeStudents {
                 students_display::DisplayOutput::OpenImportPanel => {
                     ColloscopeStudentsInput::OpenImportPanel
                 }
+                students_display::DisplayOutput::ZoomChanged(z) => {
+                    ColloscopeStudentsInput::CanvasZoomChanged(ZoomSource::Enrollments, z)
+                }
             });
 
         let info_display =
@@ -556,6 +605,9 @@ impl SimpleComponent for ColloscopeStudents {
                     info_display::DisplayOutput::PresentParent => {
                         ColloscopeStudentsInput::PresentParent
                     }
+                    info_display::DisplayOutput::ZoomChanged(z) => {
+                        ColloscopeStudentsInput::CanvasZoomChanged(ZoomSource::Info, z)
+                    }
                 });
 
         let period_display = students_display::Display::builder()
@@ -569,6 +621,9 @@ impl SimpleComponent for ColloscopeStudents {
                 }
                 students_display::DisplayOutput::OpenImportPanel => {
                     ColloscopeStudentsInput::OpenImportPanel
+                }
+                students_display::DisplayOutput::ZoomChanged(z) => {
+                    ColloscopeStudentsInput::CanvasZoomChanged(ZoomSource::Period, z)
                 }
             });
 
@@ -594,9 +649,22 @@ impl SimpleComponent for ColloscopeStudents {
                 }
             });
 
+        let zoom_controls = {
+            let out_sender = sender.input_sender().clone();
+            let reset_sender = sender.input_sender().clone();
+            let in_sender = sender.input_sender().clone();
+            ZoomControls::new(
+                move || out_sender.emit(ColloscopeStudentsInput::ZoomOut),
+                move || reset_sender.emit(ColloscopeStudentsInput::ZoomReset),
+                move || in_sender.emit(ColloscopeStudentsInput::ZoomIn),
+            )
+        };
+
         let model = ColloscopeStudents {
             params: Parameters::default(),
             freeze_headers: true,
+            zoom: DEFAULT_ZOOM,
+            zoom_controls,
             active_tab: ActiveTab::Enrollments,
             students_display,
             info_display,
@@ -605,6 +673,7 @@ impl SimpleComponent for ColloscopeStudents {
             period_tab_buttons,
         };
 
+        let zoom_controls_box = model.zoom_controls.widget();
         let students_display_box = model.students_display.widget();
         let info_display_box = model.info_display.widget();
         let period_display_box = model.period_display.widget();
@@ -740,6 +809,18 @@ impl SimpleComponent for ColloscopeStudents {
                     .sender()
                     .send(students_display::DisplayInput::SetFrozen(frozen))
                     .unwrap();
+            }
+            ColloscopeStudentsInput::ZoomIn => {
+                self.apply_zoom(zoom_step_in(self.zoom), None);
+            }
+            ColloscopeStudentsInput::ZoomOut => {
+                self.apply_zoom(zoom_step_out(self.zoom), None);
+            }
+            ColloscopeStudentsInput::ZoomReset => {
+                self.apply_zoom(DEFAULT_ZOOM, None);
+            }
+            ColloscopeStudentsInput::CanvasZoomChanged(source, zoom) => {
+                self.apply_zoom(zoom, Some(source));
             }
             ColloscopeStudentsInput::SelectTab(new_tab) => {
                 if let ActiveTab::Period(pid) = new_tab

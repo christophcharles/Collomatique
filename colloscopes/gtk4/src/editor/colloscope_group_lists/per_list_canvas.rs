@@ -5,7 +5,8 @@ use gtk::glib;
 use gtk::graphene;
 use gtk::pango;
 use gtk::prelude::{
-    GestureDragExt, GestureExt, GestureSingleExt, ObjectExt, SnapshotExt, WidgetExt,
+    EventControllerExt, GestureDragExt, GestureExt, GestureSingleExt, ObjectExt, SnapshotExt,
+    WidgetExt,
 };
 use gtk::subclass::prelude::*;
 use relm4::gtk;
@@ -18,6 +19,9 @@ use super::per_list_layout::{
     USER_MAX_COL_W, USER_MIN_COL_W, VESSEL_ROW_HEIGHT,
 };
 use super::per_list_model::{DropTarget, PerListModel};
+use crate::editor::canvas_zoom::{
+    DEFAULT_ZOOM, clamp_zoom, scale_rect_to_gdk, scroll_after_zoom_1d, zoom_from_wheel,
+};
 use crate::editor::colloscope::Rgb;
 
 const WHEEL_SCROLL_STEP_PX: f64 = 48.0;
@@ -69,6 +73,7 @@ type GroupClickCallback = Box<dyn Fn(u32, gdk::Rectangle)>;
 type StudentDropCallback = Box<dyn Fn(StudentId, DropTarget)>;
 type ScrolledCallback = Box<dyn Fn()>;
 type VesselWidthChangedCallback = Box<dyn Fn()>;
+type ZoomChangedCallback = Box<dyn Fn(f64)>;
 
 mod imp {
     use super::*;
@@ -83,13 +88,15 @@ mod imp {
         pub(super) vessel_scroll_y: Cell<f64>,
         pub(super) viewport_w: Cell<f64>,
         pub(super) viewport_h: Cell<f64>,
+        pub(super) zoom: Cell<f64>,
+        pub(super) pinch_start_zoom: Cell<f64>,
         pub(super) footer_min_w: Cell<f64>,
         pub(super) footer_h: Cell<f64>,
         pub(super) last_notified_vessel_w: Cell<f64>,
         pub(super) hovered: Cell<HitTarget>,
         pub(super) hovered_resize: Cell<Option<ResizeHandle>>,
         pub(super) hovered_scrollbar: Cell<Option<ScrollbarPane>>,
-        pub(super) last_pointer_x: Cell<f64>,
+        pub(super) last_pointer: Cell<Option<(f64, f64)>>,
         pub(super) drag_mode: RefCell<DragMode>,
         pub(super) suppress_click: Cell<bool>,
         pub(super) open_target: Cell<Option<OpenPopoverTarget>>,
@@ -99,6 +106,7 @@ mod imp {
         pub(super) on_student_dropped: RefCell<Option<StudentDropCallback>>,
         pub(super) on_scrolled: RefCell<Option<ScrolledCallback>>,
         pub(super) on_vessel_width_changed: RefCell<Option<VesselWidthChangedCallback>>,
+        pub(super) on_zoom_changed: RefCell<Option<ZoomChangedCallback>>,
     }
 
     impl Default for PerGroupListCanvas {
@@ -113,13 +121,15 @@ mod imp {
                 vessel_scroll_y: Cell::new(0.0),
                 viewport_w: Cell::new(0.0),
                 viewport_h: Cell::new(0.0),
+                zoom: Cell::new(DEFAULT_ZOOM),
+                pinch_start_zoom: Cell::new(DEFAULT_ZOOM),
                 footer_min_w: Cell::new(0.0),
                 footer_h: Cell::new(0.0),
                 last_notified_vessel_w: Cell::new(0.0),
                 hovered: Cell::new(HitTarget::None),
                 hovered_resize: Cell::new(None),
                 hovered_scrollbar: Cell::new(None),
-                last_pointer_x: Cell::new(0.0),
+                last_pointer: Cell::new(None),
                 drag_mode: RefCell::new(DragMode::None),
                 suppress_click: Cell::new(false),
                 open_target: Cell::new(None),
@@ -129,6 +139,7 @@ mod imp {
                 on_student_dropped: RefCell::new(None),
                 on_scrolled: RefCell::new(None),
                 on_vessel_width_changed: RefCell::new(None),
+                on_zoom_changed: RefCell::new(None),
             }
         }
     }
@@ -228,7 +239,7 @@ mod imp {
             }
             obj.add_controller(click);
 
-            // Scroll controller: independent vertical scroll on left table vs right vessel
+            // Scroll controller: independent vertical scroll on left table vs right vessel (+ Ctrl-wheel zoom)
             let scroll = gtk::EventControllerScroll::new(gtk::EventControllerScrollFlags::VERTICAL);
             {
                 let obj_weak = obj.downgrade();
@@ -240,6 +251,33 @@ mod imp {
                 });
             }
             obj.add_controller(scroll);
+
+            // Zoom gesture: trackpad / touch pinch-to-zoom
+            let zoom_gesture = gtk::GestureZoom::new();
+            {
+                let obj_weak = obj.downgrade();
+                zoom_gesture.connect_begin(move |_, _| {
+                    if let Some(obj) = obj_weak.upgrade() {
+                        let imp = obj.imp();
+                        imp.pinch_start_zoom.set(imp.zoom.get());
+                    }
+                });
+            }
+            {
+                let obj_weak = obj.downgrade();
+                zoom_gesture.connect_scale_changed(move |gesture, scale| {
+                    if let Some(obj) = obj_weak.upgrade() {
+                        let imp = obj.imp();
+                        let new_zoom = imp.pinch_start_zoom.get() * scale;
+                        let (ax, ay) = gesture
+                            .bounding_box_center()
+                            .or_else(|| imp.last_pointer.get())
+                            .unwrap_or((imp.viewport_w.get() / 2.0, imp.viewport_h.get() / 2.0));
+                        obj.set_zoom_at(new_zoom, ax, ay, true);
+                    }
+                });
+            }
+            obj.add_controller(zoom_gesture);
 
             // Dynamic tooltips
             obj.connect_query_tooltip(|widget, x, y, _keyboard_mode, tooltip| {
@@ -327,8 +365,79 @@ impl PerGroupListCanvas {
         *self.imp().on_vessel_width_changed.borrow_mut() = Some(Box::new(f));
     }
 
+    pub fn set_on_zoom_changed<F>(&self, f: F)
+    where
+        F: Fn(f64) + 'static,
+    {
+        *self.imp().on_zoom_changed.borrow_mut() = Some(Box::new(f));
+    }
+
+    pub fn zoom(&self) -> f64 {
+        self.imp().zoom.get()
+    }
+
+    pub fn set_zoom(&self, zoom: f64) {
+        let imp = self.imp();
+        let ax = imp.viewport_w.get() / 2.0;
+        let ay = imp.viewport_h.get() / 2.0;
+        self.set_zoom_at(zoom, ax, ay, false);
+    }
+
+    fn logical_viewport(&self) -> (f64, f64) {
+        let imp = self.imp();
+        let z = imp.zoom.get();
+        (imp.viewport_w.get() / z, imp.viewport_h.get() / z)
+    }
+
+    fn set_zoom_at(&self, new_zoom: f64, _anchor_x: f64, anchor_y: f64, notify_cb: bool) {
+        let imp = self.imp();
+        let old_zoom = imp.zoom.get();
+        let new_zoom = clamp_zoom(new_zoom);
+        if (new_zoom - old_zoom).abs() < 1e-4 {
+            return;
+        }
+
+        let frozen = imp.frozen.get();
+        let (groups_frozen_top, vessel_frozen_top) = {
+            let layout = imp.layout.borrow();
+            let g_top = if layout.effective_freeze_top(frozen) {
+                layout.groups_header_h
+            } else {
+                0.0
+            };
+            (g_top, layout.vessel_header_h)
+        };
+
+        let new_groups_sy = scroll_after_zoom_1d(
+            imp.groups_scroll_y.get(),
+            old_zoom,
+            new_zoom,
+            anchor_y,
+            groups_frozen_top,
+        );
+        let new_vessel_sy = scroll_after_zoom_1d(
+            imp.vessel_scroll_y.get(),
+            old_zoom,
+            new_zoom,
+            anchor_y,
+            vessel_frozen_top,
+        );
+
+        imp.zoom.set(new_zoom);
+        imp.groups_scroll_y.set(new_groups_sy);
+        imp.vessel_scroll_y.set(new_vessel_sy);
+
+        self.recompute_layout(true);
+        self.notify_scrolled();
+
+        if notify_cb && let Some(cb) = imp.on_zoom_changed.borrow().as_ref() {
+            cb(new_zoom);
+        }
+    }
+
     pub fn vessel_width(&self) -> f64 {
-        self.imp().layout.borrow().vessel_card.width
+        let imp = self.imp();
+        imp.layout.borrow().vessel_card.width * imp.zoom.get()
     }
 
     pub fn set_footer_min_width(&self, min_w: f64) {
@@ -399,10 +508,11 @@ impl PerGroupListCanvas {
 
     fn recompute_layout(&self, notify_overlay: bool) {
         let imp = self.imp();
-        let vw = imp.viewport_w.get();
-        let vh = imp.viewport_h.get();
-        let footer_min_w = imp.footer_min_w.get();
-        let footer_h = imp.footer_h.get();
+        let z = imp.zoom.get();
+        let vw = imp.viewport_w.get() / z;
+        let vh = imp.viewport_h.get() / z;
+        let footer_min_w = imp.footer_min_w.get() / z;
+        let footer_h = imp.footer_h.get() / z;
         let layout = PerListLayout::compute(
             &imp.model.borrow(),
             &imp.width_hints.borrow(),
@@ -412,7 +522,7 @@ impl PerGroupListCanvas {
             footer_min_w,
             footer_h,
         );
-        let new_vessel_w = layout.vessel_card.width;
+        let new_vessel_w = layout.vessel_card.width * z;
         let clamped_groups = layout.clamp_groups_scroll(imp.groups_scroll_y.get());
         let clamped_vessel = layout.clamp_vessel_scroll(imp.vessel_scroll_y.get());
         imp.groups_scroll_y.set(clamped_groups);
@@ -491,17 +601,20 @@ impl PerGroupListCanvas {
 
     fn handle_motion(&self, x: f64, y: f64) {
         let imp = self.imp();
-        imp.last_pointer_x.set(x);
+        imp.last_pointer.set(Some((x, y)));
         if !matches!(*imp.drag_mode.borrow(), DragMode::None) {
             return;
         }
 
+        let z = imp.zoom.get();
+        let lx = x / z;
+        let ly = y / z;
         let groups_sy = imp.groups_scroll_y.get();
         let vessel_sy = imp.vessel_scroll_y.get();
         let frozen = imp.frozen.get();
 
         // 1. Scrollbar hover
-        let sb = imp.layout.borrow().hit_test_scrollbar(x, y, frozen);
+        let sb = imp.layout.borrow().hit_test_scrollbar(lx, ly, frozen);
         if sb.is_some() {
             let changed = imp.hovered_scrollbar.replace(sb) != sb
                 || imp.hovered_resize.replace(None).is_some()
@@ -518,7 +631,7 @@ impl PerGroupListCanvas {
         let resize = imp
             .layout
             .borrow()
-            .hit_test_resize_handle(x, y, groups_sy, frozen);
+            .hit_test_resize_handle(lx, ly, groups_sy, frozen);
         if resize.is_some() {
             let changed = imp.hovered_resize.replace(resize) != resize
                 || imp.hovered.replace(HitTarget::None) != HitTarget::None
@@ -535,7 +648,7 @@ impl PerGroupListCanvas {
         let target =
             imp.layout
                 .borrow()
-                .hit_test(x, y, groups_sy, vessel_sy, frozen, &imp.model.borrow());
+                .hit_test(lx, ly, groups_sy, vessel_sy, frozen, &imp.model.borrow());
         let cursor = match target {
             HitTarget::GroupStudent { .. } | HitTarget::VesselStudent { .. } => Some("grab"),
             HitTarget::GroupCell { .. } | HitTarget::EmptyGroupBody { .. } => Some("pointer"),
@@ -550,6 +663,7 @@ impl PerGroupListCanvas {
 
     fn handle_leave(&self) {
         let imp = self.imp();
+        imp.last_pointer.set(None);
         if !matches!(*imp.drag_mode.borrow(), DragMode::None) {
             return;
         }
@@ -564,16 +678,15 @@ impl PerGroupListCanvas {
 
     fn handle_drag_begin(&self, start_x: f64, start_y: f64) {
         let imp = self.imp();
+        let z = imp.zoom.get();
+        let lx = start_x / z;
+        let ly = start_y / z;
         let groups_sy = imp.groups_scroll_y.get();
         let vessel_sy = imp.vessel_scroll_y.get();
         let frozen = imp.frozen.get();
 
         // 1. Scrollbar drag
-        if let Some(pane) = imp
-            .layout
-            .borrow()
-            .hit_test_scrollbar(start_x, start_y, frozen)
-        {
+        if let Some(pane) = imp.layout.borrow().hit_test_scrollbar(lx, ly, frozen) {
             let layout = imp.layout.borrow();
             let (track, thumb, start_scroll, max_scroll) = match pane {
                 ScrollbarPane::Groups => (
@@ -595,8 +708,8 @@ impl PerGroupListCanvas {
                 let travel = (track.height - (thumb.height + 4.0)).max(1.0);
                 let drag_scale = max_scroll / travel;
                 // If user clicked outside the thumb, jump the scroll to center the thumb there first.
-                let effective_start_scroll = if !thumb.contains(start_x, start_y) {
-                    let ratio = ((start_y - track.y - thumb.height / 2.0) / travel).clamp(0.0, 1.0);
+                let effective_start_scroll = if !thumb.contains(lx, ly) {
+                    let ratio = ((ly - track.y - thumb.height / 2.0) / travel).clamp(0.0, 1.0);
                     let jumped = ratio * max_scroll;
                     match pane {
                         ScrollbarPane::Groups => imp.groups_scroll_y.set(jumped),
@@ -622,7 +735,7 @@ impl PerGroupListCanvas {
         if let Some(handle) = imp
             .layout
             .borrow()
-            .hit_test_resize_handle(start_x, start_y, groups_sy, frozen)
+            .hit_test_resize_handle(lx, ly, groups_sy, frozen)
         {
             let start_val = {
                 let layout = imp.layout.borrow();
@@ -643,14 +756,10 @@ impl PerGroupListCanvas {
         }
 
         // 3. Potential student drag (commits to ActiveStudent once pointer moves past DRAG_THRESHOLD_PX)
-        let target = imp.layout.borrow().hit_test(
-            start_x,
-            start_y,
-            groups_sy,
-            vessel_sy,
-            frozen,
-            &imp.model.borrow(),
-        );
+        let target =
+            imp.layout
+                .borrow()
+                .hit_test(lx, ly, groups_sy, vessel_sy, frozen, &imp.model.borrow());
         let student_info = {
             let model = imp.model.borrow();
             match target {
@@ -678,14 +787,15 @@ impl PerGroupListCanvas {
                 student_id,
                 label,
                 source,
-                start_x,
-                start_y,
+                start_x: lx,
+                start_y: ly,
             };
         }
     }
 
     fn handle_drag_update(&self, offset_x: f64, offset_y: f64) {
         let imp = self.imp();
+        let z = imp.zoom.get();
         let mode_snapshot = imp.drag_mode.borrow().clone();
         match mode_snapshot {
             DragMode::None => {}
@@ -695,7 +805,7 @@ impl PerGroupListCanvas {
                 drag_scale,
             } => {
                 let layout = imp.layout.borrow();
-                let new_sy = start_scroll_y + offset_y * drag_scale;
+                let new_sy = start_scroll_y + (offset_y / z) * drag_scale;
                 let changed = match pane {
                     ScrollbarPane::Groups => {
                         let clamped = layout.clamp_groups_scroll(new_sy);
@@ -722,27 +832,29 @@ impl PerGroupListCanvas {
                 }
             }
             DragMode::Resize { handle, start_val } => {
+                let dx = offset_x / z;
                 let mut overrides = imp.width_overrides.get();
                 match handle {
                     ResizeHandle::GroupCol => {
                         overrides.group_col_w = Some(
-                            (start_val + offset_x)
+                            (start_val + dx)
                                 .clamp(USER_MIN_COL_W, USER_MAX_COL_W)
                                 .round(),
                         );
                     }
                     ResizeHandle::SurnameCol => {
                         overrides.surname_col_w = Some(
-                            (start_val + offset_x)
+                            (start_val + dx)
                                 .clamp(USER_MIN_COL_W, USER_MAX_COL_W)
                                 .round(),
                         );
                     }
                     ResizeHandle::PaneSplit => {
-                        let min_vessel = MIN_VESSEL_W.max(imp.footer_min_w.get());
-                        let max_vessel = (imp.viewport_w.get() - PANE_GAP - 200.0).max(min_vessel);
+                        let (log_vw, _) = self.logical_viewport();
+                        let min_vessel = MIN_VESSEL_W.max(imp.footer_min_w.get() / z);
+                        let max_vessel = (log_vw - PANE_GAP - 200.0).max(min_vessel);
                         overrides.vessel_w =
-                            Some((start_val - offset_x).clamp(min_vessel, max_vessel).round());
+                            Some((start_val - dx).clamp(min_vessel, max_vessel).round());
                     }
                 }
                 if imp.width_overrides.get() != overrides {
@@ -760,8 +872,8 @@ impl PerGroupListCanvas {
                 if offset_x.hypot(offset_y) < DRAG_THRESHOLD_PX {
                     return;
                 }
-                let cur_x = start_x + offset_x;
-                let cur_y = start_y + offset_y;
+                let cur_x = start_x + offset_x / z;
+                let cur_y = start_y + offset_y / z;
                 let target = imp.layout.borrow().hit_test_drop_target(
                     cur_x,
                     cur_y,
@@ -796,8 +908,9 @@ impl PerGroupListCanvas {
 
     fn update_active_student_drag(&self, start_x: f64, start_y: f64, offset_x: f64, offset_y: f64) {
         let imp = self.imp();
-        let cur_x = start_x + offset_x;
-        let cur_y = start_y + offset_y;
+        let z = imp.zoom.get();
+        let cur_x = start_x + offset_x / z;
+        let cur_y = start_y + offset_y / z;
         let target = imp.layout.borrow().hit_test_drop_target(
             cur_x,
             cur_y,
@@ -944,13 +1057,16 @@ impl PerGroupListCanvas {
 
     fn handle_click_pressed(&self, gesture: &gtk::GestureClick, n_press: i32, x: f64, y: f64) {
         let imp = self.imp();
+        let z = imp.zoom.get();
+        let lx = x / z;
+        let ly = y / z;
         let groups_sy = imp.groups_scroll_y.get();
         let frozen = imp.frozen.get();
 
         if imp
             .layout
             .borrow()
-            .hit_test_scrollbar(x, y, frozen)
+            .hit_test_scrollbar(lx, ly, frozen)
             .is_some()
         {
             imp.suppress_click.set(true);
@@ -960,7 +1076,7 @@ impl PerGroupListCanvas {
         if let Some(handle) = imp
             .layout
             .borrow()
-            .hit_test_resize_handle(x, y, groups_sy, frozen)
+            .hit_test_resize_handle(lx, ly, groups_sy, frozen)
         {
             imp.suppress_click.set(true);
             if n_press == 2 {
@@ -995,13 +1111,16 @@ impl PerGroupListCanvas {
             return;
         }
 
+        let z = imp.zoom.get();
+        let lx = x / z;
+        let ly = y / z;
         let groups_sy = imp.groups_scroll_y.get();
         let vessel_sy = imp.vessel_scroll_y.get();
         let frozen = imp.frozen.get();
         let target =
             imp.layout
                 .borrow()
-                .hit_test(x, y, groups_sy, vessel_sy, frozen, &imp.model.borrow());
+                .hit_test(lx, ly, groups_sy, vessel_sy, frozen, &imp.model.borrow());
 
         match target {
             HitTarget::GroupCell { group_idx } | HitTarget::EmptyGroupBody { group_idx } => {
@@ -1022,7 +1141,10 @@ impl PerGroupListCanvas {
                     return;
                 };
                 if let Some(cb) = imp.on_group_clicked.borrow().as_ref() {
-                    cb(group_index, rect_to_gdk(rect));
+                    cb(
+                        group_index,
+                        scale_rect_to_gdk(rect.x, rect.y, rect.width, rect.height, z),
+                    );
                 }
             }
             HitTarget::GroupStudent {
@@ -1048,7 +1170,10 @@ impl PerGroupListCanvas {
                     return;
                 };
                 if let Some(cb) = imp.on_student_clicked.borrow().as_ref() {
-                    cb(student_id, rect_to_gdk(rect));
+                    cb(
+                        student_id,
+                        scale_rect_to_gdk(rect.x, rect.y, rect.width, rect.height, z),
+                    );
                 }
             }
             HitTarget::VesselStudent { idx } => {
@@ -1064,7 +1189,10 @@ impl PerGroupListCanvas {
                     return;
                 };
                 if let Some(cb) = imp.on_student_clicked.borrow().as_ref() {
-                    cb(student_id, rect_to_gdk(rect));
+                    cb(
+                        student_id,
+                        scale_rect_to_gdk(rect.x, rect.y, rect.width, rect.height, z),
+                    );
                 }
             }
             HitTarget::VesselBody | HitTarget::Header | HitTarget::None => {}
@@ -1073,15 +1201,30 @@ impl PerGroupListCanvas {
 
     fn handle_scroll(&self, ctrl: &gtk::EventControllerScroll, dy: f64) -> glib::Propagation {
         let imp = self.imp();
+        if ctrl
+            .current_event_state()
+            .contains(gdk::ModifierType::CONTROL_MASK)
+        {
+            let new_zoom = zoom_from_wheel(imp.zoom.get(), ctrl, dy);
+            let (ax, ay) = imp
+                .last_pointer
+                .get()
+                .unwrap_or((imp.viewport_w.get() / 2.0, imp.viewport_h.get() / 2.0));
+            self.set_zoom_at(new_zoom, ax, ay, true);
+            return glib::Propagation::Stop;
+        }
+
+        let z = imp.zoom.get();
         let scale = match ctrl.unit() {
-            gdk::ScrollUnit::Surface => 1.0,
+            gdk::ScrollUnit::Surface => 1.0 / z,
             _ => WHEEL_SCROLL_STEP_PX,
         };
         let delta = dy * scale;
 
         // Route scroll to whichever pane the cursor is over.
         let layout = imp.layout.borrow();
-        let hovered_in_vessel = imp.last_pointer_x.get() >= layout.vessel_card.x;
+        let hovered_in_vessel =
+            imp.last_pointer.get().map_or(0.0, |(px, _)| px / z) >= layout.vessel_card.x;
         let changed = if hovered_in_vessel {
             let old_sy = imp.vessel_scroll_y.get();
             let new_sy = layout.clamp_vessel_scroll(old_sy + delta);
@@ -1117,6 +1260,9 @@ impl PerGroupListCanvas {
             return false;
         }
 
+        let z = imp.zoom.get();
+        let lx = x / z;
+        let ly = y / z;
         let groups_sy = imp.groups_scroll_y.get();
         let vessel_sy = imp.vessel_scroll_y.get();
         let frozen = imp.frozen.get();
@@ -1124,7 +1270,7 @@ impl PerGroupListCanvas {
         if imp
             .layout
             .borrow()
-            .hit_test_resize_handle(x, y, groups_sy, frozen)
+            .hit_test_resize_handle(lx, ly, groups_sy, frozen)
             .is_some()
         {
             tooltip.set_text(Some(
@@ -1137,7 +1283,7 @@ impl PerGroupListCanvas {
         let target = imp
             .layout
             .borrow()
-            .hit_test(x, y, groups_sy, vessel_sy, frozen, &model);
+            .hit_test(lx, ly, groups_sy, vessel_sy, frozen, &model);
 
         let text: Option<String> = match target {
             HitTarget::GroupCell { group_idx } | HitTarget::EmptyGroupBody { group_idx } => model
@@ -1188,12 +1334,13 @@ impl PerGroupListCanvas {
 
     fn draw_snapshot(&self, snapshot: &gtk::Snapshot) {
         let imp = self.imp();
-        let vw = imp.viewport_w.get();
-        let vh = imp.viewport_h.get();
-        if vw <= 0.0 || vh <= 0.0 {
+        let phys_vw = imp.viewport_w.get();
+        let phys_vh = imp.viewport_h.get();
+        if phys_vw <= 0.0 || phys_vh <= 0.0 {
             return;
         }
 
+        let z = imp.zoom.get();
         let model = imp.model.borrow();
         let layout = imp.layout.borrow();
         let fonts = Fonts::from_base(self.base_font());
@@ -1214,6 +1361,9 @@ impl PerGroupListCanvas {
             } => (Some(*student_id), Some(*source), *target),
             _ => (None, None, None),
         };
+
+        snapshot.save();
+        snapshot.scale(z as f32, z as f32);
 
         // 1. Left card: Groups table
         self.draw_groups_card(
@@ -1276,6 +1426,8 @@ impl PerGroupListCanvas {
                 *cur_y,
             );
         }
+
+        snapshot.restore();
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -2021,10 +2173,9 @@ impl PerGroupListCanvas {
         let text_w = self.measure_text_width(label, &fonts.bold);
         let pill_w = (text_w + 24.0).clamp(80.0, 240.0);
         let pill_h = 30.0;
-        let px = (cur_x - pill_w / 2.0)
-            .clamp(4.0, (self.imp().viewport_w.get() - pill_w - 4.0).max(4.0));
-        let py = (cur_y - pill_h / 2.0)
-            .clamp(4.0, (self.imp().viewport_h.get() - pill_h - 4.0).max(4.0));
+        let (vw, vh) = self.logical_viewport();
+        let px = (cur_x - pill_w / 2.0).clamp(4.0, (vw - pill_w - 4.0).max(4.0));
+        let py = (cur_y - pill_h / 2.0).clamp(4.0, (vh - pill_h - 4.0).max(4.0));
         let pill = Rect {
             x: px,
             y: py,
@@ -2175,13 +2326,15 @@ impl Fonts {
 }
 
 fn edge_scroll_delta(cur_y: f64, top: f64, bottom: f64) -> f64 {
-    if cur_y < top + AUTO_SCROLL_MARGIN_PX {
-        let factor =
-            ((top + AUTO_SCROLL_MARGIN_PX - cur_y) / AUTO_SCROLL_MARGIN_PX).clamp(0.0, 1.0);
+    let margin = AUTO_SCROLL_MARGIN_PX.min(((bottom - top) * 0.25).max(0.0));
+    if margin <= 0.0 {
+        return 0.0;
+    }
+    if cur_y < top + margin {
+        let factor = ((top + margin - cur_y) / margin).clamp(0.0, 1.0);
         -AUTO_SCROLL_MAX_SPEED_PX * factor
-    } else if cur_y > bottom - AUTO_SCROLL_MARGIN_PX {
-        let factor =
-            ((cur_y - (bottom - AUTO_SCROLL_MARGIN_PX)) / AUTO_SCROLL_MARGIN_PX).clamp(0.0, 1.0);
+    } else if cur_y > bottom - margin {
+        let factor = ((cur_y - (bottom - margin)) / margin).clamp(0.0, 1.0);
         AUTO_SCROLL_MAX_SPEED_PX * factor
     } else {
         0.0
@@ -2199,15 +2352,6 @@ fn to_graphene(rect: Rect) -> graphene::Rect {
 
 fn gsk_rounded_rect(rect: Rect, radius: f32) -> gtk::gsk::RoundedRect {
     gtk::gsk::RoundedRect::from_rect(to_graphene(rect), radius)
-}
-
-fn rect_to_gdk(rect: Rect) -> gdk::Rectangle {
-    gdk::Rectangle::new(
-        rect.x.round() as i32,
-        rect.y.round() as i32,
-        rect.width.round().max(1.0) as i32,
-        rect.height.round().max(1.0) as i32,
-    )
 }
 
 fn draw_cell_outline(

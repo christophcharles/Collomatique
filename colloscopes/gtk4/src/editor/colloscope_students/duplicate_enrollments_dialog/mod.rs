@@ -16,10 +16,12 @@ use relm4::{ComponentParts, ComponentSender, SimpleComponent, adw, gtk};
 
 use collomatique_state_colloscopes::PeriodId;
 
+use crate::editor::canvas_zoom::{
+    DEFAULT_ZOOM, ZoomControls, attach_zoom_shortcuts, clamp_zoom, zoom_step_in, zoom_step_out,
+};
+
 use canvas::DuplicateEnrollmentsCanvas;
 pub(crate) use model::DuplicateEnrollmentsDialogData;
-
-const SCROLLBAR_SHOW_HYSTERESIS_PX: f64 = 16.0;
 
 pub struct Dialog {
     hidden: bool,
@@ -27,10 +29,21 @@ pub struct Dialog {
     data: Option<DuplicateEnrollmentsDialogData>,
     selected_targets: BTreeSet<PeriodId>,
     target_checks: FactoryVecDeque<TargetPeriodCheck>,
+    zoom: f64,
+    zoom_controls: ZoomControls,
     canvas: DuplicateEnrollmentsCanvas,
 }
 
 impl Dialog {
+    fn apply_zoom(&mut self, target: f64) {
+        let z = clamp_zoom(target);
+        if (self.zoom - z).abs() <= 1e-6 && (self.canvas.zoom() - z).abs() <= 1e-6 {
+            return;
+        }
+        self.zoom = z;
+        self.zoom_controls.set_zoom(z);
+        self.canvas.set_zoom(z);
+    }
     fn window_title(&self) -> &str {
         self.data
             .as_ref()
@@ -114,6 +127,10 @@ pub enum DialogInput {
     SetTargetActive(PeriodId, bool),
     SelectAll,
     DeselectAll,
+    ZoomIn,
+    ZoomOut,
+    ZoomReset,
+    SetZoom(f64),
     Cancel,
     Accept,
 }
@@ -161,6 +178,7 @@ impl SimpleComponent for Dialog {
             },
 
             adw::ToolbarView {
+                #[name(header_bar)]
                 add_top_bar = &adw::HeaderBar {
                     set_show_start_title_buttons: false,
                     set_show_end_title_buttons: false,
@@ -357,6 +375,22 @@ impl SimpleComponent for Dialog {
         sender: ComponentSender<Self>,
     ) -> ComponentParts<Self> {
         let canvas = DuplicateEnrollmentsCanvas::new();
+        {
+            let input_sender = sender.input_sender().clone();
+            canvas.set_on_zoom_changed(move |z| {
+                input_sender.emit(DialogInput::SetZoom(z));
+            });
+        }
+        let zoom_controls = {
+            let s_out = sender.input_sender().clone();
+            let s_reset = sender.input_sender().clone();
+            let s_in = sender.input_sender().clone();
+            ZoomControls::new(
+                move || s_out.emit(DialogInput::ZoomOut),
+                move || s_reset.emit(DialogInput::ZoomReset),
+                move || s_in.emit(DialogInput::ZoomIn),
+            )
+        };
         let target_checks = FactoryVecDeque::builder()
             .launch(gtk::Box::default())
             .forward(sender.input_sender(), |msg| match msg {
@@ -371,6 +405,8 @@ impl SimpleComponent for Dialog {
             data: None,
             selected_targets: BTreeSet::new(),
             target_checks,
+            zoom: DEFAULT_ZOOM,
+            zoom_controls,
             canvas,
         };
 
@@ -378,13 +414,40 @@ impl SimpleComponent for Dialog {
         let target_checks_box = model.target_checks.widget();
         let widgets = view_output!();
 
+        widgets.header_bar.pack_start(model.zoom_controls.widget());
+        {
+            let s_in = sender.input_sender().clone();
+            let s_out = sender.input_sender().clone();
+            let s_reset = sender.input_sender().clone();
+            attach_zoom_shortcuts(
+                &widgets.root_window,
+                move || s_in.emit(DialogInput::ZoomIn),
+                move || s_out.emit(DialogInput::ZoomOut),
+                move || s_reset.emit(DialogInput::ZoomReset),
+            );
+        }
+
         let hadj = model.canvas.hadjustment();
         let vadj = model.canvas.vadjustment();
         widgets.hscrollbar.set_adjustment(Some(&hadj));
         widgets.vscrollbar.set_adjustment(Some(&vadj));
 
-        bind_scrollbar_auto_visibility(&hadj, &widgets.hscrollbar);
-        bind_scrollbar_auto_visibility(&vadj, &widgets.vscrollbar);
+        {
+            let canvas_weak = model.canvas.downgrade();
+            crate::editor::canvas_zoom::bind_scrollbar_auto_visibility(
+                &hadj,
+                &widgets.hscrollbar,
+                move || canvas_weak.upgrade().map_or(DEFAULT_ZOOM, |c| c.zoom()),
+            );
+        }
+        {
+            let canvas_weak = model.canvas.downgrade();
+            crate::editor::canvas_zoom::bind_scrollbar_auto_visibility(
+                &vadj,
+                &widgets.vscrollbar,
+                move || canvas_weak.upgrade().map_or(DEFAULT_ZOOM, |c| c.zoom()),
+            );
+        }
 
         // Allow vertical wheel scrolling over the target period strip to scroll horizontally.
         let targets_scroll_ctrl =
@@ -416,9 +479,13 @@ impl SimpleComponent for Dialog {
             DialogInput::Open(data) => {
                 // Intentionally start with no targets selected.
                 self.selected_targets.clear();
+                self.zoom = DEFAULT_ZOOM;
+                self.zoom_controls.set_zoom(DEFAULT_ZOOM);
+                self.canvas.set_zoom(DEFAULT_ZOOM);
                 self.canvas
                     .set_data(Some(data.clone()), &self.selected_targets);
                 self.data = Some(data);
+                self.zoom_controls.set_visible(self.has_preview_grid());
                 self.sync_target_checks();
                 self.hidden = false;
                 self.move_front = true;
@@ -444,6 +511,28 @@ impl SimpleComponent for Dialog {
                 {
                     self.sync_target_checks();
                     self.canvas.set_selected_targets(&self.selected_targets);
+                }
+            }
+            DialogInput::ZoomIn => {
+                if self.has_preview_grid() {
+                    self.apply_zoom(zoom_step_in(self.zoom));
+                }
+            }
+            DialogInput::ZoomOut => {
+                if self.has_preview_grid() {
+                    self.apply_zoom(zoom_step_out(self.zoom));
+                }
+            }
+            DialogInput::ZoomReset => {
+                if self.has_preview_grid() {
+                    self.apply_zoom(DEFAULT_ZOOM);
+                }
+            }
+            DialogInput::SetZoom(_z) => {
+                let z = self.canvas.zoom();
+                if (self.zoom - z).abs() > 1e-6 {
+                    self.zoom = z;
+                    self.zoom_controls.set_zoom(z);
                 }
             }
             DialogInput::Cancel => {
@@ -550,22 +639,4 @@ impl FactoryComponent for TargetPeriodCheck {
             }
         }
     }
-}
-
-fn bind_scrollbar_auto_visibility(adj: &gtk::Adjustment, scrollbar: &gtk::Scrollbar) {
-    let update = {
-        let sb = scrollbar.clone();
-        move |a: &gtk::Adjustment| {
-            let overflow = a.upper() - a.page_size();
-            if sb.is_visible() {
-                if overflow <= 0.5 {
-                    sb.set_visible(false);
-                }
-            } else if overflow > SCROLLBAR_SHOW_HYSTERESIS_PX {
-                sb.set_visible(true);
-            }
-        }
-    };
-    update(adj);
-    adj.connect_changed(update);
 }

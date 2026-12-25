@@ -59,6 +59,7 @@ mod error_dialog;
 mod advanced_tools;
 mod balancing;
 mod build_model;
+pub(crate) mod canvas_zoom;
 mod check_script;
 mod colloscope;
 mod colloscope_group_lists;
@@ -119,6 +120,9 @@ struct PendingImportScript {
 pub enum EditorInput {
     SelectPanel(PanelNumbers),
     SetShowAdvancedPanels(bool),
+    ZoomInActivePanel,
+    ZoomOutActivePanel,
+    ZoomResetActivePanel,
     NewFile {
         file_name: FileName,
         data: collomatique_state_colloscopes::Data,
@@ -1664,6 +1668,17 @@ impl Component for EditorPanel {
             })),
         );
         shortcut_controller.add_shortcut(toggle_sidebar_shortcut);
+        {
+            let sender_in = sender.clone();
+            let sender_out = sender.clone();
+            let sender_reset = sender.clone();
+            canvas_zoom::add_zoom_shortcuts_to_controller(
+                &shortcut_controller,
+                move || sender_in.input(EditorInput::ZoomInActivePanel),
+                move || sender_out.input(EditorInput::ZoomOutActivePanel),
+                move || sender_reset.input(EditorInput::ZoomResetActivePanel),
+            );
+        }
         root.add_controller(shortcut_controller);
 
         let mut current_section: Option<SidebarSection> = None;
@@ -1771,6 +1786,60 @@ impl Component for EditorPanel {
             EditorInput::SetShowAdvancedPanels(show) => {
                 self.show_advanced_panels = show;
             }
+            EditorInput::ZoomInActivePanel => match self.active_panel {
+                PanelNumbers::Colloscope => {
+                    self.colloscope.emit(colloscope::ColloscopeInput::ZoomIn);
+                }
+                PanelNumbers::ColloscopeStudents => {
+                    self.colloscope_students
+                        .emit(colloscope_students::ColloscopeStudentsInput::ZoomIn);
+                }
+                PanelNumbers::ColloscopeGroupLists => {
+                    self.colloscope_group_lists
+                        .emit(colloscope_group_lists::ColloscopeGroupListsInput::ZoomIn);
+                }
+                PanelNumbers::IncompatExceptions => {
+                    self.incompat_exceptions
+                        .emit(incompat_exceptions::IncompatExceptionsInput::ZoomIn);
+                }
+                _ => {}
+            },
+            EditorInput::ZoomOutActivePanel => match self.active_panel {
+                PanelNumbers::Colloscope => {
+                    self.colloscope.emit(colloscope::ColloscopeInput::ZoomOut);
+                }
+                PanelNumbers::ColloscopeStudents => {
+                    self.colloscope_students
+                        .emit(colloscope_students::ColloscopeStudentsInput::ZoomOut);
+                }
+                PanelNumbers::ColloscopeGroupLists => {
+                    self.colloscope_group_lists
+                        .emit(colloscope_group_lists::ColloscopeGroupListsInput::ZoomOut);
+                }
+                PanelNumbers::IncompatExceptions => {
+                    self.incompat_exceptions
+                        .emit(incompat_exceptions::IncompatExceptionsInput::ZoomOut);
+                }
+                _ => {}
+            },
+            EditorInput::ZoomResetActivePanel => match self.active_panel {
+                PanelNumbers::Colloscope => {
+                    self.colloscope.emit(colloscope::ColloscopeInput::ZoomReset);
+                }
+                PanelNumbers::ColloscopeStudents => {
+                    self.colloscope_students
+                        .emit(colloscope_students::ColloscopeStudentsInput::ZoomReset);
+                }
+                PanelNumbers::ColloscopeGroupLists => {
+                    self.colloscope_group_lists
+                        .emit(colloscope_group_lists::ColloscopeGroupListsInput::ZoomReset);
+                }
+                PanelNumbers::IncompatExceptions => {
+                    self.incompat_exceptions
+                        .emit(incompat_exceptions::IncompatExceptionsInput::ZoomReset);
+                }
+                _ => {}
+            },
             EditorInput::NewFile { file_name, data } => {
                 self.file_name = file_name;
                 self.dirty = false;

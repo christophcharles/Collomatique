@@ -2,8 +2,8 @@ use std::cell::Cell;
 use std::collections::BTreeSet;
 
 use gtk::prelude::{
-    AdjustmentExt, BoxExt, ButtonExt, Cast, CastNone, EventControllerExt, GestureSingleExt,
-    GridExt, GtkWindowExt, ObjectExt, OrientableExt, WidgetExt,
+    BoxExt, ButtonExt, Cast, CastNone, EventControllerExt, GestureSingleExt, GridExt, GtkWindowExt,
+    ObjectExt, OrientableExt, WidgetExt,
 };
 use relm4::{Component, ComponentController, ComponentParts, ComponentSender, Controller};
 use relm4::{adw, gtk};
@@ -25,8 +25,6 @@ use super::student_popover::{
     self, build_student_period_presence_op, build_student_popover_sync_data,
 };
 use super::students_header_popover;
-
-const SCROLLBAR_SHOW_HYSTERESIS_PX: f64 = 16.0;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum PopoverKind {
@@ -55,6 +53,7 @@ impl InfoHitTarget {
 pub enum DisplayInput {
     Update(Parameters),
     SetFrozen(bool),
+    SetZoom(f64),
     TargetClicked(InfoHitTarget, gtk::gdk::Rectangle),
     CanvasScrolled,
     WindowPressedOutsidePopover,
@@ -83,6 +82,7 @@ pub enum DisplayOutput {
     OpenImportPanel,
     OpenGeneralPlanning,
     PresentParent,
+    ZoomChanged(f64),
 }
 
 pub struct Display {
@@ -242,6 +242,12 @@ impl Component for Display {
                 input_sender.emit(DisplayInput::CanvasScrolled);
             });
         }
+        {
+            let output_sender = sender.output_sender().clone();
+            canvas.set_on_zoom_changed(move |zoom| {
+                output_sender.emit(DisplayOutput::ZoomChanged(zoom));
+            });
+        }
 
         let student_popover =
             student_popover::Popover::builder()
@@ -354,8 +360,30 @@ impl Component for Display {
         widgets.hscrollbar.set_adjustment(Some(&hadj));
         widgets.vscrollbar.set_adjustment(Some(&vadj));
 
-        bind_scrollbar_auto_visibility(&hadj, &widgets.hscrollbar);
-        bind_scrollbar_auto_visibility(&vadj, &widgets.vscrollbar);
+        {
+            let canvas_weak = model.canvas.downgrade();
+            crate::editor::canvas_zoom::bind_scrollbar_auto_visibility(
+                &hadj,
+                &widgets.hscrollbar,
+                move || {
+                    canvas_weak
+                        .upgrade()
+                        .map_or(crate::editor::canvas_zoom::DEFAULT_ZOOM, |c| c.zoom())
+                },
+            );
+        }
+        {
+            let canvas_weak = model.canvas.downgrade();
+            crate::editor::canvas_zoom::bind_scrollbar_auto_visibility(
+                &vadj,
+                &widgets.vscrollbar,
+                move || {
+                    canvas_weak
+                        .upgrade()
+                        .map_or(crate::editor::canvas_zoom::DEFAULT_ZOOM, |c| c.zoom())
+                },
+            );
+        }
 
         let student_widget = model.student_popover.widget().clone();
         let header_widget = model.students_header_popover.widget().clone();
@@ -450,6 +478,11 @@ impl Component for Display {
                 self.dismissed_target_on_press = None;
                 self.close_open_popover();
                 self.canvas.set_frozen(frozen);
+            }
+            DisplayInput::SetZoom(zoom) => {
+                self.dismissed_target_on_press = None;
+                self.close_open_popover();
+                self.canvas.set_zoom(zoom);
             }
             DisplayInput::TargetClicked(target, pointing_to) => {
                 if self.dismissed_target_on_press.take() == Some(target) {
@@ -608,24 +641,6 @@ impl Component for Display {
             }
         }
     }
-}
-
-fn bind_scrollbar_auto_visibility(adj: &gtk::Adjustment, scrollbar: &gtk::Scrollbar) {
-    let update = {
-        let sb = scrollbar.clone();
-        move |a: &gtk::Adjustment| {
-            let overflow = a.upper() - a.page_size();
-            if sb.is_visible() {
-                if overflow <= 0.5 {
-                    sb.set_visible(false);
-                }
-            } else if overflow > SCROLLBAR_SHOW_HYSTERESIS_PX {
-                sb.set_visible(true);
-            }
-        }
-    };
-    update(adj);
-    adj.connect_changed(update);
 }
 
 impl Display {

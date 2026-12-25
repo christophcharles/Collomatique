@@ -9,6 +9,9 @@ use relm4::{adw, gtk};
 use collomatique_ops::{ColloscopeUpdateOp, DisplayConfigUpdateOp};
 
 use crate::editor::build_model::{config_dialog, loading_dialog};
+use crate::editor::canvas_zoom::{
+    DEFAULT_ZOOM, ZoomControls, clamp_zoom, zoom_step_in, zoom_step_out,
+};
 use crate::editor::entity_dialogs::DirectEditRequest;
 use crate::editor::run_solver;
 
@@ -74,6 +77,10 @@ pub enum ColloscopeInput {
         collomatique_state_colloscopes::display_config::DisplayConfig,
     ),
     ToggleFreezeHeaders(bool),
+    ZoomIn,
+    ZoomOut,
+    ZoomReset,
+    SetZoom(f64),
     ShowAppearanceDialog,
     AppearanceDialogAccepted(collomatique_ops::DisplayConfigContents),
     UpdateOp(collomatique_ops::UpdateOp),
@@ -310,6 +317,8 @@ pub struct Colloscope {
     colloscope: collomatique_state_colloscopes::colloscopes::Colloscope,
     display_config: collomatique_state_colloscopes::display_config::DisplayConfig,
     freeze_headers: bool,
+    zoom: f64,
+    zoom_controls: ZoomControls,
 
     appearance_dialog: Controller<appearance_dialog::Dialog>,
     colloscope_display: Controller<colloscope_display::Display>,
@@ -699,6 +708,8 @@ impl Component for Colloscope {
                         sender.input(ColloscopeInput::ToggleFreezeHeaders(btn.is_active()));
                     },
                 },
+                #[local_ref]
+                zoom_controls_box -> gtk::Box {},
                 #[name(options_menu_button)]
                 gtk::MenuButton {
                     set_icon_name: "view-more-symbolic",
@@ -1067,6 +1078,7 @@ impl Component for Colloscope {
                 colloscope_display::DisplayOutput::DirectEdit(req) => {
                     ColloscopeInput::DirectEdit(req)
                 }
+                colloscope_display::DisplayOutput::ZoomChanged(z) => ColloscopeInput::SetZoom(z),
                 colloscope_display::DisplayOutput::OpenImportPanel => {
                     ColloscopeInput::OpenImportPanel
                 }
@@ -1108,12 +1120,29 @@ impl Component for Colloscope {
                 loading_dialog::DialogOutput::PresentParent => ColloscopeInput::PresentParent,
             });
 
+        let zoom_controls = ZoomControls::new(
+            {
+                let input_sender = sender.input_sender().clone();
+                move || input_sender.emit(ColloscopeInput::ZoomOut)
+            },
+            {
+                let input_sender = sender.input_sender().clone();
+                move || input_sender.emit(ColloscopeInput::ZoomReset)
+            },
+            {
+                let input_sender = sender.input_sender().clone();
+                move || input_sender.emit(ColloscopeInput::ZoomIn)
+            },
+        );
+
         let model = Colloscope {
             params: collomatique_state_colloscopes::colloscope_params::Parameters::default(),
             colloscope: collomatique_state_colloscopes::colloscopes::Colloscope::default(),
             display_config: collomatique_state_colloscopes::display_config::DisplayConfig::default(
             ),
             freeze_headers: true,
+            zoom: DEFAULT_ZOOM,
+            zoom_controls,
             appearance_dialog,
             colloscope_display,
             blame_dialog,
@@ -1132,6 +1161,7 @@ impl Component for Colloscope {
             next_solve_id: 1,
         };
 
+        let zoom_controls_box = model.zoom_controls.widget();
         let colloscope_display_box = model.colloscope_display.widget();
         let widgets = view_output!();
 
@@ -1341,6 +1371,47 @@ impl Component for Colloscope {
                     .sender()
                     .send(colloscope_display::DisplayInput::SetFrozen(frozen))
                     .unwrap();
+            }
+            ColloscopeInput::ZoomIn => {
+                let z = zoom_step_in(self.zoom);
+                if (z - self.zoom).abs() < 1e-6 {
+                    return;
+                }
+                self.zoom = z;
+                self.zoom_controls.set_zoom(z);
+                self.colloscope_display
+                    .sender()
+                    .send(colloscope_display::DisplayInput::SetZoom(z))
+                    .unwrap();
+            }
+            ColloscopeInput::ZoomOut => {
+                let z = zoom_step_out(self.zoom);
+                if (z - self.zoom).abs() < 1e-6 {
+                    return;
+                }
+                self.zoom = z;
+                self.zoom_controls.set_zoom(z);
+                self.colloscope_display
+                    .sender()
+                    .send(colloscope_display::DisplayInput::SetZoom(z))
+                    .unwrap();
+            }
+            ColloscopeInput::ZoomReset => {
+                let z = DEFAULT_ZOOM;
+                if (z - self.zoom).abs() < 1e-6 {
+                    return;
+                }
+                self.zoom = z;
+                self.zoom_controls.set_zoom(z);
+                self.colloscope_display
+                    .sender()
+                    .send(colloscope_display::DisplayInput::SetZoom(z))
+                    .unwrap();
+            }
+            ColloscopeInput::SetZoom(zoom) => {
+                let z = clamp_zoom(zoom);
+                self.zoom = z;
+                self.zoom_controls.set_zoom(z);
             }
             ColloscopeInput::EraseColloscopeClicked => {
                 sender

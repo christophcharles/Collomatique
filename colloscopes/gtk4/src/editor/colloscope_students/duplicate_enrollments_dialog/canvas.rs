@@ -9,12 +9,15 @@ use gtk::gdk;
 use gtk::glib;
 use gtk::graphene;
 use gtk::pango;
-use gtk::prelude::{AdjustmentExt, EventControllerExt, ObjectExt, SnapshotExt, WidgetExt};
+use gtk::prelude::{
+    AdjustmentExt, EventControllerExt, GestureExt, ObjectExt, SnapshotExt, WidgetExt,
+};
 use gtk::subclass::prelude::*;
 use relm4::{adw, gtk};
 
 use collomatique_state_colloscopes::PeriodId;
 
+use crate::editor::canvas_zoom::{DEFAULT_ZOOM, clamp_zoom, scroll_after_zoom_1d, zoom_from_wheel};
 use crate::editor::colloscope::Rgb;
 
 use super::model::{DuplicateEnrollmentsDialogData, SourceCellState};
@@ -46,6 +49,8 @@ const ABSENT_PILL_GAP: f64 = 6.0;
 const ABSENT_PILL_HEIGHT: f64 = 18.0;
 const ABSENT_PILL_RADIUS: f64 = 5.0;
 const ABSENT_PILL_MIN_FIRSTNAME_W: f64 = 24.0;
+
+type ZoomChangedCallback = Box<dyn Fn(f64)>;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 enum HitTarget {
@@ -405,10 +410,14 @@ mod imp {
         pub(super) scroll_y: Cell<f64>,
         pub(super) viewport_w: Cell<f64>,
         pub(super) viewport_h: Cell<f64>,
+        pub(super) zoom: Cell<f64>,
+        pub(super) pinch_start_zoom: Cell<f64>,
+        pub(super) last_pointer: Cell<Option<(f64, f64)>>,
         pub(super) hovered: Cell<HitTarget>,
         pub(super) hadj: gtk::Adjustment,
         pub(super) vadj: gtk::Adjustment,
         pub(super) syncing_adj: Cell<bool>,
+        pub(super) on_zoom_changed: RefCell<Option<ZoomChangedCallback>>,
         pub(super) style_handlers: RefCell<Vec<glib::SignalHandlerId>>,
     }
 
@@ -422,10 +431,14 @@ mod imp {
                 scroll_y: Cell::new(0.0),
                 viewport_w: Cell::new(0.0),
                 viewport_h: Cell::new(0.0),
+                zoom: Cell::new(DEFAULT_ZOOM),
+                pinch_start_zoom: Cell::new(DEFAULT_ZOOM),
+                last_pointer: Cell::new(None),
                 hovered: Cell::new(HitTarget::None),
                 hadj: gtk::Adjustment::new(0.0, 0.0, 0.0, 48.0, 200.0, 0.0),
                 vadj: gtk::Adjustment::new(0.0, 0.0, 0.0, ROW_HEIGHT, 160.0, 0.0),
                 syncing_adj: Cell::new(false),
+                on_zoom_changed: RefCell::new(None),
                 style_handlers: RefCell::new(Vec::new()),
             }
         }
@@ -536,6 +549,32 @@ mod imp {
             }
             obj.add_controller(scroll);
 
+            let pinch = gtk::GestureZoom::new();
+            {
+                let obj_weak = obj.downgrade();
+                pinch.connect_begin(move |_, _| {
+                    if let Some(obj) = obj_weak.upgrade() {
+                        let imp = obj.imp();
+                        imp.pinch_start_zoom.set(imp.zoom.get());
+                    }
+                });
+            }
+            {
+                let obj_weak = obj.downgrade();
+                pinch.connect_scale_changed(move |gesture, scale| {
+                    let Some(obj) = obj_weak.upgrade() else {
+                        return;
+                    };
+                    let imp = obj.imp();
+                    let target = imp.pinch_start_zoom.get() * scale;
+                    let (ax, ay) = gesture
+                        .bounding_box_center()
+                        .unwrap_or((imp.viewport_w.get() / 2.0, imp.viewport_h.get() / 2.0));
+                    obj.set_zoom_at(target, ax, ay, true);
+                });
+            }
+            obj.add_controller(pinch);
+
             obj.connect_query_tooltip(|widget, x, y, _keyboard_mode, tooltip| {
                 widget.handle_query_tooltip(x as f64, y as f64, tooltip)
             });
@@ -561,9 +600,10 @@ mod imp {
             self.viewport_w.set(vw);
             self.viewport_h.set(vh);
 
+            let (lvw, lvh) = self.obj().logical_viewport();
             let (clamped_x, clamped_y) = {
                 let layout = self.layout.borrow();
-                layout.clamp_scroll(self.scroll_x.get(), self.scroll_y.get(), vw, vh)
+                layout.clamp_scroll(self.scroll_x.get(), self.scroll_y.get(), lvw, lvh)
             };
             self.scroll_x.set(clamped_x);
             self.scroll_y.set(clamped_y);
@@ -607,6 +647,85 @@ impl DuplicateEnrollmentsCanvas {
         self.imp().vadj.clone()
     }
 
+    pub fn set_on_zoom_changed<F>(&self, f: F)
+    where
+        F: Fn(f64) + 'static,
+    {
+        *self.imp().on_zoom_changed.borrow_mut() = Some(Box::new(f));
+    }
+
+    fn logical_viewport(&self) -> (f64, f64) {
+        let imp = self.imp();
+        let z = imp.zoom.get();
+        (imp.viewport_w.get() / z, imp.viewport_h.get() / z)
+    }
+
+    pub fn zoom(&self) -> f64 {
+        self.imp().zoom.get()
+    }
+
+    pub fn set_zoom(&self, zoom: f64) {
+        let imp = self.imp();
+        self.set_zoom_at(
+            zoom,
+            imp.viewport_w.get() / 2.0,
+            imp.viewport_h.get() / 2.0,
+            false,
+        );
+    }
+
+    fn set_zoom_at(&self, new_zoom: f64, anchor_x: f64, anchor_y: f64, notify_cb: bool) {
+        let imp = self.imp();
+        let old_zoom = imp.zoom.get();
+        let new_zoom = clamp_zoom(new_zoom);
+        if (new_zoom - old_zoom).abs() < 1e-6 {
+            return;
+        }
+
+        let phys_vw = imp.viewport_w.get();
+        let phys_vh = imp.viewport_h.get();
+        let old_lvw = phys_vw / old_zoom;
+        let old_lvh = phys_vh / old_zoom;
+        let new_lvw = phys_vw / new_zoom;
+        let new_lvh = phys_vh / new_zoom;
+
+        let (clamped_x, clamped_y) = {
+            let layout = imp.layout.borrow();
+            let frozen_left = if layout.effective_freeze_left(old_lvw) {
+                layout.frozen_left_w
+            } else {
+                0.0
+            };
+            let frozen_top = if layout.effective_freeze_top(old_lvh) {
+                layout.frozen_top_h
+            } else {
+                0.0
+            };
+            let next_sx = scroll_after_zoom_1d(
+                imp.scroll_x.get(),
+                old_zoom,
+                new_zoom,
+                anchor_x,
+                frozen_left,
+            );
+            let next_sy =
+                scroll_after_zoom_1d(imp.scroll_y.get(), old_zoom, new_zoom, anchor_y, frozen_top);
+            layout.clamp_scroll(next_sx, next_sy, new_lvw, new_lvh)
+        };
+
+        imp.zoom.set(new_zoom);
+        imp.scroll_x.set(clamped_x);
+        imp.scroll_y.set(clamped_y);
+
+        self.sync_adjustments();
+        self.queue_draw();
+        self.trigger_tooltip_query();
+
+        if notify_cb && let Some(cb) = imp.on_zoom_changed.borrow().as_ref() {
+            cb(new_zoom);
+        }
+    }
+
     pub(crate) fn set_data(
         &self,
         data: Option<DuplicateEnrollmentsDialogData>,
@@ -643,8 +762,7 @@ impl DuplicateEnrollmentsCanvas {
     fn sync_adjustments(&self) {
         let imp = self.imp();
         let layout = imp.layout.borrow();
-        let vw = imp.viewport_w.get();
-        let vh = imp.viewport_h.get();
+        let (vw, vh) = self.logical_viewport();
         let sx = imp.scroll_x.get();
         let sy = imp.scroll_y.get();
 
@@ -780,13 +898,16 @@ impl DuplicateEnrollmentsCanvas {
 
     fn handle_motion(&self, x: f64, y: f64) {
         let imp = self.imp();
+        imp.last_pointer.set(Some((x, y)));
+        let z = imp.zoom.get();
+        let (vw, vh) = self.logical_viewport();
         let target = imp.layout.borrow().hit_test(
-            x,
-            y,
+            x / z,
+            y / z,
             imp.scroll_x.get(),
             imp.scroll_y.get(),
-            imp.viewport_w.get(),
-            imp.viewport_h.get(),
+            vw,
+            vh,
         );
         if imp.hovered.get() != target {
             imp.hovered.set(target);
@@ -796,6 +917,7 @@ impl DuplicateEnrollmentsCanvas {
 
     fn handle_leave(&self) {
         let imp = self.imp();
+        imp.last_pointer.set(None);
         if imp.hovered.replace(HitTarget::None) != HitTarget::None {
             self.queue_draw();
         }
@@ -808,19 +930,28 @@ impl DuplicateEnrollmentsCanvas {
         dy: f64,
     ) -> glib::Propagation {
         let imp = self.imp();
-        let vw = imp.viewport_w.get();
-        let vh = imp.viewport_h.get();
+        let state = ctrl.current_event_state();
+        if state.contains(gdk::ModifierType::CONTROL_MASK) {
+            let next_zoom = zoom_from_wheel(imp.zoom.get(), ctrl, dy);
+            let (ax, ay) = imp
+                .last_pointer
+                .get()
+                .unwrap_or((imp.viewport_w.get() / 2.0, imp.viewport_h.get() / 2.0));
+            self.set_zoom_at(next_zoom, ax, ay, true);
+            return glib::Propagation::Stop;
+        }
+
+        let z = imp.zoom.get();
+        let (vw, vh) = self.logical_viewport();
         let old_x = imp.scroll_x.get();
         let old_y = imp.scroll_y.get();
 
         let scale = match ctrl.unit() {
-            gdk::ScrollUnit::Surface => 1.0,
+            gdk::ScrollUnit::Surface => 1.0 / z,
             _ => WHEEL_SCROLL_STEP_PX,
         };
 
-        let shift_held = ctrl
-            .current_event_state()
-            .contains(gdk::ModifierType::SHIFT_MASK);
+        let shift_held = state.contains(gdk::ModifierType::SHIFT_MASK);
 
         let (eff_dx, eff_dy) = {
             let layout = imp.layout.borrow();
@@ -855,13 +986,15 @@ impl DuplicateEnrollmentsCanvas {
         let Some(data) = data_ref.as_ref() else {
             return false;
         };
+        let z = imp.zoom.get();
+        let (vw, vh) = self.logical_viewport();
         let target = imp.layout.borrow().hit_test(
-            x,
-            y,
+            x / z,
+            y / z,
             imp.scroll_x.get(),
             imp.scroll_y.get(),
-            imp.viewport_w.get(),
-            imp.viewport_h.get(),
+            vw,
+            vh,
         );
         let selected = imp.selected_targets.borrow();
 
@@ -884,9 +1017,9 @@ impl DuplicateEnrollmentsCanvas {
 
     fn draw_snapshot(&self, snapshot: &gtk::Snapshot) {
         let imp = self.imp();
-        let vw = imp.viewport_w.get();
-        let vh = imp.viewport_h.get();
-        if vw <= 0.0 || vh <= 0.0 {
+        let phys_vw = imp.viewport_w.get();
+        let phys_vh = imp.viewport_h.get();
+        if phys_vw <= 0.0 || phys_vh <= 0.0 {
             return;
         }
 
@@ -902,6 +1035,8 @@ impl DuplicateEnrollmentsCanvas {
         let selected = imp.selected_targets.borrow();
         let pal = CanvasPalette::from_style_manager();
         let fonts = Fonts::from_base(self.base_font());
+        let z = imp.zoom.get();
+        let (vw, vh) = self.logical_viewport();
 
         let scroll_x = imp.scroll_x.get();
         let scroll_y = imp.scroll_y.get();
@@ -915,11 +1050,14 @@ impl DuplicateEnrollmentsCanvas {
         let eff_top = if freeze_top { layout.frozen_top_h } else { 0.0 };
         let hovered = imp.hovered.get();
 
-        // Base background
+        // Base background (in physical pixels)
         snapshot.append_color(
             &pal.background.to_rgba(1.0),
-            &graphene::Rect::new(0.0, 0.0, vw as f32, vh as f32),
+            &graphene::Rect::new(0.0, 0.0, phys_vw as f32, phys_vh as f32),
         );
+
+        snapshot.save();
+        snapshot.scale(z as f32, z as f32);
 
         let vis_cols = layout.visible_col_range(scroll_x, vw, freeze_left);
         let vis_rows = layout.visible_row_range(scroll_y, vh, freeze_top);
@@ -1018,6 +1156,8 @@ impl DuplicateEnrollmentsCanvas {
                 FREEZE_SHADOW_SIZE,
             );
         }
+
+        snapshot.restore();
     }
 
     #[allow(clippy::too_many_arguments)]

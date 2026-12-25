@@ -17,16 +17,20 @@ use super::info_layout::{
 use super::info_model::StudentsInfoModel;
 use super::students_canvas::{
     FREEZE_SHADOW_SIZE, Fonts, StudentsPalette, WHEEL_SCROLL_STEP_PX, draw_cell_outline,
-    draw_checkmark, draw_horizontal_shadow, draw_vertical_shadow, rect_to_gdk,
+    draw_checkmark, draw_horizontal_shadow, draw_vertical_shadow,
 };
 use super::students_layout::{
     CELL_H_PADDING, HEADER_NAME_HEIGHT, HEADER_STATUS_HEIGHT, HEADER_TOP_STRIPE_H, ROW_HEIGHT,
     USER_MAX_COL_W, USER_MIN_COL_W,
 };
+use crate::editor::canvas_zoom::{
+    DEFAULT_ZOOM, clamp_zoom, scale_rect_to_gdk, scroll_after_zoom_1d, zoom_from_wheel,
+};
 use crate::editor::colloscope::Rgb;
 
 type TargetClickCallback = Box<dyn Fn(InfoHitTarget, gdk::Rectangle)>;
 type ScrolledCallback = Box<dyn Fn()>;
+type ZoomChangedCallback = Box<dyn Fn(f64)>;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum ActiveCol {
@@ -48,6 +52,9 @@ mod imp {
         pub(super) scroll_y: Cell<f64>,
         pub(super) viewport_w: Cell<f64>,
         pub(super) viewport_h: Cell<f64>,
+        pub(super) zoom: Cell<f64>,
+        pub(super) pinch_start_zoom: Cell<f64>,
+        pub(super) last_pointer: Cell<Option<(f64, f64)>>,
         pub(super) hovered: Cell<InfoHitTarget>,
         pub(super) hovered_resize: Cell<Option<InfoResizeHandle>>,
         pub(super) active_resize: Cell<Option<(InfoResizeHandle, f64)>>,
@@ -58,6 +65,7 @@ mod imp {
         pub(super) syncing_adj: Cell<bool>,
         pub(super) on_target_clicked: RefCell<Option<TargetClickCallback>>,
         pub(super) on_scrolled: RefCell<Option<ScrolledCallback>>,
+        pub(super) on_zoom_changed: RefCell<Option<ZoomChangedCallback>>,
         pub(super) style_handlers: RefCell<Vec<glib::SignalHandlerId>>,
     }
 
@@ -73,6 +81,9 @@ mod imp {
                 scroll_y: Cell::new(0.0),
                 viewport_w: Cell::new(0.0),
                 viewport_h: Cell::new(0.0),
+                zoom: Cell::new(DEFAULT_ZOOM),
+                pinch_start_zoom: Cell::new(DEFAULT_ZOOM),
+                last_pointer: Cell::new(None),
                 hovered: Cell::new(InfoHitTarget::None),
                 hovered_resize: Cell::new(None),
                 active_resize: Cell::new(None),
@@ -83,6 +94,7 @@ mod imp {
                 syncing_adj: Cell::new(false),
                 on_target_clicked: RefCell::new(None),
                 on_scrolled: RefCell::new(None),
+                on_zoom_changed: RefCell::new(None),
                 style_handlers: RefCell::new(Vec::new()),
             }
         }
@@ -241,7 +253,7 @@ mod imp {
             }
             obj.add_controller(click);
 
-            // Scroll controller: 2D touchpad + wheel (+ Shift-wheel horizontal)
+            // Scroll controller: 2D touchpad + wheel (+ Shift-wheel horizontal, Ctrl-wheel zoom)
             let scroll =
                 gtk::EventControllerScroll::new(gtk::EventControllerScrollFlags::BOTH_AXES);
             {
@@ -254,6 +266,32 @@ mod imp {
                 });
             }
             obj.add_controller(scroll);
+
+            // Zoom gesture: touchpad / touchscreen pinch-to-zoom
+            let zoom_gesture = gtk::GestureZoom::new();
+            {
+                let obj_weak = obj.downgrade();
+                zoom_gesture.connect_begin(move |_, _| {
+                    if let Some(obj) = obj_weak.upgrade() {
+                        let imp = obj.imp();
+                        imp.pinch_start_zoom.set(imp.zoom.get());
+                    }
+                });
+            }
+            {
+                let obj_weak = obj.downgrade();
+                zoom_gesture.connect_scale_changed(move |gesture, scale| {
+                    if let Some(obj) = obj_weak.upgrade() {
+                        let imp = obj.imp();
+                        let next_zoom = imp.pinch_start_zoom.get() * scale;
+                        let (ax, ay) = gesture
+                            .bounding_box_center()
+                            .unwrap_or((imp.viewport_w.get() * 0.5, imp.viewport_h.get() * 0.5));
+                        obj.set_zoom_at(next_zoom, ax, ay, true);
+                    }
+                });
+            }
+            obj.add_controller(zoom_gesture);
 
             // Dynamic tooltips
             obj.connect_query_tooltip(|widget, x, y, _keyboard_mode, tooltip| {
@@ -291,9 +329,10 @@ mod imp {
             self.viewport_w.set(vw);
             self.viewport_h.set(vh);
 
+            let (lvw, lvh) = self.obj().logical_viewport();
             let (clamped_x, clamped_y) = {
                 let layout = self.layout.borrow();
-                layout.clamp_scroll(self.scroll_x.get(), self.scroll_y.get(), vw, vh)
+                layout.clamp_scroll(self.scroll_x.get(), self.scroll_y.get(), lvw, lvh)
             };
             self.scroll_x.set(clamped_x);
             self.scroll_y.set(clamped_y);
@@ -349,6 +388,82 @@ impl StudentsInfoCanvas {
         *self.imp().on_scrolled.borrow_mut() = Some(Box::new(f));
     }
 
+    pub fn set_on_zoom_changed<F>(&self, f: F)
+    where
+        F: Fn(f64) + 'static,
+    {
+        *self.imp().on_zoom_changed.borrow_mut() = Some(Box::new(f));
+    }
+
+    pub fn zoom(&self) -> f64 {
+        self.imp().zoom.get()
+    }
+
+    pub fn set_zoom(&self, zoom: f64) {
+        let imp = self.imp();
+        let anchor_x = imp.viewport_w.get() * 0.5;
+        let anchor_y = imp.viewport_h.get() * 0.5;
+        self.set_zoom_at(zoom, anchor_x, anchor_y, false);
+    }
+
+    fn logical_viewport(&self) -> (f64, f64) {
+        let imp = self.imp();
+        let z = imp.zoom.get();
+        (imp.viewport_w.get() / z, imp.viewport_h.get() / z)
+    }
+
+    fn set_zoom_at(&self, new_zoom: f64, anchor_x: f64, anchor_y: f64, notify_cb: bool) {
+        let imp = self.imp();
+        let old_zoom = imp.zoom.get();
+        let new_zoom = clamp_zoom(new_zoom);
+        if (new_zoom - old_zoom).abs() < 1e-6 {
+            return;
+        }
+
+        let phys_vw = imp.viewport_w.get();
+        let phys_vh = imp.viewport_h.get();
+        let old_lvw = phys_vw / old_zoom;
+        let old_lvh = phys_vh / old_zoom;
+        let new_lvw = phys_vw / new_zoom;
+        let new_lvh = phys_vh / new_zoom;
+
+        let frozen = imp.frozen.get();
+        let (clamped_x, clamped_y) = {
+            let layout = imp.layout.borrow();
+            let frozen_left = if layout.effective_freeze_left(old_lvw, frozen) {
+                layout.frozen_left_w
+            } else {
+                0.0
+            };
+            let frozen_top = if layout.effective_freeze_top(old_lvh, frozen) {
+                layout.frozen_top_h
+            } else {
+                0.0
+            };
+            let next_x = scroll_after_zoom_1d(
+                imp.scroll_x.get(),
+                old_zoom,
+                new_zoom,
+                anchor_x,
+                frozen_left,
+            );
+            let next_y =
+                scroll_after_zoom_1d(imp.scroll_y.get(), old_zoom, new_zoom, anchor_y, frozen_top);
+            layout.clamp_scroll(next_x, next_y, new_lvw, new_lvh)
+        };
+
+        imp.zoom.set(new_zoom);
+        imp.scroll_x.set(clamped_x);
+        imp.scroll_y.set(clamped_y);
+        self.sync_adjustments();
+        self.notify_scrolled();
+        self.queue_draw();
+
+        if notify_cb && let Some(cb) = imp.on_zoom_changed.borrow().as_ref() {
+            cb(new_zoom);
+        }
+    }
+
     fn recompute_layout(&self) {
         let imp = self.imp();
         let layout = InfoLayout::compute(
@@ -358,8 +473,7 @@ impl StudentsInfoCanvas {
         );
         *imp.layout.borrow_mut() = layout;
 
-        let vw = imp.viewport_w.get();
-        let vh = imp.viewport_h.get();
+        let (vw, vh) = self.logical_viewport();
         let (sx, sy) =
             imp.layout
                 .borrow()
@@ -417,8 +531,7 @@ impl StudentsInfoCanvas {
     fn sync_adjustments(&self) {
         let imp = self.imp();
         let layout = imp.layout.borrow();
-        let vw = imp.viewport_w.get();
-        let vh = imp.viewport_h.get();
+        let (vw, vh) = self.logical_viewport();
         let sx = imp.scroll_x.get();
         let sy = imp.scroll_y.get();
 
@@ -522,20 +635,23 @@ impl StudentsInfoCanvas {
 
     fn handle_motion(&self, x: f64, y: f64) {
         let imp = self.imp();
+        imp.last_pointer.set(Some((x, y)));
         if imp.active_resize.get().is_some() {
             return;
         }
 
+        let z = imp.zoom.get();
+        let lx = x / z;
+        let ly = y / z;
         let sx = imp.scroll_x.get();
         let sy = imp.scroll_y.get();
-        let vw = imp.viewport_w.get();
-        let vh = imp.viewport_h.get();
+        let (vw, vh) = self.logical_viewport();
         let frozen = imp.frozen.get();
 
         let resize = imp
             .layout
             .borrow()
-            .hit_test_resize_handle(x, y, sx, sy, vw, vh, frozen);
+            .hit_test_resize_handle(lx, ly, sx, sy, vw, vh, frozen);
         if resize.is_some() {
             let changed =
                 imp.hovered_resize.get() != resize || imp.hovered.get() != InfoHitTarget::None;
@@ -549,7 +665,7 @@ impl StudentsInfoCanvas {
         }
 
         let had_resize = imp.hovered_resize.replace(None).is_some();
-        let target = imp.layout.borrow().hit_test(x, y, sx, sy, vw, vh, frozen);
+        let target = imp.layout.borrow().hit_test(lx, ly, sx, sy, vw, vh, frozen);
         let is_clickable = !matches!(target, InfoHitTarget::None);
         self.set_cursor_from_name(is_clickable.then_some("pointer"));
 
@@ -561,6 +677,7 @@ impl StudentsInfoCanvas {
 
     fn handle_leave(&self) {
         let imp = self.imp();
+        imp.last_pointer.set(None);
         if imp.active_resize.get().is_some() {
             return;
         }
@@ -574,13 +691,15 @@ impl StudentsInfoCanvas {
 
     fn handle_resize_drag_begin(&self, start_x: f64, start_y: f64) {
         let imp = self.imp();
+        let z = imp.zoom.get();
+        let (vw, vh) = self.logical_viewport();
         let handle = imp.layout.borrow().hit_test_resize_handle(
-            start_x,
-            start_y,
+            start_x / z,
+            start_y / z,
             imp.scroll_x.get(),
             imp.scroll_y.get(),
-            imp.viewport_w.get(),
-            imp.viewport_h.get(),
+            vw,
+            vh,
             imp.frozen.get(),
         );
         let Some(handle) = handle else {
@@ -616,7 +735,8 @@ impl StudentsInfoCanvas {
             return;
         };
 
-        let new_w = (start_w + offset_x)
+        let z = imp.zoom.get();
+        let new_w = (start_w + offset_x / z)
             .clamp(USER_MIN_COL_W, USER_MAX_COL_W)
             .round();
 
@@ -676,13 +796,15 @@ impl StudentsInfoCanvas {
 
     fn handle_click_pressed(&self, gesture: &gtk::GestureClick, n_press: i32, x: f64, y: f64) {
         let imp = self.imp();
+        let z = imp.zoom.get();
+        let (vw, vh) = self.logical_viewport();
         let handle = imp.layout.borrow().hit_test_resize_handle(
-            x,
-            y,
+            x / z,
+            y / z,
             imp.scroll_x.get(),
             imp.scroll_y.get(),
-            imp.viewport_w.get(),
-            imp.viewport_h.get(),
+            vw,
+            vh,
             imp.frozen.get(),
         );
         if let Some(handle) = handle {
@@ -726,13 +848,15 @@ impl StudentsInfoCanvas {
 
     fn handle_click(&self, x: f64, y: f64) {
         let imp = self.imp();
-        let vw = imp.viewport_w.get();
-        let vh = imp.viewport_h.get();
+        let z = imp.zoom.get();
+        let lx = x / z;
+        let ly = y / z;
+        let (vw, vh) = self.logical_viewport();
         let sx = imp.scroll_x.get();
         let sy = imp.scroll_y.get();
         let frozen = imp.frozen.get();
 
-        let target = imp.layout.borrow().hit_test(x, y, sx, sy, vw, vh, frozen);
+        let target = imp.layout.borrow().hit_test(lx, ly, sx, sy, vw, vh, frozen);
         if matches!(target, InfoHitTarget::None) {
             return;
         }
@@ -744,7 +868,10 @@ impl StudentsInfoCanvas {
             return;
         };
         if let Some(cb) = imp.on_target_clicked.borrow().as_ref() {
-            cb(target, rect_to_gdk(rect));
+            cb(
+                target,
+                scale_rect_to_gdk(rect.x, rect.y, rect.width, rect.height, z),
+            );
         }
     }
 
@@ -754,20 +881,30 @@ impl StudentsInfoCanvas {
         dx: f64,
         dy: f64,
     ) -> glib::Propagation {
+        let state = ctrl.current_event_state();
+        if state.contains(gdk::ModifierType::CONTROL_MASK) {
+            let imp = self.imp();
+            let next_zoom = zoom_from_wheel(imp.zoom.get(), ctrl, dy);
+            let (ax, ay) = imp
+                .last_pointer
+                .get()
+                .unwrap_or((imp.viewport_w.get() * 0.5, imp.viewport_h.get() * 0.5));
+            self.set_zoom_at(next_zoom, ax, ay, true);
+            return glib::Propagation::Stop;
+        }
+
         let imp = self.imp();
-        let vw = imp.viewport_w.get();
-        let vh = imp.viewport_h.get();
+        let z = imp.zoom.get();
+        let (vw, vh) = self.logical_viewport();
         let old_x = imp.scroll_x.get();
         let old_y = imp.scroll_y.get();
 
         let scale = match ctrl.unit() {
-            gdk::ScrollUnit::Surface => 1.0,
+            gdk::ScrollUnit::Surface => 1.0 / z,
             _ => WHEEL_SCROLL_STEP_PX,
         };
 
-        let shift_held = ctrl
-            .current_event_state()
-            .contains(gdk::ModifierType::SHIFT_MASK);
+        let shift_held = state.contains(gdk::ModifierType::SHIFT_MASK);
 
         let (eff_dx, eff_dy) = {
             let layout = imp.layout.borrow();
@@ -802,16 +939,18 @@ impl StudentsInfoCanvas {
             return false;
         }
 
+        let z = imp.zoom.get();
+        let lx = x / z;
+        let ly = y / z;
         let sx = imp.scroll_x.get();
         let sy = imp.scroll_y.get();
-        let vw = imp.viewport_w.get();
-        let vh = imp.viewport_h.get();
+        let (vw, vh) = self.logical_viewport();
         let frozen = imp.frozen.get();
 
         if imp
             .layout
             .borrow()
-            .hit_test_resize_handle(x, y, sx, sy, vw, vh, frozen)
+            .hit_test_resize_handle(lx, ly, sx, sy, vw, vh, frozen)
             .is_some()
         {
             tooltip.set_text(Some(
@@ -820,7 +959,7 @@ impl StudentsInfoCanvas {
             return true;
         }
 
-        let target = imp.layout.borrow().hit_test(x, y, sx, sy, vw, vh, frozen);
+        let target = imp.layout.borrow().hit_test(lx, ly, sx, sy, vw, vh, frozen);
         let model = imp.model.borrow();
         let text: Option<String> = match target {
             InfoHitTarget::None => None,
@@ -860,9 +999,9 @@ impl StudentsInfoCanvas {
 
     fn draw_snapshot(&self, snapshot: &gtk::Snapshot) {
         let imp = self.imp();
-        let vw = imp.viewport_w.get();
-        let vh = imp.viewport_h.get();
-        if vw <= 0.0 || vh <= 0.0 {
+        let phys_vw = imp.viewport_w.get();
+        let phys_vh = imp.viewport_h.get();
+        if phys_vw <= 0.0 || phys_vh <= 0.0 {
             return;
         }
 
@@ -873,6 +1012,9 @@ impl StudentsInfoCanvas {
         }
 
         let pal = StudentsPalette::from_style_manager();
+        let z = imp.zoom.get();
+        let vw = phys_vw / z;
+        let vh = phys_vh / z;
 
         let scroll_x = imp.scroll_x.get();
         let scroll_y = imp.scroll_y.get();
@@ -912,8 +1054,11 @@ impl StudentsInfoCanvas {
         // Base canvas background
         snapshot.append_color(
             &pal.background.to_rgba(1.0),
-            &graphene::Rect::new(0.0, 0.0, vw as f32, vh as f32),
+            &graphene::Rect::new(0.0, 0.0, phys_vw as f32, phys_vh as f32),
         );
+
+        snapshot.save();
+        snapshot.scale(z as f32, z as f32);
 
         let fonts = Fonts::from_base(self.base_font());
         let vis_period_cols = layout.visible_period_col_range(scroll_x, vw, freeze_left);
@@ -1082,6 +1227,8 @@ impl StudentsInfoCanvas {
                 eff_left,
             );
         }
+
+        snapshot.restore();
     }
 
     #[allow(clippy::too_many_arguments)]

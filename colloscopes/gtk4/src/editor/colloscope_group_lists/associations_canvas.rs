@@ -17,9 +17,12 @@ use collomatique_state_colloscopes::{PeriodId, SubjectId};
 use super::associations_layout::{
     AssociationsLayout, AssociationsWidthHints, AssociationsWidthOverrides, CELL_H_PADDING,
     HEADER_SUBTITLE_HEIGHT, HEADER_TITLE_HEIGHT, HEADER_TOP_STRIPE_H, HitTarget, ROW_HEIGHT,
-    ROW_SUBTITLE_HEIGHT, ROW_TITLE_HEIGHT, Rect, ResizeHandle, USER_MAX_COL_W, USER_MIN_COL_W,
+    ROW_SUBTITLE_HEIGHT, ROW_TITLE_HEIGHT, ResizeHandle, USER_MAX_COL_W, USER_MIN_COL_W,
 };
 use super::associations_model::{AssociationCellState, AssociationsModel};
+use crate::editor::canvas_zoom::{
+    DEFAULT_ZOOM, clamp_zoom, scale_rect_to_gdk, scroll_after_zoom_1d, zoom_from_wheel,
+};
 use crate::editor::colloscope::Rgb;
 
 const WHEEL_SCROLL_STEP_PX: f64 = 48.0;
@@ -48,6 +51,7 @@ type RowHeaderClickCallback = Box<dyn Fn(SubjectId, gdk::Rectangle)>;
 type ColHeaderClickCallback = Box<dyn Fn(PeriodId, gdk::Rectangle)>;
 type CornerHeaderClickCallback = Box<dyn Fn(gdk::Rectangle)>;
 type ScrolledCallback = Box<dyn Fn()>;
+type ZoomChangedCallback = Box<dyn Fn(f64)>;
 
 mod imp {
     use super::*;
@@ -62,6 +66,9 @@ mod imp {
         pub(super) scroll_y: Cell<f64>,
         pub(super) viewport_w: Cell<f64>,
         pub(super) viewport_h: Cell<f64>,
+        pub(super) zoom: Cell<f64>,
+        pub(super) pinch_start_zoom: Cell<f64>,
+        pub(super) last_pointer: Cell<Option<(f64, f64)>>,
         pub(super) hovered: Cell<HitTarget>,
         pub(super) hovered_resize: Cell<Option<ResizeHandle>>,
         pub(super) active_resize: Cell<Option<(ResizeHandle, f64)>>,
@@ -75,6 +82,7 @@ mod imp {
         pub(super) on_col_header_clicked: RefCell<Option<ColHeaderClickCallback>>,
         pub(super) on_corner_header_clicked: RefCell<Option<CornerHeaderClickCallback>>,
         pub(super) on_scrolled: RefCell<Option<ScrolledCallback>>,
+        pub(super) on_zoom_changed: RefCell<Option<ZoomChangedCallback>>,
     }
 
     impl Default for AssociationsCanvas {
@@ -89,6 +97,9 @@ mod imp {
                 scroll_y: Cell::new(0.0),
                 viewport_w: Cell::new(0.0),
                 viewport_h: Cell::new(0.0),
+                zoom: Cell::new(DEFAULT_ZOOM),
+                pinch_start_zoom: Cell::new(DEFAULT_ZOOM),
+                last_pointer: Cell::new(None),
                 hovered: Cell::new(HitTarget::None),
                 hovered_resize: Cell::new(None),
                 active_resize: Cell::new(None),
@@ -102,6 +113,7 @@ mod imp {
                 on_col_header_clicked: RefCell::new(None),
                 on_corner_header_clicked: RefCell::new(None),
                 on_scrolled: RefCell::new(None),
+                on_zoom_changed: RefCell::new(None),
             }
         }
     }
@@ -239,7 +251,7 @@ mod imp {
             }
             obj.add_controller(click);
 
-            // Scroll controller: 2D touchpad + wheel (+ Shift-wheel horizontal)
+            // Scroll controller: 2D touchpad + wheel (+ Shift-wheel horizontal, Ctrl-wheel zoom)
             let scroll =
                 gtk::EventControllerScroll::new(gtk::EventControllerScrollFlags::BOTH_AXES);
             {
@@ -252,6 +264,33 @@ mod imp {
                 });
             }
             obj.add_controller(scroll);
+
+            // Zoom gesture: trackpad / touch pinch-to-zoom
+            let zoom_gesture = gtk::GestureZoom::new();
+            {
+                let obj_weak = obj.downgrade();
+                zoom_gesture.connect_begin(move |_, _| {
+                    if let Some(obj) = obj_weak.upgrade() {
+                        let imp = obj.imp();
+                        imp.pinch_start_zoom.set(imp.zoom.get());
+                    }
+                });
+            }
+            {
+                let obj_weak = obj.downgrade();
+                zoom_gesture.connect_scale_changed(move |gesture, scale| {
+                    if let Some(obj) = obj_weak.upgrade() {
+                        let imp = obj.imp();
+                        let new_zoom = imp.pinch_start_zoom.get() * scale;
+                        let (ax, ay) = gesture
+                            .bounding_box_center()
+                            .or_else(|| imp.last_pointer.get())
+                            .unwrap_or((imp.viewport_w.get() / 2.0, imp.viewport_h.get() / 2.0));
+                        obj.set_zoom_at(new_zoom, ax, ay, true);
+                    }
+                });
+            }
+            obj.add_controller(zoom_gesture);
 
             // Dynamic tooltips
             obj.connect_query_tooltip(|widget, x, y, _keyboard_mode, tooltip| {
@@ -285,9 +324,10 @@ mod imp {
             self.viewport_w.set(vw);
             self.viewport_h.set(vh);
 
+            let (log_vw, log_vh) = self.obj().logical_viewport();
             let (clamped_x, clamped_y) = {
                 let layout = self.layout.borrow();
-                layout.clamp_scroll(self.scroll_x.get(), self.scroll_y.get(), vw, vh)
+                layout.clamp_scroll(self.scroll_x.get(), self.scroll_y.get(), log_vw, log_vh)
             };
             self.scroll_x.set(clamped_x);
             self.scroll_y.set(clamped_y);
@@ -364,6 +404,89 @@ impl AssociationsCanvas {
         *self.imp().on_scrolled.borrow_mut() = Some(Box::new(f));
     }
 
+    pub fn set_on_zoom_changed<F>(&self, f: F)
+    where
+        F: Fn(f64) + 'static,
+    {
+        *self.imp().on_zoom_changed.borrow_mut() = Some(Box::new(f));
+    }
+
+    pub fn zoom(&self) -> f64 {
+        self.imp().zoom.get()
+    }
+
+    pub fn set_zoom(&self, zoom: f64) {
+        let imp = self.imp();
+        let ax = imp.viewport_w.get() / 2.0;
+        let ay = imp.viewport_h.get() / 2.0;
+        self.set_zoom_at(zoom, ax, ay, false);
+    }
+
+    fn logical_viewport(&self) -> (f64, f64) {
+        let imp = self.imp();
+        let z = imp.zoom.get();
+        (imp.viewport_w.get() / z, imp.viewport_h.get() / z)
+    }
+
+    fn set_zoom_at(&self, new_zoom: f64, anchor_x: f64, anchor_y: f64, notify_cb: bool) {
+        let imp = self.imp();
+        let old_zoom = imp.zoom.get();
+        let new_zoom = clamp_zoom(new_zoom);
+        if (new_zoom - old_zoom).abs() < 1e-4 {
+            return;
+        }
+
+        let phys_vw = imp.viewport_w.get();
+        let phys_vh = imp.viewport_h.get();
+        let old_log_vw = phys_vw / old_zoom;
+        let old_log_vh = phys_vh / old_zoom;
+        let frozen = imp.frozen.get();
+
+        let (frozen_left, frozen_top) = {
+            let layout = imp.layout.borrow();
+            let fl = if layout.effective_freeze_left(old_log_vw, frozen) {
+                layout.frozen_left_w
+            } else {
+                0.0
+            };
+            let ft = if layout.effective_freeze_top(old_log_vh, frozen) {
+                layout.frozen_top_h
+            } else {
+                0.0
+            };
+            (fl, ft)
+        };
+
+        let raw_x = scroll_after_zoom_1d(
+            imp.scroll_x.get(),
+            old_zoom,
+            new_zoom,
+            anchor_x,
+            frozen_left,
+        );
+        let raw_y =
+            scroll_after_zoom_1d(imp.scroll_y.get(), old_zoom, new_zoom, anchor_y, frozen_top);
+
+        imp.zoom.set(new_zoom);
+
+        let new_log_vw = phys_vw / new_zoom;
+        let new_log_vh = phys_vh / new_zoom;
+        let (clamped_x, clamped_y) = imp
+            .layout
+            .borrow()
+            .clamp_scroll(raw_x, raw_y, new_log_vw, new_log_vh);
+        imp.scroll_x.set(clamped_x);
+        imp.scroll_y.set(clamped_y);
+
+        self.sync_adjustments();
+        self.notify_scrolled();
+        self.queue_draw();
+
+        if notify_cb && let Some(cb) = imp.on_zoom_changed.borrow().as_ref() {
+            cb(new_zoom);
+        }
+    }
+
     fn recompute_layout(&self) {
         let imp = self.imp();
         let layout = AssociationsLayout::compute(
@@ -373,8 +496,7 @@ impl AssociationsCanvas {
         );
         *imp.layout.borrow_mut() = layout;
 
-        let vw = imp.viewport_w.get();
-        let vh = imp.viewport_h.get();
+        let (vw, vh) = self.logical_viewport();
         let (sx, sy) =
             imp.layout
                 .borrow()
@@ -447,8 +569,7 @@ impl AssociationsCanvas {
     fn sync_adjustments(&self) {
         let imp = self.imp();
         let layout = imp.layout.borrow();
-        let vw = imp.viewport_w.get();
-        let vh = imp.viewport_h.get();
+        let (vw, vh) = self.logical_viewport();
         let sx = imp.scroll_x.get();
         let sy = imp.scroll_y.get();
 
@@ -553,20 +674,23 @@ impl AssociationsCanvas {
 
     fn handle_motion(&self, x: f64, y: f64) {
         let imp = self.imp();
+        imp.last_pointer.set(Some((x, y)));
         if imp.active_resize.get().is_some() {
             return;
         }
 
+        let z = imp.zoom.get();
+        let lx = x / z;
+        let ly = y / z;
         let sx = imp.scroll_x.get();
         let sy = imp.scroll_y.get();
-        let vw = imp.viewport_w.get();
-        let vh = imp.viewport_h.get();
+        let (vw, vh) = self.logical_viewport();
         let frozen = imp.frozen.get();
 
         let resize = imp
             .layout
             .borrow()
-            .hit_test_resize_handle(x, y, sx, sy, vw, vh, frozen);
+            .hit_test_resize_handle(lx, ly, sx, sy, vw, vh, frozen);
         if resize.is_some() {
             let changed =
                 imp.hovered_resize.get() != resize || imp.hovered.get() != HitTarget::None;
@@ -580,7 +704,7 @@ impl AssociationsCanvas {
         }
 
         let had_resize = imp.hovered_resize.replace(None).is_some();
-        let target = imp.layout.borrow().hit_test(x, y, sx, sy, vw, vh, frozen);
+        let target = imp.layout.borrow().hit_test(lx, ly, sx, sy, vw, vh, frozen);
 
         let is_clickable = {
             let model = imp.model.borrow();
@@ -608,6 +732,7 @@ impl AssociationsCanvas {
 
     fn handle_leave(&self) {
         let imp = self.imp();
+        imp.last_pointer.set(None);
         if imp.active_resize.get().is_some() {
             return;
         }
@@ -621,13 +746,15 @@ impl AssociationsCanvas {
 
     fn handle_resize_drag_begin(&self, start_x: f64, start_y: f64) {
         let imp = self.imp();
+        let z = imp.zoom.get();
+        let (vw, vh) = self.logical_viewport();
         let handle = imp.layout.borrow().hit_test_resize_handle(
-            start_x,
-            start_y,
+            start_x / z,
+            start_y / z,
             imp.scroll_x.get(),
             imp.scroll_y.get(),
-            imp.viewport_w.get(),
-            imp.viewport_h.get(),
+            vw,
+            vh,
             imp.frozen.get(),
         );
         let Some(handle) = handle else {
@@ -660,7 +787,8 @@ impl AssociationsCanvas {
             return;
         };
 
-        let new_w = (start_w + offset_x)
+        let z = imp.zoom.get();
+        let new_w = (start_w + offset_x / z)
             .clamp(USER_MIN_COL_W, USER_MAX_COL_W)
             .round();
 
@@ -702,13 +830,15 @@ impl AssociationsCanvas {
 
     fn handle_click_pressed(&self, gesture: &gtk::GestureClick, n_press: i32, x: f64, y: f64) {
         let imp = self.imp();
+        let z = imp.zoom.get();
+        let (vw, vh) = self.logical_viewport();
         let handle = imp.layout.borrow().hit_test_resize_handle(
-            x,
-            y,
+            x / z,
+            y / z,
             imp.scroll_x.get(),
             imp.scroll_y.get(),
-            imp.viewport_w.get(),
-            imp.viewport_h.get(),
+            vw,
+            vh,
             imp.frozen.get(),
         );
         if let Some(handle) = handle {
@@ -749,13 +879,15 @@ impl AssociationsCanvas {
 
     fn handle_click(&self, x: f64, y: f64) {
         let imp = self.imp();
-        let vw = imp.viewport_w.get();
-        let vh = imp.viewport_h.get();
+        let z = imp.zoom.get();
+        let lx = x / z;
+        let ly = y / z;
+        let (vw, vh) = self.logical_viewport();
         let sx = imp.scroll_x.get();
         let sy = imp.scroll_y.get();
         let frozen = imp.frozen.get();
 
-        let target = imp.layout.borrow().hit_test(x, y, sx, sy, vw, vh, frozen);
+        let target = imp.layout.borrow().hit_test(lx, ly, sx, sy, vw, vh, frozen);
         match target {
             HitTarget::Cell { row, col } => {
                 let clicked = {
@@ -780,7 +912,11 @@ impl AssociationsCanvas {
                     return;
                 };
                 if let Some(cb) = imp.on_cell_clicked.borrow().as_ref() {
-                    cb(subject_id, period_id, rect_to_gdk(rect));
+                    cb(
+                        subject_id,
+                        period_id,
+                        scale_rect_to_gdk(rect.x, rect.y, rect.width, rect.height, z),
+                    );
                 }
             }
             HitTarget::RowHeader { row } => {
@@ -802,7 +938,10 @@ impl AssociationsCanvas {
                     return;
                 };
                 if let Some(cb) = imp.on_row_header_clicked.borrow().as_ref() {
-                    cb(subject_id, rect_to_gdk(rect));
+                    cb(
+                        subject_id,
+                        scale_rect_to_gdk(rect.x, rect.y, rect.width, rect.height, z),
+                    );
                 }
             }
             HitTarget::ColHeader { col } => {
@@ -818,7 +957,10 @@ impl AssociationsCanvas {
                     return;
                 };
                 if let Some(cb) = imp.on_col_header_clicked.borrow().as_ref() {
-                    cb(period_id, rect_to_gdk(rect));
+                    cb(
+                        period_id,
+                        scale_rect_to_gdk(rect.x, rect.y, rect.width, rect.height, z),
+                    );
                 }
             }
             HitTarget::CornerHeader => {
@@ -830,7 +972,13 @@ impl AssociationsCanvas {
                     return;
                 };
                 if let Some(cb) = imp.on_corner_header_clicked.borrow().as_ref() {
-                    cb(rect_to_gdk(rect));
+                    cb(scale_rect_to_gdk(
+                        rect.x,
+                        rect.y,
+                        rect.width,
+                        rect.height,
+                        z,
+                    ));
                 }
             }
             HitTarget::None => {}
@@ -844,19 +992,28 @@ impl AssociationsCanvas {
         dy: f64,
     ) -> glib::Propagation {
         let imp = self.imp();
-        let vw = imp.viewport_w.get();
-        let vh = imp.viewport_h.get();
+        let state = ctrl.current_event_state();
+        if state.contains(gdk::ModifierType::CONTROL_MASK) {
+            let new_zoom = zoom_from_wheel(imp.zoom.get(), ctrl, dy);
+            let (ax, ay) = imp
+                .last_pointer
+                .get()
+                .unwrap_or((imp.viewport_w.get() / 2.0, imp.viewport_h.get() / 2.0));
+            self.set_zoom_at(new_zoom, ax, ay, true);
+            return glib::Propagation::Stop;
+        }
+
+        let z = imp.zoom.get();
+        let (vw, vh) = self.logical_viewport();
         let old_x = imp.scroll_x.get();
         let old_y = imp.scroll_y.get();
 
         let scale = match ctrl.unit() {
-            gdk::ScrollUnit::Surface => 1.0,
+            gdk::ScrollUnit::Surface => 1.0 / z,
             _ => WHEEL_SCROLL_STEP_PX,
         };
 
-        let shift_held = ctrl
-            .current_event_state()
-            .contains(gdk::ModifierType::SHIFT_MASK);
+        let shift_held = state.contains(gdk::ModifierType::SHIFT_MASK);
 
         let (eff_dx, eff_dy) = {
             let layout = imp.layout.borrow();
@@ -891,16 +1048,18 @@ impl AssociationsCanvas {
             return false;
         }
 
+        let z = imp.zoom.get();
+        let lx = x / z;
+        let ly = y / z;
         let sx = imp.scroll_x.get();
         let sy = imp.scroll_y.get();
-        let vw = imp.viewport_w.get();
-        let vh = imp.viewport_h.get();
+        let (vw, vh) = self.logical_viewport();
         let frozen = imp.frozen.get();
 
         if imp
             .layout
             .borrow()
-            .hit_test_resize_handle(x, y, sx, sy, vw, vh, frozen)
+            .hit_test_resize_handle(lx, ly, sx, sy, vw, vh, frozen)
             .is_some()
         {
             tooltip.set_text(Some(
@@ -909,7 +1068,7 @@ impl AssociationsCanvas {
             return true;
         }
 
-        let target = imp.layout.borrow().hit_test(x, y, sx, sy, vw, vh, frozen);
+        let target = imp.layout.borrow().hit_test(lx, ly, sx, sy, vw, vh, frozen);
         let model = imp.model.borrow();
         let text: Option<String> = match target {
             HitTarget::Cell { row, col } => model.rows.get(row).and_then(|r| {
@@ -938,9 +1097,9 @@ impl AssociationsCanvas {
 
     fn draw_snapshot(&self, snapshot: &gtk::Snapshot) {
         let imp = self.imp();
-        let vw = imp.viewport_w.get();
-        let vh = imp.viewport_h.get();
-        if vw <= 0.0 || vh <= 0.0 {
+        let phys_vw = imp.viewport_w.get();
+        let phys_vh = imp.viewport_h.get();
+        if phys_vw <= 0.0 || phys_vh <= 0.0 {
             return;
         }
 
@@ -950,6 +1109,9 @@ impl AssociationsCanvas {
             return;
         }
 
+        let z = imp.zoom.get();
+        let vw = phys_vw / z;
+        let vh = phys_vh / z;
         let scroll_x = imp.scroll_x.get();
         let scroll_y = imp.scroll_y.get();
         let frozen = imp.frozen.get();
@@ -989,12 +1151,15 @@ impl AssociationsCanvas {
         let active_row = hovered_row.or(open_row);
         let active_col = hovered_col.or(open_col);
 
-        // Base canvas background
+        // Base canvas background (physical viewport)
         let pal = &model.palette;
         snapshot.append_color(
             &pal.background.to_rgba(1.0),
-            &graphene::Rect::new(0.0, 0.0, vw as f32, vh as f32),
+            &graphene::Rect::new(0.0, 0.0, phys_vw as f32, phys_vh as f32),
         );
+
+        snapshot.save();
+        snapshot.scale(z as f32, z as f32);
 
         let fonts = Fonts::from_base(self.base_font());
         let vis_cols = layout.visible_col_range(scroll_x, vw, freeze_left);
@@ -1150,6 +1315,8 @@ impl AssociationsCanvas {
                 eff_left,
             );
         }
+
+        snapshot.restore();
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -1835,15 +2002,6 @@ impl Fonts {
             small,
         }
     }
-}
-
-fn rect_to_gdk(rect: Rect) -> gdk::Rectangle {
-    gdk::Rectangle::new(
-        rect.x.round() as i32,
-        rect.y.round() as i32,
-        rect.width.round().max(1.0) as i32,
-        rect.height.round().max(1.0) as i32,
-    )
 }
 
 fn draw_dot(snapshot: &gtk::Snapshot, cx: f64, cy: f64, radius: f64, color: Rgb) {

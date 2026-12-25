@@ -2,8 +2,8 @@ use std::cell::Cell;
 use std::collections::{BTreeMap, BTreeSet};
 
 use gtk::prelude::{
-    AdjustmentExt, BoxExt, ButtonExt, Cast, CastNone, EventControllerExt, GestureSingleExt,
-    GridExt, GtkWindowExt, ObjectExt, OrientableExt, ToggleButtonExt, WidgetExt,
+    BoxExt, ButtonExt, Cast, CastNone, EventControllerExt, GestureSingleExt, GridExt, GtkWindowExt,
+    ObjectExt, OrientableExt, ToggleButtonExt, WidgetExt,
 };
 use relm4::{Component, ComponentController, ComponentParts, ComponentSender, Controller};
 use relm4::{adw, gtk};
@@ -14,6 +14,9 @@ use collomatique_ops::{
 use collomatique_state_colloscopes::colloscope_params::Parameters;
 use collomatique_state_colloscopes::{IncompatId, IncompatLevel, PeriodId, StudentId};
 
+use crate::editor::canvas_zoom::{
+    DEFAULT_ZOOM, ZoomControls, clamp_zoom, zoom_step_in, zoom_step_out,
+};
 use crate::editor::colloscope_students::{
     self, build_student_period_presence_op, students_header_popover,
 };
@@ -31,8 +34,6 @@ mod student_popover;
 use canvas::IncompatExceptionsCanvas;
 use layout::HitTarget;
 use model::{IncompatExceptionsModel, format_student_override_summary};
-
-const SCROLLBAR_SHOW_HYSTERESIS_PX: f64 = 16.0;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum PopoverKind {
@@ -59,6 +60,10 @@ impl HitTarget {
 pub enum IncompatExceptionsInput {
     Update(Parameters),
     ToggleFreezeHeaders(bool),
+    ZoomIn,
+    ZoomOut,
+    ZoomReset,
+    SetZoom(f64),
     TargetClicked(HitTarget, gtk::gdk::Rectangle),
     CanvasScrolled,
     WindowPressedOutsidePopover,
@@ -109,6 +114,8 @@ pub struct IncompatExceptions {
 
     grid_model: IncompatExceptionsModel,
     freeze_headers: bool,
+    zoom: f64,
+    zoom_controls: ZoomControls,
     canvas: IncompatExceptionsCanvas,
 
     students_header_popover: Controller<students_header_popover::Popover>,
@@ -184,6 +191,12 @@ impl Component for IncompatExceptions {
                             btn.is_active(),
                         ));
                     },
+                },
+
+                #[local_ref]
+                zoom_controls_widget -> gtk::Box {
+                    #[watch]
+                    set_visible: model.has_canvas(),
                 },
 
                 #[name(options_menu_button)]
@@ -460,6 +473,23 @@ impl Component for IncompatExceptions {
                 input_sender.emit(IncompatExceptionsInput::CanvasScrolled);
             });
         }
+        {
+            let input_sender = sender.input_sender().clone();
+            canvas.set_on_zoom_changed(move |z| {
+                input_sender.emit(IncompatExceptionsInput::SetZoom(z));
+            });
+        }
+
+        let zoom_controls = {
+            let s_out = sender.input_sender().clone();
+            let s_reset = sender.input_sender().clone();
+            let s_in = sender.input_sender().clone();
+            ZoomControls::new(
+                move || s_out.emit(IncompatExceptionsInput::ZoomOut),
+                move || s_reset.emit(IncompatExceptionsInput::ZoomReset),
+                move || s_in.emit(IncompatExceptionsInput::ZoomIn),
+            )
+        };
 
         let students_header_popover = students_header_popover::Popover::builder()
             .launch(())
@@ -588,6 +618,8 @@ impl Component for IncompatExceptions {
             params: Parameters::default(),
             grid_model: IncompatExceptionsModel::default(),
             freeze_headers: true,
+            zoom: DEFAULT_ZOOM,
+            zoom_controls,
             canvas,
             students_header_popover,
             cell_popover,
@@ -600,6 +632,7 @@ impl Component for IncompatExceptions {
         };
 
         let canvas_widget = &model.canvas;
+        let zoom_controls_widget = model.zoom_controls.widget();
         let widgets = view_output!();
 
         let hadj = model.canvas.hadjustment();
@@ -607,8 +640,22 @@ impl Component for IncompatExceptions {
         widgets.hscrollbar.set_adjustment(Some(&hadj));
         widgets.vscrollbar.set_adjustment(Some(&vadj));
 
-        bind_scrollbar_auto_visibility(&hadj, &widgets.hscrollbar);
-        bind_scrollbar_auto_visibility(&vadj, &widgets.vscrollbar);
+        {
+            let canvas_weak = model.canvas.downgrade();
+            crate::editor::canvas_zoom::bind_scrollbar_auto_visibility(
+                &hadj,
+                &widgets.hscrollbar,
+                move || canvas_weak.upgrade().map_or(DEFAULT_ZOOM, |c| c.zoom()),
+            );
+        }
+        {
+            let canvas_weak = model.canvas.downgrade();
+            crate::editor::canvas_zoom::bind_scrollbar_auto_visibility(
+                &vadj,
+                &widgets.vscrollbar,
+                move || canvas_weak.upgrade().map_or(DEFAULT_ZOOM, |c| c.zoom()),
+            );
+        }
 
         {
             let input_sender = sender.input_sender().clone();
@@ -732,6 +779,28 @@ impl Component for IncompatExceptions {
                 self.dismissed_target_on_press = None;
                 self.close_open_popover();
                 self.canvas.set_frozen(frozen);
+            }
+            IncompatExceptionsInput::ZoomIn => {
+                if self.has_canvas() {
+                    self.apply_zoom(zoom_step_in(self.zoom));
+                }
+            }
+            IncompatExceptionsInput::ZoomOut => {
+                if self.has_canvas() {
+                    self.apply_zoom(zoom_step_out(self.zoom));
+                }
+            }
+            IncompatExceptionsInput::ZoomReset => {
+                if self.has_canvas() {
+                    self.apply_zoom(DEFAULT_ZOOM);
+                }
+            }
+            IncompatExceptionsInput::SetZoom(_z) => {
+                let z = self.canvas.zoom();
+                if (self.zoom - z).abs() > 1e-6 {
+                    self.zoom = z;
+                    self.zoom_controls.set_zoom(z);
+                }
             }
             IncompatExceptionsInput::TargetClicked(target, pointing_to) => {
                 if self.dismissed_target_on_press.take() == Some(target) {
@@ -963,25 +1032,17 @@ impl Component for IncompatExceptions {
     }
 }
 
-fn bind_scrollbar_auto_visibility(adj: &gtk::Adjustment, scrollbar: &gtk::Scrollbar) {
-    let update = {
-        let sb = scrollbar.clone();
-        move |a: &gtk::Adjustment| {
-            let overflow = a.upper() - a.page_size();
-            if sb.is_visible() {
-                if overflow <= 0.5 {
-                    sb.set_visible(false);
-                }
-            } else if overflow > SCROLLBAR_SHOW_HYSTERESIS_PX {
-                sb.set_visible(true);
-            }
-        }
-    };
-    update(adj);
-    adj.connect_changed(update);
-}
-
 impl IncompatExceptions {
+    fn apply_zoom(&mut self, target: f64) {
+        let z = clamp_zoom(target);
+        if (self.zoom - z).abs() <= 1e-6 && (self.canvas.zoom() - z).abs() <= 1e-6 {
+            return;
+        }
+        self.zoom = z;
+        self.zoom_controls.set_zoom(z);
+        self.canvas.set_zoom(z);
+    }
+
     fn has_canvas(&self) -> bool {
         !self.params.periods.is_empty()
             && !self.params.incompats.incompat_map.is_empty()

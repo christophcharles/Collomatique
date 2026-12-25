@@ -52,6 +52,7 @@ impl OpenPopoverTarget {
 pub enum DisplayInput {
     Update(Parameters, Colloscope, DisplayConfig, Option<GroupListId>),
     SetFrozen(bool),
+    SetZoom(f64),
     StudentClicked(StudentId, gtk::gdk::Rectangle),
     GroupClicked(u32, gtk::gdk::Rectangle),
     StudentDropped(StudentId, DropTarget),
@@ -61,6 +62,7 @@ pub enum DisplayInput {
     ClearClicked,
     DeleteClicked,
     CanvasScrolled,
+    CanvasZoomChanged(f64),
     WindowPressedOutsidePopover,
     DismissPopover,
     PopoverSelectGroup(StudentId, GroupListId, Option<u32>),
@@ -78,6 +80,7 @@ pub enum DisplayOutput {
     DeleteGroupList(GroupListId),
     UpdateGroupListsOp(GroupListsUpdateOp),
     OpenAssociations,
+    ZoomChanged(f64),
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -425,6 +428,12 @@ impl Component for Display {
                 input_sender.emit(DisplayInput::CanvasScrolled);
             });
         }
+        {
+            let input_sender = sender.input_sender().clone();
+            canvas.set_on_zoom_changed(move |zoom| {
+                input_sender.emit(DisplayInput::CanvasZoomChanged(zoom));
+            });
+        }
 
         let student_popover = student_group_popover::Popover::builder()
             .launch(())
@@ -648,6 +657,11 @@ impl Component for Display {
                 self.close_open_popover();
                 self.canvas.set_frozen(frozen);
             }
+            DisplayInput::SetZoom(zoom) => {
+                self.dismissed_target_on_press = None;
+                self.close_open_popover();
+                self.canvas.set_zoom(zoom);
+            }
             DisplayInput::StudentClicked(student_id, pointing_to) => {
                 let target = OpenPopoverTarget::Student(student_id);
                 if self.dismissed_target_on_press.take() == Some(target) {
@@ -716,6 +730,9 @@ impl Component for Display {
             DisplayInput::CanvasScrolled => {
                 self.dismissed_target_on_press = None;
                 self.close_open_popover();
+            }
+            DisplayInput::CanvasZoomChanged(zoom) => {
+                sender.output(DisplayOutput::ZoomChanged(zoom)).unwrap();
             }
             DisplayInput::WindowPressedOutsidePopover => {
                 self.dismissed_target_on_press = self.close_open_popover();

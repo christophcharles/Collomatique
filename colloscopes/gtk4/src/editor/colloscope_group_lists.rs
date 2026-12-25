@@ -17,6 +17,9 @@ use collomatique_state_colloscopes::display_config::DisplayConfig;
 use collomatique_state_colloscopes::group_lists::{GroupList, GroupListParameters};
 use collomatique_state_colloscopes::{GroupListId, PeriodId, StudentId, SubjectId};
 
+use crate::editor::canvas_zoom::{
+    DEFAULT_ZOOM, ZoomControls, clamp_zoom, zoom_step_in, zoom_step_out,
+};
 use crate::editor::entity_dialogs::DirectEditRequest;
 
 /// One generated list: the group list, its placements, and the `(period, subject)` pairs it must be
@@ -69,6 +72,8 @@ enum EditDialogMode {
 
 pub struct ColloscopeGroupLists {
     freeze_headers: bool,
+    zoom: f64,
+    zoom_controls: ZoomControls,
     active_tab: ActiveTab,
     params: Parameters,
     colloscope: Colloscope,
@@ -85,10 +90,21 @@ pub struct ColloscopeGroupLists {
     pending_new_list_prev_ids: Option<BTreeSet<GroupListId>>,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ZoomSource {
+    Overview,
+    Associations,
+    PerList,
+}
+
 #[derive(Debug)]
 pub enum ColloscopeGroupListsInput {
     Update(Parameters, Colloscope, DisplayConfig),
     ToggleFreezeHeaders(bool),
+    ZoomIn,
+    ZoomOut,
+    ZoomReset,
+    CanvasZoomChanged(ZoomSource, f64),
     SelectTab(ActiveTab),
     UpdateGroupList(GroupListEdit),
     ClearGroupList(GroupListId),
@@ -197,6 +213,33 @@ impl ColloscopeGroupLists {
             .sender()
             .send(per_list_display::DisplayInput::DismissPopover)
             .unwrap();
+    }
+
+    fn apply_zoom(&mut self, zoom: f64, skip_source: Option<ZoomSource>) {
+        let z = clamp_zoom(zoom);
+        if (z - self.zoom).abs() < 1e-6 {
+            return;
+        }
+        self.zoom = z;
+        self.zoom_controls.set_zoom(z);
+        if skip_source != Some(ZoomSource::Overview) {
+            self.overview_display
+                .sender()
+                .send(overview_display::DisplayInput::SetZoom(z))
+                .unwrap();
+        }
+        if skip_source != Some(ZoomSource::Associations) {
+            self.associations_display
+                .sender()
+                .send(associations_display::DisplayInput::SetZoom(z))
+                .unwrap();
+        }
+        if skip_source != Some(ZoomSource::PerList) {
+            self.per_list_display
+                .sender()
+                .send(per_list_display::DisplayInput::SetZoom(z))
+                .unwrap();
+        }
     }
 }
 
@@ -375,6 +418,9 @@ impl SimpleComponent for ColloscopeGroupLists {
                             ));
                         },
                     },
+
+                    #[local_ref]
+                    zoom_controls_widget -> gtk::Box {},
 
                     #[name(options_menu_button)]
                     gtk::MenuButton {
@@ -585,6 +631,9 @@ impl SimpleComponent for ColloscopeGroupLists {
                     overview_display::DisplayOutput::OpenGroupList(id) => {
                         ColloscopeGroupListsInput::SelectTab(ActiveTab::GroupList(id))
                     }
+                    overview_display::DisplayOutput::ZoomChanged(z) => {
+                        ColloscopeGroupListsInput::CanvasZoomChanged(ZoomSource::Overview, z)
+                    }
                 });
 
         let associations_display = associations_display::Display::builder().launch(()).forward(
@@ -610,6 +659,9 @@ impl SimpleComponent for ColloscopeGroupLists {
                 }
                 associations_display::DisplayOutput::PresentParent => {
                     ColloscopeGroupListsInput::PresentParent
+                }
+                associations_display::DisplayOutput::ZoomChanged(z) => {
+                    ColloscopeGroupListsInput::CanvasZoomChanged(ZoomSource::Associations, z)
                 }
             },
         );
@@ -638,6 +690,9 @@ impl SimpleComponent for ColloscopeGroupLists {
                     }
                     per_list_display::DisplayOutput::OpenAssociations => {
                         ColloscopeGroupListsInput::SelectTab(ActiveTab::Associations)
+                    }
+                    per_list_display::DisplayOutput::ZoomChanged(z) => {
+                        ColloscopeGroupListsInput::CanvasZoomChanged(ZoomSource::PerList, z)
                     }
                 });
 
@@ -703,8 +758,21 @@ impl SimpleComponent for ColloscopeGroupLists {
                 }
             });
 
+        let zoom_controls = {
+            let out_sender = sender.input_sender().clone();
+            let reset_sender = sender.input_sender().clone();
+            let in_sender = sender.input_sender().clone();
+            ZoomControls::new(
+                move || out_sender.emit(ColloscopeGroupListsInput::ZoomOut),
+                move || reset_sender.emit(ColloscopeGroupListsInput::ZoomReset),
+                move || in_sender.emit(ColloscopeGroupListsInput::ZoomIn),
+            )
+        };
+
         let model = ColloscopeGroupLists {
             freeze_headers: true,
+            zoom: DEFAULT_ZOOM,
+            zoom_controls,
             active_tab: ActiveTab::Overview,
             params: Parameters::default(),
             colloscope: Colloscope::default(),
@@ -721,6 +789,7 @@ impl SimpleComponent for ColloscopeGroupLists {
             pending_new_list_prev_ids: None,
         };
 
+        let zoom_controls_widget = model.zoom_controls.widget();
         let overview_display_box = model.overview_display.widget();
         let associations_display_box = model.associations_display.widget();
         let per_list_display_box = model.per_list_display.widget();
@@ -868,6 +937,18 @@ impl SimpleComponent for ColloscopeGroupLists {
                     .sender()
                     .send(per_list_display::DisplayInput::SetFrozen(frozen))
                     .unwrap();
+            }
+            ColloscopeGroupListsInput::ZoomIn => {
+                self.apply_zoom(zoom_step_in(self.zoom), None);
+            }
+            ColloscopeGroupListsInput::ZoomOut => {
+                self.apply_zoom(zoom_step_out(self.zoom), None);
+            }
+            ColloscopeGroupListsInput::ZoomReset => {
+                self.apply_zoom(DEFAULT_ZOOM, None);
+            }
+            ColloscopeGroupListsInput::CanvasZoomChanged(source, zoom) => {
+                self.apply_zoom(zoom, Some(source));
             }
             ColloscopeGroupListsInput::SelectTab(new_tab) => {
                 self.pending_new_list_prev_ids = None;

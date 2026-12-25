@@ -13,6 +13,10 @@ use relm4::gtk;
 
 use collomatique_state_colloscopes::{PeriodId, SlotId, SubjectId, TextOrientation, WeekId};
 
+use crate::editor::canvas_zoom::{
+    DEFAULT_ZOOM, clamp_zoom, scale_rect_to_gdk, scroll_after_zoom_1d, zoom_from_wheel,
+};
+
 use super::grid_layout::{
     CELL_H_PADDING, ColumnWidthHints, ColumnWidthOverrides, CornerColKind, GridLayout, HitTarget,
     PERIOD_SEP_WIDTH, ROW_HEIGHT, Rect, ResizeHandle, USER_MAX_FIXED_COL_W, USER_MAX_WEEK_COL_W,
@@ -317,6 +321,7 @@ type SubjectsCornerClickCallback = Box<dyn Fn(gdk::Rectangle)>;
 type SlotReorderedCallback = Box<dyn Fn(SlotId, usize)>;
 type SubjectReorderedCallback = Box<dyn Fn(SubjectId, usize)>;
 type ScrolledCallback = Box<dyn Fn()>;
+type ZoomChangedCallback = Box<dyn Fn(f64)>;
 
 mod imp {
     use super::*;
@@ -327,6 +332,9 @@ mod imp {
         pub(super) width_hints: RefCell<ColumnWidthHints>,
         pub(super) width_overrides: Cell<ColumnWidthOverrides>,
         pub(super) frozen: Cell<bool>,
+        pub(super) zoom: Cell<f64>,
+        pub(super) pinch_start_zoom: Cell<f64>,
+        pub(super) last_pointer: Cell<Option<(f64, f64)>>,
         pub(super) scroll_x: Cell<f64>,
         pub(super) scroll_y: Cell<f64>,
         pub(super) viewport_w: Cell<f64>,
@@ -353,6 +361,7 @@ mod imp {
         pub(super) on_slot_reordered: RefCell<Option<SlotReorderedCallback>>,
         pub(super) on_subject_reordered: RefCell<Option<SubjectReorderedCallback>>,
         pub(super) on_scrolled: RefCell<Option<ScrolledCallback>>,
+        pub(super) on_zoom_changed: RefCell<Option<ZoomChangedCallback>>,
     }
 
     impl Default for ColloscopeGridCanvas {
@@ -363,6 +372,9 @@ mod imp {
                 width_hints: RefCell::new(ColumnWidthHints::default()),
                 width_overrides: Cell::new(ColumnWidthOverrides::default()),
                 frozen: Cell::new(true),
+                zoom: Cell::new(DEFAULT_ZOOM),
+                pinch_start_zoom: Cell::new(DEFAULT_ZOOM),
+                last_pointer: Cell::new(None),
                 scroll_x: Cell::new(0.0),
                 scroll_y: Cell::new(0.0),
                 viewport_w: Cell::new(0.0),
@@ -389,6 +401,7 @@ mod imp {
                 on_slot_reordered: RefCell::new(None),
                 on_subject_reordered: RefCell::new(None),
                 on_scrolled: RefCell::new(None),
+                on_zoom_changed: RefCell::new(None),
             }
         }
     }
@@ -543,7 +556,7 @@ mod imp {
             }
             obj.add_controller(click);
 
-            // Scroll controller: 2D touchpad + wheel (+ Shift-wheel horizontal)
+            // Scroll controller: 2D touchpad + wheel (+ Shift-wheel horizontal, Ctrl-wheel zoom)
             let scroll =
                 gtk::EventControllerScroll::new(gtk::EventControllerScrollFlags::BOTH_AXES);
             {
@@ -556,6 +569,31 @@ mod imp {
                 });
             }
             obj.add_controller(scroll);
+
+            // Pinch-to-zoom gesture (touchpad / touchscreen)
+            let zoom_gesture = gtk::GestureZoom::new();
+            {
+                let obj_weak = obj.downgrade();
+                zoom_gesture.connect_begin(move |_, _| {
+                    if let Some(obj) = obj_weak.upgrade() {
+                        obj.imp().pinch_start_zoom.set(obj.imp().zoom.get());
+                    }
+                });
+            }
+            {
+                let obj_weak = obj.downgrade();
+                zoom_gesture.connect_scale_changed(move |gesture, scale| {
+                    if let Some(obj) = obj_weak.upgrade() {
+                        let start_zoom = obj.imp().pinch_start_zoom.get();
+                        let (ax, ay) = gesture.bounding_box_center().unwrap_or_else(|| {
+                            let imp = obj.imp();
+                            (imp.viewport_w.get() * 0.5, imp.viewport_h.get() * 0.5)
+                        });
+                        obj.set_zoom_at(start_zoom * scale, ax, ay, true);
+                    }
+                });
+            }
+            obj.add_controller(zoom_gesture);
 
             // Dynamic tooltips
             obj.connect_query_tooltip(|widget, x, y, _keyboard_mode, tooltip| {
@@ -577,11 +615,12 @@ mod imp {
     impl WidgetImpl for ColloscopeGridCanvas {
         fn size_allocate(&self, width: i32, height: i32, baseline: i32) {
             self.parent_size_allocate(width, height, baseline);
-            let vw = width.max(0) as f64;
-            let vh = height.max(0) as f64;
-            self.viewport_w.set(vw);
-            self.viewport_h.set(vh);
+            let phys_vw = width.max(0) as f64;
+            let phys_vh = height.max(0) as f64;
+            self.viewport_w.set(phys_vw);
+            self.viewport_h.set(phys_vh);
 
+            let (vw, vh) = self.obj().logical_viewport();
             let (clamped_x, clamped_y) = {
                 let extra_h = self.obj().current_extra_height();
                 let layout = self.layout.borrow();
@@ -709,6 +748,81 @@ impl ColloscopeGridCanvas {
         *self.imp().on_scrolled.borrow_mut() = Some(Box::new(f));
     }
 
+    pub fn zoom(&self) -> f64 {
+        self.imp().zoom.get()
+    }
+
+    pub fn set_zoom(&self, zoom: f64) {
+        let imp = self.imp();
+        let anchor_x = imp.viewport_w.get() * 0.5;
+        let anchor_y = imp.viewport_h.get() * 0.5;
+        self.set_zoom_at(zoom, anchor_x, anchor_y, false);
+    }
+
+    pub fn set_on_zoom_changed<F>(&self, f: F)
+    where
+        F: Fn(f64) + 'static,
+    {
+        *self.imp().on_zoom_changed.borrow_mut() = Some(Box::new(f));
+    }
+
+    fn logical_viewport(&self) -> (f64, f64) {
+        let imp = self.imp();
+        let z = imp.zoom.get();
+        (imp.viewport_w.get() / z, imp.viewport_h.get() / z)
+    }
+
+    fn set_zoom_at(&self, new_zoom: f64, anchor_x: f64, anchor_y: f64, notify_cb: bool) {
+        let imp = self.imp();
+        let old_zoom = imp.zoom.get();
+        let clamped = clamp_zoom(new_zoom);
+        if (clamped - old_zoom).abs() < 1e-6 {
+            return;
+        }
+
+        let phys_vw = imp.viewport_w.get();
+        let phys_vh = imp.viewport_h.get();
+        let old_vw = phys_vw / old_zoom;
+        let old_vh = phys_vh / old_zoom;
+        let new_vw = phys_vw / clamped;
+        let new_vh = phys_vh / clamped;
+        let frozen = imp.frozen.get();
+        let extra_h = self.current_extra_height();
+
+        let (new_sx, new_sy) = {
+            let layout = imp.layout.borrow();
+            let frozen_left = if layout.effective_freeze_left(old_vw, frozen) {
+                layout.frozen_left_w
+            } else {
+                0.0
+            };
+            let frozen_top = if layout.effective_freeze_top(old_vh, frozen) {
+                layout.frozen_top_h
+            } else {
+                0.0
+            };
+            let sx =
+                scroll_after_zoom_1d(imp.scroll_x.get(), old_zoom, clamped, anchor_x, frozen_left);
+            let sy =
+                scroll_after_zoom_1d(imp.scroll_y.get(), old_zoom, clamped, anchor_y, frozen_top);
+            let max_x = layout.max_scroll_x(new_vw);
+            let max_y = (layout.total_height + extra_h - new_vh).max(0.0);
+            (sx.clamp(0.0, max_x), sy.clamp(0.0, max_y))
+        };
+
+        imp.zoom.set(clamped);
+        imp.scroll_x.set(new_sx);
+        imp.scroll_y.set(new_sy);
+
+        self.sync_adjustments();
+        self.notify_scrolled();
+        self.queue_draw();
+
+        if notify_cb && let Some(cb) = imp.on_zoom_changed.borrow().as_ref() {
+            cb(clamped);
+        }
+    }
+
     fn recompute_layout(&self) {
         let imp = self.imp();
         let layout = GridLayout::compute(
@@ -718,8 +832,7 @@ impl ColloscopeGridCanvas {
         );
         *imp.layout.borrow_mut() = layout;
 
-        let vw = imp.viewport_w.get();
-        let vh = imp.viewport_h.get();
+        let (vw, vh) = self.logical_viewport();
         let (sx, sy) =
             imp.layout
                 .borrow()
@@ -813,7 +926,7 @@ impl ColloscopeGridCanvas {
 
     fn drag_content_y(&self, cur_y: f64) -> f64 {
         let imp = self.imp();
-        let vh = imp.viewport_h.get();
+        let (_, vh) = self.logical_viewport();
         let frozen = imp.frozen.get();
         let eff_top = {
             let layout = imp.layout.borrow();
@@ -838,8 +951,7 @@ impl ColloscopeGridCanvas {
             (layout.total_width, layout.total_height, layout.week_col_w)
         };
         let extra_h = self.current_extra_height();
-        let vw = imp.viewport_w.get();
-        let vh = imp.viewport_h.get();
+        let (vw, vh) = self.logical_viewport();
         let sx = imp.scroll_x.get();
         let sy = imp.scroll_y.get();
 
@@ -970,20 +1082,23 @@ impl ColloscopeGridCanvas {
 
     fn handle_motion(&self, x: f64, y: f64) {
         let imp = self.imp();
+        imp.last_pointer.set(Some((x, y)));
         if !matches!(*imp.drag_mode.borrow(), DragMode::None) || imp.gap_state.borrow().is_some() {
             return;
         }
 
+        let z = imp.zoom.get();
+        let lx = x / z;
+        let ly = y / z;
         let sx = imp.scroll_x.get();
         let sy = imp.scroll_y.get();
-        let vw = imp.viewport_w.get();
-        let vh = imp.viewport_h.get();
+        let (vw, vh) = self.logical_viewport();
         let frozen = imp.frozen.get();
 
         if let Some(handle) = imp
             .layout
             .borrow()
-            .hit_test_resize_handle(x, y, sx, sy, vw, vh, frozen)
+            .hit_test_resize_handle(lx, ly, sx, sy, vw, vh, frozen)
         {
             if imp.hovered_resize.get() != Some(handle) || imp.hovered.get() != HitTarget::None {
                 imp.hovered_resize.set(Some(handle));
@@ -995,7 +1110,7 @@ impl ColloscopeGridCanvas {
         }
 
         let cleared_resize = imp.hovered_resize.take().is_some();
-        let target = imp.layout.borrow().hit_test(x, y, sx, sy, vw, vh, frozen);
+        let target = imp.layout.borrow().hit_test(lx, ly, sx, sy, vw, vh, frozen);
         if cleared_resize || imp.hovered.get() != target {
             imp.hovered.set(target);
             let cursor = {
@@ -1046,6 +1161,7 @@ impl ColloscopeGridCanvas {
 
     fn handle_leave(&self) {
         let imp = self.imp();
+        imp.last_pointer.set(None);
         if matches!(
             *imp.drag_mode.borrow(),
             DragMode::Resize { .. } | DragMode::ActiveSlot { .. } | DragMode::ActiveSubject { .. }
@@ -1063,17 +1179,19 @@ impl ColloscopeGridCanvas {
 
     fn handle_drag_begin(&self, start_x: f64, start_y: f64) {
         let imp = self.imp();
+        let z = imp.zoom.get();
+        let lx = start_x / z;
+        let ly = start_y / z;
         let sx = imp.scroll_x.get();
         let sy = imp.scroll_y.get();
-        let vw = imp.viewport_w.get();
-        let vh = imp.viewport_h.get();
+        let (vw, vh) = self.logical_viewport();
         let frozen = imp.frozen.get();
 
         // Priority 1: Column resize handles always win.
         if let Some(handle) = imp
             .layout
             .borrow()
-            .hit_test_resize_handle(start_x, start_y, sx, sy, vw, vh, frozen)
+            .hit_test_resize_handle(lx, ly, sx, sy, vw, vh, frozen)
         {
             let start_val = {
                 let layout = imp.layout.borrow();
@@ -1100,10 +1218,7 @@ impl ColloscopeGridCanvas {
         }
 
         // Priority 2: Potential slot or subject drag (commits once moved past DRAG_THRESHOLD_PX).
-        let target = imp
-            .layout
-            .borrow()
-            .hit_test(start_x, start_y, sx, sy, vw, vh, frozen);
+        let target = imp.layout.borrow().hit_test(lx, ly, sx, sy, vw, vh, frozen);
         let pending = {
             let model = imp.model.borrow();
             match target {
@@ -1120,8 +1235,8 @@ impl ColloscopeGridCanvas {
                             block_idx: s.subject_block_index,
                             local_idx,
                             label: format!("{} · {}", s.teacher_name, s.slot_time),
-                            start_x,
-                            start_y,
+                            start_x: lx,
+                            start_y: ly,
                         })
                     })
                 }
@@ -1136,8 +1251,8 @@ impl ColloscopeGridCanvas {
                                 subject_id: b.subject_id,
                                 block_idx,
                                 label: b.subject_name.clone(),
-                                start_x,
-                                start_y,
+                                start_x: lx,
+                                start_y: ly,
                             })
                     }
                 }
@@ -1151,6 +1266,9 @@ impl ColloscopeGridCanvas {
 
     fn handle_drag_update(&self, offset_x: f64, offset_y: f64) {
         let imp = self.imp();
+        let z = imp.zoom.get();
+        let lox = offset_x / z;
+        let loy = offset_y / z;
         let mode_snapshot = imp.drag_mode.borrow().clone();
         match mode_snapshot {
             DragMode::None => {}
@@ -1159,7 +1277,7 @@ impl ColloscopeGridCanvas {
                 start_val,
                 start_scroll_x,
             } => {
-                self.update_resize_drag(handle, start_val, start_scroll_x, offset_x);
+                self.update_resize_drag(handle, start_val, start_scroll_x, lox);
             }
             DragMode::PendingSlot {
                 slot_id,
@@ -1187,8 +1305,8 @@ impl ColloscopeGridCanvas {
                     *imp.drag_mode.borrow_mut() = DragMode::None;
                     return;
                 }
-                let cur_x = start_x + offset_x;
-                let cur_y = start_y + offset_y;
+                let cur_x = start_x + lox;
+                let cur_y = start_y + loy;
                 let content_y = self.drag_content_y(cur_y);
                 let active_insert = {
                     let layout = imp.layout.borrow();
@@ -1237,8 +1355,8 @@ impl ColloscopeGridCanvas {
                 start_y,
                 ..
             } => {
-                let cur_x = start_x + offset_x;
-                let cur_y = start_y + offset_y;
+                let cur_x = start_x + lox;
+                let cur_y = start_y + loy;
                 let content_y = self.drag_content_y(cur_y);
                 let first_row = imp
                     .model
@@ -1289,8 +1407,8 @@ impl ColloscopeGridCanvas {
                     *imp.drag_mode.borrow_mut() = DragMode::None;
                     return;
                 }
-                let cur_x = start_x + offset_x;
-                let cur_y = start_y + offset_y;
+                let cur_x = start_x + lox;
+                let cur_y = start_y + loy;
                 let content_y = self.drag_content_y(cur_y);
                 let active_insert = {
                     let layout = imp.layout.borrow();
@@ -1323,8 +1441,8 @@ impl ColloscopeGridCanvas {
                 start_y,
                 ..
             } => {
-                let cur_x = start_x + offset_x;
-                let cur_y = start_y + offset_y;
+                let cur_x = start_x + lox;
+                let cur_y = start_y + loy;
                 let content_y = self.drag_content_y(cur_y);
                 let active_insert = {
                     let layout = imp.layout.borrow();
@@ -1538,8 +1656,7 @@ impl ColloscopeGridCanvas {
 
     fn clamp_scroll_to_resting(&self) {
         let imp = self.imp();
-        let vw = imp.viewport_w.get();
-        let vh = imp.viewport_h.get();
+        let (vw, vh) = self.logical_viewport();
         let (clamped_x, clamped_y) =
             imp.layout
                 .borrow()
@@ -1658,7 +1775,7 @@ impl ColloscopeGridCanvas {
         let is_active_drag = active_drag_info.is_some();
 
         if let Some((cur_y, slot_block_idx)) = active_drag_info {
-            let vh = imp.viewport_h.get();
+            let (_, vh) = self.logical_viewport();
             let frozen = imp.frozen.get();
             let extra_h = self.current_extra_height();
             let (eff_top, global_max_sy, block_span) = {
@@ -1715,7 +1832,7 @@ impl ColloscopeGridCanvas {
         } else if needs_redraw {
             // Keep scroll_y smoothly clamped as gaps shrink (e.g. closing animation or
             // returning to the no-op zone) so the table bottom stays glued with no jump.
-            let vh = imp.viewport_h.get();
+            let (_, vh) = self.logical_viewport();
             let extra_h = self.current_extra_height();
             let max_sy = (imp.layout.borrow().total_height + extra_h - vh).max(0.0);
             let old_sy = imp.scroll_y.get();
@@ -1745,13 +1862,17 @@ impl ColloscopeGridCanvas {
 
     fn handle_click_pressed(&self, gesture: &gtk::GestureClick, n_press: i32, x: f64, y: f64) {
         let imp = self.imp();
+        let z = imp.zoom.get();
+        let lx = x / z;
+        let ly = y / z;
+        let (vw, vh) = self.logical_viewport();
         let handle = imp.layout.borrow().hit_test_resize_handle(
-            x,
-            y,
+            lx,
+            ly,
             imp.scroll_x.get(),
             imp.scroll_y.get(),
-            imp.viewport_w.get(),
-            imp.viewport_h.get(),
+            vw,
+            vh,
             imp.frozen.get(),
         );
         if let Some(handle) = handle {
@@ -1793,13 +1914,15 @@ impl ColloscopeGridCanvas {
 
     fn handle_click(&self, x: f64, y: f64) {
         let imp = self.imp();
-        let vw = imp.viewport_w.get();
-        let vh = imp.viewport_h.get();
+        let z = imp.zoom.get();
+        let lx = x / z;
+        let ly = y / z;
+        let (vw, vh) = self.logical_viewport();
         let sx = imp.scroll_x.get();
         let sy = imp.scroll_y.get();
         let frozen = imp.frozen.get();
 
-        let target = imp.layout.borrow().hit_test(x, y, sx, sy, vw, vh, frozen);
+        let target = imp.layout.borrow().hit_test(lx, ly, sx, sy, vw, vh, frozen);
         match target {
             HitTarget::Cell { row, col } => {
                 let clicked = {
@@ -1822,7 +1945,7 @@ impl ColloscopeGridCanvas {
                     return;
                 };
                 if let Some(cb) = imp.on_cell_clicked.borrow().as_ref() {
-                    cb(slot_id, week_id, rect_to_gdk(rect));
+                    cb(slot_id, week_id, rect_to_gdk(rect, z));
                 }
             }
             HitTarget::WeekHeader { col } => {
@@ -1837,7 +1960,7 @@ impl ColloscopeGridCanvas {
                     return;
                 };
                 if let Some(cb) = imp.on_week_header_clicked.borrow().as_ref() {
-                    cb(week_id, rect_to_gdk(rect));
+                    cb(week_id, rect_to_gdk(rect, z));
                 }
             }
             HitTarget::PeriodHeader { period_idx } => {
@@ -1858,7 +1981,7 @@ impl ColloscopeGridCanvas {
                     return;
                 };
                 if let Some(cb) = imp.on_period_header_clicked.borrow().as_ref() {
-                    cb(period_id, rect_to_gdk(rect));
+                    cb(period_id, rect_to_gdk(rect, z));
                 }
             }
             HitTarget::RowHeader { row } => {
@@ -1880,7 +2003,7 @@ impl ColloscopeGridCanvas {
                     return;
                 };
                 if let Some(cb) = imp.on_slot_cell_clicked.borrow().as_ref() {
-                    cb(slot_id, rect_to_gdk(rect));
+                    cb(slot_id, rect_to_gdk(rect, z));
                 }
             }
             HitTarget::SubjectBlockHeader { block_idx } => {
@@ -1901,7 +2024,7 @@ impl ColloscopeGridCanvas {
                     return;
                 };
                 if let Some(cb) = imp.on_subject_block_clicked.borrow().as_ref() {
-                    cb(subject_id, rect_to_gdk(rect));
+                    cb(subject_id, rect_to_gdk(rect, z));
                 }
             }
             HitTarget::EmptySubjectRow { row } => {
@@ -1930,7 +2053,7 @@ impl ColloscopeGridCanvas {
                             let top = (ry - sy).max(min_y);
                             let bottom = (ry + rh - sy).min(vh);
                             (bottom > top).then_some(Rect {
-                                x: x.clamp(0.0, (vw - 1.0).max(0.0)),
+                                x: lx.clamp(0.0, (vw - 1.0).max(0.0)),
                                 y: top,
                                 width: 1.0,
                                 height: bottom - top,
@@ -1941,7 +2064,7 @@ impl ColloscopeGridCanvas {
                     return;
                 };
                 if let Some(cb) = imp.on_empty_subject_row_clicked.borrow().as_ref() {
-                    cb(subject_id, rect_to_gdk(rect));
+                    cb(subject_id, rect_to_gdk(rect, z));
                 }
             }
             HitTarget::CornerHeader {
@@ -1958,7 +2081,7 @@ impl ColloscopeGridCanvas {
                     return;
                 };
                 if let Some(cb) = imp.on_subjects_corner_clicked.borrow().as_ref() {
-                    cb(rect_to_gdk(rect));
+                    cb(rect_to_gdk(rect, z));
                 }
             }
             HitTarget::CornerHeader {
@@ -1975,7 +2098,7 @@ impl ColloscopeGridCanvas {
                     return;
                 };
                 if let Some(cb) = imp.on_teachers_corner_clicked.borrow().as_ref() {
-                    cb(rect_to_gdk(rect));
+                    cb(rect_to_gdk(rect, z));
                 }
             }
             HitTarget::CornerHeader { .. } | HitTarget::None => {}
@@ -1989,19 +2112,29 @@ impl ColloscopeGridCanvas {
         dy: f64,
     ) -> glib::Propagation {
         let imp = self.imp();
-        let vw = imp.viewport_w.get();
-        let vh = imp.viewport_h.get();
+        let state = ctrl.current_event_state();
+
+        if state.contains(gdk::ModifierType::CONTROL_MASK) {
+            let new_zoom = zoom_from_wheel(imp.zoom.get(), ctrl, dy);
+            let (ax, ay) = imp
+                .last_pointer
+                .get()
+                .unwrap_or_else(|| (imp.viewport_w.get() * 0.5, imp.viewport_h.get() * 0.5));
+            self.set_zoom_at(new_zoom, ax, ay, true);
+            return glib::Propagation::Stop;
+        }
+
+        let z = imp.zoom.get();
+        let (vw, vh) = self.logical_viewport();
         let old_x = imp.scroll_x.get();
         let old_y = imp.scroll_y.get();
 
         let scale = match ctrl.unit() {
-            gdk::ScrollUnit::Surface => 1.0,
+            gdk::ScrollUnit::Surface => 1.0 / z,
             _ => WHEEL_SCROLL_STEP_PX,
         };
 
-        let shift_held = ctrl
-            .current_event_state()
-            .contains(gdk::ModifierType::SHIFT_MASK);
+        let shift_held = state.contains(gdk::ModifierType::SHIFT_MASK);
 
         let extra_h = self.current_extra_height();
         let is_active_reorder_drag = matches!(
@@ -2047,16 +2180,18 @@ impl ColloscopeGridCanvas {
             return false;
         }
 
+        let z = imp.zoom.get();
+        let lx = x / z;
+        let ly = y / z;
         let sx = imp.scroll_x.get();
         let sy = imp.scroll_y.get();
-        let vw = imp.viewport_w.get();
-        let vh = imp.viewport_h.get();
+        let (vw, vh) = self.logical_viewport();
         let frozen = imp.frozen.get();
 
         if imp
             .layout
             .borrow()
-            .hit_test_resize_handle(x, y, sx, sy, vw, vh, frozen)
+            .hit_test_resize_handle(lx, ly, sx, sy, vw, vh, frozen)
             .is_some()
         {
             tooltip.set_text(Some(
@@ -2065,7 +2200,7 @@ impl ColloscopeGridCanvas {
             return true;
         }
 
-        let target = imp.layout.borrow().hit_test(x, y, sx, sy, vw, vh, frozen);
+        let target = imp.layout.borrow().hit_test(lx, ly, sx, sy, vw, vh, frozen);
         let model = imp.model.borrow();
         let text: Option<String> = match target {
             HitTarget::Cell { row, col } => model
@@ -2127,11 +2262,14 @@ impl ColloscopeGridCanvas {
 
     fn draw_snapshot(&self, snapshot: &gtk::Snapshot) {
         let imp = self.imp();
-        let vw = imp.viewport_w.get();
-        let vh = imp.viewport_h.get();
-        if vw <= 0.0 || vh <= 0.0 {
+        let phys_vw = imp.viewport_w.get();
+        let phys_vh = imp.viewport_h.get();
+        if phys_vw <= 0.0 || phys_vh <= 0.0 {
             return;
         }
+        let z = imp.zoom.get();
+        let vw = phys_vw / z;
+        let vh = phys_vh / z;
 
         let model = imp.model.borrow();
         let layout = imp.layout.borrow();
@@ -2217,8 +2355,11 @@ impl ColloscopeGridCanvas {
         let pal = &model.palette;
         snapshot.append_color(
             &pal.background.to_rgba(1.0),
-            &graphene::Rect::new(0.0, 0.0, vw as f32, vh as f32),
+            &graphene::Rect::new(0.0, 0.0, phys_vw as f32, phys_vh as f32),
         );
+
+        snapshot.save();
+        snapshot.scale(z as f32, z as f32);
 
         let fonts = Fonts::from_base(self.base_font());
         let vis_cols = layout.visible_col_range(scroll_x, vw, freeze_left);
@@ -2415,6 +2556,8 @@ impl ColloscopeGridCanvas {
         if let Some((label, cur_x, cur_y)) = active_pill {
             self.draw_drag_pill(snapshot, &fonts, &pal.accent, label, cur_x, cur_y);
         }
+
+        snapshot.restore();
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -3843,10 +3986,9 @@ impl ColloscopeGridCanvas {
         let text_w = self.measure_text_width(label, &fonts.bold);
         let pill_w = (text_w + 24.0).clamp(80.0, 280.0);
         let pill_h = 30.0;
-        let px = (cur_x - pill_w / 2.0)
-            .clamp(4.0, (self.imp().viewport_w.get() - pill_w - 4.0).max(4.0));
-        let py = (cur_y - pill_h / 2.0)
-            .clamp(4.0, (self.imp().viewport_h.get() - pill_h - 4.0).max(4.0));
+        let (vw, vh) = self.logical_viewport();
+        let px = (cur_x - pill_w / 2.0).clamp(4.0, (vw - pill_w - 4.0).max(4.0));
+        let py = (cur_y - pill_h / 2.0).clamp(4.0, (vh - pill_h - 4.0).max(4.0));
         let pill = Rect {
             x: px,
             y: py,
@@ -4282,13 +4424,8 @@ fn non_placeholder_y_spans(
     spans
 }
 
-fn rect_to_gdk(rect: Rect) -> gdk::Rectangle {
-    gdk::Rectangle::new(
-        rect.x.round() as i32,
-        rect.y.round() as i32,
-        rect.width.round().max(1.0) as i32,
-        rect.height.round().max(1.0) as i32,
-    )
+fn rect_to_gdk(rect: Rect, zoom: f64) -> gdk::Rectangle {
+    scale_rect_to_gdk(rect.x, rect.y, rect.width, rect.height, zoom)
 }
 
 fn draw_diagonal_hatching(snapshot: &gtk::Snapshot, x: f64, y: f64, w: f64, h: f64, bg: Rgb) {
