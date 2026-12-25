@@ -1257,136 +1257,133 @@ impl DuplicatePeriodCanvas {
             &graphene::Rect::new(0.0, 0.0, phys_vw as f32, phys_vh as f32),
         );
 
-        snapshot.save();
-        snapshot.scale(z as f32, z as f32);
+        crate::editor::canvas_zoom::draw_scaled(snapshot, z, |snapshot| {
+            let vis_cols = layout.visible_col_range(scroll_x, vw, freeze_left);
+            let vis_rows = layout.visible_row_range(scroll_y, vh, freeze_top);
 
-        let vis_cols = layout.visible_col_range(scroll_x, vw, freeze_left);
-        let vis_rows = layout.visible_row_range(scroll_y, vh, freeze_top);
-
-        // 1. Body pane
-        let body_clip = graphene::Rect::new(
-            eff_left as f32,
-            eff_top as f32,
-            (vw - eff_left).max(0.0) as f32,
-            (vh - eff_top).max(0.0) as f32,
-        );
-        snapshot.push_clip(&body_clip);
-        snapshot.save();
-        snapshot.translate(&graphene::Point::new(-scroll_x as f32, -scroll_y as f32));
-        self.draw_body(
-            snapshot,
-            data,
-            &selected,
-            &visible_rows,
-            &layout,
-            &pal,
-            &fonts,
-            &vis_rows,
-            &vis_cols,
-        );
-        if !freeze_left {
-            self.draw_left_columns(
-                snapshot,
-                data,
-                &visible_rows,
-                &layout,
-                &pal,
-                &fonts,
-                &vis_rows,
-            );
-        }
-        if !freeze_top {
-            self.draw_top_headers(
-                snapshot, data, &selected, &layout, &pal, &fonts, &vis_cols, hovered,
-            );
-        }
-        if !freeze_left && !freeze_top {
-            self.draw_corner_header(snapshot, data, &layout, &pal, &fonts);
-        }
-        snapshot.restore();
-        snapshot.pop();
-
-        // 2. Frozen left columns
-        if freeze_left {
-            let left_clip = graphene::Rect::new(
-                0.0,
-                eff_top as f32,
+            // 1. Body pane
+            let body_clip = graphene::Rect::new(
                 eff_left as f32,
+                eff_top as f32,
+                (vw - eff_left).max(0.0) as f32,
                 (vh - eff_top).max(0.0) as f32,
             );
-            snapshot.push_clip(&left_clip);
+            snapshot.push_clip(&body_clip);
             snapshot.save();
-            snapshot.translate(&graphene::Point::new(0.0, -scroll_y as f32));
-            self.draw_left_columns(
+            snapshot.translate(&graphene::Point::new(-scroll_x as f32, -scroll_y as f32));
+            self.draw_body(
                 snapshot,
                 data,
+                &selected,
                 &visible_rows,
                 &layout,
                 &pal,
                 &fonts,
                 &vis_rows,
+                &vis_cols,
             );
+            if !freeze_left {
+                self.draw_left_columns(
+                    snapshot,
+                    data,
+                    &visible_rows,
+                    &layout,
+                    &pal,
+                    &fonts,
+                    &vis_rows,
+                );
+            }
+            if !freeze_top {
+                self.draw_top_headers(
+                    snapshot, data, &selected, &layout, &pal, &fonts, &vis_cols, hovered,
+                );
+            }
+            if !freeze_left && !freeze_top {
+                self.draw_corner_header(snapshot, data, &layout, &pal, &fonts);
+            }
             snapshot.restore();
             snapshot.pop();
-        }
 
-        // 3. Frozen top headers
-        if freeze_top {
-            let top_clip = graphene::Rect::new(
-                eff_left as f32,
-                0.0,
-                (vw - eff_left).max(0.0) as f32,
-                eff_top as f32,
-            );
-            snapshot.push_clip(&top_clip);
-            snapshot.save();
-            snapshot.translate(&graphene::Point::new(-scroll_x as f32, 0.0));
-            self.draw_top_headers(
-                snapshot, data, &selected, &layout, &pal, &fonts, &vis_cols, hovered,
-            );
-            snapshot.restore();
-            snapshot.pop();
-        }
+            // 2. Frozen left columns
+            if freeze_left {
+                let left_clip = graphene::Rect::new(
+                    0.0,
+                    eff_top as f32,
+                    eff_left as f32,
+                    (vh - eff_top).max(0.0) as f32,
+                );
+                snapshot.push_clip(&left_clip);
+                snapshot.save();
+                snapshot.translate(&graphene::Point::new(0.0, -scroll_y as f32));
+                self.draw_left_columns(
+                    snapshot,
+                    data,
+                    &visible_rows,
+                    &layout,
+                    &pal,
+                    &fonts,
+                    &vis_rows,
+                );
+                snapshot.restore();
+                snapshot.pop();
+            }
 
-        // 4. Corner header
-        if freeze_left || freeze_top {
-            let corner_x = if freeze_left { 0.0 } else { -scroll_x };
-            let corner_y = if freeze_top { 0.0 } else { -scroll_y };
-            let corner_clip = graphene::Rect::new(
-                0.0,
-                0.0,
-                if freeze_left { eff_left } else { vw } as f32,
-                if freeze_top { eff_top } else { vh } as f32,
-            );
-            snapshot.push_clip(&corner_clip);
-            snapshot.save();
-            snapshot.translate(&graphene::Point::new(corner_x as f32, corner_y as f32));
-            self.draw_corner_header(snapshot, data, &layout, &pal, &fonts);
-            snapshot.restore();
-            snapshot.pop();
-        }
+            // 3. Frozen top headers
+            if freeze_top {
+                let top_clip = graphene::Rect::new(
+                    eff_left as f32,
+                    0.0,
+                    (vw - eff_left).max(0.0) as f32,
+                    eff_top as f32,
+                );
+                snapshot.push_clip(&top_clip);
+                snapshot.save();
+                snapshot.translate(&graphene::Point::new(-scroll_x as f32, 0.0));
+                self.draw_top_headers(
+                    snapshot, data, &selected, &layout, &pal, &fonts, &vis_cols, hovered,
+                );
+                snapshot.restore();
+                snapshot.pop();
+            }
 
-        // 5. Drop shadows along freeze lines when scrolled
-        if freeze_left && scroll_x > 0.5 {
-            draw_vertical_shadow(
-                snapshot,
-                eff_left,
-                0.0,
-                FREEZE_SHADOW_SIZE,
-                vh.min(layout.total_height),
-            );
-        }
-        if freeze_top && scroll_y > 0.5 {
-            draw_horizontal_shadow(
-                snapshot,
-                0.0,
-                eff_top,
-                vw.min(layout.total_width),
-                FREEZE_SHADOW_SIZE,
-            );
-        }
+            // 4. Corner header
+            if freeze_left || freeze_top {
+                let corner_x = if freeze_left { 0.0 } else { -scroll_x };
+                let corner_y = if freeze_top { 0.0 } else { -scroll_y };
+                let corner_clip = graphene::Rect::new(
+                    0.0,
+                    0.0,
+                    if freeze_left { eff_left } else { vw } as f32,
+                    if freeze_top { eff_top } else { vh } as f32,
+                );
+                snapshot.push_clip(&corner_clip);
+                snapshot.save();
+                snapshot.translate(&graphene::Point::new(corner_x as f32, corner_y as f32));
+                self.draw_corner_header(snapshot, data, &layout, &pal, &fonts);
+                snapshot.restore();
+                snapshot.pop();
+            }
 
-        snapshot.restore();
+            // 5. Drop shadows along freeze lines when scrolled
+            if freeze_left && scroll_x > 0.5 {
+                draw_vertical_shadow(
+                    snapshot,
+                    eff_left,
+                    0.0,
+                    FREEZE_SHADOW_SIZE,
+                    vh.min(layout.total_height),
+                );
+            }
+            if freeze_top && scroll_y > 0.5 {
+                draw_horizontal_shadow(
+                    snapshot,
+                    0.0,
+                    eff_top,
+                    vw.min(layout.total_width),
+                    FREEZE_SHADOW_SIZE,
+                );
+            }
+        });
     }
 
     #[allow(clippy::too_many_arguments)]

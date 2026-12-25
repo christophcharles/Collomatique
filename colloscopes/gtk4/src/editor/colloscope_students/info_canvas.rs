@@ -1057,178 +1057,175 @@ impl StudentsInfoCanvas {
             &graphene::Rect::new(0.0, 0.0, phys_vw as f32, phys_vh as f32),
         );
 
-        snapshot.save();
-        snapshot.scale(z as f32, z as f32);
+        crate::editor::canvas_zoom::draw_scaled(snapshot, z, |snapshot| {
+            let fonts = Fonts::from_base(self.base_font());
+            let vis_period_cols = layout.visible_period_col_range(scroll_x, vw, freeze_left);
+            let vis_rows = layout.visible_rows(scroll_y, vh, freeze_top);
 
-        let fonts = Fonts::from_base(self.base_font());
-        let vis_period_cols = layout.visible_period_col_range(scroll_x, vw, freeze_left);
-        let vis_rows = layout.visible_rows(scroll_y, vh, freeze_top);
-
-        // 1. Body pane (cells, plus unfrozen headers if applicable)
-        let body_clip = graphene::Rect::new(
-            eff_left as f32,
-            eff_top as f32,
-            (vw - eff_left).max(0.0) as f32,
-            (vh - eff_top).max(0.0) as f32,
-        );
-        snapshot.push_clip(&body_clip);
-        snapshot.save();
-        snapshot.translate(&graphene::Point::new(-scroll_x as f32, -scroll_y as f32));
-        self.draw_body(
-            snapshot,
-            &model,
-            &layout,
-            &pal,
-            &fonts,
-            &vis_rows,
-            &vis_period_cols,
-            hovered,
-            open_target,
-            active_row,
-            active_col,
-        );
-        if !freeze_left {
-            self.draw_left_columns(
-                snapshot,
-                &model,
-                &layout,
-                &pal,
-                &fonts,
-                &vis_rows,
-                active_row,
-                hovered,
-                open_target,
-            );
-        }
-        if !freeze_top {
-            self.draw_top_headers(
-                snapshot,
-                &model,
-                &layout,
-                &pal,
-                &fonts,
-                &vis_period_cols,
-                active_col,
-                hovered,
-                open_target,
-            );
-        }
-        if !freeze_left && !freeze_top {
-            self.draw_corner_header(snapshot, &layout, &pal, &fonts, hovered, open_target);
-        }
-        snapshot.restore();
-        snapshot.pop();
-
-        // 2. Frozen left columns (Nom | Prénom)
-        if freeze_left {
-            let left_clip = graphene::Rect::new(
-                0.0,
-                eff_top as f32,
+            // 1. Body pane (cells, plus unfrozen headers if applicable)
+            let body_clip = graphene::Rect::new(
                 eff_left as f32,
+                eff_top as f32,
+                (vw - eff_left).max(0.0) as f32,
                 (vh - eff_top).max(0.0) as f32,
             );
-            snapshot.push_clip(&left_clip);
+            snapshot.push_clip(&body_clip);
             snapshot.save();
-            snapshot.translate(&graphene::Point::new(0.0, -scroll_y as f32));
-            self.draw_left_columns(
+            snapshot.translate(&graphene::Point::new(-scroll_x as f32, -scroll_y as f32));
+            self.draw_body(
                 snapshot,
                 &model,
                 &layout,
                 &pal,
                 &fonts,
                 &vis_rows,
-                active_row,
-                hovered,
-                open_target,
-            );
-            snapshot.restore();
-            snapshot.pop();
-        }
-
-        // 3. Frozen top headers (E-mail | Téléphone | Période 1 | Période 2 | ...)
-        if freeze_top {
-            let top_clip = graphene::Rect::new(
-                eff_left as f32,
-                0.0,
-                (vw - eff_left).max(0.0) as f32,
-                eff_top as f32,
-            );
-            snapshot.push_clip(&top_clip);
-            snapshot.save();
-            snapshot.translate(&graphene::Point::new(-scroll_x as f32, 0.0));
-            self.draw_top_headers(
-                snapshot,
-                &model,
-                &layout,
-                &pal,
-                &fonts,
                 &vis_period_cols,
-                active_col,
                 hovered,
                 open_target,
+                active_row,
+                active_col,
             );
+            if !freeze_left {
+                self.draw_left_columns(
+                    snapshot,
+                    &model,
+                    &layout,
+                    &pal,
+                    &fonts,
+                    &vis_rows,
+                    active_row,
+                    hovered,
+                    open_target,
+                );
+            }
+            if !freeze_top {
+                self.draw_top_headers(
+                    snapshot,
+                    &model,
+                    &layout,
+                    &pal,
+                    &fonts,
+                    &vis_period_cols,
+                    active_col,
+                    hovered,
+                    open_target,
+                );
+            }
+            if !freeze_left && !freeze_top {
+                self.draw_corner_header(snapshot, &layout, &pal, &fonts, hovered, open_target);
+            }
             snapshot.restore();
             snapshot.pop();
-        }
 
-        // 4. Corner header (Nom | Prénom header, unified StudentsHeader target)
-        if freeze_left || freeze_top {
-            let corner_x = if freeze_left { 0.0 } else { -scroll_x };
-            let corner_y = if freeze_top { 0.0 } else { -scroll_y };
-            let corner_clip = graphene::Rect::new(
-                0.0,
-                0.0,
-                if freeze_left { eff_left } else { vw } as f32,
-                if freeze_top { eff_top } else { vh } as f32,
-            );
-            snapshot.push_clip(&corner_clip);
-            snapshot.save();
-            snapshot.translate(&graphene::Point::new(corner_x as f32, corner_y as f32));
-            self.draw_corner_header(snapshot, &layout, &pal, &fonts, hovered, open_target);
-            snapshot.restore();
-            snapshot.pop();
-        }
+            // 2. Frozen left columns (Nom | Prénom)
+            if freeze_left {
+                let left_clip = graphene::Rect::new(
+                    0.0,
+                    eff_top as f32,
+                    eff_left as f32,
+                    (vh - eff_top).max(0.0) as f32,
+                );
+                snapshot.push_clip(&left_clip);
+                snapshot.save();
+                snapshot.translate(&graphene::Point::new(0.0, -scroll_y as f32));
+                self.draw_left_columns(
+                    snapshot,
+                    &model,
+                    &layout,
+                    &pal,
+                    &fonts,
+                    &vis_rows,
+                    active_row,
+                    hovered,
+                    open_target,
+                );
+                snapshot.restore();
+                snapshot.pop();
+            }
 
-        // 5. Subtle drop shadows along active freeze lines when scrolled
-        if freeze_left && scroll_x > 0.5 {
-            draw_vertical_shadow(
-                snapshot,
-                eff_left,
-                0.0,
-                FREEZE_SHADOW_SIZE,
-                vh.min(layout.total_height),
-            );
-        }
-        if freeze_top && scroll_y > 0.5 {
-            draw_horizontal_shadow(
-                snapshot,
-                0.0,
-                eff_top,
-                vw.min(layout.total_width),
-                FREEZE_SHADOW_SIZE,
-            );
-        }
+            // 3. Frozen top headers (E-mail | Téléphone | Période 1 | Période 2 | ...)
+            if freeze_top {
+                let top_clip = graphene::Rect::new(
+                    eff_left as f32,
+                    0.0,
+                    (vw - eff_left).max(0.0) as f32,
+                    eff_top as f32,
+                );
+                snapshot.push_clip(&top_clip);
+                snapshot.save();
+                snapshot.translate(&graphene::Point::new(-scroll_x as f32, 0.0));
+                self.draw_top_headers(
+                    snapshot,
+                    &model,
+                    &layout,
+                    &pal,
+                    &fonts,
+                    &vis_period_cols,
+                    active_col,
+                    hovered,
+                    open_target,
+                );
+                snapshot.restore();
+                snapshot.pop();
+            }
 
-        // 6. Visual indicator for hovered / active column resize handle
-        let active_handle = imp.active_resize.get().map(|(h, _)| h);
-        if let Some(handle) = active_handle.or(imp.hovered_resize.get()) {
-            self.draw_resize_indicator(
-                snapshot,
-                &layout,
-                pal.accent,
-                handle,
-                active_handle.is_some(),
-                scroll_x,
-                scroll_y,
-                vw,
-                vh,
-                freeze_left,
-                freeze_top,
-                eff_left,
-            );
-        }
+            // 4. Corner header (Nom | Prénom header, unified StudentsHeader target)
+            if freeze_left || freeze_top {
+                let corner_x = if freeze_left { 0.0 } else { -scroll_x };
+                let corner_y = if freeze_top { 0.0 } else { -scroll_y };
+                let corner_clip = graphene::Rect::new(
+                    0.0,
+                    0.0,
+                    if freeze_left { eff_left } else { vw } as f32,
+                    if freeze_top { eff_top } else { vh } as f32,
+                );
+                snapshot.push_clip(&corner_clip);
+                snapshot.save();
+                snapshot.translate(&graphene::Point::new(corner_x as f32, corner_y as f32));
+                self.draw_corner_header(snapshot, &layout, &pal, &fonts, hovered, open_target);
+                snapshot.restore();
+                snapshot.pop();
+            }
 
-        snapshot.restore();
+            // 5. Subtle drop shadows along active freeze lines when scrolled
+            if freeze_left && scroll_x > 0.5 {
+                draw_vertical_shadow(
+                    snapshot,
+                    eff_left,
+                    0.0,
+                    FREEZE_SHADOW_SIZE,
+                    vh.min(layout.total_height),
+                );
+            }
+            if freeze_top && scroll_y > 0.5 {
+                draw_horizontal_shadow(
+                    snapshot,
+                    0.0,
+                    eff_top,
+                    vw.min(layout.total_width),
+                    FREEZE_SHADOW_SIZE,
+                );
+            }
+
+            // 6. Visual indicator for hovered / active column resize handle
+            let active_handle = imp.active_resize.get().map(|(h, _)| h);
+            if let Some(handle) = active_handle.or(imp.hovered_resize.get()) {
+                self.draw_resize_indicator(
+                    snapshot,
+                    &layout,
+                    pal.accent,
+                    handle,
+                    active_handle.is_some(),
+                    scroll_x,
+                    scroll_y,
+                    vw,
+                    vh,
+                    freeze_left,
+                    freeze_top,
+                    eff_left,
+                );
+            }
+        });
     }
 
     #[allow(clippy::too_many_arguments)]

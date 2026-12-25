@@ -1362,72 +1362,69 @@ impl PerGroupListCanvas {
             _ => (None, None, None),
         };
 
-        snapshot.save();
-        snapshot.scale(z as f32, z as f32);
-
-        // 1. Left card: Groups table
-        self.draw_groups_card(
-            snapshot,
-            &model,
-            &layout,
-            &fonts,
-            groups_sy,
-            frozen,
-            hovered,
-            open_target,
-            dragging_student,
-            drag_source,
-            drag_drop_target,
-        );
-
-        // 2. Right card: Floating "Sans groupe" vessel
-        self.draw_vessel_card(
-            snapshot,
-            &model,
-            &layout,
-            &fonts,
-            vessel_sy,
-            hovered,
-            open_target,
-            dragging_student,
-            drag_source,
-            drag_drop_target,
-        );
-
-        // 3. Resize handle indicator
-        let active_resize = match &drag_mode {
-            DragMode::Resize { handle, .. } => Some(*handle),
-            _ => None,
-        };
-        if let Some(handle) = active_resize.or(imp.hovered_resize.get()) {
-            self.draw_resize_indicator(
+        crate::editor::canvas_zoom::draw_scaled(snapshot, z, |snapshot| {
+            // 1. Left card: Groups table
+            self.draw_groups_card(
                 snapshot,
+                &model,
                 &layout,
-                model.palette.accent,
-                handle,
-                active_resize.is_some(),
-            );
-        }
-
-        // 4. Floating drag pill on top of both cards
-        if let DragMode::ActiveStudent {
-            label,
-            cur_x,
-            cur_y,
-            ..
-        } = &drag_mode
-        {
-            self.draw_drag_pill(
-                snapshot,
                 &fonts,
-                &model.palette.accent,
-                label,
-                *cur_x,
-                *cur_y,
+                groups_sy,
+                frozen,
+                hovered,
+                open_target,
+                dragging_student,
+                drag_source,
+                drag_drop_target,
             );
-        }
 
-        snapshot.restore();
+            // 2. Right card: Floating "Sans groupe" vessel
+            self.draw_vessel_card(
+                snapshot,
+                &model,
+                &layout,
+                &fonts,
+                vessel_sy,
+                hovered,
+                open_target,
+                dragging_student,
+                drag_source,
+                drag_drop_target,
+            );
+
+            // 3. Resize handle indicator
+            let active_resize = match &drag_mode {
+                DragMode::Resize { handle, .. } => Some(*handle),
+                _ => None,
+            };
+            if let Some(handle) = active_resize.or(imp.hovered_resize.get()) {
+                self.draw_resize_indicator(
+                    snapshot,
+                    &layout,
+                    model.palette.accent,
+                    handle,
+                    active_resize.is_some(),
+                );
+            }
+
+            // 4. Floating drag pill on top of both cards
+            if let DragMode::ActiveStudent {
+                label,
+                cur_x,
+                cur_y,
+                ..
+            } = &drag_mode
+            {
+                self.draw_drag_pill(
+                    snapshot,
+                    &fonts,
+                    &model.palette.accent,
+                    label,
+                    *cur_x,
+                    *cur_y,
+                );
+            }
+        });
     }
 
     #[allow(clippy::too_many_arguments)]

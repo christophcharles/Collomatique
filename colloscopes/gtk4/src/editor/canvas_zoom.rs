@@ -3,7 +3,7 @@
 
 use gtk::gdk;
 use gtk::glib;
-use gtk::prelude::{AdjustmentExt, BoxExt, ButtonExt, IsA, WidgetExt};
+use gtk::prelude::{AdjustmentExt, BoxExt, ButtonExt, IsA, SnapshotExt, WidgetExt};
 use relm4::gtk;
 
 pub const MIN_ZOOM: f64 = 0.50;
@@ -18,6 +18,29 @@ pub const ZOOM_STEPS: &[f64] = &[
 
 const ZOOM_EPSILON: f64 = 0.005;
 const SCROLLBAR_SHOW_HYSTERESIS_PX: f64 = 16.0;
+
+/// Draws `draw` at logical 1:1 scale and scales the resulting render node by
+/// `zoom` into `snapshot`.
+///
+/// Rendering into an intermediate [`gtk::Snapshot`] and appending the finalized
+/// `gsk::RenderNode` under a single outer `scale(zoom, zoom)` avoids an
+/// upstream GTK4 bug in `gtk_snapshot_append_cairo` where a combined `scale` +
+/// `translate` on the same snapshot applies the scale factor twice to the Cairo
+/// translation (`x0 = -scroll * zoom * zoom`).
+pub fn draw_scaled(snapshot: &gtk::Snapshot, zoom: f64, draw: impl FnOnce(&gtk::Snapshot)) {
+    if (zoom - DEFAULT_ZOOM).abs() < 1e-6 {
+        draw(snapshot);
+        return;
+    }
+    let child = gtk::Snapshot::new();
+    draw(&child);
+    if let Some(node) = child.to_node() {
+        snapshot.save();
+        snapshot.scale(zoom as f32, zoom as f32);
+        snapshot.append_node(&node);
+        snapshot.restore();
+    }
+}
 
 /// Hides a canvas scrollbar when content fits inside the viewport, using a
 /// physical-pixel hysteresis band so borderline sizes never oscillate across
@@ -338,5 +361,48 @@ mod tests {
         assert_eq!(format_zoom_percent(1.0), "100 %");
         assert_eq!(format_zoom_percent(0.75), "75 %");
         assert_eq!(format_zoom_percent(1.254), "125 %");
+    }
+
+    #[test]
+    fn draw_scaled_keeps_cairo_aligned_with_color_under_scroll() {
+        use gtk::graphene;
+        use gtk::gsk;
+
+        // Draw into a fresh 1:1 child snapshot (avoiding gtk::init() in headless unit tests)
+        // and wrap in an outer scale(1.5, 1.5), mirroring `draw_scaled`.
+        let child: gtk::Snapshot = gtk::glib::Object::new();
+        child.push_clip(&graphene::Rect::new(0.0, 0.0, 400.0, 400.0));
+        child.save();
+        child.translate(&graphene::Point::new(-100.0, -200.0));
+        child.append_color(
+            &gdk::RGBA::RED,
+            &graphene::Rect::new(100.0, 200.0, 50.0, 50.0),
+        );
+        let cr = child.append_cairo(&graphene::Rect::new(100.0, 200.0, 50.0, 50.0));
+        let (dx, dy) = cr.user_to_device(100.0, 200.0);
+        assert!(
+            dx.abs() < 1e-6 && dy.abs() < 1e-6,
+            "expected Cairo (100,200) to map to (0,0), got ({dx}, {dy})"
+        );
+        drop(cr);
+        child.restore();
+        child.pop();
+
+        let outer: gtk::Snapshot = gtk::glib::Object::new();
+        outer.save();
+        outer.scale(1.5, 1.5);
+        let child_node = child.to_node().expect("child snapshot produces a node");
+        outer.append_node(&child_node);
+        outer.restore();
+
+        let root = outer.to_node().expect("outer snapshot produces a node");
+        let transform_node = root
+            .downcast::<gsk::TransformNode>()
+            .expect("outer scale wraps child in a TransformNode");
+        let bounds = transform_node.bounds();
+        assert!((bounds.x() - 0.0).abs() < 1e-4);
+        assert!((bounds.y() - 0.0).abs() < 1e-4);
+        assert!((bounds.width() - 75.0).abs() < 1e-4);
+        assert!((bounds.height() - 75.0).abs() < 1e-4);
     }
 }
