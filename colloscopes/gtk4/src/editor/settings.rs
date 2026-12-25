@@ -1,12 +1,12 @@
 use adw::prelude::{ActionRowExt, PreferencesRowExt};
-use gtk::prelude::{BoxExt, ButtonExt, ListBoxRowExt, OrientableExt, WidgetExt};
+use gtk::prelude::{BoxExt, ButtonExt, ListBoxRowExt, ObjectExt, OrientableExt, WidgetExt};
 use relm4::FactorySender;
 use relm4::factory::FactoryView;
 use relm4::prelude::{DynamicIndex, FactoryComponent, FactoryVecDeque};
 use relm4::{Component, ComponentController, ComponentParts, ComponentSender, Controller};
 use relm4::{adw, gtk};
 
-mod limits_dialog;
+pub(crate) mod limits_dialog;
 
 use collomatique_ops::SettingsUpdateOp;
 
@@ -17,10 +17,10 @@ pub enum SettingsInput {
         collomatique_state_colloscopes::settings::Settings,
     ),
 
-    EditGlobalLimits,
     EditStudentLimits(collomatique_state_colloscopes::StudentId),
     DeleteStudentLimits(collomatique_state_colloscopes::StudentId),
     LimitsAccepted(collomatique_state_colloscopes::settings::Limits),
+    OpenBalancing,
     /// A dialog of this panel just closed. The panel hosts no window of its
     /// own, so it passes the request up to the editor.
     PresentParent,
@@ -29,6 +29,7 @@ pub enum SettingsInput {
 #[derive(Debug)]
 pub enum SettingsOutput {
     UpdateOp(SettingsUpdateOp),
+    OpenBalancing,
     /// A dialog of this panel just closed: the window underneath should be
     /// brought back to the front, because Windows will not do it on its own.
     PresentParent,
@@ -71,7 +72,7 @@ impl Component for Settings {
                     set_margin_end: 18,
                     set_spacing: 30,
 
-                    // Section 1: Global settings
+                    // Section 1: Global settings (read-only summary + link to Balancing)
                     gtk::Box {
                         set_orientation: gtk::Orientation::Vertical,
                         set_spacing: 16,
@@ -80,10 +81,64 @@ impl Component for Settings {
                             set_orientation: gtk::Orientation::Vertical,
                             set_spacing: 2,
 
-                            gtk::Label {
-                                add_css_class: "title-4",
-                                set_halign: gtk::Align::Start,
-                                set_label: "Paramètres globaux",
+                            gtk::Box {
+                                set_hexpand: true,
+                                set_orientation: gtk::Orientation::Horizontal,
+                                set_spacing: 8,
+                                set_valign: gtk::Align::Center,
+
+                                gtk::Label {
+                                    add_css_class: "title-3",
+                                    set_halign: gtk::Align::Start,
+                                    set_valign: gtk::Align::Center,
+                                    set_label: "Paramètres globaux",
+                                },
+
+                                #[name(options_menu_button)]
+                                gtk::MenuButton {
+                                    set_icon_name: "view-more-symbolic",
+                                    add_css_class: "flat",
+                                    add_css_class: "circular",
+                                    set_valign: gtk::Align::Center,
+                                    set_tooltip_text: Some("Options des paramètres globaux"),
+                                    #[wrap(Some)]
+                                    set_popover = &gtk::Popover {
+                                        gtk::Box {
+                                            set_orientation: gtk::Orientation::Vertical,
+                                            set_spacing: 2,
+                                            set_margin_top: 6,
+                                            set_margin_bottom: 6,
+                                            set_margin_start: 6,
+                                            set_margin_end: 6,
+                                            set_width_request: 260,
+
+                                            #[name(open_balancing_btn)]
+                                            gtk::Button {
+                                                add_css_class: "flat",
+                                                set_hexpand: true,
+                                                set_tooltip_text: Some(
+                                                    "Ouvrir le panneau Équilibrage des colles",
+                                                ),
+
+                                                gtk::Box {
+                                                    set_orientation: gtk::Orientation::Horizontal,
+                                                    set_spacing: 8,
+
+                                                    gtk::Image {
+                                                        set_icon_name: Some("media-playlist-shuffle-symbolic"),
+                                                    },
+
+                                                    gtk::Label {
+                                                        set_use_markup: false,
+                                                        set_halign: gtk::Align::Start,
+                                                        set_xalign: 0.0,
+                                                        set_label: "Modifier dans Équilibrage des colles",
+                                                    },
+                                                },
+                                            },
+                                        },
+                                    },
+                                },
                             },
 
                             gtk::Label {
@@ -104,18 +159,10 @@ impl Component for Settings {
                             adw::ActionRow {
                                 set_use_markup: false,
                                 set_activatable: false,
+                                set_subtitle_lines: 0,
                                 set_title: "Limites par défaut",
                                 #[watch]
                                 set_subtitle: &limits_to_string(&model.settings.global),
-
-                                add_suffix = &gtk::Button {
-                                    set_icon_name: "document-edit-symbolic",
-                                    add_css_class: "flat",
-                                    add_css_class: "circular",
-                                    set_valign: gtk::Align::Center,
-                                    set_tooltip_text: Some("Modifier les paramètres globaux"),
-                                    connect_clicked => SettingsInput::EditGlobalLimits,
-                                },
                             },
                         },
                     },
@@ -130,7 +177,7 @@ impl Component for Settings {
                             set_spacing: 2,
 
                             gtk::Label {
-                                add_css_class: "title-4",
+                                add_css_class: "title-3",
                                 set_halign: gtk::Align::Start,
                                 set_label: "Paramètres par élève",
                             },
@@ -226,6 +273,17 @@ impl Component for Settings {
         let students_widget = model.student_entries.widget();
         let widgets = view_output!();
 
+        {
+            let input_sender = sender.input_sender().clone();
+            let menu_weak = widgets.options_menu_button.downgrade();
+            widgets.open_balancing_btn.connect_clicked(move |_| {
+                if let Some(btn) = menu_weak.upgrade() {
+                    btn.popdown();
+                }
+                input_sender.emit(SettingsInput::OpenBalancing);
+            });
+        }
+
         ComponentParts { model, widgets }
     }
 
@@ -235,16 +293,6 @@ impl Component for Settings {
                 self.students = students;
                 self.settings = settings;
                 self.update_student_entries();
-            }
-            SettingsInput::EditGlobalLimits => {
-                self.edit_reason = None;
-                self.dialog
-                    .sender()
-                    .send(limits_dialog::DialogInput::Show(
-                        self.settings.global.clone(),
-                        None,
-                    ))
-                    .unwrap();
             }
             SettingsInput::EditStudentLimits(student_id) => {
                 self.edit_reason = Some(student_id);
@@ -275,22 +323,18 @@ impl Component for Settings {
                     ))
                     .unwrap();
             }
-            SettingsInput::LimitsAccepted(limits) => match self.edit_reason.take() {
-                Some(student_id) => {
+            SettingsInput::LimitsAccepted(limits) => {
+                if let Some(student_id) = self.edit_reason.take() {
                     sender
                         .output(SettingsOutput::UpdateOp(
                             SettingsUpdateOp::UpdateStudentLimits(student_id, limits),
                         ))
                         .unwrap();
                 }
-                None => {
-                    sender
-                        .output(SettingsOutput::UpdateOp(
-                            SettingsUpdateOp::UpdateGlobalLimits(limits),
-                        ))
-                        .unwrap();
-                }
-            },
+            }
+            SettingsInput::OpenBalancing => {
+                sender.output(SettingsOutput::OpenBalancing).unwrap();
+            }
             SettingsInput::PresentParent => {
                 sender.output(SettingsOutput::PresentParent).unwrap();
             }
@@ -363,7 +407,9 @@ fn soft_less_than(soft: bool) -> String {
     }
 }
 
-fn limits_to_string(limits: &collomatique_state_colloscopes::settings::Limits) -> String {
+pub(crate) fn limits_to_string(
+    limits: &collomatique_state_colloscopes::settings::Limits,
+) -> String {
     let mut parts = vec![];
 
     if limits.interrogations_per_week_max.is_some() || limits.interrogations_per_week_min.is_some()

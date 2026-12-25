@@ -1,5 +1,5 @@
 use adw::prelude::{ActionRowExt, PreferencesRowExt};
-use gtk::prelude::{BoxExt, ButtonExt, ListBoxRowExt, OrientableExt, WidgetExt};
+use gtk::prelude::{BoxExt, ButtonExt, ListBoxRowExt, ObjectExt, OrientableExt, WidgetExt};
 use relm4::FactorySender;
 use relm4::factory::FactoryView;
 use relm4::prelude::{DynamicIndex, FactoryComponent, FactoryVecDeque};
@@ -8,7 +8,7 @@ use relm4::{adw, gtk};
 
 mod options_dialog;
 
-use collomatique_ops::BalancingUpdateOp;
+use collomatique_ops::{BalancingUpdateOp, SettingsUpdateOp};
 use collomatique_state_colloscopes::balancing::BalancingOptions;
 use collomatique_state_colloscopes::ids::SubjectId;
 
@@ -17,7 +17,12 @@ pub enum BalancingInput {
     Update(
         collomatique_state_colloscopes::subjects::Subjects,
         collomatique_state_colloscopes::balancing::Balancing,
+        collomatique_state_colloscopes::settings::Settings,
     ),
+
+    EditGlobalLimits,
+    GlobalLimitsAccepted(collomatique_state_colloscopes::settings::Limits),
+    OpenStudentSettings,
 
     EditGlobalOptions,
     EditSubjectOptions(SubjectId),
@@ -31,6 +36,8 @@ pub enum BalancingInput {
 #[derive(Debug)]
 pub enum BalancingOutput {
     UpdateOp(BalancingUpdateOp),
+    UpdateSettingsOp(SettingsUpdateOp),
+    OpenStudentSettings,
     /// A dialog of this panel just closed: the window underneath should be
     /// brought back to the front, because Windows will not do it on its own.
     PresentParent,
@@ -39,10 +46,12 @@ pub enum BalancingOutput {
 pub struct Balancing {
     subjects: collomatique_state_colloscopes::subjects::Subjects,
     balancing: collomatique_state_colloscopes::balancing::Balancing,
+    settings: collomatique_state_colloscopes::settings::Settings,
 
     subject_entries: FactoryVecDeque<SubjectEntry>,
     edit_reason: Option<SubjectId>,
     dialog: Controller<options_dialog::Dialog>,
+    limits_dialog: Controller<super::settings::limits_dialog::Dialog>,
 }
 
 #[relm4::component(pub)]
@@ -71,9 +80,9 @@ impl Component for Balancing {
                     set_margin_bottom: 32,
                     set_margin_start: 18,
                     set_margin_end: 18,
-                    set_spacing: 30,
+                    set_spacing: 32,
 
-                    // Section 1: Global balancing options
+                    // Section 1: Global student limits
                     gtk::Box {
                         set_orientation: gtk::Orientation::Vertical,
                         set_spacing: 16,
@@ -82,10 +91,64 @@ impl Component for Balancing {
                             set_orientation: gtk::Orientation::Vertical,
                             set_spacing: 2,
 
-                            gtk::Label {
-                                add_css_class: "title-4",
-                                set_halign: gtk::Align::Start,
-                                set_label: "Paramètres globaux",
+                            gtk::Box {
+                                set_hexpand: true,
+                                set_orientation: gtk::Orientation::Horizontal,
+                                set_spacing: 8,
+                                set_valign: gtk::Align::Center,
+
+                                gtk::Label {
+                                    add_css_class: "title-3",
+                                    set_halign: gtk::Align::Start,
+                                    set_valign: gtk::Align::Center,
+                                    set_label: "Limites par élève",
+                                },
+
+                                #[name(limits_menu_button)]
+                                gtk::MenuButton {
+                                    set_icon_name: "view-more-symbolic",
+                                    add_css_class: "flat",
+                                    add_css_class: "circular",
+                                    set_valign: gtk::Align::Center,
+                                    set_tooltip_text: Some("Options des limites par élève"),
+                                    #[wrap(Some)]
+                                    set_popover = &gtk::Popover {
+                                        gtk::Box {
+                                            set_orientation: gtk::Orientation::Vertical,
+                                            set_spacing: 2,
+                                            set_margin_top: 6,
+                                            set_margin_bottom: 6,
+                                            set_margin_start: 6,
+                                            set_margin_end: 6,
+                                            set_width_request: 260,
+
+                                            #[name(open_student_settings_btn)]
+                                            gtk::Button {
+                                                add_css_class: "flat",
+                                                set_hexpand: true,
+                                                set_tooltip_text: Some(
+                                                    "Ouvrir le panneau Équilibrage par élève",
+                                                ),
+
+                                                gtk::Box {
+                                                    set_orientation: gtk::Orientation::Horizontal,
+                                                    set_spacing: 8,
+
+                                                    gtk::Image {
+                                                        set_icon_name: Some("preferences-system-symbolic"),
+                                                    },
+
+                                                    gtk::Label {
+                                                        set_use_markup: false,
+                                                        set_halign: gtk::Align::Start,
+                                                        set_xalign: 0.0,
+                                                        set_label: "Définir des limites individuelles",
+                                                    },
+                                                },
+                                            },
+                                        },
+                                    },
+                                },
                             },
 
                             gtk::Label {
@@ -94,7 +157,8 @@ impl Component for Balancing {
                                 set_halign: gtk::Align::Start,
                                 set_xalign: 0.0,
                                 set_wrap: true,
-                                set_label: "Options d'équilibrage appliquées par défaut à toutes les matières qui n'ont pas de paramètres spécifiques.",
+                                #[watch]
+                                set_label: &model.limits_section_subtitle(),
                             },
                         },
 
@@ -107,87 +171,149 @@ impl Component for Balancing {
                                 set_use_markup: false,
                                 set_activatable: false,
                                 set_subtitle_lines: 0,
-                                set_title: "Options par défaut",
+                                set_title: "Limites par défaut",
                                 #[watch]
-                                set_subtitle: &options_to_string(&model.balancing.global),
+                                set_subtitle: &super::settings::limits_to_string(&model.settings.global),
 
                                 add_suffix = &gtk::Button {
                                     set_icon_name: "document-edit-symbolic",
                                     add_css_class: "flat",
                                     add_css_class: "circular",
                                     set_valign: gtk::Align::Center,
-                                    set_tooltip_text: Some("Modifier les paramètres globaux d'équilibrage"),
-                                    connect_clicked => BalancingInput::EditGlobalOptions,
+                                    set_tooltip_text: Some("Modifier les limites par défaut"),
+                                    connect_clicked => BalancingInput::EditGlobalLimits,
                                 },
                             },
                         },
                     },
 
-                    // Section 2: Per-subject balancing options
+                    // Section 2: Subject balancing (global + per-subject)
                     gtk::Box {
                         set_orientation: gtk::Orientation::Vertical,
-                        set_spacing: 16,
+                        set_spacing: 20,
 
-                        gtk::Box {
-                            set_orientation: gtk::Orientation::Vertical,
-                            set_spacing: 2,
-
-                            gtk::Label {
-                                add_css_class: "title-4",
-                                set_halign: gtk::Align::Start,
-                                set_label: "Paramètres par matière",
-                            },
-
-                            gtk::Label {
-                                add_css_class: "dimmed",
-                                set_use_markup: false,
-                                set_halign: gtk::Align::Start,
-                                set_xalign: 0.0,
-                                set_wrap: true,
-                                #[watch]
-                                set_label: &model.subjects_section_subtitle(),
-                            },
+                        gtk::Label {
+                            add_css_class: "title-3",
+                            set_halign: gtk::Align::Start,
+                            set_label: "Équilibrage des matières",
                         },
 
-                        #[local_ref]
-                        subjects_widget -> gtk::ListBox {
-                            set_hexpand: true,
-                            add_css_class: "boxed-list",
-                            set_selection_mode: gtk::SelectionMode::None,
-                            #[watch]
-                            set_visible: model.has_subjects_with_interrogations(),
-                        },
-
-                        // Empty state card
+                        // Subsection 2a: Global balancing options
                         gtk::Box {
-                            add_css_class: "card",
                             set_orientation: gtk::Orientation::Vertical,
-                            set_halign: gtk::Align::Fill,
-                            #[watch]
-                            set_visible: !model.has_subjects_with_interrogations(),
+                            set_spacing: 12,
 
                             gtk::Box {
                                 set_orientation: gtk::Orientation::Vertical,
-                                set_spacing: 8,
-                                set_margin_top: 28,
-                                set_margin_bottom: 28,
-                                set_margin_start: 24,
-                                set_margin_end: 24,
+                                set_spacing: 2,
 
                                 gtk::Label {
                                     add_css_class: "title-4",
-                                    set_halign: gtk::Align::Center,
-                                    set_justify: gtk::Justification::Center,
-                                    set_wrap: true,
-                                    set_label: "Aucune matière avec des colles",
+                                    set_halign: gtk::Align::Start,
+                                    set_label: "Paramètres globaux",
                                 },
 
                                 gtk::Label {
                                     add_css_class: "dimmed",
-                                    set_halign: gtk::Align::Center,
-                                    set_justify: gtk::Justification::Center,
+                                    set_use_markup: false,
+                                    set_halign: gtk::Align::Start,
+                                    set_xalign: 0.0,
                                     set_wrap: true,
-                                    set_label: "Configurez des colles dans le panneau Colloscope pour définir des paramètres d'équilibrage spécifiques.",
+                                    set_label: "Options d'équilibrage appliquées par défaut à toutes les matières qui n'ont pas de paramètres spécifiques.",
+                                },
+                            },
+
+                            gtk::ListBox {
+                                set_hexpand: true,
+                                add_css_class: "boxed-list",
+                                set_selection_mode: gtk::SelectionMode::None,
+
+                                adw::ActionRow {
+                                    set_use_markup: false,
+                                    set_activatable: false,
+                                    set_subtitle_lines: 0,
+                                    set_title: "Options par défaut",
+                                    #[watch]
+                                    set_subtitle: &options_to_string(&model.balancing.global),
+
+                                    add_suffix = &gtk::Button {
+                                        set_icon_name: "document-edit-symbolic",
+                                        add_css_class: "flat",
+                                        add_css_class: "circular",
+                                        set_valign: gtk::Align::Center,
+                                        set_tooltip_text: Some("Modifier les paramètres globaux d'équilibrage"),
+                                        connect_clicked => BalancingInput::EditGlobalOptions,
+                                    },
+                                },
+                            },
+                        },
+
+                        // Subsection 2b: Per-subject balancing options
+                        gtk::Box {
+                            set_orientation: gtk::Orientation::Vertical,
+                            set_spacing: 12,
+
+                            gtk::Box {
+                                set_orientation: gtk::Orientation::Vertical,
+                                set_spacing: 2,
+
+                                gtk::Label {
+                                    add_css_class: "title-4",
+                                    set_halign: gtk::Align::Start,
+                                    set_label: "Paramètres par matière",
+                                },
+
+                                gtk::Label {
+                                    add_css_class: "dimmed",
+                                    set_use_markup: false,
+                                    set_halign: gtk::Align::Start,
+                                    set_xalign: 0.0,
+                                    set_wrap: true,
+                                    #[watch]
+                                    set_label: &model.subjects_section_subtitle(),
+                                },
+                            },
+
+                            #[local_ref]
+                            subjects_widget -> gtk::ListBox {
+                                set_hexpand: true,
+                                add_css_class: "boxed-list",
+                                set_selection_mode: gtk::SelectionMode::None,
+                                #[watch]
+                                set_visible: model.has_subjects_with_interrogations(),
+                            },
+
+                            // Empty state card
+                            gtk::Box {
+                                add_css_class: "card",
+                                set_orientation: gtk::Orientation::Vertical,
+                                set_halign: gtk::Align::Fill,
+                                #[watch]
+                                set_visible: !model.has_subjects_with_interrogations(),
+
+                                gtk::Box {
+                                    set_orientation: gtk::Orientation::Vertical,
+                                    set_spacing: 8,
+                                    set_margin_top: 28,
+                                    set_margin_bottom: 28,
+                                    set_margin_start: 24,
+                                    set_margin_end: 24,
+
+                                    gtk::Label {
+                                        add_css_class: "title-4",
+                                        set_halign: gtk::Align::Center,
+                                        set_justify: gtk::Justification::Center,
+                                        set_wrap: true,
+                                        set_label: "Aucune matière avec des colles",
+                                    },
+
+                                    gtk::Label {
+                                        add_css_class: "dimmed",
+                                        set_halign: gtk::Align::Center,
+                                        set_justify: gtk::Justification::Center,
+                                        set_wrap: true,
+                                        set_label: "Configurez des colles dans le panneau Colloscope pour définir des paramètres d'équilibrage spécifiques.",
+                                    },
                                 },
                             },
                         },
@@ -219,25 +345,70 @@ impl Component for Balancing {
                 options_dialog::DialogOutput::PresentParent => BalancingInput::PresentParent,
             });
 
+        let limits_dialog = super::settings::limits_dialog::Dialog::builder()
+            .transient_for(&root)
+            .launch(())
+            .forward(sender.input_sender(), |msg| match msg {
+                super::settings::limits_dialog::DialogOutput::Accepted(limits) => {
+                    BalancingInput::GlobalLimitsAccepted(limits)
+                }
+                super::settings::limits_dialog::DialogOutput::PresentParent => {
+                    BalancingInput::PresentParent
+                }
+            });
+
         let model = Balancing {
             subjects: collomatique_state_colloscopes::subjects::Subjects::default(),
             balancing: collomatique_state_colloscopes::balancing::Balancing::default(),
+            settings: collomatique_state_colloscopes::settings::Settings::default(),
             subject_entries,
             edit_reason: None,
             dialog,
+            limits_dialog,
         };
         let subjects_widget = model.subject_entries.widget();
         let widgets = view_output!();
+
+        {
+            let input_sender = sender.input_sender().clone();
+            let menu_weak = widgets.limits_menu_button.downgrade();
+            widgets.open_student_settings_btn.connect_clicked(move |_| {
+                if let Some(btn) = menu_weak.upgrade() {
+                    btn.popdown();
+                }
+                input_sender.emit(BalancingInput::OpenStudentSettings);
+            });
+        }
 
         ComponentParts { model, widgets }
     }
 
     fn update(&mut self, message: Self::Input, sender: ComponentSender<Self>, _root: &Self::Root) {
         match message {
-            BalancingInput::Update(subjects, balancing) => {
+            BalancingInput::Update(subjects, balancing, settings) => {
                 self.subjects = subjects;
                 self.balancing = balancing;
+                self.settings = settings;
                 self.update_subject_entries();
+            }
+            BalancingInput::EditGlobalLimits => {
+                self.limits_dialog
+                    .sender()
+                    .send(super::settings::limits_dialog::DialogInput::Show(
+                        self.settings.global.clone(),
+                        None,
+                    ))
+                    .unwrap();
+            }
+            BalancingInput::GlobalLimitsAccepted(limits) => {
+                sender
+                    .output(BalancingOutput::UpdateSettingsOp(
+                        SettingsUpdateOp::UpdateGlobalLimits(limits),
+                    ))
+                    .unwrap();
+            }
+            BalancingInput::OpenStudentSettings => {
+                sender.output(BalancingOutput::OpenStudentSettings).unwrap();
             }
             BalancingInput::EditGlobalOptions => {
                 self.edit_reason = None;
@@ -300,6 +471,20 @@ impl Component for Balancing {
 }
 
 impl Balancing {
+    fn limits_section_subtitle(&self) -> String {
+        let custom_count = self.settings.students.len();
+        if custom_count == 0 {
+            String::from("Limites de colles appliquées par défaut à tous les élèves.")
+        } else {
+            let word = if custom_count == 1 {
+                "élève avec des limites individuelles"
+            } else {
+                "élèves avec des limites individuelles"
+            };
+            format!("Limites de colles appliquées par défaut ({custom_count} {word}).")
+        }
+    }
+
     fn has_subjects_with_interrogations(&self) -> bool {
         self.subjects
             .ordered_subject_list

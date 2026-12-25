@@ -143,6 +143,8 @@ pub enum EditorInput {
     OpenSlots,
     OpenIncompatibilities,
     OpenIncompatExceptions,
+    OpenBalancing,
+    OpenStudentSettings,
     /// Install the colloscope a solver window produced. Unlike `UpdateOp`, the outcome is
     /// reported back to that window (through the colloscope panel, which named it with the
     /// id — echoed back verbatim), so a rejected install keeps the window open with an
@@ -416,7 +418,7 @@ impl PanelNumbers {
             PanelNumbers::Incompats => "Incompatibilités horaires",
             PanelNumbers::Pairings => "Appariements des matières",
             PanelNumbers::Balancing => "Équilibrage des colles",
-            PanelNumbers::ExtraSettings => "Paramètres par élève",
+            PanelNumbers::ExtraSettings => "Équilibrage par élève",
             PanelNumbers::IncompatExceptions => "Exceptions d'incompatibilités",
             PanelNumbers::Colloscope => "Colloscope",
             PanelNumbers::ColloscopeStudents => "Élèves",
@@ -474,9 +476,7 @@ impl PanelNumbers {
     ) -> bool {
         match self {
             PanelNumbers::IncompatExceptions => !params.incompats.overrides.is_empty(),
-            PanelNumbers::ExtraSettings => {
-                params.settings != collomatique_state_colloscopes::settings::Settings::default()
-            }
+            PanelNumbers::ExtraSettings => !params.settings.students.is_empty(),
             PanelNumbers::SlotPairings => !params.slot_pairings.slot_pairing_rule_map.is_empty(),
             PanelNumbers::Pairings => !params.pairings.pairing_rule_map.is_empty(),
             _ => false,
@@ -796,6 +796,12 @@ impl EditorPanel {
                     .get_inner_data()
                     .params
                     .balancing
+                    .clone(),
+                self.data
+                    .get_data()
+                    .get_inner_data()
+                    .params
+                    .settings
                     .clone(),
             ))
             .unwrap();
@@ -1249,6 +1255,7 @@ impl Component for EditorPanel {
                     collomatique_ops::UpdateOp::Settings(op),
                     PanelNumbers::ExtraSettings,
                 ),
+                settings::SettingsOutput::OpenBalancing => EditorInput::OpenBalancing,
                 settings::SettingsOutput::PresentParent => EditorInput::PresentParent,
             },
         );
@@ -1261,6 +1268,13 @@ impl Component for EditorPanel {
                         collomatique_ops::UpdateOp::Balancing(op),
                         PanelNumbers::Balancing,
                     ),
+                    balancing::BalancingOutput::UpdateSettingsOp(op) => EditorInput::UpdateOp(
+                        collomatique_ops::UpdateOp::Settings(op),
+                        PanelNumbers::Balancing,
+                    ),
+                    balancing::BalancingOutput::OpenStudentSettings => {
+                        EditorInput::OpenStudentSettings
+                    }
                     balancing::BalancingOutput::PresentParent => EditorInput::PresentParent,
                 });
 
@@ -1952,6 +1966,12 @@ impl Component for EditorPanel {
             }
             EditorInput::OpenIncompatExceptions => {
                 self.set_active_panel(PanelNumbers::IncompatExceptions, true);
+            }
+            EditorInput::OpenBalancing => {
+                self.set_active_panel(PanelNumbers::Balancing, true);
+            }
+            EditorInput::OpenStudentSettings => {
+                self.set_active_panel(PanelNumbers::ExtraSettings, true);
             }
             EditorInput::InstallSolverColloscope(id, colloscope) => {
                 let op = collomatique_ops::UpdateOp::Colloscope(
@@ -3055,6 +3075,67 @@ mod tests {
                 "{panel:?} must not auto-appear on non-empty document data"
             );
         }
+    }
+
+    #[test]
+    fn extra_settings_auto_reveals_only_for_per_student_limits() {
+        use collomatique_state::InMemoryData;
+        use collomatique_state_colloscopes::settings::{Limits, SoftParam};
+        use collomatique_state_colloscopes::students::Student;
+        use collomatique_state_colloscopes::{
+            Data, NewId, Op, PersonWithContact, SettingsOp, StudentOp,
+        };
+        use std::collections::BTreeSet;
+
+        let mut data = Data::new();
+        let apply = |data: &mut Data, op: Op| -> Option<NewId> {
+            let (annotated, new_id) = data.annotate(op);
+            data.apply(&annotated).expect("test setup op should apply");
+            new_id
+        };
+
+        let custom_limits = Limits {
+            interrogations_per_week_min: None,
+            interrogations_per_week_max: Some(SoftParam {
+                value: 2,
+                soft: false,
+            }),
+            max_interrogations_per_day: None,
+        };
+
+        // Modifying global limits (now edited in Balancing) must NOT auto-reveal ExtraSettings.
+        apply(
+            &mut data,
+            Op::Settings(SettingsOp::SetGlobal(custom_limits.clone())),
+        );
+        assert!(
+            !PanelNumbers::ExtraSettings.has_non_default_data(&data.get_inner_data().params),
+            "ExtraSettings should not auto-reveal when only global limits are customized"
+        );
+
+        // Adding a per-student limit MUST auto-reveal ExtraSettings.
+        let Some(NewId::StudentId(student_id)) = apply(
+            &mut data,
+            Op::Student(StudentOp::Add(Student {
+                desc: PersonWithContact {
+                    firstname: "Jean".into(),
+                    surname: "Dupont".into(),
+                    tel: None,
+                    email: None,
+                },
+                excluded_periods: BTreeSet::new(),
+            })),
+        ) else {
+            panic!("expected StudentId");
+        };
+        apply(
+            &mut data,
+            Op::Settings(SettingsOp::SetStudent(student_id, Some(custom_limits))),
+        );
+        assert!(
+            PanelNumbers::ExtraSettings.has_non_default_data(&data.get_inner_data().params),
+            "ExtraSettings should auto-reveal when at least one student has custom limits"
+        );
     }
 
     #[test]
