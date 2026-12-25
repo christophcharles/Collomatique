@@ -304,6 +304,7 @@ impl StudentsInfoModel {
                 sublabel: None,
                 row_title: student.full_name.clone(),
                 row_bg: None,
+                is_relevant: true,
                 cells: student
                     .period_present
                     .iter()
@@ -322,6 +323,8 @@ impl StudentsInfoModel {
             row_header_titles: vec![String::from("Nom"), String::from("Prénom")],
             periods,
             rows,
+            inactive_tooltip: None,
+            filter_relevant_label: None,
         })
     }
 }

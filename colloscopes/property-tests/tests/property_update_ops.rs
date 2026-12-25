@@ -893,7 +893,7 @@ fn gen_incompatibilities(
     invalid: bool,
 ) -> IncompatibilitiesUpdateOp {
     if invalid {
-        return match rng.random_range(0..4) {
+        return match rng.random_range(0..8) {
             0 => {
                 IncompatibilitiesUpdateOp::DeleteIncompat(unsafe { IncompatId::new(dangling(rng)) })
             }
@@ -911,14 +911,67 @@ fn gen_incompatibilities(
                 unsafe { IncompatId::new(dangling(rng)) },
                 Some(synth::incompat_level(rng)),
             ),
-            _ => {
-                let period_id = if !pools.period_ids.is_empty() && rng.random_bool(0.5) {
-                    pools.period_ids[0]
+            3 => {
+                let mut map = BTreeMap::new();
+                if !pools.incompat_ids.is_empty() && rng.random_bool(0.5) {
+                    map.insert(
+                        pick(rng, &pools.incompat_ids),
+                        rng.random_bool(0.5).then(|| synth::incompat_level(rng)),
+                    );
+                }
+                if !pools.student_ids.is_empty() && rng.random_bool(0.5) {
+                    map.insert(
+                        unsafe { IncompatId::new(dangling(rng)) },
+                        Some(synth::incompat_level(rng)),
+                    );
+                    IncompatibilitiesUpdateOp::SetStudentLevelsAllPeriods(
+                        pick(rng, &pools.student_ids),
+                        map,
+                    )
                 } else {
-                    unsafe { PeriodId::new(dangling(rng)) }
-                };
-                IncompatibilitiesUpdateOp::DuplicatePreviousPeriodOverrides(period_id)
+                    IncompatibilitiesUpdateOp::SetStudentLevelsAllPeriods(
+                        unsafe { StudentId::new(dangling(rng)) },
+                        map,
+                    )
+                }
             }
+            4 => {
+                let ghost_period = unsafe { PeriodId::new(dangling(rng)) };
+                if !pools.period_ids.is_empty() && rng.random_bool(0.5) {
+                    let source = pick(rng, &pools.period_ids);
+                    let mut targets = BTreeSet::new();
+                    if rng.random_bool(0.5) {
+                        targets.insert(source);
+                    } else {
+                        targets.insert(ghost_period);
+                    }
+                    IncompatibilitiesUpdateOp::DuplicatePeriodOverrides(source, targets)
+                } else {
+                    IncompatibilitiesUpdateOp::DuplicatePeriodOverrides(
+                        ghost_period,
+                        BTreeSet::new(),
+                    )
+                }
+            }
+            5 => {
+                if !pools.period_ids.is_empty() && rng.random_bool(0.5) {
+                    IncompatibilitiesUpdateOp::ClearStudentPeriodOverrides(
+                        pick(rng, &pools.period_ids),
+                        unsafe { StudentId::new(dangling(rng)) },
+                    )
+                } else {
+                    IncompatibilitiesUpdateOp::ClearStudentPeriodOverrides(
+                        unsafe { PeriodId::new(dangling(rng)) },
+                        some_student(rng, pools),
+                    )
+                }
+            }
+            6 => IncompatibilitiesUpdateOp::ClearStudentAllOverrides(unsafe {
+                StudentId::new(dangling(rng))
+            }),
+            _ => IncompatibilitiesUpdateOp::ClearPeriodOverrides(unsafe {
+                PeriodId::new(dangling(rng))
+            }),
         };
     }
 
@@ -955,17 +1008,60 @@ fn gen_incompatibilities(
         0
     };
     let remove_w = if n > 0 { 2 } else { 0 };
-    let override_w = if !valid_triples.is_empty() { 4 } else { 0 };
-    let dup_w = if pools.period_ids.len() >= 2 { 2 } else { 0 };
+    let override_w = if !valid_triples.is_empty() { 5 } else { 0 };
+    let set_all_periods_w = if !pools.student_ids.is_empty() && n > 0 {
+        3
+    } else {
+        0
+    };
+    let dup_w = if pools.period_ids.is_empty() { 0 } else { 2 };
+    let clear_student_period_w = if !pools.period_ids.is_empty() && !pools.student_ids.is_empty() {
+        1
+    } else {
+        0
+    };
+    let clear_student_all_w = if !pools.student_ids.is_empty() { 1 } else { 0 };
+    let clear_period_w = if !pools.period_ids.is_empty() { 1 } else { 0 };
+    // Kept low so overrides survive long enough for cascade repairs to reach them.
+    let clear_all_w = if !inner.params.incompats.overrides.is_empty() {
+        1
+    } else {
+        0
+    };
 
-    if add_w + update_w + remove_w + override_w + dup_w == 0 {
-        // No subject to hang an incompatibility on, none to remove, and no period to duplicate.
+    if add_w
+        + update_w
+        + remove_w
+        + override_w
+        + set_all_periods_w
+        + dup_w
+        + clear_student_period_w
+        + clear_student_all_w
+        + clear_period_w
+        + clear_all_w
+        == 0
+    {
+        // No subject, incompatibility, student, or period to operate on.
         return IncompatibilitiesUpdateOp::DeleteIncompat(unsafe {
             IncompatId::new(dangling(rng))
         });
     }
 
-    match weighted(rng, &[add_w, update_w, remove_w, override_w, dup_w]) {
+    match weighted(
+        rng,
+        &[
+            add_w,
+            update_w,
+            remove_w,
+            override_w,
+            set_all_periods_w,
+            dup_w,
+            clear_student_period_w,
+            clear_student_all_w,
+            clear_period_w,
+            clear_all_w,
+        ],
+    ) {
         0 => {
             let subject_id = pick(rng, &pools.subject_ids);
             IncompatibilitiesUpdateOp::AddNewIncompat(synth::incompatibility(
@@ -992,10 +1088,45 @@ fn gen_incompatibilities(
             };
             IncompatibilitiesUpdateOp::SetStudentLevel(period_id, student_id, incompat_id, level)
         }
-        _ => IncompatibilitiesUpdateOp::DuplicatePreviousPeriodOverrides(pick(
-            rng,
-            &pools.period_ids[1..],
-        )),
+        4 => {
+            let student_id = pick(rng, &pools.student_ids);
+            let count = rng.random_range(0..=n.min(4));
+            let mut levels = BTreeMap::new();
+            for _ in 0..count {
+                let incompat_id = pick(rng, &pools.incompat_ids);
+                let level = if rng.random_bool(0.75) {
+                    Some(synth::incompat_level(rng))
+                } else {
+                    None
+                };
+                levels.insert(incompat_id, level);
+            }
+            IncompatibilitiesUpdateOp::SetStudentLevelsAllPeriods(student_id, levels)
+        }
+        5 => {
+            let source = pick(rng, &pools.period_ids);
+            let others: Vec<_> = pools
+                .period_ids
+                .iter()
+                .copied()
+                .filter(|&p| p != source)
+                .collect();
+            let mut targets = BTreeSet::new();
+            if !others.is_empty() {
+                let count = rng.random_range(0..=others.len().min(3));
+                for _ in 0..count {
+                    targets.insert(pick(rng, &others));
+                }
+            }
+            IncompatibilitiesUpdateOp::DuplicatePeriodOverrides(source, targets)
+        }
+        6 => IncompatibilitiesUpdateOp::ClearStudentPeriodOverrides(
+            pick(rng, &pools.period_ids),
+            pick(rng, &pools.student_ids),
+        ),
+        7 => IncompatibilitiesUpdateOp::ClearStudentAllOverrides(pick(rng, &pools.student_ids)),
+        8 => IncompatibilitiesUpdateOp::ClearPeriodOverrides(pick(rng, &pools.period_ids)),
+        _ => IncompatibilitiesUpdateOp::ClearAllOverrides,
     }
 }
 

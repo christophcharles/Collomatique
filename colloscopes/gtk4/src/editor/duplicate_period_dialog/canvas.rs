@@ -73,6 +73,7 @@ struct WidthHints {
     left_col_content_w: Vec<f64>,
     period_col_content_w: Vec<f64>,
     has_text_cells: bool,
+    has_projected_cells: bool,
     has_row_sublabels: bool,
 }
 
@@ -91,7 +92,11 @@ struct DuplicateLayout {
 }
 
 impl DuplicateLayout {
-    fn compute(data: &DuplicatePeriodDialogData, hints: &WidthHints) -> Self {
+    fn compute(
+        data: &DuplicatePeriodDialogData,
+        hints: &WidthHints,
+        visible_row_count: usize,
+    ) -> Self {
         let left_count = data.row_header_titles.len();
         let (min_left, max_left) = if left_count <= 1 {
             (MIN_SINGLE_LEFT_COL_W, MAX_SINGLE_LEFT_COL_W)
@@ -113,13 +118,13 @@ impl DuplicateLayout {
         }
         let frozen_left_w = lx;
         let frozen_top_h = HEADER_HEIGHT;
-        let row_height = if hints.has_row_sublabels {
+        let row_height = if hints.has_row_sublabels || hints.has_projected_cells {
             TALL_ROW_HEIGHT
         } else {
             COMPACT_ROW_HEIGHT
         };
 
-        let (min_period_w, max_period_w) = if hints.has_text_cells {
+        let (min_period_w, max_period_w) = if hints.has_text_cells || hints.has_projected_cells {
             (MIN_TEXT_COL_W, MAX_TEXT_COL_W)
         } else {
             (MIN_PRESENCE_COL_W, MAX_PRESENCE_COL_W)
@@ -138,7 +143,7 @@ impl DuplicateLayout {
             x += w;
         }
 
-        let row_count = data.rows.len();
+        let row_count = visible_row_count;
         let total_width = x;
         let total_height = frozen_top_h + row_count as f64 * row_height;
 
@@ -390,6 +395,7 @@ struct Fonts {
     regular: pango::FontDescription,
     bold: pango::FontDescription,
     small: pango::FontDescription,
+    small_bold: pango::FontDescription,
     badge_bold: pango::FontDescription,
 }
 
@@ -405,6 +411,9 @@ impl Fonts {
         let mut small = base.clone();
         small.set_size(small_size);
 
+        let mut small_bold = small.clone();
+        small_bold.set_weight(pango::Weight::Semibold);
+
         let mut badge_bold = base.clone();
         badge_bold.set_size(badge_size);
         badge_bold.set_weight(pango::Weight::Semibold);
@@ -413,6 +422,7 @@ impl Fonts {
             regular: base,
             bold,
             small,
+            small_bold,
             badge_bold,
         }
     }
@@ -424,6 +434,9 @@ mod imp {
     pub struct DuplicatePeriodCanvas {
         pub(super) data: RefCell<Option<DuplicatePeriodDialogData>>,
         pub(super) selected_targets: RefCell<BTreeSet<PeriodId>>,
+        pub(super) filter_relevant: Cell<bool>,
+        pub(super) visible_rows: RefCell<Vec<usize>>,
+        pub(super) width_hints: RefCell<WidthHints>,
         pub(super) layout: RefCell<DuplicateLayout>,
         pub(super) scroll_x: Cell<f64>,
         pub(super) scroll_y: Cell<f64>,
@@ -442,6 +455,9 @@ mod imp {
             Self {
                 data: RefCell::new(None),
                 selected_targets: RefCell::new(BTreeSet::new()),
+                filter_relevant: Cell::new(false),
+                visible_rows: RefCell::new(Vec::new()),
+                width_hints: RefCell::new(WidthHints::default()),
                 layout: RefCell::new(DuplicateLayout::default()),
                 scroll_x: Cell::new(0.0),
                 scroll_y: Cell::new(0.0),
@@ -653,17 +669,26 @@ impl DuplicatePeriodCanvas {
         data: Option<DuplicatePeriodDialogData>,
         selected_targets: &BTreeSet<PeriodId>,
     ) {
-        let layout = match &data {
+        let imp = self.imp();
+        imp.filter_relevant.set(false);
+        let (hints, visible_rows, layout) = match &data {
             Some(d) => {
                 let hints = self.measure_width_hints(d);
-                DuplicateLayout::compute(d, &hints)
+                let visible_rows = d.visible_row_indices(false);
+                let layout = DuplicateLayout::compute(d, &hints, visible_rows.len());
+                (hints, visible_rows, layout)
             }
-            None => DuplicateLayout::default(),
+            None => (
+                WidthHints::default(),
+                Vec::new(),
+                DuplicateLayout::default(),
+            ),
         };
 
-        let imp = self.imp();
         *imp.data.borrow_mut() = data;
         *imp.selected_targets.borrow_mut() = selected_targets.clone();
+        *imp.width_hints.borrow_mut() = hints;
+        *imp.visible_rows.borrow_mut() = visible_rows;
         *imp.layout.borrow_mut() = layout;
         imp.scroll_x.set(0.0);
         imp.scroll_y.set(0.0);
@@ -672,6 +697,44 @@ impl DuplicatePeriodCanvas {
 
         self.sync_adjustments();
         self.queue_draw();
+    }
+
+    pub(crate) fn set_filter_relevant(&self, filter_relevant: bool) {
+        let imp = self.imp();
+        if imp.filter_relevant.get() == filter_relevant {
+            return;
+        }
+        imp.filter_relevant.set(filter_relevant);
+
+        let (visible_rows, layout) = {
+            let data_ref = imp.data.borrow();
+            let hints = imp.width_hints.borrow();
+            match data_ref.as_ref() {
+                Some(d) => {
+                    let visible_rows = d.visible_row_indices(filter_relevant);
+                    let layout = DuplicateLayout::compute(d, &hints, visible_rows.len());
+                    (visible_rows, layout)
+                }
+                None => (Vec::new(), DuplicateLayout::default()),
+            }
+        };
+
+        let (clamped_x, clamped_y) = layout.clamp_scroll(
+            imp.scroll_x.get(),
+            imp.scroll_y.get(),
+            imp.viewport_w.get(),
+            imp.viewport_h.get(),
+        );
+        *imp.visible_rows.borrow_mut() = visible_rows;
+        *imp.layout.borrow_mut() = layout;
+        imp.scroll_x.set(clamped_x);
+        imp.scroll_y.set(clamped_y);
+        imp.hovered.set(HitTarget::None);
+        self.set_cursor_from_name(None);
+
+        self.sync_adjustments();
+        self.queue_draw();
+        self.trigger_tooltip_query();
     }
 
     pub(crate) fn set_selected_targets(&self, selected_targets: &BTreeSet<PeriodId>) {
@@ -756,6 +819,11 @@ impl DuplicatePeriodCanvas {
                 .iter()
                 .any(|c| matches!(c, DuplicateCell::Text { .. }))
         });
+        let has_projected_cells = data.rows.iter().any(|r| {
+            r.cells
+                .iter()
+                .any(|c| matches!(c, DuplicateCell::Projected { .. }))
+        });
 
         let mut left_col_content_w: Vec<f64> = data
             .row_header_titles
@@ -811,6 +879,31 @@ impl DuplicatePeriodCanvas {
                                 max_w = max_w.max(self.measure_text_width(label, &fonts.regular));
                             }
                         }
+                        DuplicateCell::Projected {
+                            current_label,
+                            current_is_empty,
+                            after_label,
+                            after_is_empty,
+                            is_changed,
+                            ..
+                        } => {
+                            let cur_font = if *current_is_empty {
+                                &fonts.regular
+                            } else {
+                                &fonts.bold
+                            };
+                            max_w = max_w.max(self.measure_text_width(current_label, cur_font));
+                            if *is_changed {
+                                max_w =
+                                    max_w.max(self.measure_text_width(current_label, &fonts.small));
+                                let after_font = if *after_is_empty {
+                                    &fonts.small
+                                } else {
+                                    &fonts.small_bold
+                                };
+                                max_w = max_w.max(self.measure_text_width(after_label, after_font));
+                            }
+                        }
                     }
                 }
                 if let Some(CellDiff::Text {
@@ -832,6 +925,7 @@ impl DuplicatePeriodCanvas {
             left_col_content_w,
             period_col_content_w,
             has_text_cells,
+            has_projected_cells,
             has_row_sublabels,
         }
     }
@@ -964,14 +1058,20 @@ impl DuplicatePeriodCanvas {
             imp.viewport_h.get(),
         );
         let selected = imp.selected_targets.borrow();
+        let visible_rows = imp.visible_rows.borrow();
 
         let text = match target {
             HitTarget::ColHeader { col } => data.col_header_tooltip(col, &selected),
-            HitTarget::Cell { row, col } => data.cell_tooltip(row, col, &selected),
-            HitTarget::RowHeader { row } => data.rows.get(row).map(|r| match &r.sublabel {
-                Some(sub) => format!("{} · {sub}", r.row_title),
-                None => r.row_title.clone(),
-            }),
+            HitTarget::Cell { row, col } => visible_rows
+                .get(row)
+                .and_then(|&actual_row| data.cell_tooltip(actual_row, col, &selected)),
+            HitTarget::RowHeader { row } => visible_rows
+                .get(row)
+                .and_then(|&actual_row| data.rows.get(actual_row))
+                .map(|r| match &r.sublabel {
+                    Some(sub) => format!("{} · {sub}", r.row_title),
+                    None => r.row_title.clone(),
+                }),
             HitTarget::None => None,
         };
 
@@ -1003,6 +1103,7 @@ impl DuplicatePeriodCanvas {
 
         let layout = imp.layout.borrow();
         let selected = imp.selected_targets.borrow();
+        let visible_rows = imp.visible_rows.borrow();
         let pal = CanvasPalette::from_style_manager();
         let fonts = Fonts::from_base(self.base_font());
 
@@ -1038,10 +1139,26 @@ impl DuplicatePeriodCanvas {
         snapshot.save();
         snapshot.translate(&graphene::Point::new(-scroll_x as f32, -scroll_y as f32));
         self.draw_body(
-            snapshot, data, &selected, &layout, &pal, &fonts, &vis_rows, &vis_cols,
+            snapshot,
+            data,
+            &selected,
+            &visible_rows,
+            &layout,
+            &pal,
+            &fonts,
+            &vis_rows,
+            &vis_cols,
         );
         if !freeze_left {
-            self.draw_left_columns(snapshot, data, &layout, &pal, &fonts, &vis_rows);
+            self.draw_left_columns(
+                snapshot,
+                data,
+                &visible_rows,
+                &layout,
+                &pal,
+                &fonts,
+                &vis_rows,
+            );
         }
         if !freeze_top {
             self.draw_top_headers(
@@ -1065,7 +1182,15 @@ impl DuplicatePeriodCanvas {
             snapshot.push_clip(&left_clip);
             snapshot.save();
             snapshot.translate(&graphene::Point::new(0.0, -scroll_y as f32));
-            self.draw_left_columns(snapshot, data, &layout, &pal, &fonts, &vis_rows);
+            self.draw_left_columns(
+                snapshot,
+                data,
+                &visible_rows,
+                &layout,
+                &pal,
+                &fonts,
+                &vis_rows,
+            );
             snapshot.restore();
             snapshot.pop();
         }
@@ -1133,6 +1258,7 @@ impl DuplicatePeriodCanvas {
         snapshot: &gtk::Snapshot,
         data: &DuplicatePeriodDialogData,
         selected: &BTreeSet<PeriodId>,
+        visible_rows: &[usize],
         layout: &DuplicateLayout,
         pal: &CanvasPalette,
         fonts: &Fonts,
@@ -1149,11 +1275,12 @@ impl DuplicatePeriodCanvas {
         let top_y = layout.row_y(vis_rows.start);
         let bottom_y = layout.row_y(vis_rows.end - 1) + layout.row_height;
 
-        for row_idx in vis_rows.clone() {
-            let row = &data.rows[row_idx];
-            let ry = layout.row_y(row_idx);
+        for disp_row in vis_rows.clone() {
+            let actual_row = visible_rows[disp_row];
+            let row = &data.rows[actual_row];
+            let ry = layout.row_y(disp_row);
             let base_bg = row.row_bg.unwrap_or_else(|| {
-                if row_idx % 2 == 0 {
+                if disp_row % 2 == 0 {
                     pal.stripe
                 } else {
                     pal.background
@@ -1171,7 +1298,7 @@ impl DuplicatePeriodCanvas {
                 let is_source = period.is_source;
                 let is_selected = !is_source && selected.contains(&period.period_id);
                 let diff = if is_selected {
-                    data.cell_diff(row_idx, col_idx, selected)
+                    data.cell_diff(actual_row, col_idx, selected)
                 } else {
                     None
                 };
@@ -1218,6 +1345,26 @@ impl DuplicatePeriodCanvas {
                                 fonts,
                                 diff_bg,
                                 pal.warning,
+                                cx + CELL_H_PADDING,
+                                ry,
+                                avail_w,
+                                rh,
+                            );
+                        }
+                        CellDiff::StackedText {
+                            before_label,
+                            before_empty,
+                            after_label,
+                            after_empty,
+                        } => {
+                            self.draw_stacked_text_diff(
+                                snapshot,
+                                before_label,
+                                before_empty,
+                                after_label,
+                                after_empty,
+                                fonts,
+                                diff_bg,
                                 cx + CELL_H_PADDING,
                                 ry,
                                 avail_w,
@@ -1290,6 +1437,28 @@ impl DuplicatePeriodCanvas {
                             );
                         }
                     }
+                    DuplicateCell::Projected {
+                        current_label,
+                        current_is_empty,
+                        ..
+                    } => {
+                        let (font, color) = if *current_is_empty {
+                            (&fonts.regular, cell_bg.muted_text().blend(cell_bg, 0.20))
+                        } else {
+                            (&fonts.bold, cell_bg.contrasting_text())
+                        };
+                        self.draw_text(
+                            snapshot,
+                            current_label,
+                            font,
+                            color,
+                            cx + CELL_H_PADDING,
+                            ry,
+                            avail_w,
+                            rh,
+                            pango::Alignment::Center,
+                        );
+                    }
                 }
             }
         }
@@ -1303,9 +1472,9 @@ impl DuplicatePeriodCanvas {
         ));
         cr.set_line_width(1.0);
 
-        for row_idx in vis_rows.clone() {
-            let ry = layout.row_y(row_idx);
-            let is_last = row_idx + 1 == data.rows.len();
+        for disp_row in vis_rows.clone() {
+            let ry = layout.row_y(disp_row);
+            let is_last = disp_row + 1 == visible_rows.len();
             let color = if is_last {
                 pal.border_strong
             } else {
@@ -1470,6 +1639,79 @@ impl DuplicatePeriodCanvas {
     }
 
     #[allow(clippy::too_many_arguments)]
+    fn draw_stacked_text_diff(
+        &self,
+        snapshot: &gtk::Snapshot,
+        before_label: &str,
+        before_empty: bool,
+        after_label: &str,
+        after_empty: bool,
+        fonts: &Fonts,
+        bg: Rgb,
+        x: f64,
+        y: f64,
+        width: f64,
+        height: f64,
+    ) {
+        let before_layout = self.create_pango_layout(Some(before_label));
+        before_layout.set_font_description(Some(&fonts.small));
+        before_layout.set_single_paragraph_mode(true);
+        before_layout.set_ellipsize(pango::EllipsizeMode::End);
+        before_layout.set_alignment(pango::Alignment::Center);
+        before_layout.set_width((width * pango::SCALE as f64).round() as i32);
+        let attrs = pango::AttrList::new();
+        attrs.insert(pango::AttrInt::new_strikethrough(true));
+        before_layout.set_attributes(Some(&attrs));
+
+        let after_layout = self.create_pango_layout(Some(after_label));
+        let after_font = if after_empty {
+            &fonts.small
+        } else {
+            &fonts.small_bold
+        };
+        after_layout.set_font_description(Some(after_font));
+        after_layout.set_single_paragraph_mode(true);
+        after_layout.set_ellipsize(pango::EllipsizeMode::End);
+        after_layout.set_alignment(pango::Alignment::Center);
+        after_layout.set_width((width * pango::SCALE as f64).round() as i32);
+
+        let (_bw, bh) = before_layout.pixel_size();
+        let (_aw, ah) = after_layout.pixel_size();
+        let h1 = bh as f64;
+        let h2 = ah as f64;
+        let gap = 2.0;
+        let top_y = y + (height - (h1 + gap + h2)) / 2.0;
+        let bot_y = top_y + h1 + gap;
+
+        let before_alpha = if before_empty { 0.58 } else { 0.65 };
+        let before_color = bg.contrasting_text().to_rgba(before_alpha);
+        let after_color = if after_empty {
+            bg.muted_text().to_rgba(0.95)
+        } else {
+            bg.contrasting_text().to_rgba(1.0)
+        };
+
+        snapshot.push_clip(&graphene::Rect::new(
+            x as f32,
+            y as f32,
+            width as f32,
+            height as f32,
+        ));
+
+        snapshot.save();
+        snapshot.translate(&graphene::Point::new(x as f32, top_y as f32));
+        snapshot.append_layout(&before_layout, &before_color);
+        snapshot.restore();
+
+        snapshot.save();
+        snapshot.translate(&graphene::Point::new(x as f32, bot_y as f32));
+        snapshot.append_layout(&after_layout, &after_color);
+        snapshot.restore();
+
+        snapshot.pop();
+    }
+
+    #[allow(clippy::too_many_arguments)]
     fn draw_unassigned_cell(
         &self,
         snapshot: &gtk::Snapshot,
@@ -1521,10 +1763,12 @@ impl DuplicatePeriodCanvas {
         snapshot.restore();
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn draw_left_columns(
         &self,
         snapshot: &gtk::Snapshot,
         data: &DuplicatePeriodDialogData,
+        visible_rows: &[usize],
         layout: &DuplicateLayout,
         pal: &CanvasPalette,
         fonts: &Fonts,
@@ -1538,11 +1782,12 @@ impl DuplicatePeriodCanvas {
         let bottom_y = layout.row_y(vis_rows.end - 1) + layout.row_height;
         let rh = layout.row_height;
 
-        for row_idx in vis_rows.clone() {
-            let row = &data.rows[row_idx];
-            let ry = layout.row_y(row_idx);
+        for disp_row in vis_rows.clone() {
+            let actual_row = visible_rows[disp_row];
+            let row = &data.rows[actual_row];
+            let ry = layout.row_y(disp_row);
             let bg = row.row_bg.unwrap_or_else(|| {
-                if row_idx % 2 == 0 {
+                if disp_row % 2 == 0 {
                     pal.stripe
                 } else {
                     pal.background
@@ -1615,9 +1860,9 @@ impl DuplicatePeriodCanvas {
         ));
         cr.set_line_width(1.0);
 
-        for row_idx in vis_rows.clone() {
-            let ry = layout.row_y(row_idx);
-            let is_last = row_idx + 1 == data.rows.len();
+        for disp_row in vis_rows.clone() {
+            let ry = layout.row_y(disp_row);
+            let is_last = disp_row + 1 == visible_rows.len();
             let color = if is_last {
                 pal.border_strong
             } else {
@@ -2229,18 +2474,22 @@ mod tests {
                     sublabel: None,
                     row_title: format!("Prenom{r} Nom{r}"),
                     row_bg: None,
+                    is_relevant: true,
                     cells: vec![DuplicateCell::Presence(true); 4],
                 })
                 .collect(),
+            inactive_tooltip: None,
+            filter_relevant_label: None,
         };
 
         let hints = WidthHints {
             left_col_content_w: vec![90.0, 90.0],
             period_col_content_w: vec![80.0; 4],
             has_text_cells: false,
+            has_projected_cells: false,
             has_row_sublabels: false,
         };
-        let layout = DuplicateLayout::compute(&data, &hints);
+        let layout = DuplicateLayout::compute(&data, &hints, data.rows.len());
         let vw = 500.0;
         let vh = 260.0;
 
@@ -2290,6 +2539,79 @@ mod tests {
                 vh,
             ),
             HitTarget::Cell { row: 3, col: 1 }
+        );
+    }
+
+    #[test]
+    fn layout_uses_tall_rows_for_projected_cells_and_keeps_column_widths_when_filtered() {
+        let data = DuplicatePeriodDialogData {
+            title: String::from("Dupliquer la période 1"),
+            subtitle: String::from("Test"),
+            source_period_id: pid(1),
+            row_header_titles: vec![String::from("Nom"), String::from("Prénom")],
+            periods: vec![
+                DuplicatePeriodColumn {
+                    period_id: pid(1),
+                    short_title: String::from("P1"),
+                    subtitle: String::from("Semaine 1"),
+                    full_label: String::from("Période 1"),
+                    is_source: true,
+                },
+                DuplicatePeriodColumn {
+                    period_id: pid(2),
+                    short_title: String::from("P2"),
+                    subtitle: String::from("Semaine 2"),
+                    full_label: String::from("Période 2"),
+                    is_source: false,
+                },
+            ],
+            rows: (0..6)
+                .map(|r| DuplicatePeriodRow {
+                    labels: vec![format!("Nom{r}"), format!("Prenom{r}")],
+                    sublabel: None,
+                    row_title: format!("Prenom{r} Nom{r}"),
+                    row_bg: None,
+                    is_relevant: r % 2 == 0,
+                    cells: vec![
+                        DuplicateCell::Projected {
+                            current_label: String::from("Aucune"),
+                            current_is_empty: true,
+                            after_label: String::from("Aucune"),
+                            after_is_empty: true,
+                            is_changed: false,
+                            tooltip_current: String::from("Aucune"),
+                            tooltip_diff: String::new(),
+                        };
+                        2
+                    ],
+                })
+                .collect(),
+            inactive_tooltip: Some(String::from("Élève non concerné sur cette période")),
+            filter_relevant_label: Some(String::from("Uniquement les élèves concernés")),
+        };
+
+        let hints = WidthHints {
+            left_col_content_w: vec![90.0, 90.0],
+            period_col_content_w: vec![80.0, 150.0],
+            has_text_cells: false,
+            has_projected_cells: true,
+            has_row_sublabels: false,
+        };
+
+        let full_layout = DuplicateLayout::compute(&data, &hints, data.rows.len());
+        let filtered_rows = data.visible_row_indices(true);
+        let filtered_layout = DuplicateLayout::compute(&data, &hints, filtered_rows.len());
+
+        assert_eq!(full_layout.row_height, TALL_ROW_HEIGHT);
+        assert_eq!(filtered_layout.row_height, TALL_ROW_HEIGHT);
+        assert_eq!(full_layout.col_widths[0], MIN_TEXT_COL_W);
+        assert_eq!(full_layout.col_widths, filtered_layout.col_widths);
+        assert_eq!(full_layout.left_col_widths, filtered_layout.left_col_widths);
+        assert_eq!(full_layout.row_count, 6);
+        assert_eq!(filtered_layout.row_count, 3);
+        assert_eq!(
+            filtered_layout.total_height,
+            HEADER_HEIGHT + 3.0 * TALL_ROW_HEIGHT
         );
     }
 }

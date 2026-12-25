@@ -458,6 +458,7 @@ impl AssociationsModel {
                     sublabel: Some(row.students_per_group_label.clone()),
                     row_title: row.name.clone(),
                     row_bg: None,
+                    is_relevant: true,
                     cells,
                 }
             })
@@ -473,6 +474,8 @@ impl AssociationsModel {
             row_header_titles: vec![String::from("Matière")],
             periods,
             rows,
+            inactive_tooltip: None,
+            filter_relevant_label: None,
         })
     }
 }

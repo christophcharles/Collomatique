@@ -1,13 +1,13 @@
 import datetime
+import types
 
 import collomatique
 
 # `source` is a synthetic document with two periods, two subjects, three
 # students, and one incompatibility on subject 1. `other_source` is another
 # document for foreign-handle checks. `target` is where the script saves the
-# document for rust to reload and check. `set_level_label` and
-# `duplicate_overrides_label` are the ops' French undo labels handed in from
-# rust.
+# document for rust to reload and check. The `*_label` globals are the ops'
+# French undo labels handed in from rust.
 doc = collomatique.load(source)
 other = collomatique.load(other_source)
 
@@ -242,57 +242,147 @@ assert doc.incompats.overrides() == (
     (p1, alice, inc, collomatique.IncompatLevel.HARD),
     (p1, bob, inc, collomatique.IncompatLevel.NOT_ENFORCED),
 )
-# Stale period handle raises `StaleHandleError` on `duplicate_previous_period_overrides`.
-try:
-    doc.incompats.duplicate_previous_period_overrides(p2)
-except collomatique.StaleHandleError:
-    pass
-else:
-    raise AssertionError("a removed period handle must raise StaleHandleError")
+# Stale period handle raises `StaleHandleError` on override period methods.
+for call in (
+    lambda: doc.incompats.duplicate_period_overrides(p2, [p1]),
+    lambda: doc.incompats.duplicate_period_overrides(p2.id, [p1]),
+    lambda: doc.incompats.duplicate_period_overrides(p2, []),
+    lambda: doc.incompats.duplicate_period_overrides(p2, 123),
+    lambda: doc.incompats.duplicate_period_overrides(p1, [p2]),
+    lambda: doc.incompats.duplicate_period_overrides(p1, [p2.id]),
+    lambda: doc.incompats.duplicate_period_overrides(p1, [p1, p2]),
+    lambda: doc.incompats.clear_student_period_overrides(p2, alice),
+    lambda: doc.incompats.clear_student_period_overrides(p2.id, alice),
+    lambda: doc.incompats.clear_period_overrides(p2),
+    lambda: doc.incompats.clear_period_overrides(p2.id),
+):
+    try:
+        call()
+    except collomatique.StaleHandleError:
+        pass
+    else:
+        raise AssertionError("a removed period handle must raise StaleHandleError")
 doc.undo()
 assert len(doc.incompats.overrides()) == 3
 
-# -------------------------------------- duplicate_previous_period_overrides()
+# --------------------------------------------- duplicate_period_overrides()
 
-# At this point:
-#   p1 overrides: (alice, HARD), (bob, NOT_ENFORCED)
-#   p2 overrides: (alice, SOFT)
-# Copying p1 into p2 via handle replaces p2's existing override for Alice
-# (SOFT -> HARD) and copies Bob (NOT_ENFORCED), with empty warnings and the
-# expected undo label.
-r_dup = doc.incompats.duplicate_previous_period_overrides(p2)
-assert isinstance(r_dup, collomatique.OpResult)
-assert not isinstance(r_dup, collomatique.AddResult)
-assert r_dup.warnings == []
+# Add two more periods (p3 for multi-target copy, p4 omitted from targets) and
+# a second incompatibility `inc2` on `s2` so we can exercise multi-target copy,
+# enrollment filtering, clearing stale overrides, and untouched periods.
+p3 = doc.periods.add(1).created
+p4 = doc.periods.add(1).created
+doc.assignments.set(p3, s1, alice, True)
+doc.assignments.set(p3, s1, bob, True)
+doc.assignments.set(p3, s2, alice, True)
+doc.assignments.set(p4, s1, alice, True)
+
+inc2 = doc.incompats.add(
+    collomatique.IncompatData(
+        "Mardi Midi",
+        s2,
+        slots=[
+            collomatique.TimeSlot(
+                collomatique.Weekday.TUESDAY, datetime.time(12, 0), 60
+            )
+        ],
+        level=collomatique.IncompatLevel.HARD,
+    )
+).created
+
+# Set up initial overrides across periods:
+#   p1: (alice, inc, HARD), (bob, inc, NOT_ENFORCED), (alice, inc2, SOFT)
+#   p2: (alice, inc, SOFT) [alice is NOT assigned to s2 on p2]
+#   p3: (bob, inc, HARD) [stale override when bob has NOT_ENFORCED on p1]
+#   p4: (alice, inc, NOT_ENFORCED) [omitted period -> must stay untouched]
+doc.incompats.set_student_level(p1, alice, inc2, collomatique.IncompatLevel.SOFT)
+doc.incompats.set_student_level(p3, bob, inc, collomatique.IncompatLevel.HARD)
+doc.incompats.set_student_level(p4, alice, inc, collomatique.IncompatLevel.NOT_ENFORCED)
+
+# 1. Single-target copy (handle): p1 -> [p2]
+#    Alice's override on inc becomes HARD, Bob's NOT_ENFORCED is copied,
+#    Alice's inc2 override is skipped on p2 (not assigned to s2 on p2).
+r_dup_one = doc.incompats.duplicate_period_overrides(p1, [p2])
+assert isinstance(r_dup_one, collomatique.OpResult)
+assert not isinstance(r_dup_one, collomatique.AddResult)
+assert not hasattr(r_dup_one, "created")
+assert r_dup_one.warnings == []
 assert doc.undo_name == duplicate_overrides_label
 assert doc.incompats.overrides(p2) == (
     (p2, alice, inc, collomatique.IncompatLevel.HARD),
     (p2, bob, inc, collomatique.IncompatLevel.NOT_ENFORCED),
 )
-
-# A single undo reverts both the overwritten and newly-added p2 overrides.
+# Undo reverts in one step.
 doc.undo()
+assert doc.redo_name == duplicate_overrides_label
 assert doc.incompats.overrides(p2) == (
     (p2, alice, inc, collomatique.IncompatLevel.SOFT),
 )
 
-# Also accepts a bare `PeriodId`.
-r_dup_id = doc.incompats.duplicate_previous_period_overrides(p2.id)
-assert isinstance(r_dup_id, collomatique.OpResult)
-assert r_dup_id.warnings == []
+# 2. Multi-target copy with mixed handle/id targets: p1 -> [p2, p3.id]
+#    - p2 gets (alice, inc, HARD), (bob, inc, NOT_ENFORCED); inc2 skipped (unassigned)
+#    - p3 gets (alice, inc, HARD), (alice, inc2, SOFT), (bob, inc, NOT_ENFORCED)
+#    - p4 is omitted and stays untouched.
+r_dup_multi = doc.incompats.duplicate_period_overrides(p1, [p2, p3.id])
+assert isinstance(r_dup_multi, collomatique.OpResult)
+assert r_dup_multi.warnings == []
+assert doc.undo_name == duplicate_overrides_label
 assert doc.incompats.overrides(p2) == (
     (p2, alice, inc, collomatique.IncompatLevel.HARD),
     (p2, bob, inc, collomatique.IncompatLevel.NOT_ENFORCED),
 )
+assert doc.incompats.overrides(p3) == (
+    (p3, alice, inc, collomatique.IncompatLevel.HARD),
+    (p3, alice, inc2, collomatique.IncompatLevel.SOFT),
+    (p3, bob, inc, collomatique.IncompatLevel.NOT_ENFORCED),
+)
+assert doc.incompats.overrides(p4) == (
+    (p4, alice, inc, collomatique.IncompatLevel.NOT_ENFORCED),
+)
+
+# Single undo step reverts both p2 and p3; redo restores both.
 doc.undo()
 assert doc.incompats.overrides(p2) == (
     (p2, alice, inc, collomatique.IncompatLevel.SOFT),
 )
+assert doc.incompats.overrides(p3) == (
+    (p3, bob, inc, collomatique.IncompatLevel.HARD),
+)
+doc.redo()
+assert doc.incompats.overrides(p2) == (
+    (p2, alice, inc, collomatique.IncompatLevel.HARD),
+    (p2, bob, inc, collomatique.IncompatLevel.NOT_ENFORCED),
+)
+assert doc.incompats.overrides(p3) == (
+    (p3, alice, inc, collomatique.IncompatLevel.HARD),
+    (p3, alice, inc2, collomatique.IncompatLevel.SOFT),
+    (p3, bob, inc, collomatique.IncompatLevel.NOT_ENFORCED),
+)
+doc.undo()
 
-# Filtering unassigned students on the target period: unassign Bob from s1 on
-# p2, then duplicate from p1 -> only Alice's override is copied to p2.
+# 3. Clearing stale overrides + backwards copy + generator + keyword args + duplicate spellings:
+#    Copying p2 -> (p1,) replaces p1 with only (alice, inc, SOFT), clearing
+#    (bob, inc) and (alice, inc2) on p1!
+r_dup_back = doc.incompats.duplicate_period_overrides(
+    source=p2.id, targets=(p for p in [p1, p1.id])
+)
+assert isinstance(r_dup_back, collomatique.OpResult)
+assert r_dup_back.warnings == []
+assert doc.undo_name == duplicate_overrides_label
+assert doc.incompats.overrides(p1) == (
+    (p1, alice, inc, collomatique.IncompatLevel.SOFT),
+)
+doc.undo()
+assert doc.incompats.overrides(p1) == (
+    (p1, alice, inc, collomatique.IncompatLevel.HARD),
+    (p1, alice, inc2, collomatique.IncompatLevel.SOFT),
+    (p1, bob, inc, collomatique.IncompatLevel.NOT_ENFORCED),
+)
+
+# 4. Enrollment filtering: unassign Bob from s1 on p2, then duplicate p1 -> [p2]
+#    -> Bob's override is skipped, only Alice's inc override lands on p2.
 doc.assignments.set(p2, s1, bob, False)
-r_dup_filtered = doc.incompats.duplicate_previous_period_overrides(p2)
+r_dup_filtered = doc.incompats.duplicate_period_overrides(p1, [p2])
 assert r_dup_filtered.warnings == []
 assert doc.incompats.overrides(p2) == (
     (p2, alice, inc, collomatique.IncompatLevel.HARD),
@@ -301,32 +391,399 @@ doc.undo()
 assert doc.incompats.overrides(p2) == (
     (p2, alice, inc, collomatique.IncompatLevel.SOFT),
 )
-doc.undo()
+doc.undo()  # re-assign Bob on p2
 
-# First period refusal -> `IncompatibilitiesError`.
-try:
-    doc.incompats.duplicate_previous_period_overrides(p1)
-except collomatique.IncompatibilitiesError as e:
-    assert isinstance(e, collomatique.UpdateError)
-    assert e.op == "DuplicatePreviousPeriodOverrides"
-    assert e.case == "FirstPeriodHasNoPreviousPeriod"
-    assert e.details == (p1.id,)
-else:
-    raise AssertionError("first period has no previous period to copy overrides from")
+# 5. Empty targets is a valid no-op on a valid source period.
+snapshot_before_noop = doc.incompats.overrides()
+for empty in ([], (), set(), (p for p in [])):
+    noop = doc.incompats.duplicate_period_overrides(p1, empty)
+    assert isinstance(noop, collomatique.OpResult)
+    assert noop.warnings == []
+    assert doc.incompats.overrides() == snapshot_before_noop
+    assert doc.undo_name == duplicate_overrides_label
+    doc.undo()
 
-# Foreign period handle raises `StaleHandleError`.
-try:
-    doc.incompats.duplicate_previous_period_overrides(other_period)
-except collomatique.StaleHandleError:
-    pass
-else:
-    raise AssertionError("a foreign period handle must raise StaleHandleError")
-
-# Wrong argument types raise `TypeError`.
-for bad_period in (3, "p2", alice):
+# 6. SourceInTargets refusal -> `IncompatibilitiesError`, atomic.
+undo_before_dup_err = doc.undo_name
+for targets in ([p1], [p1.id], [p2, p1], [p2, p1.id, p3]):
     try:
-        doc.incompats.duplicate_previous_period_overrides(bad_period)
-    except TypeError:
+        doc.incompats.duplicate_period_overrides(p1, targets)
+    except collomatique.IncompatibilitiesError as e:
+        assert isinstance(e, collomatique.UpdateError)
+        assert isinstance(e, collomatique.Error)
+        assert str(e)
+        assert e.op == "DuplicatePeriodOverrides"
+        assert e.case == "SourceInTargets"
+        assert e.details == (p1.id,)
+    else:
+        raise AssertionError("naming source in targets must raise IncompatibilitiesError")
+assert doc.incompats.overrides() == snapshot_before_noop
+assert doc.undo_name == undo_before_dup_err
+
+# 7. Foreign period handle raises `StaleHandleError`.
+for call in (
+    lambda: doc.incompats.duplicate_period_overrides(other_period, [p2]),
+    lambda: doc.incompats.duplicate_period_overrides(other_period, []),
+    lambda: doc.incompats.duplicate_period_overrides(p1, [p2, other_period]),
+):
+    try:
+        call()
+    except collomatique.StaleHandleError:
         pass
     else:
+        raise AssertionError("a foreign period handle must raise StaleHandleError")
+
+# 8. Wrong argument types raise `TypeError` (not `collomatique.Error`).
+for call in (
+    lambda: doc.incompats.duplicate_period_overrides(3, [p2]),
+    lambda: doc.incompats.duplicate_period_overrides("p1", [p2]),
+    lambda: doc.incompats.duplicate_period_overrides(None, [p2]),
+    lambda: doc.incompats.duplicate_period_overrides(alice, [p2]),
+    lambda: doc.incompats.duplicate_period_overrides(p1, None),
+    lambda: doc.incompats.duplicate_period_overrides(p1, 123),
+    lambda: doc.incompats.duplicate_period_overrides(p1, p2),
+    lambda: doc.incompats.duplicate_period_overrides(p1, ""),
+    lambda: doc.incompats.duplicate_period_overrides(p1, "p2"),
+    lambda: doc.incompats.duplicate_period_overrides(p1, b""),
+    lambda: doc.incompats.duplicate_period_overrides(p1, b"p2"),
+    lambda: doc.incompats.duplicate_period_overrides(p1, [3]),
+    lambda: doc.incompats.duplicate_period_overrides(p1, ["p2"]),
+    lambda: doc.incompats.duplicate_period_overrides(p1, [alice]),
+    lambda: doc.incompats.duplicate_period_overrides(p1, [p2, None]),
+    lambda: doc.incompats.duplicate_period_overrides(p1),
+):
+    try:
+        call()
+    except TypeError as e:
+        assert not isinstance(e, collomatique.Error)
+        assert str(e)
+    else:
         raise AssertionError("an argument of the wrong type must raise TypeError")
+
+# ------------------------------------------- set_student_levels_all_periods()
+
+# Currently:
+#   Alice is assigned to s1 (`inc`) on p1, p2, p3, p4, and to s2 (`inc2`) on p1, p3 (NOT p2, p4).
+#   p1: (alice, inc, HARD), (alice, inc2, SOFT), (bob, inc, NOT_ENFORCED)
+#   p2: (alice, inc, SOFT)
+#   p3: (bob, inc, HARD)
+#   p4: (alice, inc, NOT_ENFORCED)
+
+# 1. Set `inc` -> NOT_ENFORCED and clear `inc2` -> None across all periods in one dict.
+#    - `inc` becomes NOT_ENFORCED for Alice on p1, p2, p3, p4
+#    - `inc2` is cleared for Alice on p1 (and skipped on p2, p4 where Alice is unassigned)
+#    - Bob's overrides are untouched.
+r_all = doc.incompats.set_student_levels_all_periods(
+    alice,
+    {inc: collomatique.IncompatLevel.NOT_ENFORCED, inc2.id: None},
+)
+assert isinstance(r_all, collomatique.OpResult)
+assert not isinstance(r_all, collomatique.AddResult)
+assert not hasattr(r_all, "created")
+assert r_all.warnings == []
+assert doc.undo_name == set_levels_all_periods_label
+
+for period in (p1, p2, p3, p4):
+    assert doc.incompats.override_for(period, alice, inc) == collomatique.IncompatLevel.NOT_ENFORCED
+    assert doc.incompats.override_for(period, alice, inc2) is None
+# Bob untouched
+assert doc.incompats.override_for(p1, bob, inc) == collomatique.IncompatLevel.NOT_ENFORCED
+assert doc.incompats.override_for(p3, bob, inc) == collomatique.IncompatLevel.HARD
+
+# Single undo step reverts all periods at once; redo re-applies.
+doc.undo()
+assert doc.redo_name == set_levels_all_periods_label
+assert doc.incompats.overrides() == snapshot_before_noop
+doc.redo()
+for period in (p1, p2, p3, p4):
+    assert doc.incompats.override_for(period, alice, inc) == collomatique.IncompatLevel.NOT_ENFORCED
+    assert doc.incompats.override_for(period, alice, inc2) is None
+doc.undo()
+
+# 2. Enrollment filtering when setting: setting `inc2` -> HARD for Alice only
+#    writes p1 and p3 (where Alice is assigned to s2), skipping p2 and p4, and
+#    leaves `inc` untouched (omitted from mapping).
+r_kw = doc.incompats.set_student_levels_all_periods(
+    student=alice.id,
+    levels=types.MappingProxyType({inc2: collomatique.IncompatLevel.HARD}),
+)
+assert isinstance(r_kw, collomatique.OpResult)
+assert r_kw.warnings == []
+assert doc.undo_name == set_levels_all_periods_label
+assert doc.incompats.override_for(p1, alice, inc2) == collomatique.IncompatLevel.HARD
+assert doc.incompats.override_for(p2, alice, inc2) is None
+assert doc.incompats.override_for(p3, alice, inc2) == collomatique.IncompatLevel.HARD
+assert doc.incompats.override_for(p4, alice, inc2) is None
+# Omitted `inc` untouched
+assert doc.incompats.override_for(p1, alice, inc) == collomatique.IncompatLevel.HARD
+assert doc.incompats.override_for(p2, alice, inc) == collomatique.IncompatLevel.SOFT
+assert doc.incompats.override_for(p3, alice, inc) is None
+doc.undo()
+assert doc.incompats.overrides() == snapshot_before_noop
+
+# 3. Unassigned student (Charlie) and empty dict `{}` are valid no-ops.
+r_unassigned = doc.incompats.set_student_levels_all_periods(
+    charlie, {inc: collomatique.IncompatLevel.SOFT}
+)
+assert isinstance(r_unassigned, collomatique.OpResult)
+assert r_unassigned.warnings == []
+assert doc.incompats.overrides() == snapshot_before_noop
+assert doc.undo_name == set_levels_all_periods_label
+doc.undo()
+
+r_empty_levels = doc.incompats.set_student_levels_all_periods(alice, {})
+assert isinstance(r_empty_levels, collomatique.OpResult)
+assert r_empty_levels.warnings == []
+assert doc.incompats.overrides() == snapshot_before_noop
+assert doc.undo_name == set_levels_all_periods_label
+doc.undo()
+
+# 4. Stale / foreign student and incompat handles raise `StaleHandleError`.
+temp_student = doc.students.add(collomatique.StudentData("Temp", "Student")).created
+doc.students.remove(temp_student)
+temp_incompat = doc.incompats.add(
+    collomatique.IncompatData(
+        "Temp",
+        s1,
+        slots=[
+            collomatique.TimeSlot(
+                collomatique.Weekday.WEDNESDAY, datetime.time(12, 0), 60
+            )
+        ],
+    )
+).created
+doc.incompats.remove(temp_incompat)
+undo_after_temps = doc.undo_name
+
+for call in (
+    lambda: doc.incompats.set_student_levels_all_periods(temp_student, {inc: collomatique.IncompatLevel.SOFT}),
+    lambda: doc.incompats.set_student_levels_all_periods(temp_student.id, {inc: collomatique.IncompatLevel.SOFT}),
+    lambda: doc.incompats.set_student_levels_all_periods(temp_student, {}),
+    lambda: doc.incompats.set_student_levels_all_periods(temp_student, 123),
+    lambda: doc.incompats.set_student_levels_all_periods(other_student, {inc: collomatique.IncompatLevel.SOFT}),
+    lambda: doc.incompats.set_student_levels_all_periods(other_student, {}),
+    lambda: doc.incompats.set_student_levels_all_periods(alice, {inc: collomatique.IncompatLevel.SOFT, temp_incompat: None}),
+    lambda: doc.incompats.set_student_levels_all_periods(alice, {inc: collomatique.IncompatLevel.SOFT, temp_incompat.id: None}),
+    lambda: doc.incompats.set_student_levels_all_periods(alice, {inc: collomatique.IncompatLevel.SOFT, other_incompat: None}),
+):
+    try:
+        call()
+    except collomatique.StaleHandleError:
+        pass
+    else:
+        raise AssertionError("stale or foreign handle must raise StaleHandleError")
+
+# 5. Duplicate incompat key (handle and id) raises `ValueError` (not `collomatique.Error`).
+for mapping in (
+    {inc: collomatique.IncompatLevel.SOFT, inc.id: collomatique.IncompatLevel.HARD},
+    {inc: None, inc.id: None},
+):
+    try:
+        doc.incompats.set_student_levels_all_periods(alice, mapping)
+    except ValueError as e:
+        assert not isinstance(e, collomatique.Error)
+        assert str(e)
+    else:
+        raise AssertionError("naming the same incompat twice must raise ValueError")
+
+# 6. Wrong argument / key / value types raise `TypeError` (not `collomatique.Error`).
+for call in (
+    lambda: doc.incompats.set_student_levels_all_periods(3, {}),
+    lambda: doc.incompats.set_student_levels_all_periods("alice", {}),
+    lambda: doc.incompats.set_student_levels_all_periods(p1, {}),
+    lambda: doc.incompats.set_student_levels_all_periods(alice, None),
+    lambda: doc.incompats.set_student_levels_all_periods(alice, [inc]),
+    lambda: doc.incompats.set_student_levels_all_periods(alice, 123),
+    lambda: doc.incompats.set_student_levels_all_periods(alice, {"inc": None}),
+    lambda: doc.incompats.set_student_levels_all_periods(alice, {p1: None}),
+    lambda: doc.incompats.set_student_levels_all_periods(alice, {inc: "SOFT"}),
+    lambda: doc.incompats.set_student_levels_all_periods(alice, {inc: 1}),
+    lambda: doc.incompats.set_student_levels_all_periods(alice, {inc: p1}),
+    lambda: doc.incompats.set_student_levels_all_periods(alice),
+):
+    try:
+        call()
+    except TypeError as e:
+        assert not isinstance(e, collomatique.Error)
+        assert str(e)
+    else:
+        raise AssertionError("invalid arguments must raise TypeError")
+
+assert doc.incompats.overrides() == snapshot_before_noop
+assert doc.undo_name == undo_after_temps
+
+# ------------------------------------------------------- clear_*_overrides()
+
+# 1. `clear_student_period_overrides(period, student)`:
+#    p1 holds (alice, inc, HARD), (alice, inc2, SOFT), (bob, inc, NOT_ENFORCED).
+#    Clearing (p1, alice) removes both of Alice's overrides on p1 while leaving
+#    Bob on p1 and Alice on p2 & p4 untouched.
+r_csp = doc.incompats.clear_student_period_overrides(p1, alice)
+assert isinstance(r_csp, collomatique.OpResult)
+assert not isinstance(r_csp, collomatique.AddResult)
+assert r_csp.warnings == []
+assert doc.undo_name == clear_student_period_label
+assert doc.incompats.overrides(p1) == (
+    (p1, bob, inc, collomatique.IncompatLevel.NOT_ENFORCED),
+)
+assert doc.incompats.overrides(p2) == (
+    (p2, alice, inc, collomatique.IncompatLevel.SOFT),
+)
+assert doc.incompats.overrides(p3) == (
+    (p3, bob, inc, collomatique.IncompatLevel.HARD),
+)
+assert doc.incompats.overrides(p4) == (
+    (p4, alice, inc, collomatique.IncompatLevel.NOT_ENFORCED),
+)
+
+# No-op when student has no overrides on that period (also tests ids + kwargs).
+r_csp_noop = doc.incompats.clear_student_period_overrides(period=p1.id, student=alice.id)
+assert isinstance(r_csp_noop, collomatique.OpResult)
+assert r_csp_noop.warnings == []
+assert doc.undo_name == clear_student_period_label
+doc.undo()
+
+# Single undo reverts both cleared overrides on (p1, alice); redo re-clears.
+doc.undo()
+assert doc.redo_name == clear_student_period_label
+assert doc.incompats.overrides() == snapshot_before_noop
+doc.redo()
+assert doc.incompats.overrides(p1) == (
+    (p1, bob, inc, collomatique.IncompatLevel.NOT_ENFORCED),
+)
+doc.undo()
+assert doc.incompats.overrides() == snapshot_before_noop
+
+# 2. `clear_student_all_overrides(student)`:
+#    Clears Alice across p1 (inc, inc2), p2 (inc), and p4 (inc) in one undo step,
+#    leaving Bob's overrides on p1 and p3 untouched.
+r_csa = doc.incompats.clear_student_all_overrides(alice)
+assert isinstance(r_csa, collomatique.OpResult)
+assert not isinstance(r_csa, collomatique.AddResult)
+assert r_csa.warnings == []
+assert doc.undo_name == clear_student_all_label
+assert doc.incompats.overrides() == (
+    (p1, bob, inc, collomatique.IncompatLevel.NOT_ENFORCED),
+    (p3, bob, inc, collomatique.IncompatLevel.HARD),
+)
+
+# No-op on student with no overrides (also tests id + kwarg).
+r_csa_noop = doc.incompats.clear_student_all_overrides(student=charlie.id)
+assert isinstance(r_csa_noop, collomatique.OpResult)
+assert r_csa_noop.warnings == []
+assert doc.undo_name == clear_student_all_label
+doc.undo()
+
+# Single undo restores all four cleared Alice overrides; redo re-clears.
+doc.undo()
+assert doc.redo_name == clear_student_all_label
+assert doc.incompats.overrides() == snapshot_before_noop
+doc.redo()
+assert doc.incompats.overrides() == (
+    (p1, bob, inc, collomatique.IncompatLevel.NOT_ENFORCED),
+    (p3, bob, inc, collomatique.IncompatLevel.HARD),
+)
+doc.undo()
+assert doc.incompats.overrides() == snapshot_before_noop
+
+# 3. `clear_period_overrides(period)`:
+#    Clears all three overrides on p1 (Alice's two + Bob's one) in one undo step,
+#    leaving p2, p3, and p4 untouched.
+r_cp = doc.incompats.clear_period_overrides(p1)
+assert isinstance(r_cp, collomatique.OpResult)
+assert not isinstance(r_cp, collomatique.AddResult)
+assert r_cp.warnings == []
+assert doc.undo_name == clear_period_label
+assert doc.incompats.overrides(p1) == ()
+assert doc.incompats.overrides(p2) == (
+    (p2, alice, inc, collomatique.IncompatLevel.SOFT),
+)
+assert doc.incompats.overrides(p3) == (
+    (p3, bob, inc, collomatique.IncompatLevel.HARD),
+)
+assert doc.incompats.overrides(p4) == (
+    (p4, alice, inc, collomatique.IncompatLevel.NOT_ENFORCED),
+)
+
+# No-op on period with no overrides (also tests id + kwarg).
+r_cp_noop = doc.incompats.clear_period_overrides(period=p1.id)
+assert isinstance(r_cp_noop, collomatique.OpResult)
+assert r_cp_noop.warnings == []
+assert doc.undo_name == clear_period_label
+doc.undo()
+
+# Single undo restores all p1 overrides; redo re-clears.
+doc.undo()
+assert doc.redo_name == clear_period_label
+assert doc.incompats.overrides() == snapshot_before_noop
+doc.redo()
+assert doc.incompats.overrides(p1) == ()
+doc.undo()
+assert doc.incompats.overrides() == snapshot_before_noop
+
+# 4. `clear_all_overrides()`:
+#    Clears every override across all periods, students, and incompats in one undo step.
+r_ca = doc.incompats.clear_all_overrides()
+assert isinstance(r_ca, collomatique.OpResult)
+assert not isinstance(r_ca, collomatique.AddResult)
+assert r_ca.warnings == []
+assert doc.undo_name == clear_all_label
+assert doc.incompats.overrides() == ()
+
+# No-op when document has no overrides.
+r_ca_noop = doc.incompats.clear_all_overrides()
+assert isinstance(r_ca_noop, collomatique.OpResult)
+assert r_ca_noop.warnings == []
+assert doc.undo_name == clear_all_label
+doc.undo()
+
+# Single undo restores every override across all periods; redo re-clears.
+doc.undo()
+assert doc.redo_name == clear_all_label
+assert doc.incompats.overrides() == snapshot_before_noop
+doc.redo()
+assert doc.incompats.overrides() == ()
+doc.undo()
+assert doc.incompats.overrides() == snapshot_before_noop
+
+# 5. Stale / foreign handles on `clear_*_overrides` raise `StaleHandleError`.
+for call in (
+    lambda: doc.incompats.clear_student_period_overrides(other_period, alice),
+    lambda: doc.incompats.clear_student_period_overrides(p1, temp_student),
+    lambda: doc.incompats.clear_student_period_overrides(p1, temp_student.id),
+    lambda: doc.incompats.clear_student_period_overrides(p1, other_student),
+    lambda: doc.incompats.clear_student_all_overrides(temp_student),
+    lambda: doc.incompats.clear_student_all_overrides(temp_student.id),
+    lambda: doc.incompats.clear_student_all_overrides(other_student),
+    lambda: doc.incompats.clear_period_overrides(other_period),
+):
+    try:
+        call()
+    except collomatique.StaleHandleError:
+        pass
+    else:
+        raise AssertionError("stale or foreign handle must raise StaleHandleError")
+
+# 6. Wrong argument types on `clear_*_overrides` raise `TypeError` (not `collomatique.Error`).
+for call in (
+    lambda: doc.incompats.clear_student_period_overrides(3, alice),
+    lambda: doc.incompats.clear_student_period_overrides(alice, p1),
+    lambda: doc.incompats.clear_student_period_overrides(p1, "alice"),
+    lambda: doc.incompats.clear_student_period_overrides(p1),
+    lambda: doc.incompats.clear_student_all_overrides(3),
+    lambda: doc.incompats.clear_student_all_overrides("alice"),
+    lambda: doc.incompats.clear_student_all_overrides(p1),
+    lambda: doc.incompats.clear_period_overrides(3),
+    lambda: doc.incompats.clear_period_overrides("p1"),
+    lambda: doc.incompats.clear_period_overrides(alice),
+    lambda: doc.incompats.clear_all_overrides(p1),
+):
+    try:
+        call()
+    except TypeError as e:
+        assert not isinstance(e, collomatique.Error)
+        assert str(e)
+    else:
+        raise AssertionError("invalid arguments must raise TypeError")
+
+assert doc.incompats.overrides() == snapshot_before_noop

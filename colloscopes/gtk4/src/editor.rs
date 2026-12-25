@@ -141,6 +141,8 @@ pub enum EditorInput {
     OpenSubjects,
     OpenTeachers,
     OpenSlots,
+    OpenIncompatibilities,
+    OpenIncompatExceptions,
     /// Install the colloscope a solver window produced. Unlike `UpdateOp`, the outcome is
     /// reported back to that window (through the colloscope panel, which named it with the
     /// id — echoed back verbatim), so a rejected install keeps the window open with an
@@ -742,32 +744,7 @@ impl EditorPanel {
         self.incompat_exceptions
             .sender()
             .send(incompat_exceptions::IncompatExceptionsInput::Update(
-                self.data.get_data().get_inner_data().params.periods.clone(),
-                self.data.get_data().get_inner_data().params.weeks.clone(),
-                self.data
-                    .get_data()
-                    .get_inner_data()
-                    .params
-                    .subjects
-                    .clone(),
-                self.data
-                    .get_data()
-                    .get_inner_data()
-                    .params
-                    .students
-                    .clone(),
-                self.data
-                    .get_data()
-                    .get_inner_data()
-                    .params
-                    .assignments
-                    .clone(),
-                self.data
-                    .get_data()
-                    .get_inner_data()
-                    .params
-                    .incompats
-                    .clone(),
+                self.data.get_data().get_inner_data().params.clone(),
             ))
             .unwrap();
         self.pairings
@@ -1225,6 +1202,9 @@ impl Component for EditorPanel {
                         collomatique_ops::UpdateOp::WeekPatterns(op),
                         PanelNumbers::WeekPatterns,
                     ),
+                    incompats::IncompatsOutput::OpenExceptions => {
+                        EditorInput::OpenIncompatExceptions
+                    }
                     incompats::IncompatsOutput::PresentParent => EditorInput::PresentParent,
                 });
 
@@ -1232,10 +1212,19 @@ impl Component for EditorPanel {
             .launch(())
             .forward(sender.input_sender(), |msg| match msg {
                 incompat_exceptions::IncompatExceptionsOutput::UpdateOp(op) => {
-                    EditorInput::UpdateOp(
-                        collomatique_ops::UpdateOp::Incompatibilities(op),
-                        PanelNumbers::IncompatExceptions,
-                    )
+                    EditorInput::UpdateOp(op, PanelNumbers::IncompatExceptions)
+                }
+                incompat_exceptions::IncompatExceptionsOutput::DirectEdit(req) => {
+                    EditorInput::DirectEdit(req, PanelNumbers::IncompatExceptions)
+                }
+                incompat_exceptions::IncompatExceptionsOutput::OpenImportPanel => {
+                    EditorInput::OpenImportPanel
+                }
+                incompat_exceptions::IncompatExceptionsOutput::OpenGeneralPlanning => {
+                    EditorInput::OpenGeneralPlanning
+                }
+                incompat_exceptions::IncompatExceptionsOutput::OpenIncompatibilities => {
+                    EditorInput::OpenIncompatibilities
                 }
                 incompat_exceptions::IncompatExceptionsOutput::PresentParent => {
                     EditorInput::PresentParent
@@ -1957,6 +1946,12 @@ impl Component for EditorPanel {
             }
             EditorInput::OpenSlots => {
                 self.set_active_panel(PanelNumbers::Slots, true);
+            }
+            EditorInput::OpenIncompatibilities => {
+                self.set_active_panel(PanelNumbers::Incompats, true);
+            }
+            EditorInput::OpenIncompatExceptions => {
+                self.set_active_panel(PanelNumbers::IncompatExceptions, true);
             }
             EditorInput::InstallSolverColloscope(id, colloscope) => {
                 let op = collomatique_ops::UpdateOp::Colloscope(
