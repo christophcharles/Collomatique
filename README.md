@@ -14,7 +14,7 @@ Collomatique est en développement actif et au stade alpha. L'interface et le fo
 
 ## Copies d'écran
 
-Le colloscope : une ligne par créneau, une colonne par semaine. Il peut être modifié directement à la main ou construit automatiquement.
+Le colloscope, modifiable à la main ou généré automatiquement.
 
 ![Colloscope](screenshots/colloscope.png?raw=true "Le colloscope")
 
