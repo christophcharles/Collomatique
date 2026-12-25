@@ -16,6 +16,8 @@ pub(crate) struct PeriodPopoverOpenData {
     pub title: String,
     pub subtitle: String,
     pub summary: String,
+    pub can_merge: bool,
+    pub can_cut: bool,
     pub can_duplicate: bool,
     pub duplicate_tooltip: String,
     pub has_overrides: bool,
@@ -27,6 +29,8 @@ pub(crate) struct PeriodPopoverSyncData {
     pub title: String,
     pub subtitle: String,
     pub summary: String,
+    pub can_merge: bool,
+    pub can_cut: bool,
     pub can_duplicate: bool,
     pub duplicate_tooltip: String,
     pub has_overrides: bool,
@@ -38,14 +42,24 @@ pub(crate) enum PeriodPopoverInput {
     Sync(PeriodPopoverSyncData),
     Close,
     Closed,
+    MergeWithPreviousClicked,
+    CutClicked,
+    EditDurationClicked,
     DuplicateClicked,
     ClearPeriodClicked,
+    ConfigurePeriodsClicked,
+    DeleteClicked,
 }
 
 #[derive(Debug)]
 pub(crate) enum PeriodPopoverOutput {
+    MergeWithPrevious(PeriodId),
+    Cut(PeriodId),
+    EditDuration(PeriodId),
     Duplicate(PeriodId),
     ClearPeriod(PeriodId),
+    ConfigurePeriods,
+    Delete(PeriodId),
     Closed,
 }
 
@@ -54,6 +68,8 @@ pub(crate) struct Popover {
     title: String,
     subtitle: String,
     summary: String,
+    can_merge: bool,
+    can_cut: bool,
     can_duplicate: bool,
     duplicate_tooltip: String,
     has_overrides: bool,
@@ -102,24 +118,75 @@ impl Component for Popover {
                 set_margin_start: 10,
                 set_margin_end: 10,
 
-                // Header: Période N + week range + summary
+                // Header: Période N + [merge] [cut] [edit] icon buttons, then week range + summary
                 gtk::Box {
                     set_orientation: gtk::Orientation::Vertical,
                     set_spacing: 2,
                     set_margin_start: 4,
                     set_margin_end: 4,
 
-                    gtk::Label {
-                        add_css_class: "heading",
-                        set_use_markup: false,
-                        set_halign: gtk::Align::Start,
-                        set_xalign: 0.0,
-                        set_ellipsize: pango::EllipsizeMode::End,
-                        set_max_width_chars: 28,
-                        #[watch]
-                        set_label: &model.title,
-                        #[watch]
-                        set_tooltip_text: Some(&model.title),
+                    gtk::Box {
+                        set_orientation: gtk::Orientation::Horizontal,
+                        set_spacing: 6,
+
+                        gtk::Label {
+                            add_css_class: "heading",
+                            set_use_markup: false,
+                            set_hexpand: true,
+                            set_halign: gtk::Align::Start,
+                            set_valign: gtk::Align::Center,
+                            set_xalign: 0.0,
+                            set_ellipsize: pango::EllipsizeMode::End,
+                            set_max_width_chars: 18,
+                            #[watch]
+                            set_label: &model.title,
+                            #[watch]
+                            set_tooltip_text: Some(&model.title),
+                        },
+
+                        gtk::Box {
+                            set_orientation: gtk::Orientation::Horizontal,
+                            set_spacing: 2,
+                            set_valign: gtk::Align::Center,
+
+                            gtk::Button {
+                                set_icon_name: "go-previous-symbolic",
+                                add_css_class: "flat",
+                                add_css_class: "circular",
+                                #[watch]
+                                set_sensitive: model.can_merge,
+                                #[watch]
+                                set_tooltip_text: Some(if model.can_merge {
+                                    "Fusionner avec la période précédente"
+                                } else {
+                                    "Première période : aucune période précédente"
+                                }),
+                                connect_clicked => PeriodPopoverInput::MergeWithPreviousClicked,
+                            },
+
+                            gtk::Button {
+                                set_icon_name: "edit-cut-symbolic",
+                                add_css_class: "flat",
+                                add_css_class: "circular",
+                                #[watch]
+                                set_sensitive: model.can_cut,
+                                #[watch]
+                                set_tooltip_text: Some(if model.can_cut {
+                                    "Découper cette période en deux périodes"
+                                } else {
+                                    "La période doit contenir au moins 2 semaines pour être découpée"
+                                }),
+                                connect_clicked => PeriodPopoverInput::CutClicked,
+                            },
+
+                            gtk::Button {
+                                set_icon_name: "document-edit-symbolic",
+                                add_css_class: "flat",
+                                add_css_class: "circular",
+                                set_tooltip_text: Some("Modifier le nombre de semaines de la période"),
+                                connect_clicked => PeriodPopoverInput::EditDurationClicked,
+                            },
+                        },
                     },
 
                     gtk::Label {
@@ -156,28 +223,64 @@ impl Component for Popover {
                     set_orientation: gtk::Orientation::Horizontal,
                 },
 
-                gtk::Button {
-                    add_css_class: "flat",
-                    set_hexpand: true,
-                    #[watch]
-                    set_sensitive: model.can_duplicate,
-                    #[watch]
-                    set_tooltip_text: Some(&model.duplicate_tooltip),
-                    connect_clicked => PeriodPopoverInput::DuplicateClicked,
+                // Exceptions actions
+                gtk::Box {
+                    set_orientation: gtk::Orientation::Vertical,
+                    set_spacing: 2,
 
-                    gtk::Box {
-                        set_orientation: gtk::Orientation::Horizontal,
-                        set_spacing: 8,
+                    gtk::Button {
+                        add_css_class: "flat",
+                        set_hexpand: true,
+                        #[watch]
+                        set_sensitive: model.can_duplicate,
+                        #[watch]
+                        set_tooltip_text: Some(&model.duplicate_tooltip),
+                        connect_clicked => PeriodPopoverInput::DuplicateClicked,
 
-                        gtk::Image {
-                            set_icon_name: Some("edit-copy-symbolic"),
+                        gtk::Box {
+                            set_orientation: gtk::Orientation::Horizontal,
+                            set_spacing: 8,
+
+                            gtk::Image {
+                                set_icon_name: Some("edit-copy-symbolic"),
+                            },
+
+                            gtk::Label {
+                                set_use_markup: false,
+                                set_halign: gtk::Align::Start,
+                                set_xalign: 0.0,
+                                set_label: "Dupliquer la période…",
+                            },
                         },
+                    },
 
-                        gtk::Label {
-                            set_use_markup: false,
-                            set_halign: gtk::Align::Start,
-                            set_xalign: 0.0,
-                            set_label: "Dupliquer cette période…",
+                    gtk::Button {
+                        add_css_class: "flat",
+                        set_hexpand: true,
+                        #[watch]
+                        set_sensitive: model.has_overrides,
+                        #[watch]
+                        set_tooltip_text: Some(if model.has_overrides {
+                            "Effacer toutes les exceptions définies sur cette période"
+                        } else {
+                            "Aucune exception sur cette période"
+                        }),
+                        connect_clicked => PeriodPopoverInput::ClearPeriodClicked,
+
+                        gtk::Box {
+                            set_orientation: gtk::Orientation::Horizontal,
+                            set_spacing: 8,
+
+                            gtk::Image {
+                                set_icon_name: Some("edit-clear-symbolic"),
+                            },
+
+                            gtk::Label {
+                                set_use_markup: false,
+                                set_halign: gtk::Align::Start,
+                                set_xalign: 0.0,
+                                set_label: "Effacer les exceptions sur cette période",
+                            },
                         },
                     },
                 },
@@ -189,29 +292,51 @@ impl Component for Popover {
                 gtk::Button {
                     add_css_class: "flat",
                     set_hexpand: true,
-                    #[watch]
-                    set_sensitive: model.has_overrides,
-                    #[watch]
-                    set_tooltip_text: Some(if model.has_overrides {
-                        "Effacer toutes les exceptions définies sur cette période"
-                    } else {
-                        "Aucune exception sur cette période"
-                    }),
-                    connect_clicked => PeriodPopoverInput::ClearPeriodClicked,
+                    set_tooltip_text: Some("Ouvrir le panneau Planning général"),
+                    connect_clicked => PeriodPopoverInput::ConfigurePeriodsClicked,
 
                     gtk::Box {
                         set_orientation: gtk::Orientation::Horizontal,
                         set_spacing: 8,
 
                         gtk::Image {
-                            set_icon_name: Some("edit-clear-symbolic"),
+                            set_icon_name: Some("go-next-symbolic"),
                         },
 
                         gtk::Label {
                             set_use_markup: false,
                             set_halign: gtk::Align::Start,
                             set_xalign: 0.0,
-                            set_label: "Effacer les exceptions de cette période",
+                            set_label: "Configurer les périodes",
+                        },
+                    },
+                },
+
+                gtk::Separator {
+                    set_orientation: gtk::Orientation::Horizontal,
+                },
+
+                // Destructive action
+                gtk::Button {
+                    add_css_class: "flat",
+                    add_css_class: "error",
+                    set_hexpand: true,
+                    set_tooltip_text: Some("Supprimer cette période et toutes ses semaines"),
+                    connect_clicked => PeriodPopoverInput::DeleteClicked,
+
+                    gtk::Box {
+                        set_orientation: gtk::Orientation::Horizontal,
+                        set_spacing: 8,
+
+                        gtk::Image {
+                            set_icon_name: Some("user-trash-symbolic"),
+                        },
+
+                        gtk::Label {
+                            set_use_markup: false,
+                            set_halign: gtk::Align::Start,
+                            set_xalign: 0.0,
+                            set_label: "Supprimer la période",
                         },
                     },
                 },
@@ -256,6 +381,8 @@ impl Component for Popover {
             title: String::new(),
             subtitle: String::new(),
             summary: String::new(),
+            can_merge: false,
+            can_cut: false,
             can_duplicate: false,
             duplicate_tooltip: String::new(),
             has_overrides: false,
@@ -279,6 +406,8 @@ impl Component for Popover {
                 self.title = data.title;
                 self.subtitle = data.subtitle;
                 self.summary = data.summary;
+                self.can_merge = data.can_merge;
+                self.can_cut = data.can_cut;
                 self.can_duplicate = data.can_duplicate;
                 self.duplicate_tooltip = data.duplicate_tooltip;
                 self.has_overrides = data.has_overrides;
@@ -291,6 +420,8 @@ impl Component for Popover {
                 self.title = data.title;
                 self.subtitle = data.subtitle;
                 self.summary = data.summary;
+                self.can_merge = data.can_merge;
+                self.can_cut = data.can_cut;
                 self.can_duplicate = data.can_duplicate;
                 self.duplicate_tooltip = data.duplicate_tooltip;
                 self.has_overrides = data.has_overrides;
@@ -305,6 +436,21 @@ impl Component for Popover {
                     sender.output(PeriodPopoverOutput::Closed).unwrap();
                 }
             }
+            PeriodPopoverInput::MergeWithPreviousClicked => {
+                if !self.can_merge {
+                    return;
+                }
+                self.trigger_action(root, &sender, PeriodPopoverOutput::MergeWithPrevious);
+            }
+            PeriodPopoverInput::CutClicked => {
+                if !self.can_cut {
+                    return;
+                }
+                self.trigger_action(root, &sender, PeriodPopoverOutput::Cut);
+            }
+            PeriodPopoverInput::EditDurationClicked => {
+                self.trigger_action(root, &sender, PeriodPopoverOutput::EditDuration);
+            }
             PeriodPopoverInput::DuplicateClicked => {
                 if !self.can_duplicate {
                     return;
@@ -316,6 +462,12 @@ impl Component for Popover {
                     return;
                 }
                 self.trigger_action(root, &sender, PeriodPopoverOutput::ClearPeriod);
+            }
+            PeriodPopoverInput::ConfigurePeriodsClicked => {
+                self.trigger_action(root, &sender, |_| PeriodPopoverOutput::ConfigurePeriods);
+            }
+            PeriodPopoverInput::DeleteClicked => {
+                self.trigger_action(root, &sender, PeriodPopoverOutput::Delete);
             }
         }
     }

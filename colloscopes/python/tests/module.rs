@@ -16249,6 +16249,13 @@ fn incompatibility_overrides_are_read_set_cleared_and_cascaded() {
     let set_level_label =
         collomatique_ops::IncompatibilitiesUpdateOp::SetStudentLevel(p1, alice, inc, None)
             .get_desc();
+    let set_period_levels_label =
+        collomatique_ops::IncompatibilitiesUpdateOp::SetStudentPeriodLevels(
+            p1,
+            alice,
+            BTreeMap::new(),
+        )
+        .get_desc();
     let set_levels_all_periods_label =
         collomatique_ops::IncompatibilitiesUpdateOp::SetStudentLevelsAllPeriods(
             alice,
@@ -16275,6 +16282,7 @@ fn incompatibility_overrides_are_read_set_cleared_and_cascaded() {
         globals.set_item("other_source", &other_source)?;
         globals.set_item("target", &target)?;
         globals.set_item("set_level_label", &set_level_label)?;
+        globals.set_item("set_period_levels_label", &set_period_levels_label)?;
         globals.set_item(
             "set_levels_all_periods_label",
             &set_levels_all_periods_label,

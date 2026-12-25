@@ -289,3 +289,85 @@ fn incompatibilities_duplicate_period_overrides_source_in_targets_maps_to_incomp
         );
     });
 }
+
+#[test]
+fn incompatibilities_set_student_period_levels_student_not_assigned_maps_to_incompatibilities_error()
+ {
+    use crate::ids::IdClass as _;
+    use collomatique_ops::{
+        IncompatibilitiesUpdateError, SetStudentPeriodLevelsError, UpdateError as RawUpdateError,
+    };
+    use collomatique_state_colloscopes::ids::{
+        Id as _, PeriodId as RawPeriodId, StudentId as RawStudentId, SubjectId as RawSubjectId,
+    };
+
+    attach(|py| {
+        let raw_period = unsafe { RawPeriodId::new(11) };
+        let raw_student = unsafe { RawStudentId::new(22) };
+        let raw_subject = unsafe { RawSubjectId::new(33) };
+
+        let incompats_err = RawUpdateError::Incompatibilities(
+            IncompatibilitiesUpdateError::SetStudentPeriodLevels(
+                SetStudentPeriodLevelsError::StudentNotAssigned(
+                    raw_period,
+                    raw_student,
+                    raw_subject,
+                ),
+            ),
+        );
+        let py_err = refused(py, &incompats_err);
+        let value = py_err.value(py);
+        assert!(value.is_instance_of::<IncompatibilitiesError>());
+        assert!(value.is_instance_of::<UpdateError>());
+        assert!(!value.str().unwrap().to_string().is_empty());
+        assert_eq!(
+            value
+                .getattr("op")
+                .unwrap()
+                .extract::<Option<String>>()
+                .unwrap(),
+            Some("SetStudentPeriodLevels".to_string())
+        );
+        assert_eq!(
+            value
+                .getattr("case")
+                .unwrap()
+                .extract::<Option<String>>()
+                .unwrap(),
+            Some("StudentNotAssigned".to_string())
+        );
+        let details = value.getattr("details").unwrap();
+        let tuple = details.cast::<PyTuple>().unwrap();
+        assert_eq!(tuple.len(), 3);
+        assert_eq!(
+            tuple
+                .get_item(0)
+                .unwrap()
+                .cast::<crate::ids::PeriodId>()
+                .unwrap()
+                .get()
+                .raw(),
+            crate::ids::PeriodId::wrap(raw_period).raw()
+        );
+        assert_eq!(
+            tuple
+                .get_item(1)
+                .unwrap()
+                .cast::<crate::ids::StudentId>()
+                .unwrap()
+                .get()
+                .raw(),
+            crate::ids::StudentId::wrap(raw_student).raw()
+        );
+        assert_eq!(
+            tuple
+                .get_item(2)
+                .unwrap()
+                .cast::<crate::ids::SubjectId>()
+                .unwrap()
+                .get()
+                .raw(),
+            crate::ids::SubjectId::wrap(raw_subject).raw()
+        );
+    });
+}

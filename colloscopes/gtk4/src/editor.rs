@@ -743,32 +743,7 @@ impl EditorPanel {
         self.incompat_exceptions
             .sender()
             .send(incompat_exceptions::IncompatExceptionsInput::Update(
-                self.data.get_data().get_inner_data().params.periods.clone(),
-                self.data.get_data().get_inner_data().params.weeks.clone(),
-                self.data
-                    .get_data()
-                    .get_inner_data()
-                    .params
-                    .subjects
-                    .clone(),
-                self.data
-                    .get_data()
-                    .get_inner_data()
-                    .params
-                    .students
-                    .clone(),
-                self.data
-                    .get_data()
-                    .get_inner_data()
-                    .params
-                    .assignments
-                    .clone(),
-                self.data
-                    .get_data()
-                    .get_inner_data()
-                    .params
-                    .incompats
-                    .clone(),
+                self.data.get_data().get_inner_data().params.clone(),
             ))
             .unwrap();
         self.pairings
@@ -1233,10 +1208,16 @@ impl Component for EditorPanel {
             .launch(())
             .forward(sender.input_sender(), |msg| match msg {
                 incompat_exceptions::IncompatExceptionsOutput::UpdateOp(op) => {
-                    EditorInput::UpdateOp(
-                        collomatique_ops::UpdateOp::Incompatibilities(op),
-                        PanelNumbers::IncompatExceptions,
-                    )
+                    EditorInput::UpdateOp(op, PanelNumbers::IncompatExceptions)
+                }
+                incompat_exceptions::IncompatExceptionsOutput::DirectEdit(req) => {
+                    EditorInput::DirectEdit(req, PanelNumbers::IncompatExceptions)
+                }
+                incompat_exceptions::IncompatExceptionsOutput::OpenImportPanel => {
+                    EditorInput::OpenImportPanel
+                }
+                incompat_exceptions::IncompatExceptionsOutput::OpenGeneralPlanning => {
+                    EditorInput::OpenGeneralPlanning
                 }
                 incompat_exceptions::IncompatExceptionsOutput::OpenIncompatibilities => {
                     EditorInput::OpenIncompatibilities

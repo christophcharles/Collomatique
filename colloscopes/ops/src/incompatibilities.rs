@@ -14,6 +14,16 @@ pub enum IncompatibilitiesUpdateOp {
         collomatique_state_colloscopes::IncompatId,
         Option<collomatique_state_colloscopes::IncompatLevel>,
     ),
+    /// Sets or clears incompatibility overrides for a student on a single
+    /// period in one atomic undo slot.
+    SetStudentPeriodLevels(
+        collomatique_state_colloscopes::PeriodId,
+        collomatique_state_colloscopes::StudentId,
+        std::collections::BTreeMap<
+            collomatique_state_colloscopes::IncompatId,
+            Option<collomatique_state_colloscopes::IncompatLevel>,
+        >,
+    ),
     /// Sets or clears incompatibility overrides for a student across every
     /// period where the student is assigned to each incompatibility's subject,
     /// in one undo slot.
@@ -59,6 +69,8 @@ pub enum IncompatibilitiesUpdateError {
     #[error(transparent)]
     SetStudentLevel(#[from] SetStudentLevelError),
     #[error(transparent)]
+    SetStudentPeriodLevels(#[from] SetStudentPeriodLevelsError),
+    #[error(transparent)]
     SetStudentLevelsAllPeriods(#[from] SetStudentLevelsAllPeriodsError),
     #[error(transparent)]
     DuplicatePeriodOverrides(#[from] DuplicatePeriodOverridesError),
@@ -96,6 +108,22 @@ pub enum UpdateIncompatError {
 
 #[derive(Clone, Debug, Error, Serialize, Deserialize, PartialEq, Eq)]
 pub enum SetStudentLevelError {
+    #[error("invalid period id ({0:?})")]
+    InvalidPeriodId(collomatique_state_colloscopes::PeriodId),
+    #[error("invalid student id ({0:?})")]
+    InvalidStudentId(collomatique_state_colloscopes::StudentId),
+    #[error("invalid incompat id ({0:?})")]
+    InvalidIncompatId(collomatique_state_colloscopes::IncompatId),
+    #[error("student {1:?} is not assigned to subject {2:?} on period {0:?}")]
+    StudentNotAssigned(
+        collomatique_state_colloscopes::PeriodId,
+        collomatique_state_colloscopes::StudentId,
+        collomatique_state_colloscopes::SubjectId,
+    ),
+}
+
+#[derive(Clone, Debug, Error, Serialize, Deserialize, PartialEq, Eq)]
+pub enum SetStudentPeriodLevelsError {
     #[error("invalid period id ({0:?})")]
     InvalidPeriodId(collomatique_state_colloscopes::PeriodId),
     #[error("invalid student id ({0:?})")]
@@ -341,6 +369,69 @@ impl IncompatibilitiesUpdateOp {
                     .unwrap_or_else(|e| panic!("Unexpected error during SetStudentLevel: {e:?}"));
 
                 assert!(result.is_none());
+
+                Ok(None)
+            }
+            Self::SetStudentPeriodLevels(period_id, student_id, levels) => {
+                let changes: Vec<_> = {
+                    let params = &session.get_data().get_inner_data().params;
+                    if params.periods.find_period_position(*period_id).is_none() {
+                        return Err(SetStudentPeriodLevelsError::InvalidPeriodId(*period_id).into());
+                    }
+                    if !params.students.student_map.contains(student_id) {
+                        return Err(
+                            SetStudentPeriodLevelsError::InvalidStudentId(*student_id).into()
+                        );
+                    }
+
+                    let mut changes = Vec::new();
+                    for (&incompat_id, &new_level) in levels {
+                        let Some(incompat) = params.incompats.incompat_map.get(&incompat_id) else {
+                            return Err(SetStudentPeriodLevelsError::InvalidIncompatId(
+                                incompat_id,
+                            )
+                            .into());
+                        };
+                        let subject_id = incompat.subject_id;
+                        if !params
+                            .assignments
+                            .students(*period_id, subject_id)
+                            .is_some_and(|students| students.contains(student_id))
+                        {
+                            return Err(SetStudentPeriodLevelsError::StudentNotAssigned(
+                                *period_id,
+                                *student_id,
+                                subject_id,
+                            )
+                            .into());
+                        }
+                        let current_level = params
+                            .incompats
+                            .overrides
+                            .get(&(*period_id, *student_id, incompat_id))
+                            .copied();
+                        if current_level != new_level {
+                            changes.push((incompat_id, new_level));
+                        }
+                    }
+                    changes
+                };
+
+                for (incompat_id, new_level) in changes {
+                    let result = session
+                        .apply(collomatique_state_colloscopes::Op::Incompat(
+                            collomatique_state_colloscopes::IncompatOp::SetOverride(
+                                *period_id,
+                                *student_id,
+                                incompat_id,
+                                new_level,
+                            ),
+                        ))
+                        .unwrap_or_else(|e| {
+                            panic!("Unexpected error during SetStudentPeriodLevels: {e:?}")
+                        });
+                    assert!(result.is_none());
+                }
 
                 Ok(None)
             }
@@ -698,6 +789,9 @@ impl IncompatibilitiesUpdateOp {
             }
             IncompatibilitiesUpdateOp::SetStudentLevel(_, _, _, _) => {
                 "Modifier une exception d'incompatibilité".into()
+            }
+            IncompatibilitiesUpdateOp::SetStudentPeriodLevels(_, _, _) => {
+                "Modifier les exceptions d'incompatibilités d'un élève sur une période".into()
             }
             IncompatibilitiesUpdateOp::SetStudentLevelsAllPeriods(_, _) => {
                 "Modifier les exceptions d'incompatibilités d'un élève".into()
@@ -2215,5 +2309,203 @@ mod tests {
         // Single undo restores all cleared overrides.
         after.undo().expect("undo should succeed");
         assert_eq!(after.get_data(), before.get_data());
+    }
+
+    #[test]
+    fn set_student_period_levels_sets_and_clears_multiple_incompats_in_one_undo_slot() {
+        let base = hogwarts();
+        let p0 = period_at(base.get_data(), 0);
+        let p1 = period_at(base.get_data(), 1);
+        let p2 = period_at(base.get_data(), 2);
+        let (inc_a, inc_b, alice, bob) =
+            two_incompats_and_two_students_across_three_periods(base.get_data(), p0, p1, p2);
+
+        // Seed pre-existing overrides:
+        // - (p0, alice, inc_b) = Soft (will be cleared to None)
+        // - (p1, alice, inc_a) = NotEnforced (other period -> must remain untouched)
+        // - (p0, bob, inc_a) = Soft (other student -> must remain untouched)
+        let state = set_override_checked(base, p0, alice, inc_b, Some(IncompatLevel::Soft));
+        let state = set_override_checked(state, p1, alice, inc_a, Some(IncompatLevel::NotEnforced));
+        let before = set_override_checked(state, p0, bob, inc_a, Some(IncompatLevel::Soft));
+
+        // Explicitly set inc_a to Hard (even if equal to default) and clear inc_b.
+        let op = IncompatibilitiesUpdateOp::SetStudentPeriodLevels(
+            p0,
+            alice,
+            std::collections::BTreeMap::from([(inc_a, Some(IncompatLevel::Hard)), (inc_b, None)]),
+        );
+        assert_eq!(
+            op.get_desc(),
+            "Modifier les exceptions d'incompatibilités d'un élève sur une période"
+        );
+
+        let mut session = CascadeSession::new(before.clone());
+        let res = op
+            .apply_to_session(&mut session)
+            .expect("setting student period levels should succeed");
+        assert_eq!(res, None);
+        let (mut after, warnings) = session.commit(op.get_desc());
+        assert!(warnings.is_empty(), "nothing to repair: {warnings:?}");
+
+        assert_eq!(
+            after.get_undo_name().map(String::as_str),
+            Some("Modifier les exceptions d'incompatibilités d'un élève sur une période")
+        );
+
+        let overrides = &after.get_data().get_inner_data().params.incompats.overrides;
+        assert_eq!(
+            overrides.get(&(p0, alice, inc_a)),
+            Some(&IncompatLevel::Hard)
+        );
+        assert_eq!(overrides.get(&(p0, alice, inc_b)), None);
+        assert_eq!(
+            overrides.get(&(p1, alice, inc_a)),
+            Some(&IncompatLevel::NotEnforced),
+            "other period must remain untouched"
+        );
+        assert_eq!(
+            overrides.get(&(p0, bob, inc_a)),
+            Some(&IncompatLevel::Soft),
+            "other student must remain untouched"
+        );
+        assert!(Data::from_inner_data(after.get_data().get_inner_data().clone()).is_ok());
+
+        // Empty map is a valid no-op.
+        let empty_op = IncompatibilitiesUpdateOp::SetStudentPeriodLevels(
+            p0,
+            alice,
+            std::collections::BTreeMap::new(),
+        );
+        let mut session = CascadeSession::new(after.clone());
+        empty_op
+            .apply_to_session(&mut session)
+            .expect("empty map should be a valid no-op");
+        let (after_empty, warnings) = session.commit(empty_op.get_desc());
+        assert!(warnings.is_empty());
+        assert_eq!(after_empty.get_data(), after.get_data());
+
+        // Repeating unchanged values is a valid no-op.
+        let mut session = CascadeSession::new(after.clone());
+        op.apply_to_session(&mut session)
+            .expect("unchanged values should be a valid no-op");
+        let (after_unchanged, warnings) = session.commit(op.get_desc());
+        assert!(warnings.is_empty());
+        assert_eq!(after_unchanged.get_data(), after.get_data());
+
+        // Single undo restores both inc_a and inc_b on p0.
+        after.undo().expect("single undo should succeed");
+        assert_eq!(after.get_data(), before.get_data());
+    }
+
+    #[test]
+    fn set_student_period_levels_rejects_bad_ids_and_unassigned_student_atomically() {
+        let base = hogwarts();
+        let p0 = period_at(base.get_data(), 0);
+        let (_, alice, assigned_inc) = assigned_triple(base.get_data());
+        let assigned_subj = incompat_of(base.get_data(), assigned_inc).subject_id;
+
+        // Ensure Alice is assigned to `assigned_subj` on p0.
+        let mut prep = CascadeSession::new(base);
+        AssignmentsUpdateOp::Assign(p0, alice, assigned_subj, true)
+            .apply_to_session(&mut prep)
+            .expect("assigning alice to assigned_subj on p0");
+        let (state, _) = prep.commit("Prep".into());
+
+        // Add a second incompat on a distinct subject where Alice is unassigned on p0.
+        let unassigned_subj = state
+            .get_data()
+            .get_inner_data()
+            .params
+            .subjects
+            .ordered_subject_list
+            .keys()
+            .find(|&s| s != assigned_subj)
+            .expect("hogwarts has at least 2 subjects");
+        let mut extra = incompat_of(state.get_data(), assigned_inc);
+        extra.name = "Extra".into();
+        extra.subject_id = unassigned_subj;
+        let mut prep2 = CascadeSession::new(state);
+        let unassigned_inc = IncompatibilitiesUpdateOp::AddNewIncompat(extra)
+            .apply_to_session(&mut prep2)
+            .expect("add extra incompat")
+            .expect("new incompat id");
+        AssignmentsUpdateOp::Assign(p0, alice, unassigned_subj, false)
+            .apply_to_session(&mut prep2)
+            .expect("unassign alice from unassigned_subj on p0");
+        let (state, _) = prep2.commit("Prep".into());
+
+        // Seed an override on `assigned_inc` so we can verify rejected calls don't touch it.
+        let state = set_override_checked(state, p0, alice, assigned_inc, Some(IncompatLevel::Hard));
+        let mut session = CascadeSession::new(state.clone());
+
+        // Invalid period id (even with empty map or invalid student/incompat: period checked first)
+        assert_eq!(
+            IncompatibilitiesUpdateOp::SetStudentPeriodLevels(
+                dangling_period(),
+                dangling_student(),
+                std::collections::BTreeMap::new(),
+            )
+            .apply_to_session(&mut session)
+            .unwrap_err(),
+            IncompatibilitiesUpdateError::SetStudentPeriodLevels(
+                SetStudentPeriodLevelsError::InvalidPeriodId(dangling_period())
+            ),
+        );
+
+        // Invalid student id (even with invalid incompat: student checked before incompats)
+        assert_eq!(
+            IncompatibilitiesUpdateOp::SetStudentPeriodLevels(
+                p0,
+                dangling_student(),
+                std::collections::BTreeMap::from([(dangling_incompat(), None)]),
+            )
+            .apply_to_session(&mut session)
+            .unwrap_err(),
+            IncompatibilitiesUpdateError::SetStudentPeriodLevels(
+                SetStudentPeriodLevelsError::InvalidStudentId(dangling_student())
+            ),
+        );
+
+        // Invalid incompat id alongside a valid assigned incompat -> rejected atomically
+        assert_eq!(
+            IncompatibilitiesUpdateOp::SetStudentPeriodLevels(
+                p0,
+                alice,
+                std::collections::BTreeMap::from([
+                    (assigned_inc, Some(IncompatLevel::Soft)),
+                    (dangling_incompat(), None),
+                ]),
+            )
+            .apply_to_session(&mut session)
+            .unwrap_err(),
+            IncompatibilitiesUpdateError::SetStudentPeriodLevels(
+                SetStudentPeriodLevelsError::InvalidIncompatId(dangling_incompat())
+            ),
+        );
+
+        // Unassigned student alongside a valid assigned incompat -> rejected atomically (for both Some and None)
+        for level in [Some(IncompatLevel::Soft), None] {
+            assert_eq!(
+                IncompatibilitiesUpdateOp::SetStudentPeriodLevels(
+                    p0,
+                    alice,
+                    std::collections::BTreeMap::from([
+                        (assigned_inc, Some(IncompatLevel::Soft)),
+                        (unassigned_inc, level),
+                    ]),
+                )
+                .apply_to_session(&mut session)
+                .unwrap_err(),
+                IncompatibilitiesUpdateError::SetStudentPeriodLevels(
+                    SetStudentPeriodLevelsError::StudentNotAssigned(p0, alice, unassigned_subj)
+                ),
+            );
+        }
+
+        assert_eq!(
+            session.get_data(),
+            state.get_data(),
+            "rejected SetStudentPeriodLevels must not partially mutate state"
+        );
     }
 }

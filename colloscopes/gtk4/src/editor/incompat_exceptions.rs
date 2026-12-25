@@ -8,16 +8,17 @@ use gtk::prelude::{
 use relm4::{Component, ComponentController, ComponentParts, ComponentSender, Controller};
 use relm4::{adw, gtk};
 
-use collomatique_ops::IncompatibilitiesUpdateOp;
-use collomatique_state_colloscopes::assignments::Assignments;
-use collomatique_state_colloscopes::incompats::Incompats;
-use collomatique_state_colloscopes::periods::Periods;
-use collomatique_state_colloscopes::students::Students;
-use collomatique_state_colloscopes::subjects::Subjects;
-use collomatique_state_colloscopes::weeks::Weeks;
+use collomatique_ops::{
+    GeneralPlanningUpdateOp, IncompatibilitiesUpdateOp, StudentsUpdateOp, UpdateOp,
+};
+use collomatique_state_colloscopes::colloscope_params::Parameters;
 use collomatique_state_colloscopes::{IncompatId, IncompatLevel, PeriodId, StudentId};
 
+use crate::editor::colloscope_students::{
+    self, build_student_period_presence_op, students_header_popover,
+};
 use crate::editor::duplicate_period_dialog;
+use crate::editor::entity_dialogs::DirectEditRequest;
 
 mod all_periods_dialog;
 mod canvas;
@@ -35,6 +36,7 @@ const SCROLLBAR_SHOW_HYSTERESIS_PX: f64 = 16.0;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum PopoverKind {
+    StudentsHeader,
     Cell,
     Student,
     Period,
@@ -44,6 +46,7 @@ impl HitTarget {
     fn popover_kind(self) -> Option<PopoverKind> {
         match self {
             Self::None => None,
+            Self::StudentsHeader => Some(PopoverKind::StudentsHeader),
             Self::Cell(_, _) => Some(PopoverKind::Cell),
             Self::StudentRow(_) => Some(PopoverKind::Student),
             Self::PeriodHeader(_) => Some(PopoverKind::Period),
@@ -51,26 +54,42 @@ impl HitTarget {
     }
 }
 
+#[allow(clippy::large_enum_variant)]
 #[derive(Debug)]
 pub enum IncompatExceptionsInput {
-    Update(Periods, Weeks, Subjects, Students, Assignments, Incompats),
+    Update(Parameters),
     ToggleFreezeHeaders(bool),
     TargetClicked(HitTarget, gtk::gdk::Rectangle),
     CanvasScrolled,
     WindowPressedOutsidePopover,
     DismissPopover,
     PopoverClosed(PopoverKind),
-    SetStudentLevel(PeriodId, StudentId, IncompatId, Option<IncompatLevel>),
+    AddStudentClicked,
+    OpenImportClicked,
+    EditCell(PeriodId, StudentId),
+    SinglePeriodAccepted {
+        period_id: PeriodId,
+        student_id: StudentId,
+        changes: BTreeMap<IncompatId, Option<IncompatLevel>>,
+    },
     ClearStudentPeriod(PeriodId, StudentId),
+    StudentEdit(StudentId),
+    StudentSetPeriodPresence(StudentId, PeriodId, bool),
+    StudentDelete(StudentId),
     EditStudentAllPeriods(StudentId),
     AllPeriodsAccepted {
         student_id: StudentId,
         changes: BTreeMap<IncompatId, Option<IncompatLevel>>,
     },
     ClearStudentAll(StudentId),
+    PeriodMergeWithPrevious(PeriodId),
+    PeriodCut(PeriodId),
+    PeriodEditDuration(PeriodId),
     DuplicatePeriod(PeriodId),
     DuplicatePeriodAccepted(PeriodId, BTreeSet<PeriodId>),
     ClearPeriod(PeriodId),
+    PeriodConfigurePeriods,
+    PeriodDelete(PeriodId),
     ClearAllOverrides,
     OpenIncompatibilities,
     /// A dialog of this panel just closed. The panel hosts no window of its
@@ -80,7 +99,10 @@ pub enum IncompatExceptionsInput {
 
 #[derive(Debug)]
 pub enum IncompatExceptionsOutput {
-    UpdateOp(IncompatibilitiesUpdateOp),
+    UpdateOp(UpdateOp),
+    DirectEdit(DirectEditRequest),
+    OpenImportPanel,
+    OpenGeneralPlanning,
     OpenIncompatibilities,
     /// A dialog of this panel just closed: the window underneath should be
     /// brought back to the front, because Windows will not do it on its own.
@@ -88,17 +110,13 @@ pub enum IncompatExceptionsOutput {
 }
 
 pub struct IncompatExceptions {
-    periods: Periods,
-    weeks: Weeks,
-    subjects: Subjects,
-    students: Students,
-    assignments: Assignments,
-    incompats: Incompats,
+    params: Parameters,
 
     grid_model: IncompatExceptionsModel,
     freeze_headers: bool,
     canvas: IncompatExceptionsCanvas,
 
+    students_header_popover: Controller<students_header_popover::Popover>,
     cell_popover: Controller<cell_popover::Popover>,
     student_popover: Controller<student_popover::Popover>,
     period_popover: Controller<period_popover::Popover>,
@@ -239,9 +257,9 @@ impl Component for IncompatExceptions {
                                 add_css_class: "error",
                                 set_hexpand: true,
                                 #[watch]
-                                set_sensitive: !model.incompats.overrides.is_empty(),
+                                set_sensitive: !model.params.incompats.overrides.is_empty(),
                                 #[watch]
-                                set_tooltip_text: Some(if !model.incompats.overrides.is_empty() {
+                                set_tooltip_text: Some(if !model.params.incompats.overrides.is_empty() {
                                     "Effacer toutes les exceptions définies sur toutes les périodes"
                                 } else {
                                     "Aucune exception définie"
@@ -354,8 +372,28 @@ impl Component for IncompatExceptions {
                             set_halign: gtk::Align::Center,
                             set_margin_top: 8,
                             #[watch]
-                            set_visible: !model.periods.is_empty()
-                                && model.incompats.incompat_map.is_empty(),
+                            set_visible: model.params.periods.is_empty(),
+
+                            gtk::Button {
+                                add_css_class: "suggested-action",
+                                set_tooltip_text: Some("Ouvrir le panneau Planning général"),
+                                connect_clicked => IncompatExceptionsInput::PeriodConfigurePeriods,
+
+                                adw::ButtonContent {
+                                    set_icon_name: "go-next-symbolic",
+                                    set_label: "Configurer les périodes",
+                                },
+                            },
+                        },
+
+                        gtk::Box {
+                            set_orientation: gtk::Orientation::Horizontal,
+                            set_spacing: 8,
+                            set_halign: gtk::Align::Center,
+                            set_margin_top: 8,
+                            #[watch]
+                            set_visible: !model.params.periods.is_empty()
+                                && model.params.incompats.incompat_map.is_empty(),
 
                             gtk::Button {
                                 add_css_class: "suggested-action",
@@ -367,6 +405,39 @@ impl Component for IncompatExceptions {
                                 adw::ButtonContent {
                                     set_icon_name: "action-unavailable-symbolic",
                                     set_label: "Configurer les incompatibilités horaires",
+                                },
+                            },
+                        },
+
+                        gtk::Box {
+                            set_orientation: gtk::Orientation::Horizontal,
+                            set_spacing: 8,
+                            set_halign: gtk::Align::Center,
+                            set_margin_top: 8,
+                            #[watch]
+                            set_visible: !model.params.periods.is_empty()
+                                && !model.params.incompats.incompat_map.is_empty()
+                                && model.params.students.student_map.is_empty(),
+
+                            gtk::Button {
+                                add_css_class: "suggested-action",
+                                set_tooltip_text: Some("Ajouter un nouvel élève"),
+                                connect_clicked => IncompatExceptionsInput::AddStudentClicked,
+
+                                adw::ButtonContent {
+                                    set_icon_name: "list-add-symbolic",
+                                    set_label: "Ajouter un élève…",
+                                },
+                            },
+
+                            gtk::Button {
+                                add_css_class: "flat",
+                                set_tooltip_text: Some("Ouvrir le panneau Importer"),
+                                connect_clicked => IncompatExceptionsInput::OpenImportClicked,
+
+                                adw::ButtonContent {
+                                    set_icon_name: "document-open-symbolic",
+                                    set_label: "Importer des élèves",
                                 },
                             },
                         },
@@ -395,21 +466,27 @@ impl Component for IncompatExceptions {
             });
         }
 
+        let students_header_popover = students_header_popover::Popover::builder()
+            .launch(())
+            .forward(sender.input_sender(), |msg| match msg {
+                students_header_popover::PopoverOutput::AddStudent => {
+                    IncompatExceptionsInput::AddStudentClicked
+                }
+                students_header_popover::PopoverOutput::OpenImportPanel => {
+                    IncompatExceptionsInput::OpenImportClicked
+                }
+                students_header_popover::PopoverOutput::Closed => {
+                    IncompatExceptionsInput::PopoverClosed(PopoverKind::StudentsHeader)
+                }
+            });
+
         let cell_popover =
             cell_popover::Popover::builder()
                 .launch(())
                 .forward(sender.input_sender(), |msg| match msg {
-                    cell_popover::CellPopoverOutput::SetLevel(
-                        period_id,
-                        student_id,
-                        incompat_id,
-                        level,
-                    ) => IncompatExceptionsInput::SetStudentLevel(
-                        period_id,
-                        student_id,
-                        incompat_id,
-                        level,
-                    ),
+                    cell_popover::CellPopoverOutput::Edit(period_id, student_id) => {
+                        IncompatExceptionsInput::EditCell(period_id, student_id)
+                    }
                     cell_popover::CellPopoverOutput::ClearStudentPeriod(period_id, student_id) => {
                         IncompatExceptionsInput::ClearStudentPeriod(period_id, student_id)
                     }
@@ -422,11 +499,24 @@ impl Component for IncompatExceptions {
             student_popover::Popover::builder()
                 .launch(())
                 .forward(sender.input_sender(), |msg| match msg {
+                    student_popover::StudentPopoverOutput::Edit(student_id) => {
+                        IncompatExceptionsInput::StudentEdit(student_id)
+                    }
                     student_popover::StudentPopoverOutput::EditAllPeriods(student_id) => {
                         IncompatExceptionsInput::EditStudentAllPeriods(student_id)
                     }
                     student_popover::StudentPopoverOutput::ClearAll(student_id) => {
                         IncompatExceptionsInput::ClearStudentAll(student_id)
+                    }
+                    student_popover::StudentPopoverOutput::SetPeriodPresence(
+                        student_id,
+                        period_id,
+                        present,
+                    ) => IncompatExceptionsInput::StudentSetPeriodPresence(
+                        student_id, period_id, present,
+                    ),
+                    student_popover::StudentPopoverOutput::Delete(student_id) => {
+                        IncompatExceptionsInput::StudentDelete(student_id)
                     }
                     student_popover::StudentPopoverOutput::Closed => {
                         IncompatExceptionsInput::PopoverClosed(PopoverKind::Student)
@@ -437,11 +527,26 @@ impl Component for IncompatExceptions {
             period_popover::Popover::builder()
                 .launch(())
                 .forward(sender.input_sender(), |msg| match msg {
+                    period_popover::PeriodPopoverOutput::MergeWithPrevious(period_id) => {
+                        IncompatExceptionsInput::PeriodMergeWithPrevious(period_id)
+                    }
+                    period_popover::PeriodPopoverOutput::Cut(period_id) => {
+                        IncompatExceptionsInput::PeriodCut(period_id)
+                    }
+                    period_popover::PeriodPopoverOutput::EditDuration(period_id) => {
+                        IncompatExceptionsInput::PeriodEditDuration(period_id)
+                    }
                     period_popover::PeriodPopoverOutput::Duplicate(period_id) => {
                         IncompatExceptionsInput::DuplicatePeriod(period_id)
                     }
                     period_popover::PeriodPopoverOutput::ClearPeriod(period_id) => {
                         IncompatExceptionsInput::ClearPeriod(period_id)
+                    }
+                    period_popover::PeriodPopoverOutput::ConfigurePeriods => {
+                        IncompatExceptionsInput::PeriodConfigurePeriods
+                    }
+                    period_popover::PeriodPopoverOutput::Delete(period_id) => {
+                        IncompatExceptionsInput::PeriodDelete(period_id)
                     }
                     period_popover::PeriodPopoverOutput::Closed => {
                         IncompatExceptionsInput::PopoverClosed(PopoverKind::Period)
@@ -452,10 +557,19 @@ impl Component for IncompatExceptions {
             .transient_for(&root)
             .launch(())
             .forward(sender.input_sender(), |msg| match msg {
-                all_periods_dialog::DialogOutput::Accepted {
+                all_periods_dialog::DialogOutput::AcceptedAllPeriods {
                     student_id,
                     changes,
                 } => IncompatExceptionsInput::AllPeriodsAccepted {
+                    student_id,
+                    changes,
+                },
+                all_periods_dialog::DialogOutput::AcceptedSinglePeriod {
+                    period_id,
+                    student_id,
+                    changes,
+                } => IncompatExceptionsInput::SinglePeriodAccepted {
+                    period_id,
                     student_id,
                     changes,
                 },
@@ -477,15 +591,11 @@ impl Component for IncompatExceptions {
             });
 
         let model = IncompatExceptions {
-            periods: Periods::default(),
-            weeks: Weeks::default(),
-            subjects: Subjects::default(),
-            students: Students::default(),
-            assignments: Assignments::default(),
-            incompats: Incompats::default(),
+            params: Parameters::default(),
             grid_model: IncompatExceptionsModel::default(),
             freeze_headers: true,
             canvas,
+            students_header_popover,
             cell_popover,
             student_popover,
             period_popover,
@@ -527,14 +637,19 @@ impl Component for IncompatExceptions {
             });
         }
 
+        let students_header_widget = model.students_header_popover.widget().clone();
         let cell_widget = model.cell_popover.widget().clone();
         let student_widget = model.student_popover.widget().clone();
         let period_widget = model.period_popover.widget().clone();
+        students_header_widget.set_parent(&model.canvas);
         cell_widget.set_parent(&model.canvas);
         student_widget.set_parent(&model.canvas);
         period_widget.set_parent(&model.canvas);
 
         let popover_weaks = vec![
+            students_header_widget
+                .upcast_ref::<gtk::Widget>()
+                .downgrade(),
             cell_widget.upcast_ref::<gtk::Widget>().downgrade(),
             student_widget.upcast_ref::<gtk::Widget>().downgrade(),
             period_widget.upcast_ref::<gtk::Widget>().downgrade(),
@@ -599,28 +714,16 @@ impl Component for IncompatExceptions {
 
     fn update(&mut self, message: Self::Input, sender: ComponentSender<Self>, _root: &Self::Root) {
         match message {
-            IncompatExceptionsInput::Update(
-                new_periods,
-                new_weeks,
-                new_subjects,
-                new_students,
-                new_assignments,
-                new_incompats,
-            ) => {
-                self.periods = new_periods;
-                self.weeks = new_weeks;
-                self.subjects = new_subjects;
-                self.students = new_students;
-                self.assignments = new_assignments;
-                self.incompats = new_incompats;
+            IncompatExceptionsInput::Update(new_params) => {
+                self.params = new_params;
 
                 self.grid_model = IncompatExceptionsModel::build(
-                    &self.periods,
-                    &self.weeks,
-                    &self.subjects,
-                    &self.students,
-                    &self.assignments,
-                    &self.incompats,
+                    &self.params.periods,
+                    &self.params.weeks,
+                    &self.params.subjects,
+                    &self.params.students,
+                    &self.params.assignments,
+                    &self.params.incompats,
                 );
                 self.canvas.set_model(self.grid_model.clone());
                 if !self.has_canvas() {
@@ -642,6 +745,9 @@ impl Component for IncompatExceptions {
                 }
                 match target {
                     HitTarget::None => {}
+                    HitTarget::StudentsHeader => {
+                        self.open_popover_for_students_header(pointing_to);
+                    }
                     HitTarget::Cell(student_id, period_id) => {
                         self.open_popover_for_cell(student_id, period_id, pointing_to);
                     }
@@ -671,32 +777,89 @@ impl Component for IncompatExceptions {
                     self.canvas.set_open_target(None);
                 }
             }
-            IncompatExceptionsInput::SetStudentLevel(period_id, student_id, incompat_id, level) => {
+            IncompatExceptionsInput::AddStudentClicked => {
+                self.dismissed_target_on_press = None;
+                self.close_open_popover();
                 sender
-                    .output(IncompatExceptionsOutput::UpdateOp(
-                        IncompatibilitiesUpdateOp::SetStudentLevel(
-                            period_id,
-                            student_id,
-                            incompat_id,
-                            level,
-                        ),
+                    .output(IncompatExceptionsOutput::DirectEdit(
+                        DirectEditRequest::AddStudent,
                     ))
                     .unwrap();
+            }
+            IncompatExceptionsInput::OpenImportClicked => {
+                self.dismissed_target_on_press = None;
+                self.close_open_popover();
+                sender
+                    .output(IncompatExceptionsOutput::OpenImportPanel)
+                    .unwrap();
+            }
+            IncompatExceptionsInput::EditCell(period_id, student_id) => {
+                if let Some(data) = self
+                    .grid_model
+                    .build_single_period_dialog_data(student_id, period_id)
+                {
+                    self.all_periods_dialog
+                        .sender()
+                        .send(all_periods_dialog::DialogInput::OpenSinglePeriod(data))
+                        .unwrap();
+                }
+            }
+            IncompatExceptionsInput::SinglePeriodAccepted {
+                period_id,
+                student_id,
+                changes,
+            } => {
+                if !changes.is_empty() {
+                    sender
+                        .output(IncompatExceptionsOutput::UpdateOp(
+                            UpdateOp::Incompatibilities(
+                                IncompatibilitiesUpdateOp::SetStudentPeriodLevels(
+                                    period_id, student_id, changes,
+                                ),
+                            ),
+                        ))
+                        .unwrap();
+                }
             }
             IncompatExceptionsInput::ClearStudentPeriod(period_id, student_id) => {
                 sender
                     .output(IncompatExceptionsOutput::UpdateOp(
-                        IncompatibilitiesUpdateOp::ClearStudentPeriodOverrides(
-                            period_id, student_id,
+                        UpdateOp::Incompatibilities(
+                            IncompatibilitiesUpdateOp::ClearStudentPeriodOverrides(
+                                period_id, student_id,
+                            ),
                         ),
                     ))
+                    .unwrap();
+            }
+            IncompatExceptionsInput::StudentEdit(student_id) => {
+                sender
+                    .output(IncompatExceptionsOutput::DirectEdit(
+                        DirectEditRequest::EditStudent(student_id),
+                    ))
+                    .unwrap();
+            }
+            IncompatExceptionsInput::StudentSetPeriodPresence(student_id, period_id, present) => {
+                if let Some(op) =
+                    build_student_period_presence_op(&self.params, student_id, period_id, present)
+                {
+                    sender
+                        .output(IncompatExceptionsOutput::UpdateOp(op))
+                        .unwrap();
+                }
+            }
+            IncompatExceptionsInput::StudentDelete(student_id) => {
+                sender
+                    .output(IncompatExceptionsOutput::UpdateOp(UpdateOp::Students(
+                        StudentsUpdateOp::DeleteStudent(student_id),
+                    )))
                     .unwrap();
             }
             IncompatExceptionsInput::EditStudentAllPeriods(student_id) => {
                 if let Some(data) = self.grid_model.build_all_periods_dialog_data(student_id) {
                     self.all_periods_dialog
                         .sender()
-                        .send(all_periods_dialog::DialogInput::Open(data))
+                        .send(all_periods_dialog::DialogInput::OpenAllPeriods(data))
                         .unwrap();
                 }
             }
@@ -707,8 +870,10 @@ impl Component for IncompatExceptions {
                 if !changes.is_empty() {
                     sender
                         .output(IncompatExceptionsOutput::UpdateOp(
-                            IncompatibilitiesUpdateOp::SetStudentLevelsAllPeriods(
-                                student_id, changes,
+                            UpdateOp::Incompatibilities(
+                                IncompatibilitiesUpdateOp::SetStudentLevelsAllPeriods(
+                                    student_id, changes,
+                                ),
                             ),
                         ))
                         .unwrap();
@@ -717,7 +882,32 @@ impl Component for IncompatExceptions {
             IncompatExceptionsInput::ClearStudentAll(student_id) => {
                 sender
                     .output(IncompatExceptionsOutput::UpdateOp(
-                        IncompatibilitiesUpdateOp::ClearStudentAllOverrides(student_id),
+                        UpdateOp::Incompatibilities(
+                            IncompatibilitiesUpdateOp::ClearStudentAllOverrides(student_id),
+                        ),
+                    ))
+                    .unwrap();
+            }
+            IncompatExceptionsInput::PeriodMergeWithPrevious(period_id) => {
+                sender
+                    .output(IncompatExceptionsOutput::UpdateOp(
+                        UpdateOp::GeneralPlanning(
+                            GeneralPlanningUpdateOp::MergeWithPreviousPeriod(period_id),
+                        ),
+                    ))
+                    .unwrap();
+            }
+            IncompatExceptionsInput::PeriodCut(period_id) => {
+                sender
+                    .output(IncompatExceptionsOutput::DirectEdit(
+                        DirectEditRequest::CutPeriod(period_id),
+                    ))
+                    .unwrap();
+            }
+            IncompatExceptionsInput::PeriodEditDuration(period_id) => {
+                sender
+                    .output(IncompatExceptionsOutput::DirectEdit(
+                        DirectEditRequest::EditPeriodDuration(period_id),
                     ))
                     .unwrap();
             }
@@ -735,24 +925,46 @@ impl Component for IncompatExceptions {
             IncompatExceptionsInput::DuplicatePeriodAccepted(source_id, targets) => {
                 sender
                     .output(IncompatExceptionsOutput::UpdateOp(
-                        IncompatibilitiesUpdateOp::DuplicatePeriodOverrides(source_id, targets),
+                        UpdateOp::Incompatibilities(
+                            IncompatibilitiesUpdateOp::DuplicatePeriodOverrides(source_id, targets),
+                        ),
                     ))
                     .unwrap();
             }
             IncompatExceptionsInput::ClearPeriod(period_id) => {
                 sender
                     .output(IncompatExceptionsOutput::UpdateOp(
-                        IncompatibilitiesUpdateOp::ClearPeriodOverrides(period_id),
+                        UpdateOp::Incompatibilities(
+                            IncompatibilitiesUpdateOp::ClearPeriodOverrides(period_id),
+                        ),
+                    ))
+                    .unwrap();
+            }
+            IncompatExceptionsInput::PeriodConfigurePeriods => {
+                self.dismissed_target_on_press = None;
+                self.close_open_popover();
+                sender
+                    .output(IncompatExceptionsOutput::OpenGeneralPlanning)
+                    .unwrap();
+            }
+            IncompatExceptionsInput::PeriodDelete(period_id) => {
+                sender
+                    .output(IncompatExceptionsOutput::UpdateOp(
+                        UpdateOp::GeneralPlanning(GeneralPlanningUpdateOp::DeletePeriodAndWeeks(
+                            period_id,
+                        )),
                     ))
                     .unwrap();
             }
             IncompatExceptionsInput::ClearAllOverrides => {
                 self.dismissed_target_on_press = None;
                 self.close_open_popover();
-                if !self.incompats.overrides.is_empty() {
+                if !self.params.incompats.overrides.is_empty() {
                     sender
                         .output(IncompatExceptionsOutput::UpdateOp(
-                            IncompatibilitiesUpdateOp::ClearAllOverrides,
+                            UpdateOp::Incompatibilities(
+                                IncompatibilitiesUpdateOp::ClearAllOverrides,
+                            ),
                         ))
                         .unwrap();
                 }
@@ -793,20 +1005,20 @@ fn bind_scrollbar_auto_visibility(adj: &gtk::Adjustment, scrollbar: &gtk::Scroll
 
 impl IncompatExceptions {
     fn has_canvas(&self) -> bool {
-        !self.periods.is_empty()
-            && !self.incompats.incompat_map.is_empty()
-            && !self.students.student_map.is_empty()
+        !self.params.periods.is_empty()
+            && !self.params.incompats.incompat_map.is_empty()
+            && !self.params.students.student_map.is_empty()
     }
 
     fn section_subtitle(&self) -> String {
-        let period_count = self.periods.period_count();
-        let incompat_count = self.incompats.incompat_map.len();
-        if period_count == 0 || incompat_count == 0 || self.students.student_map.is_empty() {
+        let period_count = self.params.periods.period_count();
+        let incompat_count = self.params.incompats.incompat_map.len();
+        if period_count == 0 || incompat_count == 0 || self.params.students.student_map.is_empty() {
             return String::from(
                 "Définissez des exceptions individuelles aux incompatibilités horaires par période et par élève.",
             );
         }
-        let override_count = self.incompats.overrides.len();
+        let override_count = self.params.incompats.overrides.len();
         let period_word = if period_count <= 1 {
             "période"
         } else {
@@ -830,9 +1042,9 @@ impl IncompatExceptions {
     }
 
     fn empty_state_title(&self) -> &'static str {
-        if self.periods.is_empty() {
+        if self.params.periods.is_empty() {
             "Aucune période configurée"
-        } else if self.incompats.incompat_map.is_empty() {
+        } else if self.params.incompats.incompat_map.is_empty() {
             "Aucune incompatibilité horaire définie"
         } else {
             "Aucun élève enregistré"
@@ -840,17 +1052,23 @@ impl IncompatExceptions {
     }
 
     fn empty_state_body(&self) -> &'static str {
-        if self.periods.is_empty() {
-            "Ajoutez d'abord des périodes dans le panneau Colloscope pour gérer les exceptions."
-        } else if self.incompats.incompat_map.is_empty() {
+        if self.params.periods.is_empty() {
+            "Ajoutez d'abord des périodes dans le panneau Planning général pour gérer les exceptions."
+        } else if self.params.incompats.incompat_map.is_empty() {
             "Définissez d'abord des incompatibilités dans le panneau Incompatibilités horaires pour y ajouter des exceptions."
         } else {
-            "Ajoutez d'abord des élèves dans le panneau Élèves pour définir des exceptions aux incompatibilités."
+            "Ajoutez un premier élève ou importez une liste pour définir des exceptions aux incompatibilités."
         }
     }
 
     fn close_popover_kind(&self, kind: PopoverKind) {
         match kind {
+            PopoverKind::StudentsHeader => {
+                self.students_header_popover
+                    .sender()
+                    .send(students_header_popover::PopoverInput::Close)
+                    .unwrap();
+            }
             PopoverKind::Cell => {
                 self.cell_popover
                     .sender()
@@ -894,8 +1112,8 @@ impl IncompatExceptions {
         Some(cell_popover::CellPopoverSyncData {
             student_name: student.full_name.clone(),
             period_label: period.full_label.clone(),
-            subjects: active.subjects.clone(),
-            override_count: active.override_count,
+            applicable_incompat_count: active.applicable_incompat_count(),
+            overrides: active.active_override_rows(),
         })
     }
 
@@ -903,15 +1121,17 @@ impl IncompatExceptions {
         &self,
         student_id: StudentId,
     ) -> Option<student_popover::StudentPopoverSyncData> {
-        let s_idx = self.grid_model.find_student(student_id)?;
-        let student = &self.grid_model.students[s_idx];
+        let base = colloscope_students::build_student_popover_sync_data(&self.params, student_id)?;
         let (applicable_count, total_overrides, periods_with_overrides) =
             self.grid_model.student_summary(student_id);
         Some(student_popover::StudentPopoverSyncData {
-            student_name: student.full_name.clone(),
+            full_name: base.full_name,
+            email: base.email,
+            tel: base.tel,
             summary: format_student_override_summary(total_overrides, periods_with_overrides),
             has_applicable_incompats: applicable_count > 0,
             has_overrides: total_overrides > 0,
+            periods: base.periods,
         })
     }
 
@@ -921,14 +1141,41 @@ impl IncompatExceptions {
     ) -> Option<period_popover::PeriodPopoverSyncData> {
         let p_idx = self.grid_model.find_period(period_id)?;
         let period = &self.grid_model.periods[p_idx];
+        let week_count = self
+            .params
+            .weeks
+            .week_count_for_period(period_id)
+            .unwrap_or(0);
         Some(period_popover::PeriodPopoverSyncData {
             title: period.short_title.clone(),
             subtitle: period.subtitle.clone(),
             summary: period.summary(),
+            can_merge: period.period_index > 0,
+            can_cut: week_count >= 2,
             can_duplicate: period.can_duplicate,
             duplicate_tooltip: period.duplicate_tooltip.clone(),
             has_overrides: period.override_count > 0,
         })
+    }
+
+    fn open_popover_for_students_header(&mut self, pointing_to: gtk::gdk::Rectangle) {
+        if let Some(prev_kind) = self.open_popover.and_then(HitTarget::popover_kind)
+            && prev_kind != PopoverKind::StudentsHeader
+        {
+            self.close_popover_kind(prev_kind);
+        }
+        let target = HitTarget::StudentsHeader;
+        self.open_popover = Some(target);
+        self.canvas.set_open_target(Some(target));
+        self.students_header_popover
+            .sender()
+            .send(students_header_popover::PopoverInput::Open(
+                students_header_popover::PopoverOpenData {
+                    summary: colloscope_students::students_header_summary(&self.params),
+                    pointing_to,
+                },
+            ))
+            .unwrap();
     }
 
     fn open_popover_for_cell(
@@ -957,8 +1204,8 @@ impl IncompatExceptions {
                     period_id,
                     student_name: sync.student_name,
                     period_label: sync.period_label,
-                    subjects: sync.subjects,
-                    override_count: sync.override_count,
+                    applicable_incompat_count: sync.applicable_incompat_count,
+                    overrides: sync.overrides,
                     pointing_to,
                 },
             ))
@@ -987,10 +1234,13 @@ impl IncompatExceptions {
             .send(student_popover::StudentPopoverInput::Open(
                 student_popover::StudentPopoverOpenData {
                     student_id,
-                    student_name: sync.student_name,
+                    full_name: sync.full_name,
+                    email: sync.email,
+                    tel: sync.tel,
                     summary: sync.summary,
                     has_applicable_incompats: sync.has_applicable_incompats,
                     has_overrides: sync.has_overrides,
+                    periods: sync.periods,
                     pointing_to,
                 },
             ))
@@ -1018,6 +1268,8 @@ impl IncompatExceptions {
                     title: sync.title,
                     subtitle: sync.subtitle,
                     summary: sync.summary,
+                    can_merge: sync.can_merge,
+                    can_cut: sync.can_cut,
                     can_duplicate: sync.can_duplicate,
                     duplicate_tooltip: sync.duplicate_tooltip,
                     has_overrides: sync.has_overrides,
@@ -1033,6 +1285,16 @@ impl IncompatExceptions {
         };
         match target {
             HitTarget::None => {}
+            HitTarget::StudentsHeader => {
+                self.students_header_popover
+                    .sender()
+                    .send(students_header_popover::PopoverInput::Sync(
+                        students_header_popover::PopoverSyncData {
+                            summary: colloscope_students::students_header_summary(&self.params),
+                        },
+                    ))
+                    .unwrap();
+            }
             HitTarget::Cell(student_id, period_id) => {
                 match self.build_cell_popover_sync_data(student_id, period_id) {
                     Some(sync) => {

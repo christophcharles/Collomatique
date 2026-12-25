@@ -608,7 +608,9 @@ impl IncompatExceptionsCanvas {
     fn is_target_clickable(&self, target: HitTarget) -> bool {
         match target {
             HitTarget::None => false,
-            HitTarget::StudentRow(_) | HitTarget::PeriodHeader(_) => true,
+            HitTarget::StudentsHeader | HitTarget::StudentRow(_) | HitTarget::PeriodHeader(_) => {
+                true
+            }
             HitTarget::Cell(student_id, period_id) => self
                 .imp()
                 .model
@@ -912,6 +914,19 @@ impl IncompatExceptionsCanvas {
         let model = imp.model.borrow();
         let text: Option<String> = match target {
             HitTarget::None => None,
+            HitTarget::StudentsHeader => {
+                let count = model.students.len();
+                let count_label = if count == 0 {
+                    String::from("Aucun élève")
+                } else if count == 1 {
+                    String::from("1 élève")
+                } else {
+                    format!("{count} élèves")
+                };
+                Some(format!(
+                    "Élèves\n{count_label}\nCliquer pour ajouter ou importer des élèves"
+                ))
+            }
             HitTarget::StudentRow(student_id) => model
                 .find_student(student_id)
                 .map(|r| model.students[r].row_tooltip.clone()),
@@ -1040,7 +1055,7 @@ impl IncompatExceptionsCanvas {
             );
         }
         if !freeze_left && !freeze_top {
-            self.draw_corner_header(snapshot, &layout, &pal, &fonts);
+            self.draw_corner_header(snapshot, &layout, &pal, &fonts, hovered, open_target);
         }
         snapshot.restore();
         snapshot.pop();
@@ -1110,7 +1125,7 @@ impl IncompatExceptionsCanvas {
             snapshot.push_clip(&corner_clip);
             snapshot.save();
             snapshot.translate(&graphene::Point::new(corner_x as f32, corner_y as f32));
-            self.draw_corner_header(snapshot, &layout, &pal, &fonts);
+            self.draw_corner_header(snapshot, &layout, &pal, &fonts, hovered, open_target);
             snapshot.restore();
             snapshot.pop();
         }
@@ -1672,8 +1687,13 @@ impl IncompatExceptionsCanvas {
         layout: &ExceptionsLayout,
         pal: &Palette,
         fonts: &Fonts,
+        hovered: HitTarget,
+        open_target: Option<HitTarget>,
     ) {
         let bg = pal.header_bg;
+        let is_hovered = hovered == HitTarget::StudentsHeader;
+        let is_open = open_target == Some(HitTarget::StudentsHeader);
+
         let rect = graphene::Rect::new(
             0.0,
             0.0,
@@ -1681,6 +1701,11 @@ impl IncompatExceptionsCanvas {
             layout.frozen_top_h as f32,
         );
         snapshot.append_color(&bg.to_rgba(1.0), &rect);
+        if is_hovered {
+            snapshot.append_color(&pal.accent.to_rgba(0.11), &rect);
+        } else if is_open {
+            snapshot.append_color(&pal.accent.to_rgba(0.14), &rect);
+        }
 
         let fg = pal.text;
         let fx = layout.surname_col_w;
@@ -1729,6 +1754,20 @@ impl IncompatExceptionsCanvas {
         cr.move_to(layout.frozen_left_w - 0.5, 0.0);
         cr.line_to(layout.frozen_left_w - 0.5, layout.frozen_top_h);
         let _ = cr.stroke();
+
+        // Unified outline spanning BOTH Nom and Prénom header cells
+        if is_open || is_hovered {
+            let width = if is_open { 2.0 } else { 1.5 };
+            draw_cell_outline(
+                snapshot,
+                0.0,
+                0.0,
+                layout.frozen_left_w,
+                layout.frozen_top_h,
+                pal.accent,
+                width,
+            );
+        }
     }
 
     #[allow(clippy::too_many_arguments)]

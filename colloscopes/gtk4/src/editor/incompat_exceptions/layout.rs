@@ -73,12 +73,13 @@ pub(crate) enum ResizeHandle {
 
 /// Logical hit targets in the incompatibility exceptions grid.
 ///
-/// Clicking either `Nom` or `Prénom` in a student row resolves to [`HitTarget::StudentRow`].
-/// The `Nom | Prénom` corner header is non-clickable (`HitTarget::None`).
+/// Both `Nom` and `Prénom` header cells resolve to [`HitTarget::StudentsHeader`],
+/// and clicking either `Nom` or `Prénom` in a student row resolves to [`HitTarget::StudentRow`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub(crate) enum HitTarget {
     #[default]
     None,
+    StudentsHeader,
     StudentRow(StudentId),
     PeriodHeader(PeriodId),
     Cell(StudentId, PeriodId),
@@ -296,7 +297,7 @@ impl ExceptionsLayout {
         }
 
         match (in_left, in_top) {
-            (true, true) => HitTarget::None,
+            (true, true) => HitTarget::StudentsHeader,
             (false, true) => self
                 .find_period_col_at(content_x)
                 .and_then(|col| self.period_ids.get(col).copied())
@@ -405,6 +406,8 @@ impl ExceptionsLayout {
     ) -> Option<Rect> {
         match target {
             HitTarget::None => None,
+            HitTarget::StudentsHeader => self
+                .students_header_viewport_rect(scroll_x, scroll_y, viewport_w, viewport_h, frozen),
             HitTarget::StudentRow(student_id) => {
                 let row = self.student_ids.iter().position(|&id| id == student_id)?;
                 self.student_row_viewport_rect(
@@ -427,6 +430,37 @@ impl ExceptionsLayout {
                 )
             }
         }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn students_header_viewport_rect(
+        &self,
+        scroll_x: f64,
+        scroll_y: f64,
+        viewport_w: f64,
+        viewport_h: f64,
+        frozen: bool,
+    ) -> Option<Rect> {
+        let freeze_left = self.effective_freeze_left(viewport_w, frozen);
+        let freeze_top = self.effective_freeze_top(viewport_h, frozen);
+
+        let x = if freeze_left { 0.0 } else { -scroll_x };
+        let y = if freeze_top { 0.0 } else { -scroll_y };
+
+        let vx0 = x.max(0.0);
+        let vy0 = y.max(0.0);
+        let vx1 = (x + self.frozen_left_w).min(viewport_w);
+        let vy1 = (y + self.frozen_top_h).min(viewport_h);
+
+        if vx1 <= vx0 || vy1 <= vy0 {
+            return None;
+        }
+        Some(Rect {
+            x: vx0,
+            y: vy0,
+            width: vx1 - vx0,
+            height: vy1 - vy0,
+        })
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -651,10 +685,10 @@ mod tests {
         let vh = 240.0;
         let header_y = layout.frozen_top_h / 2.0;
 
-        // Corner header (Nom | Prénom) is non-clickable
+        // Corner header (Nom | Prénom) hits StudentsHeader and returns combined frozen_left_w x frozen_top_h rect
         assert_eq!(
             layout.hit_test(20.0, header_y, 0.0, 0.0, vw, vh, true),
-            HitTarget::None
+            HitTarget::StudentsHeader
         );
         assert_eq!(
             layout.hit_test(
@@ -666,8 +700,15 @@ mod tests {
                 vh,
                 true
             ),
-            HitTarget::None
+            HitTarget::StudentsHeader
         );
+        let corner_rect = layout
+            .target_viewport_rect(HitTarget::StudentsHeader, 0.0, 0.0, vw, vh, true)
+            .expect("visible");
+        assert_eq!(corner_rect.x, 0.0);
+        assert_eq!(corner_rect.y, 0.0);
+        assert_eq!(corner_rect.width, layout.frozen_left_w);
+        assert_eq!(corner_rect.height, layout.frozen_top_h);
 
         // Both Nom and Prénom hit StudentRow and return combined frozen_left_w rect
         let row2_y = layout.row_y(2) + 10.0;
