@@ -764,7 +764,7 @@ impl Component for AdvancedTools {
                                     add_css_class: "dimmed",
                                     set_halign: gtk::Align::Start,
                                     set_xalign: 0.0,
-                                    set_label: "Créneaux de colles",
+                                    set_label: "Créneaux de colle",
                                 },
                                 attach[1, 6, 1, 1] = &gtk::Label {
                                     add_css_class: "numeric",

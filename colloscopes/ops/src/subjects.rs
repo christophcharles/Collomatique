@@ -16,6 +16,7 @@ pub enum SubjectsUpdateOp {
     DeleteSubject(collomatique_state_colloscopes::SubjectId),
     MoveSubjectUp(collomatique_state_colloscopes::SubjectId),
     MoveSubjectDown(collomatique_state_colloscopes::SubjectId),
+    ChangeSubjectPosition(collomatique_state_colloscopes::SubjectId, usize),
     UpdatePeriodStatus(
         collomatique_state_colloscopes::SubjectId,
         collomatique_state_colloscopes::PeriodId,
@@ -35,6 +36,8 @@ pub enum SubjectsUpdateError {
     MoveSubjectUp(#[from] MoveSubjectUpError),
     #[error(transparent)]
     MoveSubjectDown(#[from] MoveSubjectDownError),
+    #[error(transparent)]
+    ChangeSubjectPosition(#[from] ChangeSubjectPositionError),
     #[error(transparent)]
     UpdatePeriodStatus(#[from] UpdatePeriodStatusError),
 }
@@ -73,6 +76,14 @@ pub enum MoveSubjectDownError {
     InvalidSubjectId(collomatique_state_colloscopes::SubjectId),
     #[error("Subject is already the last subject")]
     NoLowerPosition,
+}
+
+#[derive(Clone, Debug, Error, Serialize, Deserialize, PartialEq, Eq)]
+pub enum ChangeSubjectPositionError {
+    #[error("Subject ID {0:?} is invalid")]
+    InvalidSubjectId(collomatique_state_colloscopes::SubjectId),
+    #[error("Position {0} is out of bounds (subject count: {1})")]
+    PositionOutOfBounds(usize, usize),
 }
 
 #[derive(Clone, Debug, Error, Serialize, Deserialize, PartialEq, Eq)]
@@ -314,6 +325,43 @@ impl SubjectsUpdateOp {
 
                 Ok(None)
             }
+            Self::ChangeSubjectPosition(subject_id, new_position) => {
+                let result = session
+                    .apply(collomatique_state_colloscopes::Op::Subject(
+                        collomatique_state_colloscopes::SubjectOp::ChangePosition(
+                            *subject_id,
+                            *new_position,
+                        ),
+                    ))
+                    .map_err(|e| {
+                        use collomatique_state_colloscopes::{
+                            Error, InvalidOp, PrecheckError, SubjectPrecheckError,
+                        };
+                        match &e {
+                            Error::InvalidOp(InvalidOp::Precheck(PrecheckError::Subject(se))) => {
+                                match se {
+                                    SubjectPrecheckError::InvalidSubjectId(id) => {
+                                        ChangeSubjectPositionError::InvalidSubjectId(*id)
+                                    }
+                                    SubjectPrecheckError::PositionOutOfBounds {
+                                        position,
+                                        size,
+                                    } => ChangeSubjectPositionError::PositionOutOfBounds(
+                                        *position, *size,
+                                    ),
+                                    SubjectPrecheckError::SubjectIdAlreadyExists(_) => panic!(
+                                        "Unexpected SubjectPrecheckError during ChangeSubjectPosition: {e:?}"
+                                    ),
+                                }
+                            }
+                            _ => panic!("Unexpected error during ChangeSubjectPosition: {e:?}"),
+                        }
+                    })?;
+
+                assert!(result.is_none());
+
+                Ok(None)
+            }
             Self::UpdatePeriodStatus(subject_id, period_id, new_status) => {
                 // Both are address checks the composite needs before it can
                 // build its op, and their order is the surface: a call naming
@@ -371,6 +419,7 @@ impl SubjectsUpdateOp {
             SubjectsUpdateOp::DeleteSubject(_id) => "Supprimer une matière".into(),
             SubjectsUpdateOp::MoveSubjectUp(_id) => "Remonter une matière".into(),
             SubjectsUpdateOp::MoveSubjectDown(_id) => "Descendre une matière".into(),
+            SubjectsUpdateOp::ChangeSubjectPosition(_id, _pos) => "Déplacer une matière".into(),
             Self::UpdatePeriodStatus(_subject_id, _period_id, status) => {
                 if *status {
                     "Dispenser une matière sur une période".into()
@@ -1432,10 +1481,71 @@ mod tests {
         assert_eq!(session.get_data(), base.get_data());
     }
 
+    /// Direct repositioning moves a subject to any valid index — forward,
+    /// backward, or in place — and repairs nothing.
+    #[test]
+    fn changing_subject_position_reorders_directly_and_warns_about_nothing() {
+        let base = hogwarts();
+        let order = subject_order(base.get_data());
+        let len = order.len();
+        assert!(len >= 3, "the fixture should have at least three subjects");
+        let first = order[0];
+
+        // Forward: 0 -> last
+        let forward = SubjectsUpdateOp::ChangeSubjectPosition(first, len - 1);
+        let (state, warnings) = apply_alone(&base, &forward);
+        assert!(warnings.is_empty(), "nothing to repair: {warnings:?}");
+        let mut expected_forward = order[1..].to_vec();
+        expected_forward.push(first);
+        assert_eq!(subject_order(state.get_data()), expected_forward);
+
+        // Backward: last -> 0
+        let backward = SubjectsUpdateOp::ChangeSubjectPosition(first, 0);
+        let (state, warnings) = apply_alone(&state, &backward);
+        assert!(warnings.is_empty(), "nothing to repair: {warnings:?}");
+        assert_eq!(subject_order(state.get_data()), order);
+
+        // Same index (no-op)
+        let same = SubjectsUpdateOp::ChangeSubjectPosition(order[1], 1);
+        let (state, warnings) = apply_alone(&state, &same);
+        assert!(warnings.is_empty(), "nothing to repair: {warnings:?}");
+        assert_eq!(subject_order(state.get_data()), order);
+    }
+
+    /// Out-of-bounds positions are refused cleanly without touching the state.
+    #[test]
+    fn changing_subject_position_out_of_bounds_is_refused() {
+        let base = hogwarts();
+        let order = subject_order(base.get_data());
+        let len = order.len();
+        let first = order[0];
+
+        let mut session = CascadeSession::new(base.clone());
+
+        assert_eq!(
+            SubjectsUpdateOp::ChangeSubjectPosition(first, len)
+                .apply_to_session(&mut session)
+                .unwrap_err(),
+            SubjectsUpdateError::ChangeSubjectPosition(
+                ChangeSubjectPositionError::PositionOutOfBounds(len, len),
+            ),
+        );
+        assert_eq!(
+            SubjectsUpdateOp::ChangeSubjectPosition(first, len + 5)
+                .apply_to_session(&mut session)
+                .unwrap_err(),
+            SubjectsUpdateError::ChangeSubjectPosition(
+                ChangeSubjectPositionError::PositionOutOfBounds(len + 5, len),
+            ),
+        );
+
+        assert_eq!(session.get_data(), base.get_data());
+    }
+
     /// Every op that names an existing subject, on an id no document issued.
-    /// Four of the five answer from the family's own address check; the
-    /// removal is the one that lets the state layer's precheck answer and
-    /// translates it. A rejected op changes nothing and logs nothing.
+    /// Four of the six answer from the family's own address check; the
+    /// removal and direct move let the state layer's precheck answer and
+    /// translate it. A rejected op changes nothing and logs nothing.
     #[test]
     fn a_dead_subject_id_is_rejected_by_every_op_that_names_one() {
         let base = hogwarts();
@@ -1468,6 +1578,22 @@ mod tests {
                 .apply_to_session(&mut session)
                 .unwrap_err(),
             SubjectsUpdateError::MoveSubjectDown(MoveSubjectDownError::InvalidSubjectId(dangling)),
+        );
+        assert_eq!(
+            SubjectsUpdateOp::ChangeSubjectPosition(dangling, 0)
+                .apply_to_session(&mut session)
+                .unwrap_err(),
+            SubjectsUpdateError::ChangeSubjectPosition(
+                ChangeSubjectPositionError::InvalidSubjectId(dangling),
+            ),
+        );
+        assert_eq!(
+            SubjectsUpdateOp::ChangeSubjectPosition(dangling, 999)
+                .apply_to_session(&mut session)
+                .unwrap_err(),
+            SubjectsUpdateError::ChangeSubjectPosition(
+                ChangeSubjectPositionError::InvalidSubjectId(dangling),
+            ),
         );
         assert_eq!(
             SubjectsUpdateOp::UpdatePeriodStatus(dangling, first_period, false)

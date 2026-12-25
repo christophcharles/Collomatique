@@ -15,9 +15,8 @@
 //! week must be active under the slot's pattern. The [Document]'s own
 //! `is_interrogation_possible` puts the three together.
 //!
-//! Written through `add`, `update`, `remove`, `move_up` and `move_down`. The
-//! last two are the family's own pair: a slot has a position inside its
-//! subject, so it has a way of moving that no other family needs.
+//! Written through `add`, `update`, `remove`, `move_up`, `move_down` and
+//! `move_to`. The last three reorder a slot inside its subject's list.
 //!
 //! This is the first family whose value is larger than what its ops carry: a
 //! `SlotData` names its subject, and a slot cannot change subject — the model
@@ -34,15 +33,16 @@
 //! one way: putting the slot on a pattern that switches a week off clears the
 //! colles already written on that week, since the slot no longer runs there.
 //!
-//! The family keeps four refusals for the model, and each reaches a script as
+//! The family keeps five refusals for the model, and each reaches a script as
 //! `SlotsError`: a subject that holds no interrogations has no colles for a slot
 //! to carry, a teacher must be declared in the subject they are given a slot in,
 //! a colle that would run past midnight is refused rather than spilling into the
-//! next day, and a slot at either end of its subject's list has nowhere left to
-//! move. What the model could otherwise object to is caught on this side, where
-//! the message can say which argument was wrong: a dead slot is the argument
-//! convention's business ([crate::handles::argument]), and a dead subject,
-//! teacher or week pattern is the value boundary's.
+//! next day, a slot at either end of its subject's list has nowhere left to
+//! move, and a target index outside its subject's list is out of bounds. What
+//! the model could otherwise object to is caught on this side, where the message
+//! can say which argument was wrong: a dead slot is the argument convention's
+//! business ([crate::handles::argument]), and a dead subject, teacher or week
+//! pattern is the value boundary's.
 
 use pyo3::exceptions::PyValueError;
 use pyo3::prelude::*;
@@ -280,6 +280,27 @@ impl Slots {
         self.write(py, UpdateOp::Slots(SlotsUpdateOp::MoveSlotDown(id)))
     }
 
+    /// Moves a slot directly to a 0-based position in its subject's list
+    ///
+    /// Like [Slots::move_up] and [Slots::move_down], this only changes display
+    /// order inside the slot's subject and repairs nothing. A position greater
+    /// than or equal to the number of slots in that subject is refused with a
+    /// `SlotsError`.
+    #[pyo3(signature = (key, position))]
+    fn move_to(
+        &self,
+        py: Python<'_>,
+        key: &Bound<'_, PyAny>,
+        position: usize,
+    ) -> PyResult<OpResult> {
+        let id = argument::<Slot>(&self.doc, key)?;
+
+        self.write(
+            py,
+            UpdateOp::Slots(SlotsUpdateOp::ChangeSlotPosition(id, position)),
+        )
+    }
+
     fn __repr__(&self, py: Python<'_>) -> String {
         format!("<collomatique.Slots count={}>", self.__len__(py))
     }
@@ -288,7 +309,7 @@ impl Slots {
 impl Slots {
     /// Writes through the document the view came from
     ///
-    /// The four mutators that create nothing end here. The creating one ends in
+    /// The five mutators that create nothing end here. The creating one ends in
     /// [crate::results::created], which takes the same borrow and keeps the id
     /// the op issued as well.
     fn write(&self, py: Python<'_>, op: UpdateOp) -> PyResult<OpResult> {

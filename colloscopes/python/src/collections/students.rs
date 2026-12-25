@@ -5,24 +5,24 @@
 //! Which subjects a student takes is not here: the model keeps that in a
 //! junction table of its own, keyed by period and subject.
 //!
-//! Written through `add`, `update` and `remove`. A student's name is written
-//! down all over the document — the rows of `doc.assignments`, the per-student
-//! overrides of `doc.incompats` and `doc.settings`, the placements of a
-//! colloscope — and none of those
-//! sites can go on naming somebody the document no longer holds, so removing a
-//! student takes their name out of every one of them, and each removal comes
-//! back on the `OpResult`. An `update` cascades too, without anybody being
-//! removed: a student who now sits a period out cannot be assigned in it, so
-//! that period's assignment rows let them go.
+//! Written through `add`, `update`, `remove` and `duplicate_period_presence`.
+//! A student's name is written down all over the document — the rows of
+//! `doc.assignments`, the per-student overrides of `doc.incompats` and
+//! `doc.settings`, the placements of a colloscope — and none of those sites can
+//! go on naming somebody the document no longer holds, so removing a student
+//! takes their name out of every one of them, and each removal comes back on
+//! the `OpResult`. Both `update` and `duplicate_period_presence` cascade too,
+//! without anybody being removed: a student who now sits a period out cannot be
+//! assigned in it, so that period's assignment rows let them go.
 //!
-//! The family keeps no refusal for the model. `StudentsUpdateOp` can object to
-//! two things — a student id the document does not hold, and an excluded period
-//! that names nothing — and both are caught on this side, where the message can
-//! say which argument was wrong: a dead student is the argument convention's
-//! business ([crate::handles::argument]), and a dead period is the value
-//! boundary's. So nothing here raises `StudentsError`, unlike the teachers next
-//! door, where whether a subject runs colles is a statement about the document
-//! that only the write can make.
+//! The family keeps one refusal for the model, which reaches a script as
+//! `StudentsError`: `duplicate_period_presence` refuses to name the source
+//! period among its own targets. What `StudentsUpdateOp` could otherwise object
+//! to — a student id or a period id the document does not hold — is caught on
+//! this side, where the message can say which argument was wrong: a dead
+//! student or period is the argument convention's business
+//! ([crate::handles::argument]), and a dead period inside a `StudentData` is
+//! the value boundary's.
 
 use pyo3::prelude::*;
 use pyo3::types::{PyAny, PyFrozenSet, PyTuple};
@@ -34,7 +34,7 @@ use collomatique_state_colloscopes::{InnerData, NewId};
 use crate::Document;
 use crate::collections::periods::Period;
 use crate::data::{StudentData, Value as _};
-use crate::handles::{Handle, argument, handle_iterator, named, no_such, quoted};
+use crate::handles::{Handle, argument, argument_set, handle_iterator, named, no_such, quoted};
 use crate::ids::{IdClass, StudentId};
 use crate::results::{AddResult, OpResult};
 
@@ -181,6 +181,46 @@ impl Students {
         self.write(py, UpdateOp::Students(StudentsUpdateOp::DeleteStudent(id)))
     }
 
+    /// Copies every student's presence/exclusion status from `source` to one or
+    /// more target periods
+    ///
+    /// For every student in the document and every period in `targets`, the
+    /// student is excluded from that target period if and only if they are
+    /// excluded from `source` — copying both absences (present → excluded) and
+    /// presences (excluded → present) in one operation and one undo slot.
+    ///
+    /// ```python
+    /// doc.students.duplicate_period_presence(p1, [p2, p3])
+    /// ```
+    ///
+    /// Newly excluding a student from a target period cascades the same way
+    /// [Students::update] does: nobody can be assigned in a period they sit
+    /// out, so that period's assignment rows let them go and every repair comes
+    /// back on the `OpResult`. An empty `targets` iterable is a valid no-op on
+    /// a valid `source`.
+    ///
+    /// `source` and every element of `targets` accept `Period` handles or
+    /// `PeriodId`s interchangeably. Naming `source` inside `targets` is refused
+    /// atomically with `StudentsError` (`op="DuplicatePeriodPresence"`,
+    /// `case="SourceInTargets"`).
+    #[pyo3(signature = (source, targets))]
+    fn duplicate_period_presence(
+        &self,
+        py: Python<'_>,
+        source: &Bound<'_, PyAny>,
+        targets: &Bound<'_, PyAny>,
+    ) -> PyResult<OpResult> {
+        let source_id = argument::<Period>(&self.doc, source)?;
+        let target_ids = argument_set::<Period>(&self.doc, "targets", targets)?;
+
+        self.write(
+            py,
+            UpdateOp::Students(StudentsUpdateOp::DuplicatePeriodPresence(
+                source_id, target_ids,
+            )),
+        )
+    }
+
     fn __repr__(&self, py: Python<'_>) -> String {
         format!("<collomatique.Students count={}>", self.__len__(py))
     }
@@ -189,9 +229,9 @@ impl Students {
 impl Students {
     /// Writes through the document the view came from
     ///
-    /// The two mutators that create nothing end here. The creating one ends in
-    /// [crate::results::created], which takes the same borrow and keeps the id
-    /// the op issued as well.
+    /// The three mutators that create nothing end here. The creating one ends
+    /// in [crate::results::created], which takes the same borrow and keeps the
+    /// id the op issued as well.
     fn write(&self, py: Python<'_>, op: UpdateOp) -> PyResult<OpResult> {
         let mut doc = self.doc.borrow_mut(py);
         doc.update(py, op)

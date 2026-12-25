@@ -1,4 +1,4 @@
-use gtk::prelude::{BoxExt, OrientableExt, WidgetExt};
+use gtk::prelude::{BoxExt, ButtonExt, ObjectExt, OrientableExt, WidgetExt};
 use relm4::factory::FactoryVecDeque;
 use relm4::{Component, ComponentController, ComponentParts, ComponentSender, Controller};
 use relm4::{adw, gtk};
@@ -25,6 +25,7 @@ pub enum IncompatsInput {
     DeleteIncompat(collomatique_state_colloscopes::IncompatId),
     EditIncompat(collomatique_state_colloscopes::IncompatId),
     AddIncompat(collomatique_state_colloscopes::SubjectId),
+    OpenExceptions,
     /// A dialog of this panel just closed. The panel hosts no window of its
     /// own, so it passes the request up to the editor.
     PresentParent,
@@ -34,6 +35,7 @@ pub enum IncompatsInput {
 pub enum IncompatsOutput {
     UpdateOp(IncompatibilitiesUpdateOp),
     WeekPatternOp(WeekPatternsUpdateOp),
+    OpenExceptions,
     /// A dialog of this panel just closed: the window underneath should be
     /// brought back to the front, because Windows will not do it on its own.
     PresentParent,
@@ -115,10 +117,64 @@ impl Component for Incompats {
                         set_orientation: gtk::Orientation::Vertical,
                         set_spacing: 2,
 
-                        gtk::Label {
-                            add_css_class: "title-3",
-                            set_halign: gtk::Align::Start,
-                            set_label: "Incompatibilités horaires",
+                        gtk::Box {
+                            set_hexpand: true,
+                            set_orientation: gtk::Orientation::Horizontal,
+                            set_spacing: 8,
+                            set_valign: gtk::Align::Center,
+
+                            gtk::Label {
+                                add_css_class: "title-3",
+                                set_halign: gtk::Align::Start,
+                                set_valign: gtk::Align::Center,
+                                set_label: "Incompatibilités horaires",
+                            },
+
+                            #[name(options_menu_button)]
+                            gtk::MenuButton {
+                                set_icon_name: "view-more-symbolic",
+                                add_css_class: "flat",
+                                add_css_class: "circular",
+                                set_valign: gtk::Align::Center,
+                                set_tooltip_text: Some("Options des incompatibilités horaires"),
+                                #[wrap(Some)]
+                                set_popover = &gtk::Popover {
+                                    gtk::Box {
+                                        set_orientation: gtk::Orientation::Vertical,
+                                        set_spacing: 2,
+                                        set_margin_top: 6,
+                                        set_margin_bottom: 6,
+                                        set_margin_start: 6,
+                                        set_margin_end: 6,
+                                        set_width_request: 260,
+
+                                        #[name(open_exceptions_btn)]
+                                        gtk::Button {
+                                            add_css_class: "flat",
+                                            set_hexpand: true,
+                                            set_tooltip_text: Some(
+                                                "Ouvrir le panneau Exceptions d'incompatibilités",
+                                            ),
+
+                                            gtk::Box {
+                                                set_orientation: gtk::Orientation::Horizontal,
+                                                set_spacing: 8,
+
+                                                gtk::Image {
+                                                    set_icon_name: Some("emblem-important-symbolic"),
+                                                },
+
+                                                gtk::Label {
+                                                    set_use_markup: false,
+                                                    set_halign: gtk::Align::Start,
+                                                    set_xalign: 0.0,
+                                                    set_label: "Définir des exceptions par élève",
+                                                },
+                                            },
+                                        },
+                                    },
+                                },
+                            },
                         },
 
                         gtk::Label {
@@ -167,7 +223,7 @@ impl Component for Incompats {
                             set_halign: gtk::Align::Center,
                             set_justify: gtk::Justification::Center,
                             set_wrap: true,
-                            set_label: "Ajoutez d'abord des matières dans le panneau Matières pour déclarer des incompatibilités horaires.",
+                            set_label: "Ajoutez d'abord des matières dans le panneau Colloscope pour déclarer des incompatibilités horaires.",
                         },
                     },
                 },
@@ -218,6 +274,17 @@ impl Component for Incompats {
 
         let subjects_box = model.incompats_list.widget();
         let widgets = view_output!();
+
+        {
+            let input_sender = sender.input_sender().clone();
+            let menu_weak = widgets.options_menu_button.downgrade();
+            widgets.open_exceptions_btn.connect_clicked(move |_| {
+                if let Some(btn) = menu_weak.upgrade() {
+                    btn.popdown();
+                }
+                input_sender.emit(IncompatsInput::OpenExceptions);
+            });
+        }
 
         ComponentParts { model, widgets }
     }
@@ -335,6 +402,9 @@ impl Component for Incompats {
                             .unwrap();
                     }
                 }
+            }
+            IncompatsInput::OpenExceptions => {
+                sender.output(IncompatsOutput::OpenExceptions).unwrap();
             }
             IncompatsInput::PresentParent => {
                 sender.output(IncompatsOutput::PresentParent).unwrap();

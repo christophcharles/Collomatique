@@ -114,14 +114,14 @@ impl Entry {
         }
 
         format!(
-            "Ajoutez d'abord un colleur en « {} » dans le panneau Colleurs",
+            "Ajoutez d'abord un colleur en « {} » dans le panneau Colloscope",
             self.subject_params.name,
         )
     }
 
     fn empty_state_text(&self) -> &'static str {
         if self.teachers.is_empty() {
-            "Aucun colleur associé à cette matière. Ajoutez-en un dans le panneau Colleurs pour créer des créneaux."
+            "Aucun colleur associé à cette matière. Ajoutez-en un dans le panneau Colloscope pour créer des créneaux."
         } else {
             "Aucun créneau configuré pour cette matière"
         }

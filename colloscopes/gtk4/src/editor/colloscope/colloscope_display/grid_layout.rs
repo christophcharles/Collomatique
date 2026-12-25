@@ -76,7 +76,8 @@ pub(crate) enum ResizeHandle {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) enum FixedColKind {
+pub(crate) enum CornerColKind {
+    Subject,
     Teacher,
     Time,
 }
@@ -97,12 +98,16 @@ pub(crate) enum HitTarget {
     },
     RowHeader {
         row: usize,
-        col: FixedColKind,
     },
     SubjectBlockHeader {
         block_idx: usize,
     },
-    CornerHeader,
+    EmptySubjectRow {
+        row: usize,
+    },
+    CornerHeader {
+        col: CornerColKind,
+    },
 }
 
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -141,6 +146,8 @@ pub(crate) struct GridLayout {
     pub row_y: Vec<f64>,
     /// Height of each slot row (variable when some rows use vertical text).
     pub row_heights: Vec<f64>,
+    /// Whether each row is an empty-subject placeholder row.
+    pub row_is_placeholder: Vec<bool>,
     /// Content-space `(top_y, height)` of each subject block.
     pub subject_block_spans: Vec<(f64, f64)>,
     /// Content-space `(top_y, height)` of the inter-subject gaps.
@@ -236,6 +243,7 @@ impl GridLayout {
         // Rows, variable row heights, subject blocks & gaps
         let mut row_y = Vec::with_capacity(model.rows.len());
         let mut row_heights = Vec::with_capacity(model.rows.len());
+        let mut row_is_placeholder = Vec::with_capacity(model.rows.len());
         let mut subject_block_spans = Vec::with_capacity(model.subject_blocks.len());
         let mut subject_gap_spans =
             Vec::with_capacity(model.subject_blocks.len().saturating_sub(1));
@@ -249,7 +257,7 @@ impl GridLayout {
             let block_top = body_y;
             for offset in 0..block.row_count {
                 let row_idx = block.first_row + offset;
-                let rh = match model.rows[row_idx].orientation {
+                let rh = match model.rows[row_idx].orientation() {
                     TextOrientation::Vertical => {
                         let text_w = hints
                             .row_vertical_text_w
@@ -264,6 +272,7 @@ impl GridLayout {
                 };
                 row_y.push(body_y);
                 row_heights.push(rh);
+                row_is_placeholder.push(model.rows[row_idx].is_placeholder());
                 body_y += rh;
             }
             subject_block_spans.push((block_top, body_y - block_top));
@@ -290,6 +299,7 @@ impl GridLayout {
             period_spans,
             row_y,
             row_heights,
+            row_is_placeholder,
             subject_block_spans,
             subject_gap_spans,
             total_width,
@@ -473,7 +483,16 @@ impl GridLayout {
         let in_top_header = content_y < self.frozen_top_h;
 
         match (in_left_cols, in_top_header) {
-            (true, true) => HitTarget::CornerHeader,
+            (true, true) => {
+                let col = if content_x < self.subject_col_w {
+                    CornerColKind::Subject
+                } else if content_x < self.subject_col_w + self.teacher_col_w {
+                    CornerColKind::Teacher
+                } else {
+                    CornerColKind::Time
+                };
+                HitTarget::CornerHeader { col }
+            }
             (false, true) => {
                 if content_y < self.period_row_y + self.period_row_h {
                     match self.find_period_at_content_x(content_x) {
@@ -494,23 +513,29 @@ impl GridLayout {
                         None => HitTarget::None,
                     }
                 } else if let Some(row) = self.find_row_at_content_y(content_y) {
-                    let col = if content_x < self.subject_col_w + self.teacher_col_w {
-                        FixedColKind::Teacher
+                    if self.row_is_placeholder.get(row).copied().unwrap_or(false) {
+                        HitTarget::EmptySubjectRow { row }
                     } else {
-                        FixedColKind::Time
-                    };
-                    HitTarget::RowHeader { row, col }
+                        HitTarget::RowHeader { row }
+                    }
                 } else {
                     HitTarget::None
                 }
             }
-            (false, false) => match (
-                self.find_row_at_content_y(content_y),
-                self.find_col_at_content_x(content_x),
-            ) {
-                (Some(row), Some(col)) => HitTarget::Cell { row, col },
-                _ => HitTarget::None,
-            },
+            (false, false) => {
+                if let Some(row) = self.find_row_at_content_y(content_y) {
+                    if self.row_is_placeholder.get(row).copied().unwrap_or(false) {
+                        HitTarget::EmptySubjectRow { row }
+                    } else {
+                        match self.find_col_at_content_x(content_x) {
+                            Some(col) => HitTarget::Cell { row, col },
+                            None => HitTarget::None,
+                        }
+                    }
+                } else {
+                    HitTarget::None
+                }
+            }
         }
     }
 
@@ -628,6 +653,56 @@ impl GridLayout {
         })
     }
 
+    /// Widget-space rectangle of a period banner header, clipped to the visible
+    /// top-header pane. Returns `None` if completely scrolled out of view.
+    #[allow(clippy::too_many_arguments)]
+    pub fn period_header_viewport_rect(
+        &self,
+        period_idx: usize,
+        scroll_x: f64,
+        scroll_y: f64,
+        viewport_w: f64,
+        viewport_h: f64,
+        frozen: bool,
+    ) -> Option<Rect> {
+        let &(px, pw) = self.period_spans.get(period_idx)?;
+        if pw <= 0.0 || self.period_row_h <= 0.0 {
+            return None;
+        }
+        let freeze_left = self.effective_freeze_left(viewport_w, frozen);
+        let freeze_top = self.effective_freeze_top(viewport_h, frozen);
+
+        let vx = px - scroll_x;
+        let vy = if freeze_top {
+            self.period_row_y
+        } else {
+            self.period_row_y - scroll_y
+        };
+
+        let min_x = if freeze_left { self.frozen_left_w } else { 0.0 };
+        let max_y = if freeze_top {
+            self.frozen_top_h.min(viewport_h)
+        } else {
+            viewport_h
+        };
+
+        let left = vx.max(min_x);
+        let top = vy.max(0.0);
+        let right = (vx + pw).min(viewport_w);
+        let bottom = (vy + self.period_row_h).min(max_y);
+
+        if right <= left || bottom <= top {
+            return None;
+        }
+
+        Some(Rect {
+            x: left,
+            y: top,
+            width: right - left,
+            height: bottom - top,
+        })
+    }
+
     /// Widget-space rectangle of a week header (date, week number, annotation),
     /// clipped to the visible top-header pane. Returns `None` if completely
     /// scrolled out of view.
@@ -682,14 +757,13 @@ impl GridLayout {
         })
     }
 
-    /// Widget-space rectangle of a row's Teacher or Time header cell, clipped
-    /// to the visible left pane. Returns `None` if completely scrolled out of
-    /// view.
+    /// Widget-space rectangle of a row's unified Teacher + Time header cell,
+    /// clipped to the visible left pane. Returns `None` if completely scrolled
+    /// out of view.
     #[allow(clippy::too_many_arguments)]
     pub fn row_header_viewport_rect(
         &self,
         row: usize,
-        col: FixedColKind,
         scroll_x: f64,
         scroll_y: f64,
         viewport_w: f64,
@@ -701,10 +775,8 @@ impl GridLayout {
         let freeze_left = self.effective_freeze_left(viewport_w, frozen);
         let freeze_top = self.effective_freeze_top(viewport_h, frozen);
 
-        let (cx, cw) = match col {
-            FixedColKind::Teacher => (self.subject_col_w, self.teacher_col_w),
-            FixedColKind::Time => (self.subject_col_w + self.teacher_col_w, self.time_col_w),
-        };
+        let cx = self.subject_col_w;
+        let cw = self.teacher_col_w + self.time_col_w;
 
         let vx = if freeze_left { cx } else { cx - scroll_x };
         let vy = ry - scroll_y;
@@ -732,14 +804,119 @@ impl GridLayout {
             height: bottom - top,
         })
     }
+
+    /// Widget-space rectangle of a subject block header in the Subject column,
+    /// clipped to the visible left pane. Returns `None` if completely scrolled
+    /// out of view.
+    #[allow(clippy::too_many_arguments)]
+    pub fn subject_block_viewport_rect(
+        &self,
+        block_idx: usize,
+        scroll_x: f64,
+        scroll_y: f64,
+        viewport_w: f64,
+        viewport_h: f64,
+        frozen: bool,
+    ) -> Option<Rect> {
+        let &(by, bh) = self.subject_block_spans.get(block_idx)?;
+        if self.subject_col_w <= 0.0 || bh <= 0.0 {
+            return None;
+        }
+        let freeze_left = self.effective_freeze_left(viewport_w, frozen);
+        let freeze_top = self.effective_freeze_top(viewport_h, frozen);
+
+        let vx = if freeze_left { 0.0 } else { -scroll_x };
+        let vy = by - scroll_y;
+
+        let max_x = if freeze_left {
+            self.frozen_left_w.min(viewport_w)
+        } else {
+            viewport_w
+        };
+        let min_y = if freeze_top { self.frozen_top_h } else { 0.0 };
+
+        let left = vx.max(0.0);
+        let top = vy.max(min_y);
+        let right = (vx + self.subject_col_w).min(max_x);
+        let bottom = (vy + bh).min(viewport_h);
+
+        if right <= left || bottom <= top {
+            return None;
+        }
+
+        Some(Rect {
+            x: left,
+            y: top,
+            width: right - left,
+            height: bottom - top,
+        })
+    }
+
+    /// Widget-space rectangle of a fixed column's corner header cell (Subject,
+    /// Teacher, or Time), clipped to the visible corner pane across all four
+    /// `(freeze_left, freeze_top)` combinations. Returns `None` if completely
+    /// scrolled out of view.
+    #[allow(clippy::too_many_arguments)]
+    pub fn corner_header_viewport_rect(
+        &self,
+        col: CornerColKind,
+        scroll_x: f64,
+        scroll_y: f64,
+        viewport_w: f64,
+        viewport_h: f64,
+        frozen: bool,
+    ) -> Option<Rect> {
+        let (cx, cw) = match col {
+            CornerColKind::Subject => (0.0, self.subject_col_w),
+            CornerColKind::Teacher => (self.subject_col_w, self.teacher_col_w),
+            CornerColKind::Time => (self.subject_col_w + self.teacher_col_w, self.time_col_w),
+        };
+        let ch = self.frozen_top_h;
+        if cw <= 0.0 || ch <= 0.0 {
+            return None;
+        }
+
+        let freeze_left = self.effective_freeze_left(viewport_w, frozen);
+        let freeze_top = self.effective_freeze_top(viewport_h, frozen);
+
+        let vx = if freeze_left { cx } else { cx - scroll_x };
+        let vy = if freeze_top { 0.0 } else { -scroll_y };
+
+        let max_x = if freeze_left {
+            self.frozen_left_w.min(viewport_w)
+        } else {
+            viewport_w
+        };
+        let max_y = if freeze_top {
+            self.frozen_top_h.min(viewport_h)
+        } else {
+            viewport_h
+        };
+
+        let left = vx.max(0.0);
+        let top = vy.max(0.0);
+        let right = (vx + cw).min(max_x);
+        let bottom = (vy + ch).min(max_y);
+
+        if right <= left || bottom <= top {
+            return None;
+        }
+
+        Some(Rect {
+            x: left,
+            y: top,
+            width: right - left,
+            height: bottom - top,
+        })
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::editor::colloscope::colloscope_display::grid_model::{
-        CellState, GridCell, GridPalette, PeriodHeaderModel, Rgb, SlotRowModel, SubjectBlockModel,
-        WeekColumnModel,
+        CellState, EmptySubjectRowModel, GridCell, GridPalette, GridRow, PeriodHeaderModel, Rgb,
+        SlotRowModel, SubjectBlockModel, WeekColumnModel,
     };
     use collomatique_state_colloscopes::display_config::DisplayConfig;
     use collomatique_state_colloscopes::ids::{Id, PeriodId, SlotId, SubjectId, WeekId};
@@ -762,6 +939,8 @@ mod tests {
                 period_index: p_idx,
                 first_col: weeks.len(),
                 week_count: w_count,
+                active_week_count: w_count,
+                date_range: None,
                 full_title: format!("Période {}", p_idx + 1),
                 medium_title: format!("Période {}", p_idx + 1),
                 short_title: format!("Période {}", p_idx + 1),
@@ -817,7 +996,7 @@ mod tests {
                         highlight: None,
                     })
                     .collect();
-                rows.push(SlotRowModel {
+                rows.push(GridRow::Slot(SlotRowModel {
                     slot_id,
                     subject_id: sid,
                     subject_name: format!("Matière {}", s_idx + 1),
@@ -826,13 +1005,15 @@ mod tests {
                     is_subject_last: r + 1 == r_count,
                     teacher_name: "Alice Martin".to_string(),
                     slot_time: "Lundi 14h00".to_string(),
+                    slot_details: None,
                     orientation: TextOrientation::Horizontal,
                     row_bg: Rgb::new(255, 255, 255),
                     cells,
-                });
+                }));
             }
         }
 
+        let total_subject_count = subject_blocks.len();
         GridModel {
             palette,
             periods,
@@ -842,6 +1023,10 @@ mod tests {
             has_week_dates: has_dates,
             has_annotations,
             cell_violations: Default::default(),
+            total_teacher_count: 1,
+            unassigned_teacher_count: 0,
+            total_subject_count,
+            no_interrogation_subject_count: 0,
         }
     }
 
@@ -889,10 +1074,40 @@ mod tests {
         let scroll_x = layout.week_col_w * 2.0;
         let scroll_y = ROW_HEIGHT * 2.0;
 
-        // Top-left corner stays CornerHeader even when scrolled
+        // Top-left corner stays CornerHeader split by column even when scrolled
         assert_eq!(
             layout.hit_test(10.0, 10.0, scroll_x, scroll_y, vw, vh, true),
-            HitTarget::CornerHeader
+            HitTarget::CornerHeader {
+                col: CornerColKind::Subject
+            }
+        );
+        assert_eq!(
+            layout.hit_test(
+                layout.subject_col_w + 10.0,
+                10.0,
+                scroll_x,
+                scroll_y,
+                vw,
+                vh,
+                true
+            ),
+            HitTarget::CornerHeader {
+                col: CornerColKind::Teacher
+            }
+        );
+        assert_eq!(
+            layout.hit_test(
+                layout.subject_col_w + layout.teacher_col_w + 10.0,
+                10.0,
+                scroll_x,
+                scroll_y,
+                vw,
+                vh,
+                true
+            ),
+            HitTarget::CornerHeader {
+                col: CornerColKind::Time
+            }
         );
 
         // Frozen top week header scrolls horizontally only
@@ -907,7 +1122,7 @@ mod tests {
         );
         assert_eq!(target, HitTarget::WeekHeader { col: 2 });
 
-        // Frozen left column scrolls vertically only
+        // Frozen left columns (both Teacher and Time) resolve to the unified RowHeader
         let target = layout.hit_test(
             layout.subject_col_w + 10.0,
             layout.frozen_top_h + 5.0,
@@ -917,13 +1132,17 @@ mod tests {
             vh,
             true,
         );
-        assert_eq!(
-            target,
-            HitTarget::RowHeader {
-                row: 2,
-                col: FixedColKind::Teacher
-            }
+        assert_eq!(target, HitTarget::RowHeader { row: 2 });
+        let target = layout.hit_test(
+            layout.subject_col_w + layout.teacher_col_w + 10.0,
+            layout.frozen_top_h + 5.0,
+            scroll_x,
+            scroll_y,
+            vw,
+            vh,
+            true,
         );
+        assert_eq!(target, HitTarget::RowHeader { row: 2 });
 
         // Body cell scrolls both ways
         let target = layout.hit_test(
@@ -989,9 +1208,15 @@ mod tests {
         // Row 0: Horizontal (stays ROW_HEIGHT even if hint is non-zero)
         // Row 1: Vertical with medium text (60 + 12 = 72)
         // Row 2: Vertical with huge text (capped at MAX_VERTICAL_ROW_HEIGHT)
-        model.rows[0].orientation = TextOrientation::Horizontal;
-        model.rows[1].orientation = TextOrientation::Vertical;
-        model.rows[2].orientation = TextOrientation::Vertical;
+        if let GridRow::Slot(r) = &mut model.rows[0] {
+            r.orientation = TextOrientation::Horizontal;
+        }
+        if let GridRow::Slot(r) = &mut model.rows[1] {
+            r.orientation = TextOrientation::Vertical;
+        }
+        if let GridRow::Slot(r) = &mut model.rows[2] {
+            r.orientation = TextOrientation::Vertical;
+        }
 
         let hints = ColumnWidthHints {
             row_vertical_text_w: vec![90.0, 60.0, 240.0],
@@ -1212,9 +1437,11 @@ mod tests {
     }
 
     #[test]
-    fn row_header_viewport_rect_respects_freeze_scroll_and_col_kind() {
+    fn row_header_viewport_rect_respects_freeze_and_scroll() {
         let mut model = dummy_model(&[8], &[4], false, false);
-        model.rows[1].orientation = TextOrientation::Vertical;
+        if let GridRow::Slot(r) = &mut model.rows[1] {
+            r.orientation = TextOrientation::Vertical;
+        }
         let hints = ColumnWidthHints {
             row_vertical_text_w: vec![0.0, 60.0, 0.0, 0.0],
             ..ColumnWidthHints::default()
@@ -1222,44 +1449,168 @@ mod tests {
         let layout = GridLayout::compute(&model, &hints, ColumnWidthOverrides::default());
         let vw = 900.0;
         let vh = 500.0;
+        let combined_w = layout.teacher_col_w + layout.time_col_w;
 
-        // Frozen: horizontal scroll leaves Teacher and Time at their fixed positions
-        // and respects variable row height on row 1 (60 + 12 = 72)
-        let teacher_rect = layout
-            .row_header_viewport_rect(1, FixedColKind::Teacher, 180.0, 0.0, vw, vh, true)
-            .expect("teacher header should be visible");
-        assert!((teacher_rect.x - layout.subject_col_w).abs() < 1e-6);
-        assert!((teacher_rect.width - layout.teacher_col_w).abs() < 1e-6);
-        assert!((teacher_rect.y - layout.row_y[1]).abs() < 1e-6);
-        assert!((teacher_rect.height - 72.0).abs() < 1e-6);
-
-        let time_rect = layout
-            .row_header_viewport_rect(1, FixedColKind::Time, 180.0, 0.0, vw, vh, true)
-            .expect("time header should be visible");
-        assert!((time_rect.x - (layout.subject_col_w + layout.teacher_col_w)).abs() < 1e-6);
-        assert!((time_rect.width - layout.time_col_w).abs() < 1e-6);
-        assert!((time_rect.height - 72.0).abs() < 1e-6);
+        // Frozen: horizontal scroll leaves the unified Teacher+Time header at its fixed
+        // position and respects variable row height on row 1 (60 + 12 = 72)
+        let unified_rect = layout
+            .row_header_viewport_rect(1, 180.0, 0.0, vw, vh, true)
+            .expect("unified row header should be visible");
+        assert!((unified_rect.x - layout.subject_col_w).abs() < 1e-6);
+        assert!((unified_rect.width - combined_w).abs() < 1e-6);
+        assert!((unified_rect.y - layout.row_y[1]).abs() < 1e-6);
+        assert!((unified_rect.height - 72.0).abs() < 1e-6);
 
         // Frozen: vertical scroll hides row 0 behind frozen_top_h and clips row 1
         assert!(
             layout
-                .row_header_viewport_rect(0, FixedColKind::Teacher, 0.0, ROW_HEIGHT, vw, vh, true)
+                .row_header_viewport_rect(0, 0.0, ROW_HEIGHT, vw, vh, true)
                 .is_none()
         );
         let clipped_row1 = layout
-            .row_header_viewport_rect(1, FixedColKind::Time, 0.0, ROW_HEIGHT + 20.0, vw, vh, true)
+            .row_header_viewport_rect(1, 0.0, ROW_HEIGHT + 20.0, vw, vh, true)
             .expect("partially visible row 1 should clip to frozen_top_h");
         assert!((clipped_row1.y - layout.frozen_top_h).abs() < 1e-6);
         assert!((clipped_row1.height - 52.0).abs() < 1e-6);
 
-        // Unfrozen: horizontal scroll can hide Teacher while Time stays visible
+        // Unfrozen: horizontal scroll clips past Teacher leaving Time visible, then hides past Time
         let scroll_past_teacher = layout.subject_col_w + layout.teacher_col_w;
+        let unfrozen_clipped = layout
+            .row_header_viewport_rect(0, scroll_past_teacher, 0.0, vw, vh, false)
+            .expect("remaining time portion should sit at x=0 when scrolled past teacher");
+        assert!((unfrozen_clipped.x - 0.0).abs() < 1e-6);
+        assert!((unfrozen_clipped.width - layout.time_col_w).abs() < 1e-6);
+
         assert!(
             layout
-                .row_header_viewport_rect(
-                    0,
-                    FixedColKind::Teacher,
-                    scroll_past_teacher,
+                .row_header_viewport_rect(0, layout.frozen_left_w, 0.0, vw, vh, false)
+                .is_none()
+        );
+
+        // Out-of-bounds row returns None
+        assert!(
+            layout
+                .row_header_viewport_rect(99, 0.0, 0.0, vw, vh, true)
+                .is_none()
+        );
+    }
+
+    #[test]
+    fn period_header_viewport_rect_respects_freeze_scroll_and_clipping() {
+        let model = dummy_model(&[4, 6], &[6], true, true);
+        let layout = GridLayout::compute(
+            &model,
+            &ColumnWidthHints::default(),
+            ColumnWidthOverrides::default(),
+        );
+        let vw = 900.0;
+        let vh = 500.0;
+        let (p0_x, p0_w) = layout.period_spans[0];
+        let (p1_x, p1_w) = layout.period_spans[1];
+
+        // Frozen: vertical scroll leaves the period banner anchored at period_row_y
+        let rect = layout
+            .period_header_viewport_rect(0, 0.0, 120.0, vw, vh, true)
+            .expect("period 0 header should remain visible when frozen");
+        assert!((rect.x - p0_x).abs() < 1e-6);
+        assert!((rect.y - layout.period_row_y).abs() < 1e-6);
+        assert!((rect.width - p0_w).abs() < 1e-6);
+        assert!((rect.height - layout.period_row_h).abs() < 1e-6);
+
+        // Frozen: horizontal scroll clips period 0 to frozen_left_w, then hides it completely
+        let partial_scroll_x = layout.week_col_w * 2.5;
+        let clipped_left = layout
+            .period_header_viewport_rect(0, partial_scroll_x, 0.0, vw, vh, true)
+            .expect("partially visible period 0 should clip to frozen_left_w");
+        assert!((clipped_left.x - layout.frozen_left_w).abs() < 1e-6);
+        assert!((clipped_left.width - (p0_w - partial_scroll_x)).abs() < 1e-6);
+        assert!(
+            layout
+                .period_header_viewport_rect(0, p0_w, 0.0, vw, vh, true)
+                .is_none()
+        );
+
+        // Frozen: right edge clips against viewport_w
+        let tight_vw = p1_x + layout.week_col_w * 2.0;
+        assert!(tight_vw < p1_x + p1_w);
+        let clipped_right = layout
+            .period_header_viewport_rect(1, 0.0, 0.0, tight_vw, vh, true)
+            .expect("period 1 extending past viewport_w should clip on the right");
+        assert!((clipped_right.x - p1_x).abs() < 1e-6);
+        assert!((clipped_right.width - (tight_vw - p1_x)).abs() < 1e-6);
+
+        // Unfrozen: vertical scroll moves the banner up, clips at y=0, then hides it
+        let partial_y = 10.0;
+        let unfrozen_y = layout
+            .period_header_viewport_rect(0, 0.0, partial_y, vw, vh, false)
+            .expect("partially scrolled unfrozen period header should clip at y=0");
+        assert!((unfrozen_y.y - 0.0).abs() < 1e-6);
+        assert!((unfrozen_y.height - (layout.period_row_h - partial_y)).abs() < 1e-6);
+        assert!(
+            layout
+                .period_header_viewport_rect(0, 0.0, layout.period_row_h, vw, vh, false)
+                .is_none()
+        );
+
+        // Unfrozen: horizontal scroll clips at x=0 rather than frozen_left_w
+        let unfrozen_scroll_x = p0_x + layout.week_col_w;
+        let unfrozen_x = layout
+            .period_header_viewport_rect(0, unfrozen_scroll_x, 0.0, vw, vh, false)
+            .expect("unfrozen period header should clip at x=0");
+        assert!((unfrozen_x.x - 0.0).abs() < 1e-6);
+        assert!((unfrozen_x.width - (p0_w - layout.week_col_w)).abs() < 1e-6);
+
+        // Out-of-bounds period index returns None
+        assert!(
+            layout
+                .period_header_viewport_rect(99, 0.0, 0.0, vw, vh, true)
+                .is_none()
+        );
+    }
+
+    #[test]
+    fn corner_header_viewport_rect_respects_freeze_and_scroll() {
+        let model = dummy_model(&[8], &[6], true, true);
+        let layout = GridLayout::compute(
+            &model,
+            &ColumnWidthHints::default(),
+            ColumnWidthOverrides::default(),
+        );
+        let vw = 900.0;
+        let vh = 500.0;
+
+        // 1. Both axes frozen: scrolling does not move any corner header
+        let subj = layout
+            .corner_header_viewport_rect(CornerColKind::Subject, 200.0, 150.0, vw, vh, true)
+            .expect("subject corner should stay visible when frozen");
+        assert!((subj.x - 0.0).abs() < 1e-6);
+        assert!((subj.y - 0.0).abs() < 1e-6);
+        assert!((subj.width - layout.subject_col_w).abs() < 1e-6);
+        assert!((subj.height - layout.frozen_top_h).abs() < 1e-6);
+
+        let teacher = layout
+            .corner_header_viewport_rect(CornerColKind::Teacher, 200.0, 150.0, vw, vh, true)
+            .expect("teacher corner should stay visible when frozen");
+        assert!((teacher.x - layout.subject_col_w).abs() < 1e-6);
+        assert!((teacher.y - 0.0).abs() < 1e-6);
+        assert!((teacher.width - layout.teacher_col_w).abs() < 1e-6);
+        assert!((teacher.height - layout.frozen_top_h).abs() < 1e-6);
+
+        let time = layout
+            .corner_header_viewport_rect(CornerColKind::Time, 200.0, 150.0, vw, vh, true)
+            .expect("time corner should stay visible when frozen");
+        assert!((time.x - (layout.subject_col_w + layout.teacher_col_w)).abs() < 1e-6);
+        assert!((time.y - 0.0).abs() < 1e-6);
+        assert!((time.width - layout.time_col_w).abs() < 1e-6);
+        assert!((time.height - layout.frozen_top_h).abs() < 1e-6);
+
+        // 2. Neither axis frozen: scrolls both horizontally and vertically
+        let scroll_past_subj = layout.subject_col_w;
+        assert!(
+            layout
+                .corner_header_viewport_rect(
+                    CornerColKind::Subject,
+                    scroll_past_subj,
                     0.0,
                     vw,
                     vh,
@@ -1267,24 +1618,235 @@ mod tests {
                 )
                 .is_none()
         );
-        let unfrozen_time = layout
-            .row_header_viewport_rect(
-                0,
-                FixedColKind::Time,
-                scroll_past_teacher,
-                0.0,
+        let teacher_scrolled = layout
+            .corner_header_viewport_rect(
+                CornerColKind::Teacher,
+                scroll_past_subj + 20.0,
+                15.0,
                 vw,
                 vh,
                 false,
             )
-            .expect("time header should sit at x=0 when scrolled past teacher");
-        assert!((unfrozen_time.x - 0.0).abs() < 1e-6);
-        assert!((unfrozen_time.width - layout.time_col_w).abs() < 1e-6);
-
-        // Out-of-bounds row returns None
+            .expect("partially scrolled unfrozen teacher corner should clip at (0, 0)");
+        assert!((teacher_scrolled.x - 0.0).abs() < 1e-6);
+        assert!((teacher_scrolled.y - 0.0).abs() < 1e-6);
+        assert!((teacher_scrolled.width - (layout.teacher_col_w - 20.0)).abs() < 1e-6);
+        assert!((teacher_scrolled.height - (layout.frozen_top_h - 15.0)).abs() < 1e-6);
         assert!(
             layout
-                .row_header_viewport_rect(99, FixedColKind::Teacher, 0.0, 0.0, vw, vh, true)
+                .corner_header_viewport_rect(
+                    CornerColKind::Teacher,
+                    0.0,
+                    layout.frozen_top_h,
+                    vw,
+                    vh,
+                    false
+                )
+                .is_none()
+        );
+
+        // 3. freeze_left = true, freeze_top = false (short viewport disables top freeze)
+        let short_vh = layout.frozen_top_h + ROW_HEIGHT;
+        assert!(layout.effective_freeze_left(vw, true));
+        assert!(!layout.effective_freeze_top(short_vh, true));
+        let teacher_left_only = layout
+            .corner_header_viewport_rect(CornerColKind::Teacher, 200.0, 20.0, vw, short_vh, true)
+            .expect("teacher corner should stay fixed horizontally and scroll vertically");
+        assert!((teacher_left_only.x - layout.subject_col_w).abs() < 1e-6);
+        assert!((teacher_left_only.y - 0.0).abs() < 1e-6);
+        assert!((teacher_left_only.width - layout.teacher_col_w).abs() < 1e-6);
+        assert!((teacher_left_only.height - (layout.frozen_top_h - 20.0)).abs() < 1e-6);
+        assert!(
+            layout
+                .corner_header_viewport_rect(
+                    CornerColKind::Teacher,
+                    200.0,
+                    layout.frozen_top_h,
+                    vw,
+                    short_vh,
+                    true,
+                )
+                .is_none()
+        );
+
+        // 4. freeze_left = false, freeze_top = true (narrow viewport disables left freeze)
+        let narrow_vw = layout.frozen_left_w;
+        assert!(!layout.effective_freeze_left(narrow_vw, true));
+        assert!(layout.effective_freeze_top(vh, true));
+        let teacher_top_only = layout
+            .corner_header_viewport_rect(
+                CornerColKind::Teacher,
+                layout.subject_col_w + 15.0,
+                150.0,
+                narrow_vw,
+                vh,
+                true,
+            )
+            .expect("teacher corner should scroll horizontally and stay fixed vertically");
+        assert!((teacher_top_only.x - 0.0).abs() < 1e-6);
+        assert!((teacher_top_only.y - 0.0).abs() < 1e-6);
+        assert!((teacher_top_only.width - (layout.teacher_col_w - 15.0)).abs() < 1e-6);
+        assert!((teacher_top_only.height - layout.frozen_top_h).abs() < 1e-6);
+        assert!(
+            layout
+                .corner_header_viewport_rect(
+                    CornerColKind::Teacher,
+                    layout.subject_col_w + layout.teacher_col_w,
+                    150.0,
+                    narrow_vw,
+                    vh,
+                    true,
+                )
+                .is_none()
+        );
+    }
+
+    #[test]
+    fn hit_test_placeholder_row_and_subject_corner() {
+        let mut model = dummy_model(&[2, 2], &[1], false, false);
+        let placeholder_sid = unsafe { SubjectId::new(2) };
+        let placeholder_block_idx = model.subject_blocks.len();
+        let placeholder_row_idx = model.rows.len();
+        model.subject_blocks.push(SubjectBlockModel {
+            subject_id: placeholder_sid,
+            subject_name: "Physique".to_string(),
+            first_row: placeholder_row_idx,
+            row_count: 1,
+        });
+        model
+            .rows
+            .push(GridRow::EmptySubjectPlaceholder(EmptySubjectRowModel {
+                subject_id: placeholder_sid,
+                subject_name: "Physique".to_string(),
+                subject_block_index: placeholder_block_idx,
+                has_eligible_teacher: true,
+                row_bg: model.palette.header_bg,
+            }));
+        model.total_subject_count = 2;
+
+        let layout = GridLayout::compute(
+            &model,
+            &ColumnWidthHints::default(),
+            ColumnWidthOverrides::default(),
+        );
+        let vw = 900.0;
+        let vh = 500.0;
+        let py = layout.row_y[placeholder_row_idx] + 10.0;
+
+        assert_eq!(layout.row_is_placeholder, vec![false, true]);
+
+        // Subject corner header
+        assert_eq!(
+            layout.hit_test(10.0, 10.0, 0.0, 0.0, vw, vh, true),
+            HitTarget::CornerHeader {
+                col: CornerColKind::Subject
+            }
+        );
+
+        // Subject column of placeholder row still resolves to SubjectBlockHeader
+        assert_eq!(
+            layout.hit_test(10.0, py, 0.0, 0.0, vw, vh, true),
+            HitTarget::SubjectBlockHeader {
+                block_idx: placeholder_block_idx
+            }
+        );
+
+        // Teacher column, Time column, week cell, and 3px period separator all resolve to EmptySubjectRow
+        assert_eq!(
+            layout.hit_test(layout.subject_col_w + 10.0, py, 0.0, 0.0, vw, vh, true),
+            HitTarget::EmptySubjectRow {
+                row: placeholder_row_idx
+            }
+        );
+        assert_eq!(
+            layout.hit_test(
+                layout.subject_col_w + layout.teacher_col_w + 10.0,
+                py,
+                0.0,
+                0.0,
+                vw,
+                vh,
+                true
+            ),
+            HitTarget::EmptySubjectRow {
+                row: placeholder_row_idx
+            }
+        );
+        assert_eq!(
+            layout.hit_test(layout.week_col_x[0] + 10.0, py, 0.0, 0.0, vw, vh, true),
+            HitTarget::EmptySubjectRow {
+                row: placeholder_row_idx
+            }
+        );
+        // Inside the 3px period separator between week 1 and week 2
+        let sep_x = layout.week_col_x[2] - PERIOD_SEP_WIDTH * 0.5;
+        assert_eq!(
+            layout.hit_test(sep_x, py, 0.0, 0.0, vw, vh, true),
+            HitTarget::EmptySubjectRow {
+                row: placeholder_row_idx
+            }
+        );
+
+        // Meanwhile on normal row 0, the 3px period separator returns HitTarget::None
+        let row0_y = layout.row_y[0] + 10.0;
+        assert_eq!(
+            layout.hit_test(sep_x, row0_y, 0.0, 0.0, vw, vh, true),
+            HitTarget::None
+        );
+    }
+
+    #[test]
+    fn subject_block_viewport_rect_respects_freeze_scroll_and_clipping() {
+        let model = dummy_model(&[8], &[2, 3], false, false);
+        let layout = GridLayout::compute(
+            &model,
+            &ColumnWidthHints::default(),
+            ColumnWidthOverrides::default(),
+        );
+        let vw = 900.0;
+        let vh = 500.0;
+        let (b0_y, b0_h) = layout.subject_block_spans[0];
+        let (b1_y, b1_h) = layout.subject_block_spans[1];
+
+        // Frozen: horizontal scroll keeps block 0 anchored at x=0
+        let rect = layout
+            .subject_block_viewport_rect(0, 180.0, 0.0, vw, vh, true)
+            .expect("block 0 should be visible when frozen");
+        assert!((rect.x - 0.0).abs() < 1e-6);
+        assert!((rect.y - b0_y).abs() < 1e-6);
+        assert!((rect.width - layout.subject_col_w).abs() < 1e-6);
+        assert!((rect.height - b0_h).abs() < 1e-6);
+
+        // Frozen: vertical scroll clips block 0 to frozen_top_h, then hides it
+        let partial = layout
+            .subject_block_viewport_rect(0, 0.0, ROW_HEIGHT, vw, vh, true)
+            .expect("partially scrolled block 0 should clip at frozen_top_h");
+        assert!((partial.y - layout.frozen_top_h).abs() < 1e-6);
+        assert!((partial.height - (b0_h - ROW_HEIGHT)).abs() < 1e-6);
+        assert!(
+            layout
+                .subject_block_viewport_rect(0, 0.0, b0_h, vw, vh, true)
+                .is_none()
+        );
+
+        // Unfrozen: horizontal scroll clips at x=0 and hides once past subject_col_w
+        let unfrozen_x = layout
+            .subject_block_viewport_rect(1, 20.0, 0.0, vw, vh, false)
+            .expect("partially scrolled unfrozen subject block should clip at x=0");
+        assert!((unfrozen_x.x - 0.0).abs() < 1e-6);
+        assert!((unfrozen_x.width - (layout.subject_col_w - 20.0)).abs() < 1e-6);
+        assert!((unfrozen_x.y - b1_y).abs() < 1e-6);
+        assert!((unfrozen_x.height - b1_h).abs() < 1e-6);
+        assert!(
+            layout
+                .subject_block_viewport_rect(1, layout.subject_col_w, 0.0, vw, vh, false)
+                .is_none()
+        );
+
+        // Out-of-bounds block returns None
+        assert!(
+            layout
+                .subject_block_viewport_rect(99, 0.0, 0.0, vw, vh, true)
                 .is_none()
         );
     }

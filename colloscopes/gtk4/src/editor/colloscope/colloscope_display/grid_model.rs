@@ -6,7 +6,7 @@ use collomatique_state_colloscopes::colloscope_params::Parameters;
 use collomatique_state_colloscopes::colloscopes::Colloscope;
 use collomatique_state_colloscopes::display_config::{self, DisplayConfig};
 use collomatique_state_colloscopes::{
-    IncompatViolation, PeriodId, SlotId, SubjectId, TextOrientation, WeekId,
+    IncompatViolation, PeriodId, SlotId, SubjectId, TeacherId, TextOrientation, WeekId,
 };
 
 /// sRGB color in 0..=255.
@@ -297,10 +297,42 @@ pub(crate) struct PeriodHeaderModel {
     pub period_index: usize,
     pub first_col: usize,
     pub week_count: usize,
+    pub active_week_count: usize,
+    pub date_range: Option<String>,
     pub full_title: String,
     pub medium_title: String,
     pub short_title: String,
     pub compact_title: String,
+}
+
+pub(crate) fn format_period_duration(week_count: usize, active_week_count: usize) -> String {
+    let week_word = if week_count <= 1 {
+        "semaine"
+    } else {
+        "semaines"
+    };
+    if week_count == 0 || active_week_count == week_count {
+        format!("{week_count} {week_word}")
+    } else {
+        format!("{week_count} {week_word} · {active_week_count} avec colles")
+    }
+}
+
+impl PeriodHeaderModel {
+    pub fn header_tooltip(&self) -> String {
+        let mut lines = Vec::new();
+        let title = match &self.date_range {
+            Some(range) => format!("Période {} : {range}", self.period_index + 1),
+            None => format!("Période {}", self.period_index + 1),
+        };
+        lines.push(title);
+        lines.push(format_period_duration(
+            self.week_count,
+            self.active_week_count,
+        ));
+        lines.push("Cliquer pour gérer la période".to_string());
+        lines.join("\n")
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -335,7 +367,7 @@ impl WeekColumnModel {
         if let Some(ann) = &self.annotation {
             lines.push(format!("Annotation : {ann}"));
         }
-        lines.push("Cliquer pour choisir la couleur de la semaine".to_string());
+        lines.push("Cliquer pour configurer la semaine".to_string());
         lines.join("\n")
     }
 }
@@ -348,6 +380,39 @@ pub(crate) struct SubjectBlockModel {
     pub row_count: usize,
 }
 
+impl SubjectBlockModel {
+    pub fn header_tooltip(&self) -> String {
+        format!("{}\nCliquer pour gérer la matière", self.subject_name,)
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct EmptySubjectRowModel {
+    pub subject_id: SubjectId,
+    pub subject_name: String,
+    pub subject_block_index: usize,
+    pub has_eligible_teacher: bool,
+    pub row_bg: Rgb,
+}
+
+impl EmptySubjectRowModel {
+    pub fn body_hint(&self) -> &'static str {
+        if self.has_eligible_teacher {
+            "Cliquer pour ajouter un créneau"
+        } else {
+            "Associez d'abord un colleur à cette matière"
+        }
+    }
+
+    pub fn tooltip(&self) -> String {
+        format!(
+            "Aucun créneau pour {}\n{}",
+            self.subject_name,
+            self.body_hint(),
+        )
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct SlotRowModel {
     pub slot_id: SlotId,
@@ -358,9 +423,121 @@ pub(crate) struct SlotRowModel {
     pub is_subject_last: bool,
     pub teacher_name: String,
     pub slot_time: String,
+    pub slot_details: Option<String>,
     pub orientation: TextOrientation,
     pub row_bg: Rgb,
     pub cells: Vec<GridCell>,
+}
+
+impl SlotRowModel {
+    pub fn row_header_tooltip(&self) -> String {
+        let mut lines = vec![format!(
+            "{} : {} · {}",
+            self.subject_name, self.teacher_name, self.slot_time,
+        )];
+        if let Some(details) = &self.slot_details {
+            lines.push(details.clone());
+        }
+        lines.push("Cliquer pour configurer le créneau ou le colleur".to_string());
+        lines.join("\n")
+    }
+}
+
+pub(crate) fn format_slot_details(
+    params: &Parameters,
+    slot: &collomatique_state_colloscopes::slots::Slot,
+) -> Option<String> {
+    let mut detail_parts = Vec::new();
+    if let Some(wp_id) = slot.week_pattern
+        && let Some(pattern) = params.week_patterns.week_pattern_map.get(&wp_id)
+    {
+        detail_parts.push(pattern.name.clone());
+    }
+    if !slot.extra_info.is_empty() {
+        detail_parts.push(slot.extra_info.clone());
+    }
+    if slot.cost != 0 {
+        detail_parts.push(format!("coût : {}", slot.cost));
+    }
+    (!detail_parts.is_empty()).then(|| detail_parts.join(" · "))
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum GridRow {
+    Slot(SlotRowModel),
+    EmptySubjectPlaceholder(EmptySubjectRowModel),
+}
+
+impl GridRow {
+    pub fn subject_block_index(&self) -> usize {
+        match self {
+            Self::Slot(row) => row.subject_block_index,
+            Self::EmptySubjectPlaceholder(row) => row.subject_block_index,
+        }
+    }
+
+    pub fn is_subject_first(&self) -> bool {
+        match self {
+            Self::Slot(row) => row.is_subject_first,
+            Self::EmptySubjectPlaceholder(_) => true,
+        }
+    }
+
+    pub fn is_subject_last(&self) -> bool {
+        match self {
+            Self::Slot(row) => row.is_subject_last,
+            Self::EmptySubjectPlaceholder(_) => true,
+        }
+    }
+
+    pub fn orientation(&self) -> TextOrientation {
+        match self {
+            Self::Slot(row) => row.orientation,
+            Self::EmptySubjectPlaceholder(_) => TextOrientation::Horizontal,
+        }
+    }
+
+    pub fn as_slot(&self) -> Option<&SlotRowModel> {
+        match self {
+            Self::Slot(row) => Some(row),
+            Self::EmptySubjectPlaceholder(_) => None,
+        }
+    }
+
+    pub fn as_placeholder(&self) -> Option<&EmptySubjectRowModel> {
+        match self {
+            Self::Slot(_) => None,
+            Self::EmptySubjectPlaceholder(row) => Some(row),
+        }
+    }
+
+    pub fn is_placeholder(&self) -> bool {
+        matches!(self, Self::EmptySubjectPlaceholder(_))
+    }
+}
+
+pub(crate) fn format_teachers_summary(total: usize, unassigned: usize) -> String {
+    if total == 0 {
+        return "Aucun colleur".to_string();
+    }
+    let word = if total == 1 { "colleur" } else { "colleurs" };
+    if unassigned == 0 {
+        format!("{total} {word}")
+    } else {
+        format!("{total} {word} · {unassigned} sans créneau")
+    }
+}
+
+pub(crate) fn format_subjects_summary(total: usize, no_interrogation: usize) -> String {
+    if total == 0 {
+        return "Aucune matière".to_string();
+    }
+    let word = if total == 1 { "matière" } else { "matières" };
+    if no_interrogation == 0 {
+        format!("{total} {word}")
+    } else {
+        format!("{total} {word} · {no_interrogation} sans colle")
+    }
 }
 
 /// Complete view model for the colloscope canvas.
@@ -370,10 +547,14 @@ pub(crate) struct GridModel {
     pub periods: Vec<PeriodHeaderModel>,
     pub weeks: Vec<WeekColumnModel>,
     pub subject_blocks: Vec<SubjectBlockModel>,
-    pub rows: Vec<SlotRowModel>,
+    pub rows: Vec<GridRow>,
     pub has_week_dates: bool,
     pub has_annotations: bool,
     pub cell_violations: BTreeMap<(SlotId, WeekId), String>,
+    pub total_teacher_count: usize,
+    pub unassigned_teacher_count: usize,
+    pub total_subject_count: usize,
+    pub no_interrogation_subject_count: usize,
 }
 
 impl Default for GridModel {
@@ -387,6 +568,10 @@ impl Default for GridModel {
             has_week_dates: false,
             has_annotations: false,
             cell_violations: BTreeMap::new(),
+            total_teacher_count: 0,
+            unassigned_teacher_count: 0,
+            total_subject_count: 0,
+            no_interrogation_subject_count: 0,
         }
     }
 }
@@ -416,13 +601,18 @@ impl GridModel {
         for (period_index, period_id) in params
             .periods
             .period_ids()
-            .filter(|&id| params.weeks.week_count_for_period(id).unwrap_or(0) > 0)
             .enumerate()
+            .filter(|&(_, id)| params.weeks.week_count_for_period(id).unwrap_or(0) > 0)
         {
             let week_count = params.weeks.week_count_for_period(period_id).unwrap_or(0);
+            let active_week_count = params
+                .weeks
+                .weeks_for_period(period_id)
+                .map(|weeks| weeks.filter(|(_, w)| w.interrogations).count())
+                .unwrap_or(0);
             let first_col = weeks.len();
 
-            let (full_title, medium_title) = match first_monday {
+            let (date_range, full_title, medium_title) = match first_monday {
                 Some(monday) => {
                     let start = monday
                         .checked_add_days(chrono::Days::new(7 * global_week_index as u64))
@@ -431,6 +621,11 @@ impl GridModel {
                         .checked_add_days(chrono::Days::new(7 * week_count as u64 - 1))
                         .expect("valid end date");
                     (
+                        Some(format!(
+                            "Du {} au {}",
+                            start.format("%d/%m/%Y"),
+                            end.format("%d/%m/%Y"),
+                        )),
                         format!(
                             "Période {} du {} au {}",
                             period_index + 1,
@@ -447,7 +642,7 @@ impl GridModel {
                 }
                 None => {
                     let title = format!("Période {}", period_index + 1);
-                    (title.clone(), title)
+                    (None, title.clone(), title)
                 }
             };
 
@@ -456,6 +651,8 @@ impl GridModel {
                 period_index,
                 first_col,
                 week_count,
+                active_week_count,
+                date_range,
                 full_title,
                 medium_title,
                 short_title: format!("Période {}", period_index + 1),
@@ -519,20 +716,54 @@ impl GridModel {
 
         let has_annotations = weeks.iter().any(|w| w.annotation.is_some());
 
+        let total_subject_count = params.subjects.ordered_subject_list.len();
+        let no_interrogation_subject_count = params
+            .subjects
+            .ordered_subject_list
+            .iter()
+            .filter(|(_, subject)| subject.parameters.interrogation_parameters.is_none())
+            .count();
+        let subjects_with_teachers: BTreeSet<SubjectId> = params
+            .teachers
+            .teacher_map
+            .values()
+            .flat_map(|teacher| teacher.subjects.iter().copied())
+            .collect();
+
         let mut subject_blocks = Vec::new();
         let mut rows = Vec::new();
         let mut stripe_index = 0usize;
 
         for (subject_id, subject) in params.subjects.ordered_subject_list.iter() {
-            let Some(subject_slots) = params.slots.slots_vec_for_subject(subject_id) else {
-                continue;
-            };
-            if subject_slots.is_empty() {
+            if subject.parameters.interrogation_parameters.is_none() {
                 continue;
             }
 
+            let subject_slots = params
+                .slots
+                .slots_vec_for_subject(subject_id)
+                .unwrap_or_default();
+
             let subject_block_index = subject_blocks.len();
             let first_row = rows.len();
+
+            if subject_slots.is_empty() {
+                subject_blocks.push(SubjectBlockModel {
+                    subject_id,
+                    subject_name: subject.parameters.name.clone(),
+                    first_row,
+                    row_count: 1,
+                });
+                rows.push(GridRow::EmptySubjectPlaceholder(EmptySubjectRowModel {
+                    subject_id,
+                    subject_name: subject.parameters.name.clone(),
+                    subject_block_index,
+                    has_eligible_teacher: subjects_with_teachers.contains(&subject_id),
+                    row_bg: palette.header_bg,
+                }));
+                continue;
+            }
+
             let row_count = subject_slots.len();
             subject_blocks.push(SubjectBlockModel {
                 subject_id,
@@ -557,6 +788,7 @@ impl GridModel {
                     .desc;
                 let teacher_name = format!("{} {}", teacher_desc.firstname, teacher_desc.surname);
                 let slot_time = slot.start_time.capitalize();
+                let slot_details = format_slot_details(params, slot);
                 let orientation = display_config.resolved_slot_orientation(*slot_id, subject);
 
                 let mut cells = Vec::with_capacity(weeks.len());
@@ -629,7 +861,7 @@ impl GridModel {
                     });
                 }
 
-                rows.push(SlotRowModel {
+                rows.push(GridRow::Slot(SlotRowModel {
                     slot_id: *slot_id,
                     subject_id,
                     subject_name: subject.parameters.name.clone(),
@@ -638,12 +870,26 @@ impl GridModel {
                     is_subject_last: slot_idx + 1 == row_count,
                     teacher_name,
                     slot_time,
+                    slot_details,
                     orientation,
                     row_bg,
                     cells,
-                });
+                }));
             }
         }
+
+        let assigned_teachers: BTreeSet<TeacherId> = params
+            .slots
+            .all_slots()
+            .map(|(_, slot)| slot.teacher_id)
+            .collect();
+        let total_teacher_count = params.teachers.teacher_map.len();
+        let unassigned_teacher_count = params
+            .teachers
+            .teacher_map
+            .keys()
+            .filter(|id| !assigned_teachers.contains(id))
+            .count();
 
         Self {
             palette,
@@ -654,15 +900,63 @@ impl GridModel {
             has_week_dates,
             has_annotations,
             cell_violations,
+            total_teacher_count,
+            unassigned_teacher_count,
+            total_subject_count,
+            no_interrogation_subject_count,
         }
+    }
+
+    pub fn unassigned_teachers_label(&self) -> Option<String> {
+        (self.unassigned_teacher_count > 0)
+            .then(|| format!("{} sans créneau", self.unassigned_teacher_count))
+    }
+
+    pub fn teacher_corner_tooltip(&self) -> String {
+        if self.total_teacher_count == 0 {
+            return "Colleurs\nAucun colleur configuré\nCliquer pour ajouter un colleur"
+                .to_string();
+        }
+        let summary =
+            format_teachers_summary(self.total_teacher_count, self.unassigned_teacher_count);
+        format!("Colleurs\n{summary}\nCliquer pour voir tous les colleurs")
+    }
+
+    pub fn no_interrogation_subjects_label(&self) -> Option<String> {
+        (self.no_interrogation_subject_count > 0)
+            .then(|| format!("{} sans colle", self.no_interrogation_subject_count))
+    }
+
+    pub fn subject_corner_tooltip(&self) -> String {
+        if self.total_subject_count == 0 {
+            return "Matières\nAucune matière configurée\nCliquer pour ajouter une matière"
+                .to_string();
+        }
+        let summary = format_subjects_summary(
+            self.total_subject_count,
+            self.no_interrogation_subject_count,
+        );
+        format!("Matières\n{summary}\nCliquer pour voir toutes les matières")
+    }
+
+    pub fn find_period_idx(&self, period_id: PeriodId) -> Option<usize> {
+        self.periods.iter().position(|p| p.period_id == period_id)
     }
 
     pub fn find_week_col(&self, week_id: WeekId) -> Option<usize> {
         self.weeks.iter().position(|w| w.week_id == week_id)
     }
 
+    pub fn find_subject_block_idx(&self, subject_id: SubjectId) -> Option<usize> {
+        self.subject_blocks
+            .iter()
+            .position(|b| b.subject_id == subject_id)
+    }
+
     pub fn find_slot_row(&self, slot_id: SlotId) -> Option<usize> {
-        self.rows.iter().position(|r| r.slot_id == slot_id)
+        self.rows
+            .iter()
+            .position(|r| r.as_slot().is_some_and(|s| s.slot_id == slot_id))
     }
 
     pub fn find_cell_coords(&self, slot_id: SlotId, week_id: WeekId) -> Option<(usize, usize)> {
@@ -1233,7 +1527,10 @@ mod tests {
         let inner = state.get_data().get_inner_data();
         let model_enabled =
             GridModel::from_document(&inner.params, &inner.colloscope, &inner.display_config);
-        let cell_enabled = &model_enabled.rows[0].cells[0];
+        let cell_enabled = &model_enabled.rows[0]
+            .as_slot()
+            .expect("row 0 should be a slot")
+            .cells[0];
         assert_eq!(
             cell_enabled.highlight,
             Some(CellHighlight {
@@ -1264,7 +1561,10 @@ mod tests {
         let inner = state.get_data().get_inner_data();
         let model_disabled =
             GridModel::from_document(&inner.params, &inner.colloscope, &inner.display_config);
-        let cell_disabled = &model_disabled.rows[0].cells[0];
+        let cell_disabled = &model_disabled.rows[0]
+            .as_slot()
+            .expect("row 0 should be a slot")
+            .cells[0];
         assert_eq!(cell_disabled.highlight, None);
         assert_eq!(cell_disabled.effective_bg(), cell_disabled.base_bg);
         assert!(
@@ -1504,6 +1804,7 @@ mod tests {
             model
                 .rows
                 .iter()
+                .filter_map(|r| r.as_slot())
                 .find(|r| r.slot_id == slot_id)
                 .expect("slot row should exist")
                 .orientation
@@ -1527,6 +1828,621 @@ mod tests {
         assert_eq!(
             orientation_of(multi_overridden_slot),
             TextOrientation::Horizontal
+        );
+    }
+
+    #[test]
+    fn week_header_tooltip_covers_dates_status_and_annotation() {
+        use collomatique_state_colloscopes::ids::Id;
+
+        let make_week = |global_week_index: usize,
+                         has_interrogations: bool,
+                         date_tooltip: Option<&str>,
+                         annotation: Option<&str>| WeekColumnModel {
+            period_id: unsafe { PeriodId::new(1) },
+            week_id: unsafe { WeekId::new(global_week_index as u64 + 1) },
+            period_index: 0,
+            week_in_period: global_week_index,
+            global_week_index,
+            is_period_start: global_week_index == 0,
+            is_period_end: false,
+            has_interrogations,
+            number_label: format!("S{}", global_week_index + 1),
+            date_label: date_tooltip.map(|_| "01/09".to_string()),
+            date_tooltip: date_tooltip.map(str::to_string),
+            annotation: annotation.map(str::to_string),
+            column_tint: None,
+            header_bg: Rgb::new(255, 255, 255),
+        };
+
+        let normal_no_date = make_week(0, true, None, None);
+        assert_eq!(
+            normal_no_date.header_tooltip(),
+            "Semaine 1\nCliquer pour configurer la semaine"
+        );
+
+        let normal_with_date = make_week(1, true, Some("Du 08/09/2025 au 14/09/2025"), None);
+        assert_eq!(
+            normal_with_date.header_tooltip(),
+            "Semaine 2 : Du 08/09/2025 au 14/09/2025\nCliquer pour configurer la semaine"
+        );
+
+        let inactive_week = make_week(2, false, None, None);
+        assert_eq!(
+            inactive_week.header_tooltip(),
+            "Semaine 3\nSemaine sans colle\nCliquer pour configurer la semaine"
+        );
+
+        let annotated_week = make_week(3, true, None, Some("DS de maths"));
+        assert_eq!(
+            annotated_week.header_tooltip(),
+            "Semaine 4\nAnnotation : DS de maths\nCliquer pour configurer la semaine"
+        );
+
+        let inactive_annotated_with_date = make_week(
+            4,
+            false,
+            Some("Du 29/09/2025 au 05/10/2025"),
+            Some("Vacances"),
+        );
+        assert_eq!(
+            inactive_annotated_with_date.header_tooltip(),
+            "Semaine 5 : Du 29/09/2025 au 05/10/2025\nSemaine sans colle\nAnnotation : Vacances\nCliquer pour configurer la semaine"
+        );
+    }
+
+    #[test]
+    fn period_header_tooltip_and_duration_summary_format_all_cases() {
+        use collomatique_state_colloscopes::ids::Id;
+
+        assert_eq!(format_period_duration(0, 0), "0 semaine");
+        assert_eq!(format_period_duration(1, 1), "1 semaine");
+        assert_eq!(format_period_duration(1, 0), "1 semaine · 0 avec colles");
+        assert_eq!(format_period_duration(4, 4), "4 semaines");
+        assert_eq!(format_period_duration(4, 3), "4 semaines · 3 avec colles");
+        assert_eq!(format_period_duration(4, 0), "4 semaines · 0 avec colles");
+
+        let make_period = |period_index: usize,
+                           week_count: usize,
+                           active_week_count: usize,
+                           date_range: Option<&str>| PeriodHeaderModel {
+            period_id: unsafe { PeriodId::new(period_index as u64 + 1) },
+            period_index,
+            first_col: 0,
+            week_count,
+            active_week_count,
+            date_range: date_range.map(str::to_string),
+            full_title: format!("Période {}", period_index + 1),
+            medium_title: format!("Période {}", period_index + 1),
+            short_title: format!("Période {}", period_index + 1),
+            compact_title: format!("P{}", period_index + 1),
+        };
+
+        let single_no_date = make_period(0, 1, 1, None);
+        assert_eq!(
+            single_no_date.header_tooltip(),
+            "Période 1\n1 semaine\nCliquer pour gérer la période"
+        );
+
+        let multi_partial_with_date = make_period(1, 5, 3, Some("Du 08/09/2025 au 12/10/2025"));
+        assert_eq!(
+            multi_partial_with_date.header_tooltip(),
+            "Période 2 : Du 08/09/2025 au 12/10/2025\n5 semaines · 3 avec colles\nCliquer pour gérer la période"
+        );
+
+        let all_inactive_no_date = make_period(2, 2, 0, None);
+        assert_eq!(
+            all_inactive_no_date.header_tooltip(),
+            "Période 3\n2 semaines · 0 avec colles\nCliquer pour gérer la période"
+        );
+    }
+
+    #[test]
+    fn from_document_populates_period_active_weeks_date_range_and_true_index() {
+        use collomatique_state_colloscopes::weeks::WeekDesc;
+        use collomatique_state_colloscopes::{PeriodOp, WeekOp};
+        use collomatique_time::WeekStart;
+
+        let mut state = AppState::<Data, String>::new(Data::default());
+
+        let first_week = WeekStart::new(chrono::NaiveDate::from_ymd_opt(2025, 9, 1).unwrap())
+            .expect("2025-09-01 is a Monday");
+        state
+            .apply(
+                Op::Period(PeriodOp::ChangeStartDate(Some(first_week))),
+                make_desc(),
+            )
+            .unwrap();
+
+        // Period 0: empty (0 weeks) — omitted from visible periods, but shifts true period_index.
+        let p0 = match state
+            .apply(Op::Period(PeriodOp::AddFront), make_desc())
+            .unwrap()
+        {
+            Some(NewId::PeriodId(id)) => id,
+            other => panic!("expected PeriodId, got {other:?}"),
+        };
+        // Period 1: 3 weeks (2 active, 1 inactive).
+        let p1 = match state
+            .apply(Op::Period(PeriodOp::AddAfter(p0)), make_desc())
+            .unwrap()
+        {
+            Some(NewId::PeriodId(id)) => id,
+            other => panic!("expected PeriodId, got {other:?}"),
+        };
+        let p1_w1 = match state
+            .apply(
+                Op::Week(WeekOp::AddFront(
+                    p1,
+                    WeekDesc {
+                        interrogations: true,
+                        annotation: None,
+                    },
+                )),
+                make_desc(),
+            )
+            .unwrap()
+        {
+            Some(NewId::WeekId(id)) => id,
+            other => panic!("expected WeekId, got {other:?}"),
+        };
+        let p1_w2 = match state
+            .apply(
+                Op::Week(WeekOp::AddAfter(
+                    p1_w1,
+                    WeekDesc {
+                        interrogations: false,
+                        annotation: None,
+                    },
+                )),
+                make_desc(),
+            )
+            .unwrap()
+        {
+            Some(NewId::WeekId(id)) => id,
+            other => panic!("expected WeekId, got {other:?}"),
+        };
+        state
+            .apply(
+                Op::Week(WeekOp::AddAfter(
+                    p1_w2,
+                    WeekDesc {
+                        interrogations: true,
+                        annotation: None,
+                    },
+                )),
+                make_desc(),
+            )
+            .unwrap();
+
+        // Period 2: 2 weeks (both active).
+        let p2 = match state
+            .apply(Op::Period(PeriodOp::AddAfter(p1)), make_desc())
+            .unwrap()
+        {
+            Some(NewId::PeriodId(id)) => id,
+            other => panic!("expected PeriodId, got {other:?}"),
+        };
+        let p2_w1 = match state
+            .apply(
+                Op::Week(WeekOp::AddFront(
+                    p2,
+                    WeekDesc {
+                        interrogations: true,
+                        annotation: None,
+                    },
+                )),
+                make_desc(),
+            )
+            .unwrap()
+        {
+            Some(NewId::WeekId(id)) => id,
+            other => panic!("expected WeekId, got {other:?}"),
+        };
+        state
+            .apply(
+                Op::Week(WeekOp::AddAfter(
+                    p2_w1,
+                    WeekDesc {
+                        interrogations: true,
+                        annotation: None,
+                    },
+                )),
+                make_desc(),
+            )
+            .unwrap();
+
+        let inner = state.get_data().get_inner_data();
+        let model =
+            GridModel::from_document(&inner.params, &inner.colloscope, &inner.display_config);
+
+        assert_eq!(model.periods.len(), 2);
+        assert_eq!(model.find_period_idx(p0), None);
+        assert_eq!(model.find_period_idx(p1), Some(0));
+        assert_eq!(model.find_period_idx(p2), Some(1));
+
+        let m1 = &model.periods[0];
+        assert_eq!(m1.period_id, p1);
+        assert_eq!(m1.period_index, 1);
+        assert_eq!(m1.week_count, 3);
+        assert_eq!(m1.active_week_count, 2);
+        assert_eq!(m1.short_title, "Période 2");
+        assert_eq!(m1.compact_title, "P2");
+        assert_eq!(
+            m1.date_range.as_deref(),
+            Some("Du 01/09/2025 au 21/09/2025")
+        );
+
+        let m2 = &model.periods[1];
+        assert_eq!(m2.period_id, p2);
+        assert_eq!(m2.period_index, 2);
+        assert_eq!(m2.week_count, 2);
+        assert_eq!(m2.active_week_count, 2);
+        assert_eq!(m2.short_title, "Période 3");
+        assert_eq!(m2.compact_title, "P3");
+        assert_eq!(
+            m2.date_range.as_deref(),
+            Some("Du 22/09/2025 au 05/10/2025")
+        );
+
+        // Clearing first_week clears date_range while keeping period_index and active_week_count.
+        state
+            .apply(Op::Period(PeriodOp::ChangeStartDate(None)), make_desc())
+            .unwrap();
+        let inner = state.get_data().get_inner_data();
+        let model_no_dates =
+            GridModel::from_document(&inner.params, &inner.colloscope, &inner.display_config);
+        assert_eq!(model_no_dates.periods[0].date_range, None);
+        assert_eq!(model_no_dates.periods[0].period_index, 1);
+        assert_eq!(model_no_dates.periods[0].active_week_count, 2);
+        assert_eq!(model_no_dates.periods[1].date_range, None);
+        assert_eq!(model_no_dates.periods[1].period_index, 2);
+    }
+
+    #[test]
+    fn unassigned_teacher_count_and_corner_tooltip() {
+        use collomatique_state_colloscopes::slots::Slot;
+        use collomatique_state_colloscopes::subjects::{
+            SubjectInterrogationParameters, SubjectPeriodicity,
+        };
+        use collomatique_state_colloscopes::teachers::Teacher;
+        use collomatique_state_colloscopes::{NonEmptyRangeInclusive, SlotOp, TeacherOp};
+        use collomatique_time::{NonZeroMinutes, SlotStart, Weekday, WholeMinuteTime};
+
+        assert_eq!(format_teachers_summary(0, 0), "Aucun colleur");
+        assert_eq!(format_teachers_summary(1, 0), "1 colleur");
+        assert_eq!(format_teachers_summary(1, 1), "1 colleur · 1 sans créneau");
+        assert_eq!(format_teachers_summary(3, 0), "3 colleurs");
+        assert_eq!(format_teachers_summary(3, 2), "3 colleurs · 2 sans créneau");
+
+        let mut state = AppState::<Data, String>::new(Data::default());
+
+        // Empty document: 0 teachers, no subtitle, clickable corner tooltip
+        let inner = state.get_data().get_inner_data();
+        let empty_model =
+            GridModel::from_document(&inner.params, &inner.colloscope, &inner.display_config);
+        assert_eq!(empty_model.total_teacher_count, 0);
+        assert_eq!(empty_model.unassigned_teacher_count, 0);
+        assert_eq!(empty_model.unassigned_teachers_label(), None);
+        assert_eq!(
+            empty_model.teacher_corner_tooltip(),
+            "Colleurs\nAucun colleur configuré\nCliquer pour ajouter un colleur"
+        );
+
+        let subject = Subject {
+            parameters: SubjectParameters {
+                name: "Maths".into(),
+                interrogation_parameters: Some(SubjectInterrogationParameters {
+                    students_per_group: NonEmptyRangeInclusive::new(
+                        NonZeroU32::new(2).unwrap()..=NonZeroU32::new(3).unwrap(),
+                    )
+                    .unwrap(),
+                    groups_per_interrogation: NonEmptyRangeInclusive::new(
+                        NonZeroU32::new(1).unwrap()..=NonZeroU32::new(1).unwrap(),
+                    )
+                    .unwrap(),
+                    duration: NonZeroMinutes::new(60).unwrap(),
+                    take_duration_into_account: true,
+                    periodicity: SubjectPeriodicity::OnceForEveryBlockOfWeeks {
+                        weeks_per_block: NonZeroU32::new(1).unwrap(),
+                        minimum_week_separation: NonZeroU32::new(1).unwrap(),
+                    },
+                }),
+            },
+            ..Default::default()
+        };
+        let subject_id = match state
+            .apply(Op::Subject(SubjectOp::AddAfter(None, subject)), make_desc())
+            .unwrap()
+        {
+            Some(NewId::SubjectId(id)) => id,
+            other => panic!("expected SubjectId, got {other:?}"),
+        };
+
+        let add_teacher = |state: &mut AppState<Data, String>, firstname: &str, surname: &str| {
+            let teacher = Teacher {
+                desc: PersonWithContact {
+                    firstname: firstname.into(),
+                    surname: surname.into(),
+                    ..Default::default()
+                },
+                subjects: BTreeSet::from([subject_id]),
+            };
+            match state
+                .apply(Op::Teacher(TeacherOp::Add(teacher)), make_desc())
+                .unwrap()
+            {
+                Some(NewId::TeacherId(id)) => id,
+                other => panic!("expected TeacherId, got {other:?}"),
+            }
+        };
+
+        let t1 = add_teacher(&mut state, "Alice", "Martin");
+        state
+            .apply(
+                Op::Slot(SlotOp::AddAfter(
+                    None,
+                    Slot {
+                        subject_id,
+                        teacher_id: t1,
+                        start_time: SlotStart {
+                            weekday: Weekday(chrono::Weekday::Mon),
+                            start_time: WholeMinuteTime::new(
+                                chrono::NaiveTime::from_hms_opt(14, 0, 0).unwrap(),
+                            )
+                            .unwrap(),
+                        },
+                        extra_info: String::new(),
+                        week_pattern: None,
+                        cost: 0,
+                    },
+                )),
+                make_desc(),
+            )
+            .unwrap();
+
+        // 1 teacher, all assigned
+        let inner = state.get_data().get_inner_data();
+        let one_assigned =
+            GridModel::from_document(&inner.params, &inner.colloscope, &inner.display_config);
+        assert_eq!(one_assigned.total_teacher_count, 1);
+        assert_eq!(one_assigned.unassigned_teacher_count, 0);
+        assert_eq!(one_assigned.unassigned_teachers_label(), None);
+        assert_eq!(
+            one_assigned.teacher_corner_tooltip(),
+            "Colleurs\n1 colleur\nCliquer pour voir tous les colleurs"
+        );
+
+        // Add 2 teachers without slots
+        add_teacher(&mut state, "Bob", "Dupont");
+        add_teacher(&mut state, "Claire", "Bernard");
+
+        let inner = state.get_data().get_inner_data();
+        let with_unassigned =
+            GridModel::from_document(&inner.params, &inner.colloscope, &inner.display_config);
+        assert_eq!(with_unassigned.total_teacher_count, 3);
+        assert_eq!(with_unassigned.unassigned_teacher_count, 2);
+        assert_eq!(
+            with_unassigned.unassigned_teachers_label().as_deref(),
+            Some("2 sans créneau")
+        );
+        assert_eq!(
+            with_unassigned.teacher_corner_tooltip(),
+            "Colleurs\n3 colleurs · 2 sans créneau\nCliquer pour voir tous les colleurs"
+        );
+    }
+
+    #[test]
+    fn slot_row_header_tooltip_combines_slot_and_teacher_info() {
+        use collomatique_state_colloscopes::ids::Id;
+
+        let mut row = SlotRowModel {
+            slot_id: unsafe { SlotId::new(1) },
+            subject_id: unsafe { SubjectId::new(1) },
+            subject_name: "Maths".to_string(),
+            subject_block_index: 0,
+            is_subject_first: true,
+            is_subject_last: true,
+            teacher_name: "Alice Martin".to_string(),
+            slot_time: "Lundi 14h00".to_string(),
+            slot_details: None,
+            orientation: TextOrientation::Horizontal,
+            row_bg: Rgb::new(255, 255, 255),
+            cells: Vec::new(),
+        };
+
+        assert_eq!(
+            row.row_header_tooltip(),
+            "Maths : Alice Martin · Lundi 14h00\nCliquer pour configurer le créneau ou le colleur"
+        );
+
+        row.slot_details = Some("Semaines paires · Salle 102".to_string());
+        assert_eq!(
+            row.row_header_tooltip(),
+            "Maths : Alice Martin · Lundi 14h00\nSemaines paires · Salle 102\nCliquer pour configurer le créneau ou le colleur"
+        );
+    }
+
+    #[test]
+    fn from_document_includes_placeholder_for_interrogation_subject_without_slots() {
+        use collomatique_state_colloscopes::slots::Slot;
+        use collomatique_state_colloscopes::subjects::{
+            SubjectInterrogationParameters, SubjectPeriodicity,
+        };
+        use collomatique_state_colloscopes::teachers::Teacher;
+        use collomatique_state_colloscopes::{NonEmptyRangeInclusive, SlotOp, TeacherOp};
+        use collomatique_time::{NonZeroMinutes, SlotStart, Weekday, WholeMinuteTime};
+
+        assert_eq!(format_subjects_summary(0, 0), "Aucune matière");
+        assert_eq!(format_subjects_summary(1, 0), "1 matière");
+        assert_eq!(format_subjects_summary(1, 1), "1 matière · 1 sans colle");
+        assert_eq!(format_subjects_summary(4, 0), "4 matières");
+        assert_eq!(format_subjects_summary(4, 2), "4 matières · 2 sans colle");
+
+        let mut state = AppState::<Data, String>::new(Data::default());
+
+        // Empty document: 0 subjects, no subtitle, clickable corner tooltip
+        let inner = state.get_data().get_inner_data();
+        let empty =
+            GridModel::from_document(&inner.params, &inner.colloscope, &inner.display_config);
+        assert_eq!(empty.total_subject_count, 0);
+        assert_eq!(empty.no_interrogation_subject_count, 0);
+        assert_eq!(empty.no_interrogation_subjects_label(), None);
+        assert_eq!(
+            empty.subject_corner_tooltip(),
+            "Matières\nAucune matière configurée\nCliquer pour ajouter une matière"
+        );
+
+        let make_interrog_params = || SubjectInterrogationParameters {
+            students_per_group: NonEmptyRangeInclusive::new(
+                NonZeroU32::new(2).unwrap()..=NonZeroU32::new(3).unwrap(),
+            )
+            .unwrap(),
+            groups_per_interrogation: NonEmptyRangeInclusive::new(
+                NonZeroU32::new(1).unwrap()..=NonZeroU32::new(1).unwrap(),
+            )
+            .unwrap(),
+            duration: NonZeroMinutes::new(60).unwrap(),
+            take_duration_into_account: true,
+            periodicity: SubjectPeriodicity::OnceForEveryBlockOfWeeks {
+                weeks_per_block: NonZeroU32::new(1).unwrap(),
+                minimum_week_separation: NonZeroU32::new(1).unwrap(),
+            },
+        };
+
+        let add_subject = |state: &mut AppState<Data, String>,
+                           after: Option<SubjectId>,
+                           name: &str,
+                           with_interrog: bool| {
+            let subject = Subject {
+                parameters: SubjectParameters {
+                    name: name.into(),
+                    interrogation_parameters: with_interrog.then(make_interrog_params),
+                },
+                ..Default::default()
+            };
+            match state
+                .apply(
+                    Op::Subject(SubjectOp::AddAfter(after, subject)),
+                    make_desc(),
+                )
+                .unwrap()
+            {
+                Some(NewId::SubjectId(id)) => id,
+                other => panic!("expected SubjectId, got {other:?}"),
+            }
+        };
+
+        // 1. Maths: interrogations + slot
+        let maths_id = add_subject(&mut state, None, "Maths", true);
+        // 2. EPS: no interrogations (omitted from grid, counted in summary)
+        let eps_id = add_subject(&mut state, Some(maths_id), "EPS", false);
+        // 3. Physique: interrogations, no slots, has eligible teacher
+        let physique_id = add_subject(&mut state, Some(eps_id), "Physique", true);
+        // 4. Anglais: interrogations, no slots, no eligible teacher
+        let anglais_id = add_subject(&mut state, Some(physique_id), "Anglais", true);
+
+        let teacher = Teacher {
+            desc: PersonWithContact {
+                firstname: "Alice".into(),
+                surname: "Martin".into(),
+                ..Default::default()
+            },
+            subjects: BTreeSet::from([maths_id, physique_id]),
+        };
+        let teacher_id = match state
+            .apply(Op::Teacher(TeacherOp::Add(teacher)), make_desc())
+            .unwrap()
+        {
+            Some(NewId::TeacherId(id)) => id,
+            other => panic!("expected TeacherId, got {other:?}"),
+        };
+
+        let slot_id = match state
+            .apply(
+                Op::Slot(SlotOp::AddAfter(
+                    None,
+                    Slot {
+                        subject_id: maths_id,
+                        teacher_id,
+                        start_time: SlotStart {
+                            weekday: Weekday(chrono::Weekday::Mon),
+                            start_time: WholeMinuteTime::new(
+                                chrono::NaiveTime::from_hms_opt(14, 0, 0).unwrap(),
+                            )
+                            .unwrap(),
+                        },
+                        extra_info: String::new(),
+                        week_pattern: None,
+                        cost: 0,
+                    },
+                )),
+                make_desc(),
+            )
+            .unwrap()
+        {
+            Some(NewId::SlotId(id)) => id,
+            other => panic!("expected SlotId, got {other:?}"),
+        };
+
+        let inner = state.get_data().get_inner_data();
+        let model =
+            GridModel::from_document(&inner.params, &inner.colloscope, &inner.display_config);
+
+        assert_eq!(model.total_subject_count, 4);
+        assert_eq!(model.no_interrogation_subject_count, 1);
+        assert_eq!(
+            model.no_interrogation_subjects_label().as_deref(),
+            Some("1 sans colle")
+        );
+        assert_eq!(
+            model.subject_corner_tooltip(),
+            "Matières\n4 matières · 1 sans colle\nCliquer pour voir toutes les matières"
+        );
+
+        assert_eq!(model.subject_blocks.len(), 3);
+        assert_eq!(model.find_subject_block_idx(maths_id), Some(0));
+        assert_eq!(model.find_subject_block_idx(eps_id), None);
+        assert_eq!(model.find_subject_block_idx(physique_id), Some(1));
+        assert_eq!(model.find_subject_block_idx(anglais_id), Some(2));
+        assert_eq!(
+            model.subject_blocks[0].header_tooltip(),
+            "Maths\nCliquer pour gérer la matière"
+        );
+
+        assert_eq!(model.rows.len(), 3);
+        assert_eq!(model.find_slot_row(slot_id), Some(0));
+        assert!(!model.rows[0].is_placeholder());
+
+        let phys_row = model.rows[1]
+            .as_placeholder()
+            .expect("Physique should be a placeholder row");
+        assert_eq!(phys_row.subject_id, physique_id);
+        assert_eq!(phys_row.subject_block_index, 1);
+        assert!(phys_row.has_eligible_teacher);
+        assert_eq!(phys_row.row_bg, model.palette.header_bg);
+        assert_eq!(phys_row.body_hint(), "Cliquer pour ajouter un créneau");
+        assert_eq!(
+            phys_row.tooltip(),
+            "Aucun créneau pour Physique\nCliquer pour ajouter un créneau"
+        );
+        assert!(model.rows[1].is_subject_first());
+        assert!(model.rows[1].is_subject_last());
+        assert_eq!(model.rows[1].orientation(), TextOrientation::Horizontal);
+
+        let ang_row = model.rows[2]
+            .as_placeholder()
+            .expect("Anglais should be a placeholder row");
+        assert_eq!(ang_row.subject_id, anglais_id);
+        assert_eq!(ang_row.subject_block_index, 2);
+        assert!(!ang_row.has_eligible_teacher);
+        assert_eq!(
+            ang_row.body_hint(),
+            "Associez d'abord un colleur à cette matière"
+        );
+        assert_eq!(
+            ang_row.tooltip(),
+            "Aucun créneau pour Anglais\nAssociez d'abord un colleur à cette matière"
         );
     }
 }

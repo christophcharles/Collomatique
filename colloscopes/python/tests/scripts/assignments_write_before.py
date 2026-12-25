@@ -124,7 +124,7 @@ assert everyone_else.warnings == []
 assert assignments[second_period, partial] == everybody - {excluded}
 
 # The second period takes the first one's rows, subject by subject …
-duplicated = assignments.duplicate_previous_period(second_period)
+duplicated = assignments.duplicate_period(first_period, [second_period])
 assert duplicated.warnings == []
 for subject in subjects:
     assert (
@@ -151,16 +151,16 @@ table_before = {
     for period, subject, members in doc.assignments
 }
 
-# The second of the model's own refusals: the first period has nothing before
-# it, and asking anyway is told so rather than quietly doing nothing.
+# The second of the model's own refusals: a period cannot duplicate its
+# assignments onto itself.
 try:
-    assignments.duplicate_previous_period(first_period)
+    assignments.duplicate_period(first_period, [first_period])
 except collomatique.AssignmentsError as error:
-    assert error.op == "DuplicatePreviousPeriod"
-    assert error.case == "FirstPeriodHasNoPreviousPeriod"
+    assert error.op == "DuplicatePeriod"
+    assert error.case == "SourceInTargets"
     assert error.details == (first_period.id,)
 else:
-    raise AssertionError("the first period has no previous period to copy")
+    raise AssertionError("naming source in targets must refuse")
 
 # Something that was never a reference to this document is a `TypeError`: it is
 # not a stale anything. And `assigned` is a flag rather than a truthy value —
@@ -171,7 +171,8 @@ for call in (
     lambda: assignments.set(first_period, partial, 3, True),
     lambda: assignments.set_all(3, partial, True),
     lambda: assignments.set_all(first_period, 3, True),
-    lambda: assignments.duplicate_previous_period(3),
+    lambda: assignments.duplicate_period(3, [second_period]),
+    lambda: assignments.duplicate_period(first_period, "la deuxième"),
     # A handle of the wrong kind is no better: a student is not a subject.
     lambda: assignments.set(first_period, outsider, partial, True),
     lambda: assignments.set(first_period, partial, outsider, 1),
@@ -197,7 +198,8 @@ for call in (
     lambda: assignments.set(first_period, partial, foreign_student, True),
     lambda: assignments.set_all(foreign_period, partial, True),
     lambda: assignments.set_all(first_period, foreign_subject, True),
-    lambda: assignments.duplicate_previous_period(foreign_period),
+    lambda: assignments.duplicate_period(foreign_period, [second_period]),
+    lambda: assignments.duplicate_period(first_period, [foreign_period]),
 ):
     try:
         call()

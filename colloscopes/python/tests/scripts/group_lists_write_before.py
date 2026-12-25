@@ -135,13 +135,13 @@ group_lists.set_association(served_period, served_subject, served.id)
 assert group_lists.association_for(served_period, served_subject) == served
 
 # The copy: every subject that runs on both periods and holds interrogations is
-# given the list the *previous* period gives it. The row emptied just above is
-# what it has to put back.
+# given the list the source period gives it. The row emptied just above is what
+# it has to put back.
 second = periods[1]
 group_lists.set_association(second, served_subject, None)
 assert group_lists.association_for(second, served_subject) is None
 
-copied = group_lists.duplicate_previous_period(second)
+copied = group_lists.duplicate_period_associations(periods[0], [second])
 assert copied.warnings == []
 assert all(
     group_lists.association_for(second, subject)
@@ -174,9 +174,9 @@ for call, op, case, details in (
         (no_colles.id,),
     ),
     (
-        lambda: group_lists.duplicate_previous_period(periods[0]),
-        "DuplicatePreviousPeriod",
-        "FirstPeriodHasNoPreviousPeriod",
+        lambda: group_lists.duplicate_period_associations(periods[0], [periods[0]]),
+        "DuplicatePeriodAssociations",
+        "SourceInTargets",
         (periods[0].id,),
     ),
 ):
@@ -240,7 +240,8 @@ for call in (
     lambda: group_lists.remove(3),
     lambda: group_lists.set_association(3, served_subject, None),
     lambda: group_lists.set_association(served_period, "Divination", None),
-    lambda: group_lists.duplicate_previous_period("la deuxième"),
+    lambda: group_lists.duplicate_period_associations("la deuxième", [second]),
+    lambda: group_lists.duplicate_period_associations(periods[0], "la deuxième"),
 ):
     try:
         call()
@@ -257,7 +258,8 @@ foreign_period = list(other.periods)[0]
 
 for call in (
     lambda: group_lists.remove(foreign_list),
-    lambda: group_lists.duplicate_previous_period(foreign_period),
+    lambda: group_lists.duplicate_period_associations(foreign_period, [second]),
+    lambda: group_lists.duplicate_period_associations(periods[0], [foreign_period]),
     lambda: group_lists.set_association(served_period, served_subject, foreign_list),
 ):
     try:

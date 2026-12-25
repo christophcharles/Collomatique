@@ -2992,10 +2992,12 @@ fn teachers_are_added_rewritten_and_removed() {
 /// The `update` cascades too, and without anybody being removed: a student who
 /// now sits a period out cannot be assigned in it.
 ///
-/// Unlike the teachers next door, this family keeps no refusal for the model:
-/// the two things `StudentsUpdateOp` can object to — a student id and an
-/// excluded period id — are both caught above the write, so the script asserts
-/// them as a stale handle and not as a `StudentsError`.
+/// Unlike the teachers next door, the three single-student writes keep no
+/// refusal for the model: the two things they can object to — a student id and
+/// an excluded period id — are both caught above the write, so the script
+/// asserts them as a stale handle and not as a `StudentsError`. (The family's
+/// one model refusal, `SourceInTargets` on `duplicate_period_presence`, is
+/// exercised in [students_period_presence_is_duplicated].)
 ///
 /// The example is picked over a fixture of its own because it already holds
 /// every shape this needs: one student with a limits override, students in
@@ -3159,19 +3161,94 @@ fn students_are_added_rewritten_and_removed() {
     std::fs::remove_dir_all(&dir).expect("the temporary directory should be removable");
 }
 
+/// Student presence/exclusion can be duplicated from one period to many in one op
+///
+/// Exercises `doc.students.duplicate_period_presence(source, targets)`: copying
+/// both exclusions (present → excluded, with `RemoveStudentFromAssignmentRow`
+/// cascade warnings) and inclusions (excluded → present) across multiple target
+/// periods while leaving omitted periods untouched, backwards/non-adjacent
+/// copies, empty targets no-op, single-step undo/redo with the op's own label,
+/// atomic `SourceInTargets` refusal (`StudentsError`), and stale, foreign, or
+/// mistyped arguments.
+#[test]
+fn students_period_presence_is_duplicated() {
+    use collomatique_ops::StudentsUpdateOp;
+
+    let dir = workspace("students-duplicate-period-presence");
+    let source = example_copy(&dir, "source.collomatique");
+    let target = dir.join("duplicated.collomatique");
+
+    let before = reload(&source);
+    let sample_period = before
+        .get_inner_data()
+        .params
+        .periods
+        .period_ids()
+        .next()
+        .expect("the example has at least one period");
+    let duplicate_presence_label =
+        StudentsUpdateOp::DuplicatePeriodPresence(sample_period, BTreeSet::new()).get_desc();
+
+    run(
+        include_str!("scripts/students_duplicate_period_presence.py"),
+        |globals| {
+            globals.set_item("source", &source)?;
+            globals.set_item("target", &target)?;
+            globals.set_item("duplicate_presence_label", &duplicate_presence_label)?;
+            Ok(())
+        },
+    );
+
+    // Verify what the script persisted right after duplicating p0 onto [p1, p2]:
+    // `Hermione Granger-Presence` became present on p1 & p2 (only p3 excluded),
+    // `Neville Longbottom-Presence` stayed excluded on p0, p1, p2, and every
+    // student's presence on p1 & p2 matches p0.
+    let written = reload(&target);
+    let after_inner = written.get_inner_data();
+    let period_ids: Vec<_> = after_inner.params.periods.period_ids().collect();
+    assert!(period_ids.len() >= 4);
+    let (p0, p1, p2, p3) = (period_ids[0], period_ids[1], period_ids[2], period_ids[3]);
+
+    for (_, student) in after_inner.params.students.student_map.iter() {
+        let in_p0 = student.excluded_periods.contains(&p0);
+        assert_eq!(student.excluded_periods.contains(&p1), in_p0);
+        assert_eq!(student.excluded_periods.contains(&p2), in_p0);
+    }
+
+    let (_, included) = after_inner
+        .params
+        .students
+        .student_map
+        .iter()
+        .find(|(_, s)| s.desc.surname == "Granger-Presence")
+        .expect("the persisted document holds the added included student");
+    assert_eq!(included.excluded_periods, BTreeSet::from([p3]));
+
+    let (_, untouched) = after_inner
+        .params
+        .students
+        .student_map
+        .iter()
+        .find(|(_, s)| s.desc.surname == "Longbottom-Presence")
+        .expect("the persisted document holds the added untouched student");
+    assert_eq!(untouched.excluded_periods, BTreeSet::from([p0, p1, p2]));
+
+    std::fs::remove_dir_all(&dir).expect("the temporary directory should be removable");
+}
+
 /// The assignments are written one student, one row and one period at a time
 ///
 /// The ninth family of the ops mirror, and the only one with no value class at
 /// all: a row is the three ids it is made of, so `set`, `set_all` and
-/// `duplicate_previous_period` are argument-convention wiring and nothing else.
+/// `duplicate_period` are argument-convention wiring and nothing else.
 /// Nothing in the document points *at* a row either, so every one of those
 /// writes answers an empty warning list — which is what this test says of each
 /// of them, family by family being the point at which such a claim is worth
 /// making.
 ///
 /// The three refusals the model keeps are all here. Two are reachable from the
-/// write surface as it stands — a student the period excludes, and the first
-/// period having nothing before it — and the third is not: a subject stops
+/// write surface as it stands — a student the period excludes, and a period
+/// duplicating onto itself — and the third is not: a subject stops
 /// running on a period through the subjects family, which is a later piece. So
 /// this runs in two stages, with rust switching that period off in between, the
 /// way [a_refused_write_names_its_family_its_op_and_its_case] does.
@@ -3234,8 +3311,8 @@ fn the_assignments_are_written_one_student_a_row_and_a_period_at_a_time() {
         })
         .expect("the example has a subject not every student takes");
 
-    // `duplicate_previous_period` rewrites the rows the period already has, so
-    // the script's whole-table assertion needs one everywhere on both periods.
+    // `duplicate_period` rewrites the rows for every subject active on both
+    // periods, so the script's whole-table assertion checks them across both.
     for subject in &subject_ids {
         assert!(
             !row(first_period, *subject).is_empty(),
@@ -3277,7 +3354,10 @@ fn the_assignments_are_written_one_student_a_row_and_a_period_at_a_time() {
     ));
     let assign_all_label = label(AssignmentsUpdateOp::AssignAll(first_period, partial, true));
     let unassign_all_label = label(AssignmentsUpdateOp::AssignAll(first_period, partial, false));
-    let duplicate_label = label(AssignmentsUpdateOp::DuplicatePreviousPeriod(second_period));
+    let duplicate_label = label(AssignmentsUpdateOp::DuplicatePeriod(
+        first_period,
+        BTreeSet::from([second_period]),
+    ));
     // The one write of another family the script makes: the exclusion it needs
     // before it can be refused over an absent student.
     let student_update_label =
@@ -3363,6 +3443,271 @@ fn the_assignments_are_written_one_student_a_row_and_a_period_at_a_time() {
             .excluded_periods,
         BTreeSet::from([second_period]),
     );
+
+    std::fs::remove_dir_all(&dir).expect("the temporary directory should be removable");
+}
+
+/// One student can be assigned or unassigned to a subject across all active periods in one op
+///
+/// Exercises `doc.assignments.set_for_all_periods(subject, student, assigned)`:
+/// assigning and unassigning across periods where both student and subject are
+/// active while skipping periods excluded by either, no-ops when already in the
+/// target state or sharing no active periods, single-step undo/redo with the
+/// op's own label and empty warnings, handles and raw ids interchangeably, and
+/// rejecting stale, foreign, or mistyped arguments.
+#[test]
+fn assignments_are_set_for_one_student_across_all_periods() {
+    use collomatique_ops::AssignmentsUpdateOp;
+
+    let dir = workspace("assignments-set-for-all-periods");
+    let source = example_copy(&dir, "source.collomatique");
+    let target = dir.join("assigned.collomatique");
+
+    let before = reload(&source);
+    let before_inner = before.get_inner_data();
+    let subject_id = before_inner
+        .params
+        .subjects
+        .ordered_subject_list
+        .keys()
+        .next()
+        .expect("the example has at least one subject");
+    let student_id = before_inner
+        .params
+        .students
+        .student_map
+        .keys()
+        .next()
+        .expect("the example has at least one student");
+
+    let assign_label =
+        AssignmentsUpdateOp::AssignAllPeriods(student_id, subject_id, true).get_desc();
+    let unassign_label =
+        AssignmentsUpdateOp::AssignAllPeriods(student_id, subject_id, false).get_desc();
+
+    run(
+        include_str!("scripts/assignments_set_for_all_periods.py"),
+        |globals| {
+            globals.set_item("source", &source)?;
+            globals.set_item("target", &target)?;
+            globals.set_item("assign_label", &assign_label)?;
+            globals.set_item("unassign_label", &unassign_label)?;
+            Ok(())
+        },
+    );
+
+    // Verify what the script persisted right after `set_for_all_periods(..., True)`.
+    let written = reload(&target);
+    let after_params = &written.get_inner_data().params;
+    let period_ids: Vec<_> = after_params.periods.period_ids().collect();
+    assert_eq!(period_ids.len(), 4);
+    let (p0, p1, p2, p3) = (period_ids[0], period_ids[1], period_ids[2], period_ids[3]);
+
+    assert!(
+        after_params
+            .assignments
+            .students(p0, subject_id)
+            .is_some_and(|s| s.contains(&student_id)),
+        "student must be assigned on active period p0"
+    );
+    assert!(
+        after_params
+            .assignments
+            .students(p1, subject_id)
+            .is_some_and(|s| s.contains(&student_id)),
+        "student must be assigned on active period p1"
+    );
+    assert!(
+        after_params.assignments.students(p2, subject_id).is_none(),
+        "excluded subject period p2 must remain empty"
+    );
+    assert!(
+        !after_params
+            .assignments
+            .students(p3, subject_id)
+            .is_some_and(|s| s.contains(&student_id)),
+        "excluded student period p3 must not contain the student"
+    );
+
+    std::fs::remove_dir_all(&dir).expect("the temporary directory should be removable");
+}
+
+/// All non-excluded students can be assigned or cleared for a subject across all active periods
+///
+/// Exercises `doc.assignments.set_all_for_all_periods(subject, assigned)`:
+/// filling and emptying every active period of a subject while skipping periods
+/// where the subject does not run and students excluded per period, no-ops when
+/// already in the target state or when a subject has no active periods,
+/// single-step undo/redo with the op's own label and empty warnings, handles
+/// and raw ids interchangeably, and rejecting stale, foreign, or mistyped
+/// arguments.
+#[test]
+fn assignments_are_set_for_all_students_across_all_periods() {
+    use collomatique_ops::AssignmentsUpdateOp;
+
+    let dir = workspace("assignments-set-all-for-all-periods");
+    let source = example_copy(&dir, "source.collomatique");
+    let target = dir.join("assigned_all.collomatique");
+
+    let before = reload(&source);
+    let before_inner = before.get_inner_data();
+    let subject_id = before_inner
+        .params
+        .subjects
+        .ordered_subject_list
+        .keys()
+        .next()
+        .expect("the example has at least one subject");
+    let students: Vec<_> = before_inner.params.students.student_map.keys().collect();
+    assert!(students.len() >= 4);
+    let everybody: BTreeSet<_> = students.iter().copied().collect();
+    let (excl_p0, excl_p1) = (students[0], students[1]);
+
+    let assign_all_label = AssignmentsUpdateOp::AssignAllForAllPeriods(subject_id, true).get_desc();
+    let unassign_all_label =
+        AssignmentsUpdateOp::AssignAllForAllPeriods(subject_id, false).get_desc();
+
+    run(
+        include_str!("scripts/assignments_set_all_for_all_periods.py"),
+        |globals| {
+            globals.set_item("source", &source)?;
+            globals.set_item("target", &target)?;
+            globals.set_item("assign_all_label", &assign_all_label)?;
+            globals.set_item("unassign_all_label", &unassign_all_label)?;
+            Ok(())
+        },
+    );
+
+    // Verify what the script persisted right after `set_all_for_all_periods(..., True)`.
+    let written = reload(&target);
+    let after_params = &written.get_inner_data().params;
+    let period_ids: Vec<_> = after_params.periods.period_ids().collect();
+    assert!(period_ids.len() >= 3);
+    let (p0, p1, p2) = (period_ids[0], period_ids[1], period_ids[2]);
+
+    let mut expected_p0 = everybody.clone();
+    expected_p0.remove(&excl_p0);
+    let mut expected_p1 = everybody;
+    expected_p1.remove(&excl_p1);
+
+    assert_eq!(
+        after_params.assignments.students(p0, subject_id),
+        Some(&expected_p0),
+        "p0 must hold every student except excl_p0"
+    );
+    assert_eq!(
+        after_params.assignments.students(p1, subject_id),
+        Some(&expected_p1),
+        "p1 must hold every student except excl_p1"
+    );
+    assert!(
+        after_params.assignments.students(p2, subject_id).is_none(),
+        "excluded subject period p2 must remain empty"
+    );
+
+    std::fs::remove_dir_all(&dir).expect("the temporary directory should be removable");
+}
+
+/// Assignments can be duplicated from one period to one or more target periods in one op
+///
+/// Exercises `doc.assignments.duplicate_period(source, targets)`:
+/// copying to a single target (handles and raw ids) and to multiple targets in
+/// one undo slot while leaving omitted periods untouched, reverse direction,
+/// deduplicated targets and generator iterables, empty targets no-op,
+/// preserving excluded students' current status and leaving excluded subjects
+/// untouched, atomic `SourceInTargets` refusal (`AssignmentsError`), and
+/// stale, foreign, or mistyped arguments.
+#[test]
+fn assignments_period_is_duplicated() {
+    use collomatique_ops::AssignmentsUpdateOp;
+
+    let dir = workspace("assignments-duplicate-period");
+    let source = example_copy(&dir, "source.collomatique");
+    let target = dir.join("duplicated.collomatique");
+
+    let before = reload(&source);
+    let before_inner = before.get_inner_data();
+    let sample_period = before_inner
+        .params
+        .periods
+        .period_ids()
+        .next()
+        .expect("the example has at least one period");
+    let subjects: Vec<_> = before_inner
+        .params
+        .subjects
+        .ordered_subject_list
+        .keys()
+        .collect();
+    assert!(subjects.len() >= 3);
+    let (subj_a, subj_b, subj_c) = (subjects[0], subjects[1], subjects[2]);
+
+    let students: Vec<_> = before_inner.params.students.student_map.keys().collect();
+    assert!(students.len() >= 4);
+    let (s0, s1, s2, s3) = (students[0], students[1], students[2], students[3]);
+
+    let duplicate_label =
+        AssignmentsUpdateOp::DuplicatePeriod(sample_period, BTreeSet::new()).get_desc();
+
+    run(
+        include_str!("scripts/assignments_duplicate_period.py"),
+        |globals| {
+            globals.set_item("source", &source)?;
+            globals.set_item("target", &target)?;
+            globals.set_item("duplicate_label", &duplicate_label)?;
+            Ok(())
+        },
+    );
+
+    // Verify what the script persisted right after copying p0 onto [p1, p2].
+    let written = reload(&target);
+    let after_params = &written.get_inner_data().params;
+    let period_ids: Vec<_> = after_params.periods.period_ids().collect();
+    assert!(period_ids.len() >= 4);
+    let (p0, p1, p2, p3) = (period_ids[0], period_ids[1], period_ids[2], period_ids[3]);
+
+    assert_eq!(
+        after_params.assignments.students(p0, subj_a),
+        Some(&BTreeSet::from([s0, s3]))
+    );
+    assert_eq!(after_params.assignments.students(p0, subj_b), None);
+    assert_eq!(
+        after_params.assignments.students(p0, subj_c),
+        Some(&BTreeSet::from([s0, s1]))
+    );
+
+    assert_eq!(
+        after_params.assignments.students(p1, subj_a),
+        Some(&BTreeSet::from([s0, s2]))
+    );
+    assert_eq!(
+        after_params.assignments.students(p1, subj_b),
+        Some(&BTreeSet::from([s2]))
+    );
+    assert_eq!(
+        after_params.assignments.students(p1, subj_c),
+        Some(&BTreeSet::from([s0, s1]))
+    );
+
+    assert_eq!(
+        after_params.assignments.students(p2, subj_a),
+        Some(&BTreeSet::from([s0, s3]))
+    );
+    assert_eq!(after_params.assignments.students(p2, subj_b), None);
+    assert_eq!(
+        after_params.assignments.students(p2, subj_c),
+        Some(&BTreeSet::from([s0, s1, s2]))
+    );
+
+    assert_eq!(
+        after_params.assignments.students(p3, subj_a),
+        Some(&BTreeSet::from([s1, s2]))
+    );
+    assert_eq!(
+        after_params.assignments.students(p3, subj_b),
+        Some(&BTreeSet::from([s1]))
+    );
+    assert_eq!(after_params.assignments.students(p3, subj_c), None);
 
     std::fs::remove_dir_all(&dir).expect("the temporary directory should be removable");
 }
@@ -3700,7 +4045,7 @@ fn slots_are_added_rewritten_moved_and_removed() {
         .find(|(_index, week)| params.is_interrogation_possible(cell_slot, *week))
         .expect("the slot is active on at least one week");
 
-    // The french labels the five operations carry, so that the script's undo
+    // The french labels the six operations carry, so that the script's undo
     // assertions pin the operations' own names and not merely some strings. Only
     // the variant is read, so the payloads below are the nearest ones to hand.
     let label = |op: SlotsUpdateOp| op.get_desc();
@@ -3714,6 +4059,7 @@ fn slots_are_added_rewritten_moved_and_removed() {
     let remove_label = label(SlotsUpdateOp::DeleteSlot(cell_slot));
     let move_up_label = label(SlotsUpdateOp::MoveSlotUp(cell_slot));
     let move_down_label = label(SlotsUpdateOp::MoveSlotDown(cell_slot));
+    let move_to_label = label(SlotsUpdateOp::ChangeSlotPosition(cell_slot, 0));
 
     run_stages(
         &[
@@ -3729,6 +4075,7 @@ fn slots_are_added_rewritten_moved_and_removed() {
             globals.set_item("remove_label", &remove_label)?;
             globals.set_item("move_up_label", &move_up_label)?;
             globals.set_item("move_down_label", &move_down_label)?;
+            globals.set_item("move_to_label", &move_to_label)?;
             Ok(())
         },
         |py, globals| {
@@ -8662,8 +9009,8 @@ fn a_removed_group_list_stales_the_values_that_name_it() {
 ///
 /// The twelfth family of the ops mirror: `doc.group_lists` gains `add`,
 /// `update`, `remove` and `remove_all` for the lists themselves, and
-/// `set_association`, `duplicate_previous_period` and `clear_associations` for
-/// the table beside them. An `update` carries
+/// `set_association`, `duplicate_period_associations` and `clear_associations`
+/// for the table beside them. An `update` carries
 /// the whole list, parameters and filling together, because that is what the op
 /// carries — so a filling that changes shape is an ordinary rewrite here.
 ///
@@ -8687,7 +9034,7 @@ fn a_removed_group_list_stales_the_values_that_name_it() {
 /// the first stage: the list the example did not have is the one the script
 /// asked for, field by field, and the association table is exactly the one it
 /// opened with — the script cleared rows and put them back through both
-/// `set_association` and `duplicate_previous_period`.
+/// `set_association` and `duplicate_period_associations`.
 #[test]
 fn group_lists_are_added_rewritten_associated_and_removed() {
     use collomatique_ops::{ColloscopeUpdateOp, GroupListsUpdateOp, SubjectsUpdateOp, UpdateOp};
@@ -8822,7 +9169,10 @@ fn group_lists_are_added_rewritten_associated_and_removed() {
         served_subject,
         None,
     ));
-    let duplicate_label = label(GroupListsUpdateOp::DuplicatePreviousPeriod(cell_period));
+    let duplicate_label = label(GroupListsUpdateOp::DuplicatePeriodAssociations(
+        cell_period,
+        BTreeSet::new(),
+    ));
     let remove_all_label = label(GroupListsUpdateOp::DeleteAllGroupLists);
     let clear_label = label(GroupListsUpdateOp::ClearPeriodAssociations(cell_period));
 
@@ -8917,6 +9267,377 @@ fn group_lists_are_added_rewritten_associated_and_removed() {
             .subjects_associations
             .iter()
             .collect::<Vec<_>>(),
+    );
+
+    std::fs::remove_dir_all(&dir).expect("the temporary directory should be removable");
+}
+
+/// Group lists can be duplicated from python with explicit or auto-disambiguated names
+///
+/// Exercises `doc.group_lists.duplicate(key, name=None)`: copying structural
+/// parameters and colloscope placements into a new list without copying subject
+/// associations, auto-disambiguating names when `name` is omitted, handling
+/// lists without placements, single-step undo with the op's own label, and
+/// rejecting stale, foreign, or mistyped arguments.
+#[test]
+fn group_lists_are_duplicated() {
+    use collomatique_ops::GroupListsUpdateOp;
+
+    let dir = workspace("group-lists-duplicate");
+    let source = example_copy(&dir, "source.collomatique");
+    let target = dir.join("duplicated.collomatique");
+
+    let before = reload(&source);
+    let before_inner = before.get_inner_data();
+    let sample_id = before_inner
+        .params
+        .group_lists
+        .group_list_map
+        .keys()
+        .next()
+        .expect("the example has at least one group list");
+    let duplicate_list_label =
+        GroupListsUpdateOp::DuplicateGroupList(sample_id, String::new()).get_desc();
+
+    run(
+        include_str!("scripts/group_lists_duplicate.py"),
+        |globals| {
+            globals.set_item("source", &source)?;
+            globals.set_item("target", &target)?;
+            globals.set_item("duplicate_list_label", &duplicate_list_label)?;
+            Ok(())
+        },
+    );
+
+    // Verify what the script persisted after duplicating the source list with
+    // an explicit name: one new list with matching placements and unchanged
+    // associations.
+    let written = reload(&target);
+    let after_inner = written.get_inner_data();
+    let added: Vec<_> = after_inner
+        .params
+        .group_lists
+        .group_list_map
+        .iter()
+        .filter(|(id, _)| !before_inner.params.group_lists.group_list_map.contains(id))
+        .collect();
+    assert_eq!(added.len(), 1);
+    let (added_id, added_list) = added[0];
+    assert_eq!(added_list.params().name, "Nouveau nom");
+    assert!(
+        after_inner.colloscope.group_list(added_id).is_some(),
+        "placements from the source list must be persisted on the duplicate"
+    );
+    assert_eq!(
+        after_inner
+            .params
+            .group_lists
+            .subjects_associations
+            .iter()
+            .collect::<Vec<_>>(),
+        before_inner
+            .params
+            .group_lists
+            .subjects_associations
+            .iter()
+            .collect::<Vec<_>>(),
+    );
+
+    std::fs::remove_dir_all(&dir).expect("the temporary directory should be removable");
+}
+
+/// Group lists can be associated to a subject across all active periods in one op
+///
+/// Exercises `doc.group_lists.set_association_for_all_periods(subject, group_list)`:
+/// assigning a list across active periods while skipping an excluded period,
+/// single-step undo/redo with the op's own label, cascade trimming when switching
+/// to a narrower list, clearing with `None`, and rejecting subjects without
+/// interrogations (`GroupListsError`) as well as stale, foreign, or mistyped
+/// arguments.
+#[test]
+fn group_lists_are_assigned_to_subject_across_all_periods() {
+    use collomatique_ops::GroupListsUpdateOp;
+
+    let dir = workspace("group-lists-assign-all-periods");
+    let source = example_copy(&dir, "source.collomatique");
+    let target = dir.join("assigned.collomatique");
+
+    let before = reload(&source);
+    let before_inner = before.get_inner_data();
+    let sample_subject = before_inner
+        .params
+        .subjects
+        .ordered_subject_list
+        .keys()
+        .next()
+        .expect("the example has at least one subject");
+    let sample_group_list = before_inner
+        .params
+        .group_lists
+        .group_list_map
+        .keys()
+        .next()
+        .expect("the example has at least one group list");
+    let assign_all_label = GroupListsUpdateOp::AssignGroupListToSubjectAllPeriods(
+        sample_subject,
+        Some(sample_group_list),
+    )
+    .get_desc();
+    let unassign_all_label =
+        GroupListsUpdateOp::AssignGroupListToSubjectAllPeriods(sample_subject, None).get_desc();
+
+    run(
+        include_str!("scripts/group_lists_assign_all_periods.py"),
+        |globals| {
+            globals.set_item("source", &source)?;
+            globals.set_item("target", &target)?;
+            globals.set_item("assign_all_label", &assign_all_label)?;
+            globals.set_item("unassign_all_label", &unassign_all_label)?;
+            Ok(())
+        },
+    );
+
+    // Verify what the script persisted right after assigning `Liste large`
+    // across all active periods of the chosen subject.
+    let written = reload(&target);
+    let after_inner = written.get_inner_data();
+    let (wide_id, _) = after_inner
+        .params
+        .group_lists
+        .group_list_map
+        .iter()
+        .find(|(_, gl)| gl.params().name == "Liste large")
+        .expect("the persisted document holds the added wide list");
+    let period_ids: Vec<_> = after_inner.params.periods.period_ids().collect();
+    assert!(period_ids.len() >= 3);
+
+    let associated_for_wide: Vec<_> = after_inner
+        .params
+        .group_lists
+        .subjects_associations
+        .iter()
+        .filter(|&(_, &gl_id)| gl_id == wide_id)
+        .map(|((period_id, subject_id), _)| (period_id, subject_id))
+        .collect();
+    assert_eq!(associated_for_wide.len(), 2);
+    let subject_id = associated_for_wide[0].1;
+    assert!(associated_for_wide.iter().all(|(_, s)| *s == subject_id));
+    assert_eq!(
+        associated_for_wide
+            .iter()
+            .map(|(p, _)| *p)
+            .collect::<BTreeSet<_>>(),
+        BTreeSet::from([period_ids[0], period_ids[1]])
+    );
+    assert!(
+        after_inner
+            .params
+            .group_lists
+            .subjects_associations
+            .get(&(period_ids[2], subject_id))
+            .is_none(),
+        "the excluded period must have no association"
+    );
+
+    std::fs::remove_dir_all(&dir).expect("the temporary directory should be removable");
+}
+
+/// Group lists can be updated for a subject across a batch of periods in one op
+///
+/// Exercises `doc.group_lists.set_subject_associations(subject, associations)`:
+/// updating multiple periods with mixed `GroupList` / `None` values while
+/// leaving omitted periods untouched, empty mapping no-op on a valid subject,
+/// single-step undo/redo with the op's own label, cascade trimming and clearing
+/// in one batch, and atomic rejection of subjects without interrogations,
+/// excluded periods (`GroupListsError`), duplicate period keys (`ValueError`),
+/// and stale, foreign, or mistyped arguments.
+#[test]
+fn group_lists_subject_associations_are_updated_in_batch() {
+    use collomatique_ops::GroupListsUpdateOp;
+
+    let dir = workspace("group-lists-update-subject-associations");
+    let source = example_copy(&dir, "source.collomatique");
+    let target = dir.join("updated.collomatique");
+
+    let before = reload(&source);
+    let before_inner = before.get_inner_data();
+    let sample_subject = before_inner
+        .params
+        .subjects
+        .ordered_subject_list
+        .keys()
+        .next()
+        .expect("the example has at least one subject");
+    let update_associations_label =
+        GroupListsUpdateOp::UpdateSubjectAssociations(sample_subject, BTreeMap::new()).get_desc();
+
+    run(
+        include_str!("scripts/group_lists_update_subject_associations.py"),
+        |globals| {
+            globals.set_item("source", &source)?;
+            globals.set_item("target", &target)?;
+            globals.set_item("update_associations_label", &update_associations_label)?;
+            Ok(())
+        },
+    );
+
+    // Verify what the script persisted right after updating `{p0: narrow, p1: None}`
+    // while omitting `p2` (which kept `wide`) and keeping `p3` excluded.
+    let written = reload(&target);
+    let after_inner = written.get_inner_data();
+    let (wide_id, _) = after_inner
+        .params
+        .group_lists
+        .group_list_map
+        .iter()
+        .find(|(_, gl)| gl.params().name == "Liste large")
+        .expect("the persisted document holds the added wide list");
+    let (narrow_id, _) = after_inner
+        .params
+        .group_lists
+        .group_list_map
+        .iter()
+        .find(|(_, gl)| gl.params().name == "Liste etroite")
+        .expect("the persisted document holds the added narrow list");
+
+    let period_ids: Vec<_> = after_inner.params.periods.period_ids().collect();
+    assert!(period_ids.len() >= 4);
+
+    let associated_for_narrow: Vec<_> = after_inner
+        .params
+        .group_lists
+        .subjects_associations
+        .iter()
+        .filter(|&(_, &gl_id)| gl_id == narrow_id)
+        .map(|((period_id, subject_id), _)| (period_id, subject_id))
+        .collect();
+    assert_eq!(associated_for_narrow.len(), 1);
+    let (p0, subject_id) = associated_for_narrow[0];
+    assert_eq!(p0, period_ids[0]);
+    assert_eq!(
+        after_inner
+            .params
+            .group_lists
+            .subjects_associations
+            .get(&(period_ids[1], subject_id)),
+        None,
+        "p1 should have been cleared to None"
+    );
+    assert_eq!(
+        after_inner
+            .params
+            .group_lists
+            .subjects_associations
+            .get(&(period_ids[2], subject_id))
+            .copied(),
+        Some(wide_id),
+        "omitted period p2 should remain associated to the wide list"
+    );
+    assert_eq!(
+        after_inner
+            .params
+            .group_lists
+            .subjects_associations
+            .get(&(period_ids[3], subject_id)),
+        None,
+        "excluded period p3 must have no association"
+    );
+
+    std::fs::remove_dir_all(&dir).expect("the temporary directory should be removable");
+}
+
+/// Group list associations can be duplicated from one period to many in one op
+///
+/// Exercises `doc.group_lists.duplicate_period_associations(source, targets)`:
+/// copying both assigned lists and `None` across multiple target periods while
+/// leaving omitted periods untouched, backwards and non-adjacent copies,
+/// skipping subjects excluded on source/target or without interrogations, empty
+/// targets no-op, multi-target cascade trimming/clearing with single-step
+/// undo/redo using the op's own label, atomic `SourceInTargets` refusal
+/// (`GroupListsError`), and stale, foreign, or mistyped arguments.
+#[test]
+fn group_lists_period_associations_are_duplicated() {
+    use collomatique_ops::GroupListsUpdateOp;
+
+    let dir = workspace("group-lists-duplicate-period-associations");
+    let source = example_copy(&dir, "source.collomatique");
+    let target = dir.join("duplicated.collomatique");
+
+    let before = reload(&source);
+    let sample_period = before
+        .get_inner_data()
+        .params
+        .periods
+        .period_ids()
+        .next()
+        .expect("the example has at least one period");
+    let duplicate_associations_label =
+        GroupListsUpdateOp::DuplicatePeriodAssociations(sample_period, BTreeSet::new()).get_desc();
+
+    run(
+        include_str!("scripts/group_lists_duplicate_period_associations.py"),
+        |globals| {
+            globals.set_item("source", &source)?;
+            globals.set_item("target", &target)?;
+            globals.set_item(
+                "duplicate_associations_label",
+                &duplicate_associations_label,
+            )?;
+            Ok(())
+        },
+    );
+
+    // Verify what the script persisted right after copying p0 onto [p1, p2]:
+    // `Liste etroite` is associated on p0, p1, p2 for the same subject, while
+    // omitted period p3 kept `Liste autre`.
+    let written = reload(&target);
+    let after_inner = written.get_inner_data();
+    let (narrow_id, _) = after_inner
+        .params
+        .group_lists
+        .group_list_map
+        .iter()
+        .find(|(_, gl)| gl.params().name == "Liste etroite")
+        .expect("the persisted document holds the added narrow list");
+    let (other_id, _) = after_inner
+        .params
+        .group_lists
+        .group_list_map
+        .iter()
+        .find(|(_, gl)| gl.params().name == "Liste autre")
+        .expect("the persisted document holds the added other list");
+
+    let period_ids: Vec<_> = after_inner.params.periods.period_ids().collect();
+    assert!(period_ids.len() >= 4);
+    let (p0, p1, p2, p3) = (period_ids[0], period_ids[1], period_ids[2], period_ids[3]);
+
+    let narrow_coords: Vec<_> = after_inner
+        .params
+        .group_lists
+        .subjects_associations
+        .iter()
+        .filter(|&(_, &gl_id)| gl_id == narrow_id)
+        .map(|((period_id, subject_id), _)| (period_id, subject_id))
+        .collect();
+    assert_eq!(narrow_coords.len(), 3);
+    let subj_a = narrow_coords[0].1;
+    assert!(narrow_coords.iter().all(|(_, s)| *s == subj_a));
+    assert_eq!(
+        narrow_coords
+            .iter()
+            .map(|(p, _)| *p)
+            .collect::<BTreeSet<_>>(),
+        BTreeSet::from([p0, p1, p2])
+    );
+    assert_eq!(
+        after_inner
+            .params
+            .group_lists
+            .subjects_associations
+            .get(&(p3, subj_a))
+            .copied(),
+        Some(other_id),
+        "omitted period p3 should remain associated to other_list"
     );
 
     std::fs::remove_dir_all(&dir).expect("the temporary directory should be removable");
@@ -9316,6 +10037,7 @@ fn subjects_are_added_rewritten_moved_and_removed() {
     let remove_label = label(SubjectsUpdateOp::DeleteSubject(rich));
     let move_up_label = label(SubjectsUpdateOp::MoveSubjectUp(rich));
     let move_down_label = label(SubjectsUpdateOp::MoveSubjectDown(rich));
+    let move_to_label = label(SubjectsUpdateOp::ChangeSubjectPosition(rich, 0));
     let exclude_label = label(SubjectsUpdateOp::UpdatePeriodStatus(
         rich,
         first_period,
@@ -9335,6 +10057,7 @@ fn subjects_are_added_rewritten_moved_and_removed() {
         globals.set_item("remove_label", &remove_label)?;
         globals.set_item("move_up_label", &move_up_label)?;
         globals.set_item("move_down_label", &move_down_label)?;
+        globals.set_item("move_to_label", &move_to_label)?;
         globals.set_item("exclude_label", &exclude_label)?;
         globals.set_item("include_label", &include_label)?;
         Ok(())
@@ -15526,16 +16249,41 @@ fn incompatibility_overrides_are_read_set_cleared_and_cascaded() {
     let set_level_label =
         collomatique_ops::IncompatibilitiesUpdateOp::SetStudentLevel(p1, alice, inc, None)
             .get_desc();
+    let set_levels_all_periods_label =
+        collomatique_ops::IncompatibilitiesUpdateOp::SetStudentLevelsAllPeriods(
+            alice,
+            BTreeMap::new(),
+        )
+        .get_desc();
     let duplicate_overrides_label =
-        collomatique_ops::IncompatibilitiesUpdateOp::DuplicatePreviousPeriodOverrides(p2)
+        collomatique_ops::IncompatibilitiesUpdateOp::DuplicatePeriodOverrides(
+            p1,
+            BTreeSet::from([p2]),
+        )
+        .get_desc();
+    let clear_student_period_label =
+        collomatique_ops::IncompatibilitiesUpdateOp::ClearStudentPeriodOverrides(p1, alice)
             .get_desc();
+    let clear_student_all_label =
+        collomatique_ops::IncompatibilitiesUpdateOp::ClearStudentAllOverrides(alice).get_desc();
+    let clear_period_label =
+        collomatique_ops::IncompatibilitiesUpdateOp::ClearPeriodOverrides(p1).get_desc();
+    let clear_all_label = collomatique_ops::IncompatibilitiesUpdateOp::ClearAllOverrides.get_desc();
 
     run(include_str!("scripts/incompats_overrides.py"), |globals| {
         globals.set_item("source", &source)?;
         globals.set_item("other_source", &other_source)?;
         globals.set_item("target", &target)?;
         globals.set_item("set_level_label", &set_level_label)?;
+        globals.set_item(
+            "set_levels_all_periods_label",
+            &set_levels_all_periods_label,
+        )?;
         globals.set_item("duplicate_overrides_label", &duplicate_overrides_label)?;
+        globals.set_item("clear_student_period_label", &clear_student_period_label)?;
+        globals.set_item("clear_student_all_label", &clear_student_all_label)?;
+        globals.set_item("clear_period_label", &clear_period_label)?;
+        globals.set_item("clear_all_label", &clear_all_label)?;
         Ok(())
     });
 

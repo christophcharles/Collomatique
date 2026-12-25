@@ -315,13 +315,13 @@ colloscope, export config).
 | Subjects (6) | `doc.subjects.add(SubjectData)`, `.update(s, SubjectData)`, `.remove(s)`, `.move_up(s)`, `.move_down(s)`, `.set_period_status(s, p, active)` |
 | Teachers (3) | `doc.teachers.add/update/remove` |
 | Students (3) | `doc.students.add/update/remove` |
-| Assignments (3) | `doc.assignments.set(p, subj, student, assigned)`, `.set_all(p, subj, assigned)`, `.duplicate_previous_period(p)` |
+| Assignments (5) | `doc.assignments.set(p, subj, student, assigned)`, `.set_all(p, subj, assigned)`, `.set_for_all_periods(subj, student, assigned)`, `.set_all_for_all_periods(subj, assigned)`, `.duplicate_previous_period(p)` |
 | WeekPatterns (3) | `doc.week_patterns.add/update/remove` |
 | Slots (5) | `doc.slots.add(SlotData)`, `.update(slot, SlotData)`, `.remove(slot)`, `.move_up/.move_down` — the value names its subject (§2), which is fixed at creation |
 | Incompatibilities (3) | `doc.incompats.add/update/remove` |
 | Pairings (3) | `doc.pairings.add/update/remove` |
 | SlotPairings (3) | `doc.slot_pairings.add/update/remove` |
-| GroupLists (8) | `doc.group_lists.add/update/remove/remove_all`, `.set_association(p, subj, gl_or_None)`, `.duplicate_previous_period(p)`, `.clear_associations(p)`, `.add_generated(entries)` |
+| GroupLists (11) | `doc.group_lists.add/update/duplicate/remove/remove_all`, `.set_association(p, subj, gl_or_None)`, `.set_association_for_all_periods(subj, gl_or_None)`, `.set_subject_associations(subj, {p: gl_or_None})`, `.duplicate_previous_period(p)`, `.clear_associations(p)`, `.add_generated(entries)` |
 | Settings (3) | `doc.settings.set_global_limits(LimitsData)`, `.set_student_limits(student, LimitsData)`, `.remove_student_limits(student)` |
 | Balancing (3) | `doc.balancing.set_global(BalancingData)`, `.set_subject(subj, BalancingData)`, `.remove_subject(subj)` |
 | Colloscope (4 + 1 new) | `doc.colloscope.set_group_list(gl, {student: group})`, `.set_interrogation(slot, week, groups)`, `.erase()`, `.erase_group_list(gl)`, `.install(ColloscopeData)` (`InstallColloscope`, §11.1) |
@@ -343,6 +343,30 @@ colloscope, export config).
 > It sits on `Document` rather than on a collection, since it renames the
 > students and the teachers at once. Left out, the seed comes from python's
 > `random`.
+>
+> **Added since**, on the `direct_colloscope` branch: `group_lists.duplicate(key, name=None)`,
+> mirroring `DuplicateGroupList`. Copies the list's parameters and colloscope
+> placements into a new list (without copying subject associations), returning
+> an `AddResult` with the new handle; when `name` is omitted, disambiguates the
+> source's name against existing lists.
+>
+> **Added since**, on the `direct_colloscope` branch: `group_lists.set_association_for_all_periods(subject, group_list)`,
+> mirroring `AssignGroupListToSubjectAllPeriods`. Sets (or clears, with `None`)
+> a subject's group list across every period the subject runs on in one undo
+> slot, skipping excluded periods and reporting any cascade repairs on the
+> `OpResult`.
+>
+> **Added since**, on the `direct_colloscope` branch: `group_lists.set_subject_associations(subject, associations)`,
+> mirroring `UpdateSubjectAssociations`. Updates (or clears, with `None`) a
+> subject's group list for a mapping of `{period: group_list_or_None}` in one
+> undo slot, leaving omitted periods untouched, validating atomically, and
+> reporting any cascade repairs on the `OpResult`.
+>
+> **Added since**, on the `direct_colloscope` branch: `assignments.set_for_all_periods(subject, student, assigned)`
+> and `assignments.set_all_for_all_periods(subject, assigned)`, mirroring
+> `AssignAllPeriods` and `AssignAllForAllPeriods`. Assign or unassign one
+> student (or every non-excluded student) for a subject across every active
+> period in one undo slot, skipping periods excluded by the subject or student.
 >
 > **Changed since**, with unified group lists: there is no longer any
 > distinction between automatic and prefilled group lists (`Filling`,

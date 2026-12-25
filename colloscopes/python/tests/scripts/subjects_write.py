@@ -159,6 +159,16 @@ subjects.move_down(created.id)
 assert created.index == before
 assert list(subjects) == order + [created, practice]
 
+moved_to = subjects.move_to(created, 0)
+assert isinstance(moved_to, collomatique.OpResult)
+assert moved_to.warnings == []
+assert created.index == 0
+assert list(subjects) == [created] + order + [practice]
+
+subjects.move_to(created.id, before)
+assert created.index == before
+assert list(subjects) == order + [created, practice]
+
 # The one op that moves `SubjectData.excluded_periods`, and it reads the other
 # way round: `active=False` is the exclusion put *in*. This subject holds
 # nothing on the period, so there is nothing to repair.
@@ -179,6 +189,12 @@ doc.save(target)
 for call, op, case, details in (
     (lambda: subjects.move_up(order[0]), "MoveSubjectUp", "NoUpperPosition", ()),
     (lambda: subjects.move_down(practice), "MoveSubjectDown", "NoLowerPosition", ()),
+    (
+        lambda: subjects.move_to(created, len(subjects)),
+        "ChangeSubjectPosition",
+        "PositionOutOfBounds",
+        (len(subjects), len(subjects)),
+    ),
 ):
     try:
         call()
@@ -264,6 +280,7 @@ for call in (
     lambda: subjects.update(practice.id, bare),
     lambda: subjects.move_up(practice),
     lambda: subjects.move_down(practice.id),
+    lambda: subjects.move_to(practice, 0),
     lambda: subjects.set_period_status(practice, first_period, False),
 ):
     try:
@@ -570,6 +587,14 @@ assert created.name == "Sortilèges"
 assert doc.undo_name == exclude_label
 doc.undo()
 assert created.excluded_periods == frozenset()
+
+assert doc.undo_name == move_to_label
+doc.undo()
+assert created.index == 0
+
+assert doc.undo_name == move_to_label
+doc.undo()
+assert created.index == before
 
 assert doc.undo_name == move_down_label
 doc.undo()

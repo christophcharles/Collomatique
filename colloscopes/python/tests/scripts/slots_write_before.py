@@ -140,6 +140,16 @@ slots.move_down(created.id)
 assert created.index == len(maths_slots)
 assert [slot for slot in slots if slot.subject == maths] == maths_slots + [created]
 
+moved_to = slots.move_to(created, 0)
+assert isinstance(moved_to, collomatique.OpResult)
+assert moved_to.warnings == []
+assert created.index == 0
+assert [slot for slot in slots if slot.subject == maths] == [created] + maths_slots
+
+slots.move_to(created.id, len(maths_slots))
+assert created.index == len(maths_slots)
+assert [slot for slot in slots if slot.subject == maths] == maths_slots + [created]
+
 # This is what rust reads back off the disk.
 doc.save(target)
 
@@ -217,6 +227,12 @@ for call, op, case, details in (
         "NoLowerPosition",
         (),
     ),
+    (
+        lambda: slots.move_to(created, len(maths_slots) + 1),
+        "ChangeSlotPosition",
+        "PositionOutOfBounds",
+        (len(maths_slots) + 1, len(maths_slots) + 1),
+    ),
 ):
     try:
         call()
@@ -291,6 +307,7 @@ for call in (
     lambda: slots.update(created.id, bare),
     lambda: slots.move_up(created),
     lambda: slots.move_down(created.id),
+    lambda: slots.move_to(created, 0),
 ):
     try:
         call()
@@ -367,6 +384,14 @@ assert created.extra_info == "Salle 8"
 
 doc.undo()
 assert created.extra_info == ""
+
+assert doc.undo_name == move_to_label
+doc.undo()
+assert created.index == 0
+
+assert doc.undo_name == move_to_label
+doc.undo()
+assert created.index == len(maths_slots)
 
 assert doc.undo_name == move_down_label
 doc.undo()

@@ -9,7 +9,7 @@ use collomatique_ops::{SlotsUpdateOp, WeekPatternsUpdateOp};
 
 use crate::editor::week_patterns::WeekPatternContext;
 
-mod slot_params;
+pub(crate) mod slot_params;
 mod slots_display;
 
 #[derive(Debug)]
@@ -95,7 +95,7 @@ impl Component for Slots {
                         gtk::Label {
                             add_css_class: "title-3",
                             set_halign: gtk::Align::Start,
-                            set_label: "Créneaux de colles",
+                            set_label: "Créneaux de colle",
                         },
 
                         gtk::Label {
@@ -144,7 +144,7 @@ impl Component for Slots {
                             set_halign: gtk::Align::Center,
                             set_justify: gtk::Justification::Center,
                             set_wrap: true,
-                            set_label: "Ajoutez d'abord une matière comportant des colles dans le panneau Matières.",
+                            set_label: "Ajoutez d'abord une matière comportant des colles dans le panneau Colloscope.",
                         },
                     },
                 },

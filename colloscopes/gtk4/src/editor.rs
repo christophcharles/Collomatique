@@ -57,16 +57,19 @@ impl FileName {
 mod error_dialog;
 
 mod advanced_tools;
-mod assignments;
 mod balancing;
 mod build_model;
+pub(crate) mod canvas_zoom;
 mod check_script;
 mod colloscope;
+mod colloscope_group_lists;
+mod colloscope_students;
 mod diagnostics;
+mod duplicate_period_dialog;
+mod entity_dialogs;
 mod export;
 mod export_panel;
 mod general_planning;
-mod group_lists;
 mod import_assistant;
 mod import_panel;
 mod incompat_exceptions;
@@ -78,7 +81,6 @@ mod run_solver;
 mod settings;
 mod slot_pairings;
 mod slots;
-mod students;
 mod subjects;
 mod teachers;
 mod week_patterns;
@@ -118,6 +120,9 @@ struct PendingImportScript {
 pub enum EditorInput {
     SelectPanel(PanelNumbers),
     SetShowAdvancedPanels(bool),
+    ZoomInActivePanel,
+    ZoomOutActivePanel,
+    ZoomResetActivePanel,
     NewFile {
         file_name: FileName,
         data: collomatique_state_colloscopes::Data,
@@ -133,6 +138,17 @@ pub enum EditorInput {
     UndoClicked,
     RedoClicked,
     UpdateOp(collomatique_ops::UpdateOp, PanelNumbers),
+    DirectEdit(entity_dialogs::DirectEditRequest, PanelNumbers),
+    OpenGroupListsAssociations,
+    OpenImportPanel,
+    OpenGeneralPlanning,
+    OpenSubjects,
+    OpenTeachers,
+    OpenSlots,
+    OpenIncompatibilities,
+    OpenIncompatExceptions,
+    OpenBalancing,
+    OpenStudentSettings,
     /// Install the colloscope a solver window produced. Unlike `UpdateOp`, the outcome is
     /// reported back to that window (through the colloscope panel, which named it with the
     /// id — echoed back verbatim), so a rejected install keeps the window open with an
@@ -282,40 +298,37 @@ enum ToastInfo {
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum SidebarSection {
-    Organization,
-    StudentsAndGroups,
+    Colloscope,
     Constraints,
-    ColloscopeAndTools,
+    Tools,
 }
 
 impl SidebarSection {
     fn title(&self) -> &'static str {
         match self {
-            SidebarSection::Organization => "Organisation",
-            SidebarSection::StudentsAndGroups => "Élèves et groupes",
+            SidebarSection::Colloscope => "Colloscope",
             SidebarSection::Constraints => "Contraintes",
-            SidebarSection::ColloscopeAndTools => "Colloscope et outils",
+            SidebarSection::Tools => "Outils",
         }
     }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub enum PanelNumbers {
+    Colloscope,
+    ColloscopeStudents,
+    ColloscopeGroupLists,
     GeneralPlanning,
     Subjects,
     Teachers,
     Slots,
     WeekPatterns,
-    Students,
-    Assignments,
-    GroupLists,
     Incompats,
     IncompatExceptions,
     Balancing,
     ExtraSettings,
     SlotPairings,
     Pairings,
-    Colloscope,
     Import,
     Export,
     AdvancedTools,
@@ -324,24 +337,25 @@ pub enum PanelNumbers {
 pub(crate) type EditorDesc = (Option<PanelNumbers>, String);
 
 impl PanelNumbers {
-    /// The panels in display order, respecting data dependencies between panels.
+    /// The panels in sidebar display order: the colloscope views first, then
+    /// configuration panels grouped by section (respecting data dependencies
+    /// within them), and finally tools.
     fn iter() -> impl Iterator<Item = PanelNumbers> {
         [
+            PanelNumbers::Colloscope,
+            PanelNumbers::ColloscopeStudents,
+            PanelNumbers::ColloscopeGroupLists,
             PanelNumbers::GeneralPlanning,
             PanelNumbers::Subjects,
             PanelNumbers::Teachers,
             PanelNumbers::Slots,
             PanelNumbers::WeekPatterns,
-            PanelNumbers::Students,
-            PanelNumbers::Assignments,
-            PanelNumbers::GroupLists,
             PanelNumbers::Incompats,
             PanelNumbers::IncompatExceptions,
             PanelNumbers::Balancing,
             PanelNumbers::ExtraSettings,
             PanelNumbers::SlotPairings,
             PanelNumbers::Pairings,
-            PanelNumbers::Colloscope,
             PanelNumbers::Import,
             PanelNumbers::Export,
             PanelNumbers::AdvancedTools,
@@ -355,24 +369,23 @@ impl PanelNumbers {
 
     fn section(&self) -> SidebarSection {
         match self {
-            PanelNumbers::GeneralPlanning
-            | PanelNumbers::WeekPatterns
+            PanelNumbers::Colloscope
+            | PanelNumbers::ColloscopeStudents
+            | PanelNumbers::ColloscopeGroupLists
+            | PanelNumbers::GeneralPlanning
             | PanelNumbers::Subjects
             | PanelNumbers::Teachers
-            | PanelNumbers::Slots => SidebarSection::Organization,
-            PanelNumbers::Students | PanelNumbers::Assignments | PanelNumbers::GroupLists => {
-                SidebarSection::StudentsAndGroups
-            }
+            | PanelNumbers::Slots
+            | PanelNumbers::WeekPatterns => SidebarSection::Colloscope,
             PanelNumbers::Incompats
             | PanelNumbers::IncompatExceptions
             | PanelNumbers::Balancing
             | PanelNumbers::ExtraSettings
             | PanelNumbers::SlotPairings
             | PanelNumbers::Pairings => SidebarSection::Constraints,
-            PanelNumbers::Colloscope
-            | PanelNumbers::Import
-            | PanelNumbers::Export
-            | PanelNumbers::AdvancedTools => SidebarSection::ColloscopeAndTools,
+            PanelNumbers::Import | PanelNumbers::Export | PanelNumbers::AdvancedTools => {
+                SidebarSection::Tools
+            }
         }
     }
 
@@ -382,17 +395,16 @@ impl PanelNumbers {
             PanelNumbers::WeekPatterns => "week_patterns",
             PanelNumbers::Subjects => "subjects",
             PanelNumbers::Teachers => "teachers",
-            PanelNumbers::Students => "students",
-            PanelNumbers::Assignments => "assignments",
             PanelNumbers::Slots => "slots",
             PanelNumbers::SlotPairings => "slot_pairings",
             PanelNumbers::Incompats => "incompats",
-            PanelNumbers::GroupLists => "group_lists",
             PanelNumbers::Pairings => "pairings",
             PanelNumbers::Balancing => "balancing",
             PanelNumbers::ExtraSettings => "extra_settings",
             PanelNumbers::IncompatExceptions => "incompat_exceptions",
             PanelNumbers::Colloscope => "colloscope",
+            PanelNumbers::ColloscopeStudents => "colloscope_students",
+            PanelNumbers::ColloscopeGroupLists => "colloscope_group_lists",
             PanelNumbers::Import => "import",
             PanelNumbers::Export => "export",
             PanelNumbers::AdvancedTools => "advanced_tools",
@@ -405,17 +417,16 @@ impl PanelNumbers {
             PanelNumbers::WeekPatterns => "Modèles de périodicité",
             PanelNumbers::Subjects => "Matières",
             PanelNumbers::Teachers => "Colleurs",
-            PanelNumbers::Students => "Élèves",
-            PanelNumbers::Assignments => "Inscriptions dans les matières",
-            PanelNumbers::Slots => "Créneaux de colles",
+            PanelNumbers::Slots => "Créneaux de colle",
             PanelNumbers::SlotPairings => "Appariements de créneaux",
             PanelNumbers::Incompats => "Incompatibilités horaires",
-            PanelNumbers::GroupLists => "Groupes de colles",
             PanelNumbers::Pairings => "Appariements des matières",
             PanelNumbers::Balancing => "Équilibrage des colles",
-            PanelNumbers::ExtraSettings => "Paramètres par élève",
+            PanelNumbers::ExtraSettings => "Équilibrage par élève",
             PanelNumbers::IncompatExceptions => "Exceptions d'incompatibilités",
             PanelNumbers::Colloscope => "Colloscope",
+            PanelNumbers::ColloscopeStudents => "Élèves",
+            PanelNumbers::ColloscopeGroupLists => "Groupes de colle",
             PanelNumbers::Import => "Importer",
             PanelNumbers::Export => "Exporter",
             PanelNumbers::AdvancedTools => "Outils avancés",
@@ -429,9 +440,6 @@ impl PanelNumbers {
             PanelNumbers::Subjects => "accessories-dictionary-symbolic",
             PanelNumbers::Teachers => "avatar-default-symbolic",
             PanelNumbers::Slots => "preferences-system-time-symbolic",
-            PanelNumbers::Students => "system-users-symbolic",
-            PanelNumbers::Assignments => "checkbox-checked-symbolic",
-            PanelNumbers::GroupLists => "view-grid-symbolic",
             PanelNumbers::Incompats => "action-unavailable-symbolic",
             PanelNumbers::IncompatExceptions => "emblem-important-symbolic",
             PanelNumbers::Balancing => "media-playlist-shuffle-symbolic",
@@ -439,17 +447,23 @@ impl PanelNumbers {
             PanelNumbers::SlotPairings => "insert-link-symbolic",
             PanelNumbers::Pairings => "view-dual-symbolic",
             PanelNumbers::Colloscope => "x-office-spreadsheet-symbolic",
+            PanelNumbers::ColloscopeStudents => "system-users-symbolic",
+            PanelNumbers::ColloscopeGroupLists => "view-grid-symbolic",
             PanelNumbers::Import => "document-open-symbolic",
             PanelNumbers::Export => "document-send-symbolic",
             PanelNumbers::AdvancedTools => "applications-engineering-symbolic",
         }
     }
 
-    /// Whether this panel is hidden in simplified view unless it holds non-default data.
+    /// Whether this panel is hidden in simplified view unless it is active or holds non-default data.
     fn is_advanced(&self) -> bool {
         matches!(
             self,
-            PanelNumbers::WeekPatterns
+            PanelNumbers::GeneralPlanning
+                | PanelNumbers::Subjects
+                | PanelNumbers::Teachers
+                | PanelNumbers::Slots
+                | PanelNumbers::WeekPatterns
                 | PanelNumbers::IncompatExceptions
                 | PanelNumbers::ExtraSettings
                 | PanelNumbers::SlotPairings
@@ -466,9 +480,7 @@ impl PanelNumbers {
     ) -> bool {
         match self {
             PanelNumbers::IncompatExceptions => !params.incompats.overrides.is_empty(),
-            PanelNumbers::ExtraSettings => {
-                params.settings != collomatique_state_colloscopes::settings::Settings::default()
-            }
+            PanelNumbers::ExtraSettings => !params.settings.students.is_empty(),
             PanelNumbers::SlotPairings => !params.slot_pairings.slot_pairing_rule_map.is_empty(),
             PanelNumbers::Pairings => !params.pairings.pairing_rule_map.is_empty(),
             _ => false,
@@ -511,22 +523,22 @@ pub struct EditorPanel {
     pending_script_usage: Option<PendingImportScriptSource>,
 
     error_dialog: Controller<error_dialog::Dialog>,
+    entity_dialogs: Controller<entity_dialogs::EntityDialogs>,
 
     general_planning: Controller<general_planning::GeneralPlanning>,
     subjects: Controller<subjects::Subjects>,
     teachers: Controller<teachers::Teachers>,
-    students: Controller<students::Students>,
-    assignments: Controller<assignments::Assignments>,
     week_patterns: Controller<week_patterns::WeekPatterns>,
     slots: Controller<slots::Slots>,
     slot_pairings: Controller<slot_pairings::SlotPairings>,
     incompats: Controller<incompats::Incompats>,
     incompat_exceptions: Controller<incompat_exceptions::IncompatExceptions>,
-    group_lists: Controller<group_lists::GroupLists>,
     pairings: Controller<pairings::Pairings>,
     settings: Controller<settings::Settings>,
     balancing: Controller<balancing::Balancing>,
     colloscope: Controller<colloscope::Colloscope>,
+    colloscope_students: Controller<colloscope_students::ColloscopeStudents>,
+    colloscope_group_lists: Controller<colloscope_group_lists::ColloscopeGroupLists>,
     import_panel: Controller<import_panel::ImportPanel>,
     export_panel: Controller<export_panel::ExportPanel>,
     advanced_tools: Controller<advanced_tools::AdvancedTools>,
@@ -665,44 +677,6 @@ impl EditorPanel {
                     .clone(),
             ))
             .unwrap();
-        self.students
-            .sender()
-            .send(students::StudentsInput::Update(
-                self.data.get_data().get_inner_data().params.periods.clone(),
-                self.data.get_data().get_inner_data().params.weeks.clone(),
-                self.data
-                    .get_data()
-                    .get_inner_data()
-                    .params
-                    .students
-                    .clone(),
-            ))
-            .unwrap();
-        self.assignments
-            .sender()
-            .send(assignments::AssignmentsInput::Update(
-                self.data.get_data().get_inner_data().params.periods.clone(),
-                self.data.get_data().get_inner_data().params.weeks.clone(),
-                self.data
-                    .get_data()
-                    .get_inner_data()
-                    .params
-                    .subjects
-                    .clone(),
-                self.data
-                    .get_data()
-                    .get_inner_data()
-                    .params
-                    .students
-                    .clone(),
-                self.data
-                    .get_data()
-                    .get_inner_data()
-                    .params
-                    .assignments
-                    .clone(),
-            ))
-            .unwrap();
         self.week_patterns
             .sender()
             .send(week_patterns::WeekPatternsInput::Update(
@@ -762,7 +736,7 @@ impl EditorPanel {
                     .params
                     .subjects
                     .clone(),
-                week_pattern_ctx,
+                week_pattern_ctx.clone(),
                 self.data
                     .get_data()
                     .get_inner_data()
@@ -774,32 +748,7 @@ impl EditorPanel {
         self.incompat_exceptions
             .sender()
             .send(incompat_exceptions::IncompatExceptionsInput::Update(
-                self.data.get_data().get_inner_data().params.periods.clone(),
-                self.data.get_data().get_inner_data().params.weeks.clone(),
-                self.data
-                    .get_data()
-                    .get_inner_data()
-                    .params
-                    .subjects
-                    .clone(),
-                self.data
-                    .get_data()
-                    .get_inner_data()
-                    .params
-                    .students
-                    .clone(),
-                self.data
-                    .get_data()
-                    .get_inner_data()
-                    .params
-                    .assignments
-                    .clone(),
-                self.data
-                    .get_data()
-                    .get_inner_data()
-                    .params
-                    .incompats
-                    .clone(),
+                self.data.get_data().get_inner_data().params.clone(),
             ))
             .unwrap();
         self.pairings
@@ -818,13 +767,6 @@ impl EditorPanel {
                     .params
                     .pairings
                     .clone(),
-            ))
-            .unwrap();
-        self.group_lists
-            .sender()
-            .send(group_lists::GroupListsInput::Update(
-                self.data.get_data().get_inner_data().params.clone(),
-                self.data.get_data().get_inner_data().colloscope.clone(),
             ))
             .unwrap();
         self.settings
@@ -859,11 +801,31 @@ impl EditorPanel {
                     .params
                     .balancing
                     .clone(),
+                self.data
+                    .get_data()
+                    .get_inner_data()
+                    .params
+                    .settings
+                    .clone(),
             ))
             .unwrap();
         self.colloscope
             .sender()
             .send(colloscope::ColloscopeInput::Update(
+                self.data.get_data().get_inner_data().params.clone(),
+                self.data.get_data().get_inner_data().colloscope.clone(),
+                self.data.get_data().get_inner_data().display_config.clone(),
+            ))
+            .unwrap();
+        self.colloscope_students
+            .sender()
+            .send(colloscope_students::ColloscopeStudentsInput::Update(
+                self.data.get_data().get_inner_data().params.clone(),
+            ))
+            .unwrap();
+        self.colloscope_group_lists
+            .sender()
+            .send(colloscope_group_lists::ColloscopeGroupListsInput::Update(
                 self.data.get_data().get_inner_data().params.clone(),
                 self.data.get_data().get_inner_data().colloscope.clone(),
                 self.data.get_data().get_inner_data().display_config.clone(),
@@ -881,6 +843,13 @@ impl EditorPanel {
             .sender()
             .send(advanced_tools::AdvancedToolsInput::Update(
                 advanced_tools::Stats::from_inner_data(self.data.get_data().get_inner_data()),
+            ))
+            .unwrap();
+        self.entity_dialogs
+            .sender()
+            .send(entity_dialogs::EntityDialogsInput::Update(
+                self.data.get_data().get_inner_data().params.clone(),
+                week_pattern_ctx,
             ))
             .unwrap();
     }
@@ -1195,27 +1164,6 @@ impl Component for EditorPanel {
             },
         );
 
-        let students = students::Students::builder().launch(()).forward(
-            sender.input_sender(),
-            |msg| match msg {
-                students::StudentsOutput::UpdateOp(op) => EditorInput::UpdateOp(
-                    collomatique_ops::UpdateOp::Students(op),
-                    PanelNumbers::Students,
-                ),
-                students::StudentsOutput::PresentParent => EditorInput::PresentParent,
-            },
-        );
-
-        let assignments =
-            assignments::Assignments::builder()
-                .launch(())
-                .forward(sender.input_sender(), |op| {
-                    EditorInput::UpdateOp(
-                        collomatique_ops::UpdateOp::Assignments(op),
-                        PanelNumbers::Assignments,
-                    )
-                });
-
         let week_patterns = week_patterns::WeekPatterns::builder().launch(()).forward(
             sender.input_sender(),
             |msg| match msg {
@@ -1264,6 +1212,9 @@ impl Component for EditorPanel {
                         collomatique_ops::UpdateOp::WeekPatterns(op),
                         PanelNumbers::WeekPatterns,
                     ),
+                    incompats::IncompatsOutput::OpenExceptions => {
+                        EditorInput::OpenIncompatExceptions
+                    }
                     incompats::IncompatsOutput::PresentParent => EditorInput::PresentParent,
                 });
 
@@ -1271,26 +1222,24 @@ impl Component for EditorPanel {
             .launch(())
             .forward(sender.input_sender(), |msg| match msg {
                 incompat_exceptions::IncompatExceptionsOutput::UpdateOp(op) => {
-                    EditorInput::UpdateOp(
-                        collomatique_ops::UpdateOp::Incompatibilities(op),
-                        PanelNumbers::IncompatExceptions,
-                    )
+                    EditorInput::UpdateOp(op, PanelNumbers::IncompatExceptions)
+                }
+                incompat_exceptions::IncompatExceptionsOutput::DirectEdit(req) => {
+                    EditorInput::DirectEdit(req, PanelNumbers::IncompatExceptions)
+                }
+                incompat_exceptions::IncompatExceptionsOutput::OpenImportPanel => {
+                    EditorInput::OpenImportPanel
+                }
+                incompat_exceptions::IncompatExceptionsOutput::OpenGeneralPlanning => {
+                    EditorInput::OpenGeneralPlanning
+                }
+                incompat_exceptions::IncompatExceptionsOutput::OpenIncompatibilities => {
+                    EditorInput::OpenIncompatibilities
                 }
                 incompat_exceptions::IncompatExceptionsOutput::PresentParent => {
                     EditorInput::PresentParent
                 }
             });
-
-        let group_lists =
-            group_lists::GroupLists::builder()
-                .launch(())
-                .forward(sender.input_sender(), |msg| match msg {
-                    group_lists::GroupListsOutput::UpdateOp(op) => EditorInput::UpdateOp(
-                        collomatique_ops::UpdateOp::GroupLists(op),
-                        PanelNumbers::GroupLists,
-                    ),
-                    group_lists::GroupListsOutput::PresentParent => EditorInput::PresentParent,
-                });
 
         let pairings = pairings::Pairings::builder().launch(()).forward(
             sender.input_sender(),
@@ -1310,6 +1259,7 @@ impl Component for EditorPanel {
                     collomatique_ops::UpdateOp::Settings(op),
                     PanelNumbers::ExtraSettings,
                 ),
+                settings::SettingsOutput::OpenBalancing => EditorInput::OpenBalancing,
                 settings::SettingsOutput::PresentParent => EditorInput::PresentParent,
             },
         );
@@ -1322,6 +1272,13 @@ impl Component for EditorPanel {
                         collomatique_ops::UpdateOp::Balancing(op),
                         PanelNumbers::Balancing,
                     ),
+                    balancing::BalancingOutput::UpdateSettingsOp(op) => EditorInput::UpdateOp(
+                        collomatique_ops::UpdateOp::Settings(op),
+                        PanelNumbers::Balancing,
+                    ),
+                    balancing::BalancingOutput::OpenStudentSettings => {
+                        EditorInput::OpenStudentSettings
+                    }
                     balancing::BalancingOutput::PresentParent => EditorInput::PresentParent,
                 });
 
@@ -1329,18 +1286,17 @@ impl Component for EditorPanel {
             colloscope::Colloscope::builder()
                 .launch(())
                 .forward(sender.input_sender(), |op| match op {
-                    ColloscopeOutput::UpdateOp(op) => EditorInput::UpdateOp(
-                        collomatique_ops::UpdateOp::Colloscope(op),
-                        PanelNumbers::Colloscope,
-                    ),
-                    ColloscopeOutput::UpdateGeneralPlanning(op) => EditorInput::UpdateOp(
-                        collomatique_ops::UpdateOp::GeneralPlanning(op),
-                        PanelNumbers::Colloscope,
-                    ),
-                    ColloscopeOutput::UpdateDisplayConfig(op) => EditorInput::UpdateOp(
-                        collomatique_ops::UpdateOp::DisplayConfig(op),
-                        PanelNumbers::Colloscope,
-                    ),
+                    ColloscopeOutput::UpdateOp(op) => {
+                        EditorInput::UpdateOp(op, PanelNumbers::Colloscope)
+                    }
+                    ColloscopeOutput::DirectEdit(req) => {
+                        EditorInput::DirectEdit(req, PanelNumbers::Colloscope)
+                    }
+                    ColloscopeOutput::OpenImportPanel => EditorInput::OpenImportPanel,
+                    ColloscopeOutput::OpenGeneralPlanning => EditorInput::OpenGeneralPlanning,
+                    ColloscopeOutput::OpenSubjects => EditorInput::OpenSubjects,
+                    ColloscopeOutput::OpenTeachers => EditorInput::OpenTeachers,
+                    ColloscopeOutput::OpenSlots => EditorInput::OpenSlots,
                     ColloscopeOutput::NewColloscope(id, colloscope) => {
                         EditorInput::InstallSolverColloscope(id, colloscope)
                     }
@@ -1349,6 +1305,52 @@ impl Component for EditorPanel {
                     }
                     ColloscopeOutput::PresentParent => EditorInput::PresentParent,
                 });
+
+        let colloscope_students = colloscope_students::ColloscopeStudents::builder()
+            .launch(())
+            .forward(sender.input_sender(), |msg| match msg {
+                colloscope_students::ColloscopeStudentsOutput::UpdateOp(op) => {
+                    EditorInput::UpdateOp(op, PanelNumbers::ColloscopeStudents)
+                }
+                colloscope_students::ColloscopeStudentsOutput::DirectEdit(req) => {
+                    EditorInput::DirectEdit(req, PanelNumbers::ColloscopeStudents)
+                }
+                colloscope_students::ColloscopeStudentsOutput::OpenImportPanel => {
+                    EditorInput::OpenImportPanel
+                }
+                colloscope_students::ColloscopeStudentsOutput::OpenSubjects => {
+                    EditorInput::OpenSubjects
+                }
+                colloscope_students::ColloscopeStudentsOutput::OpenGeneralPlanning => {
+                    EditorInput::OpenGeneralPlanning
+                }
+                colloscope_students::ColloscopeStudentsOutput::PresentParent => {
+                    EditorInput::PresentParent
+                }
+            });
+
+        let colloscope_group_lists = colloscope_group_lists::ColloscopeGroupLists::builder()
+            .launch(())
+            .forward(sender.input_sender(), |msg| match msg {
+                colloscope_group_lists::ColloscopeGroupListsOutput::UpdateOp(op) => {
+                    EditorInput::UpdateOp(op, PanelNumbers::ColloscopeGroupLists)
+                }
+                colloscope_group_lists::ColloscopeGroupListsOutput::DirectEdit(req) => {
+                    EditorInput::DirectEdit(req, PanelNumbers::ColloscopeGroupLists)
+                }
+                colloscope_group_lists::ColloscopeGroupListsOutput::OpenImportPanel => {
+                    EditorInput::OpenImportPanel
+                }
+                colloscope_group_lists::ColloscopeGroupListsOutput::OpenSubjects => {
+                    EditorInput::OpenSubjects
+                }
+                colloscope_group_lists::ColloscopeGroupListsOutput::OpenGeneralPlanning => {
+                    EditorInput::OpenGeneralPlanning
+                }
+                colloscope_group_lists::ColloscopeGroupListsOutput::PresentParent => {
+                    EditorInput::PresentParent
+                }
+            });
 
         let import_panel =
             import_panel::ImportPanel::builder()
@@ -1520,6 +1522,18 @@ impl Component for EditorPanel {
                 error_dialog::DialogOutput::PresentParent => EditorInput::PresentParent,
             });
 
+        let entity_dialogs = entity_dialogs::EntityDialogs::builder()
+            .launch(root.clone().upcast::<gtk::Widget>())
+            .forward(sender.input_sender(), |msg| match msg {
+                entity_dialogs::EntityDialogsOutput::UpdateOp(op, panel) => {
+                    EditorInput::UpdateOp(op, panel)
+                }
+                entity_dialogs::EntityDialogsOutput::OpenGroupListsAssociations => {
+                    EditorInput::OpenGroupListsAssociations
+                }
+                entity_dialogs::EntityDialogsOutput::PresentParent => EditorInput::PresentParent,
+            });
+
         let warning_op_dialog = warning_op::Dialog::builder()
             .transient_for(&root)
             .launch(())
@@ -1560,7 +1574,7 @@ impl Component for EditorPanel {
             data: AppState::new(Data::new()),
             dirty: false,
             toast_info: None,
-            active_panel: PanelNumbers::GeneralPlanning,
+            active_panel: PanelNumbers::Colloscope,
             show_advanced_panels: false,
             sidebar_rows: BTreeMap::new(),
             sidebar_select_handler: None,
@@ -1572,21 +1586,21 @@ impl Component for EditorPanel {
             pending_import_script: None,
             pending_script_usage: None,
             error_dialog,
+            entity_dialogs,
             general_planning,
             subjects,
             teachers,
-            students,
-            assignments,
             week_patterns,
             slots,
             slot_pairings,
             incompats,
             incompat_exceptions,
-            group_lists,
             pairings,
             settings,
             balancing,
             colloscope,
+            colloscope_students,
+            colloscope_group_lists,
             import_panel,
             export_panel,
             advanced_tools,
@@ -1654,6 +1668,17 @@ impl Component for EditorPanel {
             })),
         );
         shortcut_controller.add_shortcut(toggle_sidebar_shortcut);
+        {
+            let sender_in = sender.clone();
+            let sender_out = sender.clone();
+            let sender_reset = sender.clone();
+            canvas_zoom::add_zoom_shortcuts_to_controller(
+                &shortcut_controller,
+                move || sender_in.input(EditorInput::ZoomInActivePanel),
+                move || sender_out.input(EditorInput::ZoomOutActivePanel),
+                move || sender_reset.input(EditorInput::ZoomResetActivePanel),
+            );
+        }
         root.add_controller(shortcut_controller);
 
         let mut current_section: Option<SidebarSection> = None;
@@ -1709,12 +1734,9 @@ impl Component for EditorPanel {
                 PanelNumbers::WeekPatterns => model.week_patterns.widget().clone().upcast(),
                 PanelNumbers::Subjects => model.subjects.widget().clone().upcast(),
                 PanelNumbers::Teachers => model.teachers.widget().clone().upcast(),
-                PanelNumbers::Students => model.students.widget().clone().upcast(),
-                PanelNumbers::Assignments => model.assignments.widget().clone().upcast(),
                 PanelNumbers::Slots => model.slots.widget().clone().upcast(),
                 PanelNumbers::SlotPairings => model.slot_pairings.widget().clone().upcast(),
                 PanelNumbers::Incompats => model.incompats.widget().clone().upcast(),
-                PanelNumbers::GroupLists => model.group_lists.widget().clone().upcast(),
                 PanelNumbers::Pairings => model.pairings.widget().clone().upcast(),
                 PanelNumbers::Balancing => model.balancing.widget().clone().upcast(),
                 PanelNumbers::ExtraSettings => model.settings.widget().clone().upcast(),
@@ -1722,6 +1744,12 @@ impl Component for EditorPanel {
                     model.incompat_exceptions.widget().clone().upcast()
                 }
                 PanelNumbers::Colloscope => model.colloscope.widget().clone().upcast(),
+                PanelNumbers::ColloscopeStudents => {
+                    model.colloscope_students.widget().clone().upcast()
+                }
+                PanelNumbers::ColloscopeGroupLists => {
+                    model.colloscope_group_lists.widget().clone().upcast()
+                }
                 PanelNumbers::Import => model.import_panel.widget().clone().upcast(),
                 PanelNumbers::Export => model.export_panel.widget().clone().upcast(),
                 PanelNumbers::AdvancedTools => model.advanced_tools.widget().clone().upcast(),
@@ -1758,11 +1786,65 @@ impl Component for EditorPanel {
             EditorInput::SetShowAdvancedPanels(show) => {
                 self.show_advanced_panels = show;
             }
+            EditorInput::ZoomInActivePanel => match self.active_panel {
+                PanelNumbers::Colloscope => {
+                    self.colloscope.emit(colloscope::ColloscopeInput::ZoomIn);
+                }
+                PanelNumbers::ColloscopeStudents => {
+                    self.colloscope_students
+                        .emit(colloscope_students::ColloscopeStudentsInput::ZoomIn);
+                }
+                PanelNumbers::ColloscopeGroupLists => {
+                    self.colloscope_group_lists
+                        .emit(colloscope_group_lists::ColloscopeGroupListsInput::ZoomIn);
+                }
+                PanelNumbers::IncompatExceptions => {
+                    self.incompat_exceptions
+                        .emit(incompat_exceptions::IncompatExceptionsInput::ZoomIn);
+                }
+                _ => {}
+            },
+            EditorInput::ZoomOutActivePanel => match self.active_panel {
+                PanelNumbers::Colloscope => {
+                    self.colloscope.emit(colloscope::ColloscopeInput::ZoomOut);
+                }
+                PanelNumbers::ColloscopeStudents => {
+                    self.colloscope_students
+                        .emit(colloscope_students::ColloscopeStudentsInput::ZoomOut);
+                }
+                PanelNumbers::ColloscopeGroupLists => {
+                    self.colloscope_group_lists
+                        .emit(colloscope_group_lists::ColloscopeGroupListsInput::ZoomOut);
+                }
+                PanelNumbers::IncompatExceptions => {
+                    self.incompat_exceptions
+                        .emit(incompat_exceptions::IncompatExceptionsInput::ZoomOut);
+                }
+                _ => {}
+            },
+            EditorInput::ZoomResetActivePanel => match self.active_panel {
+                PanelNumbers::Colloscope => {
+                    self.colloscope.emit(colloscope::ColloscopeInput::ZoomReset);
+                }
+                PanelNumbers::ColloscopeStudents => {
+                    self.colloscope_students
+                        .emit(colloscope_students::ColloscopeStudentsInput::ZoomReset);
+                }
+                PanelNumbers::ColloscopeGroupLists => {
+                    self.colloscope_group_lists
+                        .emit(colloscope_group_lists::ColloscopeGroupListsInput::ZoomReset);
+                }
+                PanelNumbers::IncompatExceptions => {
+                    self.incompat_exceptions
+                        .emit(incompat_exceptions::IncompatExceptionsInput::ZoomReset);
+                }
+                _ => {}
+            },
             EditorInput::NewFile { file_name, data } => {
                 self.file_name = file_name;
                 self.dirty = false;
                 self.bump_import_flow();
-                self.set_active_panel(PanelNumbers::GeneralPlanning, true);
+                self.set_active_panel(PanelNumbers::Colloscope, true);
                 self.update_data(DataUpdate::Replace(AppState::new(data)));
                 self.colloscope
                     .sender()
@@ -1915,6 +1997,50 @@ impl Component for EditorPanel {
             }
             EditorInput::UpdateOp(op, panel) => {
                 self.handle_update_op(op, panel, sender, root);
+            }
+            EditorInput::DirectEdit(req, panel) => {
+                self.entity_dialogs
+                    .sender()
+                    .send(entity_dialogs::EntityDialogsInput::Open(req, panel))
+                    .unwrap();
+            }
+            EditorInput::OpenGroupListsAssociations => {
+                self.set_active_panel(PanelNumbers::ColloscopeGroupLists, true);
+                self.colloscope_group_lists
+                    .sender()
+                    .send(
+                        colloscope_group_lists::ColloscopeGroupListsInput::SelectTab(
+                            colloscope_group_lists::ActiveTab::Associations,
+                        ),
+                    )
+                    .unwrap();
+            }
+            EditorInput::OpenImportPanel => {
+                self.set_active_panel(PanelNumbers::Import, true);
+            }
+            EditorInput::OpenGeneralPlanning => {
+                self.set_active_panel(PanelNumbers::GeneralPlanning, true);
+            }
+            EditorInput::OpenSubjects => {
+                self.set_active_panel(PanelNumbers::Subjects, true);
+            }
+            EditorInput::OpenTeachers => {
+                self.set_active_panel(PanelNumbers::Teachers, true);
+            }
+            EditorInput::OpenSlots => {
+                self.set_active_panel(PanelNumbers::Slots, true);
+            }
+            EditorInput::OpenIncompatibilities => {
+                self.set_active_panel(PanelNumbers::Incompats, true);
+            }
+            EditorInput::OpenIncompatExceptions => {
+                self.set_active_panel(PanelNumbers::IncompatExceptions, true);
+            }
+            EditorInput::OpenBalancing => {
+                self.set_active_panel(PanelNumbers::Balancing, true);
+            }
+            EditorInput::OpenStudentSettings => {
+                self.set_active_panel(PanelNumbers::ExtraSettings, true);
             }
             EditorInput::InstallSolverColloscope(id, colloscope) => {
                 let op = collomatique_ops::UpdateOp::Colloscope(
@@ -2858,6 +2984,240 @@ fn generate_week_succession_title(
             } else {
                 format!("{} {} (semaine {})", name, index + 1, start_week,)
             }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{PanelNumbers, SidebarSection};
+
+    #[test]
+    fn sidebar_sections_are_contiguous_and_ordered() {
+        let mut seen_sections: Vec<SidebarSection> = Vec::new();
+        for panel in PanelNumbers::iter() {
+            let section = panel.section();
+            if seen_sections.last() != Some(&section) {
+                assert!(
+                    !seen_sections.contains(&section),
+                    "section {section:?} appears non-contiguously in PanelNumbers::iter()"
+                );
+                seen_sections.push(section);
+            }
+        }
+        assert_eq!(
+            seen_sections,
+            vec![
+                SidebarSection::Colloscope,
+                SidebarSection::Constraints,
+                SidebarSection::Tools,
+            ]
+        );
+        let titles: Vec<&str> = seen_sections.iter().map(SidebarSection::title).collect();
+        assert_eq!(titles, vec!["Colloscope", "Contraintes", "Outils"]);
+    }
+
+    #[test]
+    fn colloscope_section_comes_first_with_expected_panels() {
+        let panels: Vec<PanelNumbers> = PanelNumbers::iter().collect();
+        let colloscope_panels: Vec<PanelNumbers> = PanelNumbers::iter()
+            .filter(|p| p.section() == SidebarSection::Colloscope)
+            .collect();
+        assert_eq!(
+            colloscope_panels,
+            vec![
+                PanelNumbers::Colloscope,
+                PanelNumbers::ColloscopeStudents,
+                PanelNumbers::ColloscopeGroupLists,
+                PanelNumbers::GeneralPlanning,
+                PanelNumbers::Subjects,
+                PanelNumbers::Teachers,
+                PanelNumbers::Slots,
+                PanelNumbers::WeekPatterns,
+            ]
+        );
+        assert_eq!(
+            &panels[..colloscope_panels.len()],
+            colloscope_panels.as_slice()
+        );
+
+        let tools_panels: Vec<PanelNumbers> = PanelNumbers::iter()
+            .filter(|p| p.section() == SidebarSection::Tools)
+            .collect();
+        assert_eq!(
+            tools_panels,
+            vec![
+                PanelNumbers::Import,
+                PanelNumbers::Export,
+                PanelNumbers::AdvancedTools,
+            ]
+        );
+    }
+
+    #[test]
+    fn planning_subjects_teachers_and_slots_are_advanced_without_auto_reveal() {
+        use collomatique_state::InMemoryData;
+        use collomatique_state_colloscopes::slots::Slot;
+        use collomatique_state_colloscopes::subjects::{
+            Subject, SubjectInterrogationParameters, SubjectParameters,
+        };
+        use collomatique_state_colloscopes::teachers::Teacher;
+        use collomatique_state_colloscopes::{
+            Data, NewId, Op, PeriodOp, PersonWithContact, SlotOp, SubjectOp, TeacherOp,
+        };
+        use collomatique_time::{SlotStart, Weekday, WholeMinuteTime};
+        use std::collections::BTreeSet;
+
+        let mut data = Data::new();
+        let apply = |data: &mut Data, op: Op| -> Option<NewId> {
+            let (annotated, new_id) = data.annotate(op);
+            data.apply(&annotated).expect("test setup op should apply");
+            new_id
+        };
+        apply(&mut data, Op::Period(PeriodOp::AddFront));
+        let Some(NewId::SubjectId(subject_id)) = apply(
+            &mut data,
+            Op::Subject(SubjectOp::AddAfter(
+                None,
+                Subject {
+                    parameters: SubjectParameters {
+                        name: "Maths".into(),
+                        interrogation_parameters: Some(SubjectInterrogationParameters::default()),
+                    },
+                    excluded_periods: BTreeSet::new(),
+                    week_pattern: None,
+                },
+            )),
+        ) else {
+            panic!("expected SubjectId");
+        };
+        let Some(NewId::TeacherId(teacher_id)) = apply(
+            &mut data,
+            Op::Teacher(TeacherOp::Add(Teacher {
+                desc: PersonWithContact {
+                    firstname: "Alice".into(),
+                    surname: "Martin".into(),
+                    tel: None,
+                    email: None,
+                },
+                subjects: BTreeSet::from([subject_id]),
+            })),
+        ) else {
+            panic!("expected TeacherId");
+        };
+        apply(
+            &mut data,
+            Op::Slot(SlotOp::AddAfter(
+                None,
+                Slot {
+                    subject_id,
+                    teacher_id,
+                    start_time: SlotStart {
+                        weekday: Weekday(chrono::Weekday::Mon),
+                        start_time: WholeMinuteTime::new(
+                            chrono::NaiveTime::from_hms_opt(14, 0, 0).unwrap(),
+                        )
+                        .unwrap(),
+                    },
+                    extra_info: String::new(),
+                    week_pattern: None,
+                    cost: 0,
+                },
+            )),
+        );
+
+        let params = &data.get_inner_data().params;
+        assert!(!params.periods.is_empty());
+        assert!(!params.subjects.ordered_subject_list.is_empty());
+        assert!(!params.teachers.teacher_map.is_empty());
+        assert!(!params.slots.is_empty());
+
+        for panel in [
+            PanelNumbers::GeneralPlanning,
+            PanelNumbers::Subjects,
+            PanelNumbers::Teachers,
+            PanelNumbers::Slots,
+        ] {
+            assert!(panel.is_advanced(), "{panel:?} should be advanced");
+            assert!(
+                !panel.has_non_default_data(params),
+                "{panel:?} must not auto-appear on non-empty document data"
+            );
+        }
+    }
+
+    #[test]
+    fn extra_settings_auto_reveals_only_for_per_student_limits() {
+        use collomatique_state::InMemoryData;
+        use collomatique_state_colloscopes::settings::{Limits, SoftParam};
+        use collomatique_state_colloscopes::students::Student;
+        use collomatique_state_colloscopes::{
+            Data, NewId, Op, PersonWithContact, SettingsOp, StudentOp,
+        };
+        use std::collections::BTreeSet;
+
+        let mut data = Data::new();
+        let apply = |data: &mut Data, op: Op| -> Option<NewId> {
+            let (annotated, new_id) = data.annotate(op);
+            data.apply(&annotated).expect("test setup op should apply");
+            new_id
+        };
+
+        let custom_limits = Limits {
+            interrogations_per_week_min: None,
+            interrogations_per_week_max: Some(SoftParam {
+                value: 2,
+                soft: false,
+            }),
+            max_interrogations_per_day: None,
+        };
+
+        // Modifying global limits (now edited in Balancing) must NOT auto-reveal ExtraSettings.
+        apply(
+            &mut data,
+            Op::Settings(SettingsOp::SetGlobal(custom_limits.clone())),
+        );
+        assert!(
+            !PanelNumbers::ExtraSettings.has_non_default_data(&data.get_inner_data().params),
+            "ExtraSettings should not auto-reveal when only global limits are customized"
+        );
+
+        // Adding a per-student limit MUST auto-reveal ExtraSettings.
+        let Some(NewId::StudentId(student_id)) = apply(
+            &mut data,
+            Op::Student(StudentOp::Add(Student {
+                desc: PersonWithContact {
+                    firstname: "Jean".into(),
+                    surname: "Dupont".into(),
+                    tel: None,
+                    email: None,
+                },
+                excluded_periods: BTreeSet::new(),
+            })),
+        ) else {
+            panic!("expected StudentId");
+        };
+        apply(
+            &mut data,
+            Op::Settings(SettingsOp::SetStudent(student_id, Some(custom_limits))),
+        );
+        assert!(
+            PanelNumbers::ExtraSettings.has_non_default_data(&data.get_inner_data().params),
+            "ExtraSettings should auto-reveal when at least one student has custom limits"
+        );
+    }
+
+    #[test]
+    fn every_sidebar_section_has_at_least_one_non_advanced_panel() {
+        for section in [
+            SidebarSection::Colloscope,
+            SidebarSection::Constraints,
+            SidebarSection::Tools,
+        ] {
+            assert!(
+                PanelNumbers::iter().any(|p| p.section() == section && !p.is_advanced()),
+                "section {section:?} has no non-advanced panel and would be orphaned in default view"
+            );
         }
     }
 }

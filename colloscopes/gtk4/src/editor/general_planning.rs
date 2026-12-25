@@ -7,10 +7,10 @@ use relm4::{adw, gtk};
 use collomatique_ops::GeneralPlanningUpdateOp;
 
 mod annotation_dialog;
-mod period_cut;
-mod period_duration;
+pub(crate) mod period_cut;
+pub(crate) mod period_duration;
 mod periods_display;
-mod select_start_date;
+pub(crate) mod select_start_date;
 
 #[derive(Debug)]
 pub enum GeneralPlanningInput {
@@ -19,9 +19,8 @@ pub enum GeneralPlanningInput {
         collomatique_state_colloscopes::weeks::Weeks,
     ),
 
-    DeleteFirstWeekClicked,
     EditFirstWeekClicked,
-    FirstWeekChanged(collomatique_time::WeekStart),
+    FirstWeekChanged(Option<collomatique_time::WeekStart>),
 
     AddPeriodClicked,
     WeekCountSelected(usize),
@@ -215,17 +214,6 @@ impl Component for GeneralPlanning {
                                     set_valign: gtk::Align::Center,
                                     set_tooltip_text: Some("Modifier la date de début"),
                                     connect_clicked => GeneralPlanningInput::EditFirstWeekClicked,
-                                },
-
-                                gtk::Button {
-                                    #[watch]
-                                    set_sensitive: model.periods.first_week.is_some(),
-                                    set_icon_name: "edit-delete-symbolic",
-                                    add_css_class: "flat",
-                                    add_css_class: "circular",
-                                    set_valign: gtk::Align::Center,
-                                    set_tooltip_text: Some("Effacer la date de début"),
-                                    connect_clicked => GeneralPlanningInput::DeleteFirstWeekClicked,
                                 },
                             },
                         },
@@ -426,30 +414,23 @@ impl Component for GeneralPlanning {
                     periods_display::EntryInput::UpdateData,
                 );
             }
-            GeneralPlanningInput::DeleteFirstWeekClicked => {
-                sender
-                    .output(GeneralPlanningOutput::UpdateOp(
-                        GeneralPlanningUpdateOp::DeleteFirstWeek,
-                    ))
-                    .unwrap();
-            }
             GeneralPlanningInput::EditFirstWeekClicked => {
                 self.select_start_date_dialog
                     .sender()
                     .send(select_start_date::DialogInput::Show(
-                        match &self.periods.first_week {
-                            Some(date) => date.clone(),
-                            None => collomatique_time::WeekStart::from_today(),
-                        },
+                        self.periods.first_week.clone(),
                     ))
                     .unwrap();
             }
             GeneralPlanningInput::FirstWeekChanged(date) => {
-                sender
-                    .output(GeneralPlanningOutput::UpdateOp(
-                        GeneralPlanningUpdateOp::UpdateFirstWeek(date),
-                    ))
-                    .unwrap();
+                if self.periods.first_week == date {
+                    return;
+                }
+                let op = match date {
+                    Some(date) => GeneralPlanningUpdateOp::UpdateFirstWeek(date),
+                    None => GeneralPlanningUpdateOp::DeleteFirstWeek,
+                };
+                sender.output(GeneralPlanningOutput::UpdateOp(op)).unwrap();
             }
             GeneralPlanningInput::AddPeriodClicked => {
                 self.week_selection_reason = WeekCountSelectionReason::New;
