@@ -24,6 +24,7 @@ use collomatique_ops::{
     TeachersUpdateOp, UpdateOp, WeekPatternsUpdateOp,
 };
 use collomatique_state_colloscopes::colloscope_params::Parameters;
+use collomatique_state_colloscopes::group_lists::{GroupList, GroupListParameters};
 use collomatique_state_colloscopes::slots::Slot;
 use collomatique_state_colloscopes::students::Student;
 use collomatique_state_colloscopes::subjects::SubjectParameters;
@@ -33,6 +34,7 @@ use collomatique_state_colloscopes::{
 };
 
 use crate::editor::PanelNumbers;
+use crate::editor::colloscope_group_lists::edit_dialog as group_list_dialog;
 use crate::editor::general_planning::{period_cut, period_duration, select_start_date};
 use crate::editor::slots::slot_params;
 use crate::editor::subjects::subject_params;
@@ -54,6 +56,7 @@ pub enum DirectEditRequest {
     EditSlot(SlotId),
     AddStudent,
     EditStudent(StudentId),
+    AddGroupList,
 }
 
 #[derive(Debug)]
@@ -69,6 +72,7 @@ pub enum EntityDialogsInput {
     TeacherAccepted(Teacher),
     SlotParamsAccepted(Slot),
     StudentAccepted(Student),
+    GroupListAccepted(GroupList),
     WeekPatternOp(WeekPatternsUpdateOp),
     PresentParent,
 }
@@ -95,6 +99,7 @@ enum ActiveEditKind {
     EditSlot(SlotId),
     AddStudent,
     EditStudent(StudentId),
+    AddGroupList,
 }
 
 #[derive(Debug)]
@@ -116,6 +121,7 @@ pub struct EntityDialogs {
     teacher_dialog: Controller<teacher_dialog::Dialog>,
     slot_params_dialog: Controller<slot_params::Dialog>,
     student_dialog: Controller<student_dialog::Dialog>,
+    group_list_dialog: Controller<group_list_dialog::Dialog>,
 }
 
 impl EntityDialogs {
@@ -245,6 +251,16 @@ impl SimpleComponent for EntityDialogs {
                 student_dialog::DialogOutput::PresentParent => EntityDialogsInput::PresentParent,
             });
 
+        let group_list_dialog = group_list_dialog::Dialog::builder()
+            .transient_for(&parent)
+            .launch(())
+            .forward(sender.input_sender(), |msg| match msg {
+                group_list_dialog::DialogOutput::Accepted(group_list) => {
+                    EntityDialogsInput::GroupListAccepted(group_list)
+                }
+                group_list_dialog::DialogOutput::PresentParent => EntityDialogsInput::PresentParent,
+            });
+
         let model = EntityDialogs {
             params: Parameters::default(),
             week_pattern_ctx: WeekPatternContext::default(),
@@ -257,6 +273,7 @@ impl SimpleComponent for EntityDialogs {
             teacher_dialog,
             slot_params_dialog,
             student_dialog,
+            group_list_dialog,
         };
 
         let widgets = view_output!();
@@ -539,6 +556,23 @@ impl SimpleComponent for EntityDialogs {
                         ))
                         .unwrap();
                 }
+                DirectEditRequest::AddGroupList => {
+                    let mut group_list_params = GroupListParameters::default();
+                    let max_group_count = (self.params.students.student_map.len() as u32)
+                        / (group_list_params.students_per_group.start().get());
+                    let group_count = max_group_count.max(1) as usize;
+                    group_list_params.group_names = vec![None; group_count];
+                    let group_list = GroupList::from_params(group_list_params);
+
+                    self.active_edit = Some(ActiveEdit {
+                        kind: ActiveEditKind::AddGroupList,
+                        panel,
+                    });
+                    self.group_list_dialog
+                        .sender()
+                        .send(group_list_dialog::DialogInput::Show(group_list))
+                        .unwrap();
+                }
             },
             EntityDialogsInput::FirstWeekAccepted(date) => {
                 let Some(ActiveEdit {
@@ -683,6 +717,21 @@ impl SimpleComponent for EntityDialogs {
                 };
                 sender
                     .output(EntityDialogsOutput::UpdateOp(UpdateOp::Students(op), panel))
+                    .unwrap();
+            }
+            EntityDialogsInput::GroupListAccepted(group_list) => {
+                let Some(ActiveEdit {
+                    kind: ActiveEditKind::AddGroupList,
+                    panel,
+                }) = self.active_edit.take()
+                else {
+                    return;
+                };
+                sender
+                    .output(EntityDialogsOutput::UpdateOp(
+                        UpdateOp::GroupLists(GroupListsUpdateOp::AddNewGroupList(group_list)),
+                        panel,
+                    ))
                     .unwrap();
             }
             EntityDialogsInput::WeekPatternOp(op) => {

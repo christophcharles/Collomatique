@@ -85,7 +85,7 @@ pub enum ColloscopeInput {
     AppearanceDialogAccepted(collomatique_ops::DisplayConfigContents),
     UpdateOp(collomatique_ops::UpdateOp),
     DirectEdit(DirectEditRequest),
-    OpenImportPanel,
+    OpenGroupListsAssociations,
     OpenGeneralPlanning,
     OpenSubjects,
     OpenTeachers,
@@ -154,7 +154,7 @@ pub enum ColloscopeCommandOutput {
 pub enum ColloscopeOutput {
     UpdateOp(collomatique_ops::UpdateOp),
     DirectEdit(DirectEditRequest),
-    OpenImportPanel,
+    OpenGroupListsAssociations,
     OpenGeneralPlanning,
     OpenSubjects,
     OpenTeachers,
@@ -1079,8 +1079,8 @@ impl Component for Colloscope {
                     ColloscopeInput::DirectEdit(req)
                 }
                 colloscope_display::DisplayOutput::ZoomChanged(z) => ColloscopeInput::SetZoom(z),
-                colloscope_display::DisplayOutput::OpenImportPanel => {
-                    ColloscopeInput::OpenImportPanel
+                colloscope_display::DisplayOutput::OpenGroupListsAssociations => {
+                    ColloscopeInput::OpenGroupListsAssociations
                 }
                 colloscope_display::DisplayOutput::OpenGeneralPlanning => {
                     ColloscopeInput::OpenGeneralPlanning
@@ -1345,8 +1345,10 @@ impl Component for Colloscope {
             ColloscopeInput::DirectEdit(req) => {
                 sender.output(ColloscopeOutput::DirectEdit(req)).unwrap();
             }
-            ColloscopeInput::OpenImportPanel => {
-                sender.output(ColloscopeOutput::OpenImportPanel).unwrap();
+            ColloscopeInput::OpenGroupListsAssociations => {
+                sender
+                    .output(ColloscopeOutput::OpenGroupListsAssociations)
+                    .unwrap();
             }
             ColloscopeInput::OpenGeneralPlanning => {
                 sender

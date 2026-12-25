@@ -38,7 +38,7 @@ mod associations_display;
 mod associations_layout;
 mod associations_model;
 mod duplicate_dialog;
-mod edit_dialog;
+pub mod edit_dialog;
 mod generate_dialog;
 mod group_list_header_popover;
 mod group_members_popover;

@@ -74,6 +74,7 @@ mod import_assistant;
 mod import_panel;
 mod incompat_exceptions;
 mod incompats;
+mod onboarding_guide;
 mod pairings;
 mod python_repl;
 mod run_python_script;
@@ -120,6 +121,9 @@ struct PendingImportScript {
 pub enum EditorInput {
     SelectPanel(PanelNumbers),
     SetShowAdvancedPanels(bool),
+    ToggleOnboardingGuide(bool),
+    DismissOnboardingGuide,
+    NavigateFromGuide(PanelNumbers),
     ZoomInActivePanel,
     ZoomOutActivePanel,
     ZoomResetActivePanel,
@@ -524,6 +528,10 @@ pub struct EditorPanel {
 
     error_dialog: Controller<error_dialog::Dialog>,
     entity_dialogs: Controller<entity_dialogs::EntityDialogs>,
+    onboarding_guide: Controller<onboarding_guide::OnboardingGuide>,
+    onboarding_guide_visible: bool,
+    onboarding_guide_visible_flag: std::rc::Rc<std::cell::Cell<bool>>,
+    suppress_guide_toggle: std::rc::Rc<std::cell::Cell<bool>>,
 
     general_planning: Controller<general_planning::GeneralPlanning>,
     subjects: Controller<subjects::Subjects>,
@@ -852,6 +860,12 @@ impl EditorPanel {
                 week_pattern_ctx,
             ))
             .unwrap();
+        self.onboarding_guide
+            .sender()
+            .send(onboarding_guide::OnboardingGuideInput::Update(
+                self.data.get_data().get_inner_data().params.clone(),
+            ))
+            .unwrap();
     }
 
     fn generate_undo_tooltip(&self) -> String {
@@ -879,7 +893,15 @@ impl EditorPanel {
             || panel == self.active_panel
     }
 
+    fn set_onboarding_guide_visible(&mut self, visible: bool) {
+        self.onboarding_guide_visible = visible;
+        self.onboarding_guide_visible_flag.set(visible);
+        self.onboarding_guide
+            .emit(onboarding_guide::OnboardingGuideInput::SetVisible(visible));
+    }
+
     fn set_active_panel(&mut self, panel: PanelNumbers, programmatic: bool) {
+        self.set_onboarding_guide_visible(false);
         let changed = self.active_panel != panel;
         self.active_panel = panel;
         if programmatic {
@@ -981,7 +1003,8 @@ impl Component for EditorPanel {
                             set_selection_mode: gtk::SelectionMode::Single,
                             set_margin_top: 4,
                             set_margin_bottom: 8,
-                            connect_row_activated[split_view] => move |_, _| {
+                            connect_row_activated[split_view, sender] => move |_, _| {
+                                sender.input(EditorInput::DismissOnboardingGuide);
                                 if split_view.is_collapsed() {
                                     split_view.set_show_sidebar(false);
                                 }
@@ -1061,6 +1084,14 @@ impl Component for EditorPanel {
                                 connect_clicked => EditorInput::RedoClicked,
                             },
                         },
+                        #[name(guide_toggle)]
+                        pack_start = &gtk::ToggleButton {
+                            set_tooltip_text: Some("Afficher ou masquer le guide de démarrage"),
+                            adw::ButtonContent {
+                                set_icon_name: "help-about-symbolic",
+                                set_label: "Guide",
+                            },
+                        },
                         #[name(menu_button)]
                         pack_end = &gtk::MenuButton {
                             set_icon_name: "open-menu-symbolic",
@@ -1091,10 +1122,17 @@ impl Component for EditorPanel {
                     #[wrap(Some)]
                     #[name(toast_overlay)]
                     set_content = &adw::ToastOverlay {
-                        #[name(main_stack)]
-                        gtk::Stack {
+                        gtk::Overlay {
                             set_hexpand: true,
-                            set_transition_type: gtk::StackTransitionType::SlideUpDown,
+                            set_vexpand: true,
+
+                            #[name(main_stack)]
+                            gtk::Stack {
+                                set_hexpand: true,
+                                set_transition_type: gtk::StackTransitionType::SlideUpDown,
+                            },
+
+                            add_overlay = model.onboarding_guide.widget(),
                         },
                     },
                 },
@@ -1292,7 +1330,9 @@ impl Component for EditorPanel {
                     ColloscopeOutput::DirectEdit(req) => {
                         EditorInput::DirectEdit(req, PanelNumbers::Colloscope)
                     }
-                    ColloscopeOutput::OpenImportPanel => EditorInput::OpenImportPanel,
+                    ColloscopeOutput::OpenGroupListsAssociations => {
+                        EditorInput::OpenGroupListsAssociations
+                    }
                     ColloscopeOutput::OpenGeneralPlanning => EditorInput::OpenGeneralPlanning,
                     ColloscopeOutput::OpenSubjects => EditorInput::OpenSubjects,
                     ColloscopeOutput::OpenTeachers => EditorInput::OpenTeachers,
@@ -1569,6 +1609,26 @@ impl Component for EditorPanel {
                 warning_compact_ids::DialogOutput::PresentParent => EditorInput::PresentParent,
             });
 
+        let onboarding_guide = onboarding_guide::OnboardingGuide::builder()
+            .launch(())
+            .forward(sender.input_sender(), |msg| match msg {
+                onboarding_guide::OnboardingGuideOutput::DirectEdit(req, panel) => {
+                    EditorInput::DirectEdit(req, panel)
+                }
+                onboarding_guide::OnboardingGuideOutput::NavigatePanel(panel) => {
+                    EditorInput::NavigateFromGuide(panel)
+                }
+                onboarding_guide::OnboardingGuideOutput::OpenGroupListsAssociations => {
+                    EditorInput::OpenGroupListsAssociations
+                }
+                onboarding_guide::OnboardingGuideOutput::Dismiss => {
+                    EditorInput::DismissOnboardingGuide
+                }
+            });
+
+        let onboarding_guide_visible_flag = std::rc::Rc::new(std::cell::Cell::new(false));
+        let suppress_guide_toggle = std::rc::Rc::new(std::cell::Cell::new(false));
+
         let mut model = EditorPanel {
             file_name: FileName::NewFile,
             data: AppState::new(Data::new()),
@@ -1587,6 +1647,10 @@ impl Component for EditorPanel {
             pending_script_usage: None,
             error_dialog,
             entity_dialogs,
+            onboarding_guide,
+            onboarding_guide_visible: false,
+            onboarding_guide_visible_flag: std::rc::Rc::clone(&onboarding_guide_visible_flag),
+            suppress_guide_toggle: std::rc::Rc::clone(&suppress_guide_toggle),
             general_planning,
             subjects,
             teachers,
@@ -1616,6 +1680,17 @@ impl Component for EditorPanel {
         };
         let widgets = view_output!();
         recent_menu.attach_to_menu_button(&widgets.menu_button);
+
+        {
+            let toggle_sender = sender.clone();
+            let suppress = std::rc::Rc::clone(&suppress_guide_toggle);
+            widgets.guide_toggle.connect_toggled(move |btn| {
+                if suppress.get() {
+                    return;
+                }
+                toggle_sender.input(EditorInput::ToggleOnboardingGuide(btn.is_active()));
+            });
+        }
 
         // Automatically collapse the sidebar into an overlay drawer on narrow widths.
         let breakpoint = adw::Breakpoint::new(adw::BreakpointCondition::new_length(
@@ -1668,6 +1743,22 @@ impl Component for EditorPanel {
             })),
         );
         shortcut_controller.add_shortcut(toggle_sidebar_shortcut);
+        {
+            let dismiss_sender = sender.clone();
+            let visible_flag = std::rc::Rc::clone(&onboarding_guide_visible_flag);
+            let dismiss_guide_shortcut = gtk::Shortcut::new(
+                gtk::ShortcutTrigger::parse_string("Escape"),
+                Some(gtk::CallbackAction::new(move |_, _| {
+                    if visible_flag.get() {
+                        dismiss_sender.input(EditorInput::DismissOnboardingGuide);
+                        gtk::glib::Propagation::Stop
+                    } else {
+                        gtk::glib::Propagation::Proceed
+                    }
+                })),
+            );
+            shortcut_controller.add_shortcut(dismiss_guide_shortcut);
+        }
         {
             let sender_in = sender.clone();
             let sender_out = sender.clone();
@@ -1786,6 +1877,17 @@ impl Component for EditorPanel {
             EditorInput::SetShowAdvancedPanels(show) => {
                 self.show_advanced_panels = show;
             }
+            EditorInput::ToggleOnboardingGuide(visible) => {
+                self.set_onboarding_guide_visible(visible);
+            }
+            EditorInput::DismissOnboardingGuide => {
+                if self.onboarding_guide_visible {
+                    self.set_onboarding_guide_visible(false);
+                }
+            }
+            EditorInput::NavigateFromGuide(panel) => {
+                self.set_active_panel(panel, true);
+            }
             EditorInput::ZoomInActivePanel => match self.active_panel {
                 PanelNumbers::Colloscope => {
                     self.colloscope.emit(colloscope::ColloscopeInput::ZoomIn);
@@ -1845,6 +1947,9 @@ impl Component for EditorPanel {
                 self.dirty = false;
                 self.bump_import_flow();
                 self.set_active_panel(PanelNumbers::Colloscope, true);
+                let guide_status =
+                    onboarding_guide::OnboardingStatus::from_params(&data.get_inner_data().params);
+                self.set_onboarding_guide_visible(!guide_status.all_ready());
                 self.update_data(DataUpdate::Replace(AppState::new(data)));
                 self.colloscope
                     .sender()
@@ -2668,6 +2773,13 @@ impl Component for EditorPanel {
         let target_name = self.active_panel.panel_name();
         if widgets.main_stack.visible_child_name().as_deref() != Some(target_name) {
             widgets.main_stack.set_visible_child_name(target_name);
+        }
+        if widgets.guide_toggle.is_active() != self.onboarding_guide_visible {
+            self.suppress_guide_toggle.set(true);
+            widgets
+                .guide_toggle
+                .set_active(self.onboarding_guide_visible);
+            self.suppress_guide_toggle.set(false);
         }
         self.sync_sidebar(&widgets.sidebar_list);
     }

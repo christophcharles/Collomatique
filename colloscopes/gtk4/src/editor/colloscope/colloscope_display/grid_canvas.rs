@@ -6,7 +6,7 @@ use gtk::graphene;
 use gtk::pango;
 use gtk::prelude::{
     AdjustmentExt, EventControllerExt, GestureDragExt, GestureExt, GestureSingleExt, SnapshotExt,
-    WidgetExt, WidgetExtManual,
+    SnapshotExtManual, WidgetExt, WidgetExtManual,
 };
 use gtk::subclass::prelude::*;
 use relm4::gtk;
@@ -291,6 +291,7 @@ impl ReorderGapState {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) enum OpenPopoverTarget {
     Cell(SlotId, WeekId),
+    NoGroupListRegion(SubjectId, PeriodId),
     WeekHeader(WeekId),
     PeriodHeader(PeriodId),
     SlotCell(SlotId),
@@ -302,6 +303,7 @@ pub(super) enum OpenPopoverTarget {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum OpenCoords {
     Cell { row: usize, col: usize },
+    NoGroupListRegion { region_idx: usize },
     WeekHeader { col: usize },
     PeriodHeader { period_idx: usize },
     SlotCell { row: usize },
@@ -311,6 +313,7 @@ enum OpenCoords {
 }
 
 type CellClickCallback = Box<dyn Fn(SlotId, WeekId, gdk::Rectangle)>;
+type NoGroupListRegionClickCallback = Box<dyn Fn(SubjectId, PeriodId, gdk::Rectangle)>;
 type WeekHeaderClickCallback = Box<dyn Fn(WeekId, gdk::Rectangle)>;
 type PeriodHeaderClickCallback = Box<dyn Fn(PeriodId, gdk::Rectangle)>;
 type SlotCellClickCallback = Box<dyn Fn(SlotId, gdk::Rectangle)>;
@@ -351,6 +354,7 @@ mod imp {
         pub(super) vadj: gtk::Adjustment,
         pub(super) syncing_adj: Cell<bool>,
         pub(super) on_cell_clicked: RefCell<Option<CellClickCallback>>,
+        pub(super) on_no_group_list_region_clicked: RefCell<Option<NoGroupListRegionClickCallback>>,
         pub(super) on_week_header_clicked: RefCell<Option<WeekHeaderClickCallback>>,
         pub(super) on_period_header_clicked: RefCell<Option<PeriodHeaderClickCallback>>,
         pub(super) on_slot_cell_clicked: RefCell<Option<SlotCellClickCallback>>,
@@ -391,6 +395,7 @@ mod imp {
                 vadj: gtk::Adjustment::new(0.0, 0.0, 0.0, 32.0, 160.0, 0.0),
                 syncing_adj: Cell::new(false),
                 on_cell_clicked: RefCell::new(None),
+                on_no_group_list_region_clicked: RefCell::new(None),
                 on_week_header_clicked: RefCell::new(None),
                 on_period_header_clicked: RefCell::new(None),
                 on_slot_cell_clicked: RefCell::new(None),
@@ -713,6 +718,13 @@ impl ColloscopeGridCanvas {
         *self.imp().on_empty_subject_row_clicked.borrow_mut() = Some(Box::new(f));
     }
 
+    pub fn set_on_no_group_list_region_clicked<F>(&self, f: F)
+    where
+        F: Fn(SubjectId, PeriodId, gdk::Rectangle) + 'static,
+    {
+        *self.imp().on_no_group_list_region_clicked.borrow_mut() = Some(Box::new(f));
+    }
+
     pub fn set_on_teachers_corner_clicked<F>(&self, f: F)
     where
         F: Fn(gdk::Rectangle) + 'static,
@@ -888,6 +900,9 @@ impl ColloscopeGridCanvas {
                 OpenPopoverTarget::Cell(slot_id, week_id) => model
                     .find_cell_coords(slot_id, week_id)
                     .map(|(row, col)| OpenCoords::Cell { row, col }),
+                OpenPopoverTarget::NoGroupListRegion(subject_id, period_id) => model
+                    .find_no_group_list_region_idx(subject_id, period_id)
+                    .map(|region_idx| OpenCoords::NoGroupListRegion { region_idx }),
                 OpenPopoverTarget::WeekHeader(week_id) => model
                     .find_week_col(week_id)
                     .map(|col| OpenCoords::WeekHeader { col }),
@@ -1116,13 +1131,14 @@ impl ColloscopeGridCanvas {
             let cursor = {
                 let model = imp.model.borrow();
                 match target {
-                    HitTarget::Cell { row, col } => model
+                    HitTarget::Cell { row, col } => (model
                         .rows
                         .get(row)
                         .and_then(|r| r.as_slot())
                         .and_then(|r| r.cells.get(col))
                         .is_some_and(|c| c.is_clickable())
-                        .then_some("pointer"),
+                        || model.find_no_group_list_region_at(row, col).is_some())
+                    .then_some("pointer"),
                     HitTarget::WeekHeader { col } => (col < model.weeks.len()).then_some("pointer"),
                     HitTarget::PeriodHeader { period_idx } => {
                         (period_idx < model.periods.len()).then_some("pointer")
@@ -1925,6 +1941,67 @@ impl ColloscopeGridCanvas {
         let target = imp.layout.borrow().hit_test(lx, ly, sx, sy, vw, vh, frozen);
         match target {
             HitTarget::Cell { row, col } => {
+                let no_group_list = {
+                    let model = imp.model.borrow();
+                    model.find_no_group_list_region_at(row, col).map(|idx| {
+                        let r = &model.no_group_list_regions[idx];
+                        (
+                            r.subject_id,
+                            r.period_id,
+                            r.first_row,
+                            r.row_count,
+                            r.first_col,
+                            r.col_count,
+                        )
+                    })
+                };
+                if let Some((subject_id, period_id, first_row, row_count, first_col, col_count)) =
+                    no_group_list
+                {
+                    let rect = {
+                        let layout = imp.layout.borrow();
+                        let eff_left = if layout.effective_freeze_left(vw, frozen) {
+                            layout.frozen_left_w
+                        } else {
+                            0.0
+                        };
+                        let eff_top = if layout.effective_freeze_top(vh, frozen) {
+                            layout.frozen_top_h
+                        } else {
+                            0.0
+                        };
+                        let rx = layout.week_col_x[first_col];
+                        let rw = col_count as f64 * layout.week_col_w;
+                        let ry = layout.row_y[first_row];
+                        let last_row = first_row + row_count - 1;
+                        let rh = layout.row_y[last_row] + layout.row_height(last_row) - ry;
+
+                        let vis_l = (rx - sx).max(eff_left);
+                        let vis_r = (rx + rw - sx).min(vw);
+                        let vis_t = (ry - sy).max(eff_top);
+                        let vis_b = (ry + rh - sy).min(vh);
+                        if vis_r > vis_l && vis_b > vis_t {
+                            let pill_h = 24.0_f64.min((vis_b - vis_t).max(4.0));
+                            let pill_w = 220.0_f64.min((vis_r - vis_l).max(4.0));
+                            Some(Rect {
+                                x: (vis_l + vis_r - pill_w) * 0.5,
+                                y: (vis_t + vis_b - pill_h) * 0.5,
+                                width: pill_w,
+                                height: pill_h,
+                            })
+                        } else {
+                            layout.cell_viewport_rect(row, col, sx, sy, vw, vh, frozen)
+                        }
+                    };
+                    let Some(rect) = rect else {
+                        return;
+                    };
+                    if let Some(cb) = imp.on_no_group_list_region_clicked.borrow().as_ref() {
+                        cb(subject_id, period_id, rect_to_gdk(rect, z));
+                    }
+                    return;
+                }
+
                 let clicked = {
                     let model = imp.model.borrow();
                     model
@@ -2203,13 +2280,19 @@ impl ColloscopeGridCanvas {
         let target = imp.layout.borrow().hit_test(lx, ly, sx, sy, vw, vh, frozen);
         let model = imp.model.borrow();
         let text: Option<String> = match target {
-            HitTarget::Cell { row, col } => model
-                .rows
-                .get(row)
-                .and_then(|r| r.as_slot())
-                .and_then(|r| r.cells.get(col))
-                .zip(model.weeks.get(col))
-                .map(|(cell, week)| cell.tooltip(week)),
+            HitTarget::Cell { row, col } => {
+                if let Some(region_idx) = model.find_no_group_list_region_at(row, col) {
+                    Some(model.no_group_list_regions[region_idx].tooltip())
+                } else {
+                    model
+                        .rows
+                        .get(row)
+                        .and_then(|r| r.as_slot())
+                        .and_then(|r| r.cells.get(col))
+                        .zip(model.weeks.get(col))
+                        .map(|(cell, week)| cell.tooltip(week))
+                }
+            }
             HitTarget::WeekHeader { col } => model.weeks.get(col).map(|w| w.header_tooltip()),
             HitTarget::PeriodHeader { period_idx } => {
                 model.periods.get(period_idx).map(|p| p.header_tooltip())
@@ -2329,6 +2412,14 @@ impl ColloscopeGridCanvas {
             Some(OpenCoords::Cell { row, col }) => Some((row, col)),
             _ => None,
         };
+        let open_no_group_list_region = match open_target {
+            Some(OpenCoords::NoGroupListRegion { region_idx }) => Some(region_idx),
+            _ => None,
+        };
+        let hovered_no_group_list_region = match hovered {
+            HitTarget::Cell { row, col } => model.find_no_group_list_region_at(row, col),
+            _ => None,
+        };
         let open_row = match open_target {
             Some(OpenCoords::Cell { row, .. } | OpenCoords::SlotCell { row }) => Some(row),
             _ => None,
@@ -2387,10 +2478,14 @@ impl ColloscopeGridCanvas {
                 &vis_cols,
                 hovered,
                 open_cell,
+                hovered_no_group_list_region,
+                open_no_group_list_region,
                 active_row,
                 scroll_x,
                 scroll_y,
+                eff_left,
                 eff_top,
+                vw,
                 vh,
                 freeze_left,
                 gap_state,
@@ -2656,10 +2751,14 @@ impl ColloscopeGridCanvas {
         vis_cols: &std::ops::Range<usize>,
         hovered: HitTarget,
         open_cell: Option<(usize, usize)>,
+        hovered_no_group_list_region: Option<usize>,
+        open_no_group_list_region: Option<usize>,
         active_row: Option<usize>,
         scroll_x: f64,
         scroll_y: f64,
+        eff_left: f64,
         eff_top: f64,
+        vw: f64,
         vh: f64,
         freeze_left: bool,
         gap_state: Option<&ReorderGapState>,
@@ -2991,6 +3090,110 @@ impl ColloscopeGridCanvas {
                 cr.line_to(cx + layout.week_col_w - 0.5, bottom_y);
                 let _ = cr.stroke();
             }
+        }
+
+        // Clickable hint pills for (subject, period) blocks missing a group list
+        let visible_body_left = scroll_x + eff_left;
+        let visible_body_right = scroll_x + vw;
+        for (region_idx, region) in model.no_group_list_regions.iter().enumerate() {
+            let region_row_end = region.first_row + region.row_count;
+            let region_col_end = region.first_col + region.col_count;
+            if region_row_end <= vis_rows.start
+                || region.first_row >= vis_rows.end
+                || region_col_end <= vis_cols.start
+                || region.first_col >= vis_cols.end
+            {
+                continue;
+            }
+            if dimmed_subject_block == Some(region.subject_block_index) {
+                continue;
+            }
+
+            let rx = layout.week_col_x[region.first_col];
+            let rw = region.col_count as f64 * layout.week_col_w;
+            let ry = shifted_row_y(model, layout, gap_state, region.first_row);
+            let last_row = region_row_end - 1;
+            let rh = shifted_row_y(model, layout, gap_state, last_row)
+                + layout.row_height(last_row)
+                - ry;
+
+            let is_hovered = hovered_no_group_list_region == Some(region_idx);
+            let is_open = open_no_group_list_region == Some(region_idx);
+            if is_hovered || is_open {
+                let alpha = if is_open { 0.11 } else { 0.08 };
+                snapshot.append_color(
+                    &pal.accent.to_rgba(alpha),
+                    &graphene::Rect::new(rx as f32, ry as f32, rw as f32, rh as f32),
+                );
+            }
+
+            let vis_l = rx.max(visible_body_left);
+            let vis_r = (rx + rw).min(visible_body_right);
+            let vis_t = ry.max(visible_body_top);
+            let vis_b = (ry + rh).min(visible_body_bottom);
+            let avail_w = vis_r - vis_l;
+            let avail_h = vis_b - vis_t;
+            if avail_w < 28.0 || avail_h < 18.0 {
+                continue;
+            }
+
+            let max_pill_w = (avail_w - 12.0).max(20.0);
+            let pill_h_pad = 10.0;
+            let full_layout = self.create_pango_layout(Some(region.hint_text()));
+            full_layout.set_font_description(Some(&fonts.italic_small));
+            let (full_tw, full_th) = full_layout.pixel_size();
+            let (chosen_text, text_w, text_h) = if (full_tw as f64 + pill_h_pad * 2.0) <= max_pill_w
+            {
+                (region.hint_text(), full_tw as f64, full_th as f64)
+            } else {
+                let short_layout = self.create_pango_layout(Some(region.short_hint_text()));
+                short_layout.set_font_description(Some(&fonts.italic_small));
+                let (short_tw, short_th) = short_layout.pixel_size();
+                (region.short_hint_text(), short_tw as f64, short_th as f64)
+            };
+
+            let pill_w = (text_w + pill_h_pad * 2.0).min(max_pill_w);
+            let pill_h = (text_h + 6.0).min((avail_h - 4.0).max(16.0));
+            let pill_x = vis_l + (avail_w - pill_w) * 0.5;
+            let pill_y = vis_t + (avail_h - pill_h) * 0.5;
+
+            let pill_rect =
+                graphene::Rect::new(pill_x as f32, pill_y as f32, pill_w as f32, pill_h as f32);
+            let rounded = gtk::gsk::RoundedRect::from_rect(pill_rect, 6.0);
+
+            snapshot.push_rounded_clip(&rounded);
+            snapshot.append_color(&pal.header_bg.to_rgba(0.94), &pill_rect);
+            if is_hovered || is_open {
+                snapshot.append_color(&pal.accent.to_rgba(0.10), &pill_rect);
+            }
+            snapshot.pop();
+
+            let (border_color, border_w) = if is_open {
+                (pal.accent.to_rgba(0.95), 1.5_f32)
+            } else if is_hovered {
+                (pal.accent.to_rgba(0.85), 1.25_f32)
+            } else {
+                (pal.border_strong.to_rgba(0.9), 1.0_f32)
+            };
+            snapshot.append_border(&rounded, &[border_w; 4], &[border_color; 4]);
+
+            let fg = if is_hovered || is_open {
+                pal.header_bg.contrasting_text()
+            } else {
+                pal.header_bg.muted_text()
+            };
+            self.draw_text_alpha(
+                snapshot,
+                chosen_text,
+                &fonts.italic_small,
+                fg,
+                1.0,
+                pill_x + 4.0,
+                pill_y,
+                (pill_w - 8.0).max(1.0),
+                pill_h,
+                pango::Alignment::Center,
+            );
         }
 
         // Animated insertion bands across week columns
