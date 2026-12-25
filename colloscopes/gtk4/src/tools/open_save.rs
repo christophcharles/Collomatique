@@ -30,7 +30,7 @@ impl ParentWindowHandle {
                 .surface()?
                 .downcast::<gdk4_win32::Win32Surface>()
                 .ok()?;
-            let hwnd = std::num::NonZeroIsize::new(surface.handle().0)?;
+            let hwnd = std::num::NonZeroIsize::new(surface.handle().0 as isize)?;
             Some(ParentWindowHandle { hwnd })
         }
         #[cfg(not(windows))]
