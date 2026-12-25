@@ -69,6 +69,7 @@ impl InnerData {
         self.params.slot_pairings.collect_ids(ids);
         self.params.balancing.collect_ids(ids);
         self.colloscope.collect_ids(ids);
+        self.display_config.collect_ids(ids);
         // `export_config` holds no ids.
     }
 
@@ -77,6 +78,7 @@ impl InnerData {
         let InnerData {
             params,
             colloscope,
+            display_config,
             export_config,
         } = self;
         InnerData {
@@ -97,6 +99,7 @@ impl InnerData {
                 balancing: params.balancing.remap_ids(map),
             },
             colloscope: colloscope.remap_ids(map),
+            display_config: display_config.remap_ids(map),
             export_config,
         }
     }
@@ -108,14 +111,13 @@ mod tests {
     use crate::Data;
     use crate::balancing::{Balancing, BalancingOptions};
     use crate::colloscope_params::Parameters;
-    use crate::group_lists::{
-        GroupList, GroupListFilling, GroupListParameters, GroupLists, PrefilledGroup,
-    };
+    use crate::display_config::TextOrientation;
+    use crate::group_lists::{GroupList, GroupListParameters, GroupLists};
     use crate::ids::{
         GroupListId, IncompatId, PairingRuleId, PeriodId, SlotId, SlotPairingRuleId, StudentId,
         SubjectId, TeacherId, WeekId, WeekPatternId,
     };
-    use crate::incompats::{Incompatibility, Incompats};
+    use crate::incompats::{IncompatLevel, Incompatibility, Incompats};
     use crate::non_empty_range::NonEmptyRangeInclusive;
     use crate::pairings::{PairingRule, Pairings, RulePart};
     use crate::periods::Periods;
@@ -224,6 +226,7 @@ mod tests {
                             interrogation_parameters: Some(interrogation_parameters()),
                         },
                         excluded_periods: BTreeSet::new(),
+                        week_pattern: None,
                     },
                 ),
                 (
@@ -234,6 +237,7 @@ mod tests {
                             interrogation_parameters: Some(interrogation_parameters()),
                         },
                         excluded_periods: BTreeSet::from([period_b]),
+                        week_pattern: None,
                     },
                 ),
             ]
@@ -351,54 +355,39 @@ mod tests {
                     ],
                     minimum_free_slots: NonZeroU32::new(1).unwrap(),
                     week_pattern_id: Some(week_pattern),
+                    level: IncompatLevel::Hard,
                 },
             )]
             .into_iter()
             .collect(),
+            overrides: [((period_a, student_a, incompat), IncompatLevel::Soft)]
+                .into_iter()
+                .collect(),
         };
 
         let group_lists = GroupLists {
             group_list_map: [
                 (
                     group_list_a,
-                    GroupList::new(
-                        GroupListParameters {
-                            name: "Groupes A".into(),
-                            students_per_group: NonEmptyRangeInclusive::new(
-                                NonZeroU32::new(1).unwrap()..=NonZeroU32::new(3).unwrap(),
-                            )
-                            .expect("statically non-empty"),
-                            group_names: vec![None, None],
-                        },
-                        GroupListFilling::Automatic {
-                            excluded_students: BTreeSet::from([student_c]),
-                        },
-                    )
-                    .expect("an automatic filling is always consistent"),
+                    GroupList::from_params(GroupListParameters {
+                        name: "Groupes A".into(),
+                        students_per_group: NonEmptyRangeInclusive::new(
+                            NonZeroU32::new(1).unwrap()..=NonZeroU32::new(3).unwrap(),
+                        )
+                        .expect("statically non-empty"),
+                        group_names: vec![None, None],
+                    }),
                 ),
                 (
                     group_list_b,
-                    GroupList::new(
-                        GroupListParameters {
-                            name: "Groupes B".into(),
-                            students_per_group: NonEmptyRangeInclusive::new(
-                                NonZeroU32::new(1).unwrap()..=NonZeroU32::new(3).unwrap(),
-                            )
-                            .expect("statically non-empty"),
-                            group_names: vec![None, None],
-                        },
-                        GroupListFilling::Prefilled {
-                            groups: vec![
-                                PrefilledGroup {
-                                    students: BTreeSet::from([student_a]),
-                                },
-                                PrefilledGroup {
-                                    students: BTreeSet::from([student_b]),
-                                },
-                            ],
-                        },
-                    )
-                    .expect("two groups for two names, no student twice"),
+                    GroupList::from_params(GroupListParameters {
+                        name: "Groupes B".into(),
+                        students_per_group: NonEmptyRangeInclusive::new(
+                            NonZeroU32::new(1).unwrap()..=NonZeroU32::new(3).unwrap(),
+                        )
+                        .expect("statically non-empty"),
+                        group_names: vec![None, None],
+                    }),
                 ),
             ]
             .into_iter()
@@ -480,6 +469,27 @@ mod tests {
             group_list_a,
             BTreeMap::from([(student_a, 0), (student_b, 1)]),
         );
+        colloscope.set_group_list(
+            group_list_b,
+            BTreeMap::from([(student_a, 0), (student_b, 1)]),
+        );
+
+        let display_config = crate::display_config::DisplayConfig {
+            palette: crate::display_config::DisplayPalette::default(),
+            week_colors: [(
+                week_a,
+                crate::display_config::Color {
+                    red: 180,
+                    green: 210,
+                    blue: 255,
+                },
+            )]
+            .into_iter()
+            .collect(),
+            slot_orientations: [(slot_b, TextOrientation::Horizontal)]
+                .into_iter()
+                .collect(),
+        };
 
         InnerData {
             params: Parameters {
@@ -499,6 +509,7 @@ mod tests {
                 balancing,
             },
             colloscope,
+            display_config,
             export_config: crate::export_config::ExportConfig::default(),
         }
     }

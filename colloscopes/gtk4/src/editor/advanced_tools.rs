@@ -1,9 +1,10 @@
 use std::path::PathBuf;
 
-use gtk::prelude::{BoxExt, ButtonExt, Cast, WidgetExt};
+use adw::prelude::{ActionRowExt, PreferencesRowExt};
+use gtk::prelude::{BoxExt, ButtonExt, Cast, GridExt, ListBoxRowExt, WidgetExt};
 use relm4::gtk::prelude::OrientableExt;
 use relm4::{Component, ComponentController, ComponentParts, ComponentSender, Controller};
-use relm4::{RelmWidgetExt, adw, gtk};
+use relm4::{adw, gtk};
 
 use collomatique_constraints_colloscopes::IlpInnerProblem;
 
@@ -238,6 +239,7 @@ pub enum AdvancedToolsInput {
     /// configured with.
     ResetMpsExportConfig,
     CompactIdsClicked,
+    AnonymizeNamesClicked,
     /// A dialog of this panel just closed. The panel hosts no window of its
     /// own, so it passes the request up to the editor.
     PresentParent,
@@ -254,95 +256,72 @@ pub enum AdvancedToolsOutput {
     MpsExportSuccessful(PathBuf),
     MpsExportFailed(PathBuf, String),
     CompactIdsClicked,
+    AnonymizeNamesClicked,
     /// A dialog of this panel just closed: the window underneath should be
     /// brought back to the front, because Windows will not do it on its own.
     PresentParent,
 }
 
 impl AdvancedTools {
-    /// Every statistic line, as one markup block.
-    ///
-    /// A single label rather than one widget per line: the set is fixed and
-    /// purely textual, so there is nothing to gain from separate widgets.
-    fn generate_stats_text(&self) -> String {
-        let stats = &self.stats;
+    fn weeks_stat(&self) -> String {
+        format!(
+            "{} (dont {} avec colles)",
+            self.stats.weeks, self.stats.interrogation_weeks
+        )
+    }
 
-        let mut lines = vec![
-            format!("<b>Périodes :</b> {}", stats.periods),
-            format!(
-                "<b>Semaines :</b> {} (dont {} avec colles)",
-                stats.weeks, stats.interrogation_weeks
-            ),
-            format!(
-                "<b>Matières :</b> {} (dont {} avec colles)",
-                stats.subjects, stats.subjects_with_interrogations
-            ),
-            format!("<b>Colleurs :</b> {}", stats.teachers),
-            format!("<b>Élèves :</b> {}", stats.students),
-            format!("<b>Modèles de périodicité :</b> {}", stats.week_patterns),
-            format!("<b>Créneaux de colles :</b> {}", stats.slots),
-            format!("<b>Incompatibilités horaires :</b> {}", stats.incompats),
-            format!("<b>Listes de groupes :</b> {}", stats.group_lists),
-            format!("<b>Appariements de matières :</b> {}", stats.pairing_rules),
-            format!(
-                "<b>Appariements de créneaux :</b> {}",
-                stats.slot_pairing_rules
-            ),
-            format!(
-                "<b>Inscriptions dans les matières :</b> {}",
-                stats.assignments
-            ),
-            format!(
-                "<b>Colles placées :</b> {} (sur {} possibles)",
-                stats.placed_interrogations, stats.possible_interrogations
-            ),
-            format!(
-                "<b>Identifiants :</b> {} entités, plus grand identifiant : {}",
-                stats.entity_count,
-                match stats.max_id {
-                    Some(id) => id.to_string(),
-                    None => "aucun".to_string(),
-                }
-            ),
-        ];
+    fn subjects_stat(&self) -> String {
+        format!(
+            "{} (dont {} avec colles)",
+            self.stats.subjects, self.stats.subjects_with_interrogations
+        )
+    }
 
+    fn placed_interrogations_stat(&self) -> String {
+        format!(
+            "{} (sur {} possibles)",
+            self.stats.placed_interrogations, self.stats.possible_interrogations
+        )
+    }
+
+    fn ids_stat(&self) -> String {
+        format!(
+            "{} entités, plus grand identifiant : {}",
+            self.stats.entity_count,
+            match self.stats.max_id {
+                Some(id) => id.to_string(),
+                None => "aucun".to_string(),
+            }
+        )
+    }
+
+    fn ilp_variables_stat(&self) -> String {
         match &self.ilp_info {
-            Some(info) => {
-                lines.push(format!(
-                    "<b>Variables ILP :</b> {} ({} de base, {} intermédiaires, {} auxiliaires)",
-                    info.total_variables(),
-                    info.base_variables,
-                    info.extra_variables,
-                    info.helper_variables,
-                ));
-                lines.push(format!(
-                    "<b>Contraintes ILP :</b> {} ({} du modèle, {} de définition)",
-                    info.total_constraints(),
-                    info.user_constraints,
-                    info.defining_constraints,
-                ));
-            }
-            None => {
-                lines.push("<b>Variables ILP :</b> non calculées".to_string());
-                lines.push("<b>Contraintes ILP :</b> non calculées".to_string());
-            }
+            Some(info) => format!(
+                "{} ({} de base, {} intermédiaires, {} auxiliaires)",
+                info.total_variables(),
+                info.base_variables,
+                info.extra_variables,
+                info.helper_variables,
+            ),
+            None => String::from("Non calculées"),
         }
-
-        lines.join("\n")
     }
 
-    /// The one line under the "Interpréteur Python" title.
-    fn generate_python_text(&self) -> String {
-        let origin = if self.python.bundled {
-            "fourni avec Collomatique"
-        } else {
-            "installé sur le système"
-        };
-
-        format!("<b>Python :</b> {} ({})", self.python.version, origin)
+    fn ilp_constraints_stat(&self) -> String {
+        match &self.ilp_info {
+            Some(info) => format!(
+                "{} ({} du modèle, {} de définition)",
+                info.total_constraints(),
+                info.user_constraints,
+                info.defining_constraints,
+            ),
+            None => String::from("Non calculées"),
+        }
     }
 
-    /// The line under the version: where extra modules come from.
+    /// Subtitle under "Interpréteur Python": version, origin, and where extra
+    /// modules come from.
     ///
     /// Two situations needing two different answers. With a Python of our own
     /// there is a directory of ours to install into, and a button to do it.
@@ -351,11 +330,26 @@ impl AdvancedTools {
     /// pip outright (PEP 668). The sentence names the way out rather than the
     /// packaging we are missing -- someone running a distribution package does
     /// not need to hear the word "flatpak".
-    fn generate_python_packages_text(&self) -> &'static str {
-        if self.python.bundled {
+    fn generate_python_subtitle(&self) -> String {
+        let origin = if self.python.bundled {
+            "fourni avec Collomatique"
+        } else {
+            "installé sur le système"
+        };
+        let packages = if self.python.bundled {
             "Les modules supplémentaires s'installent dans votre espace personnel, à côté des réglages de Collomatique."
         } else {
             "Les modules supplémentaires s'installent avec le gestionnaire de paquets de votre distribution."
+        };
+
+        format!("Python {} ({}). {}", self.python.version, origin, packages)
+    }
+
+    fn export_mps_tooltip(&self) -> &'static str {
+        if self.ilp_info.is_some() {
+            "Exporter le problème d'optimisation au format MPS"
+        } else {
+            "Aucun problème ILP calculé pour le moment"
         }
     }
 }
@@ -372,161 +366,565 @@ impl Component for AdvancedTools {
         gtk::ScrolledWindow {
             set_hexpand: true,
             set_vexpand: true,
-            gtk::Box {
-                set_margin_top: 30,
-                set_orientation: gtk::Orientation::Horizontal,
-                set_hexpand: true,
-                set_spacing: 0,
-                gtk::Box {
+            set_policy: (gtk::PolicyType::Automatic, gtk::PolicyType::Automatic),
+
+            adw::Clamp {
+                set_maximum_size: 840,
+                set_tightening_threshold: 600,
+
+                #[wrap(Some)]
+                set_child = &gtk::Box {
                     set_hexpand: true,
-                    set_valign: gtk::Align::Start,
-                    set_spacing: 10,
                     set_orientation: gtk::Orientation::Vertical,
-                    gtk::Label {
-                        set_label: "<b><i><big>Statistiques du document</big></i></b>",
-                        set_use_markup: true,
-                        set_margin_all: 5,
-                        set_margin_bottom: 10,
-                    },
-                    gtk::Label {
-                        set_halign: gtk::Align::Start,
-                        set_margin_start: 10,
-                        set_margin_end: 10,
-                        set_use_markup: true,
-                        #[watch]
-                        set_label: &model.generate_stats_text(),
-                    },
-                    gtk::Label {
-                        add_css_class: "warning",
-                        set_halign: gtk::Align::Start,
-                        set_margin_start: 10,
-                        set_margin_end: 10,
-                        set_margin_top: 10,
-                        set_wrap: true,
-                        set_label: "⚠ Ce document ne peut pas être enregistré tel quel : certains de ses identifiants dépassent la capacité du format de fichier. Le bouton « Compacter les identifiants » ci-dessous les renumérote et rend l'enregistrement possible.",
+                    set_margin_top: 24,
+                    set_margin_bottom: 32,
+                    set_margin_start: 18,
+                    set_margin_end: 18,
+                    set_spacing: 28,
+
+                    // Warning banner when ID compaction is required before saving
+                    gtk::Box {
+                        add_css_class: "card",
+                        set_orientation: gtk::Orientation::Horizontal,
+                        set_spacing: 12,
                         #[watch]
                         set_visible: model.stats.needs_compaction,
-                    },
-                },
-                // The two columns are what the horizontal separator used to be:
-                // a line between the figures of the document and what can be
-                // done to it.
-                gtk::Separator {
-                    set_orientation: gtk::Orientation::Vertical,
-                },
-                gtk::Box {
-                    set_hexpand: true,
-                    set_valign: gtk::Align::Start,
-                    set_spacing: 10,
-                    set_orientation: gtk::Orientation::Vertical,
-                    gtk::Label {
-                        set_label: "<b><i><big>Outils</big></i></b>",
-                        set_use_markup: true,
-                        set_margin_all: 5,
-                        set_margin_bottom: 10,
-                    },
-                    gtk::Button {
-                        add_css_class: "frame",
-                        add_css_class: "warning",
-                        set_hexpand: true,
-                        set_margin_start: 10,
-                        set_margin_end: 10,
-                        set_size_request: (-1, 40),
-                        #[watch]
-                        set_sensitive: model.ilp_info.is_some(),
-                        adw::ButtonContent {
-                            set_icon_name: "document-send-symbolic",
-                            set_label: "Exporter le problème ILP (MPS)",
+
+                        gtk::Box {
+                            set_orientation: gtk::Orientation::Horizontal,
+                            set_spacing: 12,
+                            set_hexpand: true,
+                            set_margin_top: 14,
+                            set_margin_bottom: 14,
+                            set_margin_start: 16,
+                            set_margin_end: 16,
+
+                            gtk::Image {
+                                set_icon_name: Some("dialog-warning-symbolic"),
+                                set_pixel_size: 24,
+                                set_valign: gtk::Align::Center,
+                                add_css_class: "warning",
+                            },
+
+                            gtk::Box {
+                                set_orientation: gtk::Orientation::Vertical,
+                                set_hexpand: true,
+                                set_spacing: 2,
+                                set_valign: gtk::Align::Center,
+
+                                gtk::Label {
+                                    add_css_class: "heading",
+                                    add_css_class: "warning",
+                                    set_halign: gtk::Align::Start,
+                                    set_xalign: 0.0,
+                                    set_wrap: true,
+                                    set_label: "Compaction des identifiants requise",
+                                },
+
+                                gtk::Label {
+                                    set_halign: gtk::Align::Start,
+                                    set_xalign: 0.0,
+                                    set_wrap: true,
+                                    set_label: "Ce document ne peut pas être enregistré tel quel : certains identifiants dépassent la capacité du format de fichier. Compactez-les pour rendre l'enregistrement possible.",
+                                },
+                            },
+
+                            gtk::Button {
+                                set_valign: gtk::Align::Center,
+                                set_label: "Compacter",
+                                connect_clicked => AdvancedToolsInput::CompactIdsClicked,
+                            },
                         },
-                        connect_clicked => AdvancedToolsInput::ExportMpsClicked,
                     },
-                    gtk::Button {
-                        add_css_class: "frame",
-                        add_css_class: "warning",
-                        set_hexpand: true,
-                        set_margin_start: 10,
-                        set_margin_end: 10,
-                        set_size_request: (-1, 40),
-                        adw::ButtonContent {
-                            set_icon_name: "view-sort-ascending-symbolic",
-                            set_label: "Compacter les identifiants",
+
+                    // Section 1: Outils
+                    gtk::Box {
+                        set_orientation: gtk::Orientation::Vertical,
+                        set_spacing: 12,
+
+                        gtk::Box {
+                            set_orientation: gtk::Orientation::Vertical,
+                            set_spacing: 2,
+
+                            gtk::Label {
+                                add_css_class: "title-4",
+                                set_halign: gtk::Align::Start,
+                                set_label: "Outils",
+                            },
+
+                            gtk::Label {
+                                add_css_class: "dimmed",
+                                set_halign: gtk::Align::Start,
+                                set_xalign: 0.0,
+                                set_wrap: true,
+                                set_label: "Actions avancées sur le document et le modèle d'optimisation.",
+                            },
                         },
-                        connect_clicked => AdvancedToolsInput::CompactIdsClicked,
-                    },
-                    gtk::Separator {
-                        set_orientation: gtk::Orientation::Horizontal,
-                        set_margin_top: 30,
-                    },
-                    gtk::Label {
-                        set_label: "<b><i><big>Interpréteur Python</big></i></b>",
-                        set_use_markup: true,
-                        set_margin_all: 5,
-                        set_margin_bottom: 10,
-                    },
-                    // No #[watch]: both halves of this line are read once, at
-                    // startup, and neither can change while the program runs.
-                    gtk::Label {
-                        set_halign: gtk::Align::Start,
-                        set_margin_start: 10,
-                        set_margin_end: 10,
-                        set_margin_bottom: 5,
-                        set_use_markup: true,
-                        set_label: &model.generate_python_text(),
-                    },
-                    // Same, read once: it depends on the packaging alone.
-                    gtk::Label {
-                        add_css_class: "dimmed",
-                        set_halign: gtk::Align::Start,
-                        set_margin_start: 10,
-                        set_margin_end: 10,
-                        set_margin_bottom: 5,
-                        set_wrap: true,
-                        set_label: model.generate_python_packages_text(),
-                    },
-                    gtk::Button {
-                        add_css_class: "frame",
-                        add_css_class: "warning",
-                        set_hexpand: true,
-                        set_margin_start: 10,
-                        set_margin_end: 10,
-                        set_size_request: (-1, 40),
-                        adw::ButtonContent {
-                            set_icon_name: "text-x-script",
-                            set_label: "Exécuter un script Python",
+
+                        gtk::ListBox {
+                            set_hexpand: true,
+                            add_css_class: "boxed-list",
+                            set_selection_mode: gtk::SelectionMode::None,
+
+                            adw::ActionRow {
+                                set_use_markup: false,
+                                set_activatable: false,
+                                set_title: "Exporter le problème ILP (MPS)",
+                                set_subtitle: "Exporte le modèle d'optimisation au format MPS pour un solveur externe",
+
+                                add_prefix = &gtk::Image {
+                                    set_icon_name: Some("document-send-symbolic"),
+                                    set_valign: gtk::Align::Center,
+                                },
+
+                                add_suffix = &gtk::Button {
+                                    set_valign: gtk::Align::Center,
+                                    set_label: "Exporter",
+                                    #[watch]
+                                    set_sensitive: model.ilp_info.is_some(),
+                                    #[watch]
+                                    set_tooltip_text: Some(model.export_mps_tooltip()),
+                                    connect_clicked => AdvancedToolsInput::ExportMpsClicked,
+                                },
+                            },
+
+                            adw::ActionRow {
+                                set_use_markup: false,
+                                set_activatable: false,
+                                set_title: "Compacter les identifiants",
+                                set_subtitle: "Renumérote les entités du document pour réduire le plus grand identifiant",
+
+                                add_prefix = &gtk::Image {
+                                    set_icon_name: Some("view-sort-ascending-symbolic"),
+                                    set_valign: gtk::Align::Center,
+                                },
+
+                                add_suffix = &gtk::Button {
+                                    set_valign: gtk::Align::Center,
+                                    set_label: "Compacter",
+                                    set_tooltip_text: Some("Renuméroter les identifiants du document"),
+                                    connect_clicked => AdvancedToolsInput::CompactIdsClicked,
+                                },
+                            },
+
+                            adw::ActionRow {
+                                set_use_markup: false,
+                                set_activatable: false,
+                                set_title: "Anonymiser les noms",
+                                set_subtitle: "Remplace les noms des élèves et des colleurs par des noms anonymes",
+
+                                add_prefix = &gtk::Image {
+                                    set_icon_name: Some("view-conceal-symbolic"),
+                                    set_valign: gtk::Align::Center,
+                                },
+
+                                add_suffix = &gtk::Button {
+                                    set_valign: gtk::Align::Center,
+                                    set_label: "Anonymiser",
+                                    set_tooltip_text: Some("Anonymiser les noms des élèves et des colleurs"),
+                                    connect_clicked => AdvancedToolsInput::AnonymizeNamesClicked,
+                                },
+                            },
                         },
-                        connect_clicked => AdvancedToolsInput::RunPythonScriptClicked,
                     },
-                    gtk::Button {
-                        add_css_class: "frame",
-                        add_css_class: "warning",
-                        set_hexpand: true,
-                        set_margin_start: 10,
-                        set_margin_end: 10,
-                        set_size_request: (-1, 40),
-                        adw::ButtonContent {
-                            set_icon_name: "utilities-terminal-symbolic",
-                            set_label: "Console Python",
+
+                    // Section 2: Interpréteur Python
+                    gtk::Box {
+                        set_orientation: gtk::Orientation::Vertical,
+                        set_spacing: 12,
+
+                        gtk::Box {
+                            set_orientation: gtk::Orientation::Vertical,
+                            set_spacing: 2,
+
+                            gtk::Label {
+                                add_css_class: "title-4",
+                                set_halign: gtk::Align::Start,
+                                set_label: "Interpréteur Python",
+                            },
+
+                            // No #[watch]: version and packaging origin are read once at startup.
+                            gtk::Label {
+                                add_css_class: "dimmed",
+                                set_use_markup: false,
+                                set_halign: gtk::Align::Start,
+                                set_xalign: 0.0,
+                                set_wrap: true,
+                                set_label: &model.generate_python_subtitle(),
+                            },
                         },
-                        connect_clicked => AdvancedToolsInput::OpenPythonConsoleClicked,
+
+                        gtk::ListBox {
+                            set_hexpand: true,
+                            add_css_class: "boxed-list",
+                            set_selection_mode: gtk::SelectionMode::None,
+
+                            adw::ActionRow {
+                                set_use_markup: false,
+                                set_activatable: false,
+                                set_title: "Exécuter un script Python",
+                                set_subtitle: "Lance un script Python externe sur le document ouvert",
+
+                                add_prefix = &gtk::Image {
+                                    set_icon_name: Some("text-x-script"),
+                                    set_valign: gtk::Align::Center,
+                                },
+
+                                add_suffix = &gtk::Button {
+                                    set_valign: gtk::Align::Center,
+                                    set_label: "Exécuter",
+                                    set_tooltip_text: Some("Choisir et exécuter un script Python"),
+                                    connect_clicked => AdvancedToolsInput::RunPythonScriptClicked,
+                                },
+                            },
+
+                            adw::ActionRow {
+                                set_use_markup: false,
+                                set_activatable: false,
+                                set_title: "Console Python",
+                                set_subtitle: "Ouvre un interpréteur interactif connecté au document ouvert",
+
+                                add_prefix = &gtk::Image {
+                                    set_icon_name: Some("utilities-terminal-symbolic"),
+                                    set_valign: gtk::Align::Center,
+                                },
+
+                                add_suffix = &gtk::Button {
+                                    set_valign: gtk::Align::Center,
+                                    set_label: "Ouvrir",
+                                    set_tooltip_text: Some("Ouvrir la console Python interactive"),
+                                    connect_clicked => AdvancedToolsInput::OpenPythonConsoleClicked,
+                                },
+                            },
+
+                            adw::ActionRow {
+                                set_use_markup: false,
+                                set_activatable: false,
+                                set_title: "Installer un paquet",
+                                set_subtitle: "Installe un module Python supplémentaire via pip",
+                                // Hidden rather than greyed out where Python belongs to
+                                // the machine: there is no directory of ours to install
+                                // into there, so this is not a button waiting to become
+                                // available, it is a button that does not apply. The
+                                // subtitle above says what to do instead.
+                                set_visible: model.python.bundled,
+
+                                add_prefix = &gtk::Image {
+                                    set_icon_name: Some("system-software-install-symbolic"),
+                                    set_valign: gtk::Align::Center,
+                                },
+
+                                add_suffix = &gtk::Button {
+                                    set_valign: gtk::Align::Center,
+                                    set_label: "Installer",
+                                    set_tooltip_text: Some("Installer un paquet Python avec pip"),
+                                    connect_clicked => AdvancedToolsInput::InstallPackageClicked,
+                                },
+                            },
+                        },
                     },
-                    gtk::Button {
-                        add_css_class: "frame",
-                        add_css_class: "warning",
-                        set_hexpand: true,
-                        set_margin_start: 10,
-                        set_margin_end: 10,
-                        set_size_request: (-1, 40),
-                        // Hidden rather than greyed out where Python belongs to
-                        // the machine: there is no directory of ours to install
-                        // into there, so this is not a button waiting to become
-                        // available, it is a button that does not apply. The
-                        // line above says what to do instead.
-                        set_visible: model.python.bundled,
-                        adw::ButtonContent {
-                            set_icon_name: "system-software-install-symbolic",
-                            set_label: "Installer un paquet",
+
+                    // Section 3: Statistiques du document
+                    gtk::Box {
+                        set_orientation: gtk::Orientation::Vertical,
+                        set_spacing: 12,
+
+                        gtk::Box {
+                            set_orientation: gtk::Orientation::Vertical,
+                            set_spacing: 2,
+
+                            gtk::Label {
+                                add_css_class: "title-4",
+                                set_halign: gtk::Align::Start,
+                                set_label: "Statistiques du document",
+                            },
+
+                            gtk::Label {
+                                add_css_class: "dimmed",
+                                set_halign: gtk::Align::Start,
+                                set_xalign: 0.0,
+                                set_wrap: true,
+                                set_label: "Vue d'ensemble en lecture seule des éléments du document et du problème ILP.",
+                            },
                         },
-                        connect_clicked => AdvancedToolsInput::InstallPackageClicked,
+
+                        gtk::Box {
+                            add_css_class: "card",
+                            set_hexpand: true,
+                            set_orientation: gtk::Orientation::Vertical,
+
+                            gtk::Grid {
+                                set_hexpand: true,
+                                set_margin_top: 16,
+                                set_margin_bottom: 16,
+                                set_margin_start: 18,
+                                set_margin_end: 18,
+                                set_column_spacing: 24,
+                                set_row_spacing: 8,
+
+                                attach[0, 0, 1, 1] = &gtk::Label {
+                                    add_css_class: "dimmed",
+                                    set_halign: gtk::Align::Start,
+                                    set_xalign: 0.0,
+                                    set_label: "Périodes",
+                                },
+                                attach[1, 0, 1, 1] = &gtk::Label {
+                                    add_css_class: "numeric",
+                                    set_use_markup: false,
+                                    set_halign: gtk::Align::Start,
+                                    set_xalign: 0.0,
+                                    set_hexpand: true,
+                                    #[watch]
+                                    set_label: &model.stats.periods.to_string(),
+                                },
+
+                                attach[0, 1, 1, 1] = &gtk::Label {
+                                    add_css_class: "dimmed",
+                                    set_halign: gtk::Align::Start,
+                                    set_xalign: 0.0,
+                                    set_label: "Semaines",
+                                },
+                                attach[1, 1, 1, 1] = &gtk::Label {
+                                    add_css_class: "numeric",
+                                    set_use_markup: false,
+                                    set_halign: gtk::Align::Start,
+                                    set_xalign: 0.0,
+                                    set_hexpand: true,
+                                    set_wrap: true,
+                                    #[watch]
+                                    set_label: &model.weeks_stat(),
+                                },
+
+                                attach[0, 2, 1, 1] = &gtk::Label {
+                                    add_css_class: "dimmed",
+                                    set_halign: gtk::Align::Start,
+                                    set_xalign: 0.0,
+                                    set_label: "Matières",
+                                },
+                                attach[1, 2, 1, 1] = &gtk::Label {
+                                    add_css_class: "numeric",
+                                    set_use_markup: false,
+                                    set_halign: gtk::Align::Start,
+                                    set_xalign: 0.0,
+                                    set_hexpand: true,
+                                    set_wrap: true,
+                                    #[watch]
+                                    set_label: &model.subjects_stat(),
+                                },
+
+                                attach[0, 3, 1, 1] = &gtk::Label {
+                                    add_css_class: "dimmed",
+                                    set_halign: gtk::Align::Start,
+                                    set_xalign: 0.0,
+                                    set_label: "Colleurs",
+                                },
+                                attach[1, 3, 1, 1] = &gtk::Label {
+                                    add_css_class: "numeric",
+                                    set_use_markup: false,
+                                    set_halign: gtk::Align::Start,
+                                    set_xalign: 0.0,
+                                    set_hexpand: true,
+                                    #[watch]
+                                    set_label: &model.stats.teachers.to_string(),
+                                },
+
+                                attach[0, 4, 1, 1] = &gtk::Label {
+                                    add_css_class: "dimmed",
+                                    set_halign: gtk::Align::Start,
+                                    set_xalign: 0.0,
+                                    set_label: "Élèves",
+                                },
+                                attach[1, 4, 1, 1] = &gtk::Label {
+                                    add_css_class: "numeric",
+                                    set_use_markup: false,
+                                    set_halign: gtk::Align::Start,
+                                    set_xalign: 0.0,
+                                    set_hexpand: true,
+                                    #[watch]
+                                    set_label: &model.stats.students.to_string(),
+                                },
+
+                                attach[0, 5, 1, 1] = &gtk::Label {
+                                    add_css_class: "dimmed",
+                                    set_halign: gtk::Align::Start,
+                                    set_xalign: 0.0,
+                                    set_label: "Modèles de périodicité",
+                                },
+                                attach[1, 5, 1, 1] = &gtk::Label {
+                                    add_css_class: "numeric",
+                                    set_use_markup: false,
+                                    set_halign: gtk::Align::Start,
+                                    set_xalign: 0.0,
+                                    set_hexpand: true,
+                                    #[watch]
+                                    set_label: &model.stats.week_patterns.to_string(),
+                                },
+
+                                attach[0, 6, 1, 1] = &gtk::Label {
+                                    add_css_class: "dimmed",
+                                    set_halign: gtk::Align::Start,
+                                    set_xalign: 0.0,
+                                    set_label: "Créneaux de colle",
+                                },
+                                attach[1, 6, 1, 1] = &gtk::Label {
+                                    add_css_class: "numeric",
+                                    set_use_markup: false,
+                                    set_halign: gtk::Align::Start,
+                                    set_xalign: 0.0,
+                                    set_hexpand: true,
+                                    #[watch]
+                                    set_label: &model.stats.slots.to_string(),
+                                },
+
+                                attach[0, 7, 1, 1] = &gtk::Label {
+                                    add_css_class: "dimmed",
+                                    set_halign: gtk::Align::Start,
+                                    set_xalign: 0.0,
+                                    set_label: "Incompatibilités horaires",
+                                },
+                                attach[1, 7, 1, 1] = &gtk::Label {
+                                    add_css_class: "numeric",
+                                    set_use_markup: false,
+                                    set_halign: gtk::Align::Start,
+                                    set_xalign: 0.0,
+                                    set_hexpand: true,
+                                    #[watch]
+                                    set_label: &model.stats.incompats.to_string(),
+                                },
+
+                                attach[0, 8, 1, 1] = &gtk::Label {
+                                    add_css_class: "dimmed",
+                                    set_halign: gtk::Align::Start,
+                                    set_xalign: 0.0,
+                                    set_label: "Listes de groupes",
+                                },
+                                attach[1, 8, 1, 1] = &gtk::Label {
+                                    add_css_class: "numeric",
+                                    set_use_markup: false,
+                                    set_halign: gtk::Align::Start,
+                                    set_xalign: 0.0,
+                                    set_hexpand: true,
+                                    #[watch]
+                                    set_label: &model.stats.group_lists.to_string(),
+                                },
+
+                                attach[0, 9, 1, 1] = &gtk::Label {
+                                    add_css_class: "dimmed",
+                                    set_halign: gtk::Align::Start,
+                                    set_xalign: 0.0,
+                                    set_label: "Appariements de matières",
+                                },
+                                attach[1, 9, 1, 1] = &gtk::Label {
+                                    add_css_class: "numeric",
+                                    set_use_markup: false,
+                                    set_halign: gtk::Align::Start,
+                                    set_xalign: 0.0,
+                                    set_hexpand: true,
+                                    #[watch]
+                                    set_label: &model.stats.pairing_rules.to_string(),
+                                },
+
+                                attach[0, 10, 1, 1] = &gtk::Label {
+                                    add_css_class: "dimmed",
+                                    set_halign: gtk::Align::Start,
+                                    set_xalign: 0.0,
+                                    set_label: "Appariements de créneaux",
+                                },
+                                attach[1, 10, 1, 1] = &gtk::Label {
+                                    add_css_class: "numeric",
+                                    set_use_markup: false,
+                                    set_halign: gtk::Align::Start,
+                                    set_xalign: 0.0,
+                                    set_hexpand: true,
+                                    #[watch]
+                                    set_label: &model.stats.slot_pairing_rules.to_string(),
+                                },
+
+                                attach[0, 11, 1, 1] = &gtk::Label {
+                                    add_css_class: "dimmed",
+                                    set_halign: gtk::Align::Start,
+                                    set_xalign: 0.0,
+                                    set_label: "Inscriptions dans les matières",
+                                },
+                                attach[1, 11, 1, 1] = &gtk::Label {
+                                    add_css_class: "numeric",
+                                    set_use_markup: false,
+                                    set_halign: gtk::Align::Start,
+                                    set_xalign: 0.0,
+                                    set_hexpand: true,
+                                    #[watch]
+                                    set_label: &model.stats.assignments.to_string(),
+                                },
+
+                                attach[0, 12, 1, 1] = &gtk::Label {
+                                    add_css_class: "dimmed",
+                                    set_halign: gtk::Align::Start,
+                                    set_xalign: 0.0,
+                                    set_label: "Colles placées",
+                                },
+                                attach[1, 12, 1, 1] = &gtk::Label {
+                                    add_css_class: "numeric",
+                                    set_use_markup: false,
+                                    set_halign: gtk::Align::Start,
+                                    set_xalign: 0.0,
+                                    set_hexpand: true,
+                                    set_wrap: true,
+                                    #[watch]
+                                    set_label: &model.placed_interrogations_stat(),
+                                },
+
+                                attach[0, 13, 1, 1] = &gtk::Label {
+                                    add_css_class: "dimmed",
+                                    set_halign: gtk::Align::Start,
+                                    set_xalign: 0.0,
+                                    set_label: "Identifiants",
+                                },
+                                attach[1, 13, 1, 1] = &gtk::Label {
+                                    add_css_class: "numeric",
+                                    set_use_markup: false,
+                                    set_halign: gtk::Align::Start,
+                                    set_xalign: 0.0,
+                                    set_hexpand: true,
+                                    set_wrap: true,
+                                    #[watch]
+                                    set_label: &model.ids_stat(),
+                                },
+
+                                attach[0, 14, 1, 1] = &gtk::Label {
+                                    add_css_class: "dimmed",
+                                    set_halign: gtk::Align::Start,
+                                    set_xalign: 0.0,
+                                    set_label: "Variables ILP",
+                                },
+                                attach[1, 14, 1, 1] = &gtk::Label {
+                                    add_css_class: "numeric",
+                                    set_use_markup: false,
+                                    set_halign: gtk::Align::Start,
+                                    set_xalign: 0.0,
+                                    set_hexpand: true,
+                                    set_wrap: true,
+                                    #[watch]
+                                    set_label: &model.ilp_variables_stat(),
+                                },
+
+                                attach[0, 15, 1, 1] = &gtk::Label {
+                                    add_css_class: "dimmed",
+                                    set_halign: gtk::Align::Start,
+                                    set_xalign: 0.0,
+                                    set_label: "Contraintes ILP",
+                                },
+                                attach[1, 15, 1, 1] = &gtk::Label {
+                                    add_css_class: "numeric",
+                                    set_use_markup: false,
+                                    set_halign: gtk::Align::Start,
+                                    set_xalign: 0.0,
+                                    set_hexpand: true,
+                                    set_wrap: true,
+                                    #[watch]
+                                    set_label: &model.ilp_constraints_stat(),
+                                },
+                            },
+                        },
                     },
                 },
             },
@@ -642,6 +1040,11 @@ impl Component for AdvancedTools {
             AdvancedToolsInput::CompactIdsClicked => {
                 sender
                     .output(AdvancedToolsOutput::CompactIdsClicked)
+                    .unwrap();
+            }
+            AdvancedToolsInput::AnonymizeNamesClicked => {
+                sender
+                    .output(AdvancedToolsOutput::AnonymizeNamesClicked)
                     .unwrap();
             }
             AdvancedToolsInput::PresentParent => {

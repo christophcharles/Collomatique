@@ -146,6 +146,14 @@ impl FileLoader {
                 period_id,
                 subject_id,
             } => format!("ligne (période {}, matière {})", period_id, subject_id),
+            RowKey::PeriodStudentIncompat {
+                period_id,
+                student_id,
+                incompat_id,
+            } => format!(
+                "ligne (période {}, élève {}, incompatibilité {})",
+                period_id, student_id, incompat_id
+            ),
         }
     }
 
@@ -158,6 +166,7 @@ impl FileLoader {
             IdKind::Student => "un élève inconnu",
             IdKind::WeekPattern => "un motif de semaines inconnu",
             IdKind::Slot => "un créneau inconnu",
+            IdKind::Incompat => "une incompatibilité inconnue",
             IdKind::GroupList => "une liste de groupes inconnue",
         }
     }
@@ -197,6 +206,10 @@ impl FileLoader {
             DecodeError::DuplicatedBlock(block) => format!(
                 "Le fichier est mal formé et est probablement corrompu.\n(Le bloc {} apparaît plusieurs fois)",
                 block
+            ),
+            DecodeError::ConflictingBlocks { first, second } => format!(
+                "Le fichier est mal formé et est probablement corrompu.\n(Les blocs {} et {} ne peuvent pas coexister dans le même fichier)",
+                first, second
             ),
             DecodeError::IllformedBlock { block, detail } => format!(
                 "Le fichier est mal formé et est probablement corrompu.\n(Le bloc {} est mal formé : {})",
@@ -314,6 +327,14 @@ impl FileLoader {
             DecodeError::BalancingForSubjectWithoutInterrogations { subject_id } => format!(
                 "Le fichier est mal formé et est probablement corrompu.\n(Les options d'équilibrage portent sur la matière id {}, qui n'a pas d'interrogations)",
                 subject_id
+            ),
+            DecodeError::IncompatOverrideStudentNotAssigned {
+                period_id,
+                student_id,
+                incompat_id,
+            } => format!(
+                "Le fichier est mal formé et est probablement corrompu.\n(L'exception d'incompatibilité (période {}, élève {}, incompatibilité {}) porte sur un élève non affecté à la matière de cette incompatibilité sur cette période)",
+                period_id, student_id, incompat_id
             ),
         }
     }

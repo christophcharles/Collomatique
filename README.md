@@ -14,23 +14,21 @@ Collomatique est en développement actif et au stade alpha. L'interface et le fo
 
 ## Copies d'écran
 
-Le colloscope : une ligne par créneau, une colonne par semaine. Il peut être modifié à la main ou construit automatiquement.
+Le colloscope, modifiable à la main ou généré automatiquement.
 
 ![Colloscope](screenshots/colloscope.png?raw=true "Le colloscope")
 
-Le planning général : découpage de l'année en périodes et en semaines.
+Les élèves et leurs inscriptions dans les matières, par période.
 
-![Planning général](screenshots/general_planning.png?raw=true "Planning général")
+![Élèves](screenshots/students.png?raw=true "Élèves et inscriptions")
 
-Les matières, avec la taille des groupes et la périodicité de chacune.
+Les groupes de colle, avec plusieurs listes possibles selon les matières.
 
-![Matières](screenshots/subjects.png?raw=true "Édition des matières")
+![Groupes de colle](screenshots/group_lists.png?raw=true "Groupes de colle")
 
-La résolution en cours.
+Le guide de démarrage, pour configurer pas à pas un nouveau colloscope.
 
-![Résolution en cours](screenshots/solver_running.png?raw=true "Résolution du colloscope en cours")
-
-**[Voir toutes les copies d'écran](screenshots/README.md)** — tous les panneaux de l'application.
+![Guide de démarrage](screenshots/onboarding.png?raw=true "Guide de démarrage")
 
 ## Installation
 

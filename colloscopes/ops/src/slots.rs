@@ -13,6 +13,7 @@ pub enum SlotsUpdateOp {
     DeleteSlot(collomatique_state_colloscopes::SlotId),
     MoveSlotUp(collomatique_state_colloscopes::SlotId),
     MoveSlotDown(collomatique_state_colloscopes::SlotId),
+    ChangeSlotPosition(collomatique_state_colloscopes::SlotId, usize),
 }
 
 #[derive(Clone, Debug, Error, Serialize, Deserialize, PartialEq, Eq)]
@@ -27,6 +28,8 @@ pub enum SlotsUpdateError {
     MoveSlotUp(#[from] MoveSlotUpError),
     #[error(transparent)]
     MoveSlotDown(#[from] MoveSlotDownError),
+    #[error(transparent)]
+    ChangeSlotPosition(#[from] ChangeSlotPositionError),
 }
 
 #[derive(Clone, Debug, Error, Serialize, Deserialize, PartialEq, Eq)]
@@ -89,10 +92,16 @@ pub enum MoveSlotDownError {
     NoLowerPosition,
 }
 
+#[derive(Clone, Debug, Error, Serialize, Deserialize, PartialEq, Eq)]
+pub enum ChangeSlotPositionError {
+    #[error("Slot ID {0:?} is invalid")]
+    InvalidSlotId(collomatique_state_colloscopes::SlotId),
+    #[error("Position {0} is out of bounds (slot count: {1})")]
+    PositionOutOfBounds(usize, usize),
+}
+
 impl SlotsUpdateOp {
-    pub(crate) fn apply_to_session<
-        T: collomatique_state::traits::Manager<Data = Data, Desc = Desc>,
-    >(
+    pub(crate) fn apply_to_session<T: collomatique_state::traits::Manager<Data = Data>>(
         &self,
         session: &mut CascadeSession<T>,
     ) -> Result<Option<collomatique_state_colloscopes::SlotId>, SlotsUpdateError> {
@@ -134,12 +143,9 @@ impl SlotsUpdateOp {
                 slot.subject_id = *subject_id;
 
                 let result = session
-                    .apply(
-                        collomatique_state_colloscopes::Op::Slot(
-                            collomatique_state_colloscopes::SlotOp::AddAfter(last_slot_id, slot),
-                        ),
-                        self.get_desc(),
-                    )
+                    .apply(collomatique_state_colloscopes::Op::Slot(
+                        collomatique_state_colloscopes::SlotOp::AddAfter(last_slot_id, slot),
+                    ))
                     .map_err(|e| {
                         use collomatique_state_colloscopes::{
                             Convergence, Error, FixableInvariant, Reference, TeacherRefSite,
@@ -228,12 +234,9 @@ impl SlotsUpdateOp {
                 }
 
                 let result = session
-                    .apply(
-                        collomatique_state_colloscopes::Op::Slot(
-                            collomatique_state_colloscopes::SlotOp::Update(*slot_id, slot),
-                        ),
-                        self.get_desc(),
-                    )
+                    .apply(collomatique_state_colloscopes::Op::Slot(
+                        collomatique_state_colloscopes::SlotOp::Update(*slot_id, slot),
+                    ))
                     .map_err(|e| {
                         use collomatique_state_colloscopes::{
                             Convergence, Error, FixableInvariant, InvalidOp, PrecheckError,
@@ -340,12 +343,9 @@ impl SlotsUpdateOp {
             }
             Self::DeleteSlot(slot_id) => {
                 let result = session
-                    .apply(
-                        collomatique_state_colloscopes::Op::Slot(
-                            collomatique_state_colloscopes::SlotOp::Remove(*slot_id),
-                        ),
-                        self.get_desc(),
-                    )
+                    .apply(collomatique_state_colloscopes::Op::Slot(
+                        collomatique_state_colloscopes::SlotOp::Remove(*slot_id),
+                    ))
                     .map_err(|e| {
                         use collomatique_state_colloscopes::{
                             Error, InvalidOp, PrecheckError, SlotPrecheckError,
@@ -393,15 +393,12 @@ impl SlotsUpdateOp {
                 }
 
                 let result = session
-                    .apply(
-                        collomatique_state_colloscopes::Op::Slot(
-                            collomatique_state_colloscopes::SlotOp::ChangePosition(
-                                *slot_id,
-                                current_position - 1,
-                            ),
+                    .apply(collomatique_state_colloscopes::Op::Slot(
+                        collomatique_state_colloscopes::SlotOp::ChangePosition(
+                            *slot_id,
+                            current_position - 1,
                         ),
-                        self.get_desc(),
-                    )
+                    ))
                     .expect("No error should be possible at this point");
 
                 assert!(result.is_none());
@@ -431,16 +428,53 @@ impl SlotsUpdateOp {
                 }
 
                 let result = session
-                    .apply(
-                        collomatique_state_colloscopes::Op::Slot(
-                            collomatique_state_colloscopes::SlotOp::ChangePosition(
-                                *slot_id,
-                                current_position + 1,
-                            ),
+                    .apply(collomatique_state_colloscopes::Op::Slot(
+                        collomatique_state_colloscopes::SlotOp::ChangePosition(
+                            *slot_id,
+                            current_position + 1,
                         ),
-                        self.get_desc(),
-                    )
+                    ))
                     .expect("No error should be possible at this point");
+
+                assert!(result.is_none());
+
+                Ok(None)
+            }
+            Self::ChangeSlotPosition(slot_id, new_position) => {
+                let result = session
+                    .apply(collomatique_state_colloscopes::Op::Slot(
+                        collomatique_state_colloscopes::SlotOp::ChangePosition(
+                            *slot_id,
+                            *new_position,
+                        ),
+                    ))
+                    .map_err(|e| {
+                        use collomatique_state_colloscopes::{
+                            Error, InvalidOp, PrecheckError, SlotPrecheckError,
+                        };
+                        match &e {
+                            Error::InvalidOp(InvalidOp::Precheck(PrecheckError::Slot(pe))) => {
+                                match pe {
+                                    SlotPrecheckError::InvalidSlotId(id) => {
+                                        ChangeSlotPositionError::InvalidSlotId(*id)
+                                    }
+                                    SlotPrecheckError::PositionOutOfBounds {
+                                        position, size, ..
+                                    } => ChangeSlotPositionError::PositionOutOfBounds(
+                                        *position, *size,
+                                    ),
+                                    SlotPrecheckError::SlotIdAlreadyExists(_)
+                                    | SlotPrecheckError::PreviousSlotIsNotInRightSubject(_, _)
+                                    | SlotPrecheckError::CannotChangeSubject(_, _, _) => {
+                                        panic!(
+                                            "Unexpected slot precheck during ChangeSlotPosition: {e:?}"
+                                        )
+                                    }
+                                }
+                            }
+                            _ => panic!("Unexpected error during ChangeSlotPosition: {e:?}"),
+                        }
+                    })?;
 
                 assert!(result.is_none());
 
@@ -449,17 +483,15 @@ impl SlotsUpdateOp {
         }
     }
 
-    pub fn get_desc(&self) -> (OpCategory, String) {
-        (
-            OpCategory::Slots,
-            match self {
-                SlotsUpdateOp::AddNewSlot(_desc, _slot) => "Ajouter un créneau de colle".into(),
-                SlotsUpdateOp::UpdateSlot(_id, _slot) => "Modifier un créneau de colle".into(),
-                SlotsUpdateOp::DeleteSlot(_id) => "Supprimer un créneau de colle".into(),
-                SlotsUpdateOp::MoveSlotUp(_id) => "Remonter un créneau de colle".into(),
-                SlotsUpdateOp::MoveSlotDown(_id) => "Descendre un créneau de colle".into(),
-            },
-        )
+    pub fn get_desc(&self) -> String {
+        match self {
+            SlotsUpdateOp::AddNewSlot(_desc, _slot) => "Ajouter un créneau de colle".into(),
+            SlotsUpdateOp::UpdateSlot(_id, _slot) => "Modifier un créneau de colle".into(),
+            SlotsUpdateOp::DeleteSlot(_id) => "Supprimer un créneau de colle".into(),
+            SlotsUpdateOp::MoveSlotUp(_id) => "Remonter un créneau de colle".into(),
+            SlotsUpdateOp::MoveSlotDown(_id) => "Descendre un créneau de colle".into(),
+            SlotsUpdateOp::ChangeSlotPosition(_id, _pos) => "Déplacer un créneau de colle".into(),
+        }
     }
 }
 
@@ -639,11 +671,11 @@ mod tests {
     /// Replays `ops` on a clone of `base`: the document a fixture expects,
     /// written as the elementary ops it expects the cascade to have landed —
     /// each of them valid in that order, exactly as the cascade lands them.
-    fn expected_document(base: &AppState<Data, Desc>, ops: Vec<Op>) -> AppState<Data, Desc> {
+    fn expected_document(base: &AppState<Data, String>, ops: Vec<Op>) -> AppState<Data, String> {
         let mut expected = base.clone();
         for op in ops {
             expected
-                .apply(op, (OpCategory::Slots, "Expected".into()))
+                .apply(op, "Expected".into())
                 .expect("each expected op lands in the order the cascade landed it");
         }
 
@@ -653,9 +685,9 @@ mod tests {
     /// Runs one op alone on `base` and hands back what the document became and
     /// what the cascade had to repair on the way.
     fn apply_alone(
-        base: &AppState<Data, Desc>,
+        base: &AppState<Data, String>,
         op: &SlotsUpdateOp,
-    ) -> (AppState<Data, Desc>, Vec<CascadeWarning>) {
+    ) -> (AppState<Data, String>, Vec<CascadeWarning>) {
         let mut session = CascadeSession::new(base.clone());
         op.apply_to_session(&mut session)
             .unwrap_or_else(|e| panic!("{op:?} should land, got {e:?}"));
@@ -734,7 +766,7 @@ mod tests {
                     *week,
                     BTreeSet::from([0]),
                 )),
-                (OpCategory::Colloscope, "Préparation".into()),
+                "Préparation".into(),
             )
             .expect("a group of the associated list may be placed on an active week");
         }
@@ -817,7 +849,7 @@ mod tests {
                     week,
                     BTreeSet::from([0]),
                 )),
-                (OpCategory::Colloscope, "Préparation".into()),
+                "Préparation".into(),
             )
             .expect("a group of the associated list may be placed on an active week");
         }
@@ -901,7 +933,7 @@ mod tests {
         );
 
         assert_eq!(session.get_data(), base.get_data());
-        let (_state, warnings) = session.commit((OpCategory::Slots, "Rien".into()));
+        let (_state, warnings) = session.commit("Rien".into());
         assert!(warnings.is_empty(), "nothing was applied: {warnings:?}");
     }
 
@@ -1169,6 +1201,127 @@ mod tests {
                 .apply_to_session(&mut session)
                 .unwrap_err(),
             SlotsUpdateError::MoveSlotDown(MoveSlotDownError::InvalidSlotId(dangling_slot())),
+        );
+        assert_eq!(
+            SlotsUpdateOp::ChangeSlotPosition(dangling_slot(), 0)
+                .apply_to_session(&mut session)
+                .unwrap_err(),
+            SlotsUpdateError::ChangeSlotPosition(ChangeSlotPositionError::InvalidSlotId(
+                dangling_slot()
+            )),
+        );
+        assert_eq!(
+            SlotsUpdateOp::ChangeSlotPosition(dangling_slot(), 999)
+                .apply_to_session(&mut session)
+                .unwrap_err(),
+            SlotsUpdateError::ChangeSlotPosition(ChangeSlotPositionError::InvalidSlotId(
+                dangling_slot()
+            )),
+        );
+
+        assert_eq!(session.get_data(), base.get_data());
+    }
+
+    /// Direct repositioning moves a slot to any valid index inside its subject
+    /// — forward, backward, or in place — without touching other subjects,
+    /// warning about nothing, and round-tripping cleanly through undo/redo.
+    #[test]
+    fn changing_slot_position_reorders_directly_and_warns_about_nothing() {
+        let base = hogwarts();
+        let metamorphose = subject_by_name(base.get_data(), "Métamorphose");
+        let order = slots_of_subject(base.get_data(), metamorphose);
+        let len = order.len();
+        assert!(
+            len >= 3,
+            "the fixture should have at least three Métamorphose slots"
+        );
+        let first = order[0];
+
+        let other_subjects_slots = |data: &Data| -> Vec<(SubjectId, Vec<SlotId>)> {
+            data.get_inner_data()
+                .params
+                .subjects
+                .ordered_subject_list
+                .keys()
+                .filter(|id| *id != metamorphose)
+                .map(|id| (id, slots_of_subject(data, id)))
+                .collect()
+        };
+        let other_before = other_subjects_slots(base.get_data());
+        assert!(
+            other_before.iter().any(|(_, slots)| !slots.is_empty()),
+            "the fixture should have slots in at least one other subject"
+        );
+
+        // Forward: 0 -> last
+        let forward = SlotsUpdateOp::ChangeSlotPosition(first, len - 1);
+        let (mut state, warnings) = apply_alone(&base, &forward);
+        assert!(warnings.is_empty(), "nothing to repair: {warnings:?}");
+        let mut expected_forward = order[1..].to_vec();
+        expected_forward.push(first);
+        assert_eq!(
+            slots_of_subject(state.get_data(), metamorphose),
+            expected_forward
+        );
+        assert_eq!(other_subjects_slots(state.get_data()), other_before);
+
+        // Undo / redo round-trip on the forward move
+        assert_eq!(
+            state.get_undo_name().map(String::as_str),
+            Some("Déplacer un créneau de colle"),
+        );
+        state.undo().expect("undo should restore original order");
+        assert_eq!(slots_of_subject(state.get_data(), metamorphose), order);
+        assert_eq!(other_subjects_slots(state.get_data()), other_before);
+        state.redo().expect("redo should reapply moved order");
+        assert_eq!(
+            slots_of_subject(state.get_data(), metamorphose),
+            expected_forward
+        );
+        assert_eq!(other_subjects_slots(state.get_data()), other_before);
+
+        // Backward: last -> 0
+        let backward = SlotsUpdateOp::ChangeSlotPosition(first, 0);
+        let (state, warnings) = apply_alone(&state, &backward);
+        assert!(warnings.is_empty(), "nothing to repair: {warnings:?}");
+        assert_eq!(slots_of_subject(state.get_data(), metamorphose), order);
+        assert_eq!(other_subjects_slots(state.get_data()), other_before);
+
+        // Same index (no-op)
+        let same = SlotsUpdateOp::ChangeSlotPosition(order[1], 1);
+        let (state, warnings) = apply_alone(&state, &same);
+        assert!(warnings.is_empty(), "nothing to repair: {warnings:?}");
+        assert_eq!(slots_of_subject(state.get_data(), metamorphose), order);
+        assert_eq!(other_subjects_slots(state.get_data()), other_before);
+    }
+
+    /// Out-of-bounds positions are refused cleanly without touching the state.
+    #[test]
+    fn changing_slot_position_out_of_bounds_is_refused() {
+        let base = hogwarts();
+        let metamorphose = subject_by_name(base.get_data(), "Métamorphose");
+        let order = slots_of_subject(base.get_data(), metamorphose);
+        let len = order.len();
+        let first = order[0];
+
+        let mut session = CascadeSession::new(base.clone());
+
+        assert_eq!(
+            SlotsUpdateOp::ChangeSlotPosition(first, len)
+                .apply_to_session(&mut session)
+                .unwrap_err(),
+            SlotsUpdateError::ChangeSlotPosition(ChangeSlotPositionError::PositionOutOfBounds(
+                len, len
+            )),
+        );
+        assert_eq!(
+            SlotsUpdateOp::ChangeSlotPosition(first, len + 5)
+                .apply_to_session(&mut session)
+                .unwrap_err(),
+            SlotsUpdateError::ChangeSlotPosition(ChangeSlotPositionError::PositionOutOfBounds(
+                len + 5,
+                len
+            )),
         );
 
         assert_eq!(session.get_data(), base.get_data());

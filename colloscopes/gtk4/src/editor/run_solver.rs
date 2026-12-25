@@ -17,6 +17,7 @@ use collomatique_subprocesses::{EngineExe, StrategySubprocess};
 
 pub mod conductor_config;
 mod error_dialog;
+mod rename_dialog;
 mod strategy_display;
 pub mod strategy_extension;
 mod warning_icon;
@@ -27,18 +28,26 @@ use strategy_display::{StrategyDisplayInput, StrategyFrame};
 use warning_icon::WarningIcon;
 
 /// Caller-supplied texts of the dialog: the window title, and the body of the confirmation shown
-/// when the user cancels a still-running solve (it names what is being thrown away, which only the
-/// caller knows — the colloscope resolution and the group-list generation discard different things).
+/// when the window is closed while a solve is still running (it names what a close throws away,
+/// which only the caller knows).
 #[derive(Debug, Clone)]
 pub struct DialogSettings {
     pub title: String,
-    pub cancel_warning: String,
+    pub close_warning: String,
 }
 
 pub struct Dialog<B: UsableData, E: UsableData, C: UsableData> {
     hidden: bool,
     move_front: bool,
     is_running: bool,
+    // True once "Accepter la solution" was clicked: the window closes when the parent confirms
+    // that this install landed, and not before — a rejected install keeps the window (and its
+    // solution) alive.
+    pending_close: bool,
+    // True when the parent judged the current incumbent redundant: the document already holds
+    // exactly what an import would install. Grays the import button; owned by the parent,
+    // reset on `Run`.
+    import_redundant: bool,
     // True while the (slow, off-thread) `StrategySubprocess::spawn` is in flight; the view shows
     // a dedicated "Initialisation..." screen and hides the normal solve content meanwhile.
     initializing: bool,
@@ -49,7 +58,11 @@ pub struct Dialog<B: UsableData, E: UsableData, C: UsableData> {
     verdict: Option<SolveVerdict>,
     show_debug: bool,
     global_debug_view: Controller<DebugView>,
+    // The window's name, shown in the header bar and as the window title. The user can change
+    // it (the header title is a button); `default_title` is what it falls back to — on every
+    // `Run`, and when the user empties the name.
     title: String,
+    default_title: String,
     last_line: String,
     worker_strategies: Vec<Option<StrategyKind>>,
     displayed_worker: Option<u32>,
@@ -58,7 +71,7 @@ pub struct Dialog<B: UsableData, E: UsableData, C: UsableData> {
     worker_dropdown: Controller<crate::widgets::droplist::Widget>,
     error_dialog: Controller<error_dialog::Dialog>,
     warning_running: Controller<warning_running::Dialog>,
-    warning_validate: Controller<warning_running::Dialog>,
+    rename_dialog: Controller<rename_dialog::Dialog>,
     subprocess: Option<StrategySubprocess>,
     conductor_status: ConductorStatus<InternalVar<B, E>>,
     // Elapsed-time bookkeeping for the whole solve. `run_start` doubles as the tick-generation
@@ -84,11 +97,23 @@ pub enum DialogInput<B: UsableData, E: UsableData, C: UsableData> {
         ConductorPayload<B>,
         Option<ConfigData<InternalVar<B, E>>>,
     ),
-    CancelRequest,
-    AcceptRequest,
-    Accept,
-
-    Cancel,
+    /// The "Fermer" button and the window-manager close request: confirm through
+    /// `warning_running` while a solve runs, close outright otherwise.
+    CloseRequest,
+    /// The import/accept button: emit the incumbent's config as a clone. While the solve runs
+    /// the window stays open and the solver keeps going; once it has finished, a confirmed
+    /// import also closes the window.
+    ImportRequest,
+    /// The parent's answer to the last `NewConfig`: the install landed, or the reason it did
+    /// not. Closes the window when an accept was waiting on it; shows the reason otherwise.
+    ImportOutcome(Result<(), String>),
+    /// The parent's judgement on the current incumbent: `true` when the document already holds
+    /// exactly what an import would install, which grays the import button. Re-sent whenever
+    /// the incumbent or the document changes.
+    SetImportRedundant(bool),
+    /// Close the window: kill the solve if one is still running, and tell the parent
+    /// (`PresentParent` then `Closed`).
+    Close,
     Echo(String),
     WorkerEcho(u32, String),
     WorkerAssigned(u32, Option<StrategyKind>),
@@ -102,14 +127,26 @@ pub enum DialogInput<B: UsableData, E: UsableData, C: UsableData> {
     /// One of this window's own dialogs just closed: bring this window back to
     /// the front.
     Present,
+    /// The header-bar title was clicked: open the rename window on the current name.
+    RenameRequest,
+    /// The rename window was validated. An empty name restores the default.
+    TitleChanged(String),
 }
 
 #[derive(Debug)]
 pub enum DialogOutput<B: UsableData, E: UsableData> {
     NewConfig(ConfigData<InternalVar<B, E>>),
+    /// A new (or first) incumbent: what `NewConfig` would carry if the user imported right now.
+    /// Emitted eagerly so the parent can judge whether an import would change anything; never
+    /// emitted after `Closed`.
+    NewIncumbent(ConfigData<InternalVar<B, E>>),
     /// This window just closed: whoever owns the window underneath should bring
     /// it back to the front, because Windows will not do it on its own.
     PresentParent,
+    /// This window just closed: the solve (if any) was killed and no further `NewConfig` will
+    /// come until the next `Run`. Always emitted *after* the `NewConfig` of a final accept, so
+    /// the parent may drop its per-solve state on it.
+    Closed,
 }
 
 /// Outputs of the dialog's background commands.
@@ -154,30 +191,68 @@ where
     view! {
         #[root]
         root_window = adw::Window {
-            set_modal: true,
+            // Not modal: the document stays editable and inspectable while the solver runs;
+            // imports land as ordinary undoable ops.
+            set_modal: false,
             set_default_size: (700, 400),
             set_resizable: true,
             #[watch]
             set_visible: !model.hidden,
+            #[watch]
             set_title: Some(model.title.as_str()),
+            connect_close_request[sender] => move |_| {
+                sender.input(DialogInput::CloseRequest);
+                gtk::glib::Propagation::Stop
+            },
 
             adw::ToolbarView {
                 add_top_bar = &adw::HeaderBar {
                     set_show_start_title_buttons: false,
                     set_show_end_title_buttons: false,
+                    #[wrap(Some)]
+                    set_title_widget = &gtk::Button {
+                        add_css_class: "flat",
+                        set_tooltip: "Renommer cette fenêtre",
+                        connect_clicked => DialogInput::RenameRequest,
+                        #[wrap(Some)]
+                        set_child = &adw::WindowTitle {
+                            #[watch]
+                            set_title: &model.title,
+                        },
+                    },
                     pack_start = &gtk::Button {
-                        set_label: "Annuler",
+                        set_label: "Fermer",
                         set_sensitive: true,
-                        set_tooltip: "Abandonner la résolution",
-                        connect_clicked => DialogInput::CancelRequest,
+                        #[watch]
+                        set_tooltip: if model.is_running {
+                            "Interrompre la résolution et fermer la fenêtre"
+                        } else {
+                            "Fermer la fenêtre"
+                        },
+                        connect_clicked => DialogInput::CloseRequest,
                     },
                     pack_end = &gtk::Button {
-                        set_label: "Valider les modifications",
                         #[watch]
-                        set_sensitive: model.conductor_status.best_solution.is_some(),
-                        add_css_class: "destructive-action",
-                        set_tooltip: "Utiliser la meilleure solution trouvée",
-                        connect_clicked => DialogInput::AcceptRequest,
+                        set_label: if model.is_running {
+                            "Importer la solution"
+                        } else {
+                            "Accepter la solution"
+                        },
+                        #[watch]
+                        set_sensitive: model.conductor_status.best_solution.is_some()
+                            && !model.import_redundant,
+                        add_css_class: "suggested-action",
+                        #[watch]
+                        set_tooltip: if model.import_redundant
+                            && model.conductor_status.best_solution.is_some()
+                        {
+                            "Le document contient déjà cette solution"
+                        } else if model.is_running {
+                            "Importer la meilleure solution trouvée dans le document ; la résolution continue"
+                        } else {
+                            "Importer la solution et fermer la fenêtre"
+                        },
+                        connect_clicked => DialogInput::ImportRequest,
                     },
                 },
                 #[wrap(Some)]
@@ -193,211 +268,227 @@ where
                         set_vexpand: true,
                         set_halign: gtk::Align::Center,
                         set_valign: gtk::Align::Center,
-                        set_spacing: 5,
+                        set_spacing: 12,
                         #[watch]
                         set_visible: model.initializing,
                         adw::Spinner {
-                            set_size_request: (64, 64),
+                            set_size_request: (48, 48),
                         },
                         gtk::Label {
-                            set_margin_top: 15,
-                            set_label: "Initialisation...",
-                            set_attributes: Some(&gtk::pango::AttrList::from_string("weight bold, scale 1.2").unwrap()),
+                            set_label: "Initialisation…",
+                            add_css_class: "title-3",
                         },
                     },
                     gtk::Box {
                         set_hexpand: true,
                         set_vexpand: true,
-                        set_margin_all: 0,
+                        set_orientation: gtk::Orientation::Vertical,
                         #[watch]
                         set_visible: !model.initializing && model.displayed_worker.is_none() && !model.show_debug,
-                        gtk::Frame {
-                            set_margin_all: 5,
+                        gtk::Box {
                             set_hexpand: true,
                             set_vexpand: true,
+                            set_orientation: gtk::Orientation::Horizontal,
+                            set_margin_top: 20,
+                            set_margin_bottom: 12,
+                            set_margin_start: 24,
+                            set_margin_end: 24,
+                            set_spacing: 24,
                             gtk::Box {
-                                set_margin_all: 0,
-                                set_hexpand: true,
-                                set_vexpand: true,
                                 set_orientation: gtk::Orientation::Vertical,
+                                set_halign: gtk::Align::Center,
+                                set_valign: gtk::Align::Center,
+                                set_spacing: 6,
+                                set_size_request: (280, -1),
+                                #[watch]
+                                set_visible: model.is_running,
+                                adw::Spinner {
+                                    set_size_request: (56, 56),
+                                },
+                                gtk::Label {
+                                    set_justify: gtk::Justification::Center,
+                                    set_wrap: true,
+                                    set_margin_top: 8,
+                                    set_label: "Exécution en cours…",
+                                    add_css_class: "title-3",
+                                },
+                                gtk::Label {
+                                    add_css_class: "monospace",
+                                    add_css_class: "dimmed",
+                                    set_margin_top: 4,
+                                    #[watch]
+                                    set_label: &model.global_elapsed(),
+                                },
+                            },
+                            gtk::Box {
+                                set_orientation: gtk::Orientation::Vertical,
+                                set_halign: gtk::Align::Center,
+                                set_valign: gtk::Align::Center,
+                                set_spacing: 6,
+                                set_size_request: (280, -1),
+                                #[watch]
+                                set_visible: !model.is_running && !model.end_with_error,
+                                gtk::Image::from_icon_name("object-select-symbolic") {
+                                    set_pixel_size: 56,
+                                    add_css_class: "success",
+                                },
+                                gtk::Label {
+                                    set_justify: gtk::Justification::Center,
+                                    set_wrap: true,
+                                    set_margin_top: 8,
+                                    set_label: "Exécution terminée",
+                                    add_css_class: "title-3",
+                                },
+                                gtk::Label {
+                                    add_css_class: "monospace",
+                                    add_css_class: "dimmed",
+                                    set_margin_top: 4,
+                                    #[watch]
+                                    set_label: &model.global_elapsed(),
+                                },
+                            },
+                            gtk::Box {
+                                set_orientation: gtk::Orientation::Vertical,
+                                set_halign: gtk::Align::Center,
+                                set_valign: gtk::Align::Center,
+                                set_spacing: 6,
+                                set_size_request: (280, -1),
+                                #[watch]
+                                set_visible: !model.is_running && model.end_with_error,
+                                gtk::Image::from_icon_name("dialog-error-symbolic") {
+                                    set_pixel_size: 56,
+                                    add_css_class: "error",
+                                },
+                                gtk::Label {
+                                    set_justify: gtk::Justification::Center,
+                                    set_wrap: true,
+                                    set_margin_top: 8,
+                                    set_label: "Erreur pendant l'exécution",
+                                    add_css_class: "title-3",
+                                    add_css_class: "error",
+                                },
+                                gtk::Label {
+                                    add_css_class: "monospace",
+                                    add_css_class: "dimmed",
+                                    set_margin_top: 4,
+                                    #[watch]
+                                    set_label: &model.global_elapsed(),
+                                },
+                            },
+                            gtk::Separator {
+                                set_orientation: gtk::Orientation::Vertical,
+                                set_margin_top: 12,
+                                set_margin_bottom: 12,
+                            },
+                            gtk::Box {
+                                set_orientation: gtk::Orientation::Vertical,
+                                set_hexpand: true,
+                                set_halign: gtk::Align::Start,
+                                set_valign: gtk::Align::Center,
+                                set_spacing: 8,
                                 gtk::Box {
-                                    set_margin_all: 0,
-                                    set_hexpand: true,
-                                    set_vexpand: true,
                                     set_orientation: gtk::Orientation::Horizontal,
-                                    gtk::Box {
-                                        set_orientation: gtk::Orientation::Vertical,
-                                        set_halign: gtk::Align::Center,
-                                        set_valign: gtk::Align::Center,
-                                        set_spacing: 5,
-                                        set_size_request: (350,-1),
+                                    set_spacing: 6,
+                                    gtk::Label {
+                                        set_label: "Meilleur objectif trouvé :",
+                                        add_css_class: "heading",
+                                    },
+                                    gtk::Label {
+                                        add_css_class: "numeric",
                                         #[watch]
-                                        set_visible: model.is_running,
-                                        adw::Spinner {
-                                            set_size_request: (60, 60),
-                                        },
-                                        gtk::Label {
-                                            set_justify: gtk::Justification::Center,
-                                            set_margin_top: 15,
-                                            set_label: "Exécution en cours",
-                                            set_attributes: Some(&gtk::pango::AttrList::from_string("weight bold, scale 1.2").unwrap()),
-                                        },
-                                        gtk::Label {
-                                            add_css_class: "monospace",
-                                            set_margin_top: 10,
-                                            #[watch]
-                                            set_label: &model.global_elapsed(),
-                                        },
-                                    },
-                                    gtk::Box {
-                                        set_orientation: gtk::Orientation::Vertical,
-                                        set_halign: gtk::Align::Center,
-                                        set_valign: gtk::Align::Center,
-                                        set_spacing: 5,
-                                        set_size_request: (350,-1),
-                                        #[watch]
-                                        set_visible: !model.is_running && !model.end_with_error,
-                                        gtk::Image::from_icon_name("object-select-symbolic") {
-                                            set_size_request: (60, 60),
-                                            set_pixel_size: 60,
-                                        },
-                                        gtk::Label {
-                                            set_justify: gtk::Justification::Center,
-                                            set_margin_top: 15,
-                                            set_label: "Exécution terminée",
-                                            set_attributes: Some(&gtk::pango::AttrList::from_string("weight bold, scale 1.2").unwrap()),
-                                        },
-                                        gtk::Label {
-                                            add_css_class: "monospace",
-                                            set_margin_top: 10,
-                                            #[watch]
-                                            set_label: &model.global_elapsed(),
-                                        },
-                                    },
-                                    gtk::Box {
-                                        set_orientation: gtk::Orientation::Vertical,
-                                        set_halign: gtk::Align::Center,
-                                        set_valign: gtk::Align::Center,
-                                        set_spacing: 5,
-                                        set_size_request: (350,-1),
-                                        #[watch]
-                                        set_visible: !model.is_running && model.end_with_error,
-                                        gtk::Image::from_icon_name("dialog-error-symbolic") {
-                                            set_size_request: (60, 60),
-                                            set_pixel_size: 60,
-                                        },
-                                        gtk::Label {
-                                            set_justify: gtk::Justification::Center,
-                                            set_margin_top: 15,
-                                            set_label: "Erreur pendant l'exécution",
-                                            set_attributes: Some(&gtk::pango::AttrList::from_string("weight bold, scale 1.2").unwrap()),
-                                        },
-                                        gtk::Label {
-                                            add_css_class: "monospace",
-                                            set_margin_top: 10,
-                                            #[watch]
-                                            set_label: &model.global_elapsed(),
-                                        },
-                                    },
-                                    gtk::Box {
-                                        set_orientation: gtk::Orientation::Vertical,
-                                        set_halign: gtk::Align::Start,
-                                        set_valign: gtk::Align::Center,
-                                        set_spacing: 5,
-                                        gtk::Box {
-                                            set_orientation: gtk::Orientation::Horizontal,
-                                            gtk::Label {
-                                                set_label: "Meilleur objectif trouvé : ",
-                                                set_attributes: Some(&gtk::pango::AttrList::from_string("weight bold").unwrap()),
-                                            },
-                                            gtk::Label {
-                                                #[watch]
-                                                set_label: &model.best_found_cost(),
-                                            },
-                                        },
-                                        gtk::Box {
-                                            set_orientation: gtk::Orientation::Horizontal,
-                                            gtk::Label {
-                                                set_label: "Meilleur objectif possible : ",
-                                                set_attributes: Some(&gtk::pango::AttrList::from_string("weight bold").unwrap()),
-                                            },
-                                            gtk::Label {
-                                                #[watch]
-                                                set_label: &model.best_possible_cost(),
-                                            },
-                                        },
-                                        gtk::Box {
-                                            set_orientation: gtk::Orientation::Horizontal,
-                                            gtk::Label {
-                                                set_label: "Sens de l'objectif : ",
-                                                set_attributes: Some(&gtk::pango::AttrList::from_string("weight bold").unwrap()),
-                                            },
-                                            gtk::Label {
-                                                #[watch]
-                                                set_label: &model.objective_sense(),
-                                            },
-                                        },
-                                        gtk::Box {
-                                            set_orientation: gtk::Orientation::Horizontal,
-                                            gtk::Label {
-                                                set_label: "Meilleure solution depuis : ",
-                                                set_attributes: Some(&gtk::pango::AttrList::from_string("weight bold").unwrap()),
-                                            },
-                                            gtk::Label {
-                                                add_css_class: "monospace",
-                                                #[watch]
-                                                set_label: &model.best_solution_elapsed(),
-                                            },
-                                        },
-                                        gtk::Box {
-                                            set_orientation: gtk::Orientation::Horizontal,
-                                            gtk::Label {
-                                                set_label: "Tâches actives : ",
-                                                set_attributes: Some(&gtk::pango::AttrList::from_string("weight bold").unwrap()),
-                                            },
-                                            gtk::Label {
-                                                #[watch]
-                                                set_label: &format!(
-                                                    "{}/{}",
-                                                    model.worker_strategies.iter().filter(|x| x.is_some()).count(),
-                                                    model.worker_strategies.len(),
-                                                ),
-                                            },
-                                        },
-                                        // One label for the three sentences that were three labels:
-                                        // only ever one of them could be visible at a time.
-                                        gtk::Label {
-                                            set_margin_top: 15,
-                                            set_attributes: Some(&gtk::pango::AttrList::from_string("weight bold, scale 1.2").unwrap()),
-                                            #[watch]
-                                            set_label: model.verdict.map_or("", collomatique_ui_text::solver::solve_verdict_text),
-                                            #[watch]
-                                            set_visible: !model.is_running && model.verdict.is_some(),
-                                        },
-                                    },
-                                    gtk::Box {
-                                        set_hexpand: true,
+                                        set_label: &model.best_found_cost(),
                                     },
                                 },
                                 gtk::Box {
-                                    set_hexpand: true,
+                                    set_orientation: gtk::Orientation::Horizontal,
+                                    set_spacing: 6,
                                     gtk::Label {
-                                        set_hexpand: true,
-                                        set_justify: gtk::Justification::Center,
-                                        set_margin_all: 5,
-                                        add_css_class: "dimmed",
+                                        set_label: "Meilleur objectif possible :",
+                                        add_css_class: "heading",
+                                    },
+                                    gtk::Label {
+                                        add_css_class: "numeric",
+                                        #[watch]
+                                        set_label: &model.best_possible_cost(),
+                                    },
+                                },
+                                gtk::Box {
+                                    set_orientation: gtk::Orientation::Horizontal,
+                                    set_spacing: 6,
+                                    gtk::Label {
+                                        set_label: "Sens de l'objectif :",
+                                        add_css_class: "heading",
+                                    },
+                                    gtk::Label {
+                                        #[watch]
+                                        set_label: &model.objective_sense(),
+                                    },
+                                },
+                                gtk::Box {
+                                    set_orientation: gtk::Orientation::Horizontal,
+                                    set_spacing: 6,
+                                    gtk::Label {
+                                        set_label: "Meilleure solution depuis :",
+                                        add_css_class: "heading",
+                                    },
+                                    gtk::Label {
                                         add_css_class: "monospace",
                                         #[watch]
-                                        set_label: &model.last_line,
+                                        set_label: &model.best_solution_elapsed(),
                                     },
                                 },
+                                gtk::Box {
+                                    set_orientation: gtk::Orientation::Horizontal,
+                                    set_spacing: 6,
+                                    gtk::Label {
+                                        set_label: "Tâches actives :",
+                                        add_css_class: "heading",
+                                    },
+                                    gtk::Label {
+                                        add_css_class: "numeric",
+                                        #[watch]
+                                        set_label: &format!(
+                                            "{}/{}",
+                                            model.worker_strategies.iter().filter(|x| x.is_some()).count(),
+                                            model.worker_strategies.len(),
+                                        ),
+                                    },
+                                },
+                                // One label for the verdict sentences: only ever one is shown at a time.
+                                gtk::Label {
+                                    set_margin_top: 12,
+                                    set_xalign: 0.0,
+                                    set_wrap: true,
+                                    #[watch]
+                                    set_css_classes: model.verdict_css_classes(),
+                                    #[watch]
+                                    set_label: model.verdict.map_or("", collomatique_ui_text::solver::solve_verdict_text),
+                                    #[watch]
+                                    set_visible: !model.is_running && model.verdict.is_some(),
+                                },
+                            },
+                        },
+                        gtk::Box {
+                            set_hexpand: true,
+                            gtk::Label {
+                                set_hexpand: true,
+                                set_justify: gtk::Justification::Center,
+                                set_margin_start: 16,
+                                set_margin_end: 16,
+                                set_margin_bottom: 10,
+                                set_use_markup: false,
+                                add_css_class: "caption",
+                                add_css_class: "dimmed",
+                                add_css_class: "monospace",
+                                #[watch]
+                                set_label: &model.last_line,
                             },
                         },
                     },
                     gtk::Box {
                         set_hexpand: true,
                         set_vexpand: true,
-                        set_margin_all: 0,
+                        set_margin_all: 6,
                         #[watch]
                         set_visible: !model.initializing && model.displayed_worker.is_none() && model.show_debug,
                         append: model.global_debug_view.widget(),
@@ -409,10 +500,15 @@ where
                         #[watch]
                         set_visible: !model.initializing && model.displayed_worker.is_some(),
                     },
+                    gtk::Separator {
+                        set_orientation: gtk::Orientation::Horizontal,
+                        #[watch]
+                        set_visible: !model.initializing,
+                    },
                     gtk::Box {
                         set_orientation: gtk::Orientation::Horizontal,
                         set_hexpand: true,
-                        set_margin_all: 5,
+                        set_margin_all: 6,
                         set_spacing: 10,
                         #[watch]
                         set_visible: !model.initializing,
@@ -421,7 +517,7 @@ where
                         report_errors_box -> gtk::Box {
                             set_orientation: gtk::Orientation::Horizontal,
                             set_valign: gtk::Align::Center,
-                            set_spacing: 5,
+                            set_spacing: 6,
                         },
                         gtk::Box {
                             set_hexpand: true,
@@ -429,22 +525,23 @@ where
                         gtk::Box {
                             set_orientation: gtk::Orientation::Horizontal,
                             set_valign: gtk::Align::Center,
-                            set_spacing: 5,
+                            set_spacing: 6,
                             #[watch]
                             set_visible: model.is_running,
                             adw::Spinner {},
                             gtk::Label {
-                                set_label: "Exécution en cours",
+                                set_label: "Exécution en cours…",
                             },
                         },
                         gtk::Box {
                             set_orientation: gtk::Orientation::Horizontal,
                             set_valign: gtk::Align::Center,
+                            set_spacing: 6,
                             #[watch]
                             set_visible: !model.is_running && !model.end_with_error,
                             gtk::Image::from_icon_name("object-select-symbolic") {
-                                set_size_request: (30, 30),
-                                set_icon_size: gtk::IconSize::Normal,
+                                set_pixel_size: 16,
+                                add_css_class: "success",
                             },
                             gtk::Label {
                                 set_label: "Exécution terminée",
@@ -453,11 +550,12 @@ where
                         gtk::Box {
                             set_orientation: gtk::Orientation::Horizontal,
                             set_valign: gtk::Align::Center,
+                            set_spacing: 6,
                             #[watch]
                             set_visible: !model.is_running && model.end_with_error,
                             gtk::Image::from_icon_name("dialog-error-symbolic") {
-                                set_size_request: (30, 30),
-                                set_icon_size: gtk::IconSize::Normal,
+                                set_pixel_size: 16,
+                                add_css_class: "error",
                             },
                             gtk::Label {
                                 set_label: "Erreur pendant l'exécution",
@@ -498,20 +596,18 @@ where
 
         let warning_running = warning_running::Dialog::builder()
             .transient_for(&root)
-            .launch(settings.cancel_warning)
+            .launch(settings.close_warning)
             .forward(sender.input_sender(), |msg| match msg {
-                warning_running::DialogOutput::Accept => DialogInput::Cancel,
+                warning_running::DialogOutput::Accept => DialogInput::Close,
                 warning_running::DialogOutput::PresentParent => DialogInput::Present,
             });
 
-        let warning_validate = warning_running::Dialog::builder()
+        let rename_dialog = rename_dialog::Dialog::builder()
             .transient_for(&root)
-            .launch(
-                "Le résolveur n'a pas encore pu prouver l'optimalité de la solution".to_string(),
-            )
+            .launch(())
             .forward(sender.input_sender(), |msg| match msg {
-                warning_running::DialogOutput::Accept => DialogInput::Accept,
-                warning_running::DialogOutput::PresentParent => DialogInput::Present,
+                rename_dialog::DialogOutput::Accepted(title) => DialogInput::TitleChanged(title),
+                rename_dialog::DialogOutput::PresentParent => DialogInput::Present,
             });
 
         let strategy_frames = FactoryVecDeque::builder()
@@ -541,12 +637,15 @@ where
             hidden: true,
             move_front: false,
             is_running: false,
+            pending_close: false,
+            import_redundant: false,
             initializing: false,
             end_with_error: false,
             verdict: None,
             show_debug: false,
             global_debug_view,
-            title: settings.title,
+            title: settings.title.clone(),
+            default_title: settings.title,
             last_line: String::new(),
             worker_strategies: Vec::new(),
             displayed_worker: None,
@@ -555,7 +654,7 @@ where
             worker_dropdown,
             error_dialog,
             warning_running,
-            warning_validate,
+            rename_dialog,
             subprocess: None,
             conductor_status: ConductorStatus {
                 best_solution: None,
@@ -582,6 +681,9 @@ where
                 self.hidden = false;
                 self.move_front = true;
                 self.is_running = true;
+                self.pending_close = false;
+                self.import_redundant = false;
+                self.title = self.default_title.clone();
                 self.initializing = true;
                 self.end_with_error = false;
                 self.verdict = None;
@@ -691,33 +793,70 @@ where
                     DialogCommandOutput::SpawnResult(spawn_result.map_err(|e| e.to_string()))
                 });
             }
-            DialogInput::CancelRequest => {
+            DialogInput::CloseRequest => {
                 if self.is_running {
                     self.warning_running
                         .sender()
                         .send(warning_running::DialogInput::Show)
                         .unwrap();
                 } else {
-                    sender.input(DialogInput::Cancel);
+                    sender.input(DialogInput::Close);
                 }
             }
-            DialogInput::AcceptRequest => {
-                if self.is_running {
-                    self.warning_validate
-                        .sender()
-                        .send(warning_running::DialogInput::Show)
-                        .unwrap();
-                } else {
-                    sender.input(DialogInput::Accept);
+            DialogInput::ImportRequest => {
+                // The button is insensitive without an incumbent, but a click can already be
+                // queued when the incumbent goes away: ignore it then.
+                let Some(solution) = &self.conductor_status.best_solution else {
+                    return;
+                };
+                if !self.is_running {
+                    // "Accepter la solution": close once — and only once — the parent confirms
+                    // the install landed.
+                    self.pending_close = true;
+                }
+                // A clone, not a take: importing consumes nothing, so the incumbent can be
+                // imported again (it survives until the next `Run` resets it).
+                sender
+                    .output(DialogOutput::NewConfig(solution.config.clone()))
+                    .unwrap();
+            }
+            DialogInput::ImportOutcome(outcome) => {
+                if self.hidden {
+                    // The window was closed while the answer was in flight; there is nothing
+                    // left to close or complain to.
+                    return;
+                }
+                match outcome {
+                    Ok(()) => {
+                        if self.pending_close {
+                            sender.input(DialogInput::Close);
+                        }
+                    }
+                    Err(message) => {
+                        self.pending_close = false;
+                        self.error_dialog
+                            .sender()
+                            .send(error_dialog::DialogInput::Show(message))
+                            .unwrap();
+                    }
                 }
             }
-            DialogInput::Cancel => {
+            DialogInput::SetImportRedundant(redundant) => {
+                self.import_redundant = redundant;
+            }
+            DialogInput::Close => {
                 if !self.hidden {
                     self.hidden = true;
                     sender.output(DialogOutput::PresentParent).unwrap();
+                    sender.output(DialogOutput::Closed).unwrap();
                 }
+                self.pending_close = false;
                 self.is_running = false;
-                self.run_end = Some(Instant::now());
+                // Closing mid-run freezes the elapsed clocks now; after a natural end
+                // `Finished` already froze them and the end instant must not move.
+                if self.run_end.is_none() {
+                    self.run_end = Some(Instant::now());
+                }
                 if let Some(subprocess) = self.subprocess.take() {
                     subprocess.kill();
                 }
@@ -751,8 +890,9 @@ where
                 );
             }
             DialogInput::ConductorStatus(status) => {
-                self.note_best_solution(&status);
+                let improved = self.note_best_solution(&status);
                 self.conductor_status = status;
+                self.emit_incumbent_if(improved, &sender);
             }
             DialogInput::SelectWorker(selected) => {
                 if let Some(selected) = selected {
@@ -794,8 +934,9 @@ where
                     best_solution,
                     best_bound: outcome.best_bound,
                 };
-                self.note_best_solution(&status);
+                let improved = self.note_best_solution(&status);
                 self.conductor_status = status;
+                self.emit_incumbent_if(improved, &sender);
             }
             DialogInput::ToggleDebug(active) => {
                 if self.show_debug == active {
@@ -820,23 +961,22 @@ where
                     .send(error_dialog::DialogInput::Show(error))
                     .unwrap();
             }
-            DialogInput::Accept => {
-                if !self.hidden {
-                    self.hidden = true;
-                    sender.output(DialogOutput::PresentParent).unwrap();
-                }
-                self.is_running = false;
-                if let Some(subprocess) = self.subprocess.take() {
-                    subprocess.kill();
-                }
-                if let Some(solution) = self.conductor_status.best_solution.take() {
-                    sender
-                        .output(DialogOutput::NewConfig(solution.config))
-                        .unwrap();
-                }
-            }
             DialogInput::Present => {
                 self.move_front = true;
+            }
+            DialogInput::RenameRequest => {
+                self.rename_dialog
+                    .sender()
+                    .send(rename_dialog::DialogInput::Show(self.title.clone()))
+                    .unwrap();
+            }
+            DialogInput::TitleChanged(title) => {
+                let title = title.trim();
+                self.title = if title.is_empty() {
+                    self.default_title.clone()
+                } else {
+                    title.to_string()
+                };
             }
         }
     }
@@ -887,7 +1027,7 @@ where
     }
 }
 
-impl<B: UsableData, E: UsableData, C: UsableData> Dialog<B, E, C> {
+impl<B: UsableData + 'static, E: UsableData + 'static, C: UsableData + 'static> Dialog<B, E, C> {
     fn dropdown_labels(&self) -> Vec<String> {
         std::iter::once("Vue générale".to_string())
             .chain(
@@ -952,7 +1092,8 @@ impl<B: UsableData, E: UsableData, C: UsableData> Dialog<B, E, C> {
     /// Stamp `best_solution_at` if the incoming status carries a newly-found or improved best
     /// solution; clear it if there is no best solution; leave it running otherwise (e.g. when only
     /// `best_bound` moved). Objectives are compared as copied `Option<f64>` to sidestep borrows.
-    fn note_best_solution(&mut self, status: &ConductorStatus<InternalVar<B, E>>) {
+    /// Returns whether a new best solution arrived.
+    fn note_best_solution(&mut self, status: &ConductorStatus<InternalVar<B, E>>) -> bool {
         let old_obj = self
             .conductor_status
             .best_solution
@@ -961,8 +1102,27 @@ impl<B: UsableData, E: UsableData, C: UsableData> Dialog<B, E, C> {
         let new_obj = status.best_solution.as_ref().map(|s| s.objective);
         if new_obj.is_none() {
             self.best_solution_at = None;
+            false
         } else if old_obj != new_obj {
             self.best_solution_at = Some(Instant::now());
+            true
+        } else {
+            false
+        }
+    }
+
+    /// Tell the parent about a newly-arrived (or improved) incumbent, so it can judge whether an
+    /// import would change anything. Nothing is emitted once the window is hidden: `Closed` has
+    /// already been sent — queued `ConductorStatus` inputs can still land here after a close — and
+    /// the parent's per-solve state may be gone.
+    fn emit_incumbent_if(&self, improved: bool, sender: &ComponentSender<Self>) {
+        if !improved || self.hidden {
+            return;
+        }
+        if let Some(solution) = &self.conductor_status.best_solution {
+            sender
+                .output(DialogOutput::NewIncumbent(solution.config.clone()))
+                .unwrap();
         }
     }
 
@@ -973,6 +1133,15 @@ impl<B: UsableData, E: UsableData, C: UsableData> Dialog<B, E, C> {
             (Some(s), Some(e)) => format_elapsed(e.saturating_duration_since(s)),
             (Some(s), None) => format_elapsed(s.elapsed()),
             _ => "-".to_string(),
+        }
+    }
+
+    fn verdict_css_classes(&self) -> &'static [&'static str] {
+        match self.verdict {
+            Some(SolveVerdict::Optimal | SolveVerdict::Feasible) => &["title-4", "success"],
+            Some(SolveVerdict::NoSolution) => &["title-4", "warning"],
+            Some(SolveVerdict::Error) => &["title-4", "error"],
+            None => &["title-4"],
         }
     }
 }

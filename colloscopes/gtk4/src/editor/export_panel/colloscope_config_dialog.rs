@@ -1,213 +1,20 @@
-use adw::prelude::{
-    ActionRowExt, ComboRowExt, EditableExt, PreferencesGroupExt, PreferencesRowExt,
-};
-use gtk::prelude::{BoxExt, ButtonExt, GtkWindowExt, WidgetExt};
-use relm4::FactorySender;
-use relm4::factory::FactoryView;
-use relm4::gtk::prelude::OrientableExt;
-use relm4::prelude::{DynamicIndex, FactoryComponent, FactoryVecDeque};
-use relm4::{ComponentParts, ComponentSender, RelmWidgetExt, SimpleComponent};
+use adw::prelude::{ComboRowExt, EditableExt, PreferencesGroupExt, PreferencesRowExt};
+use gtk::prelude::{AdjustmentExt, BoxExt, ButtonExt, GtkWindowExt, OrientableExt, WidgetExt};
+use relm4::{ComponentParts, ComponentSender, SimpleComponent};
 use relm4::{adw, gtk};
-use std::collections::{BTreeMap, BTreeSet};
 
 use collomatique_state_colloscopes::export_config;
-
-// === Extra Color Factory ===
-
-#[derive(Debug, Clone)]
-enum ExtraColorEntryData {
-    Switch {
-        annotation: String,
-        enabled: bool,
-    },
-    Color {
-        annotation: String,
-        color: export_config::Color,
-        visible: bool,
-    },
-}
-
-#[derive(Debug)]
-struct ExtraColorEntry {
-    data: ExtraColorEntryData,
-    index: DynamicIndex,
-    should_redraw: bool,
-}
-
-impl ExtraColorEntry {
-    fn is_switch(&self) -> bool {
-        matches!(self.data, ExtraColorEntryData::Switch { .. })
-    }
-
-    fn title(&self) -> String {
-        match &self.data {
-            ExtraColorEntryData::Switch { annotation, .. } => {
-                format!("Colorer l'annotation \"{annotation}\"")
-            }
-            ExtraColorEntryData::Color { annotation, .. } => {
-                format!("Couleur pour \"{annotation}\"")
-            }
-        }
-    }
-
-    fn is_row_visible(&self) -> bool {
-        match &self.data {
-            ExtraColorEntryData::Switch { .. } => true,
-            ExtraColorEntryData::Color { visible, .. } => *visible,
-        }
-    }
-
-    fn is_enabled(&self) -> bool {
-        match &self.data {
-            ExtraColorEntryData::Switch { enabled, .. } => *enabled,
-            ExtraColorEntryData::Color { .. } => false,
-        }
-    }
-
-    fn get_gtk_color(&self) -> gtk::gdk::RGBA {
-        match &self.data {
-            ExtraColorEntryData::Color { color, .. } => Dialog::compute_gtk_color(color),
-            ExtraColorEntryData::Switch { .. } => gtk::gdk::RGBA::BLACK,
-        }
-    }
-}
-
-#[derive(Debug, Clone)]
-enum ExtraColorInput {
-    UpdateData(ExtraColorEntryData),
-    UpdateStatus(bool),
-    UpdateColor(export_config::Color),
-}
-
-#[derive(Debug)]
-enum ExtraColorOutput {
-    UpdateEnabled(usize, bool),
-    UpdateColor(usize, export_config::Color),
-}
-
-#[relm4::factory]
-impl FactoryComponent for ExtraColorEntry {
-    type Init = ExtraColorEntryData;
-    type Input = ExtraColorInput;
-    type Output = ExtraColorOutput;
-    type CommandOutput = ();
-    type ParentWidget = adw::PreferencesGroup;
-
-    view! {
-        #[root]
-        adw::ActionRow {
-            set_use_markup: false,
-            #[watch]
-            set_title: &self.title(),
-            #[watch]
-            set_visible: self.is_row_visible(),
-
-            add_suffix = &gtk::Switch {
-                set_valign: gtk::Align::Center,
-                #[watch]
-                set_visible: self.is_switch(),
-                #[track(self.should_redraw)]
-                set_active: self.is_enabled(),
-                connect_active_notify[sender] => move |widget| {
-                    sender.input(ExtraColorInput::UpdateStatus(widget.is_active()));
-                },
-            },
-
-            add_suffix = &gtk::ColorDialogButton {
-                set_margin_all: 5,
-                #[watch]
-                set_visible: !self.is_switch(),
-                #[track(self.should_redraw)]
-                set_rgba: &self.get_gtk_color(),
-                set_dialog = &gtk::ColorDialog {
-                    set_title: "Choisir la couleur",
-                    set_with_alpha: false,
-                },
-                connect_rgba_notify[sender] => move |widget| {
-                    let rgba = widget.rgba();
-                    sender.input(ExtraColorInput::UpdateColor(
-                        Dialog::compute_internal_color(&rgba)
-                    ));
-                },
-            },
-        }
-    }
-
-    fn init_model(data: Self::Init, index: &DynamicIndex, _sender: FactorySender<Self>) -> Self {
-        Self {
-            data,
-            index: index.clone(),
-            should_redraw: false,
-        }
-    }
-
-    fn init_widgets(
-        &mut self,
-        _index: &DynamicIndex,
-        root: Self::Root,
-        _returned_widget: &<Self::ParentWidget as FactoryView>::ReturnedWidget,
-        sender: FactorySender<Self>,
-    ) -> Self::Widgets {
-        let widgets = view_output!();
-        widgets
-    }
-
-    fn update(&mut self, msg: Self::Input, sender: FactorySender<Self>) {
-        self.should_redraw = false;
-        match msg {
-            ExtraColorInput::UpdateData(new_data) => {
-                self.data = new_data;
-                self.should_redraw = true;
-            }
-            ExtraColorInput::UpdateStatus(new_status) => {
-                if let ExtraColorEntryData::Switch {
-                    ref mut enabled, ..
-                } = self.data
-                {
-                    if *enabled == new_status {
-                        return;
-                    }
-                    *enabled = new_status;
-                    sender
-                        .output(ExtraColorOutput::UpdateEnabled(
-                            self.index.current_index(),
-                            new_status,
-                        ))
-                        .unwrap();
-                }
-            }
-            ExtraColorInput::UpdateColor(new_color) => {
-                if let ExtraColorEntryData::Color { ref mut color, .. } = self.data {
-                    if *color == new_color {
-                        return;
-                    }
-                    *color = new_color.clone();
-                    sender
-                        .output(ExtraColorOutput::UpdateColor(
-                            self.index.current_index(),
-                            new_color,
-                        ))
-                        .unwrap();
-                }
-            }
-        }
-    }
-}
-
-// === Dialog ===
 
 pub struct Dialog {
     hidden: bool,
     move_front: bool,
     should_redraw: bool,
     config: export_config::ColloscopeConfig,
-    extra_colors_state: BTreeMap<String, (bool, export_config::Color)>,
-    extra_color_entries: FactoryVecDeque<ExtraColorEntry>,
 }
 
 #[derive(Debug)]
 pub enum DialogInput {
-    Show(export_config::ColloscopeConfig, BTreeSet<String>),
+    Show(export_config::ColloscopeConfig),
     Cancel,
     Accept,
 
@@ -219,13 +26,9 @@ pub enum DialogInput {
     UpdateTeacherEmail(String),
     UpdateTeacherTelEnabled(bool),
     UpdateTeacherTel(String),
+    UpdateDisplayPeriods(bool),
     UpdateDisplayWeekDates(bool),
     UpdateDisplayAnnotations(bool),
-    UpdateNoInterrogationColor(export_config::Color),
-    UpdateAnnotationColorEnabled(bool),
-    UpdateAnnotationColor(export_config::Color),
-    UpdateExtraColorEnabled(usize, bool),
-    UpdateExtraColorColor(usize, export_config::Color),
 }
 
 #[derive(Debug)]
@@ -237,23 +40,6 @@ pub enum DialogOutput {
 }
 
 impl Dialog {
-    fn compute_gtk_color(color: &export_config::Color) -> gtk::gdk::RGBA {
-        gtk::gdk::RGBA::new(
-            color.red as f32 / 255.0f32,
-            color.green as f32 / 255.0f32,
-            color.blue as f32 / 255.0f32,
-            1.0f32,
-        )
-    }
-
-    fn compute_internal_color(gtk_color: &gtk::gdk::RGBA) -> export_config::Color {
-        export_config::Color {
-            red: (gtk_color.red() * 255.0f32) as u8,
-            green: (gtk_color.green() * 255.0f32) as u8,
-            blue: (gtk_color.blue() * 255.0f32) as u8,
-        }
-    }
-
     fn generate_per_group_list_orientation_model() -> gtk::StringList {
         gtk::StringList::new(&["Portrait", "Paysage"])
     }
@@ -289,11 +75,16 @@ impl SimpleComponent for Dialog {
             #[watch]
             set_visible: !model.hidden,
             set_title: Some("Configuration : colloscope"),
-            set_default_size: (500, 700),
+            set_default_size: (500, 560),
             adw::ToolbarView {
                 add_top_bar = &adw::HeaderBar {
                     set_show_start_title_buttons: false,
                     set_show_end_title_buttons: false,
+                    #[wrap(Some)]
+                    set_title_widget = &adw::WindowTitle {
+                        set_title: "Configuration de la feuille",
+                        set_subtitle: "Colloscope",
+                    },
                     pack_start = &gtk::Button {
                         set_label: "Annuler",
                         connect_clicked => DialogInput::Cancel,
@@ -304,22 +95,26 @@ impl SimpleComponent for Dialog {
                         connect_clicked => DialogInput::Accept,
                     },
                 },
+                #[name(scrolled_window)]
                 #[wrap(Some)]
                 set_content = &gtk::ScrolledWindow {
                     set_hexpand: true,
                     set_policy: (gtk::PolicyType::Never, gtk::PolicyType::Automatic),
                     gtk::Box {
                         set_hexpand: true,
-                        set_margin_all: 5,
-                        set_spacing: 10,
+                        set_margin_top: 16,
+                        set_margin_bottom: 20,
+                        set_margin_start: 16,
+                        set_margin_end: 16,
+                        set_spacing: 18,
                         set_orientation: gtk::Orientation::Vertical,
                         adw::PreferencesGroup {
-                            set_margin_all: 5,
                             set_hexpand: true,
                             set_title: "Paramètres de la feuille",
 
                             #[name(sheet_name_entry)]
                             adw::EntryRow {
+                                set_use_markup: false,
                                 set_title: "Nom de la feuille",
                                 #[track(model.should_redraw)]
                                 set_text: &model.config.sheet_name,
@@ -331,6 +126,7 @@ impl SimpleComponent for Dialog {
 
                             #[name(orientation_combo)]
                             adw::ComboRow {
+                                set_use_markup: false,
                                 set_title: "Orientation de la page",
                                 set_model: Some(&Self::generate_per_group_list_orientation_model()),
                                 #[track(Self::mandatory_orientation_to_selected(&model.config.orientation) != orientation_combo.selected())]
@@ -345,12 +141,12 @@ impl SimpleComponent for Dialog {
                         },
 
                         adw::PreferencesGroup {
-                            set_margin_all: 5,
                             set_hexpand: true,
                             set_title: "Paramètres des colonnes",
 
                             #[name(extra_info_column_enabled_switch)]
                             adw::SwitchRow {
+                                set_use_markup: false,
                                 set_title: "Afficher la colonne d'info supplémentaire",
                                 #[track(model.config.extra_info_column_enabled != extra_info_column_enabled_switch.is_active())]
                                 set_active: model.config.extra_info_column_enabled,
@@ -361,7 +157,10 @@ impl SimpleComponent for Dialog {
 
                             #[name(extra_info_column_name_entry)]
                             adw::EntryRow {
+                                set_use_markup: false,
                                 set_title: "Nom de la colonne d'info supplémentaire",
+                                #[watch]
+                                set_visible: model.config.extra_info_column_enabled,
                                 #[track(model.should_redraw)]
                                 set_text: &model.config.extra_info_column_name,
                                 connect_text_notify[sender] => move |widget| {
@@ -372,6 +171,7 @@ impl SimpleComponent for Dialog {
 
                             #[name(teacher_email_enabled_switch)]
                             adw::SwitchRow {
+                                set_use_markup: false,
                                 set_title: "Afficher l'email du colleur",
                                 #[track(model.config.teacher_email_enabled != teacher_email_enabled_switch.is_active())]
                                 set_active: model.config.teacher_email_enabled,
@@ -382,7 +182,10 @@ impl SimpleComponent for Dialog {
 
                             #[name(teacher_email_entry)]
                             adw::EntryRow {
+                                set_use_markup: false,
                                 set_title: "Nom de la colonne email",
+                                #[watch]
+                                set_visible: model.config.teacher_email_enabled,
                                 #[track(model.should_redraw)]
                                 set_text: &model.config.teacher_email,
                                 connect_text_notify[sender] => move |widget| {
@@ -393,6 +196,7 @@ impl SimpleComponent for Dialog {
 
                             #[name(teacher_tel_enabled_switch)]
                             adw::SwitchRow {
+                                set_use_markup: false,
                                 set_title: "Afficher le téléphone du colleur",
                                 #[track(model.config.teacher_tel_enabled != teacher_tel_enabled_switch.is_active())]
                                 set_active: model.config.teacher_tel_enabled,
@@ -403,7 +207,10 @@ impl SimpleComponent for Dialog {
 
                             #[name(teacher_tel_entry)]
                             adw::EntryRow {
+                                set_use_markup: false,
                                 set_title: "Nom de la colonne téléphone",
+                                #[watch]
+                                set_visible: model.config.teacher_tel_enabled,
                                 #[track(model.should_redraw)]
                                 set_text: &model.config.teacher_tel,
                                 connect_text_notify[sender] => move |widget| {
@@ -414,12 +221,23 @@ impl SimpleComponent for Dialog {
                         },
 
                         adw::PreferencesGroup {
-                            set_margin_all: 5,
                             set_hexpand: true,
                             set_title: "Affichages supplémentaires",
 
+                            #[name(display_periods_switch)]
+                            adw::SwitchRow {
+                                set_use_markup: false,
+                                set_title: "Afficher la ligne des périodes",
+                                #[track(model.config.display_periods != display_periods_switch.is_active())]
+                                set_active: model.config.display_periods,
+                                connect_active_notify[sender] => move |widget| {
+                                    sender.input(DialogInput::UpdateDisplayPeriods(widget.is_active()));
+                                },
+                            },
+
                             #[name(display_week_dates_switch)]
                             adw::SwitchRow {
+                                set_use_markup: false,
                                 set_title: "Afficher les dates des semaines",
                                 #[track(model.config.display_week_dates != display_week_dates_switch.is_active())]
                                 set_active: model.config.display_week_dates,
@@ -430,6 +248,7 @@ impl SimpleComponent for Dialog {
 
                             #[name(display_annotations_switch)]
                             adw::SwitchRow {
+                                set_use_markup: false,
                                 set_title: "Afficher les annotations",
                                 #[track(model.config.display_annotations != display_annotations_switch.is_active())]
                                 set_active: model.config.display_annotations,
@@ -437,69 +256,6 @@ impl SimpleComponent for Dialog {
                                     sender.input(DialogInput::UpdateDisplayAnnotations(widget.is_active()));
                                 },
                             },
-                        },
-
-                        adw::PreferencesGroup {
-                            set_margin_all: 5,
-                            set_hexpand: true,
-                            set_title: "Couleurs",
-
-                            adw::ActionRow {
-                                set_title: "Couleur sans interrogation",
-                                add_suffix = &gtk::ColorDialogButton {
-                                    set_margin_all: 5,
-                                    #[watch]
-                                    set_rgba: &Self::compute_gtk_color(&model.config.no_interrogation_color),
-                                    set_dialog = &gtk::ColorDialog {
-                                        set_title: "Choisir la couleur sans interrogation",
-                                        set_with_alpha: false,
-                                    },
-                                    connect_rgba_notify[sender] => move |widget| {
-                                        let rgba = widget.rgba();
-                                        sender.input(DialogInput::UpdateNoInterrogationColor(
-                                            Self::compute_internal_color(&rgba)
-                                        ));
-                                    },
-                                },
-                            },
-
-                            #[name(annotation_color_enabled_switch)]
-                            adw::SwitchRow {
-                                set_title: "Activer la couleur d'annotation",
-                                #[track(model.config.annotation_color_enabled != annotation_color_enabled_switch.is_active())]
-                                set_active: model.config.annotation_color_enabled,
-                                connect_active_notify[sender] => move |widget| {
-                                    sender.input(DialogInput::UpdateAnnotationColorEnabled(widget.is_active()));
-                                },
-                            },
-
-                            adw::ActionRow {
-                                set_title: "Couleur d'annotation",
-                                add_suffix = &gtk::ColorDialogButton {
-                                    set_margin_all: 5,
-                                    #[watch]
-                                    set_rgba: &Self::compute_gtk_color(&model.config.annotation_color),
-                                    set_dialog = &gtk::ColorDialog {
-                                        set_title: "Choisir la couleur d'annotation",
-                                        set_with_alpha: false,
-                                    },
-                                    connect_rgba_notify[sender] => move |widget| {
-                                        let rgba = widget.rgba();
-                                        sender.input(DialogInput::UpdateAnnotationColor(
-                                            Self::compute_internal_color(&rgba)
-                                        ));
-                                    },
-                                },
-                            },
-                        },
-
-                        #[local_ref]
-                        extra_color_entries_widget -> adw::PreferencesGroup {
-                            set_title: "Couleurs des annotations",
-                            set_margin_all: 5,
-                            set_hexpand: true,
-                            #[watch]
-                            set_visible: !model.extra_colors_state.is_empty(),
                         },
                     },
                 },
@@ -512,27 +268,13 @@ impl SimpleComponent for Dialog {
         root: Self::Root,
         sender: ComponentSender<Self>,
     ) -> ComponentParts<Self> {
-        let extra_color_entries = FactoryVecDeque::builder()
-            .launch(adw::PreferencesGroup::default())
-            .forward(sender.input_sender(), |msg| match msg {
-                ExtraColorOutput::UpdateEnabled(index, enabled) => {
-                    DialogInput::UpdateExtraColorEnabled(index, enabled)
-                }
-                ExtraColorOutput::UpdateColor(index, color) => {
-                    DialogInput::UpdateExtraColorColor(index, color)
-                }
-            });
-
         let model = Dialog {
             hidden: true,
             move_front: false,
             should_redraw: false,
             config: export_config::ColloscopeConfig::default(),
-            extra_colors_state: BTreeMap::new(),
-            extra_color_entries,
         };
 
-        let extra_color_entries_widget = model.extra_color_entries.widget();
         let widgets = view_output!();
 
         ComponentParts { model, widgets }
@@ -542,61 +284,11 @@ impl SimpleComponent for Dialog {
         self.should_redraw = false;
         self.move_front = false;
         match msg {
-            DialogInput::Show(config, annotations) => {
+            DialogInput::Show(config) => {
                 self.config = config;
                 self.hidden = false;
                 self.move_front = true;
                 self.should_redraw = true;
-
-                // Build extra_colors_state by merging annotations and config.extra_colors
-                let mut state = BTreeMap::new();
-                for annotation in &annotations {
-                    state.insert(
-                        annotation.clone(),
-                        (
-                            false,
-                            export_config::Color {
-                                red: 255,
-                                green: 0,
-                                blue: 0,
-                            },
-                        ),
-                    );
-                }
-                for (annotation, color) in &self.config.extra_colors {
-                    state
-                        .entry(annotation.clone())
-                        .and_modify(|e| {
-                            e.0 = true;
-                            e.1 = color.clone();
-                        })
-                        .or_insert((true, color.clone()));
-                }
-                self.extra_colors_state = state;
-
-                // Rebuild factory
-                let entries: Vec<ExtraColorEntryData> = self
-                    .extra_colors_state
-                    .iter()
-                    .flat_map(|(annotation, (enabled, color))| {
-                        [
-                            ExtraColorEntryData::Switch {
-                                annotation: annotation.clone(),
-                                enabled: *enabled,
-                            },
-                            ExtraColorEntryData::Color {
-                                annotation: annotation.clone(),
-                                color: color.clone(),
-                                visible: *enabled,
-                            },
-                        ]
-                    })
-                    .collect();
-                crate::tools::factories::update_vec_deque(
-                    &mut self.extra_color_entries,
-                    entries.into_iter(),
-                    ExtraColorInput::UpdateData,
-                );
             }
             DialogInput::Cancel => {
                 if !self.hidden {
@@ -608,13 +300,6 @@ impl SimpleComponent for Dialog {
                 if !self.hidden {
                     self.hidden = true;
                     sender.output(DialogOutput::PresentParent).unwrap();
-                    // Rebuild extra_colors from state (only enabled entries)
-                    self.config.extra_colors = self
-                        .extra_colors_state
-                        .iter()
-                        .filter(|(_, (enabled, _))| *enabled)
-                        .map(|(annotation, (_, color))| (annotation.clone(), color.clone()))
-                        .collect();
                     sender
                         .output(DialogOutput::Accepted(self.config.clone()))
                         .unwrap();
@@ -668,6 +353,12 @@ impl SimpleComponent for Dialog {
                 }
                 self.config.teacher_tel = new_name;
             }
+            DialogInput::UpdateDisplayPeriods(display) => {
+                if self.config.display_periods == display {
+                    return;
+                }
+                self.config.display_periods = display;
+            }
             DialogInput::UpdateDisplayWeekDates(display) => {
                 if self.config.display_week_dates == display {
                     return;
@@ -680,73 +371,16 @@ impl SimpleComponent for Dialog {
                 }
                 self.config.display_annotations = display;
             }
-            DialogInput::UpdateNoInterrogationColor(color) => {
-                if self.config.no_interrogation_color == color {
-                    return;
-                }
-                self.config.no_interrogation_color = color;
-            }
-            DialogInput::UpdateAnnotationColorEnabled(enabled) => {
-                if self.config.annotation_color_enabled == enabled {
-                    return;
-                }
-                self.config.annotation_color_enabled = enabled;
-            }
-            DialogInput::UpdateAnnotationColor(color) => {
-                if self.config.annotation_color == color {
-                    return;
-                }
-                self.config.annotation_color = color;
-            }
-            DialogInput::UpdateExtraColorEnabled(index, enabled) => {
-                let annotation_index = index / 2;
-                let annotation = match self.extra_colors_state.keys().nth(annotation_index) {
-                    Some(a) => a.clone(),
-                    None => return,
-                };
-                let state = match self.extra_colors_state.get_mut(&annotation) {
-                    Some(s) => s,
-                    None => return,
-                };
-                if state.0 == enabled {
-                    return;
-                }
-                state.0 = enabled;
-                let color = state.1.clone();
-                // Update the color row's visibility
-                let color_index = index + 1;
-                let guard = self.extra_color_entries.guard();
-                guard.send(
-                    color_index,
-                    ExtraColorInput::UpdateData(ExtraColorEntryData::Color {
-                        annotation,
-                        color,
-                        visible: enabled,
-                    }),
-                );
-                guard.drop();
-            }
-            DialogInput::UpdateExtraColorColor(index, color) => {
-                let annotation_index = index / 2;
-                let annotation = match self.extra_colors_state.keys().nth(annotation_index) {
-                    Some(a) => a.clone(),
-                    None => return,
-                };
-                let state = match self.extra_colors_state.get_mut(&annotation) {
-                    Some(s) => s,
-                    None => return,
-                };
-                if state.1 == color {
-                    return;
-                }
-                state.1 = color;
-            }
         }
     }
 
     fn post_view(&self, widgets: &mut Self::Widgets, _sender: ComponentSender<Self>) {
         if self.move_front {
             widgets.root_window.present();
+        }
+        if self.should_redraw {
+            let adj = widgets.scrolled_window.vadjustment();
+            adj.set_value(0.);
         }
     }
 }

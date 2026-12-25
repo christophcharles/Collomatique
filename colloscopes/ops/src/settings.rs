@@ -33,9 +33,7 @@ pub enum RemoveStudentLimitsError {
 }
 
 impl SettingsUpdateOp {
-    pub(crate) fn apply_to_session<
-        T: collomatique_state::traits::Manager<Data = Data, Desc = Desc>,
-    >(
+    pub(crate) fn apply_to_session<T: collomatique_state::traits::Manager<Data = Data>>(
         &self,
         session: &mut CascadeSession<T>,
     ) -> Result<(), SettingsUpdateError> {
@@ -44,12 +42,9 @@ impl SettingsUpdateOp {
                 // The global limits name no entity, so this op can neither be
                 // rejected nor make the cascade repair anything.
                 let result = session
-                    .apply(
-                        collomatique_state_colloscopes::Op::Settings(
-                            collomatique_state_colloscopes::SettingsOp::SetGlobal(limits.clone()),
-                        ),
-                        self.get_desc(),
-                    )
+                    .apply(collomatique_state_colloscopes::Op::Settings(
+                        collomatique_state_colloscopes::SettingsOp::SetGlobal(limits.clone()),
+                    ))
                     .expect("SettingsOp::SetGlobal should never fail");
 
                 assert!(result.is_none());
@@ -75,15 +70,12 @@ impl SettingsUpdateOp {
                 // either: the settings table's only reference is the student
                 // key, and it names the student just checked.
                 let result = session
-                    .apply(
-                        collomatique_state_colloscopes::Op::Settings(
-                            collomatique_state_colloscopes::SettingsOp::SetStudent(
-                                *student_id,
-                                Some(limits.clone()),
-                            ),
+                    .apply(collomatique_state_colloscopes::Op::Settings(
+                        collomatique_state_colloscopes::SettingsOp::SetStudent(
+                            *student_id,
+                            Some(limits.clone()),
                         ),
-                        self.get_desc(),
-                    )
+                    ))
                     .expect("SettingsOp::SetStudent should not fail on a checked student id");
 
                 assert!(result.is_none());
@@ -117,15 +109,9 @@ impl SettingsUpdateOp {
                 }
 
                 let result = session
-                    .apply(
-                        collomatique_state_colloscopes::Op::Settings(
-                            collomatique_state_colloscopes::SettingsOp::SetStudent(
-                                *student_id,
-                                None,
-                            ),
-                        ),
-                        self.get_desc(),
-                    )
+                    .apply(collomatique_state_colloscopes::Op::Settings(
+                        collomatique_state_colloscopes::SettingsOp::SetStudent(*student_id, None),
+                    ))
                     .expect("SettingsOp::SetStudent should not fail on a checked student id");
 
                 assert!(result.is_none());
@@ -135,21 +121,18 @@ impl SettingsUpdateOp {
         }
     }
 
-    pub fn get_desc(&self) -> (OpCategory, String) {
-        (
-            OpCategory::Settings,
-            match self {
-                SettingsUpdateOp::UpdateGlobalLimits(_) => {
-                    "Mettre à jour les paramètres généraux de limites".into()
-                }
-                SettingsUpdateOp::UpdateStudentLimits(_, _) => {
-                    "Mettre à jour les paramètres de limites d'un élève".into()
-                }
-                SettingsUpdateOp::RemoveStudentLimits(_) => {
-                    "Supprimer les paramètres de limites d'un élève".into()
-                }
-            },
-        )
+    pub fn get_desc(&self) -> String {
+        match self {
+            SettingsUpdateOp::UpdateGlobalLimits(_) => {
+                "Mettre à jour les paramètres généraux de limites".into()
+            }
+            SettingsUpdateOp::UpdateStudentLimits(_, _) => {
+                "Mettre à jour les paramètres de limites d'un élève".into()
+            }
+            SettingsUpdateOp::RemoveStudentLimits(_) => {
+                "Supprimer les paramètres de limites d'un élève".into()
+            }
+        }
     }
 }
 
@@ -179,7 +162,7 @@ mod tests {
 
     /// A document with one student and no settings of any kind — the whole
     /// state these tests need to read.
-    fn one_student() -> (AppState<Data, Desc>, StudentId) {
+    fn one_student() -> (AppState<Data, String>, StudentId) {
         let mut state = AppState::new(Data::default());
         let new_id = state
             .apply(
@@ -192,7 +175,7 @@ mod tests {
                     },
                     excluded_periods: std::collections::BTreeSet::new(),
                 })),
-                (OpCategory::Students, "Ajouter une élève".into()),
+                "Ajouter une élève".into(),
             )
             .expect("a student attached to nothing breaks nothing");
         let Some(NewId::StudentId(student_id)) = new_id else {
@@ -221,7 +204,7 @@ mod tests {
         }
     }
 
-    fn settings_of<T: Manager<Data = Data, Desc = Desc>>(
+    fn settings_of<T: Manager<Data = Data>>(
         state: &T,
     ) -> collomatique_state_colloscopes::settings::Settings {
         state.get_data().get_inner_data().params.settings.clone()
@@ -279,10 +262,8 @@ mod tests {
         SettingsUpdateOp::RemoveStudentLimits(student)
             .apply_to_session(&mut session)
             .expect("the override the previous op set is there to remove");
-        let (state, warnings) = session.commit((
-            OpCategory::Settings,
-            "Régler puis retirer les limites d'une élève".into(),
-        ));
+        let (state, warnings) =
+            session.commit("Régler puis retirer les limites d'une élève".into());
 
         assert!(warnings.is_empty(), "nothing to repair: {warnings:?}");
         assert_eq!(settings_of(&state).global, limits(3));
@@ -332,7 +313,7 @@ mod tests {
         // A rejection is decided before any elementary op is issued, so the
         // document — and the warning log — are exactly as they were.
         assert_eq!(session.get_data(), &before);
-        let (_state, warnings) = session.commit((OpCategory::Settings, "Rien".into()));
+        let (_state, warnings) = session.commit("Rien".into());
         assert!(warnings.is_empty(), "nothing was applied: {warnings:?}");
     }
 }

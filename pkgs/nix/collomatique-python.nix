@@ -24,8 +24,8 @@ buildPythonPackage {
     version = (builtins.fromTOML
         (builtins.readFile ../../colloscopes/python/Cargo.toml)).package.version;
     # The vendor derivation, on the other hand, really is the same one: it is
-    # built from Cargo.lock alone, and both builds are of that same workspace.
-    # So there is one cargoHash in the tree and nothing here to drift.
+    # built from Cargo.lock alone via `cargoLock`, and both builds are of that
+    # same workspace, so there is nothing here to drift.
     cargoDeps = collomatique.cargoDeps;
 
     pyproject = true;

@@ -8,6 +8,7 @@ use relm4::{adw, gtk};
 pub struct Dialog {
     hidden: bool,
     move_front: bool,
+    has_initial_date: bool,
     start_date: collomatique_time::WeekStart,
     current_selected_date: chrono::NaiveDate,
     update_date: bool,
@@ -15,15 +16,16 @@ pub struct Dialog {
 
 #[derive(Debug)]
 pub enum DialogInput {
-    Show(collomatique_time::WeekStart),
+    Show(Option<collomatique_time::WeekStart>),
     Cancel,
     Accept,
+    Clear,
     Select(chrono::NaiveDate),
 }
 
 #[derive(Debug)]
 pub enum DialogOutput {
-    Accepted(collomatique_time::WeekStart),
+    Accepted(Option<collomatique_time::WeekStart>),
     /// The dialog just closed: whoever owns the window underneath should bring
     /// it back to the front, because Windows will not do it on its own.
     PresentParent,
@@ -55,9 +57,17 @@ impl Dialog {
 
     fn generate_selected_date_text(&self) -> String {
         format!(
-            "Date sélectionnée: {}",
+            "Première semaine : lundi {}",
             self.start_date.monday().format("%d/%m/%Y")
         )
+    }
+
+    fn clear_button_tooltip(&self) -> &'static str {
+        if self.has_initial_date {
+            "Effacer la date de début du planning"
+        } else {
+            "Aucune date de début n'est définie"
+        }
     }
 }
 
@@ -75,12 +85,30 @@ impl SimpleComponent for Dialog {
             set_resizable: false,
             #[watch]
             set_visible: !model.hidden,
-            set_title: Some("Début des colles"),
+            set_title: Some("Première semaine du planning"),
+            connect_close_request[sender] => move |_| {
+                sender.input(DialogInput::Cancel);
+                gtk::glib::Propagation::Stop
+            },
+            add_controller = gtk::EventControllerKey {
+                connect_key_pressed[sender] => move |_, key, _, _| {
+                    if key == gtk::gdk::Key::Escape {
+                        sender.input(DialogInput::Cancel);
+                        gtk::glib::Propagation::Stop
+                    } else {
+                        gtk::glib::Propagation::Proceed
+                    }
+                }
+            },
 
             adw::ToolbarView {
                 add_top_bar = &adw::HeaderBar {
                     set_show_start_title_buttons: false,
                     set_show_end_title_buttons: false,
+                    #[wrap(Some)]
+                    set_title_widget = &adw::WindowTitle {
+                        set_title: "Première semaine du planning",
+                    },
                     pack_start = &gtk::Button {
                         set_label: "Annuler",
                         connect_clicked => DialogInput::Cancel,
@@ -95,8 +123,8 @@ impl SimpleComponent for Dialog {
                 set_content = &gtk::Box {
                     set_hexpand: true,
                     set_orientation: gtk::Orientation::Vertical,
-                    set_spacing: 5,
-                    set_margin_all: 5,
+                    set_spacing: 10,
+                    set_margin_all: 12,
                     #[name(calendar)]
                     gtk::Calendar {
                         #[track(model.update_date)]
@@ -133,8 +161,27 @@ impl SimpleComponent for Dialog {
                         },
                     },
                     gtk::Label {
+                        add_css_class: "heading",
+                        set_use_markup: false,
                         #[watch]
                         set_label: &model.generate_selected_date_text(),
+                    },
+                    gtk::Separator {
+                        set_orientation: gtk::Orientation::Horizontal,
+                    },
+                    gtk::Button {
+                        add_css_class: "flat",
+                        add_css_class: "error",
+                        set_hexpand: true,
+                        #[watch]
+                        set_sensitive: model.has_initial_date,
+                        #[watch]
+                        set_tooltip_text: Some(model.clear_button_tooltip()),
+                        connect_clicked => DialogInput::Clear,
+                        adw::ButtonContent {
+                            set_icon_name: "edit-delete-symbolic",
+                            set_label: "Effacer la date de début",
+                        },
                     },
                 }
             }
@@ -149,11 +196,12 @@ impl SimpleComponent for Dialog {
         let model = Dialog {
             hidden: true,
             move_front: false,
+            has_initial_date: false,
             start_date: collomatique_time::WeekStart::new(
-                chrono::NaiveDate::from_ymd_opt(2025, 09, 01).unwrap(),
+                chrono::NaiveDate::from_ymd_opt(2025, 9, 1).unwrap(),
             )
             .unwrap(),
-            current_selected_date: chrono::NaiveDate::from_ymd_opt(2025, 09, 01).unwrap(),
+            current_selected_date: chrono::NaiveDate::from_ymd_opt(2025, 9, 1).unwrap(),
             update_date: false,
         };
 
@@ -169,7 +217,8 @@ impl SimpleComponent for Dialog {
             DialogInput::Show(date) => {
                 self.hidden = false;
                 self.move_front = true;
-                self.start_date = date;
+                self.has_initial_date = date.is_some();
+                self.start_date = date.unwrap_or_else(collomatique_time::WeekStart::from_today);
                 self.current_selected_date = *self.start_date.monday();
                 self.update_date = true;
             }
@@ -184,8 +233,15 @@ impl SimpleComponent for Dialog {
                     self.hidden = true;
                     sender.output(DialogOutput::PresentParent).unwrap();
                     sender
-                        .output(DialogOutput::Accepted(self.start_date.clone()))
+                        .output(DialogOutput::Accepted(Some(self.start_date.clone())))
                         .unwrap();
+                }
+            }
+            DialogInput::Clear => {
+                if !self.hidden && self.has_initial_date {
+                    self.hidden = true;
+                    sender.output(DialogOutput::PresentParent).unwrap();
+                    sender.output(DialogOutput::Accepted(None)).unwrap();
                 }
             }
             DialogInput::Select(date) => {

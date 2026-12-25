@@ -10,13 +10,14 @@ use std::num::NonZeroU32;
 
 use collomatique_state::{AppState, traits::Manager};
 use collomatique_state_colloscopes::{
-    AssignmentOp, BalancingOp, ColloscopeOp, Data, ExportConfigOp, GroupListOp, IncompatOp, NewId,
-    NonEmptyRangeInclusive, Op, PairingOp, PeriodOp, PersonWithContact, SettingsOp, SlotOp,
-    SlotPairingOp, StudentOp, Subject, SubjectInterrogationParameters, SubjectOp,
-    SubjectParameters, SubjectPeriodicity, TeacherOp, WeekOp, WeekPatternOp,
+    AssignmentOp, BalancingOp, ColloscopeOp, Data, DisplayConfigOp, ExportConfigOp, GroupListOp,
+    IncompatLevel, IncompatOp, NewId, NonEmptyRangeInclusive, Op, PairingOp, PeriodOp,
+    PersonWithContact, SettingsOp, SlotOp, SlotPairingOp, StudentOp, Subject,
+    SubjectInterrogationParameters, SubjectOp, SubjectParameters, SubjectPeriodicity, TeacherOp,
+    TextOrientation, WeekOp, WeekPatternOp,
     balancing::BalancingOptions,
-    export_config,
-    group_lists::{GroupList, GroupListFilling, GroupListParameters, PrefilledGroup},
+    display_config, export_config,
+    group_lists::{GroupList, GroupListParameters},
     ids::{PeriodId, WeekId},
     incompats::Incompatibility,
     pairings::{PairingRule, RulePart},
@@ -234,6 +235,7 @@ pub fn build_rich_data() -> Data {
                     }),
                 },
                 excluded_periods: BTreeSet::new(),
+                week_pattern: None,
             },
         )),
         "subject maths",
@@ -257,6 +259,7 @@ pub fn build_rich_data() -> Data {
                     }),
                 },
                 excluded_periods: BTreeSet::from([period2]),
+                week_pattern: None,
             },
         )),
         "subject physics",
@@ -281,6 +284,7 @@ pub fn build_rich_data() -> Data {
                     }),
                 },
                 excluded_periods: BTreeSet::new(),
+                week_pattern: None,
             },
         )),
         "subject english",
@@ -309,6 +313,7 @@ pub fn build_rich_data() -> Data {
                     }),
                 },
                 excluded_periods: BTreeSet::new(),
+                week_pattern: None,
             },
         )),
         "subject philosophy",
@@ -324,6 +329,7 @@ pub fn build_rich_data() -> Data {
                     interrogation_parameters: None,
                 },
                 excluded_periods: BTreeSet::new(),
+                week_pattern: None,
             },
         )),
         "subject sport",
@@ -424,6 +430,28 @@ pub fn build_rich_data() -> Data {
         WeekPatternId
     );
 
+    // One subject restricted by a week pattern. Philosophy has no slots,
+    // so no colloscope cell can end up on a week the pattern kills.
+    let philosophy = state
+        .get_data()
+        .get_inner_data()
+        .params
+        .subjects
+        .find_subject(subject_philosophy)
+        .expect("philosophy was added above")
+        .clone();
+    apply(
+        &mut state,
+        Op::Subject(SubjectOp::Update(
+            subject_philosophy,
+            Subject {
+                week_pattern: Some(pattern_fortnight),
+                ..philosophy
+            },
+        )),
+        "subject philosophy week pattern",
+    );
+
     // Slots on three subjects, with and without week pattern, with
     // positive, zero and negative costs
     let slot_maths1 = apply_new_id!(
@@ -491,8 +519,87 @@ pub fn build_rich_data() -> Data {
         SlotId
     );
 
-    // An incompatibility with several slots and a week pattern
+    // Display configuration: non-default palette, two per-week color
+    // overrides, and two slots forcing a text orientation (one each way).
     apply(
+        &mut state,
+        Op::DisplayConfig(DisplayConfigOp::UpdatePalette(
+            display_config::DisplayPalette {
+                background_color: display_config::Color {
+                    red: 240,
+                    green: 240,
+                    blue: 255,
+                },
+                stripes_color_enabled: false,
+                stripes_color: display_config::Color {
+                    red: 200,
+                    green: 200,
+                    blue: 200,
+                },
+                no_interrogation_color: display_config::Color {
+                    red: 128,
+                    green: 128,
+                    blue: 128,
+                },
+                annotation_color_enabled: false,
+                annotation_color: display_config::Color {
+                    red: 255,
+                    green: 230,
+                    blue: 120,
+                },
+                incompat_violation_color_enabled: false,
+                incompat_violation_color: display_config::Color {
+                    red: 220,
+                    green: 80,
+                    blue: 60,
+                },
+            },
+        )),
+        "display palette",
+    );
+    apply(
+        &mut state,
+        Op::DisplayConfig(DisplayConfigOp::SetWeekColor(
+            week_ids[0],
+            Some(display_config::Color {
+                red: 200,
+                green: 240,
+                blue: 255,
+            }),
+        )),
+        "week 0 color",
+    );
+    apply(
+        &mut state,
+        Op::DisplayConfig(DisplayConfigOp::SetWeekColor(
+            week_ids[5],
+            Some(display_config::Color {
+                red: 0,
+                green: 128,
+                blue: 0,
+            }),
+        )),
+        "week 5 color",
+    );
+    apply(
+        &mut state,
+        Op::DisplayConfig(DisplayConfigOp::SetSlotOrientation(
+            slot_maths1,
+            Some(TextOrientation::Vertical),
+        )),
+        "slot maths 1 orientation",
+    );
+    apply(
+        &mut state,
+        Op::DisplayConfig(DisplayConfigOp::SetSlotOrientation(
+            slot_physics,
+            Some(TextOrientation::Horizontal),
+        )),
+        "slot physics orientation",
+    );
+
+    // An incompatibility with several slots and a week pattern
+    let incompat_latin = apply_new_id!(
         &mut state,
         Op::Incompat(IncompatOp::Add(Incompatibility {
             subject_id: subject_maths,
@@ -503,12 +610,14 @@ pub fn build_rich_data() -> Data {
             ],
             minimum_free_slots: nz(1),
             week_pattern_id: Some(pattern_all),
+            level: IncompatLevel::Hard,
         })),
         "incompat",
+        IncompatId
     );
 
-    // Group lists: a prefilled one (mixed named/unnamed groups) and an
-    // automatic one (with an excluded student), both associated to subjects
+    // Group lists: two unified lists with mixed named/unnamed groups, both
+    // associated to subjects and populated in the colloscope
     let maths_params = GroupListParameters {
         name: "Groupes de maths".to_string(),
         students_per_group: ner(nz(2)..=nz(3)),
@@ -516,32 +625,17 @@ pub fn build_rich_data() -> Data {
     };
     let group_list_maths = apply_new_id!(
         &mut state,
-        Op::GroupList(GroupListOp::Add(
-            GroupList::new(maths_params.clone(), GroupListFilling::default()).unwrap(),
-        )),
+        Op::GroupList(GroupListOp::Add(GroupList::from_params(maths_params))),
         "group list maths",
         GroupListId
     );
     apply(
         &mut state,
-        Op::GroupList(GroupListOp::Update(
+        Op::Colloscope(ColloscopeOp::SetGroupList(
             group_list_maths,
-            GroupList::new(
-                maths_params,
-                GroupListFilling::Prefilled {
-                    groups: vec![
-                        PrefilledGroup {
-                            students: BTreeSet::from([student1, student2]),
-                        },
-                        PrefilledGroup {
-                            students: BTreeSet::from([student3]),
-                        },
-                    ],
-                },
-            )
-            .unwrap(),
+            BTreeMap::from([(student1, 0), (student2, 0), (student3, 1)]),
         )),
-        "prefill group list maths",
+        "fill group list maths",
     );
     let physics_params = GroupListParameters {
         name: "Groupes de physique".to_string(),
@@ -550,25 +644,9 @@ pub fn build_rich_data() -> Data {
     };
     let group_list_physics = apply_new_id!(
         &mut state,
-        Op::GroupList(GroupListOp::Add(
-            GroupList::new(physics_params.clone(), GroupListFilling::default()).unwrap(),
-        )),
+        Op::GroupList(GroupListOp::Add(GroupList::from_params(physics_params))),
         "group list physics",
         GroupListId
-    );
-    apply(
-        &mut state,
-        Op::GroupList(GroupListOp::Update(
-            group_list_physics,
-            GroupList::new(
-                physics_params,
-                GroupListFilling::Automatic {
-                    excluded_students: BTreeSet::from([student4]),
-                },
-            )
-            .unwrap(),
-        )),
-        "exclusions group list physics",
     );
     apply(
         &mut state,
@@ -763,30 +841,16 @@ pub fn build_rich_data() -> Data {
         "interrogation physics",
     );
 
-    // Export configuration: one whole-struct op, values away from defaults.
-    // The fields the earlier per-field script never touched are spelled out
-    // with the exact `Default for ExportConfig` values, so the final state —
-    // and the written bytes — are unchanged.
+    // Export settings: one whole-struct op, values away from defaults.
     apply(
         &mut state,
         Op::ExportConfig(ExportConfigOp::Update(export_config::ExportConfig {
             global: export_config::GlobalConfig {
-                background_color: export_config::Color {
-                    red: 240,
-                    green: 240,
-                    blue: 255,
-                },
-                stripes_color_enabled: false,
-                stripes_color: export_config::Color {
-                    red: 200,
-                    green: 200,
-                    blue: 200,
-                },
+                teacher_name_format: export_config::TeacherNameFormat::InitialSurname,
+                student_name_format: export_config::StudentNameFormat::SurnameOnly,
             },
             colloscope_enabled: false,
             all_groups_enabled: true,
-            automatic_groups_enabled: false,
-            prefilled_groups_enabled: true,
             per_group_list_enabled: true,
             colloscope_config: export_config::ColloscopeConfig {
                 sheet_name: "Colloscope 2026".to_string(),
@@ -797,27 +861,9 @@ pub fn build_rich_data() -> Data {
                 teacher_tel_enabled: false,
                 teacher_tel: String::new(),
                 orientation: export_config::PageOrientation::Landscape,
+                display_periods: false,
                 display_week_dates: true,
                 display_annotations: true,
-                no_interrogation_color: export_config::Color {
-                    red: 128,
-                    green: 128,
-                    blue: 128,
-                },
-                annotation_color_enabled: true,
-                annotation_color: export_config::Color {
-                    red: 255,
-                    green: 255,
-                    blue: 0,
-                },
-                extra_colors: BTreeMap::from([(
-                    "Vacances".to_string(),
-                    export_config::Color {
-                        red: 0,
-                        green: 128,
-                        blue: 0,
-                    },
-                )]),
             },
             all_groups_config: export_config::PerStudentGroupsConfig {
                 sheet_name: "Groupes".to_string(),
@@ -825,10 +871,6 @@ pub fn build_rich_data() -> Data {
                 show_emails: true,
                 show_tel: false,
             },
-            automatic_groups_config:
-                export_config::PerStudentGroupsConfig::default_automatic_groups(),
-            prefilled_groups_config:
-                export_config::PerStudentGroupsConfig::default_prefilled_groups(),
             per_group_list_config: export_config::PerGroupListConfig {
                 orientation: export_config::PageOrientation::Landscape,
                 show_emails: false,
@@ -838,6 +880,76 @@ pub fn build_rich_data() -> Data {
         })),
         "export config",
     );
+
+    // Non-hard incompatibilities and per-student overrides (appended at the
+    // end so earlier entity ids 0..=31 stay untouched).
+    let incompat_soft = apply_new_id!(
+        &mut state,
+        Op::Incompat(IncompatOp::Add(Incompatibility {
+            subject_id: subject_maths,
+            name: "Atelier théâtre".to_string(),
+            slots: vec![incompat_slot(chrono::Weekday::Wed, 14, 0, 60)],
+            minimum_free_slots: nz(1),
+            week_pattern_id: None,
+            level: IncompatLevel::Soft,
+        })),
+        "incompat soft",
+        IncompatId
+    );
+    let _incompat_not_enforced = apply_new_id!(
+        &mut state,
+        Op::Incompat(IncompatOp::Add(Incompatibility {
+            subject_id: subject_maths,
+            name: "Club échecs".to_string(),
+            slots: vec![incompat_slot(chrono::Weekday::Fri, 16, 0, 60)],
+            minimum_free_slots: nz(1),
+            week_pattern_id: None,
+            level: IncompatLevel::NotEnforced,
+        })),
+        "incompat not enforced",
+        IncompatId
+    );
+    for (period, student, incompat, level, desc) in [
+        (
+            period1,
+            student1,
+            incompat_latin,
+            IncompatLevel::Soft,
+            "override p1 student1 latin soft",
+        ),
+        (
+            period1,
+            student2,
+            incompat_soft,
+            IncompatLevel::Hard,
+            "override p1 student2 theatre hard",
+        ),
+        (
+            period1,
+            student3,
+            incompat_latin,
+            IncompatLevel::NotEnforced,
+            "override p1 student3 latin not_enforced",
+        ),
+        (
+            period2,
+            student1,
+            incompat_latin,
+            IncompatLevel::Hard,
+            "override p2 student1 latin explicit hard",
+        ),
+    ] {
+        apply(
+            &mut state,
+            Op::Incompat(IncompatOp::SetOverride(
+                period,
+                student,
+                incompat,
+                Some(level),
+            )),
+            desc,
+        );
+    }
 
     let data = state.get_data().clone();
     check_all_sections_populated(&data);
@@ -882,6 +994,13 @@ fn check_all_sections_populated(data: &Data) {
             .iter()
             .any(|(_id, subject)| !subject.excluded_periods.is_empty())
     );
+    assert!(
+        params
+            .subjects
+            .ordered_subject_list
+            .iter()
+            .any(|(_id, subject)| subject.week_pattern.is_some())
+    );
 
     assert!(
         params
@@ -917,21 +1036,50 @@ fn check_all_sections_populated(data: &Data) {
     );
 
     assert!(!params.incompats.incompat_map.is_empty());
+    assert!(
+        params
+            .incompats
+            .incompat_map
+            .values()
+            .any(|incompat| incompat.level == IncompatLevel::Hard)
+    );
+    assert!(
+        params
+            .incompats
+            .incompat_map
+            .values()
+            .any(|incompat| incompat.level == IncompatLevel::Soft)
+    );
+    assert!(
+        params
+            .incompats
+            .incompat_map
+            .values()
+            .any(|incompat| incompat.level == IncompatLevel::NotEnforced)
+    );
+    assert!(
+        params
+            .incompats
+            .overrides
+            .values()
+            .any(|&level| level == IncompatLevel::Hard)
+    );
+    assert!(
+        params
+            .incompats
+            .overrides
+            .values()
+            .any(|&level| level == IncompatLevel::Soft)
+    );
+    assert!(
+        params
+            .incompats
+            .overrides
+            .values()
+            .any(|&level| level == IncompatLevel::NotEnforced)
+    );
 
-    assert!(
-        params
-            .group_lists
-            .group_list_map
-            .values()
-            .any(|group_list| group_list.filling().is_prefilled())
-    );
-    assert!(
-        params
-            .group_lists
-            .group_list_map
-            .values()
-            .any(|group_list| !group_list.filling().is_prefilled())
-    );
+    assert!(params.group_lists.group_list_map.len() >= 2);
     assert!(!params.group_lists.subjects_associations.is_empty());
 
     assert!(!params.settings.students.is_empty());
@@ -942,5 +1090,34 @@ fn check_all_sections_populated(data: &Data) {
     assert!(!inner.colloscope.are_interrogations_empty());
     assert!(!inner.colloscope.are_group_lists_empty());
 
-    assert!(inner.export_config != export_config::ExportConfig::default());
+    let default_palette = display_config::DisplayPalette::default();
+    assert_ne!(inner.display_config.palette, default_palette);
+    assert_ne!(
+        inner
+            .display_config
+            .palette
+            .incompat_violation_color_enabled,
+        default_palette.incompat_violation_color_enabled
+    );
+    assert_ne!(
+        inner.display_config.palette.incompat_violation_color,
+        default_palette.incompat_violation_color
+    );
+    assert!(inner.display_config.week_colors.len() >= 2);
+    assert!(!inner.display_config.slot_orientations.is_empty());
+
+    let default_export = export_config::ExportConfig::default();
+    assert_ne!(inner.export_config, default_export);
+    assert_ne!(
+        inner.export_config.global.teacher_name_format,
+        default_export.global.teacher_name_format
+    );
+    assert_ne!(
+        inner.export_config.global.student_name_format,
+        default_export.global.student_name_format
+    );
+    assert_ne!(
+        inner.export_config.colloscope_config.display_periods,
+        default_export.colloscope_config.display_periods
+    );
 }

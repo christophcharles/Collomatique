@@ -82,6 +82,10 @@ assert [d.week_pattern for d in incompat_values] == [
     None if incompat.week_pattern is None else incompat.week_pattern.id
     for incompat in incompat_list
 ]
+assert all(isinstance(d.level, collomatique.IncompatLevel) for d in incompat_values)
+assert [d.level for d in incompat_values] == [
+    incompat.level for incompat in incompat_list
+]
 
 # Every incompatibility of the example applies on every week — `None` means no
 # pattern, not a missing one — and the minimums are all at least one.
@@ -119,6 +123,7 @@ assert [f.name for f in dataclasses.fields(collomatique.IncompatData)] == [
     "slots",
     "minimum_free_slots",
     "week_pattern",
+    "level",
 ]
 
 # The class is the module's, not a private submodule's, whichever door a script
@@ -151,13 +156,28 @@ incompat_by_id = collomatique.IncompatData(
 )
 assert incompat_by_handle != incompat_by_id
 
+# Non-default enforcement levels round-trip cleanly too.
+soft_incompat = collomatique.IncompatData(
+    "Souple",
+    subject,
+    slots=[noon],
+    level=collomatique.IncompatLevel.SOFT,
+)
+not_enforced_incompat = collomatique.IncompatData(
+    "Non appliquée",
+    subject,
+    slots=[noon],
+    level=collomatique.IncompatLevel.NOT_ENFORCED,
+)
+
 # Nothing but the two fields an incompatibility cannot do without, so rust can
-# pin what the defaulted three come out as: no windows, one window free at
-# least, and every week.
+# pin what the defaulted four come out as: no windows, one window free at
+# least, every week, and `HARD` enforcement.
 bare_incompat = collomatique.IncompatData("", subject)
 assert bare_incompat.slots == []
 assert bare_incompat.minimum_free_slots == 1
 assert bare_incompat.week_pattern is None
+assert bare_incompat.level == collomatique.IncompatLevel.HARD
 
 # The values the boundary must refuse. They are built without complaint — that
 # is the point — and rust extracts each one and reads the message.
@@ -171,6 +191,9 @@ not_a_minimum_count = collomatique.IncompatData(
 )
 not_a_pattern = collomatique.IncompatData(
     "Lundi Midi", subject, week_pattern="Lundi Midi"
+)
+not_a_level = collomatique.IncompatData(
+    "Lundi Midi", subject, level="HARD"
 )
 
 # A window that crosses midnight cannot exist in the model, so the leaf value

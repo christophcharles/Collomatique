@@ -1,8 +1,10 @@
-use gtk::prelude::{BoxExt, ButtonExt, OrientableExt, WidgetExt};
+use adw::prelude::{ActionRowExt, PreferencesRowExt};
+use gtk::pango;
+use gtk::prelude::{BoxExt, ButtonExt, ListBoxRowExt, OrientableExt, WidgetExt};
 use relm4::FactorySender;
 use relm4::factory::FactoryView;
-use relm4::gtk;
-use relm4::prelude::{DynamicIndex, FactoryComponent, FactoryVecDeque, RelmWidgetExt};
+use relm4::prelude::{DynamicIndex, FactoryComponent, FactoryVecDeque};
+use relm4::{adw, gtk};
 
 #[derive(Debug, Clone)]
 pub struct PeriodData {
@@ -14,6 +16,7 @@ pub struct PeriodData {
 #[derive(Debug, Clone)]
 pub struct EntryData {
     pub subject_params: collomatique_state_colloscopes::SubjectParameters,
+    pub week_pattern_name: Option<String>,
     pub periods: Vec<PeriodData>,
     pub subject_id: collomatique_state_colloscopes::SubjectId,
     pub subject_count: usize,
@@ -23,6 +26,7 @@ pub struct EntryData {
 pub struct Entry {
     index: DynamicIndex,
     subject_params: collomatique_state_colloscopes::SubjectParameters,
+    week_pattern_name: Option<String>,
     periods: FactoryVecDeque<Period>,
     subject_id: collomatique_state_colloscopes::SubjectId,
     subject_count: usize,
@@ -61,102 +65,73 @@ impl Entry {
         }
     }
 
-    fn generate_students_per_group_text(&self) -> String {
-        if let Some(interrogation_parameters) = &self.subject_params.interrogation_parameters {
-            format!(
-                "<b>Élèves par groupes :</b> {}",
-                Self::range_to_text(&interrogation_parameters.students_per_group),
-            )
-        } else {
-            String::new()
-        }
-    }
-
-    fn generate_groups_per_interrogation_text(&self) -> String {
-        if let Some(interrogation_parameters) = &self.subject_params.interrogation_parameters {
-            format!(
-                "<b>Groupes par colle :</b> {}",
-                Self::range_to_text(&interrogation_parameters.groups_per_interrogation),
-            )
-        } else {
-            String::new()
-        }
-    }
-
-    fn generate_periodicity_text(&self) -> String {
-        let Some(interrogation_parameters) = &self.subject_params.interrogation_parameters else {
-            return String::new();
+    fn generate_summary_text(&self) -> String {
+        let Some(params) = &self.subject_params.interrogation_parameters else {
+            return String::from("Pas de colles (cours uniquement)");
         };
+
+        let students_range = Self::range_to_text(&params.students_per_group);
+        let students_word = if *params.students_per_group.end() == std::num::NonZeroU32::MIN {
+            "élève/groupe"
+        } else {
+            "élèves/groupe"
+        };
+        let students = format!("{students_range} {students_word}");
+
+        let groups_range = Self::range_to_text(&params.groups_per_interrogation);
+        let groups_word = if *params.groups_per_interrogation.end() == std::num::NonZeroU32::MIN {
+            "groupe/colle"
+        } else {
+            "groupes/colle"
+        };
+        let groups = format!("{groups_range} {groups_word}");
+
         use collomatique_state_colloscopes::SubjectPeriodicity;
-        match &interrogation_parameters.periodicity {
+        let periodicity = match &params.periodicity {
             SubjectPeriodicity::AmountInYear {
                 interrogation_count_in_year,
                 minimum_week_separation,
             } => {
+                let count_txt = Self::range_to_text(interrogation_count_in_year);
                 if *minimum_week_separation != 0 {
-                    format!(
-                        "<b>Colles dans l'année :</b> {} (séparées de {} semaines)",
-                        Self::range_to_text(interrogation_count_in_year),
-                        minimum_week_separation,
-                    )
+                    format!("{count_txt} colles/an (écart min. {minimum_week_separation} sem.)")
                 } else {
-                    format!(
-                        "<b>Colles dans l'année :</b> {}",
-                        Self::range_to_text(interrogation_count_in_year),
-                    )
+                    format!("{count_txt} colles/an")
                 }
             }
             SubjectPeriodicity::ExactlyPeriodic {
                 periodicity_in_weeks,
-            } => {
-                format!(
-                    "<b>Périodicité :</b> {} semaines (glissantes)",
-                    periodicity_in_weeks,
-                )
-            }
+            } => format!("Toutes les {periodicity_in_weeks} sem. (glissantes)"),
             SubjectPeriodicity::OnceForEveryBlockOfWeeks {
                 weeks_per_block,
                 minimum_week_separation,
             } => match minimum_week_separation.get() {
-                1 => format!(
-                    "<b>Périodicité :</b> {} semaines (par bloc)",
-                    weeks_per_block,
-                ),
-                _ => format!(
-                    "<b>Périodicité :</b> {} semaines (par bloc - séparation de {} semaines minimum)",
-                    weeks_per_block,
-                    minimum_week_separation.get(),
-                ),
+                1 => format!("Toutes les {weeks_per_block} sem. (par bloc)"),
+                sep => {
+                    format!("Toutes les {weeks_per_block} sem. (par bloc, écart min. {sep} sem.)")
+                }
             },
             SubjectPeriodicity::AmountForEveryArbitraryBlock {
                 blocks: _,
                 minimum_week_separation,
             } => match *minimum_week_separation {
-                0 => "<b>Périodicité :</b> découpage en blocs".into(),
-                1 => "<b>Périodicité :</b> découpage en blocs (séparation de 1 semaine minimum) "
-                    .into(),
-                _ => format!(
-                    "<b>Périodicité :</b> découpage en blocs (séparation de {} semaines minimum)",
-                    *minimum_week_separation
-                ),
+                0 => String::from("Découpage en blocs"),
+                1 => String::from("Découpage en blocs (écart min. 1 sem.)"),
+                sep => format!("Découpage en blocs (écart min. {sep} sem.)"),
             },
-        }
-    }
-
-    fn generate_duration_text(&self) -> String {
-        let Some(interrogation_parameters) = &self.subject_params.interrogation_parameters else {
-            return String::new();
         };
 
-        format!(
-            "<i>{} minutes</i>{}",
-            interrogation_parameters.duration.get(),
-            if interrogation_parameters.take_duration_into_account {
-                ""
-            } else {
-                " (non-comptées)"
-            }
-        )
+        let duration = if params.take_duration_into_account {
+            format!("{} min", params.duration.get())
+        } else {
+            format!("{} min (non comptées)", params.duration.get())
+        };
+
+        let mut parts = vec![students, groups, periodicity, duration];
+        if let Some(wp) = &self.week_pattern_name {
+            parts.push(format!("Modèle : {wp}"));
+        }
+        parts.join(" · ")
     }
 
     fn period_switch_data(
@@ -186,116 +161,84 @@ impl FactoryComponent for Entry {
         gtk::Box {
             set_hexpand: true,
             set_orientation: gtk::Orientation::Vertical,
-            set_spacing: 10,
-            gtk::Box {
-                set_hexpand: true,
-                set_orientation: gtk::Orientation::Horizontal,
-                gtk::Label {
-                    set_halign: gtk::Align::Start,
-                    #[watch]
-                    set_label: &self.subject_params.name,
-                    set_attributes: Some(&gtk::pango::AttrList::from_string("weight bold, scale 1.2").unwrap()),
-                },
-                gtk::Button {
-                    set_icon_name: "document-edit-symbolic",
-                    add_css_class: "flat",
-                    set_tooltip_text: Some("Modifier la matière"),
-                    connect_clicked => EntryInput::EditClicked,
-                },
-                gtk::Box {
-                    set_hexpand: true,
-                },
-                gtk::Button {
-                    set_icon_name: "go-up-symbolic",
-                    add_css_class: "flat",
-                    #[watch]
-                    set_sensitive: self.index.current_index() != 0,
-                    set_tooltip_text: Some("Remonter dans la liste"),
-                    connect_clicked => EntryInput::MoveUpClicked,
-                },
-                gtk::Button {
-                    set_icon_name: "go-down-symbolic",
-                    add_css_class: "flat",
-                    #[watch]
-                    set_sensitive: self.index.current_index() < self.subject_count-1,
-                    set_tooltip_text: Some("Descendre dans la liste"),
-                    connect_clicked => EntryInput::MoveDownClicked,
+            set_spacing: 8,
 
-                },
-                gtk::Separator {
-                    set_orientation: gtk::Orientation::Horizontal,
-                    add_css_class: "spacer",
-                },
-                gtk::Button {
-                    set_icon_name: "edit-delete-symbolic",
-                    add_css_class: "flat",
-                    set_tooltip_text: Some("Supprimer la matière"),
-                    connect_clicked => EntryInput::DeleteClicked,
-                },
-            },
             gtk::Box {
                 set_hexpand: true,
                 set_orientation: gtk::Orientation::Horizontal,
-                gtk::Label {
-                    set_halign: gtk::Align::Start,
-                    set_label: "<b>Pas de colles</b>",
-                    set_use_markup: true,
-                    #[watch]
-                    set_visible: self.subject_params.interrogation_parameters.is_none(),
-                },
-                gtk::Label {
-                    set_halign: gtk::Align::Start,
-                    #[watch]
-                    set_label: &self.generate_students_per_group_text(),
-                    set_use_markup: true,
-                    #[watch]
-                    set_visible: self.subject_params.interrogation_parameters.is_some(),
-                },
-                gtk::Separator {
-                    set_orientation: gtk::Orientation::Horizontal,
-                    add_css_class: "spacer",
-                },
-                gtk::Separator {
-                    set_orientation: gtk::Orientation::Horizontal,
-                    add_css_class: "spacer",
-                },
-                gtk::Label {
-                    set_halign: gtk::Align::Start,
-                    #[watch]
-                    set_label: &self.generate_groups_per_interrogation_text(),
-                    set_use_markup: true,
-                    #[watch]
-                    set_visible: self.subject_params.interrogation_parameters.is_some(),
-                },
-                gtk::Separator {
-                    set_orientation: gtk::Orientation::Horizontal,
-                    add_css_class: "spacer",
-                },
-                gtk::Separator {
-                    set_orientation: gtk::Orientation::Horizontal,
-                    add_css_class: "spacer",
-                },
-                gtk::Label {
-                    set_halign: gtk::Align::Start,
-                    #[watch]
-                    set_label: &self.generate_periodicity_text(),
-                    set_use_markup: true,
-                    #[watch]
-                    set_visible: self.subject_params.interrogation_parameters.is_some(),
-                },
+                set_spacing: 8,
+                set_valign: gtk::Align::Center,
+
                 gtk::Box {
+                    set_orientation: gtk::Orientation::Vertical,
+                    set_spacing: 2,
                     set_hexpand: true,
+                    set_valign: gtk::Align::Center,
+
+                    gtk::Label {
+                        add_css_class: "heading",
+                        set_use_markup: false,
+                        set_halign: gtk::Align::Start,
+                        set_xalign: 0.0,
+                        set_ellipsize: pango::EllipsizeMode::End,
+                        #[watch]
+                        set_label: &self.subject_params.name,
+                        #[watch]
+                        set_tooltip_text: Some(&self.subject_params.name),
+                    },
+
+                    gtk::Label {
+                        add_css_class: "dimmed",
+                        add_css_class: "caption",
+                        set_use_markup: false,
+                        set_halign: gtk::Align::Start,
+                        set_xalign: 0.0,
+                        set_wrap: true,
+                        #[watch]
+                        set_label: &self.generate_summary_text(),
+                    },
                 },
-                gtk::Label {
-                    set_halign: gtk::Align::End,
-                    #[watch]
-                    set_label: &self.generate_duration_text(),
-                    set_use_markup: true,
-                    add_css_class: "dimmed",
-                    #[watch]
-                    set_visible: self.subject_params.interrogation_parameters.is_some(),
+
+                gtk::Box {
+                    set_orientation: gtk::Orientation::Horizontal,
+                    set_spacing: 2,
+                    set_valign: gtk::Align::Center,
+
+                    gtk::Button {
+                        set_icon_name: "document-edit-symbolic",
+                        add_css_class: "flat",
+                        add_css_class: "circular",
+                        set_tooltip_text: Some("Modifier la matière"),
+                        connect_clicked => EntryInput::EditClicked,
+                    },
+                    gtk::Button {
+                        set_icon_name: "go-up-symbolic",
+                        add_css_class: "flat",
+                        add_css_class: "circular",
+                        #[watch]
+                        set_sensitive: self.index.current_index() != 0,
+                        set_tooltip_text: Some("Remonter dans la liste"),
+                        connect_clicked => EntryInput::MoveUpClicked,
+                    },
+                    gtk::Button {
+                        set_icon_name: "go-down-symbolic",
+                        add_css_class: "flat",
+                        add_css_class: "circular",
+                        #[watch]
+                        set_sensitive: self.index.current_index() + 1 < self.subject_count,
+                        set_tooltip_text: Some("Descendre dans la liste"),
+                        connect_clicked => EntryInput::MoveDownClicked,
+                    },
+                    gtk::Button {
+                        set_icon_name: "user-trash-symbolic",
+                        add_css_class: "flat",
+                        add_css_class: "circular",
+                        set_tooltip_text: Some("Supprimer la matière"),
+                        connect_clicked => EntryInput::DeleteClicked,
+                    },
                 },
             },
+
             #[local_ref]
             periods_list -> gtk::ListBox {
                 set_hexpand: true,
@@ -303,6 +246,25 @@ impl FactoryComponent for Entry {
                 set_selection_mode: gtk::SelectionMode::None,
                 #[watch]
                 set_visible: !self.periods.is_empty(),
+            },
+
+            // Empty periods card (no periods configured in General Planning)
+            gtk::Box {
+                add_css_class: "card",
+                set_orientation: gtk::Orientation::Vertical,
+                set_halign: gtk::Align::Fill,
+                #[watch]
+                set_visible: self.periods.is_empty(),
+
+                gtk::Label {
+                    add_css_class: "dimmed",
+                    set_halign: gtk::Align::Center,
+                    set_margin_top: 16,
+                    set_margin_bottom: 16,
+                    set_margin_start: 16,
+                    set_margin_end: 16,
+                    set_label: "Aucune période définie",
+                },
             },
         },
     }
@@ -319,6 +281,7 @@ impl FactoryComponent for Entry {
         let mut model = Self {
             index: index.clone(),
             subject_params: data.subject_params,
+            week_pattern_name: data.week_pattern_name,
             subject_id: data.subject_id,
             subject_count: data.subject_count,
             periods,
@@ -350,6 +313,7 @@ impl FactoryComponent for Entry {
         match msg {
             EntryInput::UpdateData(new_data) => {
                 self.subject_params = new_data.subject_params;
+                self.week_pattern_name = new_data.week_pattern_name;
                 self.subject_id = new_data.subject_id;
                 self.subject_count = new_data.subject_count;
 
@@ -421,6 +385,14 @@ impl Period {
     fn generate_title_text(&self) -> String {
         format!("Période {}", self.data.title)
     }
+
+    fn generate_switch_tooltip(&self) -> &'static str {
+        if self.data.state {
+            "Désactiver la matière pour cette période"
+        } else {
+            "Réactiver la matière pour cette période"
+        }
+    }
 }
 
 #[relm4::factory(pub)]
@@ -433,23 +405,21 @@ impl FactoryComponent for Period {
 
     view! {
         #[root]
-        root_widget = gtk::Box {
-            set_hexpand: true,
-            set_margin_all: 5,
-            set_orientation: gtk::Orientation::Horizontal,
-            gtk::Label {
-                set_margin_all: 5,
-                #[watch]
-                set_label: &self.generate_title_text(),
-            },
-            gtk::Box {
-                set_hexpand: true,
-            },
+        root_widget = adw::ActionRow {
+            set_use_markup: false,
+            set_activatable: false,
+            set_title_lines: 1,
+            #[watch]
+            set_title: &self.generate_title_text(),
+
             #[name(switch)]
-            gtk::Switch {
+            add_suffix = &gtk::Switch {
+                set_valign: gtk::Align::Center,
+                #[watch]
+                set_tooltip_text: Some(self.generate_switch_tooltip()),
                 #[track(self.data.state != switch.is_active())]
                 set_active: self.data.state,
-                connect_state_set[sender] => move |_widget,state| {
+                connect_state_set[sender] => move |_widget, state| {
                     sender.input(PeriodInput::StatusChanged(state));
                     gtk::glib::Propagation::Proceed
                 }

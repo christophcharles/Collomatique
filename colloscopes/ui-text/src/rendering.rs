@@ -54,8 +54,8 @@ use collomatique_state_colloscopes::teachers::Teachers;
 use collomatique_state_colloscopes::week_patterns::WeekPatterns;
 use collomatique_state_colloscopes::weeks::Weeks;
 use collomatique_state_colloscopes::{
-    GroupListId, IncompatId, PairingRuleId, PeriodId, SlotId, SlotPairingRuleId, StudentId,
-    SubjectId, TeacherId, WeekId, WeekPatternId,
+    GroupListId, IncompatId, IncompatLevel, PairingRuleId, PeriodId, SlotId, SlotPairingRuleId,
+    StudentId, SubjectId, TeacherId, WeekId, WeekPatternId,
 };
 use std::collections::BTreeSet;
 
@@ -249,6 +249,16 @@ pub fn render_group_list(group_lists: &GroupLists, id: GroupListId) -> Result<St
 pub fn render_incompat(incompats: &Incompats, id: IncompatId) -> Result<String, MissingId> {
     let incompat = incompats.incompat_map.get(&id).ok_or(id)?;
     Ok(incompat.name.clone())
+}
+
+/// An incompatibility enforcement level, in lowercase French for inline use:
+/// « stricte », « souple », or « non appliquée ».
+pub fn render_incompat_level(level: IncompatLevel) -> &'static str {
+    match level {
+        IncompatLevel::Hard => "stricte",
+        IncompatLevel::Soft => "souple",
+        IncompatLevel::NotEnforced => "non appliquée",
+    }
 }
 
 /// A slot: « Séverus Rogue - Lundi 14h00 (Physique) ».
@@ -464,21 +474,8 @@ mod tests {
         Data, NewId, Op, PeriodOp, SubjectOp, WeekOp, weeks::WeekDesc,
     };
 
-    /// A stand-in for `collomatique_ops`'s description types
-    ///
-    /// The tests build their document through `AppState`, whose `Description`
-    /// is only `Send + Sync + Clone` metadata for the undo history — importing
-    /// the real `Desc` would make this crate depend on the crate that depends
-    /// on it.
-    #[derive(Debug, Clone)]
-    enum Category {
-        GeneralPlanning,
-    }
-
-    type Desc = (Category, String);
-
-    fn desc() -> Desc {
-        (Category::GeneralPlanning, "Construire le document".into())
+    fn desc() -> String {
+        "Construire le document".into()
     }
 
     fn params(data: &Data) -> &Parameters {
@@ -489,7 +486,7 @@ mod tests {
     /// three branches of [render_period], in display order so their numbers
     /// read 1, 2, 3.
     fn three_periods(first_week: Option<collomatique_time::WeekStart>) -> (Data, Vec<PeriodId>) {
-        let mut state = AppState::<_, Desc>::new(Data::default());
+        let mut state = AppState::<_, String>::new(Data::default());
 
         state
             .apply(Op::Period(PeriodOp::ChangeStartDate(first_week)), desc())
@@ -532,7 +529,7 @@ mod tests {
     /// « Métamorphose et Sortilèges ».
     fn periods_and_subjects() -> (Data, Vec<PeriodId>, Vec<SubjectId>) {
         let (data, periods) = three_periods(None);
-        let mut state = AppState::<_, Desc>::new(data);
+        let mut state = AppState::<_, String>::new(data);
 
         let mut subjects = Vec::new();
         for name in ["Métamorphose", "Sortilèges"] {
@@ -650,11 +647,21 @@ mod tests {
     }
 
     #[test]
+    fn render_incompat_level_names_all_three_levels() {
+        assert_eq!(render_incompat_level(IncompatLevel::Hard), "stricte");
+        assert_eq!(render_incompat_level(IncompatLevel::Soft), "souple");
+        assert_eq!(
+            render_incompat_level(IncompatLevel::NotEnforced),
+            "non appliquée"
+        );
+    }
+
+    #[test]
     fn render_period_on_a_dead_id_names_the_period() {
         let (data, periods) = three_periods(None);
         let dead = periods[2];
 
-        let mut state = AppState::<_, Desc>::new(data);
+        let mut state = AppState::<_, String>::new(data);
         state
             .apply(Op::Period(PeriodOp::Remove(dead)), desc())
             .expect("the period is empty, so removing it breaks nothing");

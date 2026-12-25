@@ -1,23 +1,16 @@
 import collomatique
 
 # The stage before this one undid every write it made, so the document is the
-# example again — and rust has since written four things the write surface
-# cannot reach yet. Three of them are the colloscope's, which is a later piece
-# of the mirror: the served list turned automatic, a placement row for it, and
-# one colle at a coordinate that list bounds. The fourth is the subjects', also
-# a later piece: the served subject stopped running on one period, which is
-# what makes the last refusal reachable at all.
-assert prepared_filling.warnings == []
+# example again — and rust has since written three things: a placement row for
+# the served list, one colle at a coordinate that list bounds, and the served
+# subject stopped running on one period, which is what makes the last refusal
+# reachable at all.
 assert prepared_placements.warnings == []
 assert prepared_cell.warnings == []
 
 group_lists = doc.group_lists
 
-# The list is the only automatic one, and the cell is the only colle: rust
-# cannot hand a script an id, so the script reads its own off the document.
-served = next(
-    group_list for group_list in group_lists if not group_list.is_prefilled
-)
+served = list(group_lists)[served_index]
 slot, week, groups = list(doc.colloscope.interrogations())[0]
 cell_period, cell_subject = week.period, slot.subject
 
@@ -66,25 +59,6 @@ assert served.group_count == 2
 
 doc.undo()
 assert doc.colloscope.interrogation(slot, week) == frozenset({0, 2})
-assert dict(doc.colloscope.group_list(served)) == {placed_low: 0, placed_high: 2}
-
-# A prefilled list holds its groups itself, so it has no placement row at all:
-# turning this one prefilled retires the whole row in a single repair, and not
-# one repair per student. The colles are untouched — they name group numbers,
-# and the list still has as many groups as before.
-whole = served.to_data()
-whole.filling = collomatique.PrefilledGroups(
-    [frozenset() for _name in whole.group_names]
-)
-result = group_lists.update(served, whole)
-
-assert [w.kind for w in result.warnings] == ["ClearColloscopeGroupListRow"]
-assert result.warnings[0].details == {"group_list": served.id}
-assert result.warnings[0].parent is None
-assert doc.colloscope.group_list(served) is None
-assert doc.colloscope.interrogation(slot, week) == frozenset({0, 2})
-
-doc.undo()
 assert dict(doc.colloscope.group_list(served)) == {placed_low: 0, placed_high: 2}
 
 # Taking the list away from the coordinate takes the group bound there to zero,
@@ -273,15 +247,18 @@ assert doc.colloscope.interrogation(slot, week) == frozenset({0, 2})
 
 # Removing every list at once is the single removal run over the whole
 # collection, so each list drags along the same material: the associations that
-# named it, the colles those associations bounded, and — for the automatic one
-# — its placement row.
+# named it, the colles those associations bounded, and every non-empty placement
+# row in `colloscope.group_lists`.
+non_empty_lists = sum(
+    1 for gl in group_lists if doc.colloscope.group_list(gl) is not None
+)
 result = group_lists.remove_all()
 assert isinstance(result, collomatique.OpResult)
 assert not hasattr(result, "created")
 
 kinds = [w.kind for w in result.warnings]
 assert kinds.count("UnassignGroupList") == len(all_rows)
-assert kinds.count("ClearColloscopeGroupListRow") == 1
+assert kinds.count("ClearColloscopeGroupListRow") == non_empty_lists
 assert kinds.count("RemoveGroupsFromInterrogationCell") == 1
 
 assert len(group_lists) == 0

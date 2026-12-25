@@ -5,18 +5,18 @@ use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 
 use pyo3::prelude::*;
-use pyo3::types::PyFrozenSet;
+use pyo3::types::{PyFrozenSet, PyTuple};
 
-use collomatique_ops::{Desc, UpdateOp};
+use collomatique_ops::{AnonymizeUpdateOp, UpdateOp};
 use collomatique_state::SessionStack;
 use collomatique_state::traits::Manager;
 use collomatique_state_colloscopes::{Data, NewId, Op};
 use collomatique_storage::Caveat;
 
 use crate::collections::{
-    Assignments, Balancing, Colloscope, ExportConfig, GroupLists, Incompats, Pairings, Periods,
-    Settings, Slot, SlotPairings, Slots, Students, Subjects, Teachers, Week, WeekPattern,
-    WeekPatterns, Weeks,
+    Assignments, Balancing, Colloscope, DisplayConfig, ExportConfig, GroupLists, IncompatViolation,
+    Incompats, Pairings, Periods, Settings, Slot, SlotPairings, Slots, Students, Subjects,
+    Teachers, Week, WeekPattern, WeekPatterns, Weeks,
 };
 use crate::dialogs::FileRequest;
 use crate::errors::{
@@ -62,7 +62,7 @@ impl Origin {
         }
     }
 
-    /// What could not be read, empty for everything but a file
+    /// Load caveats (unreadable future data or ignored legacy data), empty for everything but a file
     fn caveats(&self) -> &BTreeSet<Caveat> {
         static EMPTY: BTreeSet<Caveat> = BTreeSet::new();
 
@@ -84,7 +84,7 @@ impl Origin {
 /// one, so `collomatique.Document()` raises `TypeError`.
 #[pyclass(module = "collomatique")]
 pub struct Document {
-    state: SessionStack<Data, Desc>,
+    state: SessionStack<Data, String>,
     origin: Origin,
     /// The application's own name for the document this one was taken from, and
     /// then for the last one it accepted. `None` when it came from nowhere the
@@ -111,9 +111,9 @@ pub fn load(path: PathBuf) -> PyResult<Document> {
     // Caveats are handed back, not announced: nothing is printed and no
     // `warnings.warn` is raised. The GUI shows a modal because a human is
     // sitting in front of it; a script has nobody, and a library writing to
-    // stderr on its own is a nuisance in a cron job. What was skipped was, by
-    // construction, something this build cannot use anyway — the loss only
-    // happens when the file is written back.
+    // stderr on its own is a nuisance in a cron job. What was skipped or
+    // ignored on migration is either unknown to this build or deprecated — the
+    // loss on disk only happens when the file is written back.
     Ok(Document {
         state: SessionStack::new(data),
         origin: Origin::File { path, caveats },
@@ -297,7 +297,7 @@ impl Document {
     }
 
     /// Closes the innermost transaction, keeping what it wrote as one step
-    pub(crate) fn commit_transaction(&mut self, desc: Desc) {
+    pub(crate) fn commit_transaction(&mut self, desc: String) {
         let committed = self.state.commit(desc);
         debug_assert!(
             committed,
@@ -488,11 +488,10 @@ impl Document {
     ///         print(group_list.group_name(number))
     /// ```
     ///
-    /// A group list is either prefilled — its groups are fixed sets of students
-    /// — or automatic, filled by the solver, whose placements live in the
-    /// colloscope. The `(period, subject) → group list` hop a colloscope cell
-    /// needs is here too: `association_for`, and `associations()` for the whole
-    /// table.
+    /// A group list defines its name, group size bounds and group names, while
+    /// student placements for every list live in `doc.colloscope`. The
+    /// `(period, subject) → group list` hop a colloscope cell needs is here
+    /// too: `association_for`, and `associations()` for the whole table.
     #[getter]
     fn group_lists(slf: Py<Self>) -> GroupLists {
         GroupLists::new(slf)
@@ -589,7 +588,7 @@ impl Document {
     /// numbers sit in which `(slot, week)` cell — numbers, because a group
     /// number names a group of the list the cell's subject uses on that
     /// week's period, the hop being `doc.group_lists.association_for` — and
-    /// how each automatic group list was filled. An absent cell is `None`,
+    /// how each group list is filled. An absent cell is `None`,
     /// the one thing an empty table and a missing one have in common;
     /// whether a cell *could* hold anything is `is_interrogation_possible`'s
     /// question, so the two reads pair.
@@ -602,6 +601,16 @@ impl Document {
         Colloscope::new(slf)
     }
 
+    /// The visual display configuration of the colloscope
+    ///
+    /// Reached as `doc.display_config`: the shared color palette, forced
+    /// per-week background colors, and forced per-slot text orientations used
+    /// by both the colloscope grid and the XLSX export.
+    #[getter]
+    fn display_config(slf: Py<Self>) -> DisplayConfig {
+        DisplayConfig::new(slf)
+    }
+
     /// The presentation preferences of the xlsx export
     ///
     /// Reached as `doc.export_config`:
@@ -612,14 +621,10 @@ impl Document {
     /// ```
     ///
     /// One atom of pure value data, held the way the model holds it: a global
-    /// section, four per-sheet sections, and the enabled flag that gates each
+    /// section, three per-sheet sections, and the enabled flag that gates each
     /// of them — the flags sit beside the sections, not inside them, because a
     /// flag is the interface's memory of what was chosen before a section was
-    /// switched off. Everything reads as [Color] and [Orientation] values, the
-    /// whole tree is read-only, and nothing in it can go stale.
-    ///
-    /// [Color]: crate::values::Color
-    /// [Orientation]: crate::values::Orientation
+    /// switched off. Nothing in it can go stale.
     #[getter]
     fn export_config(slf: Py<Self>) -> ExportConfig {
         ExportConfig::new(slf)
@@ -664,6 +669,42 @@ impl Document {
             .get_inner_data()
             .params
             .is_interrogation_possible(slot_id, week_id))
+    }
+
+    /// Incompatibility violations for the students sitting at `(slot, week)`
+    ///
+    /// ```python
+    /// violations = doc.incompat_violations(slot, week)
+    /// ```
+    ///
+    /// Returns a tuple of [IncompatViolation] values, deduplicated per
+    /// `(student, incompat)` and sorted deterministically. Reports violations
+    /// at every effective enforcement level — `HARD`, `SOFT` and `NOT_ENFORCED`
+    /// alike — and answers `()` when the cell is empty or inactive.
+    ///
+    /// Both arguments take a handle or an id. A `slot` or a `week` this
+    /// document does not hold raises `StaleHandleError`, for the same reason
+    /// `is_interrogation_possible` does.
+    fn incompat_violations<'py>(
+        slf: Py<Self>,
+        py: Python<'py>,
+        slot: &Bound<'_, PyAny>,
+        week: &Bound<'_, PyAny>,
+    ) -> PyResult<Bound<'py, PyTuple>> {
+        let slot_id = crate::handles::argument::<Slot>(&slf, slot)?;
+        let week_id = crate::handles::argument::<Week>(&slf, week)?;
+
+        let violations = {
+            let doc = slf.borrow(py);
+            doc.data()
+                .get_inner_data()
+                .incompat_violations(slot_id, week_id)
+        };
+        let violations: Vec<_> = violations
+            .into_iter()
+            .map(|violation| IncompatViolation::from_model(slf.clone_ref(py), violation))
+            .collect();
+        PyTuple::new(py, violations)
     }
 
     /// The whole document, detached — every section in one tree
@@ -736,10 +777,7 @@ impl Document {
         // `borrow_mut` is how a nested borrow becomes a `PanicException`.
         let inner = crate::data::DocumentData::from_py(&slf, tree)?;
 
-        let desc = (
-            collomatique_ops::OpCategory::None,
-            label.unwrap_or_else(|| String::from("Mise à jour globale")),
-        );
+        let desc = label.unwrap_or_else(|| String::from("Mise à jour globale"));
 
         // `apply` and not the `write` funnel: `GlobalUpdate` is not an
         // `UpdateOp` — it goes in below the ops layer, at the model's own
@@ -751,6 +789,55 @@ impl Document {
             .map_err(|e| UpdateError::new_err(e.to_string()))?;
 
         Ok(OpResult::new(Vec::new()))
+    }
+
+    /// Replaces every name in the document with a fake one
+    ///
+    /// ```python
+    /// doc.anonymize_names()
+    /// doc.save("partageable.collomatique")
+    /// ```
+    ///
+    /// Every student and every teacher comes out under a name drawn from two
+    /// pools of french names, and their phone number and email are dropped —
+    /// what makes a document shareable is the contacts going with the names. No
+    /// two people are given the same name. Nothing else in the document moves:
+    /// a name is read by no foreign key and by no invariant, so the groups, the
+    /// slots and the colloscope are exactly where they were.
+    ///
+    /// One call is one undo slot, named « Anonymiser les noms »: a single
+    /// `undo()` hands every real name back, as the button in « Outils avancés »
+    /// does.
+    ///
+    /// `seed` is the whole of what decides the names: the same seed on the same
+    /// document gives the same names back, which is what makes the op
+    /// replayable and what lets a script anonymize two copies of a document
+    /// alike. Left out, it is drawn from python's own `random` — so
+    /// `random.seed(...)` before the call makes the run reproducible without
+    /// naming a seed. It is a 64-bit number: anything outside `range(2**64)`
+    /// raises `OverflowError`.
+    ///
+    /// The answer is an `OpResult` whose `warnings` is always empty. This
+    /// family refuses nothing and repairs nothing — `AnonymizeUpdateError` has
+    /// no variants at all, which is that sentence written in rust.
+    #[pyo3(signature = (seed=None))]
+    fn anonymize_names(slf: Py<Self>, py: Python<'_>, seed: Option<u64>) -> PyResult<OpResult> {
+        // Drawn before the borrow below and never inside it: minting the seed
+        // calls back into python, and doing that while the document is held is
+        // how a nested borrow becomes a `PanicException`.
+        let seed = match seed {
+            Some(seed) => seed,
+            None => py
+                .import("random")?
+                .call_method1("getrandbits", (64,))?
+                .extract()?,
+        };
+
+        let mut doc = slf.borrow_mut(py);
+        doc.update(
+            py,
+            UpdateOp::Anonymize(AnonymizeUpdateOp::AnonymizeNames { seed }),
+        )
     }
 
     /// Groups every write in a block into one undo slot
@@ -798,16 +885,19 @@ impl Document {
         matches!(self.origin, Origin::Hosted)
     }
 
-    /// What could not be read from the file, as a `frozenset` of [Caveat]s
+    /// Caveats raised when opening the file, as a `frozenset` of [Caveat]s
     ///
     /// Empty for a clean file and for [new_document]. It is part of the
     /// origin, so it is fixed at creation like the path is: writing a copy of
-    /// the document does not make the file it came from any more readable, so
-    /// nothing clears it. (The GUI *does* clear its `FileName::CaveatFile`
-    /// after a save, but that field is a save *target*, which is a different
-    /// thing from an origin.)
+    /// the document does not make the file it came from any more readable or
+    /// less legacy, so nothing clears it. (The GUI *does* clear its
+    /// `FileName::CaveatFile` after a save, but that field is a save *target*,
+    /// which is a different thing from an origin.)
     ///
-    /// Each element says what was dropped; `str()` on one is a french sentence,
+    /// Each element says what was skipped (`CreatedWithNewerVersion`,
+    /// `UnknownEntry`) or what obsolete legacy data was ignored or merged on
+    /// migration (`LegacyDataIgnored`: `LegacyGroupListExcludedStudents`,
+    /// `LegacySplitGroupExportSheets`). `str()` on one is a french sentence,
     /// the same one the application's caveat dialog writes, and the classes
     /// are in the module, so a script can test for the caveat it knows how to
     /// handle:
@@ -874,18 +964,15 @@ impl Document {
     /// le début des colles » and the like. It is a label for a human to read,
     /// so a script should not branch on it; `can_undo` is the question with a
     /// stable answer.
-    ///
-    /// The category the operation also carries is not exposed: it tells the
-    /// GUI which screen to open, which is nothing a script can use.
     #[getter]
     fn undo_name(&self) -> Option<String> {
-        self.state.get_undo_name().map(|(_, name)| name.clone())
+        self.state.get_undo_name().cloned()
     }
 
     /// What [Document::redo] would put back, in french, or `None`
     #[getter]
     fn redo_name(&self) -> Option<String> {
-        self.state.get_redo_name().map(|(_, name)| name.clone())
+        self.state.get_redo_name().cloned()
     }
 
     /// A copy of the document with dense ids and no undo history
@@ -949,8 +1036,9 @@ impl Document {
     /// not move — `save(other)` does not re-target a later `save()`.
     ///
     /// Writing back over a file that was loaded with caveats raises
-    /// `CaveatedOverwrite` instead, because whatever could not be read is
-    /// dropped by the rewrite. The four forms are:
+    /// `CaveatedOverwrite` instead, because whatever could not be read — or
+    /// obsolete data ignored during migration — would be dropped by the
+    /// rewrite. The four forms are:
     ///
     /// ```python
     /// doc.save()                      # raises, when doc.caveats is non-empty
@@ -984,10 +1072,34 @@ impl Document {
                 }
                 Origin::File { path, caveats } => {
                     if !ignore_caveats && !caveats.is_empty() {
+                        let has_newer = caveats.iter().any(|c| {
+                            matches!(
+                                c,
+                                collomatique_storage::Caveat::CreatedWithNewerVersion { .. }
+                                    | collomatique_storage::Caveat::UnknownEntry { .. }
+                            )
+                        });
+                        let has_legacy = caveats.iter().any(|c| {
+                            matches!(c, collomatique_storage::Caveat::LegacyDataIgnored(_))
+                        });
+                        let reason = match (has_newer, has_legacy) {
+                            (true, true) => {
+                                "this file was loaded with caveats: part of it could not be read \
+                                 and obsolete data was ignored, so writing back would drop both"
+                            }
+                            (true, false) => {
+                                "this file was loaded with caveats, so part of it could not be \
+                                 read and writing back would drop it"
+                            }
+                            (false, true) => {
+                                "this file was loaded with caveats: obsolete data from an older \
+                                 format was ignored, so writing back would permanently drop it"
+                            }
+                            (false, false) => unreachable!("caveats is non-empty"),
+                        };
                         return Err(CaveatedOverwrite::new_err(format!(
-                            "{}: this file was loaded with caveats, so part of it could not be \
-                             read and writing back would drop it ({}); pass a path to write \
-                             elsewhere, or ignore_caveats=True to overwrite it anyway",
+                            "{}: {reason} ({}); pass a path to write elsewhere, or \
+                             ignore_caveats=True to overwrite it anyway",
                             path.display(),
                             caveats
                                 .iter()
@@ -1020,59 +1132,73 @@ impl Document {
     ///
     /// config = doc.export_config.to_data()
     /// config.per_group_list_enabled = False
-    /// doc.export_xlsx("colles.xlsx", config)
+    /// display = doc.display_config.to_data()
+    /// display.palette.stripes_color_enabled = False
+    /// doc.export_xlsx("colles.xlsx", config, display)
     /// ```
     ///
     /// The same workbook the application's own export produces, built by the
-    /// same writer: which sheets it holds, how they are coloured and how they
-    /// are laid out on the page all come from an export configuration. With no
-    /// `config`, the document's own is used — the one `doc.export_config`
-    /// reads and its mutators write. With one, that one is used *for this call
-    /// only*: nothing is stored, and the document is not written to at all, so
-    /// an export takes no undo slot.
-    ///
-    /// `config` is an `ExportConfigData`, the tree `doc.export_config.to_data()`
-    /// hands out, so the usual way to build one is to take that tree and change
-    /// what should differ.
+    /// same writer: which sheets it holds, how names are formatted and how they
+    /// are laid out come from `config` (`ExportConfigData`), and colors,
+    /// per-week highlights and per-slot text orientations come from
+    /// `display_config` (`DisplayConfigData`). When either argument is `None`,
+    /// the document's own configuration is used. Any argument passed is used
+    /// *for this call only*: nothing is stored, and the document is not written
+    /// to at all, so an export takes no undo slot.
     ///
     /// This is not `save()`: it writes a spreadsheet for people to read, and
     /// nothing reads one back. A document is saved with `save()`.
     ///
     /// A path that cannot be written, and a workbook that cannot be built,
     /// both raise `ExportError`.
-    #[pyo3(signature = (path, config=None))]
+    #[pyo3(signature = (path, config=None, display_config=None))]
     fn export_xlsx(
         slf: Py<Self>,
         py: Python<'_>,
         path: PathBuf,
         config: Option<&Bound<'_, PyAny>>,
+        display_config: Option<&Bound<'_, PyAny>>,
     ) -> PyResult<()> {
         use crate::data::Value as _;
 
         // Extracted before the borrow below and never inside it: reading a
         // python object calls back into python, and doing that under the
         // document's borrow is how a nested borrow becomes a `PanicException`.
-        let given = match config {
+        let given_export = match config {
             Some(config) => Some(crate::data::ExportConfigData::from_py(&slf, config)?),
             None => None,
         };
-
-        // Copied out of the borrow, both of them: the write below runs with the
-        // GIL released, and it must not hold the document while another thread
-        // could be handed it.
-        let (inner, raw_config) = {
-            let doc = slf.borrow(py);
-            let inner = doc.data().get_inner_data();
-            let raw_config = given.unwrap_or_else(|| inner.export_config.clone());
-            (inner.clone(), raw_config)
+        let given_display = match display_config {
+            Some(display_config) => Some(crate::data::DisplayConfigData::from_py(
+                &slf,
+                display_config,
+            )?),
+            None => None,
         };
 
-        let xlsx_config = collomatique_xlsx::Config::from(&raw_config);
+        // Copied out of the borrow: the write below runs with the GIL released,
+        // and it must not hold the document while another thread could be
+        // handed it.
+        let (params, colloscope, xlsx_config) = {
+            let doc = slf.borrow(py);
+            let inner = doc.data().get_inner_data();
+            let raw_display = given_display.map(|contents| {
+                collomatique_state_colloscopes::display_config::DisplayConfig {
+                    palette: contents.palette,
+                    week_colors: contents.week_colors.into_iter().collect(),
+                    slot_orientations: contents.slot_orientations.into_iter().collect(),
+                }
+            });
+            let display_cfg = raw_display.as_ref().unwrap_or(&inner.display_config);
+            let export_cfg = given_export.as_ref().unwrap_or(&inner.export_config);
+            let xlsx_config = collomatique_xlsx::Config::from((display_cfg, export_cfg));
+            (inner.params.clone(), inner.colloscope.clone(), xlsx_config)
+        };
 
         // Released for the duration: building a workbook out of a whole
         // colloscope and writing it is long enough to be worth not blocking
         // the interpreter over (`host.rs`, `dialogs.rs`).
-        py.detach(|| collomatique_xlsx::write_xlsx(&inner, &path, &xlsx_config))
+        py.detach(|| collomatique_xlsx::write_xlsx(&params, &colloscope, &path, &xlsx_config))
             .map_err(|e| ExportError::new_err(format!("{}: {e}", path.display())))
     }
 
@@ -1149,6 +1275,8 @@ impl Document {
             });
         };
 
+        let fixed_group_lists = config.fixed_group_lists(&inner.params, &inner.colloscope);
+
         // Released for the duration: building the model of a whole colloscope
         // is the longest thing this module does, and a script that watches it
         // through `on_log` is watching a build that is really running.
@@ -1165,7 +1293,7 @@ impl Document {
         // a solution is read against, and `inner` is this call's own copy — the
         // borrow that made it ended long ago, so moving them out is free.
         built
-            .map(|model| ColloscopeModel::new(model, inner.params))
+            .map(|model| ColloscopeModel::new(model, inner.params, fixed_group_lists))
             .map_err(ModelBuildError::new_err)
     }
 
@@ -1179,10 +1307,10 @@ impl Document {
     /// `rebuild` holds every `(period, subject)` pair that could take a group
     /// list and has none — the subject runs interrogations, it is not excluded
     /// from the period, and nothing is associated to the pair yet — and
-    /// `kept_lists` holds every prefilled list, as a stability anchor. It is
-    /// built by the same function the application's generation dialog fills
-    /// its own switches from, so a script and a click start from one
-    /// selection.
+    /// `kept_lists` holds every non-empty list (one with at least one placement
+    /// in the colloscope), as a stability anchor. It is built by the same
+    /// function the application's generation dialog fills its own switches
+    /// from, so a script and a click start from one selection.
     ///
     /// A plain `GroupListsGenerationRequest`, fresh every call and holding
     /// ids: edit it, or ignore it and build one from nothing.
@@ -1199,9 +1327,8 @@ impl Document {
 
         let request = {
             let doc = slf.borrow(py);
-            collomatique_greedy_groups::default_generation_request(
-                &doc.data().get_inner_data().params,
-            )
+            let inner = doc.data().get_inner_data();
+            collomatique_greedy_groups::default_generation_request(&inner.params, &inner.colloscope)
         };
 
         // Built after the borrow ended: making the value calls back into
@@ -1241,12 +1368,11 @@ impl Document {
     /// A request that asks for a pair nobody is registered for is not an
     /// error: no list is built for it, and the pair comes back in
     /// `result.skipped`. What *is* refused, with `GroupListsGenerationError`:
-    /// a pair whose subject runs no interrogations, a kept list that is not
-    /// prefilled, and a pair whose students the subject's group sizes cannot
-    /// split — this last one reachable straight from
-    /// `default_generation_request()`, which offers it exactly as the dialog
-    /// does. A reference to something the document does not hold is refused
-    /// earlier still, with `StaleHandleError`.
+    /// a pair whose subject runs no interrogations, a kept list that is empty,
+    /// and a pair whose students the subject's group sizes cannot split — this
+    /// last one reachable straight from `default_generation_request()`, which
+    /// offers it exactly as the dialog does. A reference to something the
+    /// document does not hold is refused earlier still, with `StaleHandleError`.
     #[pyo3(signature = (request, *, on_log=None))]
     fn generate_group_lists(
         slf: Py<Self>,
@@ -1264,13 +1390,15 @@ impl Document {
         // Copied out of the borrow: the generator runs with the GIL released,
         // and it must not hold the document while another thread could be
         // handed it.
-        let params = {
+        let (params, colloscope) = {
             let doc = slf.borrow(py);
-            doc.data().get_inner_data().params.clone()
+            let inner = doc.data().get_inner_data();
+            (inner.params.clone(), inner.colloscope.clone())
         };
 
-        let plan = collomatique_greedy_groups::build_generation_plan(&params, &request)
-            .map_err(|e| GroupListsGenerationError::new_err(e.to_string()))?;
+        let plan =
+            collomatique_greedy_groups::build_generation_plan(&params, &colloscope, &request)
+                .map_err(|e| GroupListsGenerationError::new_err(e.to_string()))?;
 
         // The coverage labels, which is what the application's naming dialog
         // seeds its rows with — so the lists a script lands unrenamed are

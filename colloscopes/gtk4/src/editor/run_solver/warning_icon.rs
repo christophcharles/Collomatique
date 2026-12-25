@@ -1,3 +1,4 @@
+use gtk::prelude::WidgetExt;
 use relm4::FactorySender;
 use relm4::gtk;
 use relm4::prelude::{DynamicIndex, FactoryComponent, RelmWidgetExt};
@@ -19,6 +20,7 @@ impl FactoryComponent for WarningIcon {
         #[root]
         gtk::Image {
             set_icon_name: Some("dialog-warning-symbolic"),
+            add_css_class: "warning",
             set_tooltip: &self.message,
         },
     }

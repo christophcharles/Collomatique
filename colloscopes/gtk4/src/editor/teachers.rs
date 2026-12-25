@@ -1,12 +1,10 @@
 use gtk::prelude::{BoxExt, ButtonExt, OrientableExt, WidgetExt};
-use relm4::{
-    Component, ComponentController, ComponentParts, ComponentSender, Controller, RelmWidgetExt,
-};
+use relm4::{Component, ComponentController, ComponentParts, ComponentSender, Controller};
 use relm4::{adw, gtk};
 
 use collomatique_ops::TeachersUpdateOp;
 
-mod dialog;
+pub(crate) mod dialog;
 
 #[derive(Debug)]
 pub enum TeachersInput {
@@ -64,19 +62,44 @@ pub struct Teachers {
 }
 
 impl Teachers {
-    fn generate_teachers_count_text(&self) -> String {
-        if self.current_list.is_empty() || self.current_list.len() == 1 {
-            format!(
-                "<i>{} colleur sur {} affiché</i>",
-                self.current_list.len(),
-                self.teachers.teacher_map.len(),
-            )
+    fn section_subtitle(&self) -> String {
+        let total = self.teachers.teacher_map.len();
+        if total == 0 {
+            return String::from(
+                "Gérez les colleurs, leurs coordonnées et les matières dans lesquelles ils interviennent.",
+            );
+        }
+        let shown = self.current_list.len();
+        if self.current_filter == TeacherFilter::NoFilter {
+            let word = if total <= 1 {
+                "colleur enregistré"
+            } else {
+                "colleurs enregistrés"
+            };
+            format!("{total} {word}.")
         } else {
-            format!(
-                "<i>{} colleurs sur {} affichés</i>",
-                self.current_list.len(),
-                self.teachers.teacher_map.len(),
-            )
+            let word = if shown <= 1 {
+                "colleur affiché"
+            } else {
+                "colleurs affichés"
+            };
+            format!("{shown} {word} sur {total}.")
+        }
+    }
+
+    fn empty_state_title(&self) -> &'static str {
+        if self.teachers.teacher_map.is_empty() {
+            "Aucun colleur enregistré"
+        } else {
+            "Aucun colleur pour ce filtre"
+        }
+    }
+
+    fn empty_state_subtitle(&self) -> &'static str {
+        if self.teachers.teacher_map.is_empty() {
+            "Ajoutez un premier colleur ou importez une liste depuis le panneau Importer."
+        } else {
+            "Changez le filtre de matière ci-dessus pour afficher les autres colleurs."
         }
     }
 }
@@ -92,44 +115,120 @@ impl Component for Teachers {
         #[root]
         gtk::ScrolledWindow {
             set_hexpand: true,
-            set_margin_all: 5,
+            set_vexpand: true,
             set_policy: (gtk::PolicyType::Automatic, gtk::PolicyType::Automatic),
-            gtk::Box {
-                set_hexpand: true,
-                set_orientation: gtk::Orientation::Vertical,
-                set_margin_all: 5,
-                set_spacing: 5,
-                gtk::Box {
+
+            adw::Clamp {
+                set_maximum_size: 840,
+                set_tightening_threshold: 600,
+
+                #[wrap(Some)]
+                set_child = &gtk::Box {
                     set_hexpand: true,
-                    set_orientation: gtk::Orientation::Horizontal,
-                    set_spacing: 5,
-                    append = &gtk::Label {
-                        set_label: "Afficher les colleurs de :",
+                    set_orientation: gtk::Orientation::Vertical,
+                    set_margin_top: 24,
+                    set_margin_bottom: 32,
+                    set_margin_start: 18,
+                    set_margin_end: 18,
+                    set_spacing: 16,
+
+                    // Section header
+                    gtk::Box {
+                        set_orientation: gtk::Orientation::Horizontal,
+                        set_spacing: 12,
+                        set_valign: gtk::Align::Center,
+
+                        gtk::Box {
+                            set_orientation: gtk::Orientation::Vertical,
+                            set_hexpand: true,
+                            set_spacing: 2,
+                            set_valign: gtk::Align::Center,
+
+                            gtk::Label {
+                                add_css_class: "title-4",
+                                set_halign: gtk::Align::Start,
+                                set_label: "Colleurs",
+                            },
+
+                            gtk::Label {
+                                add_css_class: "dimmed",
+                                set_use_markup: false,
+                                set_halign: gtk::Align::Start,
+                                set_xalign: 0.0,
+                                set_wrap: true,
+                                #[watch]
+                                set_label: &model.section_subtitle(),
+                            },
+                        },
+
+                        gtk::Box {
+                            set_orientation: gtk::Orientation::Horizontal,
+                            set_spacing: 8,
+                            set_valign: gtk::Align::Center,
+
+                            gtk::Box {
+                                set_valign: gtk::Align::Center,
+                                set_tooltip_text: Some("Filtrer les colleurs par matière"),
+                                #[watch]
+                                set_visible: !model.teachers.teacher_map.is_empty(),
+                                append: model.filter_dropdown.widget(),
+                            },
+
+                            gtk::Button {
+                                add_css_class: "suggested-action",
+                                set_valign: gtk::Align::Center,
+                                set_tooltip_text: Some("Ajouter un nouveau colleur"),
+                                connect_clicked => TeachersInput::AddTeacherClicked,
+                                adw::ButtonContent {
+                                    set_icon_name: "list-add-symbolic",
+                                    set_label: "Ajouter un colleur",
+                                },
+                            },
+                        },
                     },
-                    append: model.filter_dropdown.widget(),
-                    append = &gtk::Box {
+
+                    #[local_ref]
+                    contact_list_widget -> gtk::Box {
                         set_hexpand: true,
                     },
-                    append = &gtk::Label {
+
+                    // Empty state card
+                    gtk::Box {
+                        add_css_class: "card",
+                        set_orientation: gtk::Orientation::Vertical,
+                        set_halign: gtk::Align::Fill,
                         #[watch]
-                        set_label: &model.generate_teachers_count_text(),
-                        set_use_markup: true,
+                        set_visible: model.current_list.is_empty(),
+
+                        gtk::Box {
+                            set_orientation: gtk::Orientation::Vertical,
+                            set_spacing: 8,
+                            set_margin_top: 28,
+                            set_margin_bottom: 28,
+                            set_margin_start: 24,
+                            set_margin_end: 24,
+
+                            gtk::Label {
+                                add_css_class: "title-4",
+                                set_halign: gtk::Align::Center,
+                                set_justify: gtk::Justification::Center,
+                                set_wrap: true,
+                                #[watch]
+                                set_label: model.empty_state_title(),
+                            },
+
+                            gtk::Label {
+                                add_css_class: "dimmed",
+                                set_halign: gtk::Align::Center,
+                                set_justify: gtk::Justification::Center,
+                                set_wrap: true,
+                                #[watch]
+                                set_label: model.empty_state_subtitle(),
+                            },
+                        },
                     },
                 },
-                #[local_ref]
-                contact_list_widget -> gtk::Box {
-                    set_hexpand: true,
-                    set_margin_top: 20,
-                },
-                gtk::Button {
-                    set_margin_top: 10,
-                    connect_clicked => TeachersInput::AddTeacherClicked,
-                    adw::ButtonContent {
-                        set_icon_name: "list-add-symbolic",
-                        set_label: "Ajouter un colleur",
-                    },
-                },
-            }
+            },
         }
     }
 
@@ -153,7 +252,7 @@ impl Component for Teachers {
                 initial_list: vec!["Toutes les matières".into(), "Aucune matière".into()],
                 initial_selected: Some(0),
                 enable_search: false,
-                width_request: 100,
+                width_request: 160,
             })
             .forward(sender.input_sender(), |msg| match msg {
                 crate::widgets::droplist::WidgetOutput::SelectionChanged(num) => {

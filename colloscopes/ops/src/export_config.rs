@@ -5,17 +5,9 @@ pub enum ExportConfigUpdateOp {
     UpdateGlobalConfig(collomatique_state_colloscopes::export_config::GlobalConfig),
     UpdateColloscopeEnabled(bool),
     UpdateAllGroupsEnabled(bool),
-    UpdatePrefilledGroupsEnabled(bool),
-    UpdateAutomaticGroupsEnabled(bool),
     UpdatePerGroupListEnabled(bool),
     UpdateColloscopeConfig(collomatique_state_colloscopes::export_config::ColloscopeConfig),
     UpdateAllGroupsConfig(collomatique_state_colloscopes::export_config::PerStudentGroupsConfig),
-    UpdatePrefilledGroupsConfig(
-        collomatique_state_colloscopes::export_config::PerStudentGroupsConfig,
-    ),
-    UpdateAutomaticGroupsConfig(
-        collomatique_state_colloscopes::export_config::PerStudentGroupsConfig,
-    ),
     UpdatePerGroupListConfig(collomatique_state_colloscopes::export_config::PerGroupListConfig),
 }
 
@@ -23,15 +15,13 @@ pub enum ExportConfigUpdateOp {
 pub enum ExportConfigUpdateError {}
 
 impl ExportConfigUpdateOp {
-    pub(crate) fn apply_to_session<
-        T: collomatique_state::traits::Manager<Data = Data, Desc = Desc>,
-    >(
+    pub(crate) fn apply_to_session<T: collomatique_state::traits::Manager<Data = Data>>(
         &self,
         session: &mut CascadeSession<T>,
     ) -> Result<(), ExportConfigUpdateError> {
         use collomatique_state_colloscopes::ExportConfigOp;
 
-        // The eleven variants are the user-facing granularity (each carries its
+        // The seven variants are the user-facing granularity (each carries its
         // own history description); the elementary op is one whole-struct
         // replace, so every variant reads the current config, patches its one
         // field and issues that single op.
@@ -44,69 +34,48 @@ impl ExportConfigUpdateOp {
             Self::UpdateGlobalConfig(v) => new_config.global = v.clone(),
             Self::UpdateColloscopeEnabled(v) => new_config.colloscope_enabled = *v,
             Self::UpdateAllGroupsEnabled(v) => new_config.all_groups_enabled = *v,
-            Self::UpdatePrefilledGroupsEnabled(v) => new_config.prefilled_groups_enabled = *v,
-            Self::UpdateAutomaticGroupsEnabled(v) => new_config.automatic_groups_enabled = *v,
             Self::UpdatePerGroupListEnabled(v) => new_config.per_group_list_enabled = *v,
             Self::UpdateColloscopeConfig(v) => new_config.colloscope_config = v.clone(),
             Self::UpdateAllGroupsConfig(v) => new_config.all_groups_config = v.clone(),
-            Self::UpdatePrefilledGroupsConfig(v) => new_config.prefilled_groups_config = v.clone(),
-            Self::UpdateAutomaticGroupsConfig(v) => new_config.automatic_groups_config = v.clone(),
             Self::UpdatePerGroupListConfig(v) => new_config.per_group_list_config = v.clone(),
         }
 
         // Export config is pure presentation data: it references no entity, so
         // it can neither be rejected nor make the cascade repair anything.
         let result = session
-            .apply(
-                collomatique_state_colloscopes::Op::ExportConfig(ExportConfigOp::Update(
-                    new_config,
-                )),
-                self.get_desc(),
-            )
+            .apply(collomatique_state_colloscopes::Op::ExportConfig(
+                ExportConfigOp::Update(new_config),
+            ))
             .expect("ExportConfigOp::Update should never fail");
         assert!(result.is_none());
+
         Ok(())
     }
 
-    pub fn get_desc(&self) -> (OpCategory, String) {
-        (
-            OpCategory::ExportConfig,
-            match self {
-                ExportConfigUpdateOp::UpdateGlobalConfig(_) => {
-                    "Mettre à jour la configuration globale d'export".into()
-                }
-                ExportConfigUpdateOp::UpdateColloscopeEnabled(_) => {
-                    "Mettre à jour l'activation de l'export du colloscope".into()
-                }
-                ExportConfigUpdateOp::UpdateAllGroupsEnabled(_) => {
-                    "Mettre à jour l'activation de l'export de tous les groupes".into()
-                }
-                ExportConfigUpdateOp::UpdatePrefilledGroupsEnabled(_) => {
-                    "Mettre à jour l'activation de l'export des groupes préremplis".into()
-                }
-                ExportConfigUpdateOp::UpdateAutomaticGroupsEnabled(_) => {
-                    "Mettre à jour l'activation de l'export des groupes automatiques".into()
-                }
-                ExportConfigUpdateOp::UpdatePerGroupListEnabled(_) => {
-                    "Mettre à jour l'activation de l'export de la liste par groupe".into()
-                }
-                ExportConfigUpdateOp::UpdateColloscopeConfig(_) => {
-                    "Mettre à jour la configuration d'export du colloscope".into()
-                }
-                ExportConfigUpdateOp::UpdateAllGroupsConfig(_) => {
-                    "Mettre à jour la configuration d'export de tous les groupes".into()
-                }
-                ExportConfigUpdateOp::UpdatePrefilledGroupsConfig(_) => {
-                    "Mettre à jour la configuration d'export des groupes préremplis".into()
-                }
-                ExportConfigUpdateOp::UpdateAutomaticGroupsConfig(_) => {
-                    "Mettre à jour la configuration d'export des groupes automatiques".into()
-                }
-                ExportConfigUpdateOp::UpdatePerGroupListConfig(_) => {
-                    "Mettre à jour la configuration d'export de la liste par groupe".into()
-                }
-            },
-        )
+    pub fn get_desc(&self) -> String {
+        match self {
+            ExportConfigUpdateOp::UpdateGlobalConfig(_) => {
+                "Mettre à jour la configuration globale d'export".into()
+            }
+            ExportConfigUpdateOp::UpdateColloscopeEnabled(_) => {
+                "Mettre à jour l'activation de l'export du colloscope".into()
+            }
+            ExportConfigUpdateOp::UpdateAllGroupsEnabled(_) => {
+                "Mettre à jour l'activation de l'export de tous les groupes".into()
+            }
+            ExportConfigUpdateOp::UpdatePerGroupListEnabled(_) => {
+                "Mettre à jour l'activation de l'export de la liste par groupe".into()
+            }
+            ExportConfigUpdateOp::UpdateColloscopeConfig(_) => {
+                "Mettre à jour la configuration d'export du colloscope".into()
+            }
+            ExportConfigUpdateOp::UpdateAllGroupsConfig(_) => {
+                "Mettre à jour la configuration d'export de tous les groupes".into()
+            }
+            ExportConfigUpdateOp::UpdatePerGroupListConfig(_) => {
+                "Mettre à jour la configuration d'export de la liste par groupe".into()
+            }
+        }
     }
 }
 
@@ -121,15 +90,15 @@ mod tests {
     use collomatique_state::AppState;
     use collomatique_state::traits::Manager;
     use collomatique_state_colloscopes::export_config::{
-        Color, ExportConfig, GlobalConfig, PageOrientation, PerGroupListConfig,
-        PerStudentGroupsConfig,
+        ExportConfig, GlobalConfig, PageOrientation, PerGroupListConfig, PerStudentGroupsConfig,
+        StudentNameFormat, TeacherNameFormat,
     };
 
-    fn empty_document() -> CascadeSession<AppState<Data, Desc>> {
+    fn empty_document() -> CascadeSession<AppState<Data, String>> {
         CascadeSession::new(AppState::new(Data::default()))
     }
 
-    fn export_config_of<T: Manager<Data = Data, Desc = Desc>>(state: &T) -> ExportConfig {
+    fn export_config_of<T: Manager<Data = Data>>(state: &T) -> ExportConfig {
         state.get_data().get_inner_data().export_config.clone()
     }
 
@@ -144,8 +113,8 @@ mod tests {
         (export_config_of(&state), warnings)
     }
 
-    /// Each of the eleven user-facing variants writes its own field and copies
-    /// the ten others over untouched — the point of reading the current config
+    /// Each of the seven user-facing variants writes its own field and copies
+    /// the six others over untouched — the point of reading the current config
     /// before issuing the whole-struct op. And no variant can warn: the config
     /// names no entity, so the cascade has nothing to repair.
     #[test]
@@ -155,12 +124,8 @@ mod tests {
         // A distinguishable value for every field: flipped booleans, and
         // structs the defaults cannot be mistaken for.
         let global = GlobalConfig {
-            background_color: Color {
-                red: 1,
-                green: 2,
-                blue: 3,
-            },
-            ..GlobalConfig::default()
+            teacher_name_format: TeacherNameFormat::InitialSurname,
+            student_name_format: StudentNameFormat::SurnameOnly,
         };
         let colloscope_config = collomatique_state_colloscopes::export_config::ColloscopeConfig {
             sheet_name: "Colles".into(),
@@ -200,20 +165,6 @@ mod tests {
                 },
             ),
             (
-                ExportConfigUpdateOp::UpdatePrefilledGroupsEnabled(!base.prefilled_groups_enabled),
-                ExportConfig {
-                    prefilled_groups_enabled: !base.prefilled_groups_enabled,
-                    ..base.clone()
-                },
-            ),
-            (
-                ExportConfigUpdateOp::UpdateAutomaticGroupsEnabled(!base.automatic_groups_enabled),
-                ExportConfig {
-                    automatic_groups_enabled: !base.automatic_groups_enabled,
-                    ..base.clone()
-                },
-            ),
-            (
                 ExportConfigUpdateOp::UpdatePerGroupListEnabled(!base.per_group_list_enabled),
                 ExportConfig {
                     per_group_list_enabled: !base.per_group_list_enabled,
@@ -231,20 +182,6 @@ mod tests {
                 ExportConfigUpdateOp::UpdateAllGroupsConfig(per_student_config.clone()),
                 ExportConfig {
                     all_groups_config: per_student_config.clone(),
-                    ..base.clone()
-                },
-            ),
-            (
-                ExportConfigUpdateOp::UpdatePrefilledGroupsConfig(per_student_config.clone()),
-                ExportConfig {
-                    prefilled_groups_config: per_student_config.clone(),
-                    ..base.clone()
-                },
-            ),
-            (
-                ExportConfigUpdateOp::UpdateAutomaticGroupsConfig(per_student_config.clone()),
-                ExportConfig {
-                    automatic_groups_config: per_student_config.clone(),
                     ..base.clone()
                 },
             ),
@@ -282,7 +219,7 @@ mod tests {
         ExportConfigUpdateOp::UpdateAllGroupsEnabled(!base.all_groups_enabled)
             .apply_to_session(&mut session)
             .expect("an export config op cannot be rejected");
-        let (state, warnings) = session.commit((OpCategory::ExportConfig, "Deux réglages".into()));
+        let (state, warnings) = session.commit("Deux réglages".into());
 
         assert!(warnings.is_empty(), "nothing to repair: {warnings:?}");
         assert_eq!(

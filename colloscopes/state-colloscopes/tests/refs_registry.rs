@@ -11,15 +11,19 @@
 
 use collomatique_state::{AppState, traits::Manager};
 use collomatique_state_colloscopes::{
-    AssignmentOp, BalancingOp, ColloscopeOp, Data, GroupListOp, GroupListRefSite, IncompatOp,
-    NewId, NonEmptyRangeInclusive, Op, PairingOp, PeriodOp, PeriodRefSite, RefVisitor, Reference,
-    SettingsOp, SlotOp, SlotPairingOp, SlotRefSite, StudentOp, StudentRefSite, Subject,
-    SubjectInterrogationParameters, SubjectOp, SubjectParameters, SubjectPeriodicity,
-    SubjectRefSite, TeacherOp, TeacherRefSite, WeekOp, WeekPatternOp, WeekPatternRefSite,
-    WeekRefSite,
+    AssignmentOp, BalancingOp, ColloscopeOp, Data, DisplayConfigOp, GroupListOp, GroupListRefSite,
+    IncompatLevel, IncompatOp, IncompatRefSite, NewId, NonEmptyRangeInclusive, Op, PairingOp,
+    PeriodOp, PeriodRefSite, RefVisitor, Reference, SettingsOp, SlotOp, SlotPairingOp, SlotRefSite,
+    StudentOp, StudentRefSite, Subject, SubjectInterrogationParameters, SubjectOp,
+    SubjectParameters, SubjectPeriodicity, SubjectRefSite, TeacherOp, TeacherRefSite,
+    TextOrientation, WeekOp, WeekPatternOp, WeekPatternRefSite, WeekRefSite,
     balancing::BalancingOptions,
-    group_lists::{GroupList, GroupListFilling, GroupListParameters, PrefilledGroup},
-    ids::{GroupListId, PeriodId, SlotId, StudentId, SubjectId, TeacherId, WeekId, WeekPatternId},
+    display_config::Color,
+    group_lists::{GroupList, GroupListParameters},
+    ids::{
+        GroupListId, IncompatId, PeriodId, SlotId, StudentId, SubjectId, TeacherId, WeekId,
+        WeekPatternId,
+    },
     incompats::Incompatibility,
     pairings::{PairingRule, RulePart},
     settings::Limits,
@@ -44,6 +48,7 @@ struct Collect {
     week_pattern: Vec<(WeekPatternId, WeekPatternRefSite)>,
     slot: Vec<(SlotId, SlotRefSite)>,
     group_list: Vec<(GroupListId, GroupListRefSite)>,
+    incompat: Vec<(IncompatId, IncompatRefSite)>,
 }
 
 impl RefVisitor for Collect {
@@ -71,6 +76,9 @@ impl RefVisitor for Collect {
     fn group_list_ref(&mut self, t: GroupListId, s: GroupListRefSite) {
         self.group_list.push((t, s));
     }
+    fn incompat_ref(&mut self, t: IncompatId, s: IncompatRefSite) {
+        self.incompat.push((t, s));
+    }
 }
 
 /// Builds a subject that has interrogations (so it can host slots, incompats,
@@ -96,6 +104,7 @@ fn interrogation_subject(name: &str, excluded_periods: BTreeSet<PeriodId>) -> Su
             }),
         },
         excluded_periods,
+        week_pattern: None,
     }
 }
 
@@ -245,6 +254,7 @@ fn walk_covers_every_site_in_order() {
             slots: vec![],
             minimum_free_slots: NonZeroU32::new(1).unwrap(),
             week_pattern_id: Some(wp),
+            level: IncompatLevel::Hard,
         })),
         NewId::IncompatId,
         "add incompat"
@@ -292,50 +302,22 @@ fn walk_covers_every_site_in_order() {
         "add slot pairing"
     );
 
-    // Prefilled group list referencing st2.
+    // Unreferenced group list.
     let gl_pre = apply_new!(
-        Op::GroupList(GroupListOp::Add(
-            GroupList::new(one_group_params("Prefilled"), GroupListFilling::default()).unwrap(),
-        )),
+        Op::GroupList(GroupListOp::Add(GroupList::from_params(one_group_params(
+            "Prefilled"
+        )))),
         NewId::GroupListId,
         "add prefilled group list"
     );
-    apply_none!(
-        Op::GroupList(GroupListOp::Update(
-            gl_pre,
-            GroupList::new(
-                one_group_params("Prefilled"),
-                GroupListFilling::Prefilled {
-                    groups: vec![PrefilledGroup {
-                        students: BTreeSet::from([st2]),
-                    }],
-                },
-            )
-            .unwrap(),
-        )),
-        "prefill group list"
-    );
 
-    // Automatic group list excluding st1.
+    // Group list used in associations and colloscope.
     let gl_auto = apply_new!(
-        Op::GroupList(GroupListOp::Add(
-            GroupList::new(one_group_params("Automatic"), GroupListFilling::default()).unwrap(),
-        )),
+        Op::GroupList(GroupListOp::Add(GroupList::from_params(one_group_params(
+            "Automatic"
+        )))),
         NewId::GroupListId,
         "add automatic group list"
-    );
-    apply_none!(
-        Op::GroupList(GroupListOp::Update(
-            gl_auto,
-            GroupList::new(
-                one_group_params("Automatic"),
-                GroupListFilling::Automatic {
-                    excluded_students: BTreeSet::from([st1]),
-                },
-            )
-            .unwrap(),
-        )),
-        "set automatic exclusion"
     );
 
     // Per-student settings entry for st2.
@@ -353,6 +335,26 @@ fn walk_covers_every_site_in_order() {
         "add per-subject balancing"
     );
 
+    // Forced display week color for w0 and display slot orientation for slot2.
+    apply_none!(
+        Op::DisplayConfig(DisplayConfigOp::SetWeekColor(
+            w0,
+            Some(Color {
+                red: 200,
+                green: 220,
+                blue: 255,
+            })
+        )),
+        "force w0 display color"
+    );
+    apply_none!(
+        Op::DisplayConfig(DisplayConfigOp::SetSlotOrientation(
+            slot2,
+            Some(TextOrientation::Vertical)
+        )),
+        "force slot2 display orientation"
+    );
+
     // --- Mirror and colloscope content ---
 
     // Assign st2 to Math on p0 → the (p0, Math) assignment row appears. Under
@@ -361,6 +363,17 @@ fn walk_covers_every_site_in_order() {
     apply_none!(
         Op::Assignment(AssignmentOp::SetRow(p0, math, BTreeSet::from([st2]))),
         "assign st2 to math on p0"
+    );
+
+    // Override `incompat` for st2 on p0 → exercises step 13c (`incompats.overrides`).
+    apply_none!(
+        Op::Incompat(IncompatOp::SetOverride(
+            p0,
+            st2,
+            incompat,
+            Some(IncompatLevel::Soft)
+        )),
+        "override incompat for st2 on p0"
     );
 
     // Associate the automatic group list with Math on p0 (must come before the
@@ -404,6 +417,18 @@ fn walk_covers_every_site_in_order() {
         period: p0,
         subject: math,
     };
+    let override_period_site = PeriodRefSite::IncompatOverride {
+        student: st2,
+        incompat,
+    };
+    let override_student_site = StudentRefSite::IncompatOverride {
+        period: p0,
+        incompat,
+    };
+    let override_incompat_site = IncompatRefSite::OverrideEntry {
+        period: p0,
+        student: st2,
+    };
     // Row vocabulary: the single non-empty interrogation row is (slot1, w0); it
     // references both a slot and a week, each site carrying the other component.
     // slot2 and week w1 carry no row.
@@ -430,18 +455,22 @@ fn walk_covers_every_site_in_order() {
             (p0, assign_period_site),
             // association mirror
             (p0, assoc_period_site),
+            // incompatibility override mirror
+            (p0, override_period_site),
             // colloscope: rows key on (slot, week), so periods are no longer
             // directly referenced by the colloscope.
         ],
     );
 
-    // Weeks are referenced by week-pattern exclusions (step 12: wp excludes w1)
-    // and by colloscope interrogation rows (step 14: the (slot1, w0) row).
+    // Weeks are referenced by week-pattern exclusions (step 12: wp excludes w1),
+    // by colloscope interrogation rows (step 14: the (slot1, w0) row), and by
+    // display_config.week_colors (step 15: w0).
     assert_eq!(
         c.week,
         vec![
             (w1, WeekRefSite::WeekPatternExcludedWeek(wp)),
             (w0, collo_int_week_site),
+            (w0, WeekRefSite::DisplayWeekColorKey),
         ],
     );
 
@@ -479,8 +508,6 @@ fn walk_covers_every_site_in_order() {
         c.student,
         vec![
             // families
-            (st2, StudentRefSite::GroupListPrefilledStudent(gl_pre)),
-            (st1, StudentRefSite::GroupListExcludedStudent(gl_auto)),
             (st2, StudentRefSite::SettingsStudentKey),
             // assignments mirror
             (
@@ -490,6 +517,8 @@ fn walk_covers_every_site_in_order() {
                     subject: math,
                 },
             ),
+            // incompatibility override mirror (step 12c precedes step 13 colloscope)
+            (st2, override_student_site),
             // colloscope group list
             (st2, StudentRefSite::ColloscopeGroupListStudent(gl_auto)),
         ],
@@ -512,6 +541,8 @@ fn walk_covers_every_site_in_order() {
             (slot2, SlotRefSite::SlotPairingRuleConsequent(slot_pairing)),
             // colloscope: only slot1 carries an interrogation row; slot2 is empty.
             (slot1, collo_int_slot_site),
+            // display_config: slot2 forces an orientation.
+            (slot2, SlotRefSite::DisplaySlotOrientationKey),
         ],
     );
 
@@ -525,6 +556,8 @@ fn walk_covers_every_site_in_order() {
         ],
     );
 
+    assert_eq!(c.incompat, vec![(incompat, override_incompat_site)]);
+
     // --- Reverse lookups (references_to_*) on the interesting ids ---
     let inner = app.get_data().get_inner_data();
 
@@ -534,6 +567,7 @@ fn walk_covers_every_site_in_order() {
             PeriodRefSite::WeekPeriodFk(w0),
             assign_period_site,
             assoc_period_site,
+            override_period_site,
         ],
     );
     assert_eq!(
@@ -547,8 +581,12 @@ fn walk_covers_every_site_in_order() {
         ],
     );
 
-    // Weeks are now ref targets: w0 carries the interrogation row, w1 none.
-    assert_eq!(inner.references_to_week(w0), vec![collo_int_week_site]);
+    // Weeks are now ref targets: w0 carries the interrogation row and a week
+    // color override, w1 only the week-pattern exclusion.
+    assert_eq!(
+        inner.references_to_week(w0),
+        vec![collo_int_week_site, WeekRefSite::DisplayWeekColorKey],
+    );
     assert_eq!(
         inner.references_to_week(w1),
         vec![WeekRefSite::WeekPatternExcludedWeek(wp)],
@@ -583,19 +621,16 @@ fn walk_covers_every_site_in_order() {
         ],
     );
 
-    assert_eq!(
-        inner.references_to_student(st1),
-        vec![StudentRefSite::GroupListExcludedStudent(gl_auto)],
-    );
+    assert_eq!(inner.references_to_student(st1), vec![]);
     assert_eq!(
         inner.references_to_student(st2),
         vec![
-            StudentRefSite::GroupListPrefilledStudent(gl_pre),
             StudentRefSite::SettingsStudentKey,
             StudentRefSite::AssignmentsStudent {
                 period: p0,
                 subject: math,
             },
+            override_student_site,
             StudentRefSite::ColloscopeGroupListStudent(gl_auto),
         ],
     );
@@ -617,16 +652,23 @@ fn walk_covers_every_site_in_order() {
     );
     assert_eq!(
         inner.references_to_slot(slot2),
-        vec![SlotRefSite::SlotPairingRuleConsequent(slot_pairing)],
+        vec![
+            SlotRefSite::SlotPairingRuleConsequent(slot_pairing),
+            SlotRefSite::DisplaySlotOrientationKey,
+        ],
     );
 
     assert_eq!(
         inner.references_to_group_list(gl_auto),
         vec![assoc_group_list_site, collo_gl_site],
     );
-    // The prefilled group list is never *referenced* (its students show up as
-    // `GroupListPrefilledStudent` student refs, not group-list refs).
+    // The unassociated, unplaced group list is never referenced.
     assert_eq!(inner.references_to_group_list(gl_pre), vec![]);
+
+    assert_eq!(
+        inner.references_to_incompat(incompat),
+        vec![override_incompat_site],
+    );
 
     // --- Edge stream (for_each_reference) consistency with the visitor walk ---
     // The funnel must forward every callback faithfully and preserve cross-kind
@@ -691,6 +733,13 @@ fn walk_covers_every_site_in_order() {
             _ => None,
         })
         .collect();
+    let flat_incompat: Vec<_> = flat
+        .iter()
+        .filter_map(|r| match *r {
+            Reference::Incompat { target, site } => Some((target, site)),
+            _ => None,
+        })
+        .collect();
 
     assert_eq!(flat_period, c.period);
     assert_eq!(flat_week, c.week);
@@ -700,6 +749,7 @@ fn walk_covers_every_site_in_order() {
     assert_eq!(flat_week_pattern, c.week_pattern);
     assert_eq!(flat_slot, c.slot);
     assert_eq!(flat_group_list, c.group_list);
+    assert_eq!(flat_incompat, c.incompat);
 
     assert_eq!(
         flat.len(),
@@ -710,7 +760,8 @@ fn walk_covers_every_site_in_order() {
             + c.student.len()
             + c.week_pattern.len()
             + c.slot.len()
-            + c.group_list.len(),
+            + c.group_list.len()
+            + c.incompat.len(),
         "for_each_reference lost or duplicated an edge across kinds",
     );
 }

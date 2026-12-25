@@ -1,7 +1,11 @@
 //! Spec-2 encode submodule
 //!
+//! The name is historical: the pipeline writes every block, each stamped
+//! with the spec revision that introduced it, so the file demands the
+//! spec level of its content rather than of the writer.
+//!
 //! This module builds a [Spec2Document] from an [InnerData], in the
-//! spec's canonical form (`docs/file_format/file_format.md` §3): blocks in default
+//! spec's canonical form (§3): blocks in default
 //! state and neutral entries of derived-key-set collections are
 //! omitted, blocks appear in canonical order, and unordered collections
 //! are sorted.
@@ -16,8 +20,9 @@ use mem::ids::Id;
 
 use std::collections::BTreeSet;
 
-/// Builds the sixteen format blocks of the document — the exact values
-/// [encode] writes, which is what makes a check on them faithful
+/// Builds the format blocks of the document written by [encode] (every block
+/// except the read-only spec-2 `GroupLists` and `ExportConfig`), which is what
+/// makes a check on them faithful.
 fn build_blocks(inner: &InnerData) -> format::Blocks {
     let params = &inner.params;
     format::Blocks {
@@ -29,14 +34,22 @@ fn build_blocks(inner: &InnerData) -> format::Blocks {
         week_patterns: Some(build_week_patterns(params)),
         slots: Some(build_slots(params)),
         incompatibilities: Some(build_incompatibilities(params)),
-        group_lists: Some(build_group_lists(params)),
+        // Superseded in spec 3 by `UnifiedGroupLists`.
+        group_lists: None,
         group_list_associations: Some(build_group_list_associations(params)),
         pairings: Some(build_pairings(params)),
         slot_pairings: Some(build_slot_pairings(params)),
         settings: Some(build_settings(params)),
         balancing: Some(build_balancing(params)),
         colloscope: Some(build_colloscope(inner)),
-        export_config: Some(build_export_config(&inner.export_config)),
+        // Superseded in spec 3 by `DisplayConfig` and `ExportSettings`.
+        export_config: None,
+        subject_week_patterns: Some(build_subject_week_patterns(params)),
+        display_config: Some(build_display_config(&inner.display_config)),
+        incompat_levels: Some(build_incompat_levels(params)),
+        incompat_overrides: Some(build_incompat_overrides(params)),
+        export_settings: Some(build_export_settings(&inner.export_config)),
+        unified_group_lists: Some(build_unified_group_lists(params)),
     }
 }
 
@@ -75,7 +88,7 @@ pub fn encode(inner: &InnerData) -> Result<Spec2Document, EncodeError> {
         blocks.incompatibilities,
         Block::Incompatibilities,
     );
-    push(&mut entries, blocks.group_lists, Block::GroupLists);
+    // Spec-3 writers never emit the superseded `GroupLists` (§4.9) block.
     push(
         &mut entries,
         blocks.group_list_associations,
@@ -86,7 +99,25 @@ pub fn encode(inner: &InnerData) -> Result<Spec2Document, EncodeError> {
     push(&mut entries, blocks.settings, Block::Settings);
     push(&mut entries, blocks.balancing, Block::Balancing);
     push(&mut entries, blocks.colloscope, Block::Colloscope);
-    push(&mut entries, blocks.export_config, Block::ExportConfig);
+    // Spec-3 writers never emit the superseded `ExportConfig` (§4.16) block.
+    push(
+        &mut entries,
+        blocks.subject_week_patterns,
+        Block::SubjectWeekPatterns,
+    );
+    push(&mut entries, blocks.display_config, Block::DisplayConfig);
+    push(&mut entries, blocks.incompat_levels, Block::IncompatLevels);
+    push(
+        &mut entries,
+        blocks.incompat_overrides,
+        Block::IncompatOverrides,
+    );
+    push(&mut entries, blocks.export_settings, Block::ExportSettings);
+    push(
+        &mut entries,
+        blocks.unified_group_lists,
+        Block::UnifiedGroupLists,
+    );
 
     Ok(Spec2Document {
         header: super::generate_header(),
@@ -118,7 +149,8 @@ fn check_ids(blocks: &format::Blocks) -> Result<(), EncodeError> {
 /// state, which the canonical form encodes by omission
 ///
 /// The block comes as the `Option` field of [format::Blocks]; the writer
-/// fills every field, so `None` cannot happen here.
+/// fills every emitted block (every field except the legacy read-only
+/// `group_lists` and `export_config`), so `None` cannot happen here.
 fn push<B: Default + PartialEq>(
     entries: &mut Vec<Spec2Entry>,
     block: Option<B>,
@@ -128,10 +160,11 @@ fn push<B: Default + PartialEq>(
     if block == B::default() {
         return;
     }
+    let content = wrap(block);
     entries.push(Spec2Entry {
-        minimum_spec_version: 2,
-        needed_entry: true,
-        content: wrap(block),
+        minimum_spec_version: content.name().canonical_spec_version(),
+        needed_entry: content.name().canonical_needed_entry(),
+        content,
     });
 }
 
@@ -442,40 +475,22 @@ fn build_incompatibilities(
     )
 }
 
-fn build_group_lists(
+fn build_unified_group_lists(
     params: &mem::colloscope_params::Parameters,
-) -> format::group_lists::GroupLists {
+) -> format::unified_group_lists::UnifiedGroupLists {
     keyed(
         params
             .group_lists
             .group_list_map
             .iter()
-            .map(|(group_list_id, group_list)| {
-                let filling = match group_list.filling() {
-                    mem::group_lists::GroupListFilling::Prefilled { groups } => {
-                        format::group_lists::Filling::Prefilled(format::group_lists::Prefilled {
-                            groups: groups
-                                .iter()
-                                .map(|group| format::group_lists::Group {
-                                    students: id_set(&group.students),
-                                })
-                                .collect(),
-                        })
-                    }
-                    mem::group_lists::GroupListFilling::Automatic { excluded_students } => {
-                        format::group_lists::Filling::Automatic(format::group_lists::Automatic {
-                            excluded_students: id_set(excluded_students),
-                        })
-                    }
-                };
-                format::group_lists::GroupList {
+            .map(
+                |(group_list_id, group_list)| format::unified_group_lists::UnifiedGroupList {
                     id: group_list_id.inner(),
                     name: group_list.params().name.clone(),
                     students_per_group: range(&group_list.params().students_per_group),
                     group_names: group_list.params().group_names.clone(),
-                    filling,
-                }
-            })
+                },
+            )
             .collect(),
     )
 }
@@ -492,6 +507,118 @@ fn build_group_list_associations(
             group_list_id: group_list_id.inner(),
         });
     }
+    keyed(rows)
+}
+
+fn build_subject_week_patterns(
+    params: &mem::colloscope_params::Parameters,
+) -> format::subject_week_patterns::SubjectWeekPatterns {
+    // Sparse: a subject without a pattern has no row. Sorted by subject id,
+    // like every unordered collection in canonical form — the subject list
+    // is in user order, which is not it.
+    let mut rows: Vec<_> = params
+        .subjects
+        .ordered_subject_list
+        .iter()
+        .filter_map(|(subject_id, subject)| {
+            subject.week_pattern.map(|week_pattern_id| {
+                format::subject_week_patterns::SubjectWeekPattern {
+                    subject_id: subject_id.inner(),
+                    week_pattern_id: week_pattern_id.inner(),
+                }
+            })
+        })
+        .collect();
+    rows.sort_by_key(|row| row.subject_id);
+    keyed(rows)
+}
+
+fn build_display_config(
+    config: &mem::display_config::DisplayConfig,
+) -> format::display_config::DisplayConfig {
+    // Both tables iterate in ascending id order, which is the canonical order
+    // of unordered keyed collections (spec §3, §4.18).
+    let week_colors: Vec<_> = config
+        .week_colors
+        .iter()
+        .map(|(week_id, week_color)| format::display_config::WeekColor {
+            week_id: week_id.inner(),
+            color: color(week_color),
+        })
+        .collect();
+    let slot_orientations: Vec<_> = config
+        .slot_orientations
+        .iter()
+        .map(
+            |(slot_id, orientation)| format::display_config::SlotOrientation {
+                slot_id: slot_id.inner(),
+                orientation: text_orientation(orientation),
+            },
+        )
+        .collect();
+
+    format::display_config::DisplayConfig {
+        background_color: color(&config.palette.background_color),
+        stripes_color_enabled: config.palette.stripes_color_enabled,
+        stripes_color: color(&config.palette.stripes_color),
+        no_interrogation_color: color(&config.palette.no_interrogation_color),
+        annotation_color_enabled: config.palette.annotation_color_enabled,
+        annotation_color: color(&config.palette.annotation_color),
+        incompat_violation_color_enabled: config.palette.incompat_violation_color_enabled,
+        incompat_violation_color: color(&config.palette.incompat_violation_color),
+        week_colors: keyed(week_colors),
+        slot_orientations: keyed(slot_orientations),
+    }
+}
+
+fn incompat_level(level: mem::IncompatLevel) -> format::incompat_levels::IncompatLevel {
+    match level {
+        mem::IncompatLevel::Hard => format::incompat_levels::IncompatLevel::Hard,
+        mem::IncompatLevel::Soft => format::incompat_levels::IncompatLevel::Soft,
+        mem::IncompatLevel::NotEnforced => format::incompat_levels::IncompatLevel::NotEnforced,
+    }
+}
+
+fn build_incompat_levels(
+    params: &mem::colloscope_params::Parameters,
+) -> format::incompat_levels::IncompatLevels {
+    // Derived key set: `"hard"` is the neutral state (omitted in canonical
+    // form). The table iterates in ascending id order, which is the canonical
+    // order of an unordered collection.
+    let rows: Vec<_> = params
+        .incompats
+        .incompat_map
+        .iter()
+        .filter(|(_incompat_id, incompat)| incompat.level != mem::IncompatLevel::Hard)
+        .map(
+            |(incompat_id, incompat)| format::incompat_levels::IncompatLevelEntry {
+                incompat_id: incompat_id.inner(),
+                level: incompat_level(incompat.level),
+            },
+        )
+        .collect();
+    keyed(rows)
+}
+
+fn build_incompat_overrides(
+    params: &mem::colloscope_params::Parameters,
+) -> format::incompat_overrides::IncompatOverrides {
+    // Free key set: every explicit override is emitted verbatim (including
+    // `"hard"`). The table iterates in ascending `(period_id, student_id,
+    // incompat_id)` order, which is the canonical order.
+    let rows: Vec<_> = params
+        .incompats
+        .overrides
+        .iter()
+        .map(|((period_id, student_id, incompat_id), level)| {
+            format::incompat_overrides::IncompatOverride {
+                period_id: period_id.inner(),
+                student_id: student_id.inner(),
+                incompat_id: incompat_id.inner(),
+                level: incompat_level(*level),
+            }
+        })
+        .collect();
     keyed(rows)
 }
 
@@ -647,7 +774,7 @@ fn build_colloscope(inner: &mem::InnerData) -> format::colloscope::Colloscope {
     }
 }
 
-fn color(color: &mem::export_config::Color) -> format::scalars::Color {
+fn color(color: &mem::display_config::Color) -> format::scalars::Color {
     format::scalars::Color {
         red: color.red,
         green: color.green,
@@ -668,10 +795,61 @@ fn orientation(
     }
 }
 
+fn text_orientation(
+    orientation: &mem::display_config::TextOrientation,
+) -> format::display_config::TextOrientation {
+    match orientation {
+        mem::display_config::TextOrientation::Horizontal => {
+            format::display_config::TextOrientation::Horizontal
+        }
+        mem::display_config::TextOrientation::Vertical => {
+            format::display_config::TextOrientation::Vertical
+        }
+    }
+}
+
+fn teacher_name_format(
+    format: &mem::export_config::TeacherNameFormat,
+) -> format::export_settings::TeacherNameFormat {
+    match format {
+        mem::export_config::TeacherNameFormat::SurnameOnly => {
+            format::export_settings::TeacherNameFormat::SurnameOnly
+        }
+        mem::export_config::TeacherNameFormat::FirstnameOnly => {
+            format::export_settings::TeacherNameFormat::FirstnameOnly
+        }
+        mem::export_config::TeacherNameFormat::SurnameFirstname => {
+            format::export_settings::TeacherNameFormat::SurnameFirstname
+        }
+        mem::export_config::TeacherNameFormat::FirstnameSurname => {
+            format::export_settings::TeacherNameFormat::FirstnameSurname
+        }
+        mem::export_config::TeacherNameFormat::InitialSurname => {
+            format::export_settings::TeacherNameFormat::InitialSurname
+        }
+    }
+}
+
+fn student_name_format(
+    format: &mem::export_config::StudentNameFormat,
+) -> format::export_settings::StudentNameFormat {
+    match format {
+        mem::export_config::StudentNameFormat::SurnameAndFirstname => {
+            format::export_settings::StudentNameFormat::SurnameAndFirstname
+        }
+        mem::export_config::StudentNameFormat::SurnameOnly => {
+            format::export_settings::StudentNameFormat::SurnameOnly
+        }
+        mem::export_config::StudentNameFormat::FirstnameOnly => {
+            format::export_settings::StudentNameFormat::FirstnameOnly
+        }
+    }
+}
+
 fn per_student_groups_config(
     config: &mem::export_config::PerStudentGroupsConfig,
-) -> format::export_config::PerStudentGroupsConfig {
-    format::export_config::PerStudentGroupsConfig {
+) -> format::export_settings::PerStudentGroupsConfig {
+    format::export_settings::PerStudentGroupsConfig {
         sheet_name: config.sheet_name.clone(),
         orientation: config.orientation.as_ref().map(orientation),
         show_emails: config.show_emails,
@@ -679,21 +857,18 @@ fn per_student_groups_config(
     }
 }
 
-fn build_export_config(
+fn build_export_settings(
     config: &mem::export_config::ExportConfig,
-) -> format::export_config::ExportConfig {
-    format::export_config::ExportConfig {
-        global: format::export_config::GlobalConfig {
-            background_color: color(&config.global.background_color),
-            stripes_color_enabled: config.global.stripes_color_enabled,
-            stripes_color: color(&config.global.stripes_color),
+) -> format::export_settings::ExportSettings {
+    format::export_settings::ExportSettings {
+        global: format::export_settings::GlobalConfig {
+            teacher_name_format: teacher_name_format(&config.global.teacher_name_format),
+            student_name_format: student_name_format(&config.global.student_name_format),
         },
         colloscope_enabled: config.colloscope_enabled,
         all_groups_enabled: config.all_groups_enabled,
-        automatic_groups_enabled: config.automatic_groups_enabled,
-        prefilled_groups_enabled: config.prefilled_groups_enabled,
         per_group_list_enabled: config.per_group_list_enabled,
-        colloscope_config: format::export_config::ColloscopeConfig {
+        colloscope_config: format::export_settings::ColloscopeConfig {
             sheet_name: config.colloscope_config.sheet_name.clone(),
             extra_info_column_enabled: config.colloscope_config.extra_info_column_enabled,
             extra_info_column_name: config.colloscope_config.extra_info_column_name.clone(),
@@ -702,29 +877,12 @@ fn build_export_config(
             teacher_tel_enabled: config.colloscope_config.teacher_tel_enabled,
             teacher_tel: config.colloscope_config.teacher_tel.clone(),
             orientation: orientation(&config.colloscope_config.orientation),
+            display_periods: config.colloscope_config.display_periods,
             display_week_dates: config.colloscope_config.display_week_dates,
             display_annotations: config.colloscope_config.display_annotations,
-            no_interrogation_color: color(&config.colloscope_config.no_interrogation_color),
-            annotation_color_enabled: config.colloscope_config.annotation_color_enabled,
-            annotation_color: color(&config.colloscope_config.annotation_color),
-            // BTreeMap iteration is ascending by name, which is the
-            // canonical order for extra_colors
-            extra_colors: keyed(
-                config
-                    .colloscope_config
-                    .extra_colors
-                    .iter()
-                    .map(|(name, extra_color)| format::export_config::ExtraColor {
-                        name: name.clone(),
-                        color: color(extra_color),
-                    })
-                    .collect(),
-            ),
         },
         all_groups_config: per_student_groups_config(&config.all_groups_config),
-        automatic_groups_config: per_student_groups_config(&config.automatic_groups_config),
-        prefilled_groups_config: per_student_groups_config(&config.prefilled_groups_config),
-        per_group_list_config: format::export_config::PerGroupListConfig {
+        per_group_list_config: format::export_settings::PerGroupListConfig {
             orientation: orientation(&config.per_group_list_config.orientation),
             show_emails: config.per_group_list_config.show_emails,
             show_tel: config.per_group_list_config.show_tel,

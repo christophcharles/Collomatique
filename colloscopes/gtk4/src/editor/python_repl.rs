@@ -8,7 +8,7 @@ use gtk::prelude::{
     OrientableExt, WidgetExt,
 };
 use relm4::{Component, ComponentController, ComponentParts, ComponentSender, Controller};
-use relm4::{RelmWidgetExt, adw, gtk};
+use relm4::{adw, gtk};
 
 use collomatique_state_colloscopes::Data;
 use collomatique_subprocesses::{EngineExe, SendError, Worker, WorkerEvent};
@@ -117,6 +117,10 @@ impl Component for Window {
                 add_top_bar = &adw::HeaderBar {
                     set_show_start_title_buttons: false,
                     set_show_end_title_buttons: false,
+                    #[wrap(Some)]
+                    set_title_widget = &adw::WindowTitle {
+                        set_title: "Console Python",
+                    },
                     pack_start = &gtk::Button {
                         set_label: "Redémarrer",
                         connect_clicked => WindowInput::Restart,
@@ -132,15 +136,33 @@ impl Component for Window {
                     set_hexpand: true,
                     set_vexpand: true,
 
-                    append = model.debug_view.widget(),
+                    gtk::Box {
+                        set_hexpand: true,
+                        set_vexpand: true,
+                        set_margin_top: 10,
+                        set_margin_bottom: 10,
+                        set_margin_start: 10,
+                        set_margin_end: 10,
+                        append = model.debug_view.widget(),
+                    },
+
+                    gtk::Separator {
+                        set_orientation: gtk::Orientation::Horizontal,
+                    },
 
                     gtk::Box {
                         set_orientation: gtk::Orientation::Horizontal,
-                        set_margin_all: 5,
-                        set_spacing: 5,
+                        set_margin_top: 8,
+                        set_margin_bottom: 10,
+                        set_margin_start: 10,
+                        set_margin_end: 10,
+                        set_spacing: 8,
 
                         gtk::Label {
                             add_css_class: "monospace",
+                            set_use_markup: false,
+                            #[watch]
+                            set_visible: model.pending_read.is_some(),
                             #[watch]
                             set_label: model.pending_read.as_deref().unwrap_or(""),
                         },

@@ -16,7 +16,7 @@ name = "collomatique-python"
 # both come from `collomatique_settings::current_version()`, which is the
 # workspace version, exact. The pre-commit hook derives this string from
 # Cargo.toml and refuses a commit where the two disagree.
-version = "0.1.0-alpha.4"
+version = "0.1.0-alpha.5"
 edition.workspace = true
 authors.workspace = true
 
@@ -46,6 +46,9 @@ collomatique-ilp = { path = "../../generic/ilp" }
 collomatique-mps = { path = "../../generic/mps" }
 collomatique-ops = { path = "../../colloscopes/ops" }
 collomatique-settings = { path = "../../colloscopes/settings" }
+# The generic tabular document reader `open_sheet` exposes — CSV and calc
+# workbooks read through one table model.
+collomatique-sheets = { path = "../../generic/sheets" }
 collomatique-state = { path = "../../generic/state" }
 collomatique-state-colloscopes = { path = "../../colloscopes/state-colloscopes" }
 collomatique-storage = { path = "../../colloscopes/storage" }
@@ -64,8 +67,11 @@ collomatique-ui-text = { path = "../../colloscopes/ui-text" }
 # same workbook.
 collomatique-xlsx = { path = "../../colloscopes/xlsx" }
 chrono.workspace = true
+encoding_rs.workspace = true
+# `encoding_rs`: maps the `encoding=` label `open_sheet` accepts to an encoding
+# for `collomatique-sheets`.
 # `chrono`: `datetime.date` <-> `chrono::NaiveDate`, for the first week of the
-# colles.
+# colles and sheet date/time cells.
 pyo3 = { workspace = true, features = [ "chrono" ] }
 rfd.workspace = true
 # `rfd`: the native file dialogs of the `dialogs` submodule.

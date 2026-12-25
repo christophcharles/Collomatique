@@ -149,7 +149,8 @@ pyo3 getters clone nested structs, which would reintroduce the temporary trap
 *inside* values (`teacher_value.person.email = ...` mutating a clone). As plain
 Python objects, values get real nested mutation, `==`, `repr`, defaults and type
 hints for free. The flat immutable leaf values (`Weekday`, `TimeSlot`, `Limit`,
-the periodicity family, the two group-list fillings) stay frozen Rust pyclasses —
+`TextOrientation`, the periodicity family) stay
+frozen Rust pyclasses —
 the clone trap only bites what nests — and a `*Data` field holds them, so the two
 kinds meet without defining anything twice. The Rust boundary extracts a
 dataclass by attribute access and validates on the way in — through a `Value`
@@ -251,7 +252,7 @@ The document exposes the data model's tables as named collections, mirroring
 | `doc.settings` | `params.settings` | global + per-student overrides |
 | `doc.balancing` | `params.balancing` | global + per-subject overrides |
 | `doc.colloscope` | `colloscope` | sparse cells, see below |
-| `doc.export_config` | `export_config` | config values |
+| `doc.export_config` | `export_config` + `params.export_orientations` | config values; `orientation_for(slot)` resolves a slot's text orientation |
 
 Conventions:
 
@@ -314,28 +315,70 @@ colloscope, export config).
 | Subjects (6) | `doc.subjects.add(SubjectData)`, `.update(s, SubjectData)`, `.remove(s)`, `.move_up(s)`, `.move_down(s)`, `.set_period_status(s, p, active)` |
 | Teachers (3) | `doc.teachers.add/update/remove` |
 | Students (3) | `doc.students.add/update/remove` |
-| Assignments (3) | `doc.assignments.set(p, subj, student, assigned)`, `.set_all(p, subj, assigned)`, `.duplicate_previous_period(p)` |
+| Assignments (5) | `doc.assignments.set(p, subj, student, assigned)`, `.set_all(p, subj, assigned)`, `.set_for_all_periods(subj, student, assigned)`, `.set_all_for_all_periods(subj, assigned)`, `.duplicate_previous_period(p)` |
 | WeekPatterns (3) | `doc.week_patterns.add/update/remove` |
 | Slots (5) | `doc.slots.add(SlotData)`, `.update(slot, SlotData)`, `.remove(slot)`, `.move_up/.move_down` — the value names its subject (§2), which is fixed at creation |
 | Incompatibilities (3) | `doc.incompats.add/update/remove` |
 | Pairings (3) | `doc.pairings.add/update/remove` |
 | SlotPairings (3) | `doc.slot_pairings.add/update/remove` |
-| GroupLists (5) | `doc.group_lists.add/update/remove`, `.set_association(p, subj, gl_or_None)`, `.duplicate_previous_period(p)` |
+| GroupLists (11) | `doc.group_lists.add/update/duplicate/remove/remove_all`, `.set_association(p, subj, gl_or_None)`, `.set_association_for_all_periods(subj, gl_or_None)`, `.set_subject_associations(subj, {p: gl_or_None})`, `.duplicate_previous_period(p)`, `.clear_associations(p)`, `.add_generated(entries)` |
 | Settings (3) | `doc.settings.set_global_limits(LimitsData)`, `.set_student_limits(student, LimitsData)`, `.remove_student_limits(student)` |
 | Balancing (3) | `doc.balancing.set_global(BalancingData)`, `.set_subject(subj, BalancingData)`, `.remove_subject(subj)` |
-| Colloscope (4 + 1 new) | `doc.colloscope.set_group_list(gl, {student: group})`, `.set_interrogation(slot, week, groups)`, `.erase()`, `.erase_group_lists()`, `.install(ColloscopeData)` (`InstallColloscope`, §11.1) |
-| ExportConfig (11) | `doc.export_config.set_global(...)`, `.set_colloscope_enabled(bool)` / `_config(...)`, `.set_all_groups_enabled/_config`, `.set_prefilled_groups_enabled/_config`, `.set_automatic_groups_enabled/_config`, `.set_per_group_list_enabled/_config` |
+| Colloscope (4 + 1 new) | `doc.colloscope.set_group_list(gl, {student: group})`, `.set_interrogation(slot, week, groups)`, `.erase()`, `.erase_group_list(gl)`, `.install(ColloscopeData)` (`InstallColloscope`, §11.1) |
+| ExportConfig (7) | `doc.export_config.set_global(...)`, `.set_colloscope_enabled(bool)` / `_config(...)`, `.set_all_groups_enabled/_config`, `.set_per_group_list_enabled/_config` |
 
 > **Added since**, on the `greedy_group_lists` branch (`e99f861b`, `42fd5a74`):
 > `group_lists.remove_all()` and `group_lists.clear_associations(period)`,
-> mirroring the two new ops `DeleteAllGroupLists` and `ClearPeriodAssociations`.
-> The GroupLists row counts neither, and neither does the total above it.
+> mirroring the two new ops `DeleteAllGroupLists` and `ClearPeriodAssociations`
+> (the historical total above does not count them).
 >
 > And `group_lists.add_generated(entries)`, mirroring
 > `AddGeneratedGroupLists` — the landing door of the generation §10 describes,
 > fed by `doc.generate_group_lists` and `doc.default_generation_request`. It
 > mints a list per entry and reports no id back, so it answers a plain
 > `OpResult` rather than the `AddResult` of `add`.
+>
+> **Added since**, on the `anonymity` branch: a sixteenth family, Anonymize (1),
+> with one door — `doc.anonymize_names(seed=None)`, mirroring `AnonymizeNames`.
+> It sits on `Document` rather than on a collection, since it renames the
+> students and the teachers at once. Left out, the seed comes from python's
+> `random`.
+>
+> **Added since**, on the `direct_colloscope` branch: `group_lists.duplicate(key, name=None)`,
+> mirroring `DuplicateGroupList`. Copies the list's parameters and colloscope
+> placements into a new list (without copying subject associations), returning
+> an `AddResult` with the new handle; when `name` is omitted, disambiguates the
+> source's name against existing lists.
+>
+> **Added since**, on the `direct_colloscope` branch: `group_lists.set_association_for_all_periods(subject, group_list)`,
+> mirroring `AssignGroupListToSubjectAllPeriods`. Sets (or clears, with `None`)
+> a subject's group list across every period the subject runs on in one undo
+> slot, skipping excluded periods and reporting any cascade repairs on the
+> `OpResult`.
+>
+> **Added since**, on the `direct_colloscope` branch: `group_lists.set_subject_associations(subject, associations)`,
+> mirroring `UpdateSubjectAssociations`. Updates (or clears, with `None`) a
+> subject's group list for a mapping of `{period: group_list_or_None}` in one
+> undo slot, leaving omitted periods untouched, validating atomically, and
+> reporting any cascade repairs on the `OpResult`.
+>
+> **Added since**, on the `direct_colloscope` branch: `assignments.set_for_all_periods(subject, student, assigned)`
+> and `assignments.set_all_for_all_periods(subject, assigned)`, mirroring
+> `AssignAllPeriods` and `AssignAllForAllPeriods`. Assign or unassign one
+> student (or every non-excluded student) for a subject across every active
+> period in one undo slot, skipping periods excluded by the subject or student.
+>
+> **Changed since**, with unified group lists: there is no longer any
+> distinction between automatic and prefilled group lists (`Filling`,
+> `AutomaticGroups`, `PrefilledGroups`, `is_prefilled`, `groups`,
+> `excluded_students`, and `group_lists.clear_groups` were removed). All
+> student placements live in `doc.colloscope`, `gl.concerned_students` derives
+> the students concerned by a list from its `(period, subject)` associations,
+> and `doc.colloscope.erase_group_list(gl)` clears the placements of any group
+> list while leaving other lists and interrogations untouched. Likewise,
+> `ExportConfig` exposes only the colloscope, all-groups, and per-group-list
+> sheets (the redundant `automatic_groups_*` and `prefilled_groups_*` switches
+> and configs were removed).
 
 No elementary `Op` is exposed. The cascade architecture makes raw elementary access
 unsafe to hand out (`force_apply` fixes nothing by design), and ops + the coarse
@@ -526,17 +569,23 @@ Three primitives, all usable in either context:
 
 - `clm.new_document()` — an empty document, no origin.
 - `clm.load(path)` — open a file. Surfaces the storage caveats (foreign version,
-  unknown entries) on the document.
+  unknown entries, or obsolete legacy-format data ignored/merged on migration)
+  on the document.
 - `clm.current_document()` — the hosted document, or `None` when standalone.
 
 The caveats land on `doc.caveats`, a `frozenset` of `Caveat` values — one class per
-kind (`CreatedWithNewerVersion`, `UnknownEntry`), all under a `Caveat` base so
-`isinstance` catches them without listing the kinds. They are values with `==`, a
+kind (`CreatedWithNewerVersion`, `UnknownEntry`, and the abstract
+`LegacyDataIgnored` subclass with `LegacyGroupListExcludedStudents(group_list_name)`
+and `LegacySplitGroupExportSheets()`), all under a `Caveat` base so
+`isinstance` catches them without listing the kinds (`isinstance(c, clm.LegacyDataIgnored)`
+likewise catches any legacy-migration caveat). They are values with `==`, a
 `repr` and a `str` — the `str` being the same French sentence the GUI's caveat
 dialog writes (§3) — so a script names the one it knows how to handle:
 
 ```python
 if clm.UnknownEntry("colloscope", 3) in doc.caveats:
+    ...
+if any(isinstance(c, clm.LegacyDataIgnored) for c in doc.caveats):
     ...
 ```
 
@@ -544,9 +593,9 @@ if clm.UnknownEntry("colloscope", 3) in doc.caveats:
 the origin: it is fixed at load and no save changes it. Loading prints nothing and
 raises no `warnings.warn` — the GUI shows a modal because a human is there, a script
 has nobody, and a library writing to stderr is a nuisance in a cron job. What was
-skipped is by construction something this build cannot use, so a read-only script
-loses nothing by the silence; the loss happens on rewrite, which is where §9.2 puts
-the guard.
+skipped or ignored on migration is either unknown to this build or deprecated, so a
+read-only script loses nothing by the silence; the loss on disk happens on rewrite,
+which is where §9.2 puts the guard.
 
 Most scripts want the same resolution chain, so it gets a name of its own:
 
@@ -630,8 +679,9 @@ The origin is immutable: `doc.save("other.collomatique")` does not re-target a l
 `doc.save()`. Silent re-targeting of the hosted document would be nasty.
 
 **A caveated file is not overwritten behind the script's back.** When `doc.caveats`
-(§9.1) is non-empty, the file held something this build could not read, and the format
-spec is explicit that rewriting drops it. So the no-argument form raises
+(§9.1) is non-empty, either the file held something this build could not read or
+obsolete data from an older format was ignored or merged during migration, and
+rewriting the file would permanently drop it. So the no-argument form raises
 `CaveatedOverwrite` — a `SaveError` — and the ways out are named in its message:
 
 ```python
@@ -710,6 +760,11 @@ The downsides, stated plainly:
 - `doc.export_xlsx(path, config=None)` — `None` uses the document's export config.
   The `ExportConfig → xlsx::Config` conversion lives in the `xlsx` crate (§11.2);
   no shared crate is needed, since `xlsx` already depends on `state-colloscopes`.
+  The forced text orientations of the colloscope sheet live in
+  `params.export_orientations`, but the values carry them beside the config:
+  `ExportColloscopeConfigData.slot_orientations`, a dict of slot →
+  `TextOrientation`, the payload of `set_colloscope_config` like the rest of the
+  section. A `config` given to `export_xlsx` uses its dict for that call only.
 - MPS — the GUI's advanced-tools export, written through the model object of §10:
   `model = doc.build_colloscope_model(config)`, then `model.export_mps(path)`.
   It writes the full problem, objective included; `checker=True` writes the
@@ -821,7 +876,8 @@ touched only by the last of them:
 
 - `doc.default_generation_request()` hands back a `GroupListsGenerationRequest`
   — `rebuild`, a set of `(period, subject)` pairs, and `kept_lists`, the
-  prefilled lists the generator must respect. It is the selection the
+  non-empty group lists (those with placements in the colloscope) the generator
+  must respect. It is the selection the
   application's own generate dialog opens with, built by the very function that
   dialog calls (`greedy_groups::default_generation_request`), so the two cannot
   drift. It says nothing about what will work: a pair whose students the group
@@ -831,9 +887,11 @@ touched only by the last of them:
   there is no run to wait on and nothing to stop — and `on_log` follows
   `build_colloscope_model`'s contract, one line at a time, the first raising
   callback winning with no result handed back. What comes back is a
-  `GroupListsGenerationResult`: `entries`, the lists paired with the
-  coordinates each must serve, and `skipped`, the requested pairs nobody is
-  registered for, which is a report and not a refusal.
+  `GroupListsGenerationResult`: `entries`, a list of
+  `(GroupListData, dict[StudentId, int], frozenset[tuple[PeriodId, SubjectId]])`
+  triples pairing each list with its student placements and the coordinates it
+  must serve, and `skipped`, the requested pairs nobody is registered for,
+  which is a report and not a refusal.
 - `doc.group_lists.add_generated(entries)` lands them, one op and one undo slot.
   It reads its argument structurally, so entries a script built by hand land
   through the same door.
@@ -848,7 +906,8 @@ editing `.name` on the returned values before landing them.
 
 `GroupListsGenerationError` is what a request the plan will not build raises,
 carrying the generator's own sentence: a subject that runs no interrogations, a
-kept list that is not prefilled, a class the group sizes cannot split. It is not
+kept list that has no placements in the colloscope, a class the group sizes
+cannot split. It is not
 under `UpdateError` — nothing was written and no op was refused, the request
 itself is what could not be made sense of. A reference the document does not
 hold is refused earlier still, by the argument convention of §2.3.
@@ -871,7 +930,7 @@ class PeriodSolveConfig:
 
 @dataclass
 class GroupListSolveConfig:
-    recompute: bool = True
+    recompute: bool = False
     previous_values_as_objective: bool = False   # stay close to the current list
 
 @dataclass
@@ -892,16 +951,13 @@ class ColloscopeSolveConfig:
   `recompute=False, previous_values_as_objective=True` — is refused at
   extraction, naming the list: nothing is recomputed, so there is nothing for
   the anchor to hold on to.
-- **A missing entry means the default.** A period or a group list absent from
-  the dicts is recomputed from scratch, so `ColloscopeSolveConfig()` is the
-  "recompute everything" config — what a script that does not care wants. The
+- **A missing entry means the default.** A period absent from `periods` is
+  recomputed from scratch (`recompute=True`), and a group list absent from
+  `group_lists` keeps its current placements pinned (`recompute=False`), so
+  `ColloscopeSolveConfig()` recomputes every period while preserving existing
+  groups. Every group list in the document is accepted in `group_lists`; the
   dict keys are handles or ids like every other mapping argument (§2), with the
   same refusal of dead, foreign and twice-named keys.
-- **A prefilled group list in `group_lists` is refused**, loudly, naming the
-  list: it has no solve to configure. Rust's `sanitize` drops such an entry
-  instead, but that runs before the GUI shows its dialog, to carry an earlier
-  choice forward sensibly. A Python config is written at the moment of the call,
-  so an entry like that is a mistake in the script and is said out loud.
 - **The weights are validated at the boundary**: non-finite or negative is
   refused, zero is allowed. `objectify_cross_fixed_period=None` means the cross
   constraints of a fixed period are dropped rather than paid for.
@@ -1126,7 +1182,7 @@ nothing here blocks the new crate any more.
    handler: the generic `UpdateOp` arm now does the dry-apply, the warning dialog and
    the error dialog. Two user-visible consequences — the undo entry reads « Mettre à
    jour le colloscope » rather than « Résolution du colloscope » (the op is not
-   solver-specific), and its category is `OpCategory::Colloscope`, so undoing a solve
+   solver-specific), and it is tagged with `PanelNumbers::Colloscope`, so undoing a solve
    result brings the colloscope panel forward.
 
 2. **`to_xlsx_config` in the `xlsx` crate** — done (273f3e28). It moved out of

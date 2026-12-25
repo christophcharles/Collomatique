@@ -2,31 +2,27 @@
 //!
 //! Reached as `doc.export_config`: the
 //! presentation preferences of the xlsx export, held the way the model holds
-//! them — one atom of value data: a global section, four per-sheet sections,
+//! them — one atom of value data: a global section, three per-sheet sections,
 //! and the enabled flag that gates each of them. The flags sit *beside* the
 //! sections they gate, not inside them: a flag is the interface's memory of
 //! what was chosen before a section was switched off.
 //!
-//! Everything reads as [Color] and [Orientation] values, and nothing
-//! here can go stale: the whole configuration is one atom, replaced wholesale
-//! — there is nothing to remove from under a view — so every view below is
-//! bound to the document alone and reads the current state on every access.
+//! Everything reads as plain values ([Orientation], [TeacherNameFormat],
+//! [StudentNameFormat]), and nothing here can go stale: the whole
+//! configuration is one atom, replaced wholesale — there is nothing to remove
+//! from under a view — so every view below is bound to the document alone and
+//! reads the current state on every access.
 //!
-//! Written through the eleven setters of [ExportConfig] — `set_global`, the
-//! five `set_*_enabled` toggles and the five `set_*_config` section writes.
+//! Written through the seven setters of [ExportConfig] — `set_global`, the
+//! three `set_*_enabled` toggles and the three `set_*_config` section writes.
 //! Each of them replaces one field of the configuration whole, since the
-//! sections themselves are wholes; none of them creates anything, and none of
-//! them can be refused by the document: the configuration is pure presentation
-//! data that names no entity, so there is nothing here for the cascade to
-//! repair and nothing for the model to object to. `ExportConfigUpdateError`
-//! has no variants at all, which is that same sentence written in rust — what
-//! a value carries is the value boundary's business, as ever, and that is the
-//! only refusal this family has.
-
-use std::collections::BTreeMap;
+//! sections themselves are wholes; none of them creates anything. The
+//! configuration is pure export data, so there is nothing here for the cascade
+//! to repair. Everything else a value carries is the value boundary's business,
+//! as ever.
 
 use pyo3::prelude::*;
-use pyo3::types::{PyAny, PyDict};
+use pyo3::types::PyAny;
 
 use collomatique_ops::{ExportConfigUpdateOp, UpdateOp};
 use collomatique_state_colloscopes::InnerData;
@@ -43,7 +39,7 @@ use crate::data::{
     ExportGroupListConfigData, ExportStudentGroupsConfigData,
 };
 use crate::results::OpResult;
-use crate::values::{Color, Orientation};
+use crate::values::{Orientation, StudentNameFormat, TeacherNameFormat};
 
 /// The export configuration of one document
 ///
@@ -84,18 +80,6 @@ impl ExportConfig {
         self.with_data(py, |data| data.export_config.all_groups_enabled)
     }
 
-    /// Whether the automatic-groups sheet is part of the export
-    #[getter]
-    fn automatic_groups_enabled(&self, py: Python<'_>) -> bool {
-        self.with_data(py, |data| data.export_config.automatic_groups_enabled)
-    }
-
-    /// Whether the prefilled-groups sheet is part of the export
-    #[getter]
-    fn prefilled_groups_enabled(&self, py: Python<'_>) -> bool {
-        self.with_data(py, |data| data.export_config.prefilled_groups_enabled)
-    }
-
     /// Whether the per-group-list sheets are part of the export
     #[getter]
     fn per_group_list_enabled(&self, py: Python<'_>) -> bool {
@@ -117,19 +101,7 @@ impl ExportConfig {
     /// The settings of the all-groups sheet
     #[getter]
     fn all_groups_config(&self, py: Python<'_>) -> ExportStudentGroupsConfig {
-        ExportStudentGroupsConfig::mint(self.doc.clone_ref(py), StudentGroupsKind::All)
-    }
-
-    /// The settings of the automatic-groups sheet
-    #[getter]
-    fn automatic_groups_config(&self, py: Python<'_>) -> ExportStudentGroupsConfig {
-        ExportStudentGroupsConfig::mint(self.doc.clone_ref(py), StudentGroupsKind::Automatic)
-    }
-
-    /// The settings of the prefilled-groups sheet
-    #[getter]
-    fn prefilled_groups_config(&self, py: Python<'_>) -> ExportStudentGroupsConfig {
-        ExportStudentGroupsConfig::mint(self.doc.clone_ref(py), StudentGroupsKind::Prefilled)
+        ExportStudentGroupsConfig::mint(self.doc.clone_ref(py))
     }
 
     /// The settings of the per-group-list sheets
@@ -142,8 +114,8 @@ impl ExportConfig {
     /// tree the views read
     ///
     /// A fresh object every call, the whole configuration as the document
-    /// holds it: the settings shared by every sheet, the five enabled flags
-    /// that sit beside the sections they gate, and the four per-sheet
+    /// holds it: the settings shared by every sheet, the three enabled flags
+    /// that sit beside the sections they gate, and the three per-sheet
     /// configs. Nothing here can go stale: the whole configuration is one
     /// atom, replaced wholesale, so this never raises `StaleHandleError`.
     fn to_data<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyAny>> {
@@ -164,7 +136,7 @@ impl ExportConfig {
     ///
     /// ```python
     /// doc.export_config.set_global(collomatique.ExportGlobalConfigData(
-    ///     stripes_color_enabled=False))
+    ///     teacher_name_format=collomatique.TeacherNameFormat.INITIAL_SURNAME))
     /// ```
     ///
     /// `doc.export_config.global_config.to_data()` is how a script gets the
@@ -207,30 +179,6 @@ impl ExportConfig {
         )
     }
 
-    /// Says whether the automatic-groups sheet is part of the export
-    ///
-    /// The flag sits beside the section it gates, like every other one here:
-    /// what `set_automatic_groups_config` wrote outlives the sheet being
-    /// switched off.
-    fn set_automatic_groups_enabled(&self, py: Python<'_>, enabled: bool) -> PyResult<OpResult> {
-        self.write(
-            py,
-            UpdateOp::ExportConfig(ExportConfigUpdateOp::UpdateAutomaticGroupsEnabled(enabled)),
-        )
-    }
-
-    /// Says whether the prefilled-groups sheet is part of the export
-    ///
-    /// The flag sits beside the section it gates, like every other one here:
-    /// what `set_prefilled_groups_config` wrote outlives the sheet being
-    /// switched off.
-    fn set_prefilled_groups_enabled(&self, py: Python<'_>, enabled: bool) -> PyResult<OpResult> {
-        self.write(
-            py,
-            UpdateOp::ExportConfig(ExportConfigUpdateOp::UpdatePrefilledGroupsEnabled(enabled)),
-        )
-    }
-
     /// Says whether the per-group-list sheets are part of the export
     ///
     /// The flag sits beside the section it gates, like every other one here:
@@ -245,14 +193,11 @@ impl ExportConfig {
 
     /// Rewrites the settings of the colloscope sheet
     ///
-    /// Takes an `ExportColloscopeConfigData` and installs it whole, the
-    /// `extra_colors` map included: what the value holds is the whole of the
-    /// section afterwards, so a value whose map is empty leaves the sheet with
-    /// no extra colors at all.
+    /// Takes an `ExportColloscopeConfigData` and installs it whole.
     ///
     /// ```python
     /// config = doc.export_config.colloscope_config.to_data()
-    /// config.extra_colors["Vacances"] = collomatique.Color(255, 240, 200)
+    /// config.display_periods = False
     /// doc.export_config.set_colloscope_config(config)
     /// ```
     ///
@@ -269,13 +214,7 @@ impl ExportConfig {
 
     /// Rewrites the settings of the all-groups sheet
     ///
-    /// Takes an `ExportStudentGroupsConfigData` and installs it whole. The
-    /// three sheets share one value class, and `sheet_name` is a field of it
-    /// like any other — what says *which* sheet is being written is the method
-    /// that is called, so handing
-    /// `ExportStudentGroupsConfigData.automatic_groups()` to this one is not
-    /// refused: it renames the all-groups sheet « Groupes automatiques », which
-    /// is what the value asked for.
+    /// Takes an `ExportStudentGroupsConfigData` and installs it whole.
     ///
     /// ```python
     /// doc.export_config.set_all_groups_config(
@@ -288,42 +227,6 @@ impl ExportConfig {
         self.write(
             py,
             UpdateOp::ExportConfig(ExportConfigUpdateOp::UpdateAllGroupsConfig(config)),
-        )
-    }
-
-    /// Rewrites the settings of the automatic-groups sheet
-    ///
-    /// The twin of `set_all_groups_config`, for the other sheet: the value is
-    /// installed whole, and `sheet_name` is a field it carries rather than the
-    /// address it is written to.
-    fn set_automatic_groups_config(
-        &self,
-        py: Python<'_>,
-        data: &Bound<'_, PyAny>,
-    ) -> PyResult<OpResult> {
-        let config = ExportStudentGroupsConfigData::from_py(&self.doc, data)?;
-
-        self.write(
-            py,
-            UpdateOp::ExportConfig(ExportConfigUpdateOp::UpdateAutomaticGroupsConfig(config)),
-        )
-    }
-
-    /// Rewrites the settings of the prefilled-groups sheet
-    ///
-    /// The twin of `set_all_groups_config`, for the other sheet: the value is
-    /// installed whole, and `sheet_name` is a field it carries rather than the
-    /// address it is written to.
-    fn set_prefilled_groups_config(
-        &self,
-        py: Python<'_>,
-        data: &Bound<'_, PyAny>,
-    ) -> PyResult<OpResult> {
-        let config = ExportStudentGroupsConfigData::from_py(&self.doc, data)?;
-
-        self.write(
-            py,
-            UpdateOp::ExportConfig(ExportConfigUpdateOp::UpdatePrefilledGroupsConfig(config)),
         )
     }
 
@@ -399,22 +302,20 @@ impl ExportGlobalConfig {
 
 #[pymethods]
 impl ExportGlobalConfig {
-    /// The background color of the sheets
+    /// How teacher names are formatted in exported sheets
     #[getter]
-    fn background_color(&self, py: Python<'_>) -> Color {
-        self.read(py, |config| Color::from_model(&config.background_color))
+    fn teacher_name_format(&self, py: Python<'_>) -> TeacherNameFormat {
+        self.read(py, |config| {
+            TeacherNameFormat::from_model(config.teacher_name_format)
+        })
     }
 
-    /// Whether the alternating stripes are drawn
+    /// How student names are laid out in exported sheets
     #[getter]
-    fn stripes_color_enabled(&self, py: Python<'_>) -> bool {
-        self.read(py, |config| config.stripes_color_enabled)
-    }
-
-    /// The color of the alternating stripes
-    #[getter]
-    fn stripes_color(&self, py: Python<'_>) -> Color {
-        self.read(py, |config| Color::from_model(&config.stripes_color))
+    fn student_name_format(&self, py: Python<'_>) -> StudentNameFormat {
+        self.read(py, |config| {
+            StudentNameFormat::from_model(config.student_name_format)
+        })
     }
 
     /// This section, detached — an `ExportGlobalConfigData` holding what the
@@ -530,6 +431,12 @@ impl ExportColloscopeConfig {
         self.read(py, |config| Orientation::from_model(&config.orientation))
     }
 
+    /// Whether the top period titles row is written
+    #[getter]
+    fn display_periods(&self, py: Python<'_>) -> bool {
+        self.read(py, |config| config.display_periods)
+    }
+
     /// Whether the week dates are written
     #[getter]
     fn display_week_dates(&self, py: Python<'_>) -> bool {
@@ -540,37 +447,6 @@ impl ExportColloscopeConfig {
     #[getter]
     fn display_annotations(&self, py: Python<'_>) -> bool {
         self.read(py, |config| config.display_annotations)
-    }
-
-    /// The color of a cell that holds no interrogation
-    #[getter]
-    fn no_interrogation_color(&self, py: Python<'_>) -> Color {
-        self.read(py, |config| {
-            Color::from_model(&config.no_interrogation_color)
-        })
-    }
-
-    /// Whether the annotation cells are tinted
-    #[getter]
-    fn annotation_color_enabled(&self, py: Python<'_>) -> bool {
-        self.read(py, |config| config.annotation_color_enabled)
-    }
-
-    /// The tint of the annotation cells
-    #[getter]
-    fn annotation_color(&self, py: Python<'_>) -> Color {
-        self.read(py, |config| Color::from_model(&config.annotation_color))
-    }
-
-    /// The extra cell colors, by the label that names them
-    ///
-    /// A read-only mapping — a `types.MappingProxyType` over a fresh dict,
-    /// like the colloscope placements: reading it is reading the document,
-    /// mutating it is `TypeError`.
-    #[getter]
-    fn extra_colors<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyAny>> {
-        let colors = self.read(py, |config| config.extra_colors.clone());
-        extra_colors_mapping(py, colors)
     }
 
     /// This section, detached — an `ExportColloscopeConfigData` holding what
@@ -609,81 +485,27 @@ impl ExportColloscopeConfig {
     }
 }
 
-/// The extra colors of a colloscope sheet, as a read-only mapping of [Color]
-/// values
+/// The settings of the all-groups sheet
 ///
-/// A fresh dict keyed by the labels the model stores, wrapped in
-/// `types.MappingProxyType` — a read-only mapping: the proxy cannot be written
-/// through, and the
-/// dict under it is unreachable, so there is nothing to mutate by accident.
-fn extra_colors_mapping<'py>(
-    py: Python<'py>,
-    colors: BTreeMap<String, collomatique_state_colloscopes::export_config::Color>,
-) -> PyResult<Bound<'py, PyAny>> {
-    let dict = PyDict::new(py);
-    for (name, color) in colors {
-        dict.set_item(name, Color::from_model(&color))?;
-    }
-    py.import("types")?
-        .getattr("MappingProxyType")?
-        .call1((dict,))
-}
-
-/// Which per-student-groups sheet a view reads
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
-pub(crate) enum StudentGroupsKind {
-    /// `doc.export_config.all_groups_config`
-    All,
-    /// `doc.export_config.automatic_groups_config`
-    Automatic,
-    /// `doc.export_config.prefilled_groups_config`
-    Prefilled,
-}
-
-impl StudentGroupsKind {
-    /// The word a repr shows, the config's own attribute name
-    fn word(self) -> &'static str {
-        match self {
-            StudentGroupsKind::All => "all_groups",
-            StudentGroupsKind::Automatic => "automatic_groups",
-            StudentGroupsKind::Prefilled => "prefilled_groups",
-        }
-    }
-}
-
-/// The settings of one per-student-groups sheet
-///
-/// A live sub-view bound to `(document, kind)`: one class serves the three
-/// sheets — all groups, automatic groups and prefilled groups — and the kind
-/// is part of the view's identity, as it is for the settings [Limits] view: a
-/// view of one sheet never compares equal to a view of another, and two views
-/// of the same sheet do. Nothing can go stale — the whole configuration is one
-/// atom of value data.
-///
-/// [Limits]: crate::collections::settings::Limits
+/// A live sub-view bound to `(document,)` alone, like [ExportGlobalConfig]:
+/// nothing can go stale, and two accesses of the same configuration compare
+/// equal.
 #[pyclass(module = "collomatique", frozen)]
 pub struct ExportStudentGroupsConfig {
     doc: Py<Document>,
-    kind: StudentGroupsKind,
 }
 
 impl ExportStudentGroupsConfig {
-    /// Builds the view — `doc.export_config`'s three members are the only ways
+    /// Builds the view — `doc.export_config.all_groups_config` is the only way
     /// to get one
-    pub(crate) fn mint(doc: Py<Document>, kind: StudentGroupsKind) -> ExportStudentGroupsConfig {
-        ExportStudentGroupsConfig { doc, kind }
+    pub(crate) fn mint(doc: Py<Document>) -> ExportStudentGroupsConfig {
+        ExportStudentGroupsConfig { doc }
     }
 
-    /// Reads the section of the document's configuration the view is bound to
+    /// Reads the document behind the view
     fn read<R>(&self, py: Python<'_>, f: impl FnOnce(&RawPerStudentGroupsConfig) -> R) -> R {
         let doc = self.doc.borrow(py);
-        let config = &doc.data().get_inner_data().export_config;
-        let section = match self.kind {
-            StudentGroupsKind::All => &config.all_groups_config,
-            StudentGroupsKind::Automatic => &config.automatic_groups_config,
-            StudentGroupsKind::Prefilled => &config.prefilled_groups_config,
-        };
-        f(section)
+        f(&doc.data().get_inner_data().export_config.all_groups_config)
     }
 }
 
@@ -719,14 +541,12 @@ impl ExportStudentGroupsConfig {
         self.read(py, |config| config.show_tel)
     }
 
-    /// This sheet's settings, detached — an `ExportStudentGroupsConfigData`
-    /// holding what the view shows
+    /// This section, detached — an `ExportStudentGroupsConfigData` holding what
+    /// the view shows
     ///
-    /// A fresh object every call, the section the view is bound to: the
-    /// all-groups view hands back a value whose `sheet_name` is « Tous les
-    /// groupes », and the two siblings hand back their own. Nothing here can
-    /// go stale: the whole configuration is one atom, replaced wholesale, so
-    /// this never raises `StaleHandleError`.
+    /// A fresh object every call. Nothing here can go stale: the whole
+    /// configuration is one atom, replaced wholesale, so this never raises
+    /// `StaleHandleError`.
     fn to_data<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyAny>> {
         // Copied out of the borrow before anything python-facing happens:
         // building the value calls into python, and doing that under the
@@ -736,17 +556,10 @@ impl ExportStudentGroupsConfig {
         ExportStudentGroupsConfigData::to_py(py, &config)
     }
 
-    /// Whether two views are bound to the same sheet of the same document
-    ///
-    /// The kind is part of the identity: a view of the all-groups sheet never
-    /// compares equal to a view of the automatic-groups one. Never reads the
-    /// state, so it keeps working however the configuration changes.
+    /// Whether two views read the same document
     fn __eq__(&self, other: &Bound<'_, PyAny>) -> bool {
         match other.cast::<ExportStudentGroupsConfig>() {
-            Ok(other) => {
-                let other = other.get();
-                std::ptr::eq(self.doc.as_ptr(), other.doc.as_ptr()) && self.kind == other.kind
-            }
+            Ok(other) => std::ptr::eq(self.doc.as_ptr(), other.get().doc.as_ptr()),
             Err(_) => false,
         }
     }
@@ -756,17 +569,11 @@ impl ExportStudentGroupsConfig {
 
         let mut hasher = std::collections::hash_map::DefaultHasher::new();
         (self.doc.as_ptr() as usize).hash(&mut hasher);
-        self.kind.hash(&mut hasher);
         hasher.finish()
     }
 
-    /// `<collomatique.ExportStudentGroupsConfig all_groups>` — the kind names
-    /// which of the three sheets the view reads.
     fn __repr__(&self) -> String {
-        format!(
-            "<collomatique.ExportStudentGroupsConfig {}>",
-            self.kind.word()
-        )
+        "<collomatique.ExportStudentGroupsConfig>".to_owned()
     }
 }
 

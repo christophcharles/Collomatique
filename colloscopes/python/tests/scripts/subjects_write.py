@@ -122,6 +122,30 @@ subjects.update(created, collomatique.SubjectData("Sortilèges"))
 assert created.interrogation is not None
 assert created.interrogation.duration == 60
 
+# The pattern the subject's colles pause on rides in the same value, and the op
+# carries it: `update` writes what the value names. The exclusions, which no op
+# carries, it refuses to move instead. A new subject is born without a pattern.
+pattern = list(doc.week_patterns)[0]
+assert created.week_pattern is None
+
+with_pattern = created.to_data()
+with_pattern.week_pattern = pattern
+subjects.update(created, with_pattern)
+assert created.week_pattern == pattern
+assert created.to_data().week_pattern == pattern.id
+
+# A value naming no pattern is a subject left with none: this field is written,
+# not preserved behind the value's back.
+subjects.update(created, collomatique.SubjectData("Sortilèges"))
+assert created.week_pattern is None
+
+# And the id spelling names the same pattern the handle does. This is the state
+# the save below writes out.
+subjects.update(
+    created, collomatique.SubjectData("Sortilèges", week_pattern=pattern.id)
+)
+assert created.week_pattern == pattern
+
 # The family's own pair, and the only way a subject moves: the list order is the
 # one `doc.subjects` walks in, so `move_up` swaps the subject with the one before
 # it. Nothing else moves — a position is display order, and nothing reads one.
@@ -132,6 +156,16 @@ assert created.index == before - 1
 assert list(subjects) == order[:-1] + [created, order[-1], practice]
 
 subjects.move_down(created.id)
+assert created.index == before
+assert list(subjects) == order + [created, practice]
+
+moved_to = subjects.move_to(created, 0)
+assert isinstance(moved_to, collomatique.OpResult)
+assert moved_to.warnings == []
+assert created.index == 0
+assert list(subjects) == [created] + order + [practice]
+
+subjects.move_to(created.id, before)
 assert created.index == before
 assert list(subjects) == order + [created, practice]
 
@@ -155,6 +189,12 @@ doc.save(target)
 for call, op, case, details in (
     (lambda: subjects.move_up(order[0]), "MoveSubjectUp", "NoUpperPosition", ()),
     (lambda: subjects.move_down(practice), "MoveSubjectDown", "NoLowerPosition", ()),
+    (
+        lambda: subjects.move_to(created, len(subjects)),
+        "ChangeSubjectPosition",
+        "PositionOutOfBounds",
+        (len(subjects), len(subjects)),
+    ),
 ):
     try:
         call()
@@ -240,6 +280,7 @@ for call in (
     lambda: subjects.update(practice.id, bare),
     lambda: subjects.move_up(practice),
     lambda: subjects.move_down(practice.id),
+    lambda: subjects.move_to(practice, 0),
     lambda: subjects.set_period_status(practice, first_period, False),
 ):
     try:
@@ -547,6 +588,14 @@ assert doc.undo_name == exclude_label
 doc.undo()
 assert created.excluded_periods == frozenset()
 
+assert doc.undo_name == move_to_label
+doc.undo()
+assert created.index == 0
+
+assert doc.undo_name == move_to_label
+doc.undo()
+assert created.index == before
+
 assert doc.undo_name == move_down_label
 doc.undo()
 assert created.index == before - 1
@@ -554,6 +603,17 @@ assert created.index == before - 1
 assert doc.undo_name == move_up_label
 doc.undo()
 assert created.index == before
+
+# The three week-pattern writes go the way they came, and each is its own undo
+# slot: the op that carries the pattern is the ordinary update, so its label is
+# the ordinary one too.
+assert doc.undo_name == update_label
+doc.undo()
+assert created.week_pattern is None
+doc.undo()
+assert created.week_pattern == pattern
+doc.undo()
+assert created.week_pattern is None
 
 assert doc.undo_name == update_label
 doc.undo()

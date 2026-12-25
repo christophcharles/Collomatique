@@ -46,6 +46,8 @@ pub enum Op {
     Balancing(BalancingOp),
     /// Operation on colloscopes
     Colloscope(ColloscopeOp),
+    /// Operation on display configuration
+    DisplayConfig(DisplayConfigOp),
     /// Operation on export configuration
     ExportConfig(ExportConfigOp),
     /// Global update of all data at once
@@ -211,6 +213,14 @@ pub enum IncompatOp {
     Remove(IncompatId),
     /// Update an incompatibility
     Update(IncompatId, incompats::Incompatibility),
+    /// Set or clear a per-student override for an incompatibility on a period.
+    /// `None` removes the override entry.
+    SetOverride(
+        PeriodId,
+        StudentId,
+        IncompatId,
+        Option<incompats::IncompatLevel>,
+    ),
 }
 
 /// Group list operation enumeration
@@ -291,6 +301,24 @@ pub enum ColloscopeOp {
     SetGroupList(GroupListId, std::collections::BTreeMap<StudentId, u32>),
     /// Set the assigned groups on `(slot, week)` (empty set clears the row)
     SetInterrogation(SlotId, WeekId, std::collections::BTreeSet<u32>),
+    /// Replace the whole colloscope (both tables) with the payload
+    SetAll(colloscopes::Colloscope),
+}
+
+/// Display configuration operation enumeration
+///
+/// This is the list of all possible operations related to the
+/// display configuration we can do on a [Data]
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum DisplayConfigOp {
+    /// Replace the whole color palette at once
+    UpdatePalette(display_config::DisplayPalette),
+    /// Force the background color of a week, or clear it (`None`) so the week
+    /// follows the default rules
+    SetWeekColor(WeekId, Option<display_config::Color>),
+    /// Force the text orientation of a slot's cells, or clear it (`None`) so
+    /// the slot follows its subject's default
+    SetSlotOrientation(SlotId, Option<display_config::TextOrientation>),
 }
 
 /// Export configuration operation enumeration
@@ -342,6 +370,8 @@ pub enum AnnotatedOp {
     Balancing(AnnotatedBalancingOp),
     /// Operation on colloscopes
     Colloscope(AnnotatedColloscopeOp),
+    /// Operation on display configuration
+    DisplayConfig(AnnotatedDisplayConfigOp),
     /// Operation on export configuration
     ExportConfig(AnnotatedExportConfigOp),
     /// Global update of all data at once
@@ -435,6 +465,12 @@ impl From<AnnotatedBalancingOp> for AnnotatedOp {
 impl From<AnnotatedColloscopeOp> for AnnotatedOp {
     fn from(value: AnnotatedColloscopeOp) -> Self {
         AnnotatedOp::Colloscope(value)
+    }
+}
+
+impl From<AnnotatedDisplayConfigOp> for AnnotatedOp {
+    fn from(value: AnnotatedDisplayConfigOp) -> Self {
+        AnnotatedOp::DisplayConfig(value)
     }
 }
 
@@ -623,6 +659,14 @@ pub enum AnnotatedIncompatOp {
     Remove(IncompatId),
     /// Update an existing incompat
     Update(IncompatId, incompats::Incompatibility),
+    /// Set or clear a per-student override for an incompatibility on a period.
+    /// `None` removes the override entry.
+    SetOverride(
+        PeriodId,
+        StudentId,
+        IncompatId,
+        Option<incompats::IncompatLevel>,
+    ),
 }
 
 /// Group list operation enumeration
@@ -728,6 +772,25 @@ pub enum AnnotatedColloscopeOp {
     SetGroupList(GroupListId, std::collections::BTreeMap<StudentId, u32>),
     /// Set the assigned groups on `(slot, week)` (empty set clears the row)
     SetInterrogation(SlotId, WeekId, std::collections::BTreeSet<u32>),
+    /// Replace the whole colloscope (both tables) with the payload
+    SetAll(colloscopes::Colloscope),
+}
+
+/// Display configuration annotated operation enumeration
+///
+/// Compared to [DisplayConfigOp], this is a annotated operation,
+/// meaning the operation has been annotated to contain
+/// all the necessary data to make it *reproducible*.
+///
+/// See [collomatique_state::history] for a complete discussion of the problem.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum AnnotatedDisplayConfigOp {
+    /// Replace the whole color palette at once
+    UpdatePalette(display_config::DisplayPalette),
+    /// Force or clear the background color of a week
+    SetWeekColor(WeekId, Option<display_config::Color>),
+    /// Force or clear the text orientation of a slot
+    SetSlotOrientation(SlotId, Option<display_config::TextOrientation>),
 }
 
 /// Export configuration annotated operation enumeration
@@ -815,6 +878,10 @@ impl AnnotatedOp {
             }
             Op::Colloscope(colloscope_op) => {
                 let op = AnnotatedColloscopeOp::annotate(colloscope_op);
+                (op.into(), None)
+            }
+            Op::DisplayConfig(display_config_op) => {
+                let op = AnnotatedDisplayConfigOp::annotate(display_config_op);
                 (op.into(), None)
             }
             Op::ExportConfig(export_config_op) => {
@@ -1040,6 +1107,10 @@ impl AnnotatedIncompatOp {
             IncompatOp::Update(incompat_id, incompat) => {
                 (AnnotatedIncompatOp::Update(incompat_id, incompat), None)
             }
+            IncompatOp::SetOverride(period_id, student_id, incompat_id, level) => (
+                AnnotatedIncompatOp::SetOverride(period_id, student_id, incompat_id, level),
+                None,
+            ),
         }
     }
 }
@@ -1149,6 +1220,26 @@ impl AnnotatedColloscopeOp {
             }
             ColloscopeOp::SetInterrogation(slot_id, week_id, assigned_groups) => {
                 AnnotatedColloscopeOp::SetInterrogation(slot_id, week_id, assigned_groups)
+            }
+            ColloscopeOp::SetAll(colloscope) => AnnotatedColloscopeOp::SetAll(colloscope),
+        }
+    }
+}
+
+impl AnnotatedDisplayConfigOp {
+    /// Used internally
+    ///
+    /// Annotates the subcategory of operations [DisplayConfigOp].
+    fn annotate(display_config_op: DisplayConfigOp) -> AnnotatedDisplayConfigOp {
+        match display_config_op {
+            DisplayConfigOp::UpdatePalette(palette) => {
+                AnnotatedDisplayConfigOp::UpdatePalette(palette)
+            }
+            DisplayConfigOp::SetWeekColor(week_id, color) => {
+                AnnotatedDisplayConfigOp::SetWeekColor(week_id, color)
+            }
+            DisplayConfigOp::SetSlotOrientation(slot_id, orientation) => {
+                AnnotatedDisplayConfigOp::SetSlotOrientation(slot_id, orientation)
             }
         }
     }

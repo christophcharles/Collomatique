@@ -40,6 +40,23 @@ impl InfeasibleConstraint {
                     week_range_text(*first_week, *last_week),
                 )
             }
+            InfeasibleConstraint::NoSlotsForWeekSpan {
+                student,
+                subject,
+                first_week,
+                last_week,
+                required_count,
+            } => {
+                let s_name = student_name(env, *student);
+                let subj_name = subject_name(env, *subject);
+                format!(
+                    "Aucun créneau disponible en {} pour {} alors qu'il faut au moins {} interrogation(s) ({})",
+                    subj_name,
+                    s_name,
+                    required_count,
+                    week_range_text(*first_week, *last_week),
+                )
+            }
             InfeasibleConstraint::BalancingAvoidTwiceUnsupported { subject } => {
                 let subj_name = subject_name(env, *subject);
                 format!(
@@ -387,6 +404,17 @@ impl PreferenceConstraint {
                 format!(
                     "Le groupe {} de la liste {} doit être rempli avant le groupe {}",
                     g_name, gl_name, next_g_name,
+                )
+            }
+            PreferenceConstraint::StudentNotConcernedByGroupList {
+                student,
+                group_list,
+            } => {
+                let s_name = student_name(env, *student);
+                let gl_name = group_list_name(env, *group_list);
+                format!(
+                    "L'élève {} est placé(e) dans la liste {} mais n'est inscrit(e) dans aucune matière associée",
+                    s_name, gl_name,
                 )
             }
             PreferenceConstraint::PairingHavingImpliesHaving {

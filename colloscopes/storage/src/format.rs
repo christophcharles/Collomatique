@@ -1,7 +1,7 @@
-//! Spec-2 format structs
+//! Format structs
 //!
-//! This module mirrors, field for field, the JSON shapes specified in
-//! `docs/file_format/file_format.md` (spec version 2). It is layer 1 of the decoding
+//! This module mirrors, field for field, the JSON shapes of the spec. It
+//! is layer 1 of the decoding
 //! pipeline: serde derives (plus a few custom scalar parsers) enforce the
 //! purely *local* validity rules — shapes, scalar encodings, key uniqueness
 //! within a collection. Referential rules (dangling ids, derived key sets,
@@ -22,18 +22,24 @@ pub mod scalars;
 pub mod assignments;
 pub mod balancing;
 pub mod colloscope;
+pub mod display_config;
 pub mod export_config;
+pub mod export_settings;
 pub mod general_planning;
 pub mod group_list_associations;
 pub mod group_lists;
+pub mod incompat_levels;
+pub mod incompat_overrides;
 pub mod incompatibilities;
 pub mod pairings;
 pub mod settings;
 pub mod slot_pairings;
 pub mod slots;
 pub mod students;
+pub mod subject_week_patterns;
 pub mod subjects;
 pub mod teachers;
+pub mod unified_group_lists;
 pub mod week_patterns;
 
 use serde::{Deserialize, Serialize};
@@ -64,6 +70,12 @@ pub enum Block {
     Balancing(balancing::Balancing),
     Colloscope(colloscope::Colloscope),
     ExportConfig(export_config::ExportConfig),
+    SubjectWeekPatterns(subject_week_patterns::SubjectWeekPatterns),
+    DisplayConfig(display_config::DisplayConfig),
+    IncompatLevels(incompat_levels::IncompatLevels),
+    IncompatOverrides(incompat_overrides::IncompatOverrides),
+    ExportSettings(export_settings::ExportSettings),
+    UnifiedGroupLists(unified_group_lists::UnifiedGroupLists),
 }
 
 /// The name of a spec-2 block, without its payload
@@ -88,11 +100,17 @@ pub enum BlockName {
     Balancing,
     Colloscope,
     ExportConfig,
+    SubjectWeekPatterns,
+    DisplayConfig,
+    IncompatLevels,
+    IncompatOverrides,
+    ExportSettings,
+    UnifiedGroupLists,
 }
 
 impl BlockName {
     /// All block names in canonical order
-    pub const ALL: [BlockName; 16] = [
+    pub const ALL: [BlockName; 22] = [
         BlockName::GeneralPlanning,
         BlockName::Subjects,
         BlockName::Teachers,
@@ -109,7 +127,43 @@ impl BlockName {
         BlockName::Balancing,
         BlockName::Colloscope,
         BlockName::ExportConfig,
+        BlockName::SubjectWeekPatterns,
+        BlockName::DisplayConfig,
+        BlockName::IncompatLevels,
+        BlockName::IncompatOverrides,
+        BlockName::ExportSettings,
+        BlockName::UnifiedGroupLists,
     ];
+
+    /// The spec level at which this block was introduced — the canonical
+    /// `minimum_spec_version` of its entries (spec §2)
+    ///
+    /// Frozen with the block name itself: the reader rejects an entry
+    /// declaring anything else, and the writer stamps exactly this.
+    pub(crate) fn canonical_spec_version(self) -> u32 {
+        match self {
+            BlockName::SubjectWeekPatterns
+            | BlockName::DisplayConfig
+            | BlockName::IncompatLevels
+            | BlockName::IncompatOverrides
+            | BlockName::ExportSettings
+            | BlockName::UnifiedGroupLists => 3,
+            _ => 2,
+        }
+    }
+
+    /// Whether a reader that does not know this block must refuse the file
+    /// — the canonical `needed_entry` of its entries (spec §2)
+    ///
+    /// Frozen with the block name itself, like the spec level. `false` only
+    /// for pure presentation data an older reader can drop without misreading
+    /// the document.
+    pub(crate) fn canonical_needed_entry(self) -> bool {
+        match self {
+            BlockName::DisplayConfig | BlockName::ExportSettings => false,
+            _ => true,
+        }
+    }
 
     /// The block name as it appears in the file
     pub fn as_str(self) -> &'static str {
@@ -130,6 +184,12 @@ impl BlockName {
             BlockName::Balancing => "Balancing",
             BlockName::Colloscope => "Colloscope",
             BlockName::ExportConfig => "ExportConfig",
+            BlockName::SubjectWeekPatterns => "SubjectWeekPatterns",
+            BlockName::DisplayConfig => "DisplayConfig",
+            BlockName::IncompatLevels => "IncompatLevels",
+            BlockName::IncompatOverrides => "IncompatOverrides",
+            BlockName::ExportSettings => "ExportSettings",
+            BlockName::UnifiedGroupLists => "UnifiedGroupLists",
         }
     }
 
@@ -162,6 +222,12 @@ impl Block {
             Block::Balancing(_) => BlockName::Balancing,
             Block::Colloscope(_) => BlockName::Colloscope,
             Block::ExportConfig(_) => BlockName::ExportConfig,
+            Block::SubjectWeekPatterns(_) => BlockName::SubjectWeekPatterns,
+            Block::DisplayConfig(_) => BlockName::DisplayConfig,
+            Block::IncompatLevels(_) => BlockName::IncompatLevels,
+            Block::IncompatOverrides(_) => BlockName::IncompatOverrides,
+            Block::ExportSettings(_) => BlockName::ExportSettings,
+            Block::UnifiedGroupLists(_) => BlockName::UnifiedGroupLists,
         }
     }
 }
@@ -193,6 +259,12 @@ pub struct Blocks {
     pub balancing: Option<balancing::Balancing>,
     pub colloscope: Option<colloscope::Colloscope>,
     pub export_config: Option<export_config::ExportConfig>,
+    pub subject_week_patterns: Option<subject_week_patterns::SubjectWeekPatterns>,
+    pub display_config: Option<display_config::DisplayConfig>,
+    pub incompat_levels: Option<incompat_levels::IncompatLevels>,
+    pub incompat_overrides: Option<incompat_overrides::IncompatOverrides>,
+    pub export_settings: Option<export_settings::ExportSettings>,
+    pub unified_group_lists: Option<unified_group_lists::UnifiedGroupLists>,
 }
 
 #[cfg(test)]

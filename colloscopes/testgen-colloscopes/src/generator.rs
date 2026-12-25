@@ -12,10 +12,10 @@ use rand_chacha::ChaCha8Rng;
 use std::collections::{BTreeMap, BTreeSet};
 
 use collomatique_state_colloscopes::{
-    AssignmentOp, BalancingOp, ColloscopeOp, ExportConfigOp, GroupListOp, IncompatOp, InnerData,
-    Op, PairingOp, PeriodOp, SettingsOp, SlotOp, SlotPairingOp, StudentOp, SubjectOp, TeacherOp,
-    WeekOp, WeekPatternOp,
-    group_lists::{GroupList, GroupListFilling, PrefilledGroup},
+    AssignmentOp, BalancingOp, ColloscopeOp, DisplayConfigOp, ExportConfigOp, GroupListOp,
+    IncompatOp, InnerData, Op, PairingOp, PeriodOp, SettingsOp, SlotOp, SlotPairingOp, StudentOp,
+    SubjectOp, TeacherOp, WeekOp, WeekPatternOp,
+    group_lists::GroupList,
     ids::{
         GroupListId, Id, IncompatId, PairingRuleId, PeriodId, SlotId, SlotPairingRuleId, StudentId,
         SubjectId, TeacherId, WeekId, WeekPatternId,
@@ -28,7 +28,7 @@ use crate::synth;
 use crate::synth::pick;
 
 /// All op categories, used for coverage tracking
-pub const CATEGORIES: [&str; 17] = [
+pub const CATEGORIES: [&str; 18] = [
     "student",
     "period",
     "week",
@@ -44,6 +44,7 @@ pub const CATEGORIES: [&str; 17] = [
     "slot_pairing",
     "balancing",
     "colloscope",
+    "display_config",
     "export_config",
     "global_update",
 ];
@@ -186,13 +187,7 @@ impl Pools {
             group_list_ids: params.group_lists.group_list_map.keys().collect(),
             pairing_rule_ids: params.pairings.pairing_rule_map.keys().collect(),
             slot_pairing_rule_ids: params.slot_pairings.slot_pairing_rule_map.keys().collect(),
-            colloscope_group_list_ids: params
-                .group_lists
-                .group_list_map
-                .iter()
-                .filter(|(_id, group_list)| !group_list.is_prefilled())
-                .map(|(id, _)| id)
-                .collect(),
+            colloscope_group_list_ids: params.group_lists.group_list_map.keys().collect(),
             colloscope_targets,
         }
     }
@@ -222,7 +217,8 @@ fn addable_slot_subjects(inner: &InnerData, pools: &Pools) -> Vec<SubjectId> {
 /// Generates the next operation from the current state
 ///
 /// `snapshots` are earlier valid [InnerData] states of this same run,
-/// used as replay material for GlobalUpdate ops.
+/// used as replay material for GlobalUpdate ops and for the wholesale
+/// colloscope replacement.
 pub fn gen_op(
     rng: &mut ChaCha8Rng,
     inner: &InnerData,
@@ -252,6 +248,7 @@ pub fn gen_op(
         ("slot_pairing", 3),
         ("balancing", 3),
         ("colloscope", 6),
+        ("display_config", 3),
         ("export_config", 3),
         ("global_update", 2),
     ]
@@ -293,13 +290,14 @@ pub fn gen_op(
         "assignment" => gen_assignment(rng, inner, &pools, invalid),
         "week_pattern" => gen_week_pattern(rng, &pools, invalid),
         "slot" => gen_slot(rng, inner, &pools, invalid),
-        "incompat" => gen_incompat(rng, &pools, invalid),
+        "incompat" => gen_incompat(rng, inner, &pools, invalid),
         "group_list" => gen_group_list(rng, inner, &pools, invalid),
         "settings" => gen_settings(rng, &pools, invalid),
         "pairing" => gen_pairing(rng, &pools, invalid),
         "slot_pairing" => gen_slot_pairing(rng, &pools, invalid),
         "balancing" => gen_balancing(rng, &pools, invalid),
-        "colloscope" => gen_colloscope(rng, inner, &pools, invalid),
+        "colloscope" => gen_colloscope(rng, inner, &pools, snapshots, invalid),
+        "display_config" => gen_display_config(rng, &pools, invalid),
         "export_config" => gen_export_config(rng),
         "global_update" => gen_global_update(rng, inner, &pools, snapshots, invalid),
         _ => unreachable!(),
@@ -434,7 +432,12 @@ fn gen_subject(rng: &mut ChaCha8Rng, inner: &InnerData, pools: &Pools, invalid: 
             let with_interrogation = rng.random_bool(0.75);
             SubjectOp::AddAfter(
                 anchor,
-                synth::subject(rng, &pools.period_ids, with_interrogation),
+                synth::subject(
+                    rng,
+                    &pools.period_ids,
+                    &pools.week_pattern_ids,
+                    with_interrogation,
+                ),
             )
         }
         1 => {
@@ -450,7 +453,12 @@ fn gen_subject(rng: &mut ChaCha8Rng, inner: &InnerData, pools: &Pools, invalid: 
                 .is_some();
             SubjectOp::Update(
                 subject_id,
-                synth::subject(rng, &pools.period_ids, with_interrogation),
+                synth::subject(
+                    rng,
+                    &pools.period_ids,
+                    &pools.week_pattern_ids,
+                    with_interrogation,
+                ),
             )
         }
         2 => SubjectOp::ChangePosition(
@@ -668,17 +676,88 @@ fn gen_slot(rng: &mut ChaCha8Rng, inner: &InnerData, pools: &Pools, invalid: boo
     Op::Slot(op)
 }
 
-fn gen_incompat(rng: &mut ChaCha8Rng, pools: &Pools, invalid: bool) -> Op {
+fn valid_incompat_override_triples(inner: &InnerData) -> Vec<(PeriodId, StudentId, IncompatId)> {
+    let mut triples = Vec::new();
+    for (incompat_id, incompat) in inner.params.incompats.incompat_map.iter() {
+        for (period_id, subject_id, students) in inner.params.assignments.iter() {
+            if subject_id == incompat.subject_id {
+                for &student_id in students {
+                    triples.push((period_id, student_id, incompat_id));
+                }
+            }
+        }
+    }
+    triples
+}
+
+fn gen_incompat(rng: &mut ChaCha8Rng, inner: &InnerData, pools: &Pools, invalid: bool) -> Op {
     if invalid {
-        let subject_id = unsafe { SubjectId::new(dangling(rng)) };
-        let op = IncompatOp::Add(synth::incompatibility(
-            rng,
-            subject_id,
-            &pools.week_pattern_ids,
-        ));
+        let op = match rng.random_range(0..3) {
+            0 => {
+                let subject_id = unsafe { SubjectId::new(dangling(rng)) };
+                IncompatOp::Add(synth::incompatibility(
+                    rng,
+                    subject_id,
+                    &pools.week_pattern_ids,
+                ))
+            }
+            1 => {
+                // Dangling key component in SetOverride
+                let period_id = if pools.period_ids.is_empty() || rng.random_bool(0.4) {
+                    unsafe { PeriodId::new(dangling(rng)) }
+                } else {
+                    pick(rng, &pools.period_ids)
+                };
+                let student_id = if pools.student_ids.is_empty() || rng.random_bool(0.4) {
+                    unsafe { StudentId::new(dangling(rng)) }
+                } else {
+                    pick(rng, &pools.student_ids)
+                };
+                let incompat_id = unsafe { IncompatId::new(dangling(rng)) };
+                IncompatOp::SetOverride(
+                    period_id,
+                    student_id,
+                    incompat_id,
+                    Some(synth::incompat_level(rng)),
+                )
+            }
+            _ => {
+                // Live triple where student is not assigned (if one exists), else dangling remove
+                let unassigned = pools.period_ids.iter().find_map(|&p| {
+                    pools.incompat_ids.iter().find_map(|&inc| {
+                        let subj = inner
+                            .params
+                            .incompats
+                            .incompat_map
+                            .get(&inc)
+                            .expect("live incompat")
+                            .subject_id;
+                        pools.student_ids.iter().find_map(|&st| {
+                            let assigned = inner
+                                .params
+                                .assignments
+                                .students(p, subj)
+                                .is_some_and(|s| s.contains(&st));
+                            (!assigned).then_some((p, st, inc))
+                        })
+                    })
+                });
+                if let Some((period_id, student_id, incompat_id)) = unassigned {
+                    IncompatOp::SetOverride(
+                        period_id,
+                        student_id,
+                        incompat_id,
+                        Some(synth::incompat_level(rng)),
+                    )
+                } else {
+                    IncompatOp::Remove(unsafe { IncompatId::new(dangling(rng)) })
+                }
+            }
+        };
         return Op::Incompat(op);
     }
     let n = pools.incompat_ids.len();
+    let valid_triples = valid_incompat_override_triples(inner);
     let add_w = if pools.subject_ids.is_empty() {
         0
     } else if n < 3 {
@@ -692,7 +771,8 @@ fn gen_incompat(rng: &mut ChaCha8Rng, pools: &Pools, invalid: bool) -> Op {
         0
     };
     let remove_w = if n > 0 { 2 } else { 0 };
-    let op = match weighted(rng, &[add_w, update_w, remove_w]) {
+    let override_w = if !valid_triples.is_empty() { 4 } else { 0 };
+    let op = match weighted(rng, &[add_w, update_w, remove_w, override_w]) {
         0 => {
             let subject_id = pick(rng, &pools.subject_ids);
             IncompatOp::Add(synth::incompatibility(
@@ -709,7 +789,16 @@ fn gen_incompat(rng: &mut ChaCha8Rng, pools: &Pools, invalid: bool) -> Op {
                 synth::incompatibility(rng, subject_id, &pools.week_pattern_ids),
             )
         }
-        _ => IncompatOp::Remove(pick(rng, &pools.incompat_ids)),
+        2 => IncompatOp::Remove(pick(rng, &pools.incompat_ids)),
+        _ => {
+            let (period_id, student_id, incompat_id) = pick(rng, &valid_triples);
+            let level = if rng.random_bool(0.75) {
+                Some(synth::incompat_level(rng))
+            } else {
+                None
+            };
+            IncompatOp::SetOverride(period_id, student_id, incompat_id, level)
+        }
     };
     Op::Incompat(op)
 }
@@ -743,8 +832,7 @@ fn gen_group_list(rng: &mut ChaCha8Rng, inner: &InnerData, pools: &Pools, invali
     }
     let n = pools.group_list_ids.len();
     let add_w = if n < 4 { 5 } else { 2 };
-    let update_w = if n > 0 { 2 } else { 0 };
-    let filling_w = if n > 0 { 3 } else { 0 };
+    let update_w = if n > 0 { 4 } else { 0 };
     let assign_w =
         if n > 0 && !pools.period_ids.is_empty() && !pools.interrogation_subject_ids.is_empty() {
             3
@@ -752,72 +840,19 @@ fn gen_group_list(rng: &mut ChaCha8Rng, inner: &InnerData, pools: &Pools, invali
             0
         };
     let remove_w = if n > 0 { 2 } else { 0 };
-    let op = match weighted(rng, &[add_w, update_w, filling_w, assign_w, remove_w]) {
+    let op = match weighted(rng, &[add_w, update_w, assign_w, remove_w]) {
         0 => {
-            // A new list is always automatic (the default filling), which is
-            // trivially consistent with any parameters.
             let group_count = rng.random_range(2..=5);
             let params = synth::group_list_parameters(rng, group_count);
-            GroupListOp::Add(
-                GroupList::new(params, GroupListFilling::default())
-                    .expect("automatic filling is always consistent"),
-            )
+            GroupListOp::Add(GroupList::from_params(params))
         }
         1 => {
             let group_list_id = pick(rng, &pools.group_list_ids);
-            let current = inner
-                .params
-                .group_lists
-                .group_list_map
-                .get(&group_list_id)
-                .expect("group list id from pool");
-            // Keep the group count stable for prefilled lists so the reshaped
-            // filling stays consistent with the new parameters; the whole value
-            // is carried by the consolidated `Update` op.
-            let (group_count, new_filling) = match current.filling() {
-                GroupListFilling::Prefilled { groups } => (
-                    groups.len(),
-                    GroupListFilling::Prefilled {
-                        groups: groups.clone(),
-                    },
-                ),
-                GroupListFilling::Automatic { excluded_students } => (
-                    rng.random_range(2..=5),
-                    GroupListFilling::Automatic {
-                        excluded_students: excluded_students.clone(),
-                    },
-                ),
-            };
+            let group_count = rng.random_range(2..=5);
             let params = synth::group_list_parameters(rng, group_count);
-            GroupListOp::Update(
-                group_list_id,
-                GroupList::new(params, new_filling).expect("group count kept in sync"),
-            )
+            GroupListOp::Update(group_list_id, GroupList::from_params(params))
         }
         2 => {
-            // Swap the filling while keeping the parameters — the ex-`SetFilling`
-            // move, now expressed as a whole-value `Update`.
-            let group_list_id = pick(rng, &pools.group_list_ids);
-            let params = inner
-                .params
-                .group_lists
-                .group_list_map
-                .get(&group_list_id)
-                .expect("group list id from pool")
-                .params()
-                .clone();
-            let group_names_len = params.group_names.len();
-            let filling = if rng.random_bool(0.5) {
-                synth::prefilled_filling(rng, group_names_len, &pools.student_ids)
-            } else {
-                synth::automatic_filling(rng, &pools.student_ids)
-            };
-            GroupListOp::Update(
-                group_list_id,
-                GroupList::new(params, filling).expect("prefilled count matches group_names"),
-            )
-        }
-        3 => {
             let period_id = pick(rng, &pools.period_ids);
             // Interrogation subjects that actually run on the chosen period
             let eligible_subjects: Vec<SubjectId> = inner
@@ -1045,7 +1080,49 @@ fn gen_balancing(rng: &mut ChaCha8Rng, pools: &Pools, invalid: bool) -> Op {
     Op::Balancing(op)
 }
 
-fn gen_colloscope(rng: &mut ChaCha8Rng, inner: &InnerData, pools: &Pools, invalid: bool) -> Op {
+fn gen_colloscope(
+    rng: &mut ChaCha8Rng,
+    inner: &InnerData,
+    pools: &Pools,
+    snapshots: &[InnerData],
+    invalid: bool,
+) -> Op {
+    let row = gen_colloscope_row(rng, inner, pools, invalid);
+    if !rng.random_bool(0.25) {
+        return Op::Colloscope(row);
+    }
+
+    // Wholesale replacement: take an earlier state's colloscope when one is
+    // around — that lands a payload the current document may no longer accept —
+    // otherwise the live one, and fold the freshly drawn row into it so the
+    // payload is never a plain copy.
+    let mut colloscope = if !snapshots.is_empty() && rng.random_bool(0.5) {
+        snapshots[rng.random_range(0..snapshots.len())]
+            .colloscope
+            .clone()
+    } else {
+        inner.colloscope.clone()
+    };
+    match row {
+        ColloscopeOp::SetGroupList(group_list_id, groups_for_students) => {
+            colloscope.set_group_list(group_list_id, groups_for_students)
+        }
+        ColloscopeOp::SetInterrogation(slot_id, week_id, assigned_groups) => {
+            colloscope.set_interrogation(slot_id, week_id, assigned_groups)
+        }
+        ColloscopeOp::SetAll(_) => unreachable!("the row generator never draws a whole colloscope"),
+    }
+    Op::Colloscope(ColloscopeOp::SetAll(colloscope))
+}
+
+/// One single-row colloscope op — also the raw material the `SetAll` payloads
+/// are built from.
+fn gen_colloscope_row(
+    rng: &mut ChaCha8Rng,
+    inner: &InnerData,
+    pools: &Pools,
+    invalid: bool,
+) -> ColloscopeOp {
     let use_group_list = if pools.colloscope_group_list_ids.is_empty() {
         false
     } else if pools.colloscope_targets.is_empty() {
@@ -1063,25 +1140,16 @@ fn gen_colloscope(rng: &mut ChaCha8Rng, inner: &InnerData, pools: &Pools, invali
             .get(&group_list_id)
             .expect("group list id from pool");
         let group_count = group_list.params().group_names.len() as u32;
-        let allowed_students: Vec<StudentId> = pools
-            .student_ids
-            .iter()
-            .copied()
-            .filter(|id| !group_list.filling().excluded_students().contains(id))
-            .collect();
         let mut groups_for_students: BTreeMap<StudentId, u32> = BTreeMap::new();
         if group_count > 0 {
-            for student_id in synth::subset(rng, &allowed_students, 0.5) {
+            for student_id in synth::subset(rng, &pools.student_ids, 0.5) {
                 groups_for_students.insert(student_id, rng.random_range(0..group_count));
             }
         }
         if invalid {
             groups_for_students.insert(unsafe { StudentId::new(dangling(rng)) }, 0);
         }
-        return Op::Colloscope(ColloscopeOp::SetGroupList(
-            group_list_id,
-            groups_for_students,
-        ));
+        return ColloscopeOp::SetGroupList(group_list_id, groups_for_students);
     }
 
     let (period_id, slot_id, weeks) =
@@ -1127,11 +1195,48 @@ fn gen_colloscope(rng: &mut ChaCha8Rng, inner: &InnerData, pools: &Pools, invali
         .weeks
         .week_id_at(*period_id, week_in_period)
         .expect("position within the period is valid");
-    Op::Colloscope(ColloscopeOp::SetInterrogation(
-        *slot_id,
-        week_id,
-        assigned_groups,
-    ))
+    ColloscopeOp::SetInterrogation(*slot_id, week_id, assigned_groups)
+}
+
+fn gen_display_config(rng: &mut ChaCha8Rng, pools: &Pools, invalid: bool) -> Op {
+    if invalid {
+        let op = if rng.random_bool(0.5) {
+            DisplayConfigOp::SetWeekColor(
+                unsafe { WeekId::new(dangling(rng)) },
+                Some(synth::color(rng)),
+            )
+        } else {
+            DisplayConfigOp::SetSlotOrientation(
+                unsafe { SlotId::new(dangling(rng)) },
+                Some(synth::text_orientation(rng)),
+            )
+        };
+        return Op::DisplayConfig(op);
+    }
+    let week_w = if pools.week_ids.is_empty() { 0 } else { 3 };
+    let slot_w = if pools.slot_ids.is_empty() { 0 } else { 3 };
+    let op = match weighted(rng, &[2, week_w, slot_w]) {
+        0 => DisplayConfigOp::UpdatePalette(synth::display_palette(rng)),
+        1 => {
+            let week_id = pick(rng, &pools.week_ids);
+            let new_color = if rng.random_bool(0.75) {
+                Some(synth::color(rng))
+            } else {
+                None
+            };
+            DisplayConfigOp::SetWeekColor(week_id, new_color)
+        }
+        _ => {
+            let slot_id = pick(rng, &pools.slot_ids);
+            let new_orientation = if rng.random_bool(0.75) {
+                Some(synth::text_orientation(rng))
+            } else {
+                None
+            };
+            DisplayConfigOp::SetSlotOrientation(slot_id, new_orientation)
+        }
+    };
+    Op::DisplayConfig(op)
 }
 
 fn gen_export_config(rng: &mut ChaCha8Rng) -> Op {
@@ -1370,7 +1475,12 @@ fn gen_force_retarget(rng: &mut ChaCha8Rng, inner: &InnerData, pools: &Pools) ->
     if !pools.subject_ids.is_empty() {
         let id = pick(rng, &pools.subject_ids);
         let with_interrogation = rng.random_bool(0.7);
-        let mut subject = synth::subject(rng, &pools.period_ids, with_interrogation);
+        let mut subject = synth::subject(
+            rng,
+            &pools.period_ids,
+            &pools.week_pattern_ids,
+            with_interrogation,
+        );
         subject
             .excluded_periods
             .insert(unsafe { PeriodId::new(dangling(rng)) });
@@ -1409,38 +1519,6 @@ fn gen_force_retarget(rng: &mut ChaCha8Rng, inner: &InnerData, pools: &Pools) ->
         slot.week_pattern = Some(unsafe { WeekPatternId::new(dangling(rng)) });
         candidates.push(Op::Slot(SlotOp::Update(slot_id, slot)));
     }
-    {
-        // A dangling student id buried inside a prefilled group. The rebuilt
-        // filling keeps `group_names.len()` groups so `GroupList::new` accepts it
-        // (count matches, the single student is not duplicated); force's stripped
-        // `validate_group_list` reference scan is what lets the dangling FK land.
-        // Needs a list with at least one group to hold it.
-        let lists = group_lists_with_min_groups(inner, 1);
-        if !lists.is_empty() {
-            let group_list_id = pick(rng, &lists);
-            let params = inner
-                .params
-                .group_lists
-                .group_list_map
-                .get(&group_list_id)
-                .expect("group list id from live pool")
-                .params()
-                .clone();
-            let group_count = params.group_names.len();
-            let mut groups: Vec<PrefilledGroup> = (0..group_count)
-                .map(|_| PrefilledGroup::default())
-                .collect();
-            groups[0]
-                .students
-                .insert(unsafe { StudentId::new(dangling(rng)) });
-            let group_list = GroupList::new(params, GroupListFilling::Prefilled { groups })
-                .expect("count matches group_names and the lone student is not duplicated");
-            candidates.push(Op::GroupList(GroupListOp::Update(
-                group_list_id,
-                group_list,
-            )));
-        }
-    }
 
     if candidates.is_empty() {
         return None;
@@ -1452,26 +1530,12 @@ fn gen_force_retarget(rng: &mut ChaCha8Rng, inner: &InnerData, pools: &Pools) ->
 /// Whether any [gen_force_retarget] candidate has material in the current
 /// state. Mirrors that function's pool gates, the way [removable_present]
 /// mirrors [gen_force_remove]'s.
-fn retargetable_present(inner: &InnerData, pools: &Pools) -> bool {
+fn retargetable_present(_inner: &InnerData, pools: &Pools) -> bool {
     !pools.student_ids.is_empty()
         || !pools.subject_ids.is_empty()
         || !pools.teacher_ids.is_empty()
         || !pools.incompat_ids.is_empty()
         || !pools.slot_ids.is_empty()
-        || !group_lists_with_min_groups(inner, 1).is_empty()
-}
-
-/// Live group lists whose `group_names` count is at least `min`. Used to gate
-/// the prefilled-filling recipes, which need enough groups to place students in.
-fn group_lists_with_min_groups(inner: &InnerData, min: usize) -> Vec<GroupListId> {
-    inner
-        .params
-        .group_lists
-        .group_list_map
-        .iter()
-        .filter(|(_, group_list)| group_list.params().group_names.len() >= min)
-        .map(|(id, _)| id)
-        .collect()
 }
 
 /// A ForceSemantic recipe whose material is present in the current state.

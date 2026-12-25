@@ -1,3 +1,5 @@
+use std::collections::BTreeMap;
+
 use gtk::prelude::{BoxExt, ButtonExt, GtkWindowExt, OrientableExt, WidgetExt};
 use relm4::{
     Component, ComponentController, ComponentParts, ComponentSender, Controller, RelmWidgetExt,
@@ -7,6 +9,9 @@ use relm4::{
 use collomatique_constraints_colloscopes::{ConfiguredColloscopeModel, SolveConfig};
 use collomatique_state_colloscopes::colloscope_params::Parameters;
 use collomatique_state_colloscopes::colloscopes::Colloscope;
+use collomatique_state_colloscopes::ids::{GroupListId, StudentId};
+
+pub type FixedGroupLists = BTreeMap<GroupListId, BTreeMap<StudentId, u32>>;
 
 use crate::widgets::debug_view::{DebugView, DebugViewInput};
 
@@ -35,7 +40,10 @@ pub enum DialogInput {
 
 #[derive(Debug)]
 pub enum DialogOutput {
-    ModelReady(ConfiguredColloscopeModel),
+    /// The build succeeded: the model, together with the `Parameters` snapshot
+    /// and fixed group-list placements it was built from — the decode env every
+    /// solution of this model needs.
+    ModelReady(ConfiguredColloscopeModel, Parameters, FixedGroupLists),
     /// The build was abandoned through "Annuler": nothing will be handed back.
     Cancelled,
     /// The dialog just closed: whoever owns the window underneath should bring
@@ -45,7 +53,10 @@ pub enum DialogOutput {
 
 #[derive(Debug)]
 pub enum DialogCommandOutput {
-    Built(u64, Result<ConfiguredColloscopeModel, String>),
+    Built(
+        u64,
+        Result<(ConfiguredColloscopeModel, Parameters, FixedGroupLists), String>,
+    ),
 }
 
 /// Build the configured model from the current `params` and `colloscope`. `build_model` both
@@ -86,6 +97,16 @@ impl Component for Dialog {
                 sender.input(DialogInput::Close);
                 gtk::glib::Propagation::Stop
             },
+            add_controller = gtk::EventControllerKey {
+                connect_key_pressed[sender] => move |_, key, _, _| {
+                    if key == gtk::gdk::Key::Escape {
+                        sender.input(DialogInput::Close);
+                        gtk::glib::Propagation::Stop
+                    } else {
+                        gtk::glib::Propagation::Proceed
+                    }
+                }
+            },
             #[wrap(Some)]
             set_titlebar = &gtk::Box {
                 set_visible: false,
@@ -93,45 +114,65 @@ impl Component for Dialog {
 
             gtk::Box {
                 set_orientation: gtk::Orientation::Vertical,
-                set_spacing: 10,
-                set_margin_all: 15,
+                set_spacing: 12,
+                set_margin_top: 16,
+                set_margin_bottom: 16,
+                set_margin_start: 16,
+                set_margin_end: 16,
 
                 gtk::Box {
-                    set_orientation: gtk::Orientation::Vertical,
+                    set_orientation: gtk::Orientation::Horizontal,
                     set_halign: gtk::Align::Center,
-                    set_spacing: 5,
+                    set_valign: gtk::Align::Center,
+                    set_spacing: 12,
+                    set_margin_top: 4,
+                    set_margin_bottom: 4,
                     #[watch]
                     set_visible: model.error.is_none(),
                     adw::Spinner {
-                        set_size_request: (64, 64),
+                        set_size_request: (24, 24),
                     },
                     gtk::Label {
-                        set_margin_top: 15,
-                        set_label: "Construction du modèle...",
-                        set_attributes: Some(&gtk::pango::AttrList::from_string("weight bold, scale 1.2").unwrap()),
+                        add_css_class: "title-4",
+                        set_label: "Construction du modèle…",
                     },
                 },
 
                 gtk::Box {
                     set_orientation: gtk::Orientation::Vertical,
-                    set_halign: gtk::Align::Center,
-                    set_spacing: 5,
+                    set_spacing: 8,
+                    set_margin_top: 4,
                     #[watch]
                     set_visible: model.error.is_some(),
-                    gtk::Image::from_icon_name("dialog-error-symbolic") {
-                        set_size_request: (64, 64),
-                        set_pixel_size: 64,
+                    gtk::Box {
+                        set_orientation: gtk::Orientation::Horizontal,
+                        set_halign: gtk::Align::Center,
+                        set_valign: gtk::Align::Center,
+                        set_spacing: 12,
+                        gtk::Image::from_icon_name("dialog-error-symbolic") {
+                            set_pixel_size: 24,
+                            add_css_class: "error",
+                        },
+                        gtk::Label {
+                            add_css_class: "title-4",
+                            add_css_class: "error",
+                            set_label: "Échec de la construction du modèle",
+                        },
                     },
-                    gtk::Label {
-                        set_margin_top: 15,
-                        set_label: "Échec de la construction du modèle",
-                        set_attributes: Some(&gtk::pango::AttrList::from_string("weight bold, scale 1.2").unwrap()),
-                    },
-                    gtk::Label {
-                        set_wrap: true,
-                        set_justify: gtk::Justification::Center,
-                        #[watch]
-                        set_label: model.error.as_deref().unwrap_or(""),
+                    gtk::ScrolledWindow {
+                        set_hscrollbar_policy: gtk::PolicyType::Never,
+                        set_propagate_natural_height: true,
+                        set_max_content_height: 120,
+                        gtk::Label {
+                            set_use_markup: false,
+                            set_wrap: true,
+                            set_wrap_mode: gtk::pango::WrapMode::WordChar,
+                            set_selectable: true,
+                            set_halign: gtk::Align::Center,
+                            set_justify: gtk::Justification::Center,
+                            #[watch]
+                            set_label: model.error.as_deref().unwrap_or(""),
+                        },
                     },
                 },
 
@@ -200,16 +241,22 @@ impl Component for Dialog {
 
                 // Building the model is heavy work. Run it off the UI thread; each log line is
                 // emitted back as `Echo` and streams live into the DebugView while the build
-                // runs. `config`, `params` and `colloscope` are all consumed by the build; only
-                // the built model is handed back. Both the log lines and the result carry `seq`,
-                // so an abandoned build cannot write into a later one.
+                // runs. `config`, `params` and `colloscope` are all consumed by the build. Both
+                // the log lines and the result carry `seq`, so an abandoned build cannot write
+                // into a later one.
                 let seq = self.build_seq;
                 let input = sender.input_sender().clone();
                 sender.spawn_oneshot_command(move || {
                     let mut log = move |line: &str| {
                         input.emit(DialogInput::Echo(seq, format!("{}\n", line)));
                     };
-                    let result = build_configured_model(&config, params, colloscope, &mut log);
+                    // The build consumes `params` and `colloscope`; copies of the decode env
+                    // and fixed group-list placements ride along so the caller gets back the
+                    // exact snapshot the model was built from.
+                    let env = params.clone();
+                    let fixed_group_lists = config.fixed_group_lists(&params, &colloscope);
+                    let result = build_configured_model(&config, params, colloscope, &mut log)
+                        .map(|model| (model, env, fixed_group_lists));
                     DialogCommandOutput::Built(seq, result)
                 });
             }
@@ -253,12 +300,14 @@ impl Component for Dialog {
             return;
         }
         match result {
-            Ok(model) => {
+            Ok((model, env, fixed_group_lists)) => {
                 if !self.hidden {
                     self.hidden = true;
                     sender.output(DialogOutput::PresentParent).unwrap();
                 }
-                sender.output(DialogOutput::ModelReady(model)).unwrap();
+                sender
+                    .output(DialogOutput::ModelReady(model, env, fixed_group_lists))
+                    .unwrap();
             }
             Err(e) => {
                 self.error = Some(e);

@@ -9,9 +9,7 @@
 use crate::mass::{pair_mass, plan_n_uses};
 use crate::specs::{GenerationPlan, KeptList};
 use crate::targets::balanced_targets;
-use collomatique_state_colloscopes::group_lists::{
-    GroupList, GroupListFilling, GroupListParameters, PrefilledGroup,
-};
+use collomatique_state_colloscopes::group_lists::{GroupList, GroupListParameters};
 use collomatique_state_colloscopes::{PeriodId, StudentId, SubjectId};
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -245,7 +243,7 @@ impl<'a> State<'a> {
     }
 
     /// Same, for a kept list. The partner count comes from the *actual* group
-    /// size: prefilled lists are user-made and may be unbalanced.
+    /// size: kept lists may be user-made and unbalanced.
     fn kept_mass(&self, student: StudentId, kept: usize, size: usize) -> f64 {
         pair_mass(self.kept[kept].use_count, self.n_uses(student), size)
     }
@@ -333,16 +331,21 @@ impl<'a> State<'a> {
 
     // --- output ----------------------------------------------------------
 
-    /// One prefilled `GroupList` per spec, in plan order, paired with the
+    /// One `GroupList` (with its placements) per spec, in plan order, paired with the
     /// (period, subject) pairs it must be associated to.
     ///
     /// No compaction and no empty group: every student was placed and the
     /// targets sum to the student count, so every group is exactly at its
     /// target.
+    #[allow(clippy::type_complexity)]
     pub(super) fn into_group_lists(
         self,
         names: &[String],
-    ) -> Vec<(GroupList, BTreeSet<(PeriodId, SubjectId)>)> {
+    ) -> Vec<(
+        GroupList,
+        BTreeMap<StudentId, u32>,
+        BTreeSet<(PeriodId, SubjectId)>,
+    )> {
         let State { plan, lists, .. } = self;
         lists
             .into_iter()
@@ -356,19 +359,21 @@ impl<'a> State<'a> {
                         .all(|(fill, &target)| fill.len() == target as usize),
                     "the greedy places every student and never exceeds a target",
                 );
-                let groups: Vec<PrefilledGroup> = list
-                    .fills
-                    .into_iter()
-                    .map(|students| PrefilledGroup { students })
-                    .collect();
+                let group_count = list.fills.len();
+                let mut placements = BTreeMap::new();
+                for (group_idx, students) in list.fills.into_iter().enumerate() {
+                    let group_num = group_idx as u32;
+                    for student_id in students {
+                        placements.insert(student_id, group_num);
+                    }
+                }
                 let params = GroupListParameters {
                     name: names[i].clone(),
                     students_per_group: spec.students_per_group().clone(),
-                    group_names: vec![None; groups.len()],
+                    group_names: vec![None; group_count],
                 };
-                let group_list = GroupList::new(params, GroupListFilling::Prefilled { groups })
-                    .expect("greedy placements satisfy the prefilled invariants by construction");
-                (group_list, covered.clone())
+                let group_list = GroupList::from_params(params);
+                (group_list, placements, covered.clone())
             })
             .collect()
     }

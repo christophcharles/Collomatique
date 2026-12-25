@@ -11,7 +11,7 @@ use collomatique_state_colloscopes::{
     InvalidOp, NewId, NonEmptyRangeInclusive, Op, PeriodOp, PrecheckError, Reference, SettingsOp,
     SlotOp, SlotPrecheckError, StudentOp, StudentRefSite, Subject, SubjectInterrogationParameters,
     SubjectOp, SubjectParameters, SubjectPeriodicity, TeacherOp, WeekOp,
-    group_lists::{GroupList, GroupListFilling, GroupListParameters, PrefilledGroup},
+    group_lists::{GroupList, GroupListParameters},
     ids::PeriodId,
     settings::Limits,
     slots::Slot,
@@ -19,7 +19,7 @@ use collomatique_state_colloscopes::{
     teachers::Teacher,
     weeks::WeekDesc,
 };
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeSet;
 use std::num::NonZeroU32;
 
 /// Creates a front period with `weeks` trivially-active weeks, spliced in one
@@ -99,92 +99,6 @@ fn remove_student_with_settings_is_rejected() {
     };
 }
 
-/// An automatic→automatic `GroupListOp::Update` (which swaps the filling
-/// while keeping the params — the ex-`SetFilling` move) must check the new
-/// `excluded_students` against students already placed in the colloscope
-/// entry of the list, exactly like the prefilled↔automatic transitions do.
-/// Before the fix, the op succeeded and left an excluded-but-placed student,
-/// panicking the internal invariant check (`ExcludedStudentInGroupList`).
-#[test]
-fn set_filling_excluding_placed_student_is_rejected() {
-    let mut app_state = AppState::<_, String>::new(Data::new());
-
-    let Ok(Some(NewId::StudentId(placed_student))) = app_state.apply(
-        Op::Student(StudentOp::Add(Student::default())),
-        "Add first student".into(),
-    ) else {
-        panic!("Unexpected result after adding the first student");
-    };
-    let Ok(Some(NewId::StudentId(other_student))) = app_state.apply(
-        Op::Student(StudentOp::Add(Student::default())),
-        "Add second student".into(),
-    ) else {
-        panic!("Unexpected result after adding the second student");
-    };
-
-    // Automatic (default) filling: the list has a colloscope entry
-    let Ok(Some(NewId::GroupListId(group_list_id))) = app_state.apply(
-        Op::GroupList(GroupListOp::Add(
-            GroupList::new(GroupListParameters::default(), GroupListFilling::default()).unwrap(),
-        )),
-        "Add group list".into(),
-    ) else {
-        panic!("Unexpected result after adding the group list");
-    };
-
-    // Place the first student in group 0 of the colloscope entry
-    let Ok(None) = app_state.apply(
-        Op::Colloscope(ColloscopeOp::SetGroupList(
-            group_list_id,
-            BTreeMap::from([(placed_student, 0)]),
-        )),
-        "Place student in colloscope".into(),
-    ) else {
-        panic!("Unexpected result after placing the student");
-    };
-
-    // Excluding the placed student must fail (whole-value update keeping params)
-    let result = app_state.apply(
-        Op::GroupList(GroupListOp::Update(
-            group_list_id,
-            GroupList::new(
-                GroupListParameters::default(),
-                GroupListFilling::Automatic {
-                    excluded_students: BTreeSet::from([placed_student]),
-                },
-            )
-            .unwrap(),
-        )),
-        "Exclude placed student".into(),
-    );
-    assert_eq!(
-        result,
-        Err(Error::BrokenInvariants(BTreeSet::from([
-            FixableInvariant::Convergence(Convergence::ColloscopeStudentExcluded(
-                group_list_id,
-                placed_student,
-            ))
-        ]))),
-    );
-
-    // Excluding a student that is not placed still works
-    let Ok(None) = app_state.apply(
-        Op::GroupList(GroupListOp::Update(
-            group_list_id,
-            GroupList::new(
-                GroupListParameters::default(),
-                GroupListFilling::Automatic {
-                    excluded_students: BTreeSet::from([other_student]),
-                },
-            )
-            .unwrap(),
-        )),
-        "Exclude non-placed student".into(),
-    ) else {
-        panic!("Excluding a non-placed student should succeed");
-    };
-}
-
 /// `GroupListOp::Update` must check the interrogations' `assigned_groups`
 /// of every subject associated with the list when shrinking
 /// `group_names`, exactly like `AssignToSubject` does. Before the fix,
@@ -219,6 +133,7 @@ fn update_shrinking_group_names_below_assigned_group_is_rejected() {
                     }),
                 },
                 excluded_periods: BTreeSet::new(),
+                week_pattern: None,
             },
         )),
         "Add subject".into(),
@@ -261,20 +176,16 @@ fn update_shrinking_group_names_below_assigned_group_is_rejected() {
 
     // Group list with 4 groups, associated with the subject
     let Ok(Some(NewId::GroupListId(group_list_id))) = app_state.apply(
-        Op::GroupList(GroupListOp::Add(
-            GroupList::new(
-                GroupListParameters {
-                    name: "Liste".into(),
-                    students_per_group: NonEmptyRangeInclusive::new(
-                        NonZeroU32::new(2).unwrap()..=NonZeroU32::new(3).unwrap(),
-                    )
-                    .expect("statically non-empty"),
-                    group_names: vec![None; 4],
-                },
-                GroupListFilling::default(),
-            )
-            .unwrap(),
-        )),
+        Op::GroupList(GroupListOp::Add(GroupList::from_params(
+            GroupListParameters {
+                name: "Liste".into(),
+                students_per_group: NonEmptyRangeInclusive::new(
+                    NonZeroU32::new(2).unwrap()..=NonZeroU32::new(3).unwrap(),
+                )
+                .expect("statically non-empty"),
+                group_names: vec![None; 4],
+            },
+        ))),
         "Add group list".into(),
     ) else {
         panic!("Unexpected result after adding the group list");
@@ -313,18 +224,14 @@ fn update_shrinking_group_names_below_assigned_group_is_rejected() {
     let result = app_state.apply(
         Op::GroupList(GroupListOp::Update(
             group_list_id,
-            GroupList::new(
-                GroupListParameters {
-                    name: "Liste".into(),
-                    students_per_group: NonEmptyRangeInclusive::new(
-                        NonZeroU32::new(2).unwrap()..=NonZeroU32::new(3).unwrap(),
-                    )
-                    .expect("statically non-empty"),
-                    group_names: vec![None; 2],
-                },
-                GroupListFilling::default(),
-            )
-            .unwrap(),
+            GroupList::from_params(GroupListParameters {
+                name: "Liste".into(),
+                students_per_group: NonEmptyRangeInclusive::new(
+                    NonZeroU32::new(2).unwrap()..=NonZeroU32::new(3).unwrap(),
+                )
+                .expect("statically non-empty"),
+                group_names: vec![None; 2],
+            }),
         )),
         "Shrink group list below assigned group".into(),
     );
@@ -343,18 +250,14 @@ fn update_shrinking_group_names_below_assigned_group_is_rejected() {
     let Ok(None) = app_state.apply(
         Op::GroupList(GroupListOp::Update(
             group_list_id,
-            GroupList::new(
-                GroupListParameters {
-                    name: "Liste".into(),
-                    students_per_group: NonEmptyRangeInclusive::new(
-                        NonZeroU32::new(2).unwrap()..=NonZeroU32::new(3).unwrap(),
-                    )
-                    .expect("statically non-empty"),
-                    group_names: vec![None; 3],
-                },
-                GroupListFilling::default(),
-            )
-            .unwrap(),
+            GroupList::from_params(GroupListParameters {
+                name: "Liste".into(),
+                students_per_group: NonEmptyRangeInclusive::new(
+                    NonZeroU32::new(2).unwrap()..=NonZeroU32::new(3).unwrap(),
+                )
+                .expect("statically non-empty"),
+                group_names: vec![None; 3],
+            }),
         )),
         "Shrink group list above assigned group".into(),
     ) else {
@@ -363,39 +266,18 @@ fn update_shrinking_group_names_below_assigned_group_is_rejected() {
 }
 
 /// The reverse of a `GroupListOp::Remove` must restore the group list
-/// exactly, including its filling kind. Before the fix, the reverse was
-/// rebuilt as a plain `Add(id, params)` with the default (automatic,
-/// empty) filling: undoing the removal of a prefilled (empty) group
-/// list flipped it to automatic and re-registered a colloscope entry.
+/// exactly.
 #[test]
-fn remove_prefilled_group_list_round_trips_on_reverse() {
+fn remove_group_list_round_trips_on_reverse() {
     use collomatique_state::InMemoryData;
 
     let mut app_state = AppState::<_, String>::new(Data::new());
 
     let Ok(Some(NewId::GroupListId(group_list_id))) = app_state.apply(
-        Op::GroupList(GroupListOp::Add(
-            GroupList::new(GroupListParameters::default(), GroupListFilling::default()).unwrap(),
-        )),
+        Op::GroupList(GroupListOp::Add(GroupList::default())),
         "Add group list".into(),
     ) else {
         panic!("Unexpected result after adding the group list");
-    };
-    let group_count = 16; // GroupListParameters::default() has 16 groups
-    let Ok(None) = app_state.apply(
-        Op::GroupList(GroupListOp::Update(
-            group_list_id,
-            GroupList::new(
-                GroupListParameters::default(),
-                GroupListFilling::Prefilled {
-                    groups: vec![PrefilledGroup::default(); group_count],
-                },
-            )
-            .unwrap(),
-        )),
-        "Make the group list prefilled".into(),
-    ) else {
-        panic!("Unexpected result after setting the prefilled filling");
     };
 
     // Same annotate → apply order as Manager::apply
@@ -405,13 +287,13 @@ fn remove_prefilled_group_list_round_trips_on_reverse() {
     let (annotated, _new_id) = data.annotate(Op::GroupList(GroupListOp::Remove(group_list_id)));
     let rev = data
         .apply(&annotated)
-        .expect("removing an empty prefilled group list should succeed");
+        .expect("removing an empty group list should succeed");
     data.apply(&rev)
         .expect("the reverse of a successfully applied op must apply");
 
     assert!(
         data == before,
-        "undoing the removal must restore the prefilled filling \
+        "undoing the removal must restore the group list \
          and must not register a colloscope entry",
     );
 }
@@ -449,6 +331,7 @@ fn assign_to_subject_with_dangling_group_list_id_errors() {
                     }),
                 },
                 excluded_periods: BTreeSet::new(),
+                week_pattern: None,
             },
         )),
         "Add subject".into(),
@@ -458,9 +341,7 @@ fn assign_to_subject_with_dangling_group_list_id_errors() {
 
     // A removed group list leaves a dangling id
     let Ok(Some(NewId::GroupListId(group_list_id))) = app_state.apply(
-        Op::GroupList(GroupListOp::Add(
-            GroupList::new(GroupListParameters::default(), GroupListFilling::default()).unwrap(),
-        )),
+        Op::GroupList(GroupListOp::Add(GroupList::default())),
         "Add group list".into(),
     ) else {
         panic!("Unexpected result after adding the group list");
@@ -519,6 +400,7 @@ fn slot_update_changing_subject_is_rejected() {
             }),
         },
         excluded_periods: BTreeSet::new(),
+        week_pattern: None,
     };
 
     let Ok(Some(NewId::SubjectId(subject_a))) = app_state.apply(

@@ -1,5 +1,5 @@
 use gtk::prelude::{BoxExt, OrientableExt, WidgetExt};
-use relm4::{ComponentParts, ComponentSender, RelmWidgetExt, SimpleComponent, gtk};
+use relm4::{ComponentParts, ComponentSender, SimpleComponent, gtk};
 
 use collomatique_strategies::{NoObjectiveProgressData, NoObjectiveSolveProgress};
 
@@ -31,19 +31,19 @@ impl SimpleComponent for NoObjectivePanel {
         #[root]
         gtk::Box {
             set_orientation: gtk::Orientation::Vertical,
-            set_margin_all: 5,
             set_hexpand: true,
             set_vexpand: true,
             set_halign: gtk::Align::Start,
             set_valign: gtk::Align::Center,
-            set_spacing: 5,
+            set_spacing: 8,
             #[watch]
             set_visible: model.visible,
             gtk::Box {
                 set_orientation: gtk::Orientation::Horizontal,
+                set_spacing: 6,
                 gtk::Label {
-                    set_label: "Étape : ",
-                    set_attributes: Some(&gtk::pango::AttrList::from_string("weight bold").unwrap()),
+                    set_label: "Étape :",
+                    add_css_class: "heading",
                 },
                 gtk::Label {
                     #[watch]
@@ -52,33 +52,39 @@ impl SimpleComponent for NoObjectivePanel {
             },
             gtk::Box {
                 set_orientation: gtk::Orientation::Horizontal,
+                set_spacing: 6,
                 gtk::Label {
-                    set_label: "Objectif obtenu : ",
-                    set_attributes: Some(&gtk::pango::AttrList::from_string("weight bold").unwrap()),
+                    set_label: "Objectif obtenu :",
+                    add_css_class: "heading",
                 },
                 gtk::Label {
+                    add_css_class: "numeric",
                     #[watch]
                     set_label: &model.cost(),
                 },
             },
             gtk::Box {
                 set_orientation: gtk::Orientation::Horizontal,
+                set_spacing: 6,
                 gtk::Label {
-                    set_label: "Nœuds explorés : ",
-                    set_attributes: Some(&gtk::pango::AttrList::from_string("weight bold").unwrap()),
+                    set_label: "Nœuds explorés :",
+                    add_css_class: "heading",
                 },
                 gtk::Label {
+                    add_css_class: "numeric",
                     #[watch]
                     set_label: &model.node_count(),
                 },
             },
             gtk::Box {
                 set_orientation: gtk::Orientation::Horizontal,
+                set_spacing: 6,
                 gtk::Label {
-                    set_label: "Solutions trouvées : ",
-                    set_attributes: Some(&gtk::pango::AttrList::from_string("weight bold").unwrap()),
+                    set_label: "Solutions trouvées :",
+                    add_css_class: "heading",
                 },
                 gtk::Label {
+                    add_css_class: "numeric",
                     #[watch]
                     set_label: &model.solutions_found(),
                 },

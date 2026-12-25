@@ -49,22 +49,23 @@ use std::collections::{BTreeMap, BTreeSet};
 use collomatique_state::{ApplyError, Fixable, InMemoryData, apply_cascade};
 
 use crate::balancing::BalancingOptions;
-use crate::group_lists::{GroupList, GroupListFilling, GroupListParameters, PrefilledGroup};
+use crate::display_config::{Color, TextOrientation};
+use crate::group_lists::{GroupList, GroupListParameters};
 use crate::ids::{
     GroupListId, IncompatId, NewId, PairingRuleId, PeriodId, SlotId, SlotPairingRuleId, StudentId,
     SubjectId, TeacherId, WeekId, WeekPatternId,
 };
-use crate::incompats::Incompatibility;
+use crate::incompats::{IncompatLevel, Incompatibility};
 use crate::invariants::{Convergence, FixableInvariant};
 use crate::ops::{
-    AnnotatedOp, AssignmentOp, BalancingOp, ColloscopeOp, GroupListOp, IncompatOp, Op, PairingOp,
-    PeriodOp, SettingsOp, SlotOp, SlotPairingOp, StudentOp, SubjectOp, TeacherOp, WeekOp,
-    WeekPatternOp,
+    AnnotatedOp, AssignmentOp, BalancingOp, ColloscopeOp, DisplayConfigOp, GroupListOp, IncompatOp,
+    Op, PairingOp, PeriodOp, SettingsOp, SlotOp, SlotPairingOp, StudentOp, SubjectOp, TeacherOp,
+    WeekOp, WeekPatternOp,
 };
 use crate::pairings::{PairingRule, RulePart};
 use crate::refs::{
-    GroupListRefSite, PeriodRefSite, Reference, SlotRefSite, StudentRefSite, SubjectRefSite,
-    TeacherRefSite, WeekPatternRefSite, WeekRefSite,
+    GroupListRefSite, IncompatRefSite, PeriodRefSite, Reference, SlotRefSite, StudentRefSite,
+    SubjectRefSite, TeacherRefSite, WeekPatternRefSite, WeekRefSite,
 };
 use crate::settings::Limits;
 use crate::slot_pairings::{SlotPairingRule, SlotRulePart};
@@ -125,6 +126,7 @@ pub(super) fn interrogation_subject(name: &str, excluded: BTreeSet<PeriodId>) ->
             }),
         },
         excluded_periods: excluded,
+        week_pattern: None,
     }
 }
 
@@ -138,6 +140,7 @@ pub(super) fn plain_subject(name: &str, excluded: BTreeSet<PeriodId>) -> Subject
             interrogation_parameters: None,
         },
         excluded_periods: excluded,
+        week_pattern: None,
     }
 }
 
@@ -173,40 +176,13 @@ pub(super) fn make_slot(
     }
 }
 
-/// An automatically-filled group list with `groups` unnamed groups.
-pub(super) fn automatic_group_list(
-    name: &str,
-    groups: usize,
-    excluded_students: BTreeSet<StudentId>,
-) -> GroupList {
-    GroupList::new(
-        GroupListParameters {
-            name: name.into(),
-            group_names: vec![None; groups],
-            ..Default::default()
-        },
-        GroupListFilling::Automatic { excluded_students },
-    )
-    .expect("`GroupList::new` validates the prefilled branch only")
-}
-
-/// A prefilled group list holding exactly `groups`, one `group_names` entry per
-/// group (the count match is `GroupList::new`'s first value-internal invariant).
-pub(super) fn prefilled_group_list(name: &str, groups: Vec<BTreeSet<StudentId>>) -> GroupList {
-    GroupList::new(
-        GroupListParameters {
-            name: name.into(),
-            group_names: vec![None; groups.len()],
-            ..Default::default()
-        },
-        GroupListFilling::Prefilled {
-            groups: groups
-                .into_iter()
-                .map(|students| PrefilledGroup { students })
-                .collect(),
-        },
-    )
-    .expect("the group count matches and no student sits in two groups")
+/// A group list with `groups` unnamed groups.
+pub(super) fn automatic_group_list(name: &str, groups: usize) -> GroupList {
+    GroupList::from_params(GroupListParameters {
+        name: name.into(),
+        group_names: vec![None; groups],
+        ..Default::default()
+    })
 }
 
 pub(super) fn pairing_rule(
@@ -299,7 +275,8 @@ pub(super) struct ValidDocument {
     pub(super) other_teacher: TeacherId,
     /// Excludes `other_week`; worn by `slot` and by `incompat`.
     pub(super) week_pattern: WeekPatternId,
-    /// Wears `week_pattern`, and carries the colloscope cell on `week`.
+    /// Wears `week_pattern`, carries the colloscope cell on `week`, and forces
+    /// its export text orientation.
     pub(super) slot: SlotId,
     /// Same subject as `slot` (the slot pairing rule demands it), no pattern.
     pub(super) other_slot: SlotId,
@@ -325,12 +302,10 @@ pub(super) struct ValidDocument {
     /// is assigned on `period`, where she is present — the innocent witness
     /// `AssignedStudentNotPresentForPeriod` needs.
     pub(super) excluded_student: StudentId,
-    /// Automatic, associated to `(period, subject)`, and carrying the colloscope
+    /// Associated to `(period, subject)`, and carrying the colloscope
     /// placements row.
     pub(super) group_list: GroupListId,
-    /// Prefilled, holding both students.
-    pub(super) prefilled_group_list: GroupListId,
-    /// Automatic, excluding `excluded_student`.
+    /// Excluding `excluded_student`.
     pub(super) excluding_group_list: GroupListId,
 
     pub(super) dead_period: PeriodId,
@@ -341,6 +316,7 @@ pub(super) struct ValidDocument {
     pub(super) dead_week_pattern: WeekPatternId,
     pub(super) dead_slot: SlotId,
     pub(super) dead_group_list: GroupListId,
+    pub(super) dead_incompat: IncompatId,
 }
 
 /// The document shared by every test in this module.
@@ -532,6 +508,7 @@ pub(super) fn build_valid_document() -> (Data, ValidDocument) {
             slots: vec![],
             minimum_free_slots: std::num::NonZeroU32::new(2).unwrap(),
             week_pattern_id: Some(week_pattern),
+            level: IncompatLevel::Hard,
         })),
         NewId::IncompatId,
         "adding the incompatibility"
@@ -581,32 +558,15 @@ pub(super) fn build_valid_document() -> (Data, ValidDocument) {
 
     let group_list = apply_new!(
         data,
-        Op::GroupList(GroupListOp::Add(automatic_group_list(
-            "Liste",
-            2,
-            BTreeSet::new()
-        ))),
+        Op::GroupList(GroupListOp::Add(automatic_group_list("Liste", 2))),
         NewId::GroupListId,
         "adding the associated group list"
     );
-    let prefilled_group_list_id = apply_new!(
-        data,
-        Op::GroupList(GroupListOp::Add(prefilled_group_list(
-            "Prérempli",
-            vec![BTreeSet::from([student, other_student]), BTreeSet::new()]
-        ))),
-        NewId::GroupListId,
-        "adding the prefilled group list"
-    );
     let excluding_group_list = apply_new!(
         data,
-        Op::GroupList(GroupListOp::Add(automatic_group_list(
-            "Exclusions",
-            2,
-            BTreeSet::from([excluded_student])
-        ))),
+        Op::GroupList(GroupListOp::Add(automatic_group_list("Exclusions", 2))),
         NewId::GroupListId,
-        "adding the excluding group list"
+        "adding the second group list"
     );
     apply(
         &mut data,
@@ -659,13 +619,7 @@ pub(super) fn build_valid_document() -> (Data, ValidDocument) {
         )),
         "placing the students in the colloscope group list",
     );
-    // A second placements row, on the list that excludes `excluded_student`.
-    // `ColloscopeStudentExcluded`'s twin adds her to *this* row, so the row has
-    // to exist first:
-    // the arm looks the list up and then tests membership, and only a successful
-    // lookup leaves the membership test as the thing under test. The two
-    // students placed here are the ones the list does not exclude, so the row is
-    // ordinary data.
+    // A second placements row, on the second group list.
     apply(
         &mut data,
         Op::Colloscope(ColloscopeOp::SetGroupList(
@@ -803,6 +757,36 @@ pub(super) fn build_valid_document() -> (Data, ValidDocument) {
         )),
         "setting the per-subject balancing override",
     );
+    apply(
+        &mut data,
+        Op::DisplayConfig(DisplayConfigOp::SetWeekColor(
+            week,
+            Some(Color {
+                red: 200,
+                green: 220,
+                blue: 255,
+            }),
+        )),
+        "forcing the display color of the week",
+    );
+    apply(
+        &mut data,
+        Op::DisplayConfig(DisplayConfigOp::SetSlotOrientation(
+            slot,
+            Some(TextOrientation::Vertical),
+        )),
+        "forcing the display orientation of the slot",
+    );
+    apply(
+        &mut data,
+        Op::Incompat(IncompatOp::SetOverride(
+            period,
+            student,
+            incompat,
+            Some(IncompatLevel::Soft),
+        )),
+        "setting the per-student incompatibility override",
+    );
 
     // The dead ids, created last so that nothing above can reference them, and
     // removed straight away. Each removal cascades to nothing and lands alone.
@@ -859,15 +843,29 @@ pub(super) fn build_valid_document() -> (Data, ValidDocument) {
     );
     let dead_group_list = apply_new!(
         data,
-        Op::GroupList(GroupListOp::Add(automatic_group_list(
-            "Éphémère",
-            2,
-            BTreeSet::new()
-        ))),
+        Op::GroupList(GroupListOp::Add(automatic_group_list("Éphémère", 2))),
         NewId::GroupListId,
         "adding the soon-dead group list"
     );
+    let dead_incompat = apply_new!(
+        data,
+        Op::Incompat(IncompatOp::Add(Incompatibility {
+            subject_id: subject,
+            name: "Éphémère".into(),
+            slots: vec![],
+            minimum_free_slots: std::num::NonZeroU32::new(1).unwrap(),
+            week_pattern_id: None,
+            level: IncompatLevel::Hard,
+        })),
+        NewId::IncompatId,
+        "adding the soon-dead incompatibility"
+    );
 
+    apply(
+        &mut data,
+        Op::Incompat(IncompatOp::Remove(dead_incompat)),
+        "removing the dead incompatibility",
+    );
     apply(
         &mut data,
         Op::GroupList(GroupListOp::Remove(dead_group_list)),
@@ -933,7 +931,6 @@ pub(super) fn build_valid_document() -> (Data, ValidDocument) {
         other_student,
         excluded_student,
         group_list,
-        prefilled_group_list: prefilled_group_list_id,
         excluding_group_list,
         dead_period,
         dead_week,
@@ -943,8 +940,38 @@ pub(super) fn build_valid_document() -> (Data, ValidDocument) {
         dead_week_pattern,
         dead_slot,
         dead_group_list,
+        dead_incompat,
     };
     (data, doc)
+}
+
+/// Dresses one of the fixture's subjects in a live week pattern, and hands the
+/// dressed value back.
+///
+/// No subject of the fixture wears one — a pattern on a subject is an ordinary
+/// but optional field — and the two arms that read it only say something when
+/// they meet a subject that *does*: the innocent test needs a live pattern to
+/// compare against, and the attribution test needs one to clear.
+pub(super) fn dress_subject_in_pattern(
+    data: &mut Data,
+    subject_id: SubjectId,
+    week_pattern: WeekPatternId,
+) -> Subject {
+    let mut dressed = data
+        .get_inner_data()
+        .params
+        .subjects
+        .find_subject(subject_id)
+        .expect("the fixture's subject is there")
+        .clone();
+    dressed.week_pattern = Some(week_pattern);
+    apply(
+        data,
+        Op::Subject(SubjectOp::Update(subject_id, dressed.clone())),
+        "dressing the subject in the pattern",
+    );
+
+    dressed
 }
 
 /// Steps 3 and 4, shared by every one-break test here.
@@ -1558,6 +1585,56 @@ fn balancing_subject_key_arm_spares_an_override_on_a_live_subject() {
     );
 }
 
+/// `WeekRefSite::DisplayWeekColorKey` — a pure key site, the week twin of
+/// `BalancingSubjectKey`.
+#[test]
+fn display_week_color_key_arm_spares_an_override_on_a_live_week() {
+    let (valid, doc) = build_valid_document();
+
+    let mut corrupt = valid.get_inner_data().clone();
+    corrupt.display_config.week_colors.insert(
+        doc.dead_week,
+        Color {
+            red: 100,
+            green: 150,
+            blue: 200,
+        },
+    );
+
+    assert_arm_finds_nothing(
+        &valid,
+        &corrupt,
+        FixableInvariant::DanglingFk(Reference::Week {
+            target: doc.dead_week,
+            site: WeekRefSite::DisplayWeekColorKey,
+        }),
+        "the only live forced week color is on a live week, so the arm has no row to drop",
+    );
+}
+
+/// `SlotRefSite::DisplaySlotOrientationKey` — a pure key site, the slot twin of
+/// `BalancingSubjectKey`.
+#[test]
+fn display_slot_orientation_key_arm_spares_an_override_on_a_live_slot() {
+    let (valid, doc) = build_valid_document();
+
+    let mut corrupt = valid.get_inner_data().clone();
+    corrupt
+        .display_config
+        .slot_orientations
+        .insert(doc.dead_slot, TextOrientation::Horizontal);
+
+    assert_arm_finds_nothing(
+        &valid,
+        &corrupt,
+        FixableInvariant::DanglingFk(Reference::Slot {
+            target: doc.dead_slot,
+            site: SlotRefSite::DisplaySlotOrientationKey,
+        }),
+        "the only live forced display orientation is on a live slot, so the arm has no row to drop",
+    );
+}
+
 /// `SubjectRefSite::AssignmentsKey` — the subject half of the key whose period
 /// half 7.5b tested, and corrupted the same way: the row is *added* on the dead
 /// subject for the period that already carries a live row.
@@ -1644,96 +1721,6 @@ fn association_entry_arm_spares_an_entry_on_another_subject() {
 // of each kind, so an arm that forgot which it was looking at has something to
 // trip over.
 
-/// `StudentRefSite::GroupListPrefilledStudent`.
-///
-/// The corruption puts the dead student in the prefilled list's *second* group,
-/// leaving the first exactly as built — so the valid document still holds the
-/// innocent counterpart, a prefilled list whose members are all live.
-///
-/// **Exactly one break**: no `Convergence` predicate reads `group_list_map` at
-/// all. The colloscope group-list loop is the only one that looks at group-list
-/// membership (`invariants.rs:628`), and it iterates over the *colloscope*'s
-/// rows, which this list has none of.
-#[test]
-fn group_list_prefilled_student_arm_spares_a_list_of_live_members() {
-    let (valid, doc) = build_valid_document();
-
-    let mut corrupt = valid.get_inner_data().clone();
-    let (params, filling) = corrupt
-        .params
-        .group_lists
-        .group_list_map
-        .get(&doc.prefilled_group_list)
-        .expect("the fixture's prefilled group list is there")
-        .clone()
-        .into_parts();
-    let GroupListFilling::Prefilled { mut groups } = filling else {
-        panic!("the fixture's prefilled group list is prefilled");
-    };
-    groups[1].students.insert(doc.dead_student);
-    corrupt.params.group_lists.group_list_map.insert(
-        doc.prefilled_group_list,
-        GroupList::new(params, GroupListFilling::Prefilled { groups })
-            .expect("the group count is unchanged and the dead student sits in one group only"),
-    );
-
-    assert_arm_finds_nothing(
-        &valid,
-        &corrupt,
-        FixableInvariant::DanglingFk(Reference::Student {
-            target: doc.dead_student,
-            site: StudentRefSite::GroupListPrefilledStudent(doc.prefilled_group_list),
-        }),
-        "the live list holds only live students, so the arm has no member to drop",
-    );
-}
-
-/// `StudentRefSite::GroupListExcludedStudent`.
-///
-/// The corruption swaps the excluded student for the dead one rather than adding
-/// it, keeping the set a singleton — the same choice the two
-/// `*ExcludedPeriods` arms above make, and for the same reason: a singleton is
-/// the surgical edit. The valid document's counterpart is still a list that
-/// excludes *somebody*, so the arm cannot pass by finding an empty set.
-///
-/// **Exactly one break**, for the same reason as the arm above: nothing in
-/// `convergence_breaks` reads an excluded set except through a colloscope row,
-/// and this list has none.
-#[test]
-fn group_list_excluded_student_arm_spares_a_list_excluding_a_live_student() {
-    let (valid, doc) = build_valid_document();
-
-    let mut corrupt = valid.get_inner_data().clone();
-    let (params, _filling) = corrupt
-        .params
-        .group_lists
-        .group_list_map
-        .get(&doc.excluding_group_list)
-        .expect("the fixture's excluding group list is there")
-        .clone()
-        .into_parts();
-    corrupt.params.group_lists.group_list_map.insert(
-        doc.excluding_group_list,
-        GroupList::new(
-            params,
-            GroupListFilling::Automatic {
-                excluded_students: BTreeSet::from([doc.dead_student]),
-            },
-        )
-        .expect("`GroupList::new` validates the prefilled branch only"),
-    );
-
-    assert_arm_finds_nothing(
-        &valid,
-        &corrupt,
-        FixableInvariant::DanglingFk(Reference::Student {
-            target: doc.dead_student,
-            site: StudentRefSite::GroupListExcludedStudent(doc.excluding_group_list),
-        }),
-        "the live list excludes a live student, so the arm has no element to drop",
-    );
-}
-
 /// `StudentRefSite::SettingsStudentKey` — a pure key site, the student twin of
 /// `BalancingSubjectKey`. The op names the student, so a wrong target is not
 /// expressible; what the arm needs, and what this pins, is the *presence* test.
@@ -1817,9 +1804,8 @@ fn assignments_student_arm_spares_a_row_of_live_students() {
 ///
 /// The corruption places the dead student in the fixture's colloscope row, in
 /// group 0. The group number matters: the row's list has two groups, so 0 is in
-/// bounds and `ColloscopeStudentGroupOutOfBounds` stays quiet, and the list is
-/// automatic with an empty excluded set, so `ColloscopeStudentExcluded` does
-/// too. **Exactly one break.**
+/// bounds and `ColloscopeStudentGroupOutOfBounds` stays quiet. **Exactly one
+/// break.**
 ///
 /// The arm answers `None` on three counts, and this test pins the third: a
 /// missing row, a live row that does not place the student, and — the one under
@@ -2014,6 +2000,39 @@ fn incompat_week_pattern_arm_spares_an_incompat_wearing_a_live_pattern() {
             site: WeekPatternRefSite::IncompatWeekPattern(doc.incompat),
         }),
         "the live incompatibility wears a live pattern, so the arm has no field to clear",
+    );
+}
+
+/// `WeekPatternRefSite::SubjectWeekPattern` — the subject twin of the two arms
+/// above. The fixture dresses `excluded_subject` in the live pattern first, so
+/// that the arm meets a real pattern rather than an empty field and its identity
+/// test is the one a user could really defeat.
+///
+/// **Exactly one break**: `excluded_subject` runs no interrogations, so it holds
+/// no slot and no colloscope cell, and a dangling pattern excludes nothing
+/// anyway (`is_week_active`) — nothing in layer C can react to the swap.
+#[test]
+fn subject_week_pattern_arm_spares_a_subject_wearing_a_live_pattern() {
+    let (mut valid, doc) = build_valid_document();
+    dress_subject_in_pattern(&mut valid, doc.excluded_subject, doc.week_pattern);
+
+    let mut corrupt = valid.get_inner_data().clone();
+    corrupt
+        .params
+        .subjects
+        .ordered_subject_list
+        .get_mut(&doc.excluded_subject)
+        .expect("the fixture's dressed subject is there")
+        .week_pattern = Some(doc.dead_week_pattern);
+
+    assert_arm_finds_nothing(
+        &valid,
+        &corrupt,
+        FixableInvariant::DanglingFk(Reference::WeekPattern {
+            target: doc.dead_week_pattern,
+            site: WeekPatternRefSite::SubjectWeekPattern(doc.excluded_subject),
+        }),
+        "the live subject wears a live pattern, so the arm has no field to clear",
     );
 }
 
@@ -3244,89 +3263,6 @@ fn interrogation_group_out_of_bounds_arm_spares_a_cell_of_in_bounds_groups() {
     );
 }
 
-/// `Convergence::ColloscopeGroupListPrefilled`, a pure key site:
-/// the group list *is* the coordinate, `SetGroupList(gl, ∅)` carries it, and the
-/// arm's whole content is one lookup. For a prefilled list there is no single
-/// element to blame — the offending thing is the whole row.
-///
-/// The twin puts a placements row on `prefilled_group_list`. The direction is
-/// forced twice over: by the block-1 rule, and by the argument above that
-/// reading prefilled-ness from `self` would be wrong.
-///
-/// The valid document is not innocent by being empty: it carries a colloscope
-/// row for `group_list`, so an arm asking "are there any colloscope group-list
-/// rows at all" would find one, answer `Some`, and emit
-/// `SetGroupList(prefilled_group_list, ∅)` against a state with no such row — a
-/// perfect no-op, which the engine answers with a panic.
-///
-///  **Exactly one break**: a prefilled filling reports an empty excluded set
-///  (`group_lists.rs:152-162`), so `ColloscopeStudentExcluded` stays quiet, and
-///  the list has two groups, so group 0 is in bounds and
-///  `ColloscopeStudentGroupOutOfBounds` does too.
-#[test]
-fn colloscope_group_list_prefilled_arm_spares_a_missing_row() {
-    let (valid, doc) = build_valid_document();
-
-    let mut corrupt = valid.get_inner_data().clone();
-    corrupt
-        .colloscope
-        .set_group_list(doc.prefilled_group_list, BTreeMap::from([(doc.student, 0)]));
-
-    assert_arm_finds_nothing(
-        &valid,
-        &corrupt,
-        FixableInvariant::Convergence(Convergence::ColloscopeGroupListPrefilled(
-            doc.prefilled_group_list,
-        )),
-        "the live document has no colloscope row for that list, so the arm has nothing to clear",
-    );
-}
-
-/// `Convergence::ColloscopeStudentExcluded`.
-///
-/// The twin adds `excluded_student` to the placements of
-/// `excluding_group_list`, which is the list that excludes her. The row already
-/// exists in the fixture — that is what it was added for — so the arm's lookup
-/// **succeeds** on the valid document and finds real placements. Only the
-/// membership test stands between an innocent student and being silently
-/// unplaced.
-///
-/// The excluded set is left alone, and must be: adding a student to it is the
-/// legitimate cascade route, and on that route the live document really does
-/// hold the offending placement. That is also why the arm never reads the
-/// excluded set — the presence test has to serve both routes, cleaning the
-/// placement on one and rejecting the op on the other.
-///
-///  **Exactly one break**: the list is automatic, so
-///  `ColloscopeGroupListPrefilled` stays quiet, and it has two groups, so group
-///  0 is in bounds and `ColloscopeStudentGroupOutOfBounds` does too.
-#[test]
-fn colloscope_student_excluded_arm_spares_a_row_of_included_students() {
-    let (valid, doc) = build_valid_document();
-
-    let mut corrupt = valid.get_inner_data().clone();
-    // Every live placement is carried across, so the edit really is "one student
-    // added" rather than a rewritten row.
-    corrupt.colloscope.set_group_list(
-        doc.excluding_group_list,
-        BTreeMap::from([
-            (doc.student, 0),
-            (doc.other_student, 1),
-            (doc.excluded_student, 0),
-        ]),
-    );
-
-    assert_arm_finds_nothing(
-        &valid,
-        &corrupt,
-        FixableInvariant::Convergence(Convergence::ColloscopeStudentExcluded(
-            doc.excluding_group_list,
-            doc.excluded_student,
-        )),
-        "the live row does not place the named student, so the arm has nobody to unplace",
-    );
-}
-
 /// `Convergence::ColloscopeStudentGroupOutOfBounds` — **group
 /// half**.
 ///
@@ -3344,9 +3280,7 @@ fn colloscope_student_excluded_arm_spares_a_row_of_included_students() {
 /// list is the legitimate route, and on it the live document really does hold
 /// the offending placement.
 ///
-///  **Exactly one break**: `group_list` excludes nobody, so
-///  `ColloscopeStudentExcluded` stays quiet, and it is automatic, so
-///  `ColloscopeGroupListPrefilled` does. The colloscope cells are unaffected —
+///  **Exactly one break**: the colloscope cells are unaffected —
 ///  their bound is the list's group count, which the twin does not touch.
 #[test]
 fn colloscope_student_group_out_of_bounds_arm_spares_a_student_placed_elsewhere() {
@@ -3382,9 +3316,7 @@ fn colloscope_student_group_out_of_bounds_arm_spares_a_student_placed_elsewhere(
 /// which is a perfect no-op, and the engine answers a no-op fix with a panic in
 /// front of the user.
 ///
-///  **Exactly one break**: `group_list` excludes nobody, so
-///  `ColloscopeStudentExcluded` stays quiet even though the student added is
-///  the one another list excludes.
+///  **Exactly one break**.
 #[test]
 fn colloscope_student_group_out_of_bounds_arm_spares_a_row_that_places_somebody_else() {
     let (valid, doc) = build_valid_document();
@@ -3408,6 +3340,103 @@ fn colloscope_student_group_out_of_bounds_arm_spares_a_row_that_places_somebody_
             2,
         )),
         "the live row does not place the named student at all, so the arm has nobody to unplace",
+    );
+}
+
+#[test]
+fn period_incompat_override_arm_spares_an_absent_override() {
+    let (valid, doc) = build_valid_document();
+
+    let mut corrupt = valid.get_inner_data().clone();
+    corrupt.params.incompats.overrides.insert(
+        (doc.dead_period, doc.student, doc.incompat),
+        IncompatLevel::NotEnforced,
+    );
+
+    assert_arm_finds_nothing(
+        &valid,
+        &corrupt,
+        FixableInvariant::DanglingFk(Reference::Period {
+            target: doc.dead_period,
+            site: PeriodRefSite::IncompatOverride {
+                student: doc.student,
+                incompat: doc.incompat,
+            },
+        }),
+        "the live document has no override at `(dead_period, student, incompat)`",
+    );
+}
+
+#[test]
+fn student_incompat_override_arm_spares_an_absent_override() {
+    let (valid, doc) = build_valid_document();
+
+    let mut corrupt = valid.get_inner_data().clone();
+    corrupt.params.incompats.overrides.insert(
+        (doc.period, doc.dead_student, doc.incompat),
+        IncompatLevel::NotEnforced,
+    );
+
+    assert_arm_finds_nothing(
+        &valid,
+        &corrupt,
+        FixableInvariant::DanglingFk(Reference::Student {
+            target: doc.dead_student,
+            site: StudentRefSite::IncompatOverride {
+                period: doc.period,
+                incompat: doc.incompat,
+            },
+        }),
+        "the live document has no override at `(period, dead_student, incompat)`",
+    );
+}
+
+#[test]
+fn incompat_override_entry_arm_spares_an_absent_override() {
+    let (valid, doc) = build_valid_document();
+
+    let mut corrupt = valid.get_inner_data().clone();
+    corrupt.params.incompats.overrides.insert(
+        (doc.period, doc.student, doc.dead_incompat),
+        IncompatLevel::NotEnforced,
+    );
+
+    assert_arm_finds_nothing(
+        &valid,
+        &corrupt,
+        FixableInvariant::DanglingFk(Reference::Incompat {
+            target: doc.dead_incompat,
+            site: IncompatRefSite::OverrideEntry {
+                period: doc.period,
+                student: doc.student,
+            },
+        }),
+        "the live document has no override at `(period, student, dead_incompat)`",
+    );
+}
+
+#[test]
+fn incompat_override_student_not_assigned_arm_spares_an_absent_override() {
+    let (valid, doc) = build_valid_document();
+
+    // `excluded_student` is not assigned to `subject` on `other_period`,
+    // whereas `(period, student, incompat)` is a live override and
+    // `excluded_student` is assigned to `subject` on `period`.
+    let mut corrupt = valid.get_inner_data().clone();
+    corrupt.params.incompats.overrides.insert(
+        (doc.other_period, doc.excluded_student, doc.incompat),
+        IncompatLevel::Soft,
+    );
+
+    assert_arm_finds_nothing(
+        &valid,
+        &corrupt,
+        FixableInvariant::Convergence(Convergence::IncompatOverrideStudentNotAssigned {
+            period: doc.other_period,
+            student: doc.excluded_student,
+            incompat: doc.incompat,
+        }),
+        "the live document holds no override at `(other_period, excluded_student, incompat)`",
     );
 }
 

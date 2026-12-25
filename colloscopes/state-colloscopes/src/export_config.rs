@@ -1,16 +1,7 @@
-use std::collections::BTreeMap;
-
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
 use crate::ops::AnnotatedExportConfigOp;
-
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct Color {
-    pub red: u8,
-    pub green: u8,
-    pub blue: u8,
-}
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub enum PageOrientation {
@@ -18,11 +9,30 @@ pub enum PageOrientation {
     Landscape,
 }
 
+/// How teacher names are formatted in exported sheets
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub enum TeacherNameFormat {
+    #[default]
+    SurnameOnly,
+    FirstnameOnly,
+    SurnameFirstname,
+    FirstnameSurname,
+    InitialSurname,
+}
+
+/// How student names are laid out in exported sheets
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub enum StudentNameFormat {
+    #[default]
+    SurnameAndFirstname,
+    SurnameOnly,
+    FirstnameOnly,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct GlobalConfig {
-    pub background_color: Color,
-    pub stripes_color_enabled: bool,
-    pub stripes_color: Color,
+    pub teacher_name_format: TeacherNameFormat,
+    pub student_name_format: StudentNameFormat,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -35,12 +45,9 @@ pub struct ColloscopeConfig {
     pub teacher_tel_enabled: bool,
     pub teacher_tel: String,
     pub orientation: PageOrientation,
+    pub display_periods: bool,
     pub display_week_dates: bool,
     pub display_annotations: bool,
-    pub no_interrogation_color: Color,
-    pub annotation_color_enabled: bool,
-    pub annotation_color: Color,
-    pub extra_colors: BTreeMap<String, Color>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -65,36 +72,23 @@ pub struct ExportConfig {
     pub global: GlobalConfig,
     pub colloscope_enabled: bool,
     pub all_groups_enabled: bool,
-    pub automatic_groups_enabled: bool,
-    pub prefilled_groups_enabled: bool,
     pub per_group_list_enabled: bool,
     pub colloscope_config: ColloscopeConfig,
     pub all_groups_config: PerStudentGroupsConfig,
-    pub automatic_groups_config: PerStudentGroupsConfig,
-    pub prefilled_groups_config: PerStudentGroupsConfig,
     pub per_group_list_config: PerGroupListConfig,
 }
 
-// One composite presentation preference: colors, orientations and toggles are
-// choices, not content that can be added or removed, so the document order
-// treats the whole configuration as one atom. Two different configurations are
-// incomparable — including the default against a modified one.
+// One composite export preference: name formats, page orientations, sheet labels
+// and toggles are choices, not content that can be added or removed, so the
+// document order treats the whole configuration as one atom. Two different
+// configurations are incomparable — including the default against a modified one.
 collomatique_state::impl_content_ord_atom!(ExportConfig);
 
 impl Default for GlobalConfig {
     fn default() -> Self {
         Self {
-            background_color: Color {
-                red: 255,
-                green: 255,
-                blue: 255,
-            },
-            stripes_color_enabled: true,
-            stripes_color: Color {
-                red: 220,
-                green: 220,
-                blue: 230,
-            },
+            teacher_name_format: TeacherNameFormat::default(),
+            student_name_format: StudentNameFormat::default(),
         }
     }
 }
@@ -110,20 +104,9 @@ impl Default for ColloscopeConfig {
             teacher_tel_enabled: false,
             teacher_tel: String::new(),
             orientation: PageOrientation::Landscape,
+            display_periods: true,
             display_week_dates: true,
             display_annotations: true,
-            no_interrogation_color: Color {
-                red: 140,
-                green: 140,
-                blue: 140,
-            },
-            annotation_color_enabled: true,
-            annotation_color: Color {
-                red: 255,
-                green: 255,
-                blue: 0,
-            },
-            extra_colors: BTreeMap::new(),
         }
     }
 }
@@ -148,24 +131,6 @@ impl PerStudentGroupsConfig {
             show_tel: false,
         }
     }
-
-    pub fn default_automatic_groups() -> Self {
-        Self {
-            sheet_name: "Groupes automatiques".into(),
-            orientation: None,
-            show_emails: true,
-            show_tel: false,
-        }
-    }
-
-    pub fn default_prefilled_groups() -> Self {
-        Self {
-            sheet_name: "Groupes préremplis".into(),
-            orientation: None,
-            show_emails: true,
-            show_tel: false,
-        }
-    }
 }
 
 impl Default for ExportConfig {
@@ -174,31 +139,24 @@ impl Default for ExportConfig {
             global: GlobalConfig::default(),
             colloscope_enabled: true,
             all_groups_enabled: true,
-            automatic_groups_enabled: false,
-            prefilled_groups_enabled: false,
             per_group_list_enabled: true,
             colloscope_config: ColloscopeConfig::default(),
             all_groups_config: PerStudentGroupsConfig::default_all_groups(),
-            automatic_groups_config: PerStudentGroupsConfig::default_automatic_groups(),
-            prefilled_groups_config: PerStudentGroupsConfig::default_prefilled_groups(),
             per_group_list_config: PerGroupListConfig::default(),
         }
     }
 }
 
-/// Precondition errors of the forced export-config op — the carve-out subset.
-/// Export config is pure value data with no guards of any kind, so this enum is
-/// empty; kept for uniformity across the [crate::PrecheckError] family.
+/// Precondition errors of the forced export-config op — empty, because
+/// `Update` is pure value data with no guards at all.
 #[derive(Clone, Debug, PartialEq, Eq, Error)]
 pub enum ExportConfigPrecheckError {}
 
 impl crate::Data {
     /// Used internally by [crate::Data::force_apply]
     ///
-    /// Force-applies an export-config op. Export config is pure value data
-    /// with no guards of any kind, so this copy is byte-identical to the original
-    /// and its [ExportConfigPrecheckError] is empty; kept for uniformity across
-    /// the force_apply family.
+    /// Force-applies an export-config op. The whole-struct `Update` is pure
+    /// value data with no guards.
     pub(crate) fn force_apply_export_config(
         &mut self,
         export_config_op: &AnnotatedExportConfigOp,
@@ -223,22 +181,11 @@ mod tests {
     fn non_default_config() -> ExportConfig {
         ExportConfig {
             global: GlobalConfig {
-                background_color: Color {
-                    red: 1,
-                    green: 2,
-                    blue: 3,
-                },
-                stripes_color_enabled: false,
-                stripes_color: Color {
-                    red: 4,
-                    green: 5,
-                    blue: 6,
-                },
+                teacher_name_format: TeacherNameFormat::InitialSurname,
+                student_name_format: StudentNameFormat::SurnameOnly,
             },
             colloscope_enabled: false,
             all_groups_enabled: false,
-            automatic_groups_enabled: true,
-            prefilled_groups_enabled: true,
             per_group_list_enabled: false,
             colloscope_config: ColloscopeConfig {
                 sheet_name: "Feuille".into(),
@@ -249,42 +196,12 @@ mod tests {
                 teacher_tel_enabled: true,
                 teacher_tel: "tel".into(),
                 orientation: PageOrientation::Portrait,
+                display_periods: false,
                 display_week_dates: false,
                 display_annotations: false,
-                no_interrogation_color: Color {
-                    red: 7,
-                    green: 8,
-                    blue: 9,
-                },
-                annotation_color_enabled: false,
-                annotation_color: Color {
-                    red: 10,
-                    green: 11,
-                    blue: 12,
-                },
-                extra_colors: BTreeMap::from([(
-                    "Vacances".to_string(),
-                    Color {
-                        red: 13,
-                        green: 14,
-                        blue: 15,
-                    },
-                )]),
             },
             all_groups_config: PerStudentGroupsConfig {
                 sheet_name: "Tous".into(),
-                orientation: Some(PageOrientation::Landscape),
-                show_emails: false,
-                show_tel: true,
-            },
-            automatic_groups_config: PerStudentGroupsConfig {
-                sheet_name: "Auto".into(),
-                orientation: Some(PageOrientation::Portrait),
-                show_emails: false,
-                show_tel: true,
-            },
-            prefilled_groups_config: PerStudentGroupsConfig {
-                sheet_name: "Prérempli".into(),
                 orientation: Some(PageOrientation::Landscape),
                 show_emails: false,
                 show_tel: true,

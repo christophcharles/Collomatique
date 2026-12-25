@@ -8,6 +8,12 @@ pub enum StudentsUpdateOp {
         collomatique_state_colloscopes::students::Student,
     ),
     DeleteStudent(collomatique_state_colloscopes::StudentId),
+    /// Copies every student's presence/exclusion status from the source period
+    /// to each target period in one undo slot.
+    DuplicatePeriodPresence(
+        collomatique_state_colloscopes::PeriodId,
+        std::collections::BTreeSet<collomatique_state_colloscopes::PeriodId>,
+    ),
 }
 
 #[derive(Clone, Debug, Error, Serialize, Deserialize, PartialEq, Eq)]
@@ -18,6 +24,8 @@ pub enum StudentsUpdateError {
     UpdateStudent(#[from] UpdateStudentError),
     #[error(transparent)]
     DeleteStudent(#[from] DeleteStudentError),
+    #[error(transparent)]
+    DuplicatePeriodPresence(#[from] DuplicatePeriodPresenceError),
 }
 
 #[derive(Clone, Debug, Error, Serialize, Deserialize, PartialEq, Eq)]
@@ -40,22 +48,25 @@ pub enum DeleteStudentError {
     InvalidStudentId(collomatique_state_colloscopes::StudentId),
 }
 
+#[derive(Clone, Debug, Error, Serialize, Deserialize, PartialEq, Eq)]
+pub enum DuplicatePeriodPresenceError {
+    #[error("Period ID {0:?} is invalid")]
+    InvalidPeriodId(collomatique_state_colloscopes::PeriodId),
+    #[error("Source period ID {0:?} cannot also be a target period")]
+    SourceInTargets(collomatique_state_colloscopes::PeriodId),
+}
+
 impl StudentsUpdateOp {
-    pub(crate) fn apply_to_session<
-        T: collomatique_state::traits::Manager<Data = Data, Desc = Desc>,
-    >(
+    pub(crate) fn apply_to_session<T: collomatique_state::traits::Manager<Data = Data>>(
         &self,
         session: &mut CascadeSession<T>,
     ) -> Result<Option<collomatique_state_colloscopes::StudentId>, StudentsUpdateError> {
         match self {
             Self::AddNewStudent(student) => {
                 let result = session
-                    .apply(
-                        collomatique_state_colloscopes::Op::Student(
-                            collomatique_state_colloscopes::StudentOp::Add(student.clone()),
-                        ),
-                        self.get_desc(),
-                    )
+                    .apply(collomatique_state_colloscopes::Op::Student(
+                        collomatique_state_colloscopes::StudentOp::Add(student.clone()),
+                    ))
                     .map_err(|e| {
                         use collomatique_state_colloscopes::{
                             Error, FixableInvariant, PeriodRefSite, Reference,
@@ -90,15 +101,12 @@ impl StudentsUpdateOp {
             }
             Self::UpdateStudent(student_id, student) => {
                 let result = session
-                    .apply(
-                        collomatique_state_colloscopes::Op::Student(
-                            collomatique_state_colloscopes::StudentOp::Update(
-                                *student_id,
-                                student.clone(),
-                            ),
+                    .apply(collomatique_state_colloscopes::Op::Student(
+                        collomatique_state_colloscopes::StudentOp::Update(
+                            *student_id,
+                            student.clone(),
                         ),
-                        self.get_desc(),
-                    )
+                    ))
                     .map_err(|e| {
                         use collomatique_state_colloscopes::{
                             Error, FixableInvariant, InvalidOp, PeriodRefSite, PrecheckError,
@@ -147,12 +155,9 @@ impl StudentsUpdateOp {
             }
             Self::DeleteStudent(student_id) => {
                 let result = session
-                    .apply(
-                        collomatique_state_colloscopes::Op::Student(
-                            collomatique_state_colloscopes::StudentOp::Remove(*student_id),
-                        ),
-                        self.get_desc(),
-                    )
+                    .apply(collomatique_state_colloscopes::Op::Student(
+                        collomatique_state_colloscopes::StudentOp::Remove(*student_id),
+                    ))
                     .map_err(|e| {
                         use collomatique_state_colloscopes::{
                             Error, InvalidOp, PrecheckError, StudentPrecheckError,
@@ -180,18 +185,92 @@ impl StudentsUpdateOp {
 
                 Ok(None)
             }
+            Self::DuplicatePeriodPresence(source_period_id, target_period_ids) => {
+                {
+                    let params = &session.get_data().get_inner_data().params;
+                    if params
+                        .periods
+                        .find_period_position(*source_period_id)
+                        .is_none()
+                    {
+                        return Err(DuplicatePeriodPresenceError::InvalidPeriodId(
+                            *source_period_id,
+                        )
+                        .into());
+                    }
+
+                    for target_id in target_period_ids {
+                        if params.periods.find_period_position(*target_id).is_none() {
+                            return Err(
+                                DuplicatePeriodPresenceError::InvalidPeriodId(*target_id).into()
+                            );
+                        }
+                    }
+
+                    if target_period_ids.contains(source_period_id) {
+                        return Err(DuplicatePeriodPresenceError::SourceInTargets(
+                            *source_period_id,
+                        )
+                        .into());
+                    }
+                }
+
+                if target_period_ids.is_empty() {
+                    return Ok(None);
+                }
+
+                // Snapshot once before the loop (the frame rule): updating a
+                // student's excluded periods may cascade assignment/override
+                // repairs, but never adds/removes students or periods.
+                let students: Vec<_> = session
+                    .get_data()
+                    .get_inner_data()
+                    .params
+                    .students
+                    .student_map
+                    .iter()
+                    .map(|(student_id, student)| (student_id, student.clone()))
+                    .collect();
+
+                for (student_id, mut student) in students {
+                    let source_excluded = student.excluded_periods.contains(source_period_id);
+                    let mut changed = false;
+                    for &target_id in target_period_ids {
+                        if source_excluded {
+                            changed |= student.excluded_periods.insert(target_id);
+                        } else {
+                            changed |= student.excluded_periods.remove(&target_id);
+                        }
+                    }
+
+                    if changed {
+                        let result = session
+                            .apply(collomatique_state_colloscopes::Op::Student(
+                                collomatique_state_colloscopes::StudentOp::Update(
+                                    student_id, student,
+                                ),
+                            ))
+                            .expect(
+                                "the cascade repairs whatever newly excluded periods contradict",
+                            );
+                        assert!(result.is_none());
+                    }
+                }
+
+                Ok(None)
+            }
         }
     }
 
-    pub fn get_desc(&self) -> (OpCategory, String) {
-        (
-            OpCategory::Students,
-            match self {
-                StudentsUpdateOp::AddNewStudent(_desc) => "Ajouter un élève".into(),
-                StudentsUpdateOp::UpdateStudent(_id, _desc) => "Modifier un élève".into(),
-                StudentsUpdateOp::DeleteStudent(_id) => "Supprimer un élève".into(),
-            },
-        )
+    pub fn get_desc(&self) -> String {
+        match self {
+            StudentsUpdateOp::AddNewStudent(_desc) => "Ajouter un élève".into(),
+            StudentsUpdateOp::UpdateStudent(_id, _desc) => "Modifier un élève".into(),
+            StudentsUpdateOp::DeleteStudent(_id) => "Supprimer un élève".into(),
+            StudentsUpdateOp::DuplicatePeriodPresence(_source, _targets) => {
+                "Dupliquer les présences d'une période".into()
+            }
+        }
     }
 }
 
@@ -222,10 +301,11 @@ mod tests {
     use collomatique_state::AppState;
     use collomatique_state::traits::Manager;
     use collomatique_state_colloscopes::{
-        AssignmentOp, ColloscopeOp, Fix, GroupListOp, NewId, NonEmptyRangeInclusive, Op,
-        PersonWithContact, SettingsOp, StudentOp,
-        group_lists::{GroupList, GroupListFilling, GroupListParameters, PrefilledGroup},
+        AnnotatedOp, AssignmentOp, ColloscopeOp, Fix, GroupListOp, NewId, NonEmptyRangeInclusive,
+        Op, PersonWithContact, SettingsOp, StudentOp,
+        group_lists::{GroupList, GroupListParameters},
         ids::{GroupListId, Id, PeriodId, StudentId, SubjectId},
+        ops::AnnotatedStudentOp,
         students::Student,
     };
     use std::collections::{BTreeMap, BTreeSet};
@@ -267,14 +347,31 @@ mod tests {
             .clone()
     }
 
-    fn group_list_of(data: &Data, group_list: GroupListId) -> GroupList {
+    /// The group lists holding `student` in the colloscope, in id order.
+    fn placed_lists_holding(data: &Data, student: StudentId) -> Vec<GroupListId> {
         data.get_inner_data()
-            .params
-            .group_lists
-            .group_list_map
-            .get(&group_list)
-            .expect("the fixture's group list should be live")
-            .clone()
+            .colloscope
+            .group_lists_iter()
+            .filter(|(_id, placements)| placements.contains_key(&student))
+            .map(|(id, _placements)| id)
+            .collect()
+    }
+
+    /// A colloscope placement map with `student` removed — the value the
+    /// cascade is expected to write back.
+    fn placements_without(
+        data: &Data,
+        group_list: GroupListId,
+        student: StudentId,
+    ) -> BTreeMap<StudentId, u32> {
+        let mut rebuilt = data
+            .get_inner_data()
+            .colloscope
+            .group_list(group_list)
+            .cloned()
+            .expect("the fixture's group list should carry placements");
+        rebuilt.remove(&student);
+        rebuilt
     }
 
     /// The `n`-th period in display order.
@@ -285,42 +382,6 @@ mod tests {
             .period_ids()
             .nth(index)
             .unwrap_or_else(|| panic!("the fixture should have at least {} periods", index + 1))
-    }
-
-    /// The prefilled group lists holding `student`, in id order — which is the
-    /// order the cascade meets them, the reference site carrying the list id.
-    fn prefilled_lists_holding(data: &Data, student: StudentId) -> Vec<GroupListId> {
-        data.get_inner_data()
-            .params
-            .group_lists
-            .group_list_map
-            .iter()
-            .filter(|(_id, group_list)| group_list.filling().contains_student(student))
-            .map(|(id, _group_list)| id)
-            .collect()
-    }
-
-    /// A prefilled group list with `student` taken out of the group holding
-    /// them — the value the cascade is expected to write back.
-    fn prefill_without(data: &Data, group_list: GroupListId, student: StudentId) -> GroupList {
-        let old = group_list_of(data, group_list);
-        let GroupListFilling::Prefilled { groups } = old.filling() else {
-            panic!("the fixture's group list {group_list:?} should be prefilled");
-        };
-        let groups = groups
-            .iter()
-            .map(|group| PrefilledGroup {
-                students: group
-                    .students
-                    .iter()
-                    .copied()
-                    .filter(|id| *id != student)
-                    .collect(),
-            })
-            .collect();
-
-        GroupList::new(old.params().clone(), GroupListFilling::Prefilled { groups })
-            .expect("dropping a member changes neither the group count nor the names")
     }
 
     /// Every assignments row holding `student`, in key order — which is the
@@ -370,11 +431,11 @@ mod tests {
     /// Replays `ops` on a clone of `base`: the document a fixture expects,
     /// written as the elementary ops it expects the cascade to have landed —
     /// each of them valid in that order, exactly as the cascade lands them.
-    fn expected_document(base: &AppState<Data, Desc>, ops: Vec<Op>) -> AppState<Data, Desc> {
+    fn expected_document(base: &AppState<Data, String>, ops: Vec<Op>) -> AppState<Data, String> {
         let mut expected = base.clone();
         for op in ops {
             expected
-                .apply(op, (OpCategory::Students, "Expected".into()))
+                .apply(op, "Expected".into())
                 .expect("each expected op lands in the order the cascade landed it");
         }
 
@@ -384,9 +445,9 @@ mod tests {
     /// Runs one op alone on `base` and hands back what the document became and
     /// what the cascade had to repair on the way.
     fn apply_alone(
-        base: &AppState<Data, Desc>,
+        base: &AppState<Data, String>,
         op: &StudentsUpdateOp,
-    ) -> (AppState<Data, Desc>, Vec<CascadeWarning>) {
+    ) -> (AppState<Data, String>, Vec<CascadeWarning>) {
         let mut session = CascadeSession::new(base.clone());
         op.apply_to_session(&mut session)
             .unwrap_or_else(|e| panic!("{op:?} should land, got {e:?}"));
@@ -455,7 +516,7 @@ mod tests {
     fn deleting_a_student_takes_every_reference_to_them_with_it() {
         let base = hogwarts();
         let hermione = student_by_name(base.get_data(), "Granger", "Hermione");
-        let lists = prefilled_lists_holding(base.get_data(), hermione);
+        let lists = placed_lists_holding(base.get_data(), hermione);
         let rows = rows_holding(base.get_data(), hermione);
         assert_eq!(
             lists,
@@ -463,7 +524,7 @@ mod tests {
                 group_list_by_name(base.get_data(), "Liste principale"),
                 group_list_by_name(base.get_data(), "Divination"),
             ],
-            "the fixture should hold Hermione in both of its prefilled lists"
+            "the fixture should hold Hermione in both of its placed lists"
         );
         assert!(
             base.get_data()
@@ -476,30 +537,8 @@ mod tests {
         );
         assert_eq!(rows.len(), 21, "seven subjects on each of three periods");
 
-        let mut expected_fixes = vec![
-            Fix::RemoveStudentFromGroupListPrefill {
-                group_list: lists[0],
-                student: hermione,
-                rebuilt: prefill_without(base.get_data(), lists[0], hermione),
-            },
-            Fix::RemoveStudentFromGroupListPrefill {
-                group_list: lists[1],
-                student: hermione,
-                rebuilt: prefill_without(base.get_data(), lists[1], hermione),
-            },
-            Fix::ClearStudentSettings { student: hermione },
-        ];
-        let mut expected_ops = vec![
-            Op::GroupList(GroupListOp::Update(
-                lists[0],
-                prefill_without(base.get_data(), lists[0], hermione),
-            )),
-            Op::GroupList(GroupListOp::Update(
-                lists[1],
-                prefill_without(base.get_data(), lists[1], hermione),
-            )),
-            Op::Settings(SettingsOp::SetStudent(hermione, None)),
-        ];
+        let mut expected_fixes = vec![Fix::ClearStudentSettings { student: hermione }];
+        let mut expected_ops = vec![Op::Settings(SettingsOp::SetStudent(hermione, None))];
         for (period, subject, rebuilt) in rows {
             expected_fixes.push(Fix::RemoveStudentFromAssignmentRow {
                 period,
@@ -510,6 +549,15 @@ mod tests {
             expected_ops.push(Op::Assignment(AssignmentOp::SetRow(
                 period, subject, rebuilt,
             )));
+        }
+        for gl_id in lists {
+            let rebuilt = placements_without(base.get_data(), gl_id, hermione);
+            expected_fixes.push(Fix::RemoveStudentColloscopePlacement {
+                group_list: gl_id,
+                student: hermione,
+                rebuilt: rebuilt.clone(),
+            });
+            expected_ops.push(Op::Colloscope(ColloscopeOp::SetGroupList(gl_id, rebuilt)));
         }
         expected_ops.push(Op::Student(StudentOp::Remove(hermione)));
 
@@ -523,18 +571,15 @@ mod tests {
         );
     }
 
-    /// The two sites hogwarts cannot show, on a document small enough to read
-    /// whole: an automatic group list that *excludes* the student, and a
-    /// colloscope row that places them in a group. Deleting them lifts the
-    /// exclusion and takes their placement out of the row — the other placed
-    /// student stays, which is what makes the rebuilt map worth asserting.
+    /// Deleting a student takes their placement out of a colloscope row — the
+    /// other placed student stays, which is what makes the rebuilt map worth
+    /// asserting.
     #[test]
-    fn deleting_a_student_lifts_their_exclusion_and_takes_their_colloscope_place() {
+    fn deleting_a_student_takes_their_colloscope_place() {
         let mut base = AppState::new(Data::default());
         let hermione = add_student(&mut base, "Granger", "Hermione");
         let ron = add_student(&mut base, "Weasley", "Ron");
-        let excluding = add_automatic_list(&mut base, "Sortilèges", BTreeSet::from([hermione]));
-        let placing = add_automatic_list(&mut base, "Astronomie", BTreeSet::new());
+        let placing = add_group_list(&mut base, "Astronomie");
         set_placements(
             &mut base,
             placing,
@@ -546,28 +591,17 @@ mod tests {
 
         assert_eq!(
             fixes(&warnings),
-            vec![
-                Fix::RemoveStudentGroupListExclusion {
-                    group_list: excluding,
-                    student: hermione,
-                    rebuilt: automatic_list("Sortilèges", BTreeSet::new()),
-                },
-                Fix::RemoveStudentColloscopePlacement {
-                    group_list: placing,
-                    student: hermione,
-                    rebuilt: BTreeMap::from([(ron, 1)]),
-                },
-            ],
+            vec![Fix::RemoveStudentColloscopePlacement {
+                group_list: placing,
+                student: hermione,
+                rebuilt: BTreeMap::from([(ron, 1)]),
+            }],
         );
         assert_eq!(
             state.get_data(),
             expected_document(
                 &base,
                 vec![
-                    Op::GroupList(GroupListOp::Update(
-                        excluding,
-                        automatic_list("Sortilèges", BTreeSet::new()),
-                    )),
                     Op::Colloscope(ColloscopeOp::SetGroupList(
                         placing,
                         BTreeMap::from([(ron, 1)]),
@@ -654,7 +688,7 @@ mod tests {
         );
 
         assert_eq!(session.get_data(), base.get_data());
-        let (_state, warnings) = session.commit((OpCategory::Students, "Rien".into()));
+        let (_state, warnings) = session.commit("Rien".into());
         assert!(warnings.is_empty(), "nothing was applied: {warnings:?}");
     }
 
@@ -694,48 +728,363 @@ mod tests {
         assert_eq!(session.get_data(), base.get_data());
     }
 
+    fn landed_ops(state: &AppState<Data, String>) -> Vec<AnnotatedOp> {
+        state
+            .get_last_op()
+            .expect("a committed composite always leaves its history slot")
+            .inner()
+            .iter()
+            .map(|reversible| reversible.inner().clone())
+            .collect()
+    }
+
+    /// Copying presence from one period to multiple targets updates both
+    /// directions (present -> excluded and excluded -> present) in a single
+    /// undo slot, and skips students whose exclusion status already matches.
+    #[test]
+    fn duplicating_period_presence_copies_both_directions_to_multiple_targets_in_one_undo_slot() {
+        let mut base = hogwarts();
+        let first = period_at(base.get_data(), 0);
+        let second = period_at(base.get_data(), 1);
+        let third = period_at(base.get_data(), 2);
+
+        let hermione = student_by_name(base.get_data(), "Granger", "Hermione");
+        let harry = student_by_name(base.get_data(), "Potter", "Harry");
+        let ron = student_by_name(base.get_data(), "Weasley", "Ron");
+
+        // Exclude Hermione from `first` (she will become excluded on `second` and `third`).
+        // Exclude Harry from `second` and `third` (he is present on `first`, so he becomes
+        // present on both `second` and `third`).
+        // Leave Ron present on all three periods (untouched).
+        for (student_id, excluded_periods) in [
+            (hermione, BTreeSet::from([first])),
+            (harry, BTreeSet::from([second, third])),
+        ] {
+            for &period_id in &excluded_periods {
+                for (_p, subject, rebuilt) in rows_holding(base.get_data(), student_id)
+                    .into_iter()
+                    .filter(|(p, _, _)| *p == period_id)
+                {
+                    base.apply(
+                        Op::Assignment(AssignmentOp::SetRow(period_id, subject, rebuilt)),
+                        "Préparation".into(),
+                    )
+                    .expect("clearing assignments before excluding student");
+                }
+            }
+            let mut updated = student_of(base.get_data(), student_id);
+            updated.excluded_periods = excluded_periods;
+            base.apply(
+                Op::Student(StudentOp::Update(student_id, updated)),
+                "Préparation".into(),
+            )
+            .expect("updating student exclusions");
+        }
+
+        // Also clear Hermione's assignments on `second` and `third` beforehand so this test
+        // checks pure presence duplication without cascade warnings.
+        for target in [second, third] {
+            for (_p, subject, rebuilt) in rows_holding(base.get_data(), hermione)
+                .into_iter()
+                .filter(|(p, _, _)| *p == target)
+            {
+                base.apply(
+                    Op::Assignment(AssignmentOp::SetRow(target, subject, rebuilt)),
+                    "Préparation".into(),
+                )
+                .expect("clearing Hermione's target assignments");
+            }
+        }
+
+        let op = StudentsUpdateOp::DuplicatePeriodPresence(first, BTreeSet::from([second, third]));
+        let (mut state, warnings) = apply_alone(&base, &op);
+
+        assert!(warnings.is_empty(), "nothing to repair: {warnings:?}");
+        assert_eq!(
+            state.get_undo_name().map(String::as_str),
+            Some("Dupliquer les présences d'une période"),
+        );
+
+        let mut expected_hermione = student_of(base.get_data(), hermione);
+        expected_hermione.excluded_periods = BTreeSet::from([first, second, third]);
+        let mut expected_harry = student_of(base.get_data(), harry);
+        expected_harry.excluded_periods = BTreeSet::new();
+
+        assert_eq!(student_of(state.get_data(), hermione), expected_hermione);
+        assert_eq!(student_of(state.get_data(), harry), expected_harry);
+        assert_eq!(
+            student_of(state.get_data(), ron),
+            student_of(base.get_data(), ron),
+        );
+
+        // Only Hermione and Harry changed; untouched students must not emit ops.
+        let ops = landed_ops(&state);
+        assert_eq!(
+            ops.len(),
+            2,
+            "only the two changed students emit updates: {ops:?}"
+        );
+        assert!(
+            ops.contains(&AnnotatedOp::Student(AnnotatedStudentOp::Update(
+                hermione,
+                expected_hermione,
+            )))
+        );
+        assert!(
+            ops.contains(&AnnotatedOp::Student(AnnotatedStudentOp::Update(
+                harry,
+                expected_harry,
+            )))
+        );
+
+        // One undo restores all students completely.
+        state
+            .undo()
+            .expect("duplicating period presence lands as a single undo slot");
+        assert_eq!(state.get_data(), base.get_data());
+    }
+
+    /// When a student is excluded on the source period and assigned to subjects
+    /// on a target period, duplicating presence cascades the removal of their
+    /// assignments on the target period and reports the repairs, while leaving
+    /// non-target periods untouched.
+    #[test]
+    fn duplicating_period_presence_cascades_assignment_cleanup_for_newly_excluded_student() {
+        let mut base = hogwarts();
+        let first = period_at(base.get_data(), 0);
+        let second = period_at(base.get_data(), 1);
+        let third = period_at(base.get_data(), 2);
+        let hermione = student_by_name(base.get_data(), "Granger", "Hermione");
+
+        // Exclude Hermione from `first` only.
+        for (_p, subject, rebuilt) in rows_holding(base.get_data(), hermione)
+            .into_iter()
+            .filter(|(p, _, _)| *p == first)
+        {
+            base.apply(
+                Op::Assignment(AssignmentOp::SetRow(first, subject, rebuilt)),
+                "Préparation".into(),
+            )
+            .expect("clearing Hermione's first-period assignments");
+        }
+        let mut hermione_away_first = student_of(base.get_data(), hermione);
+        hermione_away_first.excluded_periods.insert(first);
+        base.apply(
+            Op::Student(StudentOp::Update(hermione, hermione_away_first)),
+            "Préparation".into(),
+        )
+        .expect("excluding Hermione from first period");
+
+        let second_rows: Vec<_> = rows_holding(base.get_data(), hermione)
+            .into_iter()
+            .filter(|(p, _, _)| *p == second)
+            .collect();
+        assert_eq!(second_rows.len(), 7, "Hermione takes seven subjects on P2");
+        let third_rows_before: Vec<_> = rows_holding(base.get_data(), hermione)
+            .into_iter()
+            .filter(|(p, _, _)| *p == third)
+            .collect();
+        assert_eq!(
+            third_rows_before.len(),
+            7,
+            "Hermione takes seven subjects on P3"
+        );
+
+        let op = StudentsUpdateOp::DuplicatePeriodPresence(first, BTreeSet::from([second]));
+        let (mut state, warnings) = apply_alone(&base, &op);
+
+        assert_eq!(
+            fixes(&warnings),
+            second_rows
+                .iter()
+                .map(
+                    |(period, subject, rebuilt)| Fix::RemoveStudentFromAssignmentRow {
+                        period: *period,
+                        subject: *subject,
+                        student: hermione,
+                        rebuilt: rebuilt.clone(),
+                    }
+                )
+                .collect::<Vec<_>>(),
+        );
+
+        let mut expected_hermione = student_of(base.get_data(), hermione);
+        expected_hermione.excluded_periods.insert(second);
+        let mut expected_ops: Vec<_> = second_rows
+            .into_iter()
+            .map(|(period, subject, rebuilt)| {
+                Op::Assignment(AssignmentOp::SetRow(period, subject, rebuilt))
+            })
+            .collect();
+        expected_ops.push(Op::Student(StudentOp::Update(hermione, expected_hermione)));
+
+        assert_eq!(
+            state.get_data(),
+            expected_document(&base, expected_ops).get_data(),
+        );
+        // Third period assignments remain untouched.
+        assert_eq!(
+            rows_holding(state.get_data(), hermione)
+                .into_iter()
+                .filter(|(p, _, _)| *p == third)
+                .count(),
+            7,
+        );
+
+        // Single undo restores both exclusions and cascaded assignment rows.
+        state.undo().expect("single undo should succeed");
+        assert_eq!(state.get_data(), base.get_data());
+    }
+
+    /// When all students already have the same presence status on targets as on
+    /// the source, no elementary ops and no warnings are emitted.
+    #[test]
+    fn duplicating_period_presence_with_no_differences_or_empty_targets_is_a_no_op() {
+        let base = hogwarts();
+        let first = period_at(base.get_data(), 0);
+        let second = period_at(base.get_data(), 1);
+        let third = period_at(base.get_data(), 2);
+
+        // In Hogwarts, every student is present on all periods, so copying P1 -> {P2, P3}
+        // touches nobody.
+        let (state, warnings) = apply_alone(
+            &base,
+            &StudentsUpdateOp::DuplicatePeriodPresence(first, BTreeSet::from([second, third])),
+        );
+        assert!(warnings.is_empty(), "nothing to repair: {warnings:?}");
+        assert_eq!(state.get_data(), base.get_data());
+        assert!(landed_ops(&state).is_empty());
+
+        // Empty targets on a valid source is also a clean no-op.
+        let (state, warnings) = apply_alone(
+            &base,
+            &StudentsUpdateOp::DuplicatePeriodPresence(first, BTreeSet::new()),
+        );
+        assert!(warnings.is_empty(), "nothing to repair: {warnings:?}");
+        assert_eq!(state.get_data(), base.get_data());
+        assert!(landed_ops(&state).is_empty());
+    }
+
+    /// Invalid source, invalid target, and source-in-targets are rejected
+    /// atomically before any student is mutated.
+    #[test]
+    fn duplicating_period_presence_rejects_invalid_periods_and_source_in_targets_atomically() {
+        let mut base = hogwarts();
+        let first = period_at(base.get_data(), 0);
+        let second = period_at(base.get_data(), 1);
+        let hermione = student_by_name(base.get_data(), "Granger", "Hermione");
+
+        // Give Hermione an exclusion on `first` so a non-atomic implementation
+        // would have mutated `second` before noticing a later bad target.
+        for (_p, subject, rebuilt) in rows_holding(base.get_data(), hermione)
+            .into_iter()
+            .filter(|(p, _, _)| *p == first)
+        {
+            base.apply(
+                Op::Assignment(AssignmentOp::SetRow(first, subject, rebuilt)),
+                "Préparation".into(),
+            )
+            .expect("clearing Hermione's first-period assignments");
+        }
+        let mut hermione_away = student_of(base.get_data(), hermione);
+        hermione_away.excluded_periods.insert(first);
+        base.apply(
+            Op::Student(StudentOp::Update(hermione, hermione_away)),
+            "Préparation".into(),
+        )
+        .expect("excluding Hermione from first period");
+
+        let mut session = CascadeSession::new(base.clone());
+        for (op, expected) in [
+            (
+                StudentsUpdateOp::DuplicatePeriodPresence(dangling_period(), BTreeSet::new()),
+                DuplicatePeriodPresenceError::InvalidPeriodId(dangling_period()),
+            ),
+            (
+                StudentsUpdateOp::DuplicatePeriodPresence(
+                    dangling_period(),
+                    BTreeSet::from([second]),
+                ),
+                DuplicatePeriodPresenceError::InvalidPeriodId(dangling_period()),
+            ),
+            (
+                StudentsUpdateOp::DuplicatePeriodPresence(
+                    dangling_period(),
+                    BTreeSet::from([dangling_period()]),
+                ),
+                DuplicatePeriodPresenceError::InvalidPeriodId(dangling_period()),
+            ),
+            (
+                StudentsUpdateOp::DuplicatePeriodPresence(
+                    first,
+                    BTreeSet::from([second, dangling_period()]),
+                ),
+                DuplicatePeriodPresenceError::InvalidPeriodId(dangling_period()),
+            ),
+            (
+                StudentsUpdateOp::DuplicatePeriodPresence(first, BTreeSet::from([first])),
+                DuplicatePeriodPresenceError::SourceInTargets(first),
+            ),
+            (
+                StudentsUpdateOp::DuplicatePeriodPresence(first, BTreeSet::from([second, first])),
+                DuplicatePeriodPresenceError::SourceInTargets(first),
+            ),
+            (
+                StudentsUpdateOp::DuplicatePeriodPresence(
+                    first,
+                    BTreeSet::from([first, dangling_period()]),
+                ),
+                DuplicatePeriodPresenceError::InvalidPeriodId(dangling_period()),
+            ),
+        ] {
+            assert_eq!(
+                op.apply_to_session(&mut session).unwrap_err(),
+                StudentsUpdateError::DuplicatePeriodPresence(expected),
+                "{op:?}",
+            );
+            assert_eq!(
+                session.get_data(),
+                base.get_data(),
+                "failed op must not mutate session: {op:?}",
+            );
+        }
+
+        let (_state, warnings) = session.commit("Rien".into());
+        assert!(warnings.is_empty(), "nothing was applied: {warnings:?}");
+    }
+
     // ---- The tiny document of the exclusion/colloscope fixture.
 
-    fn add_student(base: &mut AppState<Data, Desc>, surname: &str, firstname: &str) -> StudentId {
+    fn add_student(base: &mut AppState<Data, String>, surname: &str, firstname: &str) -> StudentId {
         match base.apply(
             Op::Student(StudentOp::Add(new_student(
                 surname,
                 firstname,
                 BTreeSet::new(),
             ))),
-            (OpCategory::Students, "Préparation".into()),
+            "Préparation".into(),
         ) {
             Ok(Some(NewId::StudentId(id))) => id,
             other => panic!("adding a student should hand back its id, got {other:?}"),
         }
     }
 
-    /// An automatic group list with two unnamed groups, excluding `excluded`.
-    fn automatic_list(name: &str, excluded: BTreeSet<StudentId>) -> GroupList {
-        GroupList::new(
-            GroupListParameters {
-                name: name.into(),
-                students_per_group: NonEmptyRangeInclusive::new(
-                    NonZeroU32::new(1).unwrap()..=NonZeroU32::new(3).unwrap(),
-                )
-                .expect("statically non-empty"),
-                group_names: vec![None, None],
-            },
-            GroupListFilling::Automatic {
-                excluded_students: excluded,
-            },
-        )
-        .expect("an automatic filling never constrains the group count")
+    /// A group list with two unnamed groups.
+    fn make_group_list(name: &str) -> GroupList {
+        GroupList::from_params(GroupListParameters {
+            name: name.into(),
+            students_per_group: NonEmptyRangeInclusive::new(
+                NonZeroU32::new(1).unwrap()..=NonZeroU32::new(3).unwrap(),
+            )
+            .expect("statically non-empty"),
+            group_names: vec![None, None],
+        })
     }
 
-    fn add_automatic_list(
-        base: &mut AppState<Data, Desc>,
-        name: &str,
-        excluded: BTreeSet<StudentId>,
-    ) -> GroupListId {
+    fn add_group_list(base: &mut AppState<Data, String>, name: &str) -> GroupListId {
         match base.apply(
-            Op::GroupList(GroupListOp::Add(automatic_list(name, excluded))),
-            (OpCategory::GroupLists, "Préparation".into()),
+            Op::GroupList(GroupListOp::Add(make_group_list(name))),
+            "Préparation".into(),
         ) {
             Ok(Some(NewId::GroupListId(id))) => id,
             other => panic!("adding a group list should hand back its id, got {other:?}"),
@@ -743,13 +1092,13 @@ mod tests {
     }
 
     fn set_placements(
-        base: &mut AppState<Data, Desc>,
+        base: &mut AppState<Data, String>,
         group_list: GroupListId,
         placements: BTreeMap<StudentId, u32>,
     ) {
         base.apply(
             Op::Colloscope(ColloscopeOp::SetGroupList(group_list, placements)),
-            (OpCategory::Colloscope, "Préparation".into()),
+            "Préparation".into(),
         )
         .expect("placing live students in a live automatic list breaks nothing");
     }

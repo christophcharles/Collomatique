@@ -12,25 +12,27 @@
 //! ever travels out of rust.
 //!
 //! This module opens with the periodicity family, which is what the subjects
-//! need, [TimeSlot], which the incompatibilities hand out, the settings
-//! vocabulary — [Enforcement] and [Limit] — which the settings and balancing
-//! read surfaces hand out, and [Color] and [Orientation], which the export
-//! configuration hands out. The fillings of the group lists — [Filling] and
-//! its two subclasses — are the first leaf values that hold python objects,
-//! and they land with the collections that hand them out, which is the rest
-//! of this module's rule.
+//! need, [TimeSlot] and [IncompatLevel], which the incompatibilities hand out,
+//! the settings vocabulary — [Enforcement] and [Limit] — which the settings and
+//! balancing read surfaces hand out, and [Color], [Orientation] and
+//! [TextOrientation], which the export configuration hands out.
 
 use std::num::NonZeroU32;
 
-use pyo3::exceptions::{PyTypeError, PyValueError};
+use pyo3::exceptions::PyValueError;
 use pyo3::prelude::*;
-use pyo3::types::{PyFrozenSet, PyTuple};
+use pyo3::types::PyTuple;
 
-use crate::handles::shown;
-
-use collomatique_state_colloscopes::export_config::{Color as RawColor, PageOrientation};
+use collomatique_state_colloscopes::display_config::Color as RawColor;
+use collomatique_state_colloscopes::export_config::{
+    PageOrientation, StudentNameFormat as RawStudentNameFormat,
+    TeacherNameFormat as RawTeacherNameFormat,
+};
 use collomatique_state_colloscopes::settings::SoftParam;
-use collomatique_state_colloscopes::{NonEmptyRangeInclusive, SubjectPeriodicity};
+use collomatique_state_colloscopes::{
+    IncompatLevel as RawIncompatLevel, NonEmptyRangeInclusive, SubjectPeriodicity,
+    TextOrientation as RawTextOrientation,
+};
 
 /// A day of the week
 ///
@@ -707,6 +709,72 @@ impl TimeSlot {
     }
 }
 
+/// How strongly a schedule incompatibility is enforced
+///
+/// The three levels are class attributes — `clm.IncompatLevel.HARD` — and a
+/// read hands back the member itself: pyo3 keeps one object per level, so two
+/// reads of the same level are the same object.
+///
+/// `repr` echoes the member's identifier, like [Orientation]'s does; `str` is
+/// the french word the application shows — « Stricte », « Souple » or
+/// « Non appliquée ».
+#[pyclass(module = "collomatique", frozen, eq, hash, from_py_object)]
+#[derive(Clone, Copy, PartialEq, Eq, Hash)]
+pub enum IncompatLevel {
+    #[pyo3(name = "HARD")]
+    Hard,
+    #[pyo3(name = "SOFT")]
+    Soft,
+    #[pyo3(name = "NOT_ENFORCED")]
+    NotEnforced,
+}
+
+#[pymethods]
+impl IncompatLevel {
+    fn __repr__(&self) -> &'static str {
+        self.spelling()
+    }
+
+    /// The french label the application shows for this enforcement level
+    fn __str__(&self) -> &'static str {
+        match self {
+            IncompatLevel::Hard => "Stricte",
+            IncompatLevel::Soft => "Souple",
+            IncompatLevel::NotEnforced => "Non appliquée",
+        }
+    }
+}
+
+impl IncompatLevel {
+    /// The level as `repr` spells it, the way the class attribute is named
+    pub(crate) fn spelling(self) -> &'static str {
+        match self {
+            IncompatLevel::Hard => "IncompatLevel.HARD",
+            IncompatLevel::Soft => "IncompatLevel.SOFT",
+            IncompatLevel::NotEnforced => "IncompatLevel.NOT_ENFORCED",
+        }
+    }
+
+    /// The python level for one model level, written as a match so that a new
+    /// variant over there is a compile error here
+    pub(crate) fn from_model(level: RawIncompatLevel) -> IncompatLevel {
+        match level {
+            RawIncompatLevel::Hard => IncompatLevel::Hard,
+            RawIncompatLevel::Soft => IncompatLevel::Soft,
+            RawIncompatLevel::NotEnforced => IncompatLevel::NotEnforced,
+        }
+    }
+
+    /// The model level for one python level
+    pub(crate) fn to_model(self) -> RawIncompatLevel {
+        match self {
+            IncompatLevel::Hard => RawIncompatLevel::Hard,
+            IncompatLevel::Soft => RawIncompatLevel::Soft,
+            IncompatLevel::NotEnforced => RawIncompatLevel::NotEnforced,
+        }
+    }
+}
+
 /// Whether a goal is an objective or a hard constraint
 ///
 /// One vocabulary for every `SoftParam` in the model:
@@ -912,6 +980,185 @@ impl Orientation {
     }
 }
 
+/// How the text of a slot's cells is laid out in the colloscope sheet
+///
+/// The same shape as [Orientation]: two class attributes,
+/// `clm.TextOrientation.VERTICAL`, one object per member. `repr` echoes the
+/// member's identifier and `str` is the french word, « Horizontal » or
+/// « Vertical ».
+#[pyclass(module = "collomatique", frozen, eq, hash, from_py_object)]
+#[derive(Clone, Copy, PartialEq, Eq, Hash)]
+pub enum TextOrientation {
+    #[pyo3(name = "HORIZONTAL")]
+    Horizontal,
+    #[pyo3(name = "VERTICAL")]
+    Vertical,
+}
+
+#[pymethods]
+impl TextOrientation {
+    fn __repr__(&self) -> &'static str {
+        match self {
+            TextOrientation::Horizontal => "TextOrientation.HORIZONTAL",
+            TextOrientation::Vertical => "TextOrientation.VERTICAL",
+        }
+    }
+
+    /// The french word for the orientation
+    fn __str__(&self) -> &'static str {
+        match self {
+            TextOrientation::Horizontal => "Horizontal",
+            TextOrientation::Vertical => "Vertical",
+        }
+    }
+}
+
+impl TextOrientation {
+    /// The python orientation for one model orientation, as a match so that a
+    /// new variant over there is a compile error here
+    pub(crate) fn from_model(orientation: RawTextOrientation) -> TextOrientation {
+        match orientation {
+            RawTextOrientation::Horizontal => TextOrientation::Horizontal,
+            RawTextOrientation::Vertical => TextOrientation::Vertical,
+        }
+    }
+
+    /// The model orientation for one python orientation
+    pub(crate) fn to_model(self) -> RawTextOrientation {
+        match self {
+            TextOrientation::Horizontal => RawTextOrientation::Horizontal,
+            TextOrientation::Vertical => RawTextOrientation::Vertical,
+        }
+    }
+}
+
+/// How teacher names are formatted in exported sheets
+///
+/// Five class attributes — `clm.TeacherNameFormat.SURNAME_ONLY`, and so on —
+/// one object per member. `repr` echoes the member's identifier and `str` is
+/// the french label the application shows in its export settings dropdown.
+#[pyclass(module = "collomatique", frozen, eq, hash, from_py_object)]
+#[derive(Clone, Copy, PartialEq, Eq, Hash)]
+pub enum TeacherNameFormat {
+    #[pyo3(name = "SURNAME_ONLY")]
+    SurnameOnly,
+    #[pyo3(name = "FIRSTNAME_ONLY")]
+    FirstnameOnly,
+    #[pyo3(name = "SURNAME_FIRSTNAME")]
+    SurnameFirstname,
+    #[pyo3(name = "FIRSTNAME_SURNAME")]
+    FirstnameSurname,
+    #[pyo3(name = "INITIAL_SURNAME")]
+    InitialSurname,
+}
+
+#[pymethods]
+impl TeacherNameFormat {
+    fn __repr__(&self) -> &'static str {
+        match self {
+            TeacherNameFormat::SurnameOnly => "TeacherNameFormat.SURNAME_ONLY",
+            TeacherNameFormat::FirstnameOnly => "TeacherNameFormat.FIRSTNAME_ONLY",
+            TeacherNameFormat::SurnameFirstname => "TeacherNameFormat.SURNAME_FIRSTNAME",
+            TeacherNameFormat::FirstnameSurname => "TeacherNameFormat.FIRSTNAME_SURNAME",
+            TeacherNameFormat::InitialSurname => "TeacherNameFormat.INITIAL_SURNAME",
+        }
+    }
+
+    /// The french label the application shows for this teacher name format
+    fn __str__(&self) -> &'static str {
+        match self {
+            TeacherNameFormat::SurnameOnly => "Nom",
+            TeacherNameFormat::FirstnameOnly => "Prénom",
+            TeacherNameFormat::SurnameFirstname => "Nom Prénom",
+            TeacherNameFormat::FirstnameSurname => "Prénom Nom",
+            TeacherNameFormat::InitialSurname => "P. Nom",
+        }
+    }
+}
+
+impl TeacherNameFormat {
+    /// The python format for one model format, written as a match so that a new
+    /// variant over there is a compile error here
+    pub(crate) fn from_model(format: RawTeacherNameFormat) -> TeacherNameFormat {
+        match format {
+            RawTeacherNameFormat::SurnameOnly => TeacherNameFormat::SurnameOnly,
+            RawTeacherNameFormat::FirstnameOnly => TeacherNameFormat::FirstnameOnly,
+            RawTeacherNameFormat::SurnameFirstname => TeacherNameFormat::SurnameFirstname,
+            RawTeacherNameFormat::FirstnameSurname => TeacherNameFormat::FirstnameSurname,
+            RawTeacherNameFormat::InitialSurname => TeacherNameFormat::InitialSurname,
+        }
+    }
+
+    /// The model format for one python format
+    pub(crate) fn to_model(self) -> RawTeacherNameFormat {
+        match self {
+            TeacherNameFormat::SurnameOnly => RawTeacherNameFormat::SurnameOnly,
+            TeacherNameFormat::FirstnameOnly => RawTeacherNameFormat::FirstnameOnly,
+            TeacherNameFormat::SurnameFirstname => RawTeacherNameFormat::SurnameFirstname,
+            TeacherNameFormat::FirstnameSurname => RawTeacherNameFormat::FirstnameSurname,
+            TeacherNameFormat::InitialSurname => RawTeacherNameFormat::InitialSurname,
+        }
+    }
+}
+
+/// How student names are laid out in exported sheets
+///
+/// Three class attributes — `clm.StudentNameFormat.SURNAME_AND_FIRSTNAME`, and
+/// so on — one object per member. `repr` echoes the member's identifier and
+/// `str` is the french label the application shows in its export settings
+/// dropdown.
+#[pyclass(module = "collomatique", frozen, eq, hash, from_py_object)]
+#[derive(Clone, Copy, PartialEq, Eq, Hash)]
+pub enum StudentNameFormat {
+    #[pyo3(name = "SURNAME_AND_FIRSTNAME")]
+    SurnameAndFirstname,
+    #[pyo3(name = "SURNAME_ONLY")]
+    SurnameOnly,
+    #[pyo3(name = "FIRSTNAME_ONLY")]
+    FirstnameOnly,
+}
+
+#[pymethods]
+impl StudentNameFormat {
+    fn __repr__(&self) -> &'static str {
+        match self {
+            StudentNameFormat::SurnameAndFirstname => "StudentNameFormat.SURNAME_AND_FIRSTNAME",
+            StudentNameFormat::SurnameOnly => "StudentNameFormat.SURNAME_ONLY",
+            StudentNameFormat::FirstnameOnly => "StudentNameFormat.FIRSTNAME_ONLY",
+        }
+    }
+
+    /// The french label the application shows for this student name format
+    fn __str__(&self) -> &'static str {
+        match self {
+            StudentNameFormat::SurnameAndFirstname => "Nom et prénom",
+            StudentNameFormat::SurnameOnly => "Nom uniquement",
+            StudentNameFormat::FirstnameOnly => "Prénom uniquement",
+        }
+    }
+}
+
+impl StudentNameFormat {
+    /// The python format for one model format, written as a match so that a new
+    /// variant over there is a compile error here
+    pub(crate) fn from_model(format: RawStudentNameFormat) -> StudentNameFormat {
+        match format {
+            RawStudentNameFormat::SurnameAndFirstname => StudentNameFormat::SurnameAndFirstname,
+            RawStudentNameFormat::SurnameOnly => StudentNameFormat::SurnameOnly,
+            RawStudentNameFormat::FirstnameOnly => StudentNameFormat::FirstnameOnly,
+        }
+    }
+
+    /// The model format for one python format
+    pub(crate) fn to_model(self) -> RawStudentNameFormat {
+        match self {
+            StudentNameFormat::SurnameAndFirstname => RawStudentNameFormat::SurnameAndFirstname,
+            StudentNameFormat::SurnameOnly => RawStudentNameFormat::SurnameOnly,
+            StudentNameFormat::FirstnameOnly => RawStudentNameFormat::FirstnameOnly,
+        }
+    }
+}
+
 /// A color, as its red, green and blue channels
 ///
 /// A plain value a script builds and compares — the background of a sheet, the
@@ -1012,218 +1259,12 @@ impl Color {
     }
 }
 
-/// The base class of the two fillings of a group list
-///
-/// A group list is either filled by hand — its groups are fixed sets of
-/// students — or by the solver, which places the students itself. Those are
-/// the two subclasses, so `isinstance(f, Filling)` catches both of them. It
-/// has no constructor of its own: every filling is one of the subclasses, and
-/// `collomatique.Filling()` raises `TypeError`.
-///
-/// The sum keeps its two shapes in python rather than flattening, because a
-/// flat encoding of a sum type has two states that mean nothing — both shapes
-/// set, or neither.
-#[pyclass(module = "collomatique", subclass, frozen)]
-pub struct Filling;
-
-/// Groups filled by the solver, minus the students it must skip
-///
-/// The automatic filling of a group list: the solver places every student but
-/// the excluded ones. The exclusions are a frozenset of `Student` handles or
-/// `StudentId`s:
-///
-/// ```python
-/// clm.AutomaticGroups(excluded_students={ron})
-/// ```
-///
-/// The students are python objects rather than model data, because resolving
-/// them needs a document and a leaf value has none: they are checked when the
-/// value is used, like every other entity reference of the api. So nothing is
-/// refused here but a value that cannot be iterated over.
-///
-/// `==` and `hash` compare the frozenset, so two fillings naming the same
-/// students, one by handle and one by id, do *not* compare equal — a leaf
-/// value stores what it was given, and a handle and an id hash differently.
-#[pyclass(module = "collomatique", extends = Filling, frozen)]
-pub struct AutomaticGroups {
-    /// The students the automatic filling must skip, as a python frozenset
-    pub(crate) excluded_students: Py<PyFrozenSet>,
-}
-
-#[pymethods]
-impl AutomaticGroups {
-    #[new]
-    #[pyo3(signature = (excluded_students = None))]
-    fn new(
-        py: Python<'_>,
-        excluded_students: Option<&Bound<'_, PyAny>>,
-    ) -> PyResult<PyClassInitializer<Self>> {
-        let set = match excluded_students {
-            Some(excluded_students) => {
-                let items = excluded_students.try_iter().map_err(|_| {
-                    PyTypeError::new_err(format!(
-                        "an AutomaticGroups' excluded_students is a set of students, \
-                         and {} is not one",
-                        shown(excluded_students, "that value"),
-                    ))
-                })?;
-                PyFrozenSet::new(excluded_students.py(), items.collect::<PyResult<Vec<_>>>()?)?
-            }
-            None => PyFrozenSet::empty(py)?,
-        };
-
-        Ok(AutomaticGroups {
-            excluded_students: set.into(),
-        }
-        .init())
-    }
-
-    #[classattr]
-    #[allow(non_upper_case_globals)]
-    const __match_args__: (&'static str,) = ("excluded_students",);
-
-    /// The students the automatic filling must skip, as a frozenset of
-    /// `Student` handles or `StudentId`s
-    #[getter]
-    fn excluded_students(&self, py: Python<'_>) -> Py<PyFrozenSet> {
-        self.excluded_students.clone_ref(py)
-    }
-
-    fn __eq__(&self, py: Python<'_>, other: &Bound<'_, PyAny>) -> bool {
-        match other.cast::<AutomaticGroups>() {
-            Ok(other) => self
-                .excluded_students
-                .bind(py)
-                .eq(other.get().excluded_students.bind(py))
-                .unwrap_or(false),
-            Err(_) => false,
-        }
-    }
-
-    fn __hash__(&self, py: Python<'_>) -> PyResult<u64> {
-        self.excluded_students
-            .bind(py)
-            .hash()
-            .map(|hash| hash as u64)
-    }
-
-    fn __repr__(&self, py: Python<'_>) -> PyResult<String> {
-        Ok(format!(
-            "AutomaticGroups(excluded_students={})",
-            self.excluded_students.bind(py).repr()?,
-        ))
-    }
-}
-
-/// Groups filled by hand, one set of students per group
-///
-/// The prefilled filling of a group list: group `i` is entry `i` of `groups`,
-/// a tuple of frozensets of `Student` handles or `StudentId`s:
-///
-/// ```python
-/// clm.PrefilledGroups(({harry, hermione}, {ron}))
-/// ```
-///
-/// The group count and the duplicate check — no student may appear in two
-/// groups — are `GroupList::new`'s own, and the count needs the group names,
-/// so nothing is checked here: the constructor takes any iterable of
-/// iterables and freezes each of them. `==` and `hash` compare the tuple, so
-/// two fillings naming the same students, one by handle and one by id, do
-/// *not* compare equal.
-#[pyclass(module = "collomatique", extends = Filling, frozen)]
-pub struct PrefilledGroups {
-    /// One frozenset of students per group, in group order
-    pub(crate) groups: Py<PyTuple>,
-}
-
-#[pymethods]
-impl PrefilledGroups {
-    #[new]
-    fn new(groups: &Bound<'_, PyAny>) -> PyResult<PyClassInitializer<Self>> {
-        let items = groups.try_iter().map_err(|_| {
-            PyTypeError::new_err(format!(
-                "a PrefilledGroups' groups is a collection of collections of students, \
-                 and {} is not one",
-                shown(groups, "that value"),
-            ))
-        })?;
-        let mut frozen = Vec::new();
-        for group in items {
-            let group = group?;
-            let members = group.try_iter().map_err(|_| {
-                PyTypeError::new_err(format!(
-                    "a PrefilledGroups' groups holds collections of students, \
-                     and {} is not one",
-                    shown(&group, "that value"),
-                ))
-            })?;
-            frozen.push(PyFrozenSet::new(
-                groups.py(),
-                members.collect::<PyResult<Vec<_>>>()?,
-            )?);
-        }
-        let tuple = PyTuple::new(groups.py(), frozen)?;
-
-        Ok(PrefilledGroups {
-            groups: tuple.into(),
-        }
-        .init())
-    }
-
-    #[classattr]
-    #[allow(non_upper_case_globals)]
-    const __match_args__: (&'static str,) = ("groups",);
-
-    /// The groups, in group order, as a tuple of frozensets of `Student`
-    /// handles or `StudentId`s
-    #[getter]
-    fn groups(&self, py: Python<'_>) -> Py<PyTuple> {
-        self.groups.clone_ref(py)
-    }
-
-    fn __eq__(&self, py: Python<'_>, other: &Bound<'_, PyAny>) -> bool {
-        match other.cast::<PrefilledGroups>() {
-            Ok(other) => self
-                .groups
-                .bind(py)
-                .eq(other.get().groups.bind(py))
-                .unwrap_or(false),
-            Err(_) => false,
-        }
-    }
-
-    fn __hash__(&self, py: Python<'_>) -> PyResult<u64> {
-        self.groups.bind(py).hash().map(|hash| hash as u64)
-    }
-
-    fn __repr__(&self, py: Python<'_>) -> PyResult<String> {
-        Ok(format!(
-            "PrefilledGroups(groups={})",
-            self.groups.bind(py).repr()?,
-        ))
-    }
-}
-
-/// Pairs a value with its base class, which is how a subclass instance is built
-///
-/// The same shape as `init_as_periodicity!`, and `pub(crate)` because the
-/// value boundary builds these too: a `GroupListData`'s `to_py` constructs
-/// the filling a read hands out, not only python.
-macro_rules! init_as_filling {
-    ($($name:ident),* $(,)?) => { $(
-        impl $name {
-            pub(crate) fn init(self) -> PyClassInitializer<Self> {
-                PyClassInitializer::from(Filling).add_subclass(self)
-            }
-        }
-    )* };
-}
-
-init_as_filling!(AutomaticGroups, PrefilledGroups);
-
 #[cfg(test)]
 mod tests {
-    use super::Weekday;
+    use super::{
+        IncompatLevel, RawIncompatLevel, RawStudentNameFormat, RawTeacherNameFormat,
+        StudentNameFormat, TeacherNameFormat, Weekday,
+    };
 
     /// Every day converts to its own member, and to no other
     ///
@@ -1280,6 +1321,120 @@ mod tests {
             );
         }
     }
+
+    /// Every incompatibility level converts to its own member and back, with
+    /// the expected `repr` and French `str` label.
+    #[test]
+    fn every_incompat_level_round_trips() {
+        let levels = [
+            (
+                RawIncompatLevel::Hard,
+                IncompatLevel::Hard,
+                "IncompatLevel.HARD",
+                "Stricte",
+            ),
+            (
+                RawIncompatLevel::Soft,
+                IncompatLevel::Soft,
+                "IncompatLevel.SOFT",
+                "Souple",
+            ),
+            (
+                RawIncompatLevel::NotEnforced,
+                IncompatLevel::NotEnforced,
+                "IncompatLevel.NOT_ENFORCED",
+                "Non appliquée",
+            ),
+        ];
+
+        for (model, expected, repr, label) in levels {
+            let py_level = IncompatLevel::from_model(model);
+            assert!(py_level == expected);
+            assert_eq!(py_level.to_model(), model);
+            assert_eq!(py_level.__repr__(), repr);
+            assert_eq!(py_level.__str__(), label);
+        }
+    }
+
+    /// Every teacher name format converts to its own member and back, with
+    /// the expected `repr` and French `str` label.
+    #[test]
+    fn every_teacher_name_format_round_trips() {
+        let formats = [
+            (
+                RawTeacherNameFormat::SurnameOnly,
+                TeacherNameFormat::SurnameOnly,
+                "TeacherNameFormat.SURNAME_ONLY",
+                "Nom",
+            ),
+            (
+                RawTeacherNameFormat::FirstnameOnly,
+                TeacherNameFormat::FirstnameOnly,
+                "TeacherNameFormat.FIRSTNAME_ONLY",
+                "Prénom",
+            ),
+            (
+                RawTeacherNameFormat::SurnameFirstname,
+                TeacherNameFormat::SurnameFirstname,
+                "TeacherNameFormat.SURNAME_FIRSTNAME",
+                "Nom Prénom",
+            ),
+            (
+                RawTeacherNameFormat::FirstnameSurname,
+                TeacherNameFormat::FirstnameSurname,
+                "TeacherNameFormat.FIRSTNAME_SURNAME",
+                "Prénom Nom",
+            ),
+            (
+                RawTeacherNameFormat::InitialSurname,
+                TeacherNameFormat::InitialSurname,
+                "TeacherNameFormat.INITIAL_SURNAME",
+                "P. Nom",
+            ),
+        ];
+
+        for (model, expected, repr, label) in formats {
+            let py_format = TeacherNameFormat::from_model(model);
+            assert!(py_format == expected);
+            assert_eq!(py_format.to_model(), model);
+            assert_eq!(py_format.__repr__(), repr);
+            assert_eq!(py_format.__str__(), label);
+        }
+    }
+
+    /// Every student name format converts to its own member and back, with
+    /// the expected `repr` and French `str` label.
+    #[test]
+    fn every_student_name_format_round_trips() {
+        let formats = [
+            (
+                RawStudentNameFormat::SurnameAndFirstname,
+                StudentNameFormat::SurnameAndFirstname,
+                "StudentNameFormat.SURNAME_AND_FIRSTNAME",
+                "Nom et prénom",
+            ),
+            (
+                RawStudentNameFormat::SurnameOnly,
+                StudentNameFormat::SurnameOnly,
+                "StudentNameFormat.SURNAME_ONLY",
+                "Nom uniquement",
+            ),
+            (
+                RawStudentNameFormat::FirstnameOnly,
+                StudentNameFormat::FirstnameOnly,
+                "StudentNameFormat.FIRSTNAME_ONLY",
+                "Prénom uniquement",
+            ),
+        ];
+
+        for (model, expected, repr, label) in formats {
+            let py_format = StudentNameFormat::from_model(model);
+            assert!(py_format == expected);
+            assert_eq!(py_format.to_model(), model);
+            assert_eq!(py_format.__repr__(), repr);
+            assert_eq!(py_format.__str__(), label);
+        }
+    }
 }
 
 /// Adds the leaf value classes to the module
@@ -1292,12 +1447,13 @@ pub fn register(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_class::<CountInYear>()?;
     m.add_class::<CustomBlocks>()?;
     m.add_class::<TimeSlot>()?;
+    m.add_class::<IncompatLevel>()?;
     m.add_class::<Enforcement>()?;
     m.add_class::<Limit>()?;
     m.add_class::<Color>()?;
     m.add_class::<Orientation>()?;
-    m.add_class::<Filling>()?;
-    m.add_class::<AutomaticGroups>()?;
-    m.add_class::<PrefilledGroups>()?;
+    m.add_class::<TextOrientation>()?;
+    m.add_class::<TeacherNameFormat>()?;
+    m.add_class::<StudentNameFormat>()?;
     Ok(())
 }

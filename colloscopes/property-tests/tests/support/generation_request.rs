@@ -13,10 +13,11 @@ use collomatique_testgen_colloscopes::rand::Rng;
 
 use collomatique_greedy_groups::{GenerationRequest, GroupListSpec};
 use collomatique_state_colloscopes::colloscope_params::Parameters;
+use collomatique_state_colloscopes::colloscopes::Colloscope;
 
 /// Random valid request drawn from the current state: any assigned
 /// (period, subject) pair whose subject has interrogations *and* whose group
-/// sizes can be satisfied may be rebuilt, any prefilled list may be kept.
+/// sizes can be satisfied may be rebuilt, any non-empty list may be kept.
 ///
 /// The feasibility filter mirrors the config dialog, which gates on the very
 /// same constructor before offering a subject: a valid document may perfectly
@@ -25,6 +26,7 @@ use collomatique_state_colloscopes::colloscope_params::Parameters;
 pub(crate) fn gen_generation_request(
     rng: &mut ChaCha8Rng,
     params: &Parameters,
+    colloscope: &Colloscope,
 ) -> GenerationRequest {
     let mut rebuild = BTreeSet::new();
     for (period, subject, students) in params.assignments.iter() {
@@ -46,8 +48,8 @@ pub(crate) fn gen_generation_request(
     }
 
     let mut kept_lists = BTreeSet::new();
-    for (id, list) in params.group_lists.group_list_map.iter() {
-        if list.is_prefilled() && rng.random_bool(0.5) {
+    for (id, _list) in params.group_lists.group_list_map.iter() {
+        if colloscope.group_list(id).is_some_and(|m| !m.is_empty()) && rng.random_bool(0.5) {
             kept_lists.insert(id);
         }
     }

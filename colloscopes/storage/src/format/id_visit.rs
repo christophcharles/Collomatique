@@ -138,11 +138,131 @@ pub fn visit_ids(blocks: &Blocks, f: &mut impl FnMut(u64)) {
         }
     }
     // ExportConfig holds no ids at all.
+    if let Some(block) = &blocks.subject_week_patterns {
+        for row in block.iter() {
+            f(row.subject_id);
+            f(row.week_pattern_id);
+        }
+    }
+    if let Some(block) = &blocks.display_config {
+        for row in block.week_colors.iter() {
+            f(row.week_id);
+        }
+        for row in block.slot_orientations.iter() {
+            f(row.slot_id);
+        }
+    }
+    if let Some(block) = &blocks.incompat_levels {
+        for row in block.iter() {
+            f(row.incompat_id);
+        }
+    }
+    if let Some(block) = &blocks.incompat_overrides {
+        for row in block.iter() {
+            f(row.period_id);
+            f(row.student_id);
+            f(row.incompat_id);
+        }
+    }
+    // ExportSettings holds no ids at all.
+    if let Some(block) = &blocks.unified_group_lists {
+        for group_list in block.iter() {
+            f(group_list.id);
+        }
+    }
 }
 
 /// Visits the elements of an id set
 fn visit_unique(vec: &super::keyed::UniqueVec<u64>, f: &mut impl FnMut(u64)) {
     for element in vec.iter() {
         f(*element);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::format::display_config::{
+        DisplayConfig, SlotOrientation, TextOrientation, WeekColor,
+    };
+    use crate::format::keyed::KeyedVec;
+    use crate::format::scalars::Color;
+
+    #[test]
+    fn visit_ids_covers_display_config_week_and_slot_ids() {
+        let blocks = Blocks {
+            display_config: Some(DisplayConfig {
+                week_colors: KeyedVec::new(vec![
+                    WeekColor {
+                        week_id: 10,
+                        color: Color {
+                            red: 1,
+                            green: 2,
+                            blue: 3,
+                        },
+                    },
+                    WeekColor {
+                        week_id: 11,
+                        color: Color {
+                            red: 4,
+                            green: 5,
+                            blue: 6,
+                        },
+                    },
+                ])
+                .unwrap(),
+                slot_orientations: KeyedVec::new(vec![SlotOrientation {
+                    slot_id: 20,
+                    orientation: TextOrientation::Vertical,
+                }])
+                .unwrap(),
+                ..DisplayConfig::default()
+            }),
+            ..Blocks::default()
+        };
+
+        let mut visited = Vec::new();
+        visit_ids(&blocks, &mut |id| visited.push(id));
+        assert_eq!(visited, vec![10, 11, 20]);
+    }
+
+    #[test]
+    fn visit_ids_covers_unified_group_lists_ids() {
+        use crate::format::scalars::Range;
+        use crate::format::unified_group_lists::UnifiedGroupList;
+        use std::num::NonZeroU32;
+
+        let blocks = Blocks {
+            unified_group_lists: Some(
+                KeyedVec::new(vec![
+                    UnifiedGroupList {
+                        id: 42,
+                        name: "Maths".to_string(),
+                        students_per_group: Range::new(
+                            NonZeroU32::new(2).unwrap(),
+                            NonZeroU32::new(3).unwrap(),
+                        )
+                        .unwrap(),
+                        group_names: vec![None],
+                    },
+                    UnifiedGroupList {
+                        id: 99,
+                        name: "Physique".to_string(),
+                        students_per_group: Range::new(
+                            NonZeroU32::new(1).unwrap(),
+                            NonZeroU32::new(2).unwrap(),
+                        )
+                        .unwrap(),
+                        group_names: vec![None, None],
+                    },
+                ])
+                .unwrap(),
+            ),
+            ..Blocks::default()
+        };
+
+        let mut visited = Vec::new();
+        visit_ids(&blocks, &mut |id| visited.push(id));
+        assert_eq!(visited, vec![42, 99]);
     }
 }

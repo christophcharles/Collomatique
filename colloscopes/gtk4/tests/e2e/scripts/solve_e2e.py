@@ -11,7 +11,7 @@ message here is what a failing test will show, and they are written to be read.
 
 The document is built from nothing rather than loaded from a fixture file, so
 the problem stays small enough to solve in a moment: one period of two weeks,
-one subject interrogated every week, one teacher, four students in two prefilled
+one subject interrogated every week, one teacher, four students placed in two
 groups, and two slots. Two groups needing one colle a week each, and two slots a
 week to hold them, leaves exactly one shape of answer -- which is what lets the
 `full` mode check the cells it installs.
@@ -74,19 +74,27 @@ def tiny_document():
                 clm.SlotData(maths, teacher, clm.Weekday.MONDAY, datetime.time(hour, 0))
             )
 
-        # Prefilled, so the solver has only the colles to place and not the
-        # groups as well: fewer variables, and a colloscope this script can
-        # predict.
+        # Placements are written directly in the colloscope and kept pinned by
+        # `ColloscopeSolveConfig()`, so the solver has only the colles to place
+        # and not the groups as well: fewer variables, and a colloscope this
+        # script can predict.
         group_list = doc.group_lists.add(
             clm.GroupListData(
                 "Groupes",
                 students_per_group=(2, 2),
                 group_names=["A", "B"],
-                filling=clm.PrefilledGroups(
-                    ({students[0], students[1]}, {students[2], students[3]})
-                ),
             )
         ).created
+
+        doc.colloscope.set_group_list(
+            group_list,
+            {
+                students[0]: 0,
+                students[1]: 0,
+                students[2]: 1,
+                students[3]: 1,
+            },
+        )
 
         for student in students:
             doc.assignments.set(period, maths, student, True)

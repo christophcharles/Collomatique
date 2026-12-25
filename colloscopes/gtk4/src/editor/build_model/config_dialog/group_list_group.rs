@@ -1,17 +1,21 @@
-use adw::prelude::{PreferencesGroupExt, PreferencesRowExt};
-use gtk::prelude::{OrientableExt, WidgetExt};
+use adw::prelude::{ActionRowExt, PreferencesGroupExt, PreferencesRowExt};
+use gtk::prelude::{BoxExt, ListBoxRowExt, OrientableExt, WidgetExt};
 use relm4::FactorySender;
 use relm4::factory::FactoryView;
 use relm4::prelude::{DynamicIndex, FactoryComponent};
 use relm4::{adw, gtk};
 
-/// State of one automatic-group-list entry in the right-hand list of the colloscope config
-/// dialog: its title plus whether it should be recomputed and whether the current list is used
-/// as an objective. This state is read back into the parent's `SolveConfig` via its
-/// `config_from_data`.
+use collomatique_state_colloscopes::GroupListId;
+
+/// State of one group-list entry in the right-hand list of the colloscope config
+/// dialog: its id, title, recommended default, optional diagnostic note, plus whether
+/// it should be recomputed and whether the current list is used as an objective.
 #[derive(Debug, Clone)]
 pub struct Data {
+    pub group_list_id: GroupListId,
     pub title: String,
+    pub recommended_recompute: bool,
+    pub diagnostic: Option<String>,
     pub recompute: bool,
     pub previous_values_as_objective: bool,
 }
@@ -29,6 +33,20 @@ fn summary(data: &Data) -> &'static str {
 pub struct GroupListGroup {
     data: Data,
     index: DynamicIndex,
+}
+
+impl GroupListGroup {
+    fn show_warning_diagnostic_row(&self) -> bool {
+        self.data.recommended_recompute && self.data.diagnostic.is_some()
+    }
+
+    fn subtle_remark(&self) -> &str {
+        if !self.data.recommended_recompute {
+            self.data.diagnostic.as_deref().unwrap_or("")
+        } else {
+            ""
+        }
+    }
 }
 
 #[derive(Debug)]
@@ -59,9 +77,46 @@ impl FactoryComponent for GroupListGroup {
             adw::PreferencesGroup {
                 #[watch]
                 set_title: &self.data.title,
+                adw::PreferencesRow {
+                    set_activatable: false,
+                    set_focusable: false,
+                    add_css_class: "group-list-diagnostic-row",
+                    #[watch]
+                    set_visible: self.show_warning_diagnostic_row(),
+                    #[wrap(Some)]
+                    set_child = &gtk::Box {
+                        set_orientation: gtk::Orientation::Horizontal,
+                        set_spacing: 10,
+                        set_margin_top: 10,
+                        set_margin_bottom: 10,
+                        set_margin_start: 12,
+                        set_margin_end: 12,
+                        gtk::Image {
+                            set_icon_name: Some("dialog-warning-symbolic"),
+                            set_pixel_size: 20,
+                            set_valign: gtk::Align::Center,
+                            add_css_class: "warning",
+                        },
+                        gtk::Label {
+                            add_css_class: "warning",
+                            add_css_class: "heading",
+                            set_use_markup: false,
+                            set_halign: gtk::Align::Start,
+                            set_xalign: 0.0,
+                            set_wrap: true,
+                            set_hexpand: true,
+                            #[watch]
+                            set_label: self.data.diagnostic.as_deref().unwrap_or(""),
+                        },
+                    },
+                },
                 #[name(recompute_row)]
                 adw::SwitchRow {
+                    set_use_markup: false,
                     set_title: "Recalculer la liste",
+                    #[watch]
+                    set_subtitle: self.subtle_remark(),
+                    set_subtitle_lines: 0,
                     #[track(recompute_row.is_active() != self.data.recompute)]
                     #[block_signal(recompute_handler)]
                     set_active: self.data.recompute,
@@ -85,7 +140,13 @@ impl FactoryComponent for GroupListGroup {
             gtk::Label {
                 #[watch]
                 set_label: summary(&self.data),
-                add_css_class: "dim-label",
+                #[watch]
+                remove_css_class: "dimmed",
+                #[watch]
+                remove_css_class: "warning",
+                #[watch]
+                add_css_class: if self.data.recompute { "warning" } else { "dimmed" },
+                add_css_class: "caption",
                 set_wrap: true,
                 set_xalign: 0.0,
                 set_margin_start: 12,

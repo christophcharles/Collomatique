@@ -32,14 +32,14 @@ if TYPE_CHECKING:
     import datetime
 
     from collomatique import (
-        AutomaticGroups,
         Color,
         ConductorWarning,
         Enforcement,
-        Filling,
         GroupList,
         GroupListId,
+        Incompat,
         IncompatId,
+        IncompatLevel,
         Limit,
         Orientation,
         PairingRuleId,
@@ -51,10 +51,13 @@ if TYPE_CHECKING:
         SlotPairingRuleId,
         Student,
         StudentId,
+        StudentNameFormat,
         Subject,
         SubjectId,
         Teacher,
         TeacherId,
+        TeacherNameFormat,
+        TextOrientation,
         TimeSlot,
         Week,
         WeekId,
@@ -78,6 +81,8 @@ __all__ = [
     "SlotPairingRuleData",
     "LimitsData",
     "BalancingData",
+    "DisplayPaletteData",
+    "DisplayConfigData",
     "ExportGlobalConfigData",
     "ExportColloscopeConfigData",
     "ExportStudentGroupsConfigData",
@@ -250,18 +255,32 @@ class SubjectData:
     subject that skips a period is therefore two calls, which a transaction
     makes one undo step.
 
+    `week_pattern` says which weeks this subject really runs colles on. `None`
+    means every week: the subject carries no pattern of its own, so only the
+    weeks' own flags switch it off. A pattern can only take weeks away, never
+    give one back — a week its period runs no colles on stays off whatever the
+    pattern says. It takes a `WeekPattern` handle or a `WeekPatternId`, and
+    `to_data()` fills it with an id.
+
+    Unlike `excluded_periods`, that field the subject ops carry, so
+    `doc.subjects.update` writes what the value names: a value naming no pattern
+    clears the one the subject had. A read-modify-write leaves it where it was,
+    since `to_data()` fills the field with the subject's own pattern.
+
     Rewriting the rest of the value through `doc.subjects.update` is a write
     that reaches most of the document. Setting `interrogation` to `None`
     dismantles everything that needed those colles — the teachers who held them,
     their slots in the subject, its group-list associations, its balancing
     options and the pairing rules naming it — and lengthening `duration` far
-    enough to push a late slot past midnight takes that slot. The result
-    reports it either way.
+    enough to push a late slot past midnight takes that slot. Giving the subject
+    a pattern that switches a week off takes the colles already written there.
+    The result reports it either way.
     """
 
     name: str
     interrogation: InterrogationData | None = field(default_factory=InterrogationData)
     excluded_periods: set[Period | PeriodId] = field(default_factory=set)
+    week_pattern: WeekPattern | WeekPatternId | None = None
 
 
 @dataclass
@@ -352,6 +371,21 @@ class SlotData:
     cost: int = 0
 
 
+def _hard_incompat() -> IncompatLevel:
+    """The enforcement level a new `IncompatData` comes with.
+
+    A function rather than a value, because there is no value to write here:
+    `IncompatLevel` is one of the rust classes, and this file is compiled while
+    `collomatique` is still initializing, so nothing of it can be imported at
+    that moment. A `default_factory` runs when a value is built instead, which
+    is long after the module is whole.
+    """
+
+    import collomatique
+
+    return collomatique.IncompatLevel.HARD
+
+
 @dataclass
 class IncompatData:
     """An incompatibility, detached from the document.
@@ -390,6 +424,10 @@ class IncompatData:
     means every week: the incompatibility has no pattern of its own, so only
     the weeks' own flags switch it off. It takes a `WeekPattern` handle or a
     `WeekPatternId`, and `to_data()` fills it with an id.
+
+    `level` is the default enforcement level (`IncompatLevel.HARD`,
+    `IncompatLevel.SOFT`, or `IncompatLevel.NOT_ENFORCED`), defaulting to
+    `IncompatLevel.HARD`.
     """
 
     name: str
@@ -397,6 +435,7 @@ class IncompatData:
     slots: list[TimeSlot] = field(default_factory=list)
     minimum_free_slots: int = 1
     week_pattern: WeekPattern | WeekPatternId | None = None
+    level: IncompatLevel = field(default_factory=_hard_incompat)
 
 
 def _sixteen_unnamed() -> list[str | None]:
@@ -410,21 +449,6 @@ def _sixteen_unnamed() -> list[str | None]:
     return [None] * 16
 
 
-def _automatic_filling() -> AutomaticGroups:
-    """The filling a new `GroupListData` comes with.
-
-    A function rather than a value, because there is no value to write here:
-    `AutomaticGroups` is one of the rust classes, and this file is compiled
-    while `collomatique` is still initializing, so nothing of it can be
-    imported at that moment. A `default_factory` runs when a value is built
-    instead, which is long after the module is whole.
-    """
-
-    import collomatique
-
-    return collomatique.AutomaticGroups()
-
-
 @dataclass
 class GroupListData:
     """A group list, detached from the document.
@@ -434,13 +458,13 @@ class GroupListData:
 
         clm.GroupListData(
             "Maisons",
-            group_names=["Gryffondor", "Serpentard"],
-            filling=clm.PrefilledGroups(({harry, hermione}, {ron, neville})))
+            students_per_group=(2, 3),
+            group_names=["Gryffondor", "Serpentard"])
 
     Every field takes the model's own default, so `clm.GroupListData()` is
     exactly what the application creates when a user adds a group list — a
-    list named « Liste », two to three students per group, sixteen unnamed
-    groups, and the solver filling them.
+    list named « Liste », two to three students per group, and sixteen unnamed
+    groups.
 
     `name` is a plain string, the empty one included: the model types it that
     way.
@@ -453,35 +477,16 @@ class GroupListData:
     against it. `None` is a group that shows its number, and a stored name is
     a non-empty string — `""` is refused when the value is used.
 
-    `filling` is how the groups are filled, and it keeps the sum the model
-    keeps: `AutomaticGroups` lets the solver place the students, and
-    `PrefilledGroups` fixes the set of students of each group. A flat encoding
-    of the two would have two states that mean nothing — both shapes set, or
-    neither — so they stay two classes under the `Filling` base:
-
-        clm.AutomaticGroups(excluded_students={ron})
-        clm.PrefilledGroups(({harry, hermione}, {ron, neville}))
-
-    The students inside take `Student` handles and `StudentId`s
-    interchangeably, and `to_data()` fills them with ids — two fillings naming
-    the same students in the two spellings do not compare equal, since a
-    handle and an id hash differently. A prefilled filling must have exactly
-    `len(group_names)` groups, and no student may appear in two of them; both
-    are checked when the value is used, by the model's own constructor, whose
-    message is the one a script meets.
-
-    The value carries the whole list, so `doc.group_lists.update` rewrites the
-    filling with the parameters: the model seals the two together, and there is
-    no writing one without the other. That write reaches the colloscope, which
-    is measured against the list — fewer groups than a colle names, a student
-    the list starts excluding, or a filling that stops being automatic all cost
-    what no longer fits, and the result reports it.
+    Student placements for every group list live in `doc.colloscope` (read via
+    `doc.colloscope.group_list(gl)`, written via `doc.colloscope.set_group_list`
+    or `doc.colloscope.erase_group_list`). Updating a group list with fewer
+    groups than the colles or placements name trims whatever no longer fits,
+    and the result reports it.
     """
 
     name: str = "Liste"
     students_per_group: tuple[int, int] = (2, 3)
     group_names: list[str | None] = field(default_factory=_sixteen_unnamed)
-    filling: Filling = field(default_factory=_automatic_filling)
 
 
 @dataclass
@@ -695,7 +700,7 @@ class BalancingData:
 
 
 def _white() -> Color:
-    """The background color a new `ExportGlobalConfigData` comes with.
+    """The background color a new `DisplayPaletteData` comes with.
 
     A function rather than a value, because there is no value to write here:
     `Color` is one of the rust classes, and this file is compiled while
@@ -710,7 +715,7 @@ def _white() -> Color:
 
 
 def _stripes_color() -> Color:
-    """The stripes color a new `ExportGlobalConfigData` comes with.
+    """The stripes color a new `DisplayPaletteData` comes with.
 
     The same shape as `_white`, for the same reason: `Color` is one of the
     rust classes, and this file is compiled while `collomatique` is still
@@ -722,6 +727,104 @@ def _stripes_color() -> Color:
     return collomatique.Color(220, 220, 230)
 
 
+def _no_interrogation_color() -> Color:
+    """The empty-cell color a new `DisplayPaletteData` comes with.
+
+    The same shape as `_white`, for the same reason: `Color` is one of the
+    rust classes, and this file is compiled while `collomatique` is still
+    initializing.
+    """
+
+    import collomatique
+
+    return collomatique.Color(140, 140, 140)
+
+
+def _annotation_color() -> Color:
+    """The annotation tint a new `DisplayPaletteData` comes with.
+
+    The same shape as `_white`, for the same reason: `Color` is one of the
+    rust classes, and this file is compiled while `collomatique` is still
+    initializing.
+    """
+
+    import collomatique
+
+    return collomatique.Color(255, 255, 0)
+
+
+def _incompat_violation_color() -> Color:
+    """The incompatibility-violation highlight color a new
+    `DisplayPaletteData` comes with.
+
+    The same shape as `_white`, for the same reason: `Color` is one of the
+    rust classes, and this file is compiled while `collomatique` is still
+    initializing.
+    """
+
+    import collomatique
+
+    return collomatique.Color(255, 140, 105)
+
+
+@dataclass
+class DisplayPaletteData:
+    """The shared color palette of the colloscope grid and XLSX export, detached.
+
+    `doc.display_config.palette.to_data()` hands one back, and
+    `doc.display_config.set_palette` takes one:
+
+        clm.DisplayPaletteData(stripes_color=clm.Color(240, 240, 245))
+
+    Every field takes the model's own default, so `clm.DisplayPaletteData()` is
+    exactly what a document holds when nothing was ever changed.
+    """
+
+    background_color: Color = field(default_factory=_white)
+    stripes_color_enabled: bool = True
+    stripes_color: Color = field(default_factory=_stripes_color)
+    no_interrogation_color: Color = field(default_factory=_no_interrogation_color)
+    annotation_color_enabled: bool = True
+    annotation_color: Color = field(default_factory=_annotation_color)
+    incompat_violation_color_enabled: bool = True
+    incompat_violation_color: Color = field(default_factory=_incompat_violation_color)
+
+
+@dataclass
+class DisplayConfigData:
+    """The visual display configuration of the colloscope, detached.
+
+    `doc.display_config.to_data()` hands one back, and `doc.display_config.set`
+    and `doc.export_xlsx(path, config, display_config)` take one.
+
+    `palette` holds the shared colors and toggles. `week_colors` maps weeks
+    whose background color is explicitly forced (`Week` handles or `WeekId`s;
+    `to_data()` fills it with `WeekId`s). `slot_orientations` maps slots whose
+    cell text orientation is explicitly forced (`Slot` handles or `SlotId`s;
+    `to_data()` fills it with `SlotId`s).
+    """
+
+    palette: DisplayPaletteData = field(default_factory=DisplayPaletteData)
+    week_colors: dict[Week | WeekId, Color] = field(default_factory=dict)
+    slot_orientations: dict[Slot | SlotId, TextOrientation] = field(default_factory=dict)
+
+
+def _surname_only() -> TeacherNameFormat:
+    """The teacher name format a new `ExportGlobalConfigData` comes with."""
+
+    import collomatique
+
+    return collomatique.TeacherNameFormat.SURNAME_ONLY
+
+
+def _surname_and_firstname() -> StudentNameFormat:
+    """The student name format a new `ExportGlobalConfigData` comes with."""
+
+    import collomatique
+
+    return collomatique.StudentNameFormat.SURNAME_AND_FIRSTNAME
+
+
 @dataclass
 class ExportGlobalConfigData:
     """The settings shared by every sheet of the export, detached.
@@ -729,18 +832,17 @@ class ExportGlobalConfigData:
     `doc.export_config.global_config.to_data()` hands one back, and
     `doc.export_config.set_global` takes one:
 
-        clm.ExportGlobalConfigData(stripes_color=clm.Color(240, 240, 245))
+        clm.ExportGlobalConfigData(
+            teacher_name_format=clm.TeacherNameFormat.INITIAL_SURNAME,
+            student_name_format=clm.StudentNameFormat.SURNAME_ONLY)
 
-    `background_color` is the color every sheet is painted over, and
-    `stripes_color` the tint of the alternating stripes the rows are drawn
-    with; `stripes_color_enabled` says whether the stripes are drawn at all.
-    The three take the model's own defaults, so `clm.ExportGlobalConfigData()`
-    is exactly what a document holds when nothing was ever changed.
+    Both fields take the model's own defaults, so
+    `clm.ExportGlobalConfigData()` is exactly what a document holds when
+    nothing was ever changed.
     """
 
-    background_color: Color = field(default_factory=_white)
-    stripes_color_enabled: bool = True
-    stripes_color: Color = field(default_factory=_stripes_color)
+    teacher_name_format: TeacherNameFormat = field(default_factory=_surname_only)
+    student_name_format: StudentNameFormat = field(default_factory=_surname_and_firstname)
 
 
 def _landscape() -> Orientation:
@@ -758,32 +860,6 @@ def _landscape() -> Orientation:
     return collomatique.Orientation.LANDSCAPE
 
 
-def _no_interrogation_color() -> Color:
-    """The empty-cell color a new `ExportColloscopeConfigData` comes with.
-
-    The same shape as `_white`, for the same reason: `Color` is one of the
-    rust classes, and this file is compiled while `collomatique` is still
-    initializing.
-    """
-
-    import collomatique
-
-    return collomatique.Color(140, 140, 140)
-
-
-def _annotation_color() -> Color:
-    """The annotation tint a new `ExportColloscopeConfigData` comes with.
-
-    The same shape as `_white`, for the same reason: `Color` is one of the
-    rust classes, and this file is compiled while `collomatique` is still
-    initializing.
-    """
-
-    import collomatique
-
-    return collomatique.Color(255, 255, 0)
-
-
 @dataclass
 class ExportColloscopeConfigData:
     """The settings of the colloscope sheet, detached.
@@ -792,7 +868,7 @@ class ExportColloscopeConfigData:
     `doc.export_config.set_colloscope_config` takes one:
 
         clm.ExportColloscopeConfigData(
-            sheet_name="Colles", no_interrogation_color=clm.Color(200, 200, 200))
+            sheet_name="Colles", display_periods=False)
 
     Every field takes the model's own default, so
     `clm.ExportColloscopeConfigData()` is exactly what a document holds when
@@ -805,16 +881,9 @@ class ExportColloscopeConfigData:
     the column's heading — the empty string is a heading a script chose, so it
     is allowed, the way the model stores it.
 
-    `display_week_dates` and `display_annotations` say whether the week dates
-    and the weeks' annotations are written. `no_interrogation_color` is the
-    paint of a cell that holds no interrogation, `annotation_color_enabled`
-    and `annotation_color` the tint of the annotation cells.
-
-    `extra_colors` is the map of extra cell colors, keyed by the label that
-    names them — a plain dict, because a value is written as well as read:
-    `d.extra_colors["Vacances"] = clm.Color(255, 240, 200)` is a real
-    mutation of a detached builder, where the read surface's `mappingproxy`
-    refuses it.
+    `display_periods`, `display_week_dates` and `display_annotations` say
+    whether the top period titles row, the week dates row and the weeks'
+    annotations row are written.
     """
 
     sheet_name: str = "Colloscope"
@@ -825,36 +894,26 @@ class ExportColloscopeConfigData:
     teacher_tel_enabled: bool = False
     teacher_tel: str = ""
     orientation: Orientation = field(default_factory=_landscape)
+    display_periods: bool = True
     display_week_dates: bool = True
     display_annotations: bool = True
-    no_interrogation_color: Color = field(default_factory=_no_interrogation_color)
-    annotation_color_enabled: bool = True
-    annotation_color: Color = field(default_factory=_annotation_color)
-    extra_colors: dict[str, Color] = field(default_factory=dict)
 
 
 @dataclass
 class ExportStudentGroupsConfigData:
-    """The settings of one per-student-groups sheet, detached.
+    """The settings of the all-groups sheet, detached.
 
-    `doc.export_config.all_groups_config.to_data()` and the two sibling
-    views hand one back, and `doc.export_config.set_all_groups_config` and
-    its two siblings take one.
+    `doc.export_config.all_groups_config.to_data()` hands one back, and
+    `doc.export_config.set_all_groups_config` takes one:
 
-    The model has no one default for this shape: each of the three sheets is
-    born through its own constructor, and the dataclass mirrors them as three
-    classmethods:
+        clm.ExportStudentGroupsConfigData(sheet_name="Groupes", show_emails=False)
 
-        clm.ExportStudentGroupsConfigData.all_groups()
-        clm.ExportStudentGroupsConfigData.automatic_groups()
-        clm.ExportStudentGroupsConfigData.prefilled_groups()
+    Every field takes the model's own default, so
+    `clm.ExportStudentGroupsConfigData()` is exactly what a document holds
+    when nothing was ever changed.
 
-    `sheet_name` names the sheet in the workbook, and it is required: it is
-    the one field that says *which* sheet a value is for, and the classmethods
-    above are how the application's own defaults are spelled. Which sheet a
-    value is *written* to is the setter it is handed to and never this field:
-    `set_automatic_groups_config` writes the automatic-groups sheet whatever
-    name the value carries.
+    `sheet_name` names the sheet in the workbook, defaulting to
+    « Tous les groupes ».
 
     `orientation` is `None` when the sheet's orientation is auto-detected from
     the group count when the export is written — the model's own rule, so
@@ -862,28 +921,10 @@ class ExportStudentGroupsConfigData:
     say whether the two contact columns are written.
     """
 
-    sheet_name: str
+    sheet_name: str = "Tous les groupes"
     orientation: Orientation | None = None
     show_emails: bool = True
     show_tel: bool = False
-
-    @classmethod
-    def all_groups(cls) -> ExportStudentGroupsConfigData:
-        """The sheet for every group of the document, as the model defaults it"""
-
-        return cls("Tous les groupes")
-
-    @classmethod
-    def automatic_groups(cls) -> ExportStudentGroupsConfigData:
-        """The sheet for the automatic groups, as the model defaults it"""
-
-        return cls("Groupes automatiques")
-
-    @classmethod
-    def prefilled_groups(cls) -> ExportStudentGroupsConfigData:
-        """The sheet for the prefilled groups, as the model defaults it"""
-
-        return cls("Groupes préremplis")
 
 
 def _portrait() -> Orientation:
@@ -930,16 +971,16 @@ class ExportConfigData:
 
     `doc.export_config.to_data()` hands one back, and the coarse door takes
     one: a `DocumentData` holds one of these, so `doc.replace_all` writes a
-    whole export configuration at once. No export op takes it — the eleven
+    whole export configuration at once. No export op takes it — the seven
     mutators each patch one field of the document's own configuration.
     `doc.export_xlsx(path, config)` takes one as well, and stores nothing: it
     says how to write that one workbook, and the document keeps its own.
 
     The tree mirrors the model's own shape: the settings shared by every sheet
-    in `global_config`, then the five switches that say which sheets are part
+    in `global_config`, then the three switches that say which sheets are part
     of the export at all — sitting *beside* the configs they gate, never
     inside them, which is the model's memory of what was chosen before a
-    section was switched off — then the four per-sheet configs.
+    section was switched off — then the three per-sheet configs.
 
     Every field takes the model's own default, so `clm.ExportConfigData()` is
     exactly what `clm.new_document()` holds.
@@ -948,17 +989,11 @@ class ExportConfigData:
     global_config: ExportGlobalConfigData = field(default_factory=ExportGlobalConfigData)
     colloscope_enabled: bool = True
     all_groups_enabled: bool = True
-    automatic_groups_enabled: bool = False
-    prefilled_groups_enabled: bool = False
     per_group_list_enabled: bool = True
     colloscope_config: ExportColloscopeConfigData = field(
         default_factory=ExportColloscopeConfigData)
     all_groups_config: ExportStudentGroupsConfigData = field(
-        default_factory=ExportStudentGroupsConfigData.all_groups)
-    automatic_groups_config: ExportStudentGroupsConfigData = field(
-        default_factory=ExportStudentGroupsConfigData.automatic_groups)
-    prefilled_groups_config: ExportStudentGroupsConfigData = field(
-        default_factory=ExportStudentGroupsConfigData.prefilled_groups)
+        default_factory=ExportStudentGroupsConfigData)
     per_group_list_config: ExportGroupListConfigData = field(
         default_factory=ExportGroupListConfigData)
 
@@ -973,15 +1008,15 @@ class ColloscopeData:
 
         clm.ColloscopeData(
             interrogations={(first_slot, first_week): {0, 2}},
-            group_lists={automatic: {harry: 0, hermione: 2}})
+            group_lists={group_list: {harry: 0, hermione: 2}})
 
     The result of a resolution, in the two sparse tables the model stores:
     `interrogations` says which group numbers sit in which `(slot, week)`
-    cell, and `group_lists` says how each automatic group list was filled,
-    student by student. The group numbers in the first are indices into the
-    group list the cell's subject uses on that week's period — the same
-    numbers the read surface hands out, so a value and a handle agree. A
-    prefilled list never appears in the second: it has groups of its own.
+    cell, and `group_lists` says how each group list is filled, student by
+    student, for every group list in the document. The group numbers in the
+    first are indices into the group list the cell's subject uses on that
+    week's period — the same numbers the read surface hands out, so a value
+    and a handle agree.
 
     The keys of both tables name entities, so they take handles and ids
     interchangeably, in any mix, like every other place in this API;
@@ -1057,7 +1092,8 @@ class DocumentData:
         tree = doc.snapshot()   # DocumentData
 
     The tree mirrors the document section by section: `params` in the first
-    eighteen fields, then the colloscope and the export configuration. The
+    nineteen fields, then the colloscope, the display configuration, and the
+    export configuration. The
     entity sections are dicts keyed by id, so the order of a section is the
     order of its dict — python has preserved insertion order since 3.7, and
     that is what carries the document's user orders: `subjects` in the order
@@ -1077,7 +1113,8 @@ class DocumentData:
     once in each spelling; that is refused when the tree is used, rather
     than quietly keeping the last entry.
 
-    The two junction tables hold the stored rows only: an absent row is
+    The sparse tables (`assignments`, `incompat_overrides`,
+    `group_list_associations`) hold the stored rows only: an absent row is
     simply not there, exactly as the model stores it.
 
     The coarse door's `doc.replace_all(tree, label)` takes one of these back,
@@ -1098,6 +1135,10 @@ class DocumentData:
     week_patterns: dict[WeekPatternId, WeekPatternData] = field(default_factory=dict)
     slots: dict[SlotId, SlotData] = field(default_factory=dict)
     incompats: dict[IncompatId, IncompatData] = field(default_factory=dict)
+    incompat_overrides: dict[
+        tuple[Period | PeriodId, Student | StudentId, Incompat | IncompatId],
+        IncompatLevel,
+    ] = field(default_factory=dict)
     group_lists: dict[GroupListId, GroupListData] = field(default_factory=dict)
     group_list_associations: dict[tuple[PeriodId, SubjectId], GroupListId] = field(
         default_factory=dict)
@@ -1109,6 +1150,7 @@ class DocumentData:
     global_balancing: BalancingData = field(default_factory=BalancingData)
     subject_balancing: dict[SubjectId, BalancingData] = field(default_factory=dict)
     colloscope: ColloscopeData = field(default_factory=ColloscopeData)
+    display_config: DisplayConfigData = field(default_factory=DisplayConfigData)
     export_config: ExportConfigData = field(default_factory=ExportConfigData)
 
 
@@ -1143,15 +1185,12 @@ class PeriodSolveConfig:
 
 @dataclass
 class GroupListSolveConfig:
-    """What one automatic group list is to a solve.
+    """What one group list is to a solve.
 
     A `ColloscopeSolveConfig` holds one of these per group list it says
-    something about. A list it does not name is recomputed freely, which is
-    what both fields default to.
-
-    Only an automatic list belongs here. A prefilled list has no groups to
-    work out — somebody wrote them — so naming one is refused when the config
-    is used, rather than quietly ignored.
+    something about. Every group list in the document is accepted here; a list
+    the config does not name keeps the groups the document holds (pinned),
+    which is what both fields default to.
 
     `recompute` is whether the solver fills this list again. A list that is
     not recomputed keeps the groups the document holds: they are pinned.
@@ -1164,7 +1203,7 @@ class GroupListSolveConfig:
     since there would be nothing for the anchor to hold on to.
     """
 
-    recompute: bool = True
+    recompute: bool = False
     previous_values_as_objective: bool = False
 
 
@@ -1179,10 +1218,11 @@ class ColloscopeSolveConfig:
         model = doc.build_colloscope_model(config)
         model.export_mps("probleme.mps")
 
-    `clm.ColloscopeSolveConfig()` recomputes everything from scratch, and
-    that is what an empty `periods` and an empty `group_lists` mean: a period
-    or a group list the config does not name gets the default of its own
-    class. A config only ever spells out what departs from that.
+    `clm.ColloscopeSolveConfig()` recomputes every period from scratch while
+    keeping every group list pinned to its current placements, and that is what
+    an empty `periods` and an empty `group_lists` mean: a period or a group
+    list the config does not name gets the default of its own class. A config
+    only ever spells out what departs from that.
 
     `periods` and `group_lists` are keyed by entity, and take handles and ids
     interchangeably, like every other place in this API that names one. A
@@ -1404,14 +1444,15 @@ class GroupListsGenerationRequest:
 
     `kept_lists` is a set of group lists the generator reads as fixed: the
     partners they already put together count in what it is trying to
-    maximize, and nothing about them is rewritten. They must be prefilled
-    lists, since an automatic one has no groups yet to respect.
+    maximize, and nothing about them is rewritten. They must be non-empty
+    lists (having at least one student placed in the colloscope), since an
+    empty one has no groups yet to respect.
 
     Every reference here is an entity of the document the request is handed
     to, a handle or an id indifferently, like everywhere else in this API.
 
     The value is dumb, like every other: what a request cannot ask for —
-    a subject that runs no interrogations, a kept list that is not prefilled,
+    a subject that runs no interrogations, a kept list that is empty,
     a class the group sizes cannot split — is decided when it is used, and
     `doc.generate_group_lists` is where those refusals are written down.
     """

@@ -49,21 +49,16 @@ pub enum UpdatePairingRuleError {
 }
 
 impl PairingsUpdateOp {
-    pub(crate) fn apply_to_session<
-        T: collomatique_state::traits::Manager<Data = Data, Desc = Desc>,
-    >(
+    pub(crate) fn apply_to_session<T: collomatique_state::traits::Manager<Data = Data>>(
         &self,
         session: &mut CascadeSession<T>,
     ) -> Result<Option<collomatique_state_colloscopes::PairingRuleId>, PairingsUpdateError> {
         match self {
             Self::AddNewPairingRule(rule) => {
                 let result = session
-                    .apply(
-                        collomatique_state_colloscopes::Op::Pairing(
-                            collomatique_state_colloscopes::PairingOp::Add(rule.clone()),
-                        ),
-                        self.get_desc(),
-                    )
+                    .apply(collomatique_state_colloscopes::Op::Pairing(
+                        collomatique_state_colloscopes::PairingOp::Add(rule.clone()),
+                    ))
                     .map_err(|e| {
                         use collomatique_state_colloscopes::{
                             Convergence, Error, FixableInvariant, PeriodRefSite, Reference,
@@ -160,12 +155,9 @@ impl PairingsUpdateOp {
             }
             Self::DeletePairingRule(rule_id) => {
                 let result = session
-                    .apply(
-                        collomatique_state_colloscopes::Op::Pairing(
-                            collomatique_state_colloscopes::PairingOp::Remove(*rule_id),
-                        ),
-                        self.get_desc(),
-                    )
+                    .apply(collomatique_state_colloscopes::Op::Pairing(
+                        collomatique_state_colloscopes::PairingOp::Remove(*rule_id),
+                    ))
                     .map_err(|e| {
                         use collomatique_state_colloscopes::{
                             Error, InvalidOp, PairingPrecheckError, PrecheckError,
@@ -196,15 +188,9 @@ impl PairingsUpdateOp {
             }
             Self::UpdatePairingRule(rule_id, rule) => {
                 let result = session
-                    .apply(
-                        collomatique_state_colloscopes::Op::Pairing(
-                            collomatique_state_colloscopes::PairingOp::Update(
-                                *rule_id,
-                                rule.clone(),
-                            ),
-                        ),
-                        self.get_desc(),
-                    )
+                    .apply(collomatique_state_colloscopes::Op::Pairing(
+                        collomatique_state_colloscopes::PairingOp::Update(*rule_id, rule.clone()),
+                    ))
                     .map_err(|e| {
                         use collomatique_state_colloscopes::{
                             Convergence, Error, FixableInvariant, InvalidOp, PairingPrecheckError,
@@ -301,15 +287,12 @@ impl PairingsUpdateOp {
         }
     }
 
-    pub fn get_desc(&self) -> (OpCategory, String) {
-        (
-            OpCategory::Pairings,
-            match self {
-                PairingsUpdateOp::AddNewPairingRule(_) => "Ajouter un appariement".into(),
-                PairingsUpdateOp::DeletePairingRule(_) => "Supprimer un appariement".into(),
-                PairingsUpdateOp::UpdatePairingRule(_, _) => "Modifier un appariement".into(),
-            },
-        )
+    pub fn get_desc(&self) -> String {
+        match self {
+            PairingsUpdateOp::AddNewPairingRule(_) => "Ajouter un appariement".into(),
+            PairingsUpdateOp::DeletePairingRule(_) => "Supprimer un appariement".into(),
+            PairingsUpdateOp::UpdatePairingRule(_, _) => "Modifier un appariement".into(),
+        }
     }
 }
 
@@ -418,11 +401,11 @@ mod tests {
 
     /// Replays `ops` on a clone of `base`: the document a fixture expects,
     /// written as the elementary ops it expects to have landed.
-    fn expected_document(base: &AppState<Data, Desc>, ops: Vec<Op>) -> AppState<Data, Desc> {
+    fn expected_document(base: &AppState<Data, String>, ops: Vec<Op>) -> AppState<Data, String> {
         let mut expected = base.clone();
         for op in ops {
             expected
-                .apply(op, (OpCategory::Pairings, "Expected".into()))
+                .apply(op, "Expected".into())
                 .expect("each expected op lands in the order the cascade landed it");
         }
 
@@ -432,7 +415,7 @@ mod tests {
     /// The base the update and delete fixtures start from: hogwarts plus one
     /// rule « une colle en Potions implique une colle en Métamorphose », not
     /// applying on the first period.
-    fn base_with_a_rule() -> (AppState<Data, Desc>, PairingRuleId) {
+    fn base_with_a_rule() -> (AppState<Data, String>, PairingRuleId) {
         let mut base = hogwarts();
         let potions = subject_by_name(base.get_data(), "Potions");
         let metamorphose = subject_by_name(base.get_data(), "Métamorphose");
@@ -445,7 +428,7 @@ mod tests {
                     metamorphose,
                     vec![first_period],
                 ))),
-                (OpCategory::Pairings, "Amorce".into()),
+                "Amorce".into(),
             )
             .expect("the seed names only live material");
         let Some(collomatique_state_colloscopes::NewId::PairingRuleId(rule_id)) = new_id else {
@@ -611,7 +594,7 @@ mod tests {
         );
 
         assert_eq!(session.get_data(), base.get_data());
-        let (_state, warnings) = session.commit((OpCategory::Pairings, "Rien".into()));
+        let (_state, warnings) = session.commit("Rien".into());
         assert!(warnings.is_empty(), "nothing was applied: {warnings:?}");
     }
 

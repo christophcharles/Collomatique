@@ -156,26 +156,16 @@ pub(crate) fn render(params: &Parameters, fix: &Fix) -> Result<String, MissingId
                 render_subject(&params.subjects, *subject)?
             )
         }
-        Fix::RemoveStudentFromGroupListPrefill {
-            group_list,
-            student,
-            ..
-        } => {
+        Fix::ClearWeekColor { week } => {
             format!(
-                "{} sera retiré(e) des groupes préremplis de « {} »",
-                render_student(&params.students, *student)?,
-                render_group_list(&params.group_lists, *group_list)?,
+                "La couleur personnalisée de la semaine {} sera réinitialisée",
+                render_week(&params.periods, &params.weeks, *week)?
             )
         }
-        Fix::RemoveStudentGroupListExclusion {
-            group_list,
-            student,
-            ..
-        } => {
+        Fix::ClearSlotOrientation { slot } => {
             format!(
-                "{} : l'exclusion de la liste « {} » sera levée",
-                render_student(&params.students, *student)?,
-                render_group_list(&params.group_lists, *group_list)?,
+                "L'orientation du créneau {} prendra la valeur par défaut",
+                render_slot(&params.subjects, &params.teachers, &params.slots, *slot)?
             )
         }
         Fix::ClearStudentSettings { student } => {
@@ -218,6 +208,12 @@ pub(crate) fn render(params: &Parameters, fix: &Fix) -> Result<String, MissingId
             format!(
                 "L'incompatibilité « {} » ne suivra plus de motif : elle s'appliquera toutes les semaines",
                 render_incompat(&params.incompats, *incompat)?
+            )
+        }
+        Fix::ClearSubjectWeekPattern { subject, .. } => {
+            format!(
+                "La matière {} ne suivra plus de motif : elle aura lieu toutes les semaines",
+                render_subject(&params.subjects, *subject)?
             )
         }
         Fix::DeleteSlotPairingRule { rule } => {
@@ -264,6 +260,18 @@ pub(crate) fn render(params: &Parameters, fix: &Fix) -> Result<String, MissingId
                 )
             }
         }
+        Fix::ClearIncompatOverride {
+            period,
+            student,
+            incompat,
+        } => {
+            format!(
+                "L'exception d'incompatibilité « {} » pour {} sur la période {} sera supprimée",
+                render_incompat(&params.incompats, *incompat)?,
+                render_student(&params.students, *student)?,
+                render_period(&params.periods, &params.weeks, *period)?,
+            )
+        }
     })
 }
 
@@ -293,4 +301,95 @@ fn cell_group_list(
     let (period, _position) = params.weeks.week_position(week).ok_or(week)?;
 
     association(params, period, subject)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::test_utils::hogwarts;
+    use collomatique_state::traits::Manager;
+
+    #[test]
+    fn clear_incompat_override_renders_expected_french_sentence() {
+        let base = hogwarts();
+        let params = &base.get_data().get_inner_data().params;
+
+        let period = params
+            .periods
+            .period_ids()
+            .next()
+            .expect("hogwarts should have a period");
+        let student = params
+            .students
+            .student_map
+            .keys()
+            .next()
+            .expect("hogwarts should have a student");
+        let incompat = params
+            .incompats
+            .incompat_map
+            .keys()
+            .next()
+            .expect("hogwarts should have an incompatibility");
+
+        let rendered = render(
+            params,
+            &Fix::ClearIncompatOverride {
+                period,
+                student,
+                incompat,
+            },
+        )
+        .expect("all ids are live in hogwarts");
+
+        let expected = format!(
+            "L'exception d'incompatibilité « {} » pour {} sur la période {} sera supprimée",
+            render_incompat(&params.incompats, incompat).unwrap(),
+            render_student(&params.students, student).unwrap(),
+            render_period(&params.periods, &params.weeks, period).unwrap(),
+        );
+        assert_eq!(rendered, expected);
+    }
+
+    #[test]
+    fn clear_week_color_renders_expected_french_sentence() {
+        let base = hogwarts();
+        let params = &base.get_data().get_inner_data().params;
+
+        let week = params
+            .week_ids()
+            .next()
+            .expect("hogwarts should have a week");
+
+        let rendered =
+            render(params, &Fix::ClearWeekColor { week }).expect("the week is live in hogwarts");
+
+        let expected = format!(
+            "La couleur personnalisée de la semaine {} sera réinitialisée",
+            render_week(&params.periods, &params.weeks, week).unwrap(),
+        );
+        assert_eq!(rendered, expected);
+    }
+
+    #[test]
+    fn clear_slot_orientation_renders_expected_french_sentence() {
+        let base = hogwarts();
+        let params = &base.get_data().get_inner_data().params;
+
+        let slot = params
+            .slots
+            .all_slots()
+            .map(|(id, _)| *id)
+            .next()
+            .expect("hogwarts should have a slot");
+
+        let rendered = render(params, &Fix::ClearSlotOrientation { slot })
+            .expect("the slot is live in hogwarts");
+
+        let expected = format!(
+            "L'orientation du créneau {} prendra la valeur par défaut",
+            render_slot(&params.subjects, &params.teachers, &params.slots, slot).unwrap(),
+        );
+        assert_eq!(rendered, expected);
+    }
 }

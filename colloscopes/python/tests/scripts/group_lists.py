@@ -1,10 +1,10 @@
 import collomatique
 
-# `source` is the example colloscope: two prefilled group lists with every
-# group unnamed — « Liste principale » and « Divination » — and eighteen
-# associations across three periods and eight subjects, which leaves six valid
-# pairs unassociated. That is what pins the collection protocol, the group_name
-# fallback, and the association reads.
+# `source` is the example colloscope: two group lists with every group unnamed —
+# « Liste principale » and « Divination » — and eighteen associations across
+# three periods and eight subjects, which leaves six valid pairs unassociated.
+# That is what pins the collection protocol, the group_name fallback,
+# concerned_students, and the association reads.
 doc = collomatique.load(source)
 
 group_lists = doc.group_lists
@@ -37,29 +37,32 @@ gl_names = [group_list.name for group_list in lists]
 gl_students_per_group = [group_list.students_per_group for group_list in lists]
 gl_group_counts = [group_list.group_count for group_list in lists]
 gl_group_names = [group_list.group_names for group_list in lists]
-gl_is_prefilled = [group_list.is_prefilled for group_list in lists]
 
-# Both example lists are prefilled and every group is unnamed, so the groups
-# read as real frozensets of live students, the exclusions answer None, and
-# group_name is the fallback all the way down.
-assert all(group_list.is_prefilled for group_list in lists)
-assert all(group_list.excluded_students is None for group_list in lists)
+# Every group in the example is unnamed, so group_name is the fallback all the
+# way down. Placements live on doc.colloscope, and concerned_students is derived
+# from the list's subject associations and student assignments.
 assert all(name is None for group_list in lists for name in group_list.group_names)
 assert all(
-    group_list.groups is not None
-    and len(group_list.groups) == group_list.group_count
+    isinstance(group_list.concerned_students, frozenset)
+    and all(
+        isinstance(student, collomatique.Student) and student.surname
+        for student in group_list.concerned_students
+    )
     for group_list in lists
 )
-assert all(
-    isinstance(group, frozenset)
-    and all(isinstance(student, collomatique.Student) and student.surname for student in group)
-    for group_list in lists
-    for group in group_list.groups
-)
-gl_group_members = [
-    [sorted(student.surname for student in group) for group in group_list.groups]
+gl_concerned_students = [
+    sorted(student.surname for student in group_list.concerned_students)
     for group_list in lists
 ]
+gl_group_members = []
+for group_list in lists:
+    placements = doc.colloscope.group_list(group_list)
+    assert placements is not None
+    buckets = [[] for _ in range(group_list.group_count)]
+    for student, group_idx in placements.items():
+        assert isinstance(student, collomatique.Student) and student.surname
+        buckets[group_idx].append(student.surname)
+    gl_group_members.append([sorted(bucket) for bucket in buckets])
 
 # The fallback is the application's own: « Groupe 3 » for the third group of a
 # list, number and nothing else.

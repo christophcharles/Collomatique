@@ -39,6 +39,7 @@
 
 use collomatique_constraints_colloscopes::{
     ConstraintDesc, ConstraintSource, ExtraVarName, PreferenceConstraint, build_model,
+    fixed_all_group_lists,
 };
 use collomatique_state_colloscopes::ids::{StudentId, SubjectId};
 use collomatique_storage::deserialize_data;
@@ -64,7 +65,8 @@ fn per_student_override_can_disable_global_weekly_max() {
     );
     let target = overridden[0];
 
-    let model = build_model(params);
+    let fixed = fixed_all_group_lists(params, &inner.colloscope);
+    let model = build_model(params, &fixed);
     let mut constrained = BTreeSet::new();
     for (_constraint, source) in model.problem().get_constraints() {
         if let ConstraintSource::User(ConstraintDesc::Level4(
@@ -103,7 +105,8 @@ fn rotation_footprint(fixture: &str) -> (SubjectId, BTreeSet<SubjectId>, BTreeSe
         "fixture invariant: exactly one per-subject balancing override entry"
     );
 
-    let model = build_model(params);
+    let fixed = fixed_all_group_lists(params, &inner.colloscope);
+    let model = build_model(params, &fixed);
     let mut hard_constrained = BTreeSet::new();
     let mut softened = BTreeSet::new();
     for (_constraint, source) in model.problem().get_constraints() {

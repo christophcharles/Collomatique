@@ -4,9 +4,8 @@
 //! result of a resolution, stored in two sparse tables. The interrogation
 //! table says which group numbers sit in which `(slot, week)` cell — numbers,
 //! not students, because a group number names a group of the list the cell's
-//! subject uses on that week's period. The placements table says how an
-//! automatic group list was filled: each student, and the group they landed
-//! in. A prefilled list never appears there — its groups are `gl.groups`.
+//! subject uses on that week's period. The placements table says how each
+//! group list is filled: each student, and the group they sit in.
 //!
 //! Both tables read as they are stored: only the non-empty cells exist, so an
 //! absent cell is one thing, `None` — not a `KeyError`, and not an empty set.
@@ -14,7 +13,8 @@
 //! question, so the two reads pair.
 //!
 //! Written one row at a time, through `set_interrogation` and `set_group_list`,
-//! and emptied wholesale through `erase` and `erase_group_lists`. The sparse
+//! emptied one list at a time through `erase_group_list`, and emptied
+//! wholesale on the interrogation side through `erase`. The sparse
 //! shape holds on the write exactly as it does on the read: an empty set of
 //! groups and an empty placement mapping are the absent row, which is what
 //! clears one — there is no `remove` here, because there is nothing to remove
@@ -26,17 +26,16 @@
 //! — a group list, a slot or a subject changing is what trims the colloscope —
 //! and those repairs come back on *their* families' results.
 //!
-//! Both writes measure what they are given against the document, and each
-//! refusal reaches a script as `ColloscopeError`. A cell must name a
+//! The single-row writes measure what they are given against the document, and
+//! each refusal reaches a script as `ColloscopeError`. A cell must name a
 //! coordinate a colle can really sit on — the slot's subject must run on the
 //! week's period, and the week must be active for the slot — and its group
-//! numbers must fit the list that coordinate uses. A placement row belongs to
-//! an automatic list, since a prefilled one holds its groups itself, and it
-//! must name students the list does not exclude, in groups it really has. What
-//! the model could otherwise object to is caught above the write, where the
-//! message can say which argument was wrong: a dead group list, slot or week
-//! is the argument convention's business ([crate::handles::argument]), and so
-//! is a placed student the document does not hold.
+//! numbers must fit the list that coordinate uses. A placement row must name
+//! group numbers the list really has. What the model could otherwise object to
+//! is caught above the write, where the message can say which argument was
+//! wrong: a dead group list, slot or week is the argument convention's business
+//! ([crate::handles::argument]), and so is a placed student the document does
+//! not hold.
 //!
 //! The family's fifth op, `install`, is the whole-colloscope door: it takes a
 //! `ColloscopeData` and makes the document hold exactly its rows. It is the
@@ -168,18 +167,16 @@ impl Colloscope {
         ColloscopeInterrogationIter::new(self.doc.clone_ref(py), self.cells(py))
     }
 
-    /// How an automatic group list was filled, or `None`
+    /// How a group list is filled, or `None`
     ///
-    /// The placements the solver chose for a list, as a read-only mapping of
+    /// The placements stored for a list, as a read-only mapping of
     /// [Student] to group number. The mapping is a `types.MappingProxyType`
     /// over a fresh dict: reading it is reading the document, mutating it is
     /// `TypeError`.
     ///
     /// `None` — not an empty mapping — when the document holds no placements
-    /// for that list. A prefilled list answers `None` too, in the same breath:
-    /// its groups are `gl.groups`, and the model never fills it here. A `gl`
-    /// this document does not hold raises `StaleHandleError`, like every
-    /// argument of this api.
+    /// for that list. A `gl` this document does not hold raises
+    /// `StaleHandleError`, like every argument of this api.
     fn group_list<'py>(
         &self,
         py: Python<'py>,
@@ -197,8 +194,8 @@ impl Colloscope {
 
     /// The stored placements, as `(GroupList, mapping)` pairs, in key order
     ///
-    /// Yields only the rows the model stores — the automatic lists that were
-    /// filled. The unplaced list is not something to iterate, it is something
+    /// Yields only the rows the model stores — the lists that hold placements.
+    /// The unplaced list is not something to iterate, it is something
     /// to read: `group_list` answers `None` there.
     fn group_lists(&self, py: Python<'_>) -> ColloscopeGroupListIter {
         ColloscopeGroupListIter::new(self.doc.clone_ref(py), self.placements(py))
@@ -268,7 +265,7 @@ impl Colloscope {
         )
     }
 
-    /// Writes the placements row of one automatic group list
+    /// Writes the placements row of one group list
     ///
     /// ```python
     /// doc.colloscope.set_group_list(gl, {harry: 0, ron: 2})
@@ -285,10 +282,8 @@ impl Colloscope {
     /// handle or an id too, and a dead one — or a student this document does
     /// not hold — raises `StaleHandleError` rather than reaching the model.
     ///
-    /// Three refusals are the model's, all `ColloscopeError`: a prefilled list
-    /// holds its groups itself and has no row here, a student the list excludes
-    /// cannot be placed in it, and a group number must be one the list really
-    /// has.
+    /// A group number outside the list's range is refused by the model with
+    /// `ColloscopeError`.
     ///
     /// The colloscope is pointed at by nothing, so this repairs nothing:
     /// `warnings` is empty.
@@ -313,9 +308,9 @@ impl Colloscope {
     /// Empties the interrogation table
     ///
     /// Every cell goes, and nothing else does: the placements stand, since how
-    /// an automatic list was filled is not a colle. `erase_group_lists` is the
-    /// other half, and calling both leaves the colloscope of a document that
-    /// never had one.
+    /// a list is filled is not a colle. `erase_group_list` is the
+    /// per-list counterpart, and `install` with an empty
+    /// `ColloscopeData` empties both tables at once.
     ///
     /// One operation, and so one undo slot, however many cells it emptied.
     /// Clearing only ever removes, and an absent row contradicts nothing, so
@@ -327,18 +322,34 @@ impl Colloscope {
         )
     }
 
-    /// Empties the placements table
+    /// Empties the placements row of one group list
     ///
-    /// Every automatic list loses the row saying how it was filled, and the
-    /// colles stand: a cell names group *numbers*, and the numbers mean what
-    /// the list says they mean whether or not anybody has been placed in it.
+    /// ```python
+    /// doc.colloscope.erase_group_list(gl)
+    /// ```
     ///
-    /// One operation, and so one undo slot, however many rows it emptied.
-    /// `warnings` is empty, for the reason `erase` gives.
-    fn erase_group_lists(&self, py: Python<'_>) -> PyResult<OpResult> {
+    /// Only that list's placement row goes: other lists keep their
+    /// placements, and the colles stand — a cell names group *numbers*, and
+    /// the numbers mean what the list says they mean whether or not anybody
+    /// has been placed in it.
+    ///
+    /// The list takes a handle or an id, and a dead or foreign one raises
+    /// `StaleHandleError` rather than reaching the model. A list that already
+    /// holds no placements is not a refusal: clearing it succeeds with nothing
+    /// to change.
+    ///
+    /// Clearing only ever removes, and an absent row contradicts nothing, so
+    /// `warnings` is empty.
+    fn erase_group_list(
+        &self,
+        py: Python<'_>,
+        group_list: &Bound<'_, PyAny>,
+    ) -> PyResult<OpResult> {
+        let group_list_id = argument::<GroupList>(&self.doc, group_list)?;
+
         self.write(
             py,
-            UpdateOp::Colloscope(ColloscopeUpdateOp::EraseGroupLists),
+            UpdateOp::Colloscope(ColloscopeUpdateOp::EraseGroupList(group_list_id)),
         )
     }
 
@@ -429,7 +440,7 @@ fn group_numbers(obj: &Bound<'_, PyAny>) -> PyResult<BTreeSet<u32>> {
 /// handle and once by id, the only way a mapping can hold them both — is a
 /// call that says two things at once, and it is refused rather than settled by
 /// iteration order.
-fn placement_row(
+pub(crate) fn placement_row(
     doc: &Py<Document>,
     obj: &Bound<'_, PyAny>,
 ) -> PyResult<BTreeMap<RawStudentId, u32>> {

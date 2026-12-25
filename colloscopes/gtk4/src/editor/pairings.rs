@@ -2,8 +2,8 @@ use std::collections::BTreeSet;
 
 use gtk::prelude::{BoxExt, ButtonExt, OrientableExt, WidgetExt};
 use relm4::factory::FactoryVecDeque;
-use relm4::{Component, ComponentParts, ComponentSender, Controller, RelmWidgetExt};
-use relm4::{ComponentController, adw, gtk};
+use relm4::{Component, ComponentController, ComponentParts, ComponentSender, Controller};
+use relm4::{adw, gtk};
 
 use collomatique_ops::PairingsUpdateOp;
 
@@ -153,40 +153,111 @@ impl Component for Pairings {
         #[root]
         gtk::ScrolledWindow {
             set_hexpand: true,
-            set_margin_all: 5,
+            set_vexpand: true,
             set_policy: (gtk::PolicyType::Automatic, gtk::PolicyType::Automatic),
-            gtk::Box {
-                set_hexpand: true,
-                set_orientation: gtk::Orientation::Vertical,
-                set_margin_all: 5,
-                set_spacing: 10,
-                gtk::Label {
-                    set_halign: gtk::Align::Start,
-                    set_label: "<i>Les règles d'appariement ne s'appliquent qu'aux élèves inscrits dans les deux matières concernées.</i>",
-                    set_use_markup: true,
-                    set_wrap: true,
-                    set_margin_bottom: 5,
-                },
-                #[local_ref]
-                pairings_list_box -> gtk::ListBox {
+
+            adw::Clamp {
+                set_maximum_size: 840,
+                set_tightening_threshold: 600,
+
+                #[wrap(Some)]
+                set_child = &gtk::Box {
                     set_hexpand: true,
-                    add_css_class: "boxed-list",
-                    set_selection_mode: gtk::SelectionMode::None,
-                    #[watch]
-                    set_visible: !model.pairings.pairing_rule_map.is_empty(),
-                },
-                gtk::Button {
-                    set_hexpand: true,
-                    set_margin_top: 10,
-                    #[watch]
-                    set_visible: model.pairable_subjects().count() >= 2,
-                    adw::ButtonContent {
-                        set_icon_name: "list-add-symbolic",
-                        set_label: "Ajouter une règle d'appariement",
+                    set_orientation: gtk::Orientation::Vertical,
+                    set_margin_top: 24,
+                    set_margin_bottom: 32,
+                    set_margin_start: 18,
+                    set_margin_end: 18,
+                    set_spacing: 16,
+
+                    // Section header
+                    gtk::Box {
+                        set_orientation: gtk::Orientation::Horizontal,
+                        set_spacing: 12,
+                        set_valign: gtk::Align::Center,
+
+                        gtk::Box {
+                            set_orientation: gtk::Orientation::Vertical,
+                            set_hexpand: true,
+                            set_spacing: 2,
+                            set_valign: gtk::Align::Center,
+
+                            gtk::Label {
+                                add_css_class: "title-4",
+                                set_halign: gtk::Align::Start,
+                                set_label: "Appariement des matières",
+                            },
+
+                            gtk::Label {
+                                add_css_class: "dimmed",
+                                set_halign: gtk::Align::Start,
+                                set_xalign: 0.0,
+                                set_wrap: true,
+                                set_label: "Les règles d'appariement ne s'appliquent qu'aux élèves inscrits dans les deux matières concernées.",
+                            },
+                        },
+
+                        gtk::Button {
+                            add_css_class: "suggested-action",
+                            set_valign: gtk::Align::Center,
+                            #[watch]
+                            set_sensitive: model.can_add_rule(),
+                            #[watch]
+                            set_tooltip_text: Some(model.add_button_tooltip()),
+                            adw::ButtonContent {
+                                set_icon_name: "list-add-symbolic",
+                                set_label: "Ajouter une règle",
+                            },
+                            connect_clicked => PairingsInput::AddPairing,
+                        },
                     },
-                    connect_clicked => PairingsInput::AddPairing,
+
+                    #[local_ref]
+                    pairings_list_box -> gtk::ListBox {
+                        set_hexpand: true,
+                        add_css_class: "boxed-list",
+                        set_selection_mode: gtk::SelectionMode::None,
+                        #[watch]
+                        set_visible: !model.pairings.pairing_rule_map.is_empty(),
+                    },
+
+                    // Empty state card
+                    gtk::Box {
+                        add_css_class: "card",
+                        set_orientation: gtk::Orientation::Vertical,
+                        set_halign: gtk::Align::Fill,
+                        #[watch]
+                        set_visible: model.pairings.pairing_rule_map.is_empty(),
+
+                        gtk::Box {
+                            set_orientation: gtk::Orientation::Vertical,
+                            set_spacing: 8,
+                            set_margin_top: 28,
+                            set_margin_bottom: 28,
+                            set_margin_start: 24,
+                            set_margin_end: 24,
+
+                            gtk::Label {
+                                add_css_class: "title-4",
+                                set_halign: gtk::Align::Center,
+                                set_justify: gtk::Justification::Center,
+                                set_wrap: true,
+                                #[watch]
+                                set_label: model.empty_state_title(),
+                            },
+
+                            gtk::Label {
+                                add_css_class: "dimmed",
+                                set_halign: gtk::Align::Center,
+                                set_justify: gtk::Justification::Center,
+                                set_wrap: true,
+                                #[watch]
+                                set_label: model.empty_state_subtitle(),
+                            },
+                        },
+                    },
                 },
-            }
+            },
         }
     }
 
@@ -341,6 +412,34 @@ impl Component for Pairings {
 }
 
 impl Pairings {
+    fn can_add_rule(&self) -> bool {
+        self.pairable_subjects().count() >= 2
+    }
+
+    fn add_button_tooltip(&self) -> &'static str {
+        if self.can_add_rule() {
+            "Ajouter une nouvelle règle d'appariement entre deux matières"
+        } else {
+            "Ajoutez au moins deux matières avec colles dans le panneau Colloscope pour créer une règle"
+        }
+    }
+
+    fn empty_state_title(&self) -> &'static str {
+        if self.can_add_rule() {
+            "Aucune règle d'appariement"
+        } else {
+            "Au moins deux matières avec colles requises"
+        }
+    }
+
+    fn empty_state_subtitle(&self) -> &'static str {
+        if self.can_add_rule() {
+            "Ajoutez une règle pour coordonner les semaines de colles entre deux matières."
+        } else {
+            "Ajoutez au moins deux matières comportant des colles dans le panneau Colloscope pour définir des règles d'appariement."
+        }
+    }
+
     /// The subjects a pairing rule may name, in document order.
     ///
     /// A rule is an implication between two subjects' interrogations, so a

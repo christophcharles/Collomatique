@@ -17,23 +17,30 @@ use pyo3::PyClass;
 use pyo3::exceptions::{PyAttributeError, PyTypeError, PyValueError};
 use pyo3::prelude::*;
 use pyo3::pyclass::boolean_struct::True;
-use pyo3::types::{PyDict, PyFrozenSet, PyList, PySet, PyTuple};
+use pyo3::types::{PyDict, PyList, PySet};
 
 use collomatique_constraints_colloscopes::{
     GroupListRecompute, GroupListSolveData, PeriodSolveData, SolveConfig,
 };
-use collomatique_ops::ColloscopeContents;
+use collomatique_ops::{ColloscopeContents, DisplayConfigContents};
 use collomatique_state::{OrderedTable, Table};
+use collomatique_state_colloscopes::display_config::{
+    Color as RawColor, DisplayConfig as RawDisplayConfig, DisplayPalette as RawDisplayPalette,
+};
 use collomatique_state_colloscopes::export_config::{
-    ColloscopeConfig as RawColloscopeConfig, Color as RawColor, ExportConfig as RawExportConfig,
+    ColloscopeConfig as RawColloscopeConfig, ExportConfig as RawExportConfig,
     GlobalConfig as RawGlobalConfig, PageOrientation, PerGroupListConfig as RawPerGroupListConfig,
-    PerStudentGroupsConfig as RawPerStudentGroupsConfig,
+    PerStudentGroupsConfig as RawPerStudentGroupsConfig, StudentNameFormat as RawStudentNameFormat,
+    TeacherNameFormat as RawTeacherNameFormat,
 };
 use collomatique_state_colloscopes::{
     InnerData, NonEmptyRangeInclusive, PersonWithContact, SubjectInterrogationParameters,
     SubjectPeriodicity, assignments, balancing, colloscope_params, colloscopes, group_lists,
     incompats, pairings, periods, settings, slot_pairings, slots, students, subjects, teachers,
     week_patterns, weeks,
+};
+use collomatique_state_colloscopes::{
+    SlotId as RawSlotId, TextOrientation as RawTextOrientation, WeekId as RawWeekId,
 };
 use collomatique_strategies::{
     ConductorStrategy as RawConductorStrategy, DefaultConfig as RawDefaultConfig,
@@ -522,6 +529,27 @@ fn non_zero_count(site: Site<'_>, name: &str, obj: &Bound<'_, PyAny>) -> PyResul
     values::at_least_one(&site.field(name), count)
 }
 
+/// A field holding an incompatibility enforcement level
+///
+/// The [values::IncompatLevel] leaf was born whole, so nothing is refused here
+/// but an object that is not an IncompatLevel at all.
+fn incompat_level(
+    site: Site<'_>,
+    name: &str,
+    obj: &Bound<'_, PyAny>,
+) -> PyResult<incompats::IncompatLevel> {
+    let value = field(site, name, obj)?;
+    let level: values::IncompatLevel = value.extract().map_err(|_| {
+        PyTypeError::new_err(format!(
+            "{} is an IncompatLevel, and {} is not one",
+            site.field(name),
+            shown(&value, "that value"),
+        ))
+    })?;
+
+    Ok(level.to_model())
+}
+
 /// A field the model stores as an optional limit on interrogations
 ///
 /// A `Limit` leaf or `None`. The leaf was born whole, so nothing about its
@@ -670,39 +698,40 @@ fn optional_orientation(
     Ok(Some(orientation.to_model()))
 }
 
-/// A field holding the extra cell colors, by the label that names them
-///
-/// Anything mapping-like is accepted — a dict, whatever has an `items()` —
-/// and every pair must be a name and a [values::Color]. The leaf was born
-/// whole, so nothing else can be refused here.
-fn color_map(
+/// A field holding a [values::TeacherNameFormat]
+fn teacher_name_format(
     site: Site<'_>,
     name: &str,
     obj: &Bound<'_, PyAny>,
-) -> PyResult<BTreeMap<String, RawColor>> {
+) -> PyResult<RawTeacherNameFormat> {
     let value = field(site, name, obj)?;
-    let items = value.call_method0("items").map_err(|_| {
+    let format: values::TeacherNameFormat = value.extract().map_err(|_| {
         PyTypeError::new_err(format!(
-            "{} is a mapping of names to colors, and {} is not one",
+            "{} is a TeacherNameFormat, and {} is not one",
             site.field(name),
             shown(&value, "that value"),
         ))
     })?;
 
-    let mut colors = BTreeMap::new();
-    for item in items.try_iter()? {
-        let item = item?;
-        let (label, color): (String, values::Color) = item.extract().map_err(|_| {
-            PyTypeError::new_err(format!(
-                "{} holds pairs of a name and a Color, and {} is not one",
-                site.field(name),
-                shown(&item, "that pair"),
-            ))
-        })?;
-        colors.insert(label, color.to_model());
-    }
+    Ok(format.to_model())
+}
 
-    Ok(colors)
+/// A field holding a [values::StudentNameFormat]
+fn student_name_format(
+    site: Site<'_>,
+    name: &str,
+    obj: &Bound<'_, PyAny>,
+) -> PyResult<RawStudentNameFormat> {
+    let value = field(site, name, obj)?;
+    let format: values::StudentNameFormat = value.extract().map_err(|_| {
+        PyTypeError::new_err(format!(
+            "{} is a StudentNameFormat, and {} is not one",
+            site.field(name),
+            shown(&value, "that value"),
+        ))
+    })?;
+
+    Ok(format.to_model())
 }
 
 /// A field naming one entity
@@ -868,6 +897,24 @@ where
     H::IdClass: PyClass<Frozen = True> + Sync,
     V: Value,
 {
+    entity_dict_with::<H, _>(doc, site, name, obj, |entry| V::from_py(doc, entry))
+}
+
+/// [entity_dict], with each entry read by `read` rather than by a [Value]
+///
+/// For a section whose entries are leaf values, like the forced text
+/// orientations of the colloscope sheet.
+fn entity_dict_with<H, M>(
+    doc: &Py<Document>,
+    site: Site<'_>,
+    name: &str,
+    obj: &Bound<'_, PyAny>,
+    read: impl Fn(&Bound<'_, PyAny>) -> PyResult<M>,
+) -> PyResult<Vec<(RawId<H>, M)>>
+where
+    H: Handle + PyClass<Frozen = True> + Sync,
+    H::IdClass: PyClass<Frozen = True> + Sync,
+{
     let value = field(site, name, obj)?;
     let items = value.call_method0("items").map_err(|_| {
         PyTypeError::new_err(format!(
@@ -895,7 +942,7 @@ where
                 <H::IdClass as IdClass>::text(id),
             )));
         }
-        entries.push((id, V::from_py(doc, &entry)?));
+        entries.push((id, read(&entry)?));
     }
 
     Ok(entries)
@@ -980,117 +1027,6 @@ fn group_names<T: TryFrom<String>>(
             })
         })
         .collect()
-}
-
-/// A field holding one of the two fillings of a group list
-///
-/// The sum keeps its two shapes in python — [values::AutomaticGroups] and
-/// [values::PrefilledGroups], under the [values::Filling] base — and the two
-/// are told apart by their class, the way the four periodicities are. The
-/// students inside resolve like every other entity reference: a handle or an
-/// id, against this document, so a foreign handle and a dead id are refused
-/// here. Nothing else can be refused: the group count and the duplicate check
-/// belong to the pair `{params, filling}` and stay in the model's own
-/// constructor, which the caller runs.
-fn filling(
-    doc: &Py<Document>,
-    site: Site<'_>,
-    obj: &Bound<'_, PyAny>,
-) -> PyResult<group_lists::GroupListFilling> {
-    let value = field(site, "filling", obj)?;
-
-    if let Ok(filling) = value.cast::<values::AutomaticGroups>() {
-        let excluded = filling.get().excluded_students.bind(obj.py());
-        let items = excluded.try_iter().map_err(|_| {
-            PyTypeError::new_err(format!(
-                "{} is a set of students, and {} cannot be iterated over",
-                site.field("filling"),
-                shown(excluded, "that value"),
-            ))
-        })?;
-        let excluded_students = items
-            .map(|student| argument::<Student>(doc, &student?))
-            .collect::<PyResult<BTreeSet<_>>>()?;
-
-        return Ok(group_lists::GroupListFilling::Automatic { excluded_students });
-    }
-
-    if let Ok(filling) = value.cast::<values::PrefilledGroups>() {
-        let groups = filling.get().groups.bind(obj.py());
-        let items = groups.try_iter().map_err(|_| {
-            PyTypeError::new_err(format!(
-                "{} is a collection of groups, and {} cannot be iterated over",
-                site.field("filling"),
-                shown(groups, "that value"),
-            ))
-        })?;
-        let mut prefilled = Vec::new();
-        for group in items {
-            let group = group?;
-            let members = group.try_iter().map_err(|_| {
-                PyTypeError::new_err(format!(
-                    "{} holds groups of students, and {} is not one",
-                    site.field("filling"),
-                    shown(&group, "that value"),
-                ))
-            })?;
-            let students = members
-                .map(|student| argument::<Student>(doc, &student?))
-                .collect::<PyResult<BTreeSet<_>>>()?;
-            prefilled.push(group_lists::PrefilledGroup { students });
-        }
-
-        return Ok(group_lists::GroupListFilling::Prefilled { groups: prefilled });
-    }
-
-    Err(PyTypeError::new_err(format!(
-        "{} is a Filling, and {} is not one",
-        site.field("filling"),
-        shown(&value, "that value"),
-    )))
-}
-
-/// The python filling for one model filling
-///
-/// The students come out as ids, like every entity reference of a value,
-/// inside the leaf value's frozen containers.
-fn filling_to_py<'py>(
-    py: Python<'py>,
-    filling: &group_lists::GroupListFilling,
-) -> PyResult<Bound<'py, PyAny>> {
-    Ok(match filling {
-        group_lists::GroupListFilling::Automatic { excluded_students } => Py::new(
-            py,
-            values::AutomaticGroups {
-                excluded_students: PyFrozenSet::new(
-                    py,
-                    excluded_students.iter().map(|id| StudentId::wrap(*id)),
-                )?
-                .into(),
-            }
-            .init(),
-        )?
-        .into_bound(py)
-        .into_any(),
-        group_lists::GroupListFilling::Prefilled { groups } => {
-            let groups: Vec<Bound<'py, PyAny>> = groups
-                .iter()
-                .map(|group| {
-                    PyFrozenSet::new(py, group.students.iter().map(|id| StudentId::wrap(*id)))
-                        .map(|set| set.into_any())
-                })
-                .collect::<PyResult<_>>()?;
-            Py::new(
-                py,
-                values::PrefilledGroups {
-                    groups: PyTuple::new(py, groups)?.into(),
-                }
-                .init(),
-            )?
-            .into_bound(py)
-            .into_any()
-        }
-    })
 }
 
 /// The person card the two classes share, read off a value
@@ -1250,18 +1186,20 @@ impl Value for InterrogationData {
     }
 }
 
-/// One subject — a name, how its colles run, and the periods it sits out
+/// One subject — a name, how its colles run, the periods it sits out and the
+/// weeks it pauses on
 ///
-/// The model splits the id-free parameters from the `#[fk]` exclusions, because
-/// its reference walk visits only the second. Python has no such walk, so the
-/// value is flat: `d.name` and `d.excluded_periods` sit side by side, the way
-/// the handle already shows them.
+/// The model splits the id-free parameters from the `#[fk]` exclusions and the
+/// `#[fk]` week pattern, because its reference walk visits only the last two.
+/// Python has no such walk, so the value is flat: `d.name`,
+/// `d.excluded_periods` and `d.week_pattern` sit side by side, the way the
+/// handle already shows them.
 pub struct SubjectData;
 
 impl Value for SubjectData {
-    /// The **entity**: the subject ops take the `parameters`
-    /// half alone, and it is the ops mirror that takes it out and refuses to
-    /// discard the exclusions quietly.
+    /// The **entity**: the subject ops take the `parameters` half and the week
+    /// pattern, not the exclusions, and it is the ops mirror that takes those
+    /// out and refuses to discard them quietly.
     type Model = subjects::Subject;
 
     const CLASS: &'static str = "SubjectData";
@@ -1285,6 +1223,7 @@ impl Value for SubjectData {
                 interrogation_parameters,
             },
             excluded_periods: entity_set::<Period>(doc, site, "excluded_periods", obj)?,
+            week_pattern: optional_entity::<WeekPattern>(doc, site, "week_pattern", obj)?,
         })
     }
 
@@ -1307,6 +1246,10 @@ impl Value for SubjectData {
                     .iter()
                     .map(|id| PeriodId::wrap(*id)),
             )?,
+        )?;
+        kwargs.set_item(
+            "week_pattern",
+            subject.week_pattern.map(WeekPatternId::wrap),
         )?;
 
         class(py, Self::CLASS)?.call((), Some(&kwargs))
@@ -1425,6 +1368,7 @@ impl Value for IncompatData {
             slots: time_slots(site, "slots", obj)?,
             minimum_free_slots: non_zero_count(site, "minimum_free_slots", obj)?,
             week_pattern_id: optional_entity::<WeekPattern>(doc, site, "week_pattern", obj)?,
+            level: incompat_level(site, "level", obj)?,
         })
     }
 
@@ -1444,46 +1388,29 @@ impl Value for IncompatData {
             "week_pattern",
             incompat.week_pattern_id.map(WeekPatternId::wrap),
         )?;
+        kwargs.set_item("level", values::IncompatLevel::from_model(incompat.level))?;
 
         class(py, Self::CLASS)?.call((), Some(&kwargs))
     }
 }
 
-/// One group list — a name, a student range, the group names, and the filling
-///
-/// The model splits the id-free parameters from the `#[fk]` filling, for its
-/// reference walk; python flattens them, the way the handle already shows
-/// them. What stays a sum is the filling itself: `PrefilledGroups` or
-/// `AutomaticGroups`, two leaf classes under the `Filling` base — the
-/// `{params, filling}` pair is sealed in the model, and the boundary calls
-/// the model's own constructor, which is where the group-count and
-/// duplicate-student checks stay.
+/// One group list — a name, a student range, and the group names
 pub struct GroupListData;
 
 impl Value for GroupListData {
-    /// The **entity**, and the op payload too: the group list ops carry the
-    /// whole sealed `GroupList`, so there is nothing more to say here.
     type Model = group_lists::GroupList;
 
     const CLASS: &'static str = "GroupListData";
 
-    fn from_py(doc: &Py<Document>, obj: &Bound<'_, PyAny>) -> PyResult<group_lists::GroupList> {
+    fn from_py(_doc: &Py<Document>, obj: &Bound<'_, PyAny>) -> PyResult<group_lists::GroupList> {
         let site = Site::whole(Self::CLASS);
 
-        // The fields are read in the order they are declared in the dataclass,
-        // so the first bad one is the one a refusal names. The two value-
-        // internal invariants — a prefilled filling has exactly as many groups
-        // as `group_names`, and no student appears in two — are the model's
-        // own, and their message is the one a script meets.
         let params = group_lists::GroupListParameters {
             name: plain_text(site, "name", obj)?,
             students_per_group: nonzero_range(site, "students_per_group", obj)?,
             group_names: group_names(site, obj)?,
         };
-        let filling = filling(doc, site, obj)?;
-
-        group_lists::GroupList::new(params, filling)
-            .map_err(|e| PyValueError::new_err(e.to_string()))
+        Ok(group_lists::GroupList::from_params(params))
     }
 
     fn to_py<'py>(
@@ -1507,7 +1434,6 @@ impl Value for GroupListData {
                     .map(|name| name.as_ref().map(|name| name.to_string())),
             )?,
         )?;
-        kwargs.set_item("filling", filling_to_py(py, group_list.filling())?)?;
 
         class(py, Self::CLASS)?.call((), Some(&kwargs))
     }
@@ -1858,28 +1784,190 @@ impl Value for BalancingData {
     }
 }
 
+/// The shared color palette, read at the site the script wrote it
+fn display_palette(site: Site<'_>, obj: &Bound<'_, PyAny>) -> PyResult<RawDisplayPalette> {
+    Ok(RawDisplayPalette {
+        background_color: color(site, "background_color", obj)?,
+        stripes_color_enabled: flag(site, "stripes_color_enabled", obj)?,
+        stripes_color: color(site, "stripes_color", obj)?,
+        no_interrogation_color: color(site, "no_interrogation_color", obj)?,
+        annotation_color_enabled: flag(site, "annotation_color_enabled", obj)?,
+        annotation_color: color(site, "annotation_color", obj)?,
+        incompat_violation_color_enabled: flag(site, "incompat_violation_color_enabled", obj)?,
+        incompat_violation_color: color(site, "incompat_violation_color", obj)?,
+    })
+}
+
+/// The color palette shared by the colloscope grid and the XLSX export
+pub struct DisplayPaletteData;
+
+impl Value for DisplayPaletteData {
+    type Model = RawDisplayPalette;
+
+    const CLASS: &'static str = "DisplayPaletteData";
+
+    fn from_py(_doc: &Py<Document>, obj: &Bound<'_, PyAny>) -> PyResult<RawDisplayPalette> {
+        display_palette(Site::whole(Self::CLASS), obj)
+    }
+
+    fn to_py<'py>(py: Python<'py>, palette: &RawDisplayPalette) -> PyResult<Bound<'py, PyAny>> {
+        let kwargs = PyDict::new(py);
+        kwargs.set_item(
+            "background_color",
+            values::Color::from_model(&palette.background_color),
+        )?;
+        kwargs.set_item("stripes_color_enabled", palette.stripes_color_enabled)?;
+        kwargs.set_item(
+            "stripes_color",
+            values::Color::from_model(&palette.stripes_color),
+        )?;
+        kwargs.set_item(
+            "no_interrogation_color",
+            values::Color::from_model(&palette.no_interrogation_color),
+        )?;
+        kwargs.set_item("annotation_color_enabled", palette.annotation_color_enabled)?;
+        kwargs.set_item(
+            "annotation_color",
+            values::Color::from_model(&palette.annotation_color),
+        )?;
+        kwargs.set_item(
+            "incompat_violation_color_enabled",
+            palette.incompat_violation_color_enabled,
+        )?;
+        kwargs.set_item(
+            "incompat_violation_color",
+            values::Color::from_model(&palette.incompat_violation_color),
+        )?;
+
+        class(py, Self::CLASS)?.call((), Some(&kwargs))
+    }
+}
+
+/// The forced per-week background colors, keyed by week
+pub type WeekColors = BTreeMap<RawWeekId, RawColor>;
+
+/// A field holding the forced per-week background colors, keyed by week
+fn week_colors(doc: &Py<Document>, site: Site<'_>, obj: &Bound<'_, PyAny>) -> PyResult<WeekColors> {
+    let name = "week_colors";
+    let entries = entity_dict_with::<Week, _>(doc, site, name, obj, |entry| {
+        let color: values::Color = entry.extract().map_err(|_| {
+            PyTypeError::new_err(format!(
+                "{} holds Color values, and {} is not one",
+                site.field(name),
+                shown(entry, "that value"),
+            ))
+        })?;
+        Ok(color.to_model())
+    })?;
+
+    Ok(entries.into_iter().collect())
+}
+
+/// The python dict of forced per-week background colors, keyed by week id
+fn week_colors_to_py<'py>(py: Python<'py>, colors: &WeekColors) -> PyResult<Bound<'py, PyDict>> {
+    let dict = PyDict::new(py);
+    for (week_id, color) in colors {
+        dict.set_item(WeekId::wrap(*week_id), values::Color::from_model(color))?;
+    }
+    Ok(dict)
+}
+
+/// The forced text orientations of the colloscope, by slot
+pub type SlotOrientations = BTreeMap<RawSlotId, RawTextOrientation>;
+
+/// A field holding the forced text orientations, keyed by slot
+///
+/// The keys follow [entity_dict]; every value must be a
+/// [values::TextOrientation].
+fn slot_orientations(
+    doc: &Py<Document>,
+    site: Site<'_>,
+    obj: &Bound<'_, PyAny>,
+) -> PyResult<SlotOrientations> {
+    let name = "slot_orientations";
+    let entries = entity_dict_with::<Slot, _>(doc, site, name, obj, |entry| {
+        let orientation: values::TextOrientation = entry.extract().map_err(|_| {
+            PyTypeError::new_err(format!(
+                "{} holds TextOrientation values, and {} is not one",
+                site.field(name),
+                shown(entry, "that value"),
+            ))
+        })?;
+        Ok(orientation.to_model())
+    })?;
+
+    Ok(entries.into_iter().collect())
+}
+
+/// The python dict of forced text orientations, keyed by slot id
+fn slot_orientations_to_py<'py>(
+    py: Python<'py>,
+    orientations: &SlotOrientations,
+) -> PyResult<Bound<'py, PyDict>> {
+    let dict = PyDict::new(py);
+    for (slot_id, orientation) in orientations {
+        dict.set_item(
+            SlotId::wrap(*slot_id),
+            values::TextOrientation::from_model(*orientation),
+        )?;
+    }
+    Ok(dict)
+}
+
+/// The whole visual display configuration — palette, forced week colors, and
+/// forced slot orientations
+pub struct DisplayConfigData;
+
+impl Value for DisplayConfigData {
+    type Model = DisplayConfigContents;
+
+    const CLASS: &'static str = "DisplayConfigData";
+
+    fn from_py(doc: &Py<Document>, obj: &Bound<'_, PyAny>) -> PyResult<DisplayConfigContents> {
+        let site = Site::whole(Self::CLASS);
+        let palette_obj = field(site, "palette", obj)?;
+
+        Ok(DisplayConfigContents {
+            palette: display_palette(site.inside("palette"), &palette_obj)?,
+            week_colors: week_colors(doc, site, obj)?,
+            slot_orientations: slot_orientations(doc, site, obj)?,
+        })
+    }
+
+    fn to_py<'py>(
+        py: Python<'py>,
+        contents: &DisplayConfigContents,
+    ) -> PyResult<Bound<'py, PyAny>> {
+        let kwargs = PyDict::new(py);
+        kwargs.set_item("palette", DisplayPaletteData::to_py(py, &contents.palette)?)?;
+        kwargs.set_item("week_colors", week_colors_to_py(py, &contents.week_colors)?)?;
+        kwargs.set_item(
+            "slot_orientations",
+            slot_orientations_to_py(py, &contents.slot_orientations)?,
+        )?;
+
+        class(py, Self::CLASS)?.call((), Some(&kwargs))
+    }
+}
+
 /// The settings shared by every sheet of the export, read at the site the
 /// script wrote them
 ///
 /// Split out of [ExportGlobalConfigData::from_py] because an `ExportConfigData`
 /// holds one of these and reads it at a site of its own: what a script wrote
 /// there is an `ExportConfigData`, so that is the class a refusal names — « an
-/// ExportConfigData's global_config.background_color ».
+/// ExportConfigData's global_config.teacher_name_format ».
 fn global_config(site: Site<'_>, obj: &Bound<'_, PyAny>) -> PyResult<RawGlobalConfig> {
     Ok(RawGlobalConfig {
-        background_color: color(site, "background_color", obj)?,
-        stripes_color_enabled: flag(site, "stripes_color_enabled", obj)?,
-        stripes_color: color(site, "stripes_color", obj)?,
+        teacher_name_format: teacher_name_format(site, "teacher_name_format", obj)?,
+        student_name_format: student_name_format(site, "student_name_format", obj)?,
     })
 }
 
 /// The settings shared by every sheet of the export
 ///
-/// One of the five export configuration classes, and one of the
-/// two of them that no entity lies behind at all: the whole configuration is
-/// pure value data, so nothing here resolves against the document, and the
-/// extraction cannot go stale — the views' `to_data()` is the only source of
-/// one of these.
+/// Pure value data: nothing here resolves against the document, and the
+/// extraction cannot go stale.
 pub struct ExportGlobalConfigData;
 
 impl Value for ExportGlobalConfigData {
@@ -1897,13 +1985,12 @@ impl Value for ExportGlobalConfigData {
     fn to_py<'py>(py: Python<'py>, config: &RawGlobalConfig) -> PyResult<Bound<'py, PyAny>> {
         let kwargs = PyDict::new(py);
         kwargs.set_item(
-            "background_color",
-            values::Color::from_model(&config.background_color),
+            "teacher_name_format",
+            values::TeacherNameFormat::from_model(config.teacher_name_format),
         )?;
-        kwargs.set_item("stripes_color_enabled", config.stripes_color_enabled)?;
         kwargs.set_item(
-            "stripes_color",
-            values::Color::from_model(&config.stripes_color),
+            "student_name_format",
+            values::StudentNameFormat::from_model(config.student_name_format),
         )?;
 
         class(py, Self::CLASS)?.call((), Some(&kwargs))
@@ -1926,20 +2013,13 @@ fn colloscope_config(site: Site<'_>, obj: &Bound<'_, PyAny>) -> PyResult<RawColl
         teacher_tel_enabled: flag(site, "teacher_tel_enabled", obj)?,
         teacher_tel: plain_text(site, "teacher_tel", obj)?,
         orientation: orientation(site, "orientation", obj)?,
+        display_periods: flag(site, "display_periods", obj)?,
         display_week_dates: flag(site, "display_week_dates", obj)?,
         display_annotations: flag(site, "display_annotations", obj)?,
-        no_interrogation_color: color(site, "no_interrogation_color", obj)?,
-        annotation_color_enabled: flag(site, "annotation_color_enabled", obj)?,
-        annotation_color: color(site, "annotation_color", obj)?,
-        extra_colors: color_map(site, "extra_colors", obj)?,
     })
 }
 
 /// The settings of the colloscope sheet
-///
-/// The one export class with a container field: the extra cell colors, read
-/// out as a plain dict — a value is written as well as read, and the read
-/// surface's `mappingproxy` has no place in a builder.
 pub struct ExportColloscopeConfigData;
 
 impl Value for ExportColloscopeConfigData {
@@ -1947,9 +2027,6 @@ impl Value for ExportColloscopeConfigData {
 
     const CLASS: &'static str = "ExportColloscopeConfigData";
 
-    /// Names no entity, so the document goes unused here — the one asymmetry
-    /// accepted here, since two shapes for one boundary would be worse than
-    /// one shape carrying an argument it sometimes ignores.
     fn from_py(_doc: &Py<Document>, obj: &Bound<'_, PyAny>) -> PyResult<RawColloscopeConfig> {
         colloscope_config(Site::whole(Self::CLASS), obj)
     }
@@ -1970,34 +2047,20 @@ impl Value for ExportColloscopeConfigData {
             "orientation",
             values::Orientation::from_model(&config.orientation),
         )?;
+        kwargs.set_item("display_periods", config.display_periods)?;
         kwargs.set_item("display_week_dates", config.display_week_dates)?;
         kwargs.set_item("display_annotations", config.display_annotations)?;
-        kwargs.set_item(
-            "no_interrogation_color",
-            values::Color::from_model(&config.no_interrogation_color),
-        )?;
-        kwargs.set_item("annotation_color_enabled", config.annotation_color_enabled)?;
-        kwargs.set_item(
-            "annotation_color",
-            values::Color::from_model(&config.annotation_color),
-        )?;
-
-        let extra_colors = PyDict::new(py);
-        for (name, color) in &config.extra_colors {
-            extra_colors.set_item(name, values::Color::from_model(color))?;
-        }
-        kwargs.set_item("extra_colors", extra_colors)?;
 
         class(py, Self::CLASS)?.call((), Some(&kwargs))
     }
 }
 
-/// The settings of one per-student-groups sheet, read at the site the script
-/// wrote them
+/// The settings of the all-groups sheet, read at the site the script wrote
+/// them
 ///
 /// Split out of [ExportStudentGroupsConfigData::from_py] for the same reason
-/// [global_config] is: an `ExportConfigData` holds three of these and reads
-/// them at sites of their own.
+/// [global_config] is: an `ExportConfigData` holds one of these and reads it
+/// at a site of its own.
 fn student_groups_config(
     site: Site<'_>,
     obj: &Bound<'_, PyAny>,
@@ -2010,12 +2073,7 @@ fn student_groups_config(
     })
 }
 
-/// The settings of one per-student-groups sheet
-///
-/// The model has three constructors rather than one `Default` —
-/// `default_all_groups` and its two siblings — so the dataclass mirrors them
-/// as three classmethods and takes a required `sheet_name`: the one field
-/// that says *which* sheet a value is for.
+/// The settings of the all-groups sheet
 pub struct ExportStudentGroupsConfigData;
 
 impl Value for ExportStudentGroupsConfigData {
@@ -2101,7 +2159,7 @@ impl Value for ExportGroupListConfigData {
 /// The whole export configuration
 ///
 /// The tree `doc.export_config.to_data()` assembles, and the one
-/// [DocumentData] holds. No op takes it: the eleven export mutators each patch
+/// [DocumentData] holds. No op takes it: the seven export mutators each patch
 /// one field of the document's own configuration, so the coarse door is what
 /// consumes a whole one: it rides into `replace_all` inside [DocumentData].
 /// `doc.export_xlsx` takes one too, and stores nothing — there it says how to
@@ -2113,43 +2171,28 @@ impl Value for ExportConfigData {
 
     const CLASS: &'static str = "ExportConfigData";
 
-    /// Names no entity, so the document goes unused here — the one asymmetry
-    /// accepted here, since two shapes for one boundary would be worse than
-    /// one shape carrying an argument it sometimes ignores.
     fn from_py(_doc: &Py<Document>, obj: &Bound<'_, PyAny>) -> PyResult<RawExportConfig> {
         let site = Site::whole(Self::CLASS);
 
         // The fields are read in the order they are declared in the dataclass,
-        // so the first bad one is the one a refusal names. The four nested
-        // configs are fetched first and read at sites of their own, so a
-        // refusal names the class a script wrote down: « an ExportConfigData's
+        // so the first bad one is the one a refusal names. The nested configs
+        // are fetched first and read at sites of their own, so a refusal names
+        // the class a script wrote down: « an ExportConfigData's
         // colloscope_config.teacher_email ».
         let global = field(site, "global_config", obj)?;
         let colloscope = field(site, "colloscope_config", obj)?;
         let all_groups = field(site, "all_groups_config", obj)?;
-        let automatic = field(site, "automatic_groups_config", obj)?;
-        let prefilled = field(site, "prefilled_groups_config", obj)?;
         let per_group_list = field(site, "per_group_list_config", obj)?;
 
         Ok(RawExportConfig {
             global: global_config(site.inside("global_config"), &global)?,
             colloscope_enabled: flag(site, "colloscope_enabled", obj)?,
             all_groups_enabled: flag(site, "all_groups_enabled", obj)?,
-            automatic_groups_enabled: flag(site, "automatic_groups_enabled", obj)?,
-            prefilled_groups_enabled: flag(site, "prefilled_groups_enabled", obj)?,
             per_group_list_enabled: flag(site, "per_group_list_enabled", obj)?,
             colloscope_config: colloscope_config(site.inside("colloscope_config"), &colloscope)?,
             all_groups_config: student_groups_config(
                 site.inside("all_groups_config"),
                 &all_groups,
-            )?,
-            automatic_groups_config: student_groups_config(
-                site.inside("automatic_groups_config"),
-                &automatic,
-            )?,
-            prefilled_groups_config: student_groups_config(
-                site.inside("prefilled_groups_config"),
-                &prefilled,
             )?,
             per_group_list_config: group_list_config(
                 site.inside("per_group_list_config"),
@@ -2166,8 +2209,6 @@ impl Value for ExportConfigData {
         )?;
         kwargs.set_item("colloscope_enabled", config.colloscope_enabled)?;
         kwargs.set_item("all_groups_enabled", config.all_groups_enabled)?;
-        kwargs.set_item("automatic_groups_enabled", config.automatic_groups_enabled)?;
-        kwargs.set_item("prefilled_groups_enabled", config.prefilled_groups_enabled)?;
         kwargs.set_item("per_group_list_enabled", config.per_group_list_enabled)?;
         kwargs.set_item(
             "colloscope_config",
@@ -2176,14 +2217,6 @@ impl Value for ExportConfigData {
         kwargs.set_item(
             "all_groups_config",
             ExportStudentGroupsConfigData::to_py(py, &config.all_groups_config)?,
-        )?;
-        kwargs.set_item(
-            "automatic_groups_config",
-            ExportStudentGroupsConfigData::to_py(py, &config.automatic_groups_config)?,
-        )?;
-        kwargs.set_item(
-            "prefilled_groups_config",
-            ExportStudentGroupsConfigData::to_py(py, &config.prefilled_groups_config)?,
         )?;
         kwargs.set_item(
             "per_group_list_config",
@@ -2328,9 +2361,8 @@ fn interrogation_rows(
 /// The second of the two sparse tables: a mapping of group lists to student
 /// placements. The outer keys resolve as [Keys] says — against a document, a
 /// `GroupList` handle or a `GroupListId`; detached, the id alone — and so do
-/// the inner ones, the placed students. A prefilled list never appears here:
-/// it has groups of its own, so the model never fills it. An empty placement
-/// map is the "no row" the payload promises rather than a shape to correct.
+/// the inner ones, the placed students. An empty placement map is the "no row"
+/// the payload promises rather than a shape to correct.
 fn placement_rows(
     keys: Keys<'_>,
     site: Site<'_>,
@@ -2410,7 +2442,7 @@ fn placement_rows(
 /// The whole colloscope — the two sparse tables, detached
 ///
 /// The result of a resolution: the assigned group numbers per `(slot, week)`
-/// cell, and the placements of each automatic group list. The op payload and
+/// cell, and the placements of each group list. The op payload and
 /// the entity are the same shape here — [ColloscopeContents] is the
 /// plain-map twin of the state's sparse `Colloscope`, and
 /// `InstallColloscope` takes it whole — so there is nothing more to say.
@@ -2697,9 +2729,65 @@ impl Value for DocumentData {
             .into_iter()
             .collect::<Table<_, _>>();
 
-        let group_lists_value =
-            entity_dict::<GroupList, GroupListData>(doc, site, "group_lists", obj)?;
-        let group_list_map = group_lists_value.into_iter().collect::<Table<_, _>>();
+        let incompat_overrides_value = field(site, "incompat_overrides", obj)?;
+        let items = incompat_overrides_value.call_method0("items").map_err(|_| {
+            PyTypeError::new_err(format!(
+                "{} is a mapping of (period, student, incompat) triples to IncompatLevel values, \
+                 and {} is not one",
+                site.field("incompat_overrides"),
+                shown(&incompat_overrides_value, "that value"),
+            ))
+        })?;
+        let mut incompat_overrides = Table::new();
+        for item in items.try_iter()? {
+            let item = item?;
+            let (key, level_obj): (Bound<'_, PyAny>, Bound<'_, PyAny>) =
+                item.extract().map_err(|_| {
+                    PyTypeError::new_err(format!(
+                        "{} holds pairs of a (period, student, incompat) triple and an \
+                         IncompatLevel, and {} is not one",
+                        site.field("incompat_overrides"),
+                        shown(&item, "that pair"),
+                    ))
+                })?;
+            let (period, student, incompat): (
+                Bound<'_, PyAny>,
+                Bound<'_, PyAny>,
+                Bound<'_, PyAny>,
+            ) = key.extract().map_err(|_| {
+                PyTypeError::new_err(format!(
+                    "{} holds (period, student, incompat) triples, and {} is not one",
+                    site.field("incompat_overrides"),
+                    shown(&key, "that key"),
+                ))
+            })?;
+            let row = (
+                argument::<Period>(doc, &period)?,
+                argument::<Student>(doc, &student)?,
+                argument::<Incompat>(doc, &incompat)?,
+            );
+            let level: values::IncompatLevel = level_obj.extract().map_err(|_| {
+                PyTypeError::new_err(format!(
+                    "{} holds IncompatLevel values, and {} is not one",
+                    site.field("incompat_overrides"),
+                    shown(&level_obj, "that value"),
+                ))
+            })?;
+            if incompat_overrides.insert(row, level.to_model()).is_some() {
+                return Err(PyValueError::new_err(format!(
+                    "{} names the ({}, {}, {}) override twice",
+                    site.field("incompat_overrides"),
+                    PeriodId::text(row.0),
+                    StudentId::text(row.1),
+                    IncompatId::text(row.2),
+                )));
+            }
+        }
+
+        let group_list_map =
+            entity_dict::<GroupList, GroupListData>(doc, site, "group_lists", obj)?
+                .into_iter()
+                .collect::<Table<_, _>>();
         let associations_value = field(site, "group_list_associations", obj)?;
         let items = associations_value.call_method0("items").map_err(|_| {
             PyTypeError::new_err(format!(
@@ -2776,6 +2864,14 @@ impl Value for DocumentData {
             colloscope.set_group_list(*group_list, placements.clone());
         }
 
+        let display_contents =
+            DisplayConfigData::from_py(doc, &field(site, "display_config", obj)?)?;
+        let display_config = RawDisplayConfig {
+            palette: display_contents.palette,
+            week_colors: display_contents.week_colors.into_iter().collect(),
+            slot_orientations: display_contents.slot_orientations.into_iter().collect(),
+        };
+
         let export_config = ExportConfigData::from_py(doc, &field(site, "export_config", obj)?)?;
 
         Ok(InnerData {
@@ -2796,6 +2892,7 @@ impl Value for DocumentData {
                 slots,
                 incompats: incompats::Incompats {
                     incompat_map: incompats,
+                    overrides: incompat_overrides,
                 },
                 group_lists,
                 settings: settings::Settings {
@@ -2814,6 +2911,7 @@ impl Value for DocumentData {
                 },
             },
             colloscope,
+            display_config,
             export_config,
         })
     }
@@ -2905,6 +3003,19 @@ impl Value for DocumentData {
         }
         kwargs.set_item("incompats", incompats)?;
 
+        let incompat_overrides = PyDict::new(py);
+        for ((period, student, incompat), level) in params.incompats.overrides.iter() {
+            incompat_overrides.set_item(
+                (
+                    PeriodId::wrap(period),
+                    StudentId::wrap(student),
+                    IncompatId::wrap(incompat),
+                ),
+                values::IncompatLevel::from_model(*level),
+            )?;
+        }
+        kwargs.set_item("incompat_overrides", incompat_overrides)?;
+
         let group_lists = PyDict::new(py);
         for (group_list_id, group_list) in params.group_lists.group_list_map.iter() {
             group_lists.set_item(
@@ -2969,6 +3080,10 @@ impl Value for DocumentData {
             ColloscopeData::to_py(py, &ColloscopeContents::from(&inner.colloscope))?,
         )?;
         kwargs.set_item(
+            "display_config",
+            DisplayConfigData::to_py(py, &DisplayConfigContents::from(&inner.display_config))?,
+        )?;
+        kwargs.set_item(
             "export_config",
             ExportConfigData::to_py(py, &inner.export_config)?,
         )?;
@@ -3020,7 +3135,7 @@ pub struct GroupListFlags {
     pub previous_values_as_objective: bool,
 }
 
-/// What one automatic group list is to a solve
+/// What one group list is to a solve
 pub struct GroupListSolveConfig;
 
 impl Value for GroupListSolveConfig {
@@ -3068,32 +3183,6 @@ impl Value for ColloscopeSolveConfig {
 
         let entries =
             entity_dict::<GroupList, GroupListSolveConfig>(doc, site, "group_lists", obj)?;
-
-        // A prefilled list is refused before anything else is said about its
-        // entry: somebody wrote those groups, so there is no solve to
-        // configure. The model's own `sanitize` drops such an entry instead,
-        // but that runs before the application shows its dialog, to carry an
-        // earlier answer forward sensibly; a script writes its config at the
-        // moment it calls, so an entry like this is a mistake, and a mistake
-        // is said out loud.
-        let prefilled = {
-            let document = doc.borrow(obj.py());
-            let group_lists = &document.data().get_inner_data().params.group_lists;
-            entries.iter().map(|(id, _flags)| *id).find(|id| {
-                group_lists
-                    .group_list_map
-                    .get(id)
-                    .is_some_and(|group_list| group_list.is_prefilled())
-            })
-        };
-        if let Some(id) = prefilled {
-            return Err(PyValueError::new_err(format!(
-                "{} names {}, and that group list is prefilled: a solve computes the automatic \
-                 ones",
-                site.field("group_lists"),
-                GroupListId::text(id),
-            )));
-        }
 
         let mut group_lists = BTreeMap::new();
         for (id, flags) in entries {

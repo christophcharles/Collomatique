@@ -1,8 +1,7 @@
 use gtk::prelude::{BoxExt, ButtonExt, OrientableExt, ToggleButtonExt, WidgetExt};
 use relm4::gtk;
 use relm4::{
-    Component, ComponentController, ComponentParts, ComponentSender, Controller, RelmWidgetExt,
-    SimpleComponent,
+    Component, ComponentController, ComponentParts, ComponentSender, Controller, SimpleComponent,
 };
 
 use collomatique_strategies::ConductorStrategy;
@@ -56,70 +55,60 @@ impl SimpleComponent for Extension {
 
     view! {
         #[root]
-        gtk::Frame {
+        gtk::Box {
             set_hexpand: true,
-            set_margin_all: 5,
+            set_orientation: gtk::Orientation::Horizontal,
+            set_valign: gtk::Align::Center,
+            set_spacing: 10,
+            gtk::Label {
+                add_css_class: "heading",
+                set_label: "Configuration du résolveur :",
+            },
             gtk::Box {
-                set_orientation: gtk::Orientation::Horizontal,
-                set_spacing: 5,
-                gtk::Label {
-                    set_margin_start: 10,
-                    set_margin_all: 5,
-                    set_label: "<b>Configuration du résolveur :</b>",
-                    set_use_markup: true,
+                set_spacing: 0,
+                add_css_class: "linked",
+                #[name(opt_toggle_btn)]
+                gtk::ToggleButton {
+                    set_label: "Optimisation complète",
+                    #[track(opt_toggle_btn.is_active() != model.is_opt_strategy())]
+                    set_active: model.is_opt_strategy(),
+                    connect_toggled[sender] => move |widget| {
+                        let new_state = widget.is_active();
+                        sender.input(if new_state {
+                            ExtensionInput::UpdateStrategy(ConductorStrategy::with_parallelism_defaults())
+                        } else {
+                            ExtensionInput::IgnoreOrRefresh
+                        });
+                    }
                 },
-                gtk::Box {
-                    set_spacing: 0,
-                    add_css_class: "linked",
-                    #[name(opt_toggle_btn)]
-                    gtk::ToggleButton {
-                        set_margin_top: 5,
-                        set_margin_bottom: 5,
-                        set_label: "Optimisation complète",
-                        #[track(opt_toggle_btn.is_active() != model.is_opt_strategy())]
-                        set_active: model.is_opt_strategy(),
-                        connect_toggled[sender] => move |widget| {
-                            let new_state = widget.is_active();
-                            sender.input(if new_state {
-                                ExtensionInput::UpdateStrategy(ConductorStrategy::with_parallelism_defaults())
-                            } else {
-                                ExtensionInput::IgnoreOrRefresh
-                            });
-                        }
-                    },
-                    #[name(search_toggle_btn)]
-                    gtk::ToggleButton {
-                        set_margin_top: 5,
-                        set_margin_bottom: 5,
-                        set_label: "Recherche simple",
-                        #[track(search_toggle_btn.is_active() != model.is_search_strategy())]
-                        set_active: model.is_search_strategy(),
-                        connect_toggled[sender] => move |widget| {
-                            let new_state = widget.is_active();
-                            sender.input(if new_state {
-                                ExtensionInput::UpdateStrategy(ConductorStrategy::default())
-                            } else {
-                                ExtensionInput::IgnoreOrRefresh
-                            });
-                        }
-                    },
+                #[name(search_toggle_btn)]
+                gtk::ToggleButton {
+                    set_label: "Recherche simple",
+                    #[track(search_toggle_btn.is_active() != model.is_search_strategy())]
+                    set_active: model.is_search_strategy(),
+                    connect_toggled[sender] => move |widget| {
+                        let new_state = widget.is_active();
+                        sender.input(if new_state {
+                            ExtensionInput::UpdateStrategy(ConductorStrategy::default())
+                        } else {
+                            ExtensionInput::IgnoreOrRefresh
+                        });
+                    }
                 },
-                gtk::Label {
-                    set_margin_all: 5,
-                    set_label: "<i><small>Personnalisée</small></i>",
-                    set_use_markup: true,
-                    #[watch]
-                    set_visible: model.is_other_strategy(),
-                },
-                gtk::Box {
-                    set_hexpand: true,
-                },
-                gtk::Button {
-                    add_css_class: "frame",
-                    set_margin_all: 5,
-                    set_label: "Personnalisée",
-                    connect_clicked => ExtensionInput::OpenAdvanced,
-                },
+            },
+            gtk::Label {
+                add_css_class: "dimmed",
+                add_css_class: "caption",
+                set_label: "Personnalisée",
+                #[watch]
+                set_visible: model.is_other_strategy(),
+            },
+            gtk::Box {
+                set_hexpand: true,
+            },
+            gtk::Button {
+                set_label: "Personnalisée",
+                connect_clicked => ExtensionInput::OpenAdvanced,
             },
         }
     }

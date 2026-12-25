@@ -65,8 +65,13 @@ pub fn subject_cell(top: u8, bottom: u8, bg: Color) -> Format {
     data_cell(top, bottom, 2, 2, bg)
 }
 
-pub fn week_cell(top: u8, bottom: u8, left: u8, right: u8, bg: Color) -> Format {
-    data_cell(top, bottom, left, right, bg)
+pub fn week_cell(top: u8, bottom: u8, left: u8, right: u8, bg: Color, vertical: bool) -> Format {
+    let format = data_cell(top, bottom, left, right, bg);
+    if vertical {
+        format.set_rotation(90)
+    } else {
+        format
+    }
 }
 
 pub fn annotation(bg: Color) -> Format {

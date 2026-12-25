@@ -55,7 +55,8 @@
 //!    acting; otherwise it destroys a perfectly valid reference. The criterion:
 //!    an arm needs an explicit identity test **exactly when the target id does
 //!    not appear in the op its fix translates to**. `SetRow`, `SetSubject`,
-//!    `SetStudent`, `SetInterrogation`, `SetGroupList` and `AssignToSubject`
+//!    `SetStudent`, `SetSlotOrientation`, `SetOverride`, `SetInterrogation`,
+//!    `SetGroupList` and `AssignToSubject`
 //!    carry the target inside the op *when the target is the coordinate the op
 //!    names* — and only then: a wrong target is then not expressible and a
 //!    plain lookup is the whole test. `Remove(row)` and `Update(row, rebuilt)`
@@ -108,7 +109,6 @@ use serde::Serialize;
 use collomatique_state::{FixOp, Fixable};
 
 use crate::Data;
-use crate::group_lists::{GroupList, GroupListFilling};
 use crate::ids::{
     GroupListId, IncompatId, PairingRuleId, PeriodId, SlotId, SlotPairingRuleId, StudentId,
     SubjectId, TeacherId, WeekId, WeekPatternId,
@@ -116,15 +116,15 @@ use crate::ids::{
 use crate::incompats::Incompatibility;
 use crate::invariants::{Convergence, FixableInvariant};
 use crate::ops::{
-    AnnotatedAssignmentOp, AnnotatedBalancingOp, AnnotatedColloscopeOp, AnnotatedGroupListOp,
-    AnnotatedIncompatOp, AnnotatedOp, AnnotatedPairingOp, AnnotatedSettingsOp, AnnotatedSlotOp,
-    AnnotatedSlotPairingOp, AnnotatedStudentOp, AnnotatedSubjectOp, AnnotatedTeacherOp,
-    AnnotatedWeekOp, AnnotatedWeekPatternOp,
+    AnnotatedAssignmentOp, AnnotatedBalancingOp, AnnotatedColloscopeOp, AnnotatedDisplayConfigOp,
+    AnnotatedGroupListOp, AnnotatedIncompatOp, AnnotatedOp, AnnotatedPairingOp,
+    AnnotatedSettingsOp, AnnotatedSlotOp, AnnotatedSlotPairingOp, AnnotatedStudentOp,
+    AnnotatedSubjectOp, AnnotatedTeacherOp, AnnotatedWeekOp, AnnotatedWeekPatternOp,
 };
 use crate::pairings::PairingRule;
 use crate::refs::{
-    GroupListRefSite, PeriodRefSite, Reference, SlotRefSite, StudentRefSite, SubjectRefSite,
-    TeacherRefSite, WeekPatternRefSite, WeekRefSite,
+    GroupListRefSite, IncompatRefSite, PeriodRefSite, Reference, SlotRefSite, StudentRefSite,
+    SubjectRefSite, TeacherRefSite, WeekPatternRefSite, WeekRefSite,
 };
 use crate::slot_pairings::SlotPairingRule;
 use crate::slots::Slot;
@@ -229,18 +229,12 @@ pub enum Fix {
     /// A subject loses its own balancing options and falls back to the global
     /// ones.
     ClearSubjectBalancing { subject: SubjectId },
-    /// A student leaves the prefilled groups of a group list.
-    RemoveStudentFromGroupListPrefill {
-        group_list: GroupListId,
-        student: StudentId,
-        rebuilt: GroupList,
-    },
-    /// A group list stops excluding a student.
-    RemoveStudentGroupListExclusion {
-        group_list: GroupListId,
-        student: StudentId,
-        rebuilt: GroupList,
-    },
+    /// A week loses its forced background color and falls back to the default
+    /// rules.
+    ClearWeekColor { week: WeekId },
+    /// A slot loses its forced display text orientation and falls back to its
+    /// subject's default.
+    ClearSlotOrientation { slot: SlotId },
     /// A student loses their own limits and falls back to the global ones.
     ClearStudentSettings { student: StudentId },
     /// One student is unenrolled from a subject on a period; the others stay.
@@ -265,6 +259,12 @@ pub enum Fix {
         incompat: IncompatId,
         rebuilt: Incompatibility,
     },
+    /// A subject stops following a week pattern — meaning it now runs on every
+    /// week its periods enable.
+    ClearSubjectWeekPattern {
+        subject: SubjectId,
+        rebuilt: Subject,
+    },
     /// A slot pairing rule goes with one of the two slots it relates.
     DeleteSlotPairingRule { rule: SlotPairingRuleId },
     /// A group list's whole colloscope placements row goes.
@@ -275,6 +275,12 @@ pub enum Fix {
         week: WeekId,
         groups: BTreeSet<u32>,
         rebuilt: BTreeSet<u32>,
+    },
+    /// A per-student incompatibility override on a period is cleared.
+    ClearIncompatOverride {
+        period: PeriodId,
+        student: StudentId,
+        incompat: IncompatId,
     },
 }
 
@@ -324,16 +330,12 @@ impl FixOp for Fix {
             Fix::ClearSubjectBalancing { subject } => {
                 AnnotatedBalancingOp::SetSubject(*subject, None).into()
             }
-            Fix::RemoveStudentFromGroupListPrefill {
-                group_list,
-                rebuilt,
-                ..
+            Fix::ClearWeekColor { week } => {
+                AnnotatedDisplayConfigOp::SetWeekColor(*week, None).into()
             }
-            | Fix::RemoveStudentGroupListExclusion {
-                group_list,
-                rebuilt,
-                ..
-            } => AnnotatedGroupListOp::Update(*group_list, rebuilt.clone()).into(),
+            Fix::ClearSlotOrientation { slot } => {
+                AnnotatedDisplayConfigOp::SetSlotOrientation(*slot, None).into()
+            }
             Fix::ClearStudentSettings { student } => {
                 AnnotatedSettingsOp::SetStudent(*student, None).into()
             }
@@ -354,6 +356,9 @@ impl FixOp for Fix {
             Fix::ClearIncompatWeekPattern { incompat, rebuilt } => {
                 AnnotatedIncompatOp::Update(*incompat, rebuilt.clone()).into()
             }
+            Fix::ClearSubjectWeekPattern { subject, rebuilt } => {
+                AnnotatedSubjectOp::Update(*subject, rebuilt.clone()).into()
+            }
             Fix::DeleteSlotPairingRule { rule } => AnnotatedSlotPairingOp::Remove(*rule).into(),
             Fix::ClearColloscopeGroupListRow { group_list } => {
                 AnnotatedColloscopeOp::SetGroupList(*group_list, BTreeMap::new()).into()
@@ -364,6 +369,11 @@ impl FixOp for Fix {
                 rebuilt,
                 ..
             } => AnnotatedColloscopeOp::SetInterrogation(*slot, *week, rebuilt.clone()).into(),
+            Fix::ClearIncompatOverride {
+                period,
+                student,
+                incompat,
+            } => AnnotatedIncompatOp::SetOverride(*period, *student, *incompat, None).into(),
         }
     }
 }
@@ -394,7 +404,34 @@ impl Data {
             Reference::WeekPattern { target, site } => self.fix_week_pattern_ref(target, site),
             Reference::Slot { target, site } => self.fix_slot_ref(target, site),
             Reference::GroupList { target, site } => self.fix_group_list_ref(target, site),
+            Reference::Incompat { target, site } => self.fix_incompat_ref(target, site),
         }
+    }
+
+    /// Shared presence check for every invariant that clears an incompatibility
+    /// override: the op names all three key components `(period, student,
+    /// incompat)`, so the entry's presence at that exact key is the whole test
+    /// (module docs, rule 4).
+    fn fix_incompat_override(
+        &self,
+        period: PeriodId,
+        student: StudentId,
+        incompat: IncompatId,
+    ) -> Option<Fix> {
+        if !self
+            .inner_data
+            .params
+            .incompats
+            .overrides
+            .contains(&(period, student, incompat))
+        {
+            return None;
+        }
+        Some(Fix::ClearIncompatOverride {
+            period,
+            student,
+            incompat,
+        })
     }
 
     /// A week belongs to its period and cannot survive without it; every other
@@ -494,6 +531,9 @@ impl Data {
                 // invariant did not ask for.
                 Some(Fix::UnassignGroupList { period, subject })
             }
+            PeriodRefSite::IncompatOverride { student, incompat } => {
+                self.fix_incompat_override(period, student, incompat)
+            }
         }
     }
 
@@ -523,6 +563,12 @@ impl Data {
                     return None;
                 }
                 Some(Fix::ClearInterrogationCell { slot, week })
+            }
+            WeekRefSite::DisplayWeekColorKey => {
+                if !self.inner_data.display_config.week_colors.contains(&week) {
+                    return None;
+                }
+                Some(Fix::ClearWeekColor { week })
             }
         }
     }
@@ -627,50 +673,6 @@ impl Data {
     fn fix_student_ref(&self, student: StudentId, site: StudentRefSite) -> Option<Fix> {
         let params = &self.inner_data.params;
         match site {
-            StudentRefSite::GroupListPrefilledStudent(group_list_id) => {
-                let group_list = params.group_lists.group_list_map.get(&group_list_id)?;
-                // `contains_student` is `false` for an automatic filling, so
-                // this one test also short-circuits when the live list is of
-                // the other kind (which is what a `GroupListOp::Update` that
-                // flipped the variant leaves behind).
-                if !group_list.filling().contains_student(student) {
-                    return None;
-                }
-                let (list_params, mut filling) = group_list.clone().into_parts();
-                filling.remove_student(student);
-                let rebuilt = GroupList::new(list_params, filling).expect(
-                    "removing a member changes neither the group count \
-                     nor introduces a duplicate",
-                );
-                Some(Fix::RemoveStudentFromGroupListPrefill {
-                    group_list: group_list_id,
-                    student,
-                    rebuilt,
-                })
-            }
-            StudentRefSite::GroupListExcludedStudent(group_list_id) => {
-                let group_list = params.group_lists.group_list_map.get(&group_list_id)?;
-                // Matching the variant is the other half of the presence test:
-                // a prefilled filling excludes nobody.
-                let GroupListFilling::Automatic { excluded_students } = group_list.filling() else {
-                    return None;
-                };
-                if !excluded_students.contains(&student) {
-                    return None;
-                }
-                let mut excluded_students = excluded_students.clone();
-                excluded_students.remove(&student);
-                let rebuilt = GroupList::new(
-                    group_list.params().clone(),
-                    GroupListFilling::Automatic { excluded_students },
-                )
-                .expect("`GroupList::new` validates the prefilled branch only");
-                Some(Fix::RemoveStudentGroupListExclusion {
-                    group_list: group_list_id,
-                    student,
-                    rebuilt,
-                })
-            }
             StudentRefSite::SettingsStudentKey => {
                 if !params.settings.students.contains(&student) {
                     return None;
@@ -710,16 +712,19 @@ impl Data {
                     rebuilt,
                 })
             }
+            StudentRefSite::IncompatOverride { period, incompat } => {
+                self.fix_incompat_override(period, student, incompat)
+            }
         }
     }
 
-    /// Both sites hold the pattern in an `Option` whose `None` is a legal,
+    /// All three sites hold the pattern in an `Option` whose `None` is a legal,
     /// documented value meaning "every week", so the reference can go alone and
     /// the row stays. This is the map's one deliberate divergence from the
     /// legacy cleaning, which deleted the slot and the incompatibility. No
     /// invariant can break either way: `None` deactivates nothing, so clearing
     /// it can only remove instances of `InterrogationOnInactiveWeek`, and no
-    /// convergence predicate mentions an incompatibility at all.
+    /// convergence predicate mentions an incompatibility's week pattern at all.
     fn fix_week_pattern_ref(
         &self,
         week_pattern: WeekPatternId,
@@ -748,6 +753,18 @@ impl Data {
                 rebuilt.week_pattern_id = None;
                 Some(Fix::ClearIncompatWeekPattern {
                     incompat: incompat_id,
+                    rebuilt,
+                })
+            }
+            WeekPatternRefSite::SubjectWeekPattern(subject_id) => {
+                let subject = params.subjects.find_subject(subject_id)?;
+                if subject.week_pattern != Some(week_pattern) {
+                    return None;
+                }
+                let mut rebuilt = subject.clone();
+                rebuilt.week_pattern = None;
+                Some(Fix::ClearSubjectWeekPattern {
+                    subject: subject_id,
                     rebuilt,
                 })
             }
@@ -787,6 +804,18 @@ impl Data {
                 }
                 Some(Fix::ClearInterrogationCell { slot, week })
             }
+            SlotRefSite::DisplaySlotOrientationKey => {
+                if !self
+                    .inner_data
+                    .display_config
+                    .slot_orientations
+                    .contains(&slot)
+                {
+                    return None;
+                }
+                // The slot falls back to its subject's default orientation.
+                Some(Fix::ClearSlotOrientation { slot })
+            }
         }
     }
 
@@ -811,6 +840,14 @@ impl Data {
                     return None;
                 }
                 Some(Fix::ClearColloscopeGroupListRow { group_list })
+            }
+        }
+    }
+
+    fn fix_incompat_ref(&self, incompat: IncompatId, site: IncompatRefSite) -> Option<Fix> {
+        match site {
+            IncompatRefSite::OverrideEntry { period, student } => {
+                self.fix_incompat_override(period, student, incompat)
             }
         }
     }
@@ -997,38 +1034,6 @@ impl Data {
                     rebuilt,
                 })
             }
-            Convergence::ColloscopeGroupListPrefilled(group_list) => {
-                // Presence is the whole test, and prefilled-ness is
-                // deliberately *not* read from the state: the offending
-                // configuration has two routes, and on the one where the op
-                // flips the list to prefilled, the pre-op row is a real,
-                // innocent row this arm must clear. For a prefilled list there
-                // is no single element to blame — the whole row is the
-                // offending thing.
-                if colloscope.group_list(*group_list).is_none() {
-                    return None;
-                }
-                Some(Fix::ClearColloscopeGroupListRow {
-                    group_list: *group_list,
-                })
-            }
-            Convergence::ColloscopeStudentExcluded(group_list, student) => {
-                // The filling's excluded set is likewise not read: adding a
-                // student to it must clean the placement, while placing an
-                // already-excluded student must be rejected. The presence test
-                // gives both.
-                let placements = colloscope.group_list(*group_list)?;
-                if !placements.contains_key(student) {
-                    return None;
-                }
-                let mut rebuilt = placements.clone();
-                rebuilt.remove(student);
-                Some(Fix::RemoveStudentColloscopePlacement {
-                    group_list: *group_list,
-                    student: *student,
-                    rebuilt,
-                })
-            }
             Convergence::ColloscopeStudentGroupOutOfBounds(group_list, student, group) => {
                 let placements = colloscope.group_list(*group_list)?;
                 if placements.get(student) != Some(group) {
@@ -1042,6 +1047,11 @@ impl Data {
                     rebuilt,
                 })
             }
+            Convergence::IncompatOverrideStudentNotAssigned {
+                period,
+                student,
+                incompat,
+            } => self.fix_incompat_override(*period, *student, *incompat),
         }
     }
 }

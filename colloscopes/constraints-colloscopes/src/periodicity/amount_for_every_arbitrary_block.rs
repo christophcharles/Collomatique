@@ -1,13 +1,13 @@
 use crate::extras::{MyBundle, subject_interrogation_params};
 use crate::ids::GlobalWeek;
-use crate::types::{ProgressiveConstraint, QualityConstraint};
+use crate::types::{InfeasibleConstraint, ProgressiveConstraint, QualityConstraint};
 use crate::vars::VarEnv;
 use collomatique_ilp::int_linexpr::IntLinExpr;
 use collomatique_state_colloscopes::subjects::{SubjectPeriodicity, WeekBlock};
 
 use super::helpers::{
     all_active_global_weeks, count_interrogations_expr, enrolled_students_for_subject,
-    last_global_week, slot_week_pairs_for_subject,
+    last_global_week, slot_week_pairs_for_subject, span_has_slot_week,
 };
 
 struct BlockRange {
@@ -88,12 +88,26 @@ pub(super) fn build(env: &VarEnv, mut bundle: MyBundle) -> MyBundle {
         let min_sep = *minimum_week_separation as usize;
         let block_ranges = compute_block_ranges(blocks);
         let gap_ranges = compute_gap_ranges(&block_ranges, lw);
-        let slot_week_pairs =
-            slot_week_pairs_for_subject(env, *subject_id, &subject.excluded_periods);
+        let slot_week_pairs = slot_week_pairs_for_subject(env, *subject_id, subject);
         let enrolled = enrolled_students_for_subject(env, *subject_id);
 
         for &student in &enrolled {
             for br in &block_ranges {
+                if br.count_min > 0
+                    && !span_has_slot_week(&slot_week_pairs, br.first_week, br.last_week)
+                {
+                    bundle = bundle.with_infeasible(
+                        InfeasibleConstraint::NoSlotsForWeekSpan {
+                            student,
+                            subject: *subject_id,
+                            first_week: br.first_week,
+                            last_week: br.last_week,
+                            required_count: br.count_min,
+                        }
+                        .into(),
+                    );
+                    continue;
+                }
                 let count_expr = count_interrogations_expr(
                     &slot_week_pairs,
                     student,

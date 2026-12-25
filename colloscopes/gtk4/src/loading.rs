@@ -39,11 +39,30 @@ pub struct LoadingPanel {
 }
 
 impl LoadingPanel {
-    fn generate_loading_text(&self) -> String {
+    fn generate_loading_title(&self) -> String {
         match &self.path {
-            Some(path) => format!("Chargement de {}", path.to_string_lossy()),
+            Some(path) => match path.file_name() {
+                Some(name) => format!("Chargement de {}…", name.to_string_lossy()),
+                None => "Chargement du colloscope…".into(),
+            },
             None => String::new(),
         }
+    }
+
+    fn generate_loading_subtitle(&self) -> String {
+        match &self.path {
+            Some(path) => match path.parent() {
+                Some(dir) => dir.to_string_lossy().to_string(),
+                None => String::new(),
+            },
+            None => String::new(),
+        }
+    }
+
+    fn generate_loading_tooltip(&self) -> Option<String> {
+        self.path
+            .as_ref()
+            .map(|path| path.to_string_lossy().to_string())
     }
 }
 
@@ -51,15 +70,17 @@ impl LoadingPanel {
 impl Component for LoadingPanel {
     type Input = LoadingInput;
     type Output = LoadingOutput;
-    type Init = ();
+    type Init = super::recent_menu::RecentMenu;
     type CommandOutput = LoadingCmdOutput;
 
     view! {
         #[root]
         adw::ToolbarView {
             add_top_bar = &adw::HeaderBar {
+                #[name(menu_button)]
                 pack_end = &gtk::MenuButton {
                     set_icon_name: "open-menu-symbolic",
+                    set_tooltip_text: Some("Menu principal"),
                     set_menu_model: Some(&main_menu),
                 },
                 pack_end = &gtk::Image {
@@ -69,34 +90,64 @@ impl Component for LoadingPanel {
                 },
             },
             #[wrap(Some)]
-            set_content = &gtk::Box {
-                set_orientation: gtk::Orientation::Vertical,
-                set_margin_all: 5,
-                set_spacing: 5,
-                set_halign: gtk::Align::Center,
-                set_valign: gtk::Align::Center,
+            set_content = &adw::Clamp {
+                set_maximum_size: 520,
+                set_tightening_threshold: 400,
                 set_hexpand: true,
                 set_vexpand: true,
+                set_valign: gtk::Align::Center,
 
-                adw::Spinner {
-                    set_halign: gtk::Align::Center,
+                gtk::Box {
+                    set_orientation: gtk::Orientation::Vertical,
+                    set_margin_top: 24,
+                    set_margin_bottom: 24,
+                    set_margin_start: 24,
+                    set_margin_end: 24,
+                    set_spacing: 14,
+                    set_hexpand: true,
                     set_valign: gtk::Align::Center,
-                    set_size_request: (64, 64),
+
+                    adw::Spinner {
+                        set_halign: gtk::Align::Center,
+                        set_valign: gtk::Align::Center,
+                        set_size_request: (48, 48),
+                    },
+                    gtk::Box {
+                        set_orientation: gtk::Orientation::Vertical,
+                        set_spacing: 4,
+                        set_hexpand: true,
+                        #[watch]
+                        set_tooltip_text: model.generate_loading_tooltip().as_deref(),
+
+                        gtk::Label {
+                            add_css_class: "title-3",
+                            set_use_markup: false,
+                            set_hexpand: true,
+                            set_xalign: 0.5,
+                            set_ellipsize: gtk::pango::EllipsizeMode::Middle,
+                            #[watch]
+                            set_label: &model.generate_loading_title(),
+                        },
+                        gtk::Label {
+                            add_css_class: "dimmed",
+                            add_css_class: "caption",
+                            set_use_markup: false,
+                            set_hexpand: true,
+                            set_xalign: 0.5,
+                            set_ellipsize: gtk::pango::EllipsizeMode::Middle,
+                            #[watch]
+                            set_visible: !model.generate_loading_subtitle().is_empty(),
+                            #[watch]
+                            set_label: &model.generate_loading_subtitle(),
+                        },
+                    },
                 },
-                gtk::Label {
-                    #[watch]
-                    set_text: &model.generate_loading_text(),
-                }
             },
         },
     }
 
     menu! {
         main_menu: {
-            section! {
-                "Nouveau" => super::NewAction,
-                "Ouvrir" => super::OpenAction,
-            },
             section! {
                 "Fermer" => super::CloseAction
             },
@@ -107,7 +158,7 @@ impl Component for LoadingPanel {
     }
 
     fn init(
-        _params: Self::Init,
+        recent_menu: Self::Init,
         root: Self::Root,
         _sender: ComponentSender<Self>,
     ) -> ComponentParts<Self> {
@@ -116,6 +167,7 @@ impl Component for LoadingPanel {
             worker: None,
         };
         let widgets = view_output!();
+        recent_menu.attach_to_menu_button(&widgets.menu_button);
 
         ComponentParts { model, widgets }
     }

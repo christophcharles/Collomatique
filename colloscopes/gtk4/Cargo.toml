@@ -5,7 +5,7 @@ edition.workspace = true
 authors.workspace = true
 
 [build-dependencies]
-glib-build-tools = "0.20"
+glib-build-tools = "0.22"
 
 [target.'cfg(windows)'.build-dependencies]
 # Compiles the application icon and the manifest into the executable. It shells
@@ -31,6 +31,7 @@ collomatique-rpc-colloscopes = { path = "../../colloscopes/rpc-colloscopes" }
 # drives the generic engine underneath.
 collomatique-rpc-engine-colloscopes = { path = "../../colloscopes/rpc-engine-colloscopes" }
 collomatique-settings = { path = "../../colloscopes/settings" }
+collomatique-sheets = { path = "../../generic/sheets" }
 collomatique-constraints-colloscopes = { path = "../../colloscopes/constraints-colloscopes" }
 collomatique-greedy-groups = { path = "../../colloscopes/greedy-groups" }
 collomatique-xlsx = { path = "../../colloscopes/xlsx" }
@@ -38,15 +39,23 @@ collomatique-mps = { path = "../../generic/mps" }
 collomatique-strategies = { path = "../../generic/strategies" }
 collomatique-subprocesses = { path = "../../generic/subprocesses" }
 collomatique-ui-text = { path = "../../colloscopes/ui-text" }
-libadwaita = { version = "0.7", features = [ "v1_7" ] }
-gtk4 = { version = "0.9", features = [ "v4_10" ] }
-relm4 = { version = "0.9", features = [ "libadwaita" ] }
+libadwaita = { version = "0.9", features = [ "v1_7" ] }
+gtk4 = { version = "0.11", features = [ "v4_10" ] }
+relm4 = { version = "0.11", features = [ "libadwaita" ] }
 rfd.workspace = true
 clap = { workspace = true, features = ["derive"] }
 tokio = { workspace = true, features = ["rt", "rt-multi-thread", "time", "process"] }
-chrono.workspace = true
+chrono = { workspace = true, features = ["serde"] }
 anyhow.workspace = true
+serde = { workspace = true, features = ["derive"] }
+serde_json.workspace = true
+sha2.workspace = true
+# Only to name the encodings the CSV import parameters offer.
+encoding_rs.workspace = true
 non-empty-string.workspace = true
+# Only to mint the seed the anonymize op carries, at the moment the button is
+# clicked.
+rand = "0.9"
 
 [target.'cfg(windows)'.dependencies]
 # Only for the three calls in src/windows_stdio.rs. Same version as the one
@@ -60,9 +69,9 @@ windows-sys = { version = "0.59", features = [
 # Both only to hand `rfd` the HWND of the window a file dialog belongs to, in
 # src/tools/open_save.rs. Without an owner window, Windows gives the dialog no
 # parent and hands the foreground to whatever is next in z-order when it
-# closes. `gdk4-win32` follows gdk4 0.9; `raw-window-handle` is the version
+# closes. `gdk4-win32` follows gdk4 0.11; `raw-window-handle` is the version
 # `rfd` 0.15 speaks.
-gdk4-win32 = "0.9"
+gdk4-win32 = "0.11"
 raw-window-handle = "0.6"
 
 # The end-to-end tests drive the built binary through real solves, which costs

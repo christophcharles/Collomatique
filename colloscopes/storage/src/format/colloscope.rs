@@ -5,7 +5,7 @@ use serde::{Deserialize, Serialize};
 use super::keyed::{KeyedRow, KeyedVec, UniqueVec};
 
 /// The colloscope itself: which groups sit which interrogation, and how
-/// automatic group lists were filled
+/// group lists are filled
 ///
 /// Default: an unsolved colloscope.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize, Default)]
@@ -16,9 +16,10 @@ pub struct Colloscope {
     /// blocks. A row with an empty `assigned_groups` is valid but
     /// redundant (same meaning as its absence).
     pub interrogations: KeyedVec<Interrogation>,
-    /// Keyed by `group_list_id`, with a derived key set: the meaningful
-    /// keys are exactly the automatic (non-prefilled) group lists. A
-    /// row with an empty `students` is valid but redundant.
+    /// Keyed by `group_list_id`, with a derived key set: in spec 3 (with
+    /// `UnifiedGroupLists`), the meaningful keys are all defined group lists
+    /// (in spec 2 with legacy `GroupLists`, only automatic lists). A row with
+    /// an empty `students` is valid but redundant.
     pub group_lists: KeyedVec<FilledGroupList>,
 }
 

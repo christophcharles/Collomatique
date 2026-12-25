@@ -2,8 +2,8 @@ use std::collections::BTreeSet;
 
 use gtk::prelude::{BoxExt, OrientableExt, WidgetExt};
 use relm4::factory::FactoryVecDeque;
-use relm4::{Component, ComponentParts, ComponentSender, Controller, RelmWidgetExt};
-use relm4::{ComponentController, gtk};
+use relm4::{Component, ComponentController, ComponentParts, ComponentSender, Controller};
+use relm4::{adw, gtk};
 
 use collomatique_ops::SlotPairingsUpdateOp;
 
@@ -162,6 +162,36 @@ impl SlotPairings {
             .any(|(_, subject)| subject.parameters.interrogation_parameters.is_some())
     }
 
+    fn section_subtitle(&self) -> String {
+        let subject_count = self
+            .subjects
+            .ordered_subject_list
+            .iter()
+            .filter(|(_, subject)| subject.parameters.interrogation_parameters.is_some())
+            .count();
+        if subject_count == 0 {
+            return String::from(
+                "Associez des créneaux d'une même matière entre eux par des règles d'implication.",
+            );
+        }
+        let rule_count = self.slot_pairings.slot_pairing_rule_map.len();
+        let subject_word = if subject_count <= 1 {
+            "matière"
+        } else {
+            "matières"
+        };
+        if rule_count == 0 {
+            format!("Aucun appariement configuré ({subject_count} {subject_word}).")
+        } else {
+            let rule_word = if rule_count <= 1 {
+                "appariement configuré"
+            } else {
+                "appariements configurés"
+            };
+            format!("{rule_count} {rule_word} sur {subject_count} {subject_word}.")
+        }
+    }
+
     /// This whole tab is grouped by subject, so a slot is named without its
     /// own — exactly [collomatique_ui_text::rendering::render_slot_in_subject].
     fn build_slot_description(&self, slot_id: collomatique_state_colloscopes::SlotId) -> String {
@@ -208,31 +238,85 @@ impl Component for SlotPairings {
         #[root]
         gtk::ScrolledWindow {
             set_hexpand: true,
-            set_margin_all: 5,
+            set_vexpand: true,
             set_policy: (gtk::PolicyType::Automatic, gtk::PolicyType::Automatic),
-            gtk::Box {
-                set_hexpand: true,
-                set_orientation: gtk::Orientation::Vertical,
-                set_margin_all: 5,
-                set_spacing: 5,
-                gtk::Label {
-                    set_margin_top: 10,
-                    #[watch]
-                    set_visible: !model.has_subjects_with_interrogations(),
-                    set_halign: gtk::Align::Start,
-                    set_label: "<big><b>Aucune matière à afficher</b></big>",
-                    set_use_markup: true,
-                },
-                #[local_ref]
-                subjects_box -> gtk::Box {
+
+            adw::Clamp {
+                set_maximum_size: 840,
+                set_tightening_threshold: 600,
+
+                #[wrap(Some)]
+                set_child = &gtk::Box {
                     set_hexpand: true,
                     set_orientation: gtk::Orientation::Vertical,
-                    set_margin_top: 20,
-                    set_spacing: 30,
-                    #[watch]
-                    set_visible: model.has_subjects_with_interrogations(),
+                    set_margin_top: 24,
+                    set_margin_bottom: 32,
+                    set_margin_start: 18,
+                    set_margin_end: 18,
+                    set_spacing: 20,
+
+                    // Section header
+                    gtk::Box {
+                        set_orientation: gtk::Orientation::Vertical,
+                        set_spacing: 2,
+
+                        gtk::Label {
+                            add_css_class: "title-3",
+                            set_halign: gtk::Align::Start,
+                            set_label: "Appariement des créneaux",
+                        },
+
+                        gtk::Label {
+                            add_css_class: "dimmed",
+                            set_use_markup: false,
+                            set_halign: gtk::Align::Start,
+                            set_xalign: 0.0,
+                            set_wrap: true,
+                            #[watch]
+                            set_label: &model.section_subtitle(),
+                        },
+                    },
+
+                    #[local_ref]
+                    subjects_box -> gtk::Box {
+                        set_hexpand: true,
+                        set_orientation: gtk::Orientation::Vertical,
+                        set_spacing: 26,
+                        #[watch]
+                        set_visible: model.has_subjects_with_interrogations(),
+                    },
+
+                    // Empty state (directly on background, no card, since items are subject groups)
+                    gtk::Box {
+                        set_orientation: gtk::Orientation::Vertical,
+                        set_spacing: 8,
+                        set_halign: gtk::Align::Center,
+                        set_margin_top: 32,
+                        set_margin_bottom: 32,
+                        set_margin_start: 24,
+                        set_margin_end: 24,
+                        #[watch]
+                        set_visible: !model.has_subjects_with_interrogations(),
+
+                        gtk::Label {
+                            add_css_class: "title-4",
+                            add_css_class: "dimmed",
+                            set_halign: gtk::Align::Center,
+                            set_justify: gtk::Justification::Center,
+                            set_wrap: true,
+                            set_label: "Aucune matière avec colles",
+                        },
+
+                        gtk::Label {
+                            add_css_class: "dimmed",
+                            set_halign: gtk::Align::Center,
+                            set_justify: gtk::Justification::Center,
+                            set_wrap: true,
+                            set_label: "Ajoutez d'abord une matière comportant des colles dans le panneau Colloscope.",
+                        },
+                    },
                 },
-            }
+            },
         }
     }
 

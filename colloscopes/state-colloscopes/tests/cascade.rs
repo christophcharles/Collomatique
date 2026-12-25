@@ -42,18 +42,19 @@
 
 use collomatique_state::{AppState, CascadeReceipt, InMemoryData, apply_cascade, traits::Manager};
 use collomatique_state_colloscopes::{
-    AssignmentOp, BalancingOp, ColloscopeOp, Convergence, Data, Error, Fix, FixableInvariant,
-    GroupListOp, IncompatOp, NewId, NonEmptyRangeInclusive, Op, PairingOp, PeriodOp, Reference,
-    SettingsOp, SlotOp, SlotPairingOp, StudentOp, StudentRefSite, Subject,
+    AssignmentOp, BalancingOp, ColloscopeOp, Convergence, Data, DisplayConfigOp, Error, Fix,
+    FixableInvariant, GroupListOp, IncompatOp, NewId, NonEmptyRangeInclusive, Op, PairingOp,
+    PeriodOp, Reference, SettingsOp, SlotOp, SlotPairingOp, StudentOp, StudentRefSite, Subject,
     SubjectInterrogationParameters, SubjectOp, SubjectParameters, SubjectPeriodicity,
-    SubjectRefSite, TeacherOp, TeacherRefSite, WeekOp, WeekPatternOp,
+    SubjectRefSite, TeacherOp, TeacherRefSite, TextOrientation, WeekOp, WeekPatternOp,
     balancing::BalancingOptions,
-    group_lists::{GroupList, GroupListFilling, GroupListParameters, PrefilledGroup},
+    display_config::Color,
+    group_lists::{GroupList, GroupListParameters},
     ids::{
         GroupListId, IncompatId, PairingRuleId, PeriodId, SlotId, SlotPairingRuleId, StudentId,
         SubjectId, TeacherId, WeekId, WeekPatternId,
     },
-    incompats::Incompatibility,
+    incompats::{IncompatLevel, Incompatibility},
     ops::{AnnotatedOp, AnnotatedSlotOp},
     pairings::{PairingRule, RulePart},
     settings::Limits,
@@ -97,6 +98,7 @@ fn plain_subject(name: &str, excluded: BTreeSet<PeriodId>) -> Subject {
             interrogation_parameters: None,
         },
         excluded_periods: excluded,
+        week_pattern: None,
     }
 }
 
@@ -135,6 +137,7 @@ fn interrogation_subject_lasting(
             }),
         },
         excluded_periods: excluded,
+        week_pattern: None,
     }
 }
 
@@ -225,40 +228,13 @@ fn slot_pairing_rule(
     .expect("the two parts name distinct slots")
 }
 
-/// An automatically-filled group list with `groups` unnamed groups.
-fn automatic_group_list(
-    name: &str,
-    groups: usize,
-    excluded_students: BTreeSet<StudentId>,
-) -> GroupList {
-    GroupList::new(
-        GroupListParameters {
-            name: name.into(),
-            group_names: vec![None; groups],
-            ..Default::default()
-        },
-        GroupListFilling::Automatic { excluded_students },
-    )
-    .expect("`GroupList::new` validates the prefilled branch only")
-}
-
-/// A prefilled group list holding exactly `groups`, one `group_names` entry per
-/// group (the count match is `GroupList::new`'s first value-internal invariant).
-fn prefilled_group_list(name: &str, groups: Vec<BTreeSet<StudentId>>) -> GroupList {
-    GroupList::new(
-        GroupListParameters {
-            name: name.into(),
-            group_names: vec![None; groups.len()],
-            ..Default::default()
-        },
-        GroupListFilling::Prefilled {
-            groups: groups
-                .into_iter()
-                .map(|students| PrefilledGroup { students })
-                .collect(),
-        },
-    )
-    .expect("the group count matches and no student sits in two groups")
+/// A group list with `groups` unnamed groups.
+fn make_group_list(name: &str, groups: usize) -> GroupList {
+    GroupList::from_params(GroupListParameters {
+        name: name.into(),
+        group_names: vec![None; groups],
+        ..Default::default()
+    })
 }
 
 /// The meaning of every landed fix, in order. The target is not a fix, so it
@@ -472,11 +448,7 @@ fn fixture_1b_a_fix_of_a_fix_of_the_target_lands_in_order() {
     // and the cell below cannot be filled at all (see the note above).
     let group_list: GroupListId = apply_new!(
         app,
-        Op::GroupList(GroupListOp::Add(automatic_group_list(
-            "Liste",
-            2,
-            BTreeSet::new()
-        ))),
+        Op::GroupList(GroupListOp::Add(make_group_list("Liste", 2))),
         NewId::GroupListId,
         "adding a group list"
     );
@@ -716,11 +688,7 @@ fn build_period_document(app: &mut AppState<Data, String>, depth: bool) -> Perio
 
     let group_list: GroupListId = apply_new!(
         app,
-        Op::GroupList(GroupListOp::Add(automatic_group_list(
-            "Liste",
-            2,
-            BTreeSet::new()
-        ))),
+        Op::GroupList(GroupListOp::Add(make_group_list("Liste", 2))),
         NewId::GroupListId,
         "adding a group list"
     );
@@ -906,24 +874,14 @@ fn fixture_1c_all_seven_period_sites_are_repaired() {
     );
 }
 
-/// Fixture `1d` — **confluence on one op**. Two different broken invariants
-/// whose arms emit the *same* fix.
+/// Fixture `1d` — shrinking `group_names` removes out-of-bounds placements.
 ///
-/// `invariants.rs` runs two independent `if`s over the same placement with no
-/// `else`, so one `GroupListOp::Update` that both shrinks `group_names` **and**
-/// adds a student to `excluded_students` makes both
-/// `ColloscopeStudentExcluded(gl, st)` and
+/// One `GroupListOp::Update` that shrinks `group_names` from 2 to 1 makes
 /// `ColloscopeStudentGroupOutOfBounds(gl, st, 1)` fire against a live
-/// colloscope row placing `st` at group 1. Both arms answer the same
-/// [Fix::RemoveStudentColloscopePlacement] — the collapse the vocabulary makes
-/// explicit.
-///
-/// The point of the fixture is the *second* half: whichever break is picked,
-/// the one fix kills both, the retry succeeds, and no second fix is ever
-/// requested. A redundant second fix would apply as a perfect no-op and the
-/// engine would panic — so "exactly one fix landed" is the real assertion here.
+/// colloscope row placing `st` at group 1. The cascade resolves it via
+/// [Fix::RemoveStudentColloscopePlacement], then retries the update cleanly.
 #[test]
-fn fixture_1d_two_invariants_resolved_by_one_fix() {
+fn fixture_1d_shrinking_group_list_removes_out_of_bounds_placement() {
     let mut app = AppState::<Data, String>::new(Data::new());
 
     let student: StudentId = apply_new!(
@@ -934,11 +892,7 @@ fn fixture_1d_two_invariants_resolved_by_one_fix() {
     );
     let group_list: GroupListId = apply_new!(
         app,
-        Op::GroupList(GroupListOp::Add(automatic_group_list(
-            "Liste",
-            2,
-            BTreeSet::new()
-        ))),
+        Op::GroupList(GroupListOp::Add(make_group_list("Liste", 2))),
         NewId::GroupListId,
         "adding a two-group list"
     );
@@ -951,8 +905,8 @@ fn fixture_1d_two_invariants_resolved_by_one_fix() {
         "placing the student in the second group",
     );
 
-    // One group left (so group 1 is out of bounds) *and* the student excluded.
-    let shrunk = automatic_group_list("Liste", 1, BTreeSet::from([student]));
+    // One group left (so group 1 is out of bounds).
+    let shrunk = make_group_list("Liste", 1);
 
     let mut data = app.get_data().clone();
     let (target, _new_info) = data.annotate(Op::GroupList(GroupListOp::Update(
@@ -1230,11 +1184,7 @@ fn fixture_2_teacher_removal_fans_out_below_the_root() {
     // on `(period, subject)` the bound is 0 and no cell can be filled at all.
     let group_list: GroupListId = apply_new!(
         app,
-        Op::GroupList(GroupListOp::Add(automatic_group_list(
-            "Liste",
-            2,
-            BTreeSet::new()
-        ))),
+        Op::GroupList(GroupListOp::Add(make_group_list("Liste", 2))),
         NewId::GroupListId,
         "adding a group list"
     );
@@ -1428,11 +1378,7 @@ fn fixture_3_a_rejected_fix_cascades_through_convergence_breaks() {
     );
     let group_list: GroupListId = apply_new!(
         app,
-        Op::GroupList(GroupListOp::Add(automatic_group_list(
-            "Liste",
-            2,
-            BTreeSet::new()
-        ))),
+        Op::GroupList(GroupListOp::Add(make_group_list("Liste", 2))),
         NewId::GroupListId,
         "adding a group list"
     );
@@ -1551,49 +1497,18 @@ fn fixture_3_a_rejected_fix_cascades_through_convergence_breaks() {
     );
 }
 
-/// Fixture `4` — **full site coverage for the student**, and the only fixture
-/// that reaches a group list at all.
+/// Fixture `4` — **full site coverage for the student**.
 ///
-/// `StudentRefSite` has five variants (`refs.rs:154-169`) and this document
-/// holds all five at once, so `StudentOp::Remove(st)` breaks five references in
-/// a single round and every fix hangs flat off the target. Five fixes land,
-/// then the target.
+/// Covers every `StudentRefSite` repaired on `StudentOp::Remove(st)`:
+/// - `gl1` and `gl3` carrying colloscope rows placing `st` →
+///   `ColloscopeGroupListStudent`;
+/// - a per-student settings override (`SettingsStudentKey`);
+/// - an assignments row holding `st` (`AssignmentsStudent { period, subject }`).
 ///
-/// Covering the five needs **three** group lists, because a filling is either
-/// `Prefilled` or `Automatic` and one list cannot play two of the roles:
-///
-/// - `gl1`, **prefilled**, one of whose groups holds `st` →
-///   `GroupListPrefilledStudent`;
-/// - `gl2`, **automatic**, excluding `st` → `GroupListExcludedStudent`;
-/// - `gl3`, **automatic**, *not* excluding `st`, carrying a colloscope row that
-///   places them → `ColloscopeGroupListStudent`. It has to be a third list:
-///   placing `st` in `gl2` would break `ColloscopeStudentExcluded`, and in `gl1`
-///   would break `ColloscopeGroupListPrefilled`, so either would be testing
-///   something else by accident;
-///
-/// plus a per-student settings override (`SettingsStudentKey`) and an
-/// assignments row holding `st` (`AssignmentsStudent { period, subject }`).
-///
-/// **Why the fixture is worth its weight: `gl1` and `gl2`.** Their two arms are
-/// the sealed `GroupList::new` rebuilds, each carrying an `.expect`. The
-/// innocent-state tests reach only their `None` branch, and no other fixture in
-/// this file reaches a group list at all — so without this one those two
-/// `.expect`s are never executed by any test in the suite. (`1c` covers the
-/// other two sealed rebuilds, `PairingRule` and `SlotPairingRule`.) It is also
-/// the only fixture exercising `SettingsOp::SetStudent`.
-///
-/// **A second student `st2`**, sitting in the *same* prefilled group, the *same*
-/// assignments row and the *same* colloscope row. Three of the five fixes carry
-/// a rebuilt collection, and the fixes are compared whole, so `st2` still being
-/// in each of them is what separates "the offending element left" from "the
-/// collection was cleared". The other two fixes need no bystander: the settings
-/// fix names its key, and `gl2`'s excluded set has only `st` in it by
-/// construction.
-///
-/// Content, not sequence: five simultaneous breaks means the engine genuinely
-/// picks, and pinning that pick is `1a`'s job.
+/// **A second student `st2`** sits in the *same* assignments row and *same*
+/// colloscope rows so that the rebuilt collections must retain `st2`.
 #[test]
-fn fixture_4_student_removal_covers_all_five_student_sites() {
+fn fixture_4_student_removal_covers_student_sites() {
     let mut app = AppState::<Data, String>::new(Data::new());
 
     let period: PeriodId = apply_new!(
@@ -1624,39 +1539,28 @@ fn fixture_4_student_removal_covers_all_five_student_sites() {
         "adding the innocent student"
     );
 
-    // Site 1: a prefilled group holding the student — and the bystander with
-    // them, so the rebuilt list has something to keep.
+    // Site 1: first group list whose colloscope row holds the student —
+    // and the bystander with them, so the rebuilt map has something to keep.
     let gl1: GroupListId = apply_new!(
         app,
-        Op::GroupList(GroupListOp::Add(prefilled_group_list(
-            "Prérempli",
-            vec![BTreeSet::from([student, other_student]), BTreeSet::new()]
-        ))),
+        Op::GroupList(GroupListOp::Add(make_group_list("Liste 1", 2))),
         NewId::GroupListId,
-        "adding the prefilled group list"
+        "adding the first group list"
     );
-    // Site 2: an automatic list excluding the student.
-    let gl2: GroupListId = apply_new!(
-        app,
-        Op::GroupList(GroupListOp::Add(automatic_group_list(
-            "Exclusions",
-            2,
-            BTreeSet::from([student])
-        ))),
-        NewId::GroupListId,
-        "adding the excluding group list"
+    apply_ok(
+        &mut app,
+        Op::Colloscope(ColloscopeOp::SetGroupList(
+            gl1,
+            BTreeMap::from([(student, 0), (other_student, 0)]),
+        )),
+        "placing both students in the first group list",
     );
-    // Site 5: an automatic list that excludes nobody, so it can carry a
-    // colloscope row placing the student.
+    // Site 2: second group list carrying a colloscope row placing the student.
     let gl3: GroupListId = apply_new!(
         app,
-        Op::GroupList(GroupListOp::Add(automatic_group_list(
-            "Colloscope",
-            2,
-            BTreeSet::new()
-        ))),
+        Op::GroupList(GroupListOp::Add(make_group_list("Colloscope", 2))),
         NewId::GroupListId,
-        "adding the placed group list"
+        "adding the second group list"
     );
     apply_ok(
         &mut app,
@@ -1716,28 +1620,20 @@ fn fixture_4_student_removal_covers_all_five_student_sites() {
     let mut data = app.get_data().clone();
     let (target, _new_info) = data.annotate(Op::Student(StudentOp::Remove(student)));
 
-    let receipt = apply_cascade(&mut data, target).expect("the cascade repairs all five sites");
+    let receipt = apply_cascade(&mut data, target).expect("the cascade repairs all sites");
 
     let expected = vec![
-        Fix::RemoveStudentFromGroupListPrefill {
-            group_list: gl1,
-            student,
-            rebuilt: prefilled_group_list(
-                "Prérempli",
-                vec![BTreeSet::from([other_student]), BTreeSet::new()],
-            ),
-        },
-        Fix::RemoveStudentGroupListExclusion {
-            group_list: gl2,
-            student,
-            rebuilt: automatic_group_list("Exclusions", 2, BTreeSet::new()),
-        },
         Fix::ClearStudentSettings { student },
         Fix::RemoveStudentFromAssignmentRow {
             period,
             subject,
             student,
             rebuilt: BTreeSet::from([other_student]),
+        },
+        Fix::RemoveStudentColloscopePlacement {
+            group_list: gl1,
+            student,
+            rebuilt: BTreeMap::from([(other_student, 0)]),
         },
         Fix::RemoveStudentColloscopePlacement {
             group_list: gl3,
@@ -1754,17 +1650,9 @@ fn fixture_4_student_removal_covers_all_five_student_sites() {
         "the target student is gone"
     );
     assert_eq!(
-        inner.params.group_lists.group_list_map.get(&gl1),
-        Some(&prefilled_group_list(
-            "Prérempli",
-            vec![BTreeSet::from([other_student]), BTreeSet::new()]
-        )),
-        "the prefilled group lost the student and kept the other one"
-    );
-    assert_eq!(
-        inner.params.group_lists.group_list_map.get(&gl2),
-        Some(&automatic_group_list("Exclusions", 2, BTreeSet::new())),
-        "the excluding list no longer excludes them"
+        inner.colloscope.group_list(gl1),
+        Some(&BTreeMap::from([(other_student, 0)])),
+        "the first colloscope row lost the student and kept the other one"
     );
     assert!(
         inner.params.settings.students.get(&student).is_none(),
@@ -1815,13 +1703,19 @@ struct WeekPatternDocument {
     incompat: IncompatId,
     /// Wears `other_pattern`.
     other_incompat: IncompatId,
+    /// Wears `pattern`. Holds no colles, so the pattern reference is the only
+    /// thing it owns.
+    patterned_subject: SubjectId,
+    /// Wears `other_pattern`.
+    other_patterned_subject: SubjectId,
 }
 
 /// Builds the document both `5a` and `5b` use.
 ///
-/// A pattern `WP` excluding one week, worn by one slot and one
-/// incompatibility; the slot carries a colloscope cell on a week `WP` allows;
-/// and a second pattern `WP2` with its own slot and its own incompatibility.
+/// A pattern `WP` excluding one week, worn by one slot, one incompatibility and
+/// one subject; the slot carries a colloscope cell on a week `WP` allows; and a
+/// second pattern `WP2` with its own slot, its own incompatibility and its own
+/// subject.
 ///
 /// The slot and the incompatibility are given **non-default field values**
 /// (`extra_info`, `cost`, a name, a `minimum_free_slots` of 2). Both arms
@@ -1904,6 +1798,29 @@ fn build_week_pattern_document(app: &mut AppState<Data, String>) -> WeekPatternD
         "adding the innocent slot"
     );
 
+    // Two subjects wearing a pattern each. They run no interrogations, so they
+    // hold no slot and no cell: what dies with the pattern is the reference and
+    // nothing else.
+    let mut patterned_value = plain_subject("Dessin", BTreeSet::new());
+    patterned_value.week_pattern = Some(pattern);
+    let patterned_subject: SubjectId = apply_new!(
+        app,
+        Op::Subject(SubjectOp::AddAfter(Some(subject), patterned_value)),
+        NewId::SubjectId,
+        "adding the subject wearing the target pattern"
+    );
+    let mut other_patterned_value = plain_subject("Théâtre", BTreeSet::new());
+    other_patterned_value.week_pattern = Some(other_pattern);
+    let other_patterned_subject: SubjectId = apply_new!(
+        app,
+        Op::Subject(SubjectOp::AddAfter(
+            Some(patterned_subject),
+            other_patterned_value
+        )),
+        NewId::SubjectId,
+        "adding the innocent subject"
+    );
+
     let incompat: IncompatId = apply_new!(
         app,
         Op::Incompat(IncompatOp::Add(Incompatibility {
@@ -1912,6 +1829,7 @@ fn build_week_pattern_document(app: &mut AppState<Data, String>) -> WeekPatternD
             slots: vec![],
             minimum_free_slots: NonZeroU32::new(2).unwrap(),
             week_pattern_id: Some(pattern),
+            level: IncompatLevel::Hard,
         })),
         NewId::IncompatId,
         "adding the incompatibility wearing the target pattern"
@@ -1924,6 +1842,7 @@ fn build_week_pattern_document(app: &mut AppState<Data, String>) -> WeekPatternD
             slots: vec![],
             minimum_free_slots: NonZeroU32::new(3).unwrap(),
             week_pattern_id: Some(other_pattern),
+            level: IncompatLevel::Hard,
         })),
         NewId::IncompatId,
         "adding the innocent incompatibility"
@@ -1933,11 +1852,7 @@ fn build_week_pattern_document(app: &mut AppState<Data, String>) -> WeekPatternD
     // on `(period, subject)` the bound is 0 and no cell can be filled at all.
     let group_list: GroupListId = apply_new!(
         app,
-        Op::GroupList(GroupListOp::Add(automatic_group_list(
-            "Liste",
-            2,
-            BTreeSet::new()
-        ))),
+        Op::GroupList(GroupListOp::Add(make_group_list("Liste", 2))),
         NewId::GroupListId,
         "adding a group list"
     );
@@ -1969,25 +1884,29 @@ fn build_week_pattern_document(app: &mut AppState<Data, String>) -> WeekPatternD
         other_slot,
         incompat,
         other_incompat,
+        patterned_subject,
+        other_patterned_subject,
     }
 }
 
 /// Fixture `5a` — **the deliberate divergence from the legacy cleaning**.
 ///
-/// Target: `WeekPatternOp::Remove(WP)`. Both sites hold the pattern in an
+/// Target: `WeekPatternOp::Remove(WP)`. All three sites hold the pattern in an
 /// `Option` whose `None` is a legal, documented value, so the reference can go
-/// alone and the row stays. The legacy cleaning deleted both rows
-/// (`colloscopes/ops/src/week_patterns.rs:229-256`); the map clears the field instead.
+/// alone and the row stays. The legacy cleaning deleted the slot and the
+/// incompatibility (`colloscopes/ops/src/week_patterns.rs:229-256`); the map
+/// clears the field instead.
 ///
-/// One round, two breaks — `SlotWeekPattern(slot)` and
-/// `IncompatWeekPattern(incompat)` — whose fixes are independent. Content, not
+/// One round, three breaks — `SlotWeekPattern(slot)`,
+/// `IncompatWeekPattern(incompat)` and `SubjectWeekPattern(patterned_subject)`
+/// — whose fixes are independent. Content, not
 /// sequence: the order here would teach nothing `1a` does not already pin.
-/// Two fixes, and that length is the concrete form of the argument that
+/// Three fixes, and that length is the concrete form of the argument that
 /// clearing to `None` can only ever *remove* instances of
 /// `InterrogationOnInactiveWeek`, never create one. If a future change made
 /// widening break something, the length is where it would surface.
 ///
-/// The two fixes are compared **whole**. Each carries an entire rebuilt row, so
+/// The three fixes are compared **whole**. Each carries an entire rebuilt row, so
 /// the exact fix pins that *only* `week_pattern` moved — an arm that rebuilt the
 /// row from something else, or reset another field on the way, is caught here.
 /// "The row survives intact" is the whole claim of the divergence, so the test
@@ -2008,8 +1927,9 @@ fn build_week_pattern_document(app: &mut AppState<Data, String>) -> WeekPatternD
 /// conjunct still gates is `colloscope_params`' business, not the cascade's, so
 /// this fixture does not test it.)
 ///
-/// `WP2`, its slot and its incompatibility are the innocent bystanders. Both
-/// arms test `slot.week_pattern == Some(WP)` (resp. `incompat.week_pattern_id`)
+/// `WP2`, its slot, its incompatibility and its subject are the innocent
+/// bystanders. Each arm tests `slot.week_pattern == Some(WP)` (resp.
+/// `incompat.week_pattern_id`, `subject.week_pattern`)
 /// before clearing. If every pattern-bearing row in the document pointed at
 /// `WP`, that comparison would pass trivially and a map that cleared *every*
 /// row's pattern would pass the fixture. This is the same move as scenario 2's
@@ -2053,6 +1973,18 @@ fn fixture_5a_week_pattern_removal_widens_its_rows_instead_of_deleting_them() {
         .get(&doc.other_incompat)
         .expect("the innocent incompatibility is there")
         .clone();
+    let subject_before = before
+        .params
+        .subjects
+        .find_subject(doc.patterned_subject)
+        .expect("the patterned subject is there")
+        .clone();
+    let other_subject_before = before
+        .params
+        .subjects
+        .find_subject(doc.other_patterned_subject)
+        .expect("the innocent subject is there")
+        .clone();
     // The first half of the flip: while `WP` lives, it blocks the slot here.
     assert!(
         !before
@@ -2070,6 +2002,8 @@ fn fixture_5a_week_pattern_removal_widens_its_rows_instead_of_deleting_them() {
     widened_slot.week_pattern = None;
     let mut widened_incompat = incompat_before.clone();
     widened_incompat.week_pattern_id = None;
+    let mut widened_subject = subject_before.clone();
+    widened_subject.week_pattern = None;
     let expected = vec![
         Fix::ClearSlotWeekPattern {
             slot: doc.slot,
@@ -2078,6 +2012,10 @@ fn fixture_5a_week_pattern_removal_widens_its_rows_instead_of_deleting_them() {
         Fix::ClearIncompatWeekPattern {
             incompat: doc.incompat,
             rebuilt: widened_incompat.clone(),
+        },
+        Fix::ClearSubjectWeekPattern {
+            subject: doc.patterned_subject,
+            rebuilt: widened_subject.clone(),
         },
     ];
     assert_same_fixes(&landed_fixes(&receipt), &expected);
@@ -2103,6 +2041,11 @@ fn fixture_5a_week_pattern_removal_widens_its_rows_instead_of_deleting_them() {
         inner.params.incompats.incompat_map.get(&doc.incompat),
         Some(&widened_incompat),
         "and so does the incompatibility"
+    );
+    assert_eq!(
+        inner.params.subjects.find_subject(doc.patterned_subject),
+        Some(&widened_subject),
+        "and so does the subject"
     );
     // The second half of the flip: the week the dead pattern used to block is
     // available again.
@@ -2137,6 +2080,14 @@ fn fixture_5a_week_pattern_removal_widens_its_rows_instead_of_deleting_them() {
         inner.params.incompats.incompat_map.get(&doc.other_incompat),
         Some(&other_incompat_before),
         "and so is its incompatibility"
+    );
+    assert_eq!(
+        inner
+            .params
+            .subjects
+            .find_subject(doc.other_patterned_subject),
+        Some(&other_subject_before),
+        "and so is its subject"
     );
 }
 
@@ -2782,11 +2733,7 @@ fn rejection_3_an_out_of_bounds_group_convicts_the_interrogation() {
     );
     let group_list: GroupListId = apply_new!(
         app,
-        Op::GroupList(GroupListOp::Add(automatic_group_list(
-            "Liste",
-            3,
-            BTreeSet::new()
-        ))),
+        Op::GroupList(GroupListOp::Add(make_group_list("Liste", 3))),
         NewId::GroupListId,
         "adding the group list of three groups"
     );
@@ -3102,6 +3049,7 @@ fn identity_pin_incompat(subject_id: SubjectId) -> Incompatibility {
         slots: vec![],
         minimum_free_slots: NonZeroU32::new(2).unwrap(),
         week_pattern_id: None,
+        level: IncompatLevel::Hard,
     }
 }
 
@@ -3455,5 +3403,539 @@ fn identity_pin_4_a_pairing_consequent_pointed_at_a_dead_subject_survives() {
             BTreeSet::new()
         )),
         "and the innocent rule is still there, both parts on their live subjects"
+    );
+}
+
+// ============================================================================
+// Incompatibility override cascades
+// ============================================================================
+
+struct IncompatOverrideDoc {
+    period: PeriodId,
+    subject: SubjectId,
+    other_subject: SubjectId,
+    student: StudentId,
+    other_student: StudentId,
+    incompat: IncompatId,
+}
+
+/// Minimal valid document with two subjects, two students assigned to `subject`
+/// on `period` (and only `other_student` assigned to `other_subject`), an
+/// incompatibility on `subject`, and overrides on `(period, student, incompat)`
+/// and `(period, other_student, incompat)`.
+fn build_incompat_override_document(app: &mut AppState<Data, String>) -> IncompatOverrideDoc {
+    let period: PeriodId = apply_new!(
+        app,
+        Op::Period(PeriodOp::AddFront),
+        NewId::PeriodId,
+        "adding a period"
+    );
+    let subject: SubjectId = apply_new!(
+        app,
+        Op::Subject(SubjectOp::AddAfter(
+            None,
+            plain_subject("Maths", BTreeSet::new())
+        )),
+        NewId::SubjectId,
+        "adding subject"
+    );
+    let other_subject: SubjectId = apply_new!(
+        app,
+        Op::Subject(SubjectOp::AddAfter(
+            Some(subject),
+            plain_subject("Physique", BTreeSet::new())
+        )),
+        NewId::SubjectId,
+        "adding other subject"
+    );
+    let student: StudentId = apply_new!(
+        app,
+        Op::Student(StudentOp::Add(plain_student(BTreeSet::new()))),
+        NewId::StudentId,
+        "adding student"
+    );
+    let other_student: StudentId = apply_new!(
+        app,
+        Op::Student(StudentOp::Add(plain_student(BTreeSet::new()))),
+        NewId::StudentId,
+        "adding other student"
+    );
+    let incompat: IncompatId = apply_new!(
+        app,
+        Op::Incompat(IncompatOp::Add(identity_pin_incompat(subject))),
+        NewId::IncompatId,
+        "adding incompat"
+    );
+    apply_ok(
+        app,
+        Op::Assignment(AssignmentOp::SetRow(
+            period,
+            subject,
+            BTreeSet::from([student, other_student]),
+        )),
+        "assigning both students to subject",
+    );
+    apply_ok(
+        app,
+        Op::Assignment(AssignmentOp::SetRow(
+            period,
+            other_subject,
+            BTreeSet::from([other_student]),
+        )),
+        "assigning other_student to other_subject",
+    );
+    apply_ok(
+        app,
+        Op::Incompat(IncompatOp::SetOverride(
+            period,
+            student,
+            incompat,
+            Some(IncompatLevel::Soft),
+        )),
+        "setting override for student",
+    );
+    apply_ok(
+        app,
+        Op::Incompat(IncompatOp::SetOverride(
+            period,
+            other_student,
+            incompat,
+            Some(IncompatLevel::NotEnforced),
+        )),
+        "setting override for other_student",
+    );
+    IncompatOverrideDoc {
+        period,
+        subject,
+        other_subject,
+        student,
+        other_student,
+        incompat,
+    }
+}
+
+#[test]
+fn cascade_removing_incompat_clears_its_overrides() {
+    let mut app = AppState::<Data, String>::new(Data::new());
+    let doc = build_incompat_override_document(&mut app);
+
+    let mut data = app.get_data().clone();
+    let (target, _) = data.annotate(Op::Incompat(IncompatOp::Remove(doc.incompat)));
+    let receipt = apply_cascade(&mut data, target).expect("cascade clears both overrides");
+
+    assert_same_fixes(
+        &landed_fixes(&receipt),
+        &[
+            Fix::ClearIncompatOverride {
+                period: doc.period,
+                student: doc.student,
+                incompat: doc.incompat,
+            },
+            Fix::ClearIncompatOverride {
+                period: doc.period,
+                student: doc.other_student,
+                incompat: doc.incompat,
+            },
+        ],
+    );
+    assert_clean(&data);
+    assert!(data.get_inner_data().params.incompats.overrides.is_empty());
+}
+
+#[test]
+fn cascade_removing_period_clears_its_incompat_overrides() {
+    let mut app = AppState::<Data, String>::new(Data::new());
+    let doc = build_incompat_override_document(&mut app);
+
+    let mut data = app.get_data().clone();
+    let (target, _) = data.annotate(Op::Period(PeriodOp::Remove(doc.period)));
+    let receipt =
+        apply_cascade(&mut data, target).expect("cascade clears assignments and overrides");
+
+    assert_same_fixes(
+        &landed_fixes(&receipt),
+        &[
+            Fix::ClearAssignmentRow {
+                period: doc.period,
+                subject: doc.subject,
+            },
+            Fix::ClearAssignmentRow {
+                period: doc.period,
+                subject: doc.other_subject,
+            },
+            Fix::ClearIncompatOverride {
+                period: doc.period,
+                student: doc.student,
+                incompat: doc.incompat,
+            },
+            Fix::ClearIncompatOverride {
+                period: doc.period,
+                student: doc.other_student,
+                incompat: doc.incompat,
+            },
+        ],
+    );
+    assert_clean(&data);
+    assert!(data.get_inner_data().params.incompats.overrides.is_empty());
+}
+
+#[test]
+fn cascade_removing_student_clears_only_their_incompat_overrides() {
+    let mut app = AppState::<Data, String>::new(Data::new());
+    let doc = build_incompat_override_document(&mut app);
+
+    let mut data = app.get_data().clone();
+    let (target, _) = data.annotate(Op::Student(StudentOp::Remove(doc.student)));
+    let receipt =
+        apply_cascade(&mut data, target).expect("cascade clears student's assignment and override");
+
+    assert_same_fixes(
+        &landed_fixes(&receipt),
+        &[
+            Fix::ClearIncompatOverride {
+                period: doc.period,
+                student: doc.student,
+                incompat: doc.incompat,
+            },
+            Fix::RemoveStudentFromAssignmentRow {
+                period: doc.period,
+                subject: doc.subject,
+                student: doc.student,
+                rebuilt: BTreeSet::from([doc.other_student]),
+            },
+        ],
+    );
+    assert_clean(&data);
+    assert_eq!(
+        data.get_inner_data().params.incompats.overrides.get(&(
+            doc.period,
+            doc.other_student,
+            doc.incompat
+        )),
+        Some(&IncompatLevel::NotEnforced),
+        "other_student's override survives"
+    );
+}
+
+#[test]
+fn cascade_removing_subject_clears_overrides_and_deletes_incompat() {
+    let mut app = AppState::<Data, String>::new(Data::new());
+    let doc = build_incompat_override_document(&mut app);
+
+    let mut data = app.get_data().clone();
+    let (target, _) = data.annotate(Op::Subject(SubjectOp::Remove(doc.subject)));
+    let receipt = apply_cascade(&mut data, target)
+        .expect("cascade deletes incompat, overrides, and assignments");
+
+    assert_same_fixes(
+        &landed_fixes(&receipt),
+        &[
+            Fix::ClearIncompatOverride {
+                period: doc.period,
+                student: doc.student,
+                incompat: doc.incompat,
+            },
+            Fix::ClearIncompatOverride {
+                period: doc.period,
+                student: doc.other_student,
+                incompat: doc.incompat,
+            },
+            Fix::DeleteIncompat {
+                incompat: doc.incompat,
+            },
+            Fix::ClearAssignmentRow {
+                period: doc.period,
+                subject: doc.subject,
+            },
+        ],
+    );
+    assert_clean(&data);
+    assert!(data.get_inner_data().params.incompats.overrides.is_empty());
+}
+
+#[test]
+fn cascade_unassigning_student_clears_their_incompat_override() {
+    let mut app = AppState::<Data, String>::new(Data::new());
+    let doc = build_incompat_override_document(&mut app);
+
+    let mut data = app.get_data().clone();
+    let (target, _) = data.annotate(Op::Assignment(AssignmentOp::SetRow(
+        doc.period,
+        doc.subject,
+        BTreeSet::from([doc.other_student]),
+    )));
+    let receipt =
+        apply_cascade(&mut data, target).expect("cascade clears unassigned student's override");
+
+    assert_same_fixes(
+        &landed_fixes(&receipt),
+        &[Fix::ClearIncompatOverride {
+            period: doc.period,
+            student: doc.student,
+            incompat: doc.incompat,
+        }],
+    );
+    assert_clean(&data);
+    assert_eq!(
+        data.get_inner_data().params.incompats.overrides.get(&(
+            doc.period,
+            doc.other_student,
+            doc.incompat
+        )),
+        Some(&IncompatLevel::NotEnforced),
+    );
+}
+
+#[test]
+fn cascade_excluding_period_on_student_clears_incompat_override() {
+    let mut app = AppState::<Data, String>::new(Data::new());
+    let doc = build_incompat_override_document(&mut app);
+
+    let mut data = app.get_data().clone();
+    let (target, _) = data.annotate(Op::Student(StudentOp::Update(
+        doc.student,
+        plain_student(BTreeSet::from([doc.period])),
+    )));
+    let receipt =
+        apply_cascade(&mut data, target).expect("cascade clears student's assignment and override");
+
+    assert_same_fixes(
+        &landed_fixes(&receipt),
+        &[
+            Fix::ClearIncompatOverride {
+                period: doc.period,
+                student: doc.student,
+                incompat: doc.incompat,
+            },
+            Fix::RemoveStudentFromAssignmentRow {
+                period: doc.period,
+                subject: doc.subject,
+                student: doc.student,
+                rebuilt: BTreeSet::from([doc.other_student]),
+            },
+        ],
+    );
+    assert_clean(&data);
+}
+
+#[test]
+fn cascade_excluding_period_on_subject_clears_incompat_overrides() {
+    let mut app = AppState::<Data, String>::new(Data::new());
+    let doc = build_incompat_override_document(&mut app);
+
+    let mut data = app.get_data().clone();
+    let (target, _) = data.annotate(Op::Subject(SubjectOp::Update(
+        doc.subject,
+        plain_subject("Maths", BTreeSet::from([doc.period])),
+    )));
+    let receipt =
+        apply_cascade(&mut data, target).expect("cascade clears assignments and overrides");
+
+    assert_same_fixes(
+        &landed_fixes(&receipt),
+        &[
+            Fix::ClearIncompatOverride {
+                period: doc.period,
+                student: doc.student,
+                incompat: doc.incompat,
+            },
+            Fix::ClearIncompatOverride {
+                period: doc.period,
+                student: doc.other_student,
+                incompat: doc.incompat,
+            },
+            Fix::ClearAssignmentRow {
+                period: doc.period,
+                subject: doc.subject,
+            },
+        ],
+    );
+    assert_clean(&data);
+}
+
+#[test]
+fn cascade_updating_incompat_subject_clears_only_unassigned_students_overrides() {
+    let mut app = AppState::<Data, String>::new(Data::new());
+    let doc = build_incompat_override_document(&mut app);
+
+    // Move `incompat` from `subject` to `other_subject`: `other_student` is
+    // assigned to `other_subject` on `period` so their override survives,
+    // while `student` is not and loses theirs.
+    let mut data = app.get_data().clone();
+    let (target, _) = data.annotate(Op::Incompat(IncompatOp::Update(
+        doc.incompat,
+        identity_pin_incompat(doc.other_subject),
+    )));
+    let receipt = apply_cascade(&mut data, target)
+        .expect("cascade clears only the override of the student not assigned to the new subject");
+
+    assert_same_fixes(
+        &landed_fixes(&receipt),
+        &[Fix::ClearIncompatOverride {
+            period: doc.period,
+            student: doc.student,
+            incompat: doc.incompat,
+        }],
+    );
+    assert_clean(&data);
+    assert_eq!(
+        data.get_inner_data().params.incompats.overrides.get(&(
+            doc.period,
+            doc.other_student,
+            doc.incompat
+        )),
+        Some(&IncompatLevel::NotEnforced),
+        "other_student is assigned to other_subject so their override survives"
+    );
+}
+
+#[test]
+fn cascade_removing_week_clears_its_display_week_color() {
+    let mut app = AppState::<Data, String>::new(Data::new());
+
+    let period: PeriodId = apply_new!(
+        app,
+        Op::Period(PeriodOp::AddFront),
+        NewId::PeriodId,
+        "adding the period"
+    );
+    let week: WeekId = apply_new!(
+        app,
+        Op::Week(WeekOp::AddFront(period, WeekDesc::default())),
+        NewId::WeekId,
+        "adding the week to remove"
+    );
+    let other_week: WeekId = apply_new!(
+        app,
+        Op::Week(WeekOp::AddAfter(week, WeekDesc::default())),
+        NewId::WeekId,
+        "adding the bystander week"
+    );
+    let color_a = Color {
+        red: 100,
+        green: 150,
+        blue: 200,
+    };
+    let color_b = Color {
+        red: 200,
+        green: 220,
+        blue: 180,
+    };
+    apply_ok(
+        &mut app,
+        Op::DisplayConfig(DisplayConfigOp::SetWeekColor(week, Some(color_a))),
+        "forcing the color of the week to remove",
+    );
+    apply_ok(
+        &mut app,
+        Op::DisplayConfig(DisplayConfigOp::SetWeekColor(other_week, Some(color_b))),
+        "forcing the color of the bystander week",
+    );
+
+    let mut data = app.get_data().clone();
+    let (target, _new_info) = data.annotate(Op::Week(WeekOp::Remove(week)));
+
+    let receipt = apply_cascade(&mut data, target).expect("the cascade clears the forced color");
+
+    assert_same_fixes(&landed_fixes(&receipt), &[Fix::ClearWeekColor { week }]);
+
+    assert_clean(&data);
+    let inner = data.get_inner_data();
+    assert!(
+        inner.params.weeks.find_week(week).is_none(),
+        "the target landed: the week is gone"
+    );
+    assert_eq!(
+        inner.display_config.forced_week_color(week),
+        None,
+        "the forced color of the removed week is gone"
+    );
+    assert_eq!(
+        inner.display_config.forced_week_color(other_week),
+        Some(color_b),
+        "the bystander week keeps its forced color"
+    );
+}
+
+#[test]
+fn cascade_removing_slot_clears_its_display_slot_orientation() {
+    let mut app = AppState::<Data, String>::new(Data::new());
+
+    let subject: SubjectId = apply_new!(
+        app,
+        Op::Subject(SubjectOp::AddAfter(
+            None,
+            interrogation_subject("Math", BTreeSet::new())
+        )),
+        NewId::SubjectId,
+        "adding the subject"
+    );
+    let teacher: TeacherId = apply_new!(
+        app,
+        Op::Teacher(TeacherOp::Add(Teacher {
+            desc: Default::default(),
+            subjects: BTreeSet::from([subject]),
+        })),
+        NewId::TeacherId,
+        "adding the teacher"
+    );
+    let slot: SlotId = apply_new!(
+        app,
+        Op::Slot(SlotOp::AddAfter(None, make_slot(subject, teacher, None, 8))),
+        NewId::SlotId,
+        "adding the slot to remove"
+    );
+    let other_slot: SlotId = apply_new!(
+        app,
+        Op::Slot(SlotOp::AddAfter(
+            Some(slot),
+            make_slot(subject, teacher, None, 10)
+        )),
+        NewId::SlotId,
+        "adding the bystander slot"
+    );
+    apply_ok(
+        &mut app,
+        Op::DisplayConfig(DisplayConfigOp::SetSlotOrientation(
+            slot,
+            Some(TextOrientation::Vertical),
+        )),
+        "forcing the display orientation of the slot to remove",
+    );
+    apply_ok(
+        &mut app,
+        Op::DisplayConfig(DisplayConfigOp::SetSlotOrientation(
+            other_slot,
+            Some(TextOrientation::Horizontal),
+        )),
+        "forcing the display orientation of the bystander slot",
+    );
+
+    let mut data = app.get_data().clone();
+    let (target, _new_info) = data.annotate(Op::Slot(SlotOp::Remove(slot)));
+
+    let receipt =
+        apply_cascade(&mut data, target).expect("the cascade clears the forced display row");
+
+    assert_same_fixes(
+        &landed_fixes(&receipt),
+        &[Fix::ClearSlotOrientation { slot }],
+    );
+
+    assert_clean(&data);
+    let inner = data.get_inner_data();
+    assert!(
+        inner.params.slots.find_slot(slot).is_none(),
+        "the target landed: the slot is gone"
+    );
+    assert_eq!(
+        inner.display_config.forced_slot_orientation(slot),
+        None,
+        "the forced display orientation of the removed slot is gone"
+    );
+    assert_eq!(
+        inner.display_config.forced_slot_orientation(other_slot),
+        Some(TextOrientation::Horizontal),
+        "the bystander slot keeps its forced display orientation"
     );
 }

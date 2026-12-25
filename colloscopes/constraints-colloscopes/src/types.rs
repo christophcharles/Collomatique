@@ -40,6 +40,11 @@ pub enum ExtraVarName {
         incompat_slot_index: usize,
         week: GlobalWeek,
     },
+    IncompatExcess {
+        student: StudentId,
+        incompat: IncompatId,
+        week: GlobalWeek,
+    },
     StudentHasInterrogationIn {
         student: StudentId,
         subject: SubjectId,
@@ -109,6 +114,16 @@ pub enum InfeasibleConstraint {
         first_week: GlobalWeek,
         last_week: GlobalWeek,
         weeks_per_block: u32,
+    },
+    /// A span in which at least one interrogation is required holds no
+    /// slot-week at all — every week is excluded by the slots' or the
+    /// subject's week pattern (or has no interrogations).
+    NoSlotsForWeekSpan {
+        student: StudentId,
+        subject: SubjectId,
+        first_week: GlobalWeek,
+        last_week: GlobalWeek,
+        required_count: u32,
     },
     BalancingAvoidTwiceUnsupported {
         subject: SubjectId,
@@ -248,6 +263,10 @@ pub enum PreferenceConstraint {
     GroupFilledByAscendingOrder {
         group_list: GroupListId,
         group: GroupNum,
+    },
+    StudentNotConcernedByGroupList {
+        student: StudentId,
+        group_list: GroupListId,
     },
     PairingHavingImpliesHaving {
         student: StudentId,

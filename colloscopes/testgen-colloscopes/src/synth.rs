@@ -14,10 +14,10 @@ use collomatique_state_colloscopes::{
     NonEmptyRangeInclusive, PersonWithContact, Subject, SubjectInterrogationParameters,
     SubjectParameters, SubjectPeriodicity,
     balancing::BalancingOptions,
-    export_config,
-    group_lists::{GroupListFilling, GroupListParameters, PrefilledGroup},
+    display_config, export_config,
+    group_lists::GroupListParameters,
     ids::{PeriodId, SlotId, StudentId, SubjectId, TeacherId, WeekId, WeekPatternId},
-    incompats::Incompatibility,
+    incompats::{IncompatLevel, Incompatibility},
     pairings::{PairingRule, RulePart},
     settings::Limits,
     slot_pairings::{SlotPairingRule, SlotRulePart},
@@ -159,7 +159,12 @@ pub fn interrogation_parameters(rng: &mut ChaCha8Rng) -> SubjectInterrogationPar
     }
 }
 
-pub fn subject(rng: &mut ChaCha8Rng, period_ids: &[PeriodId], with_interrogation: bool) -> Subject {
+pub fn subject(
+    rng: &mut ChaCha8Rng,
+    period_ids: &[PeriodId],
+    week_pattern_ids: &[WeekPatternId],
+    with_interrogation: bool,
+) -> Subject {
     let excluded_periods = if period_ids.len() >= 2 && rng.random_bool(0.15) {
         BTreeSet::from([pick(rng, period_ids)])
     } else {
@@ -175,6 +180,11 @@ pub fn subject(rng: &mut ChaCha8Rng, period_ids: &[PeriodId], with_interrogation
             },
         },
         excluded_periods,
+        week_pattern: if !week_pattern_ids.is_empty() && rng.random_bool(0.2) {
+            Some(pick(rng, week_pattern_ids))
+        } else {
+            None
+        },
     }
 }
 
@@ -255,6 +265,14 @@ pub fn slot(
     }
 }
 
+pub fn incompat_level(rng: &mut ChaCha8Rng) -> IncompatLevel {
+    match rng.random_range(0..3) {
+        0 => IncompatLevel::Hard,
+        1 => IncompatLevel::Soft,
+        _ => IncompatLevel::NotEnforced,
+    }
+}
+
 pub fn incompatibility(
     rng: &mut ChaCha8Rng,
     subject_id: SubjectId,
@@ -280,6 +298,7 @@ pub fn incompatibility(
         } else {
             None
         },
+        level: incompat_level(rng),
     }
 }
 
@@ -304,29 +323,21 @@ pub fn group_list_parameters(rng: &mut ChaCha8Rng, group_count: usize) -> GroupL
     }
 }
 
-/// Builds a prefilled filling with exactly `group_count` groups over a
-/// duplicate-free subset of `student_ids`
-pub fn prefilled_filling(
+/// Builds random student→group placements over `0..group_count` for a
+/// subset of `student_ids`.
+pub fn prefilled_placements(
     rng: &mut ChaCha8Rng,
     group_count: usize,
     student_ids: &[StudentId],
-) -> GroupListFilling {
-    let mut groups: Vec<PrefilledGroup> = (0..group_count)
-        .map(|_| PrefilledGroup::default())
-        .collect();
+) -> BTreeMap<StudentId, u32> {
+    let mut placements = BTreeMap::new();
     if group_count > 0 {
         for student_id in subset(rng, student_ids, 0.5) {
-            let group = rng.random_range(0..group_count);
-            groups[group].students.insert(student_id);
+            let group = rng.random_range(0..group_count) as u32;
+            placements.insert(student_id, group);
         }
     }
-    GroupListFilling::Prefilled { groups }
-}
-
-pub fn automatic_filling(rng: &mut ChaCha8Rng, student_ids: &[StudentId]) -> GroupListFilling {
-    GroupListFilling::Automatic {
-        excluded_students: subset(rng, student_ids, 0.2).into_iter().collect(),
-    }
+    placements
 }
 
 pub fn limits(rng: &mut ChaCha8Rng) -> Limits {
@@ -431,11 +442,42 @@ pub fn week_start(rng: &mut ChaCha8Rng) -> WeekStart {
     WeekStart::round_from(date)
 }
 
-fn color(rng: &mut ChaCha8Rng) -> export_config::Color {
-    export_config::Color {
+pub fn color(rng: &mut ChaCha8Rng) -> display_config::Color {
+    display_config::Color {
         red: rng.random_range(0..=255),
         green: rng.random_range(0..=255),
         blue: rng.random_range(0..=255),
+    }
+}
+
+pub fn display_palette(rng: &mut ChaCha8Rng) -> display_config::DisplayPalette {
+    display_config::DisplayPalette {
+        background_color: color(rng),
+        stripes_color_enabled: rng.random_bool(0.5),
+        stripes_color: color(rng),
+        no_interrogation_color: color(rng),
+        annotation_color_enabled: rng.random_bool(0.5),
+        annotation_color: color(rng),
+        incompat_violation_color_enabled: rng.random_bool(0.5),
+        incompat_violation_color: color(rng),
+    }
+}
+
+pub fn teacher_name_format(rng: &mut ChaCha8Rng) -> export_config::TeacherNameFormat {
+    match rng.random_range(0..5) {
+        0 => export_config::TeacherNameFormat::SurnameOnly,
+        1 => export_config::TeacherNameFormat::FirstnameOnly,
+        2 => export_config::TeacherNameFormat::SurnameFirstname,
+        3 => export_config::TeacherNameFormat::FirstnameSurname,
+        _ => export_config::TeacherNameFormat::InitialSurname,
+    }
+}
+
+pub fn student_name_format(rng: &mut ChaCha8Rng) -> export_config::StudentNameFormat {
+    match rng.random_range(0..3) {
+        0 => export_config::StudentNameFormat::SurnameAndFirstname,
+        1 => export_config::StudentNameFormat::SurnameOnly,
+        _ => export_config::StudentNameFormat::FirstnameOnly,
     }
 }
 
@@ -447,11 +489,18 @@ fn orientation(rng: &mut ChaCha8Rng) -> export_config::PageOrientation {
     }
 }
 
+pub fn text_orientation(rng: &mut ChaCha8Rng) -> display_config::TextOrientation {
+    if rng.random_bool(0.5) {
+        display_config::TextOrientation::Horizontal
+    } else {
+        display_config::TextOrientation::Vertical
+    }
+}
+
 pub fn global_config(rng: &mut ChaCha8Rng) -> export_config::GlobalConfig {
     export_config::GlobalConfig {
-        background_color: color(rng),
-        stripes_color_enabled: rng.random_bool(0.5),
-        stripes_color: color(rng),
+        teacher_name_format: teacher_name_format(rng),
+        student_name_format: student_name_format(rng),
     }
 }
 
@@ -465,12 +514,9 @@ pub fn colloscope_config(rng: &mut ChaCha8Rng) -> export_config::ColloscopeConfi
         teacher_tel_enabled: rng.random_bool(0.5),
         teacher_tel: String::new(),
         orientation: orientation(rng),
+        display_periods: rng.random_bool(0.5),
         display_week_dates: rng.random_bool(0.5),
         display_annotations: rng.random_bool(0.5),
-        no_interrogation_color: color(rng),
-        annotation_color_enabled: rng.random_bool(0.5),
-        annotation_color: color(rng),
-        extra_colors: BTreeMap::new(),
     }
 }
 
@@ -501,13 +547,9 @@ pub fn export_config(rng: &mut ChaCha8Rng) -> export_config::ExportConfig {
         global: global_config(rng),
         colloscope_enabled: rng.random_bool(0.5),
         all_groups_enabled: rng.random_bool(0.5),
-        automatic_groups_enabled: rng.random_bool(0.5),
-        prefilled_groups_enabled: rng.random_bool(0.5),
         per_group_list_enabled: rng.random_bool(0.5),
         colloscope_config: colloscope_config(rng),
         all_groups_config: per_student_groups_config(rng),
-        automatic_groups_config: per_student_groups_config(rng),
-        prefilled_groups_config: per_student_groups_config(rng),
         per_group_list_config: per_group_list_config(rng),
     }
 }

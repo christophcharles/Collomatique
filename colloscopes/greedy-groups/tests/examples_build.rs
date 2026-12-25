@@ -1,6 +1,6 @@
 //! Smoke test: the generation plan must build — and the greedy must run — for
 //! every file under the repo-root `examples/` directory, for the *maximal*
-//! request (rebuild every assigned pair, keep every prefilled list).
+//! request (rebuild every assigned pair, keep every non-empty list).
 //!
 //! `build_generation_plan` panics — or returns `Err` — on internal
 //! inconsistency, so getting through without one is the assertion. The greedy
@@ -16,6 +16,7 @@
 
 use collomatique_greedy_groups::{GenerationRequest, build_generation_plan, greedy_group_lists};
 use collomatique_state_colloscopes::colloscope_params::Parameters;
+use collomatique_state_colloscopes::colloscopes::Colloscope;
 use collomatique_storage::deserialize_data;
 use std::collections::BTreeSet;
 use std::path::PathBuf;
@@ -26,8 +27,8 @@ fn examples_dir() -> PathBuf {
 }
 
 /// The maximal request against a document: rebuild every assigned pair whose
-/// subject has interrogations, keep every prefilled list.
-fn maximal_request(params: &Parameters) -> GenerationRequest {
+/// subject has interrogations, keep every non-empty list.
+fn maximal_request(params: &Parameters, colloscope: &Colloscope) -> GenerationRequest {
     let mut rebuild = BTreeSet::new();
     for (period, subject, _students) in params.assignments.iter() {
         let has_interrogations = params
@@ -42,7 +43,7 @@ fn maximal_request(params: &Parameters) -> GenerationRequest {
         .group_lists
         .group_list_map
         .iter()
-        .filter(|(_, list)| list.is_prefilled())
+        .filter(|(id, _)| colloscope.group_list(*id).is_some_and(|m| !m.is_empty()))
         .map(|(id, _)| id)
         .collect();
 
@@ -81,8 +82,8 @@ fn all_examples_build() {
             deserialize_data(&content).unwrap_or_else(|e| panic!("failed to load {name}: {e}"));
         let params = &inner.params;
 
-        let request = maximal_request(params);
-        let plan = build_generation_plan(params, &request)
+        let request = maximal_request(params, &inner.colloscope);
+        let plan = build_generation_plan(params, &inner.colloscope, &request)
             .unwrap_or_else(|e| panic!("plan build failed for {name}: {e}"));
         // The greedy must produce structurally valid lists on every example.
         let names: Vec<String> = (0..plan.specs.len())
@@ -94,9 +95,9 @@ fn all_examples_build() {
             plan.specs.len(),
             "one list per spec for {name}"
         );
-        for ((list, _covered), (spec, _)) in lists.iter().zip(plan.specs.iter()) {
+        for ((_list, placements, _covered), (spec, _)) in lists.iter().zip(plan.specs.iter()) {
             assert_eq!(
-                list.filling().iter_students().count(),
+                placements.len(),
                 spec.students().len(),
                 "every student placed exactly once in {name}",
             );

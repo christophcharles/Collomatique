@@ -32,21 +32,22 @@ use collomatique_state::{FixOp, Fixable, InMemoryData};
 
 use super::Fix;
 use super::innocent_tests::{
-    automatic_group_list, build_valid_document, make_slot, pairing_rule, plain_student,
-    plain_subject, prefilled_group_list, slot_pairing_rule,
+    build_valid_document, dress_subject_in_pattern, make_slot, pairing_rule, plain_student,
+    plain_subject, slot_pairing_rule,
 };
 use crate::Data;
-use crate::incompats::Incompatibility;
+use crate::incompats::{IncompatLevel, Incompatibility};
 use crate::invariants::{Convergence, FixableInvariant};
 use crate::ops::{
-    AnnotatedAssignmentOp, AnnotatedBalancingOp, AnnotatedColloscopeOp, AnnotatedGroupListOp,
-    AnnotatedIncompatOp, AnnotatedOp, AnnotatedPairingOp, AnnotatedSettingsOp, AnnotatedSlotOp,
-    AnnotatedSlotPairingOp, AnnotatedStudentOp, AnnotatedSubjectOp, AnnotatedTeacherOp,
-    AnnotatedWeekOp, AnnotatedWeekPatternOp, ColloscopeOp, Op,
+    AnnotatedAssignmentOp, AnnotatedBalancingOp, AnnotatedColloscopeOp, AnnotatedDisplayConfigOp,
+    AnnotatedGroupListOp, AnnotatedIncompatOp, AnnotatedOp, AnnotatedPairingOp,
+    AnnotatedSettingsOp, AnnotatedSlotOp, AnnotatedSlotPairingOp, AnnotatedStudentOp,
+    AnnotatedSubjectOp, AnnotatedTeacherOp, AnnotatedWeekOp, AnnotatedWeekPatternOp, ColloscopeOp,
+    Op,
 };
 use crate::refs::{
-    GroupListRefSite, PeriodRefSite, Reference, SlotRefSite, StudentRefSite, SubjectRefSite,
-    TeacherRefSite, WeekPatternRefSite, WeekRefSite,
+    GroupListRefSite, IncompatRefSite, PeriodRefSite, Reference, SlotRefSite, StudentRefSite,
+    SubjectRefSite, TeacherRefSite, WeekPatternRefSite, WeekRefSite,
 };
 use crate::teachers::Teacher;
 use crate::week_patterns::WeekPattern;
@@ -476,47 +477,32 @@ fn a_doomed_balancing_override_answers_clear_subject_balancing() {
 }
 
 #[test]
-fn a_dying_student_in_a_prefilled_list_answers_remove_student_from_group_list_prefill() {
+fn a_doomed_forced_week_color_answers_clear_week_color() {
     let (data, doc) = build_valid_document();
-    // The bystander keeps her seat in the first group; the empty second group
-    // is untouched.
-    let rebuilt = prefilled_group_list(
-        "Prérempli",
-        vec![BTreeSet::from([doc.other_student]), BTreeSet::new()],
-    );
 
     assert_fix(
         &data,
-        dangling(Reference::Student {
-            target: doc.student,
-            site: StudentRefSite::GroupListPrefilledStudent(doc.prefilled_group_list),
+        dangling(Reference::Week {
+            target: doc.week,
+            site: WeekRefSite::DisplayWeekColorKey,
         }),
-        Fix::RemoveStudentFromGroupListPrefill {
-            group_list: doc.prefilled_group_list,
-            student: doc.student,
-            rebuilt: rebuilt.clone(),
-        },
-        AnnotatedGroupListOp::Update(doc.prefilled_group_list, rebuilt).into(),
+        Fix::ClearWeekColor { week: doc.week },
+        AnnotatedDisplayConfigOp::SetWeekColor(doc.week, None).into(),
     );
 }
 
 #[test]
-fn a_dying_student_a_list_excludes_answers_remove_student_group_list_exclusion() {
+fn a_doomed_forced_display_orientation_answers_clear_slot_orientation() {
     let (data, doc) = build_valid_document();
-    let rebuilt = automatic_group_list("Exclusions", 2, BTreeSet::new());
 
     assert_fix(
         &data,
-        dangling(Reference::Student {
-            target: doc.excluded_student,
-            site: StudentRefSite::GroupListExcludedStudent(doc.excluding_group_list),
+        dangling(Reference::Slot {
+            target: doc.slot,
+            site: SlotRefSite::DisplaySlotOrientationKey,
         }),
-        Fix::RemoveStudentGroupListExclusion {
-            group_list: doc.excluding_group_list,
-            student: doc.excluded_student,
-            rebuilt: rebuilt.clone(),
-        },
-        AnnotatedGroupListOp::Update(doc.excluding_group_list, rebuilt).into(),
+        Fix::ClearSlotOrientation { slot: doc.slot },
+        AnnotatedDisplayConfigOp::SetSlotOrientation(doc.slot, None).into(),
     );
 }
 
@@ -582,10 +568,6 @@ fn a_student_who_must_leave_a_colloscope_row_answers_remove_student_colloscope_p
                 target: doc.student,
                 site: StudentRefSite::ColloscopeGroupListStudent(doc.group_list),
             }),
-            convergence(Convergence::ColloscopeStudentExcluded(
-                doc.group_list,
-                doc.student,
-            )),
             // The group number is the one the student actually holds — the arm
             // compares it before removing the placement.
             convergence(Convergence::ColloscopeStudentGroupOutOfBounds(
@@ -633,6 +615,7 @@ fn an_incompatibility_wearing_a_dying_pattern_answers_clear_incompat_week_patter
         slots: vec![],
         minimum_free_slots: std::num::NonZeroU32::new(2).unwrap(),
         week_pattern_id: None,
+        level: IncompatLevel::Hard,
     };
 
     assert_fix(
@@ -646,6 +629,29 @@ fn an_incompatibility_wearing_a_dying_pattern_answers_clear_incompat_week_patter
             rebuilt: rebuilt.clone(),
         },
         AnnotatedIncompatOp::Update(doc.incompat, rebuilt).into(),
+    );
+}
+
+#[test]
+fn a_subject_wearing_a_dying_pattern_answers_clear_subject_week_pattern() {
+    let (mut data, doc) = build_valid_document();
+    // No fixture subject wears a pattern, so `Sport` is dressed in the live one
+    // first; the repair is exactly that field going back to `None`, its excluded
+    // period untouched.
+    dress_subject_in_pattern(&mut data, doc.excluded_subject, doc.week_pattern);
+    let rebuilt = plain_subject("Sport", BTreeSet::from([doc.other_period]));
+
+    assert_fix(
+        &data,
+        dangling(Reference::WeekPattern {
+            target: doc.week_pattern,
+            site: WeekPatternRefSite::SubjectWeekPattern(doc.excluded_subject),
+        }),
+        Fix::ClearSubjectWeekPattern {
+            subject: doc.excluded_subject,
+            rebuilt: rebuilt.clone(),
+        },
+        AnnotatedSubjectOp::Update(doc.excluded_subject, rebuilt).into(),
     );
 }
 
@@ -681,15 +687,12 @@ fn every_broken_slot_pairing_rule_answers_delete_slot_pairing_rule() {
 fn a_doomed_colloscope_group_list_row_answers_clear_colloscope_group_list_row() {
     let (data, doc) = build_valid_document();
 
-    assert_shared_fix(
+    assert_fix(
         &data,
-        [
-            dangling(Reference::GroupList {
-                target: doc.group_list,
-                site: GroupListRefSite::ColloscopeGroupListKey,
-            }),
-            convergence(Convergence::ColloscopeGroupListPrefilled(doc.group_list)),
-        ],
+        dangling(Reference::GroupList {
+            target: doc.group_list,
+            site: GroupListRefSite::ColloscopeGroupListKey,
+        }),
         Fix::ClearColloscopeGroupListRow {
             group_list: doc.group_list,
         },
@@ -728,5 +731,48 @@ fn out_of_bounds_groups_answer_remove_groups_from_interrogation_cell() {
             rebuilt: rebuilt.clone(),
         },
         AnnotatedColloscopeOp::SetInterrogation(doc.slot, doc.week, rebuilt).into(),
+    );
+}
+
+#[test]
+fn every_doomed_incompat_override_answers_clear_incompat_override() {
+    let (data, doc) = build_valid_document();
+
+    assert_shared_fix(
+        &data,
+        [
+            dangling(Reference::Period {
+                target: doc.period,
+                site: PeriodRefSite::IncompatOverride {
+                    student: doc.student,
+                    incompat: doc.incompat,
+                },
+            }),
+            dangling(Reference::Student {
+                target: doc.student,
+                site: StudentRefSite::IncompatOverride {
+                    period: doc.period,
+                    incompat: doc.incompat,
+                },
+            }),
+            dangling(Reference::Incompat {
+                target: doc.incompat,
+                site: IncompatRefSite::OverrideEntry {
+                    period: doc.period,
+                    student: doc.student,
+                },
+            }),
+            convergence(Convergence::IncompatOverrideStudentNotAssigned {
+                period: doc.period,
+                student: doc.student,
+                incompat: doc.incompat,
+            }),
+        ],
+        Fix::ClearIncompatOverride {
+            period: doc.period,
+            student: doc.student,
+            incompat: doc.incompat,
+        },
+        AnnotatedIncompatOp::SetOverride(doc.period, doc.student, doc.incompat, None).into(),
     );
 }

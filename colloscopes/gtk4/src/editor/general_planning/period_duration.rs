@@ -1,6 +1,8 @@
-use adw::prelude::PreferencesRowExt;
-use gtk::prelude::{AdjustmentExt, ButtonExt, GtkWindowExt, WidgetExt};
-use relm4::{ComponentParts, ComponentSender, RelmWidgetExt, SimpleComponent};
+use adw::prelude::{ActionRowExt, PreferencesRowExt};
+use gtk::prelude::{
+    AdjustmentExt, ButtonExt, Cast, EventControllerExt, GtkWindowExt, OrientableExt, WidgetExt,
+};
+use relm4::{ComponentParts, ComponentSender, SimpleComponent};
 use relm4::{adw, gtk};
 
 pub struct Dialog {
@@ -41,12 +43,32 @@ impl SimpleComponent for Dialog {
             #[watch]
             set_visible: !model.hidden,
             set_title: Some("Configuration de la période"),
+            // Reset AdwWindow's built-in 360x200 minimum size so this compact
+            // dialog hugs its single row vertically.
             set_size_request: (-1, -1),
+            connect_close_request[sender] => move |_| {
+                sender.input(DialogInput::Cancel);
+                gtk::glib::Propagation::Stop
+            },
+            add_controller = gtk::EventControllerKey {
+                connect_key_pressed[sender] => move |_, key, _, _| {
+                    if key == gtk::gdk::Key::Escape {
+                        sender.input(DialogInput::Cancel);
+                        gtk::glib::Propagation::Stop
+                    } else {
+                        gtk::glib::Propagation::Proceed
+                    }
+                }
+            },
 
             adw::ToolbarView {
                 add_top_bar = &adw::HeaderBar {
                     set_show_start_title_buttons: false,
                     set_show_end_title_buttons: false,
+                    #[wrap(Some)]
+                    set_title_widget = &adw::WindowTitle {
+                        set_title: "Configuration de la période",
+                    },
                     pack_start = &gtk::Button {
                         set_label: "Annuler",
                         connect_clicked => DialogInput::Cancel,
@@ -59,15 +81,21 @@ impl SimpleComponent for Dialog {
                 },
                 #[wrap(Some)]
                 set_content = &gtk::Box {
+                    set_orientation: gtk::Orientation::Vertical,
                     set_hexpand: true,
-                    set_margin_all: 5,
-                    gtk::ListBox {
+                    set_valign: gtk::Align::Start,
+                    set_width_request: 400,
+                    set_margin_top: 16,
+                    set_margin_bottom: 20,
+                    set_margin_start: 16,
+                    set_margin_end: 16,
+                    adw::PreferencesGroup {
                         set_hexpand: true,
-                        add_css_class: "boxed-list",
-                        set_selection_mode: gtk::SelectionMode::None,
+                        #[name(spin_row)]
                         adw::SpinRow {
                             set_hexpand: true,
                             set_title: "Nombre de semaines",
+                            set_title_lines: 1,
                             #[wrap(Some)]
                             set_adjustment = &gtk::Adjustment {
                                 set_lower: 0.,
@@ -84,7 +112,24 @@ impl SimpleComponent for Dialog {
                                 let week_count = widget.value() as usize;
                                 sender.input(DialogInput::Select(week_count));
                             },
-                        }
+                            add_controller = gtk::EventControllerKey {
+                                set_propagation_phase: gtk::PropagationPhase::Capture,
+                                connect_key_pressed[sender] => move |controller, key, _, _| {
+                                    if matches!(key, gtk::gdk::Key::Return | gtk::gdk::Key::KP_Enter) {
+                                        if let Some(widget) = controller.widget()
+                                            && let Some(row) = widget.downcast_ref::<adw::SpinRow>()
+                                        {
+                                            row.update();
+                                            sender.input(DialogInput::Select(row.value() as usize));
+                                        }
+                                        sender.input(DialogInput::Accept);
+                                        gtk::glib::Propagation::Stop
+                                    } else {
+                                        gtk::glib::Propagation::Proceed
+                                    }
+                                }
+                            },
+                        },
                     },
                 },
             }
@@ -142,6 +187,9 @@ impl SimpleComponent for Dialog {
     fn post_view(&self, widgets: &mut Self::Widgets, _sender: ComponentSender<Self>) {
         if self.move_front {
             widgets.root_window.present();
+        }
+        if self.should_redraw {
+            widgets.spin_row.grab_focus();
         }
     }
 }

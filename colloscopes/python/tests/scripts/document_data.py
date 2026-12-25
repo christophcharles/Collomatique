@@ -17,6 +17,8 @@ tree = doc.snapshot()
 # in every section.
 assert isinstance(tree, collomatique.DocumentData)
 assert isinstance(tree.colloscope, collomatique.ColloscopeData)
+assert isinstance(tree.display_config, collomatique.DisplayConfigData)
+assert isinstance(tree.display_config.palette, collomatique.DisplayPaletteData)
 assert isinstance(tree.export_config, collomatique.ExportConfigData)
 assert isinstance(tree.global_limits, collomatique.LimitsData)
 assert isinstance(tree.global_balancing, collomatique.BalancingData)
@@ -64,6 +66,13 @@ assert all(
     and isinstance(subject, collomatique.SubjectId)
     for period, subject in tree.group_list_associations
 )
+assert all(
+    isinstance(period, collomatique.PeriodId)
+    and isinstance(student, collomatique.StudentId)
+    and isinstance(incompat, collomatique.IncompatId)
+    and isinstance(level, collomatique.IncompatLevel)
+    for (period, student, incompat), level in tree.incompat_overrides.items()
+)
 
 # The order lives in the containers: each ordered section's dict order is the
 # document's own walk order, the one a script reads through the handles. A
@@ -83,6 +92,10 @@ assert tree.group_list_associations == {
     (period.id, subject.id): group_list.id
     for period, subject, group_list in doc.group_lists.associations()
 }
+assert tree.incompat_overrides == {
+    (period.id, student.id, incompat.id): level
+    for period, student, incompat, level in doc.incompats.overrides()
+}
 
 # The first week comes out as the date the periods view shows.
 assert tree.first_week == doc.periods.first_week
@@ -97,6 +110,8 @@ assert len(tree.students) >= 4
 assert len(tree.week_patterns) >= 1
 assert len(tree.slots) >= 3
 assert len(tree.incompats) >= 1
+assert any(d.level != collomatique.IncompatLevel.HARD for d in tree.incompats.values())
+assert len(tree.incompat_overrides) >= 1
 assert len(tree.group_lists) >= 2
 assert len(tree.pairings) >= 1
 assert len(tree.slot_pairings) >= 1
@@ -106,6 +121,25 @@ assert len(tree.student_limits) >= 1
 assert len(tree.subject_balancing) >= 1
 assert len(tree.colloscope.interrogations) >= 3
 assert len(tree.colloscope.group_lists) >= 1
+assert len(tree.display_config.week_colors) >= 1
+assert all(
+    isinstance(key, collomatique.WeekId) and isinstance(value, collomatique.Color)
+    for key, value in tree.display_config.week_colors.items()
+)
+assert len(tree.display_config.slot_orientations) >= 1
+assert all(
+    isinstance(key, collomatique.SlotId)
+    and isinstance(value, collomatique.TextOrientation)
+    for key, value in tree.display_config.slot_orientations.items()
+)
+
+# And both shapes of the optional fields that name another entity: a subject
+# following a week pattern and one following none, the same check the slots
+# already get through their own value.
+assert any(d.week_pattern is not None for d in tree.subjects.values())
+assert any(d.week_pattern is None for d in tree.subjects.values())
+assert any(d.week_pattern is not None for d in tree.slots.values())
+assert any(d.week_pattern is None for d in tree.slots.values())
 
 # A fresh tree every call. Two of them are equal and share nothing, and
 # editing one is invisible to the document.
@@ -146,6 +180,7 @@ assert [f.name for f in dataclasses.fields(collomatique.DocumentData)] == [
     "week_patterns",
     "slots",
     "incompats",
+    "incompat_overrides",
     "group_lists",
     "group_list_associations",
     "pairings",
@@ -155,6 +190,7 @@ assert [f.name for f in dataclasses.fields(collomatique.DocumentData)] == [
     "global_balancing",
     "subject_balancing",
     "colloscope",
+    "display_config",
     "export_config",
 ]
 
@@ -172,6 +208,7 @@ teacher = list(doc.teachers)[0]
 student = list(doc.students)[0]
 week = list(doc.weeks)[0]
 first_period = list(doc.periods)[0]
+incompat = list(doc.incompats)[0]
 
 by_handles = collomatique.DocumentData(
     periods=[first_period],
@@ -179,6 +216,14 @@ by_handles = collomatique.DocumentData(
     subjects={subject: collomatique.SubjectData("Spé maths")},
     teachers={teacher: collomatique.TeacherData("Emmy", "Noether")},
     students={student: collomatique.StudentData("Harry", "Potter")},
+    incompats={
+        incompat: collomatique.IncompatData(
+            "Cours", subject, level=collomatique.IncompatLevel.SOFT
+        )
+    },
+    incompat_overrides={
+        (first_period, student, incompat): collomatique.IncompatLevel.NOT_ENFORCED
+    },
 )
 by_ids = collomatique.DocumentData(
     periods=[first_period.id],
@@ -186,6 +231,14 @@ by_ids = collomatique.DocumentData(
     subjects={subject.id: collomatique.SubjectData("Spé maths")},
     teachers={teacher.id: collomatique.TeacherData("Emmy", "Noether")},
     students={student.id: collomatique.StudentData("Harry", "Potter")},
+    incompats={
+        incompat.id: collomatique.IncompatData(
+            "Cours", subject.id, level=collomatique.IncompatLevel.SOFT
+        )
+    },
+    incompat_overrides={
+        (first_period.id, student.id, incompat.id): collomatique.IncompatLevel.NOT_ENFORCED
+    },
 )
 assert by_handles != by_ids
 
@@ -198,11 +251,18 @@ foreign_week = list(other.weeks)[0]
 with_a_foreign_week = collomatique.DocumentData(
     weeks={foreign_week: collomatique.WeekData(first_period)}
 )
+with_a_bad_overrides_mapping = collomatique.DocumentData(incompat_overrides=3)
+with_a_bad_override_key = collomatique.DocumentData(
+    incompat_overrides={(first_period, student): collomatique.IncompatLevel.SOFT}
+)
+with_a_bad_override_value = collomatique.DocumentData(
+    incompat_overrides={(first_period, student, incompat): "SOFT"}
+)
 
 # The two spellings of one entity are different dict keys, so a section can
 # name the same entity twice. Silence would keep only one entry, so the
-# extraction refuses instead — for an entity section, and for the two
-# junction tables.
+# extraction refuses instead — for an entity section, and for the sparse
+# tables.
 group_list = list(doc.group_lists)[0]
 with_a_doubled_teacher = collomatique.DocumentData(
     teachers={
@@ -220,5 +280,11 @@ with_a_doubled_association = collomatique.DocumentData(
     group_list_associations={
         (first_period, subject): group_list,
         (first_period.id, subject.id): group_list.id,
+    }
+)
+with_a_doubled_override = collomatique.DocumentData(
+    incompat_overrides={
+        (first_period, student, incompat): collomatique.IncompatLevel.SOFT,
+        (first_period.id, student.id, incompat.id): collomatique.IncompatLevel.HARD,
     }
 )

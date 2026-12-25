@@ -21,6 +21,7 @@ pub mod model;
 mod payload;
 pub mod refs;
 pub mod results;
+pub mod sheets;
 pub mod solve;
 pub mod transaction;
 pub mod values;
@@ -30,6 +31,7 @@ pub use document::Document;
 pub use engine::{EngineExe, set_engine};
 pub use host::{Host, SendError, TakenDocument, set_host};
 pub use model::ColloscopeModel;
+pub use sheets::{Sheet, SheetCell, SheetRow};
 pub use transaction::Transaction;
 
 /// The `collomatique` python module, for registration in an interpreter's inittab.
@@ -52,6 +54,7 @@ pub fn collomatique(m: &Bound<'_, PyModule>) -> PyResult<()> {
     model::register(m)?;
     refs::register(m)?;
     results::register(m)?;
+    sheets::register(m)?;
     solve::register(m)?;
     values::register(m)?;
 

@@ -93,26 +93,17 @@ if [ "$python_version" != "$expected_python_version" ]; then
     exit 1
 fi
 
-# The cargoHash in pkgs/nix/collomatique.nix covers the whole lock file,
-# dependency edges included, so any change to Cargo.lock changes it. Demanding
-# the two be staged together is therefore exact. There is one hash in the tree
-# and no second one to check: pkgs/nix/collomatique-python.nix builds the same
-# workspace and takes both the vendor derivation and the version from this
-# file rather than repeating them.
-if staged Cargo.lock && ! staged pkgs/nix/collomatique.nix; then
-    echo "pre-commit: Cargo.lock is staged but pkgs/nix/collomatique.nix is not." >&2
-    echo "  Regenerate the cargoHash in pkgs/nix/collomatique.nix and stage it." >&2
-    exit 1
-fi
+# pkgs/nix/collomatique.nix uses cargoLock.lockFile = ../../Cargo.lock directly,
+# so there is no separate cargoHash to regenerate. Every crates.io entry carries
+# its checksum in Cargo.lock (enforced by the foreign-source check below).
 
-# pkgs/flatpak/cargo-sources.json is different: it is derived from the crates.io
-# packages of Cargo.lock and from nothing else, so a lock change that only moves
-# dependency edges around leaves it byte-identical and there is nothing to
-# stage. Check what actually matters instead — that the two agree. Each archive
-# entry of the json carries its crate's checksum, so the two sets of checksums
-# must match exactly. Checked on every commit, not only when one of them is
-# staged: a stale json that slipped through an earlier commit is worth catching
-# too.
+# pkgs/flatpak/cargo-sources.json is derived from the crates.io packages of
+# Cargo.lock and from nothing else, so a lock change that only moves dependency
+# edges around leaves it byte-identical and there is nothing to stage. Check
+# what actually matters instead — that the two agree. Each archive entry of the
+# json carries its crate's checksum, so the two sets of checksums must match
+# exactly. Checked on every commit, not only when one of them is staged: a stale
+# json that slipped through an earlier commit is worth catching too.
 lock_sums=$(staged_content Cargo.lock | sed -n 's/^checksum = "\(.*\)"$/\1/p' | sort)
 json_sums=$(staged_content pkgs/flatpak/cargo-sources.json |
             sed -n 's/.*"sha256": "\(.*\)".*/\1/p' | sort)

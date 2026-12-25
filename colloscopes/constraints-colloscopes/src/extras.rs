@@ -4,11 +4,11 @@ use crate::vars::{Var, VarEnv};
 use collomatique_ilp::int_linexpr::{IntConstraint, IntLinExpr};
 use collomatique_ilp_modeler::bundle::ReifyError;
 use collomatique_ilp_modeler::{IntConstraintBundle, Var as ModelerVar};
-use collomatique_state_colloscopes::group_lists::GroupList;
-use collomatique_state_colloscopes::ids::WeekPatternId;
-use collomatique_state_colloscopes::ids::{GroupListId, PeriodId, StudentId, SubjectId};
+use collomatique_state_colloscopes::ids::{
+    GroupListId, PeriodId, StudentId, SubjectId, WeekId, WeekPatternId,
+};
 use collomatique_state_colloscopes::slots::Slot;
-use collomatique_time::SlotWithDuration;
+use collomatique_state_colloscopes::subjects::Subject;
 use std::collections::BTreeSet;
 
 pub(crate) type V = ModelerVar<Var, ExtraVarName>;
@@ -76,49 +76,31 @@ pub(crate) fn is_student_enrolled(
         .is_some_and(|students| students.contains(&student))
 }
 
-pub(crate) fn weeks_for_slot(
-    env: &VarEnv,
-    slot: &Slot,
-    excluded_periods: &BTreeSet<PeriodId>,
-) -> Vec<GlobalWeek> {
-    crate::tools::enumerate_weeks_for_slot(env, slot, excluded_periods)
+pub(crate) fn weeks_for_slot(env: &VarEnv, slot: &Slot, subject: &Subject) -> Vec<GlobalWeek> {
+    crate::tools::enumerate_weeks_for_slot(env, slot, subject)
         .into_iter()
         .map(GlobalWeek)
         .collect()
 }
 
-pub(crate) fn students_for_group_list(env: &VarEnv, gl: &GroupList) -> Vec<StudentId> {
-    match gl.filling() {
-        collomatique_state_colloscopes::group_lists::GroupListFilling::Automatic {
-            excluded_students,
-        } => env
-            .students
-            .student_map
-            .keys()
-            .filter(|s| !excluded_students.contains(s))
-            .collect(),
-        collomatique_state_colloscopes::group_lists::GroupListFilling::Prefilled { groups } => {
-            groups
-                .iter()
-                .flat_map(|g| g.students.iter().copied())
-                .collect()
-        }
-    }
+pub(crate) fn students_for_group_list(env: &VarEnv, group_list: GroupListId) -> Vec<StudentId> {
+    env.concerned_students(group_list).iter().copied().collect()
 }
 
 pub(crate) fn students_for_subject_period_group_list(
     env: &VarEnv,
-    gl: &GroupList,
+    group_list: GroupListId,
     subject: SubjectId,
     period: PeriodId,
 ) -> Vec<StudentId> {
-    let enrolled = env.assignments.students(period, subject);
-    let Some(enrolled) = enrolled else {
+    let Some(enrolled) = env.assignments.students(period, subject) else {
         return vec![];
     };
-    students_for_group_list(env, gl)
-        .into_iter()
-        .filter(|s| enrolled.contains(s))
+    let concerned = env.concerned_students(group_list);
+    enrolled
+        .iter()
+        .copied()
+        .filter(|s| concerned.contains(s))
         .collect()
 }
 
@@ -144,6 +126,10 @@ pub(crate) fn active_slots_for_subject_week(
     let Some(subj) = env.subjects.find_subject(subject) else {
         return vec![];
     };
+    let subject_pattern = crate::tools::extract_week_pattern(env, subj.week_pattern);
+    if !subject_pattern.get(week.0).copied().unwrap_or(false) {
+        return vec![];
+    }
     subject_slots
         .filter(|(_, slot_data)| {
             if subj
@@ -202,18 +188,15 @@ pub(crate) fn weeks_for_week_pattern(
     env: &VarEnv,
     week_pattern_id: Option<WeekPatternId>,
     excluded_periods: &BTreeSet<PeriodId>,
-) -> Vec<GlobalWeek> {
-    let week_pattern = crate::tools::extract_week_pattern(env, week_pattern_id);
-    let mut output = Vec::new();
-    for (global_week, (period_id, _week_id, week_desc)) in env.walk_weeks().enumerate() {
-        if week_desc.interrogations
-            && *week_pattern.get(global_week).unwrap_or(&true)
-            && !excluded_periods.contains(&period_id)
-        {
-            output.push(GlobalWeek(global_week));
-        }
-    }
-    output
+) -> Vec<(GlobalWeek, PeriodId, WeekId)> {
+    env.weeks_for_week_pattern(week_pattern_id, excluded_periods)
+        .into_iter()
+        .filter_map(|week_id| {
+            let period_id = env.weeks.find_week(week_id)?.period_id;
+            let global_week = GlobalWeek(env.weeks.global_week_position(&env.periods, week_id)?);
+            Some((global_week, period_id, week_id))
+        })
+        .collect()
 }
 
 // ---- Reified variable builders (lazy registration) ----
@@ -231,7 +214,7 @@ fn build_interrogation_has_groups(env: &VarEnv) -> MyBundle {
             .flatten()
         {
             let slot = *slot_id;
-            for week in weeks_for_slot(env, slot_data, &subject.excluded_periods) {
+            for week in weeks_for_slot(env, slot_data, subject) {
                 let groups = groups_for_interrogation(env, subject_id, week);
                 if groups.is_empty() {
                     continue;
@@ -259,52 +242,40 @@ fn build_interrogation_has_groups(env: &VarEnv) -> MyBundle {
 }
 
 fn build_group_has_students(env: &VarEnv) -> MyBundle {
-    use collomatique_state_colloscopes::group_lists::GroupListFilling;
-
     let mut bundle = MyBundle::new();
-    for (group_list, gl) in env.group_lists.group_list_map.iter() {
+    for group_list in env.group_lists.group_list_map.keys() {
         for group in GroupNum::enumerate(env, group_list) {
             let var = ExtraVarName::GroupHasStudents { group_list, group };
-            match gl.filling() {
-                GroupListFilling::Prefilled { groups } => {
-                    let has_students = groups
-                        .get(group.index())
-                        .is_some_and(|g| !g.students.is_empty());
-                    if has_students {
-                        bundle = bundle
-                            .and_reified(var, move || {
-                                vec![IntLinExpr::constant(0).leq(&IntLinExpr::constant(0))]
-                            })
-                            .expect("no duplicate extras");
-                    } else {
-                        bundle = bundle
-                            .and_reified(var, move || vec![IntConstraint::infeasible()])
-                            .expect("no duplicate extras");
-                    }
-                }
-                GroupListFilling::Automatic { excluded_students } => {
-                    let students: Vec<StudentId> = env
-                        .students
-                        .student_map
-                        .keys()
-                        .filter(|s| !excluded_students.contains(s))
-                        .collect();
+            if env.is_group_list_fixed(group_list) {
+                let has_students = env.fixed_group_has_students(group_list, group.index());
+                if has_students {
                     bundle = bundle
                         .and_reified(var, move || {
-                            let sum: IntLinExpr<V> = students
-                                .iter()
-                                .map(|&student| {
-                                    IntLinExpr::var(base_var(Var::StudentInGroup {
-                                        student,
-                                        group_list,
-                                        group,
-                                    }))
-                                })
-                                .sum();
-                            vec![sum.geq(&IntLinExpr::constant(1))]
+                            vec![IntLinExpr::constant(0).leq(&IntLinExpr::constant(0))]
                         })
                         .expect("no duplicate extras");
+                } else {
+                    bundle = bundle
+                        .and_reified(var, move || vec![IntConstraint::infeasible()])
+                        .expect("no duplicate extras");
                 }
+            } else {
+                let students = students_for_group_list(env, group_list);
+                bundle = bundle
+                    .and_reified(var, move || {
+                        let sum: IntLinExpr<V> = students
+                            .iter()
+                            .map(|&student| {
+                                IntLinExpr::var(base_var(Var::StudentInGroup {
+                                    student,
+                                    group_list,
+                                    group,
+                                }))
+                            })
+                            .sum();
+                        vec![sum.geq(&IntLinExpr::constant(1))]
+                    })
+                    .expect("no duplicate extras");
             }
         }
     }
@@ -324,14 +295,16 @@ fn build_student_at_interrogation_in_group(env: &VarEnv) -> MyBundle {
             .flatten()
         {
             let slot = *slot_id;
-            for week in weeks_for_slot(env, slot_data, &subject.excluded_periods) {
+            for week in weeks_for_slot(env, slot_data, subject) {
                 let Some(group_list) = group_list_for_interrogation(env, subject_id, week) else {
                     continue;
                 };
-                let Some(gl) = env.group_lists.group_list_map.get(&group_list) else {
+                if !env.group_lists.group_list_map.contains(&group_list)
+                    || env.is_group_list_fixed(group_list)
+                {
                     continue;
-                };
-                let students = students_for_group_list(env, gl);
+                }
+                let students = students_for_group_list(env, group_list);
                 for &student in &students {
                     for group in GroupNum::enumerate(env, group_list) {
                         let var = ExtraVarName::StudentAtInterrogationInGroup {
@@ -367,8 +340,6 @@ fn build_student_at_interrogation_in_group(env: &VarEnv) -> MyBundle {
 }
 
 fn build_student_at_interrogation(env: &VarEnv) -> MyBundle {
-    use collomatique_state_colloscopes::group_lists::GroupListFilling;
-
     let mut bundle = MyBundle::new();
     for subject_id in env.slots.subjects_with_slots() {
         let Some(subject) = env.subjects.find_subject(subject_id) else {
@@ -381,7 +352,7 @@ fn build_student_at_interrogation(env: &VarEnv) -> MyBundle {
             .flatten()
         {
             let slot = *slot_id;
-            for week in weeks_for_slot(env, slot_data, &subject.excluded_periods) {
+            for week in weeks_for_slot(env, slot_data, subject) {
                 for student in env.students.student_map.keys() {
                     let var = ExtraVarName::StudentAtInterrogation {
                         student,
@@ -404,20 +375,18 @@ fn build_student_at_interrogation(env: &VarEnv) -> MyBundle {
                         continue;
                     };
 
-                    let Some(gl) = env.group_lists.group_list_map.get(&group_list) else {
+                    if !env.group_lists.group_list_map.contains(&group_list) {
                         continue;
-                    };
+                    }
 
-                    match gl.filling() {
-                        GroupListFilling::Prefilled { groups } => {
-                            let group = groups.iter().enumerate().find_map(|(i, g)| {
-                                g.students.contains(&student).then(|| {
-                                    GroupNum::new(env, group_list, i).expect("valid group index")
-                                })
-                            });
-                            match group {
-                                Some(group) => {
-                                    bundle = bundle
+                    if env.is_group_list_fixed(group_list) {
+                        let group = env
+                            .fixed_student_group(group_list, student)
+                            .and_then(|i| GroupNum::new(env, group_list, i));
+                        match group {
+                            Some(group) => {
+                                bundle =
+                                    bundle
                                         .and_reified(var, move || {
                                             let expr = IntLinExpr::var(base_var(
                                                 Var::GroupInInterrogation { slot, week, group },
@@ -425,48 +394,34 @@ fn build_student_at_interrogation(env: &VarEnv) -> MyBundle {
                                             vec![expr.geq(&IntLinExpr::constant(1))]
                                         })
                                         .expect("no duplicate extras");
-                                }
-                                None => {
-                                    bundle = bundle
-                                        .and_reified(var, move || vec![IntConstraint::infeasible()])
-                                        .expect("no duplicate extras");
-                                }
                             }
-                        }
-                        GroupListFilling::Automatic { excluded_students } => {
-                            // An excluded student sits in no group of this list
-                            // — `StudentInGroup` is not even declared for them
-                            // (`Var::compute_student_ids`), so this extra gets
-                            // the same treatment as an enrolled student absent
-                            // from a `Prefilled` list, just above.
-                            if excluded_students.contains(&student) {
+                            None => {
                                 bundle = bundle
                                     .and_reified(var, move || vec![IntConstraint::infeasible()])
                                     .expect("no duplicate extras");
-                                continue;
                             }
-                            let groups: Vec<GroupNum> =
-                                GroupNum::enumerate(env, group_list).collect();
-                            bundle = bundle
-                                .and_reified(var, move || {
-                                    let sum: IntLinExpr<V> = groups
-                                        .iter()
-                                        .map(|&group| {
-                                            IntLinExpr::var(extra_var(
-                                                ExtraVarName::StudentAtInterrogationInGroup {
-                                                    student,
-                                                    slot,
-                                                    week,
-                                                    group_list,
-                                                    group,
-                                                },
-                                            ))
-                                        })
-                                        .sum();
-                                    vec![sum.geq(&IntLinExpr::constant(1))]
-                                })
-                                .expect("no duplicate extras");
                         }
+                    } else {
+                        let groups: Vec<GroupNum> = GroupNum::enumerate(env, group_list).collect();
+                        bundle = bundle
+                            .and_reified(var, move || {
+                                let sum: IntLinExpr<V> = groups
+                                    .iter()
+                                    .map(|&group| {
+                                        IntLinExpr::var(extra_var(
+                                            ExtraVarName::StudentAtInterrogationInGroup {
+                                                student,
+                                                slot,
+                                                week,
+                                                group_list,
+                                                group,
+                                            },
+                                        ))
+                                    })
+                                    .sum();
+                                vec![sum.geq(&IntLinExpr::constant(1))]
+                            })
+                            .expect("no duplicate extras");
                     }
                 }
             }
@@ -490,7 +445,7 @@ fn build_student_has_interrogation_in(env: &VarEnv) -> MyBundle {
                 .into_iter()
                 .flatten()
             {
-                for week in weeks_for_slot(env, slot_data, &subject.excluded_periods) {
+                for week in weeks_for_slot(env, slot_data, subject) {
                     if weeks_seen.insert(week) {
                         let slots = active_slots_for_subject_week(env, subject_id, week);
                         if !slots.is_empty() {
@@ -536,37 +491,7 @@ fn build_student_has_interrogation_in(env: &VarEnv) -> MyBundle {
 fn build_student_not_at_incompat_slot(env: &VarEnv) -> MyBundle {
     let mut bundle = MyBundle::new();
 
-    let all_interrog_slots: Vec<_> = {
-        let mut result = Vec::new();
-        for subject_id in env.slots.subjects_with_slots() {
-            let Some(subject) = env.subjects.find_subject(subject_id) else {
-                continue;
-            };
-            let Some(params) = subject.parameters.interrogation_parameters.as_ref() else {
-                continue;
-            };
-            for (slot_id, slot_data) in env
-                .slots
-                .slots_for_subject(subject_id)
-                .into_iter()
-                .flatten()
-            {
-                let Some(swd) =
-                    SlotWithDuration::new(slot_data.start_time.clone(), params.duration)
-                else {
-                    continue;
-                };
-                result.push((
-                    *slot_id,
-                    subject_id,
-                    slot_data,
-                    &subject.excluded_periods,
-                    swd,
-                ));
-            }
-        }
-        result
-    };
+    let all_interrog_slots = env.all_interrog_slots();
 
     for (incompat_id, incompat) in env.incompats.incompat_map.iter() {
         let Some(subject) = env.subjects.find_subject(incompat.subject_id) else {
@@ -577,12 +502,7 @@ fn build_student_not_at_incompat_slot(env: &VarEnv) -> MyBundle {
             weeks_for_week_pattern(env, incompat.week_pattern_id, &subject.excluded_periods);
 
         for (incompat_slot_index, incompat_swd) in incompat.slots.iter().enumerate() {
-            for &week in &incompat_weeks {
-                let (period_id, _) = match week_to_period_id(env, week) {
-                    Some(p) => p,
-                    None => continue,
-                };
-
+            for &(week, period_id, week_id) in &incompat_weeks {
                 let enrolled_in_incompat_subject =
                     env.assignments.students(period_id, incompat.subject_id);
                 let Some(enrolled_students) = enrolled_in_incompat_subject else {
@@ -590,22 +510,12 @@ fn build_student_not_at_incompat_slot(env: &VarEnv) -> MyBundle {
                 };
 
                 for &student in enrolled_students {
-                    let overlapping: Vec<_> = all_interrog_slots
-                        .iter()
-                        .filter(|(_, subj_id, slot_data, excluded, swd)| {
-                            swd.overlaps_with(incompat_swd)
-                                && !excluded.contains(&period_id)
-                                && is_student_enrolled(env, student, *subj_id, week)
-                                && {
-                                    let pattern = crate::tools::extract_week_pattern(
-                                        env,
-                                        slot_data.week_pattern,
-                                    );
-                                    pattern.get(week.0).copied().unwrap_or(false)
-                                }
-                        })
-                        .map(|(slot_id, ..)| *slot_id)
-                        .collect();
+                    let overlapping = env.overlapping_interrog_slots(
+                        &all_interrog_slots,
+                        incompat_swd,
+                        student,
+                        week_id,
+                    );
 
                     let var = ExtraVarName::StudentNotAtIncompatSlot {
                         student,

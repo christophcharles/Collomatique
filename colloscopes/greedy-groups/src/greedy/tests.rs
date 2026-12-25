@@ -2,32 +2,35 @@ use super::state::State;
 use super::*;
 use crate::specs::tests::{plan_with_uses as plan, set, student};
 use collomatique_state_colloscopes::StudentId;
-use collomatique_state_colloscopes::group_lists::GroupListFilling;
+use std::collections::BTreeMap;
 
-fn run(plan: &GenerationPlan) -> Vec<(GroupList, BTreeSet<(PeriodId, SubjectId)>)> {
+type GeneratedEntry = (
+    GroupList,
+    BTreeMap<StudentId, u32>,
+    BTreeSet<(PeriodId, SubjectId)>,
+);
+
+fn run(plan: &GenerationPlan) -> Vec<GeneratedEntry> {
     let names: Vec<String> = (0..plan.specs.len())
         .map(|i| format!("Liste {i}"))
         .collect();
     greedy_group_lists(plan, &names)
 }
 
-/// The prefilled groups of one list, as student sets.
-fn groups_of(list: &GroupList) -> Vec<BTreeSet<StudentId>> {
-    match list.filling() {
-        GroupListFilling::Prefilled { groups } => {
-            groups.iter().map(|group| group.students.clone()).collect()
-        }
-        GroupListFilling::Automatic { .. } => panic!("the greedy only emits prefilled lists"),
+/// The groups of one generated list, as student sets.
+fn groups_of(list: &GroupList, placements: &BTreeMap<StudentId, u32>) -> Vec<BTreeSet<StudentId>> {
+    let mut groups = vec![BTreeSet::new(); list.params().group_names.len()];
+    for (&student_id, &group_num) in placements {
+        groups[group_num as usize].insert(student_id);
     }
+    groups
 }
 
 /// The comparable form of a whole output: `GroupList` also carries names.
-fn memberships(
-    lists: &[(GroupList, BTreeSet<(PeriodId, SubjectId)>)],
-) -> Vec<Vec<BTreeSet<StudentId>>> {
+fn memberships(lists: &[GeneratedEntry]) -> Vec<Vec<BTreeSet<StudentId>>> {
     lists
         .iter()
-        .map(|(list, _covered)| groups_of(list))
+        .map(|(list, placements, _covered)| groups_of(list, placements))
         .collect()
 }
 
@@ -35,9 +38,9 @@ fn memberships(
 /// one list per spec in plan order, the covered pairs carried through, the
 /// minimal group count, every student in exactly one group, sizes descending,
 /// inside the range and balanced within one.
-fn assert_valid(plan: &GenerationPlan, lists: &[(GroupList, BTreeSet<(PeriodId, SubjectId)>)]) {
+fn assert_valid(plan: &GenerationPlan, lists: &[GeneratedEntry]) {
     assert_eq!(lists.len(), plan.specs.len(), "one list per spec");
-    for ((list, covered), (spec, spec_covered)) in lists.iter().zip(plan.specs.iter()) {
+    for ((list, placements, covered), (spec, spec_covered)) in lists.iter().zip(plan.specs.iter()) {
         assert_eq!(
             covered, spec_covered,
             "the covered pairs are carried through"
@@ -45,7 +48,7 @@ fn assert_valid(plan: &GenerationPlan, lists: &[(GroupList, BTreeSet<(PeriodId, 
         assert_eq!(&list.params().students_per_group, spec.students_per_group());
         assert!(list.params().group_names.iter().all(Option::is_none));
 
-        let groups = groups_of(list);
+        let groups = groups_of(list, placements);
         assert_eq!(groups.len(), list.params().group_names.len());
 
         let n = spec.students().len() as u32;
@@ -117,20 +120,17 @@ fn score(plan: &GenerationPlan, config: &[&[&[u64]]]) -> f64 {
 /// The same, for a finished placement read back from the lists that carry it:
 /// the quantity `greedy_group_lists` maximizes, evaluated on lists it did not
 /// necessarily produce.
-fn score_lists(
-    plan: &GenerationPlan,
-    lists: &[(GroupList, BTreeSet<(PeriodId, SubjectId)>)],
-) -> f64 {
+fn score_lists(plan: &GenerationPlan, lists: &[GeneratedEntry]) -> f64 {
     assert_eq!(lists.len(), plan.specs.len(), "one list per spec");
     let mut state = State::new(plan);
-    for (list, ((spec, _covered), (group_list, _covered_again))) in
+    for (list, ((spec, _covered), (_group_list, placements, _covered_again))) in
         plan.specs.iter().zip(lists.iter()).enumerate()
     {
         for &s in spec.students() {
-            let group = group_list
-                .filling()
-                .find_student_group(s)
-                .expect("every student of a spec sits in a group of its list");
+            let group = *placements
+                .get(&s)
+                .expect("every student of a spec sits in a group of its list")
+                as usize;
             state.place(s, list, group);
         }
     }
@@ -402,4 +402,19 @@ fn size_one_corner() {
     let repeat = score(&plan, &[pair_first, pair_again]);
     let alone = score(&plan, &[pair_first, sits_alone]);
     assert!(repeat > alone, "{repeat} must beat {alone}");
+}
+
+#[test]
+fn kept_list_with_empty_group_singleton_and_unregistered_student() {
+    // Kept list has an empty group, a pair steering 1 with 3, a group pairing
+    // student 2 with student 99 (absent from all specs), and a singleton group
+    // holding student 4. The greedy must handle all of these cleanly without
+    // placing student 99, while still steering 1 with 3.
+    let plan = plan(
+        &[(&[1, 2, 3, 4], (2, 2), 1)],
+        &[(&[&[], &[1, 3], &[2, 99], &[4]], 3)],
+    );
+    let lists = run(&plan);
+    assert_valid(&plan, &lists);
+    assert_eq!(memberships(&lists)[0], vec![set(&[1, 3]), set(&[2, 4])]);
 }

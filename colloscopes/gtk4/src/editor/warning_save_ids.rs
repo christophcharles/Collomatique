@@ -62,8 +62,8 @@ impl SimpleComponent for Dialog {
                 set_size_request: (550, -1),
 
                 gtk::Label {
-                    set_label: "<big><b>Enregistrement impossible</b></big>",
-                    set_use_markup: true,
+                    add_css_class: "title-2",
+                    set_label: "Enregistrement impossible",
                     set_halign: gtk::Align::Center,
                 },
 
@@ -85,6 +85,7 @@ impl SimpleComponent for Dialog {
                     set_spacing: 10,
                     set_halign: gtk::Align::Center,
 
+                    #[name(cancel_button)]
                     gtk::Button {
                         set_size_request: (200, 40),
                         set_label: "Annuler",
@@ -96,7 +97,7 @@ impl SimpleComponent for Dialog {
                     gtk::Button {
                         set_size_request: (200, 40),
                         set_label: "Compacter et enregistrer",
-                        add_css_class: "warning",
+                        add_css_class: "destructive-action",
                         connect_clicked[sender] => move |_| {
                             sender.input(DialogInput::Compact);
                         },
@@ -148,6 +149,7 @@ impl SimpleComponent for Dialog {
     fn post_view(&self, widgets: &mut Self::Widgets, _sender: ComponentSender<Self>) {
         if self.move_front {
             widgets.dialog.present();
+            widgets.cancel_button.grab_focus();
         }
     }
 }

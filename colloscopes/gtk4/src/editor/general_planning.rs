@@ -1,17 +1,16 @@
-use gtk::prelude::{BoxExt, ButtonExt, OrientableExt, WidgetExt};
+use adw::prelude::{ActionRowExt, PreferencesRowExt};
+use gtk::prelude::{BoxExt, ButtonExt, ListBoxRowExt, OrientableExt, WidgetExt};
 use relm4::factory::FactoryVecDeque;
-use relm4::{
-    Component, ComponentController, ComponentParts, ComponentSender, Controller, RelmWidgetExt,
-};
+use relm4::{Component, ComponentController, ComponentParts, ComponentSender, Controller};
 use relm4::{adw, gtk};
 
 use collomatique_ops::GeneralPlanningUpdateOp;
 
 mod annotation_dialog;
-mod period_cut;
-mod period_duration;
+pub(crate) mod period_cut;
+pub(crate) mod period_duration;
 mod periods_display;
-mod select_start_date;
+pub(crate) mod select_start_date;
 
 #[derive(Debug)]
 pub enum GeneralPlanningInput {
@@ -20,9 +19,8 @@ pub enum GeneralPlanningInput {
         collomatique_state_colloscopes::weeks::Weeks,
     ),
 
-    DeleteFirstWeekClicked,
     EditFirstWeekClicked,
-    FirstWeekChanged(collomatique_time::WeekStart),
+    FirstWeekChanged(Option<collomatique_time::WeekStart>),
 
     AddPeriodClicked,
     WeekCountSelected(usize),
@@ -69,16 +67,23 @@ pub struct GeneralPlanning {
 }
 
 impl GeneralPlanning {
-    fn generate_first_week_text(&self) -> String {
-        format!(
-            "<b><big>Début de la première semaine de colles :</big></b> {}",
-            match &self.periods.first_week {
-                Some(date) => {
-                    date.monday().format("%d/%m/%Y").to_string()
-                }
-                None => "non sélectionné".to_string(),
-            }
-        )
+    fn first_week_value_text(&self) -> String {
+        match &self.periods.first_week {
+            Some(date) => format!("Lundi {}", date.monday().format("%d/%m/%Y")),
+            None => "Non définie".to_string(),
+        }
+    }
+
+    fn first_week_css_classes(&self) -> &'static [&'static str] {
+        if self.periods.first_week.is_some() {
+            &["heading", "numeric"]
+        } else {
+            &["dimmed"]
+        }
+    }
+
+    fn count_total_weeks(&self) -> usize {
+        self.weeks.walk(&self.periods).count()
     }
 
     fn count_interrogation_weeks(&self) -> usize {
@@ -91,11 +96,32 @@ impl GeneralPlanning {
         count
     }
 
-    fn generate_interrogation_week_count_text(&self) -> String {
-        format!(
-            "<b>Nombre total de semaines de colles :</b> {}",
-            self.count_interrogation_weeks()
-        )
+    fn periods_section_subtitle(&self) -> String {
+        let period_count = self.periods.ordered_period_list.len();
+        if period_count == 0 {
+            return String::from(
+                "Découpez l'année en périodes et activez ou annotez chaque semaine.",
+            );
+        }
+        let active_weeks = self.count_interrogation_weeks();
+        let total_weeks = self.count_total_weeks();
+        let active_word = if active_weeks <= 1 {
+            "semaine de colles"
+        } else {
+            "semaines de colles"
+        };
+        let period_word = if period_count <= 1 {
+            "période"
+        } else {
+            "périodes"
+        };
+        if active_weeks == total_weeks {
+            format!("{active_weeks} {active_word} au total ({period_count} {period_word}).")
+        } else {
+            format!(
+                "{active_weeks} {active_word} sur {total_weeks} au total ({period_count} {period_word})."
+            )
+        }
     }
 
     /// The period as the shared vocabulary names it, noun-less — the row
@@ -138,63 +164,147 @@ impl Component for GeneralPlanning {
         #[root]
         gtk::ScrolledWindow {
             set_hexpand: true,
-            set_margin_all: 5,
+            set_vexpand: true,
             set_policy: (gtk::PolicyType::Automatic, gtk::PolicyType::Automatic),
-            gtk::Box {
-                set_hexpand: true,
-                set_orientation: gtk::Orientation::Vertical,
-                set_margin_all: 5,
-                set_spacing: 5,
-                gtk::Box {
-                    set_orientation: gtk::Orientation::Vertical,
-                    gtk::Box {
-                        set_orientation: gtk::Orientation::Horizontal,
-                        gtk::Label {
-                            set_halign: gtk::Align::Start,
-                            #[watch]
-                            set_label: &model.generate_first_week_text(),
-                            set_use_markup: true,
-                        },
-                        gtk::Button {
-                            set_icon_name: "document-edit-symbolic",
-                            add_css_class: "flat",
-                            connect_clicked => GeneralPlanningInput::EditFirstWeekClicked,
-                            set_tooltip_text: Some("Modifier"),
-                        },
-                        gtk::Button {
-                            #[watch]
-                            set_sensitive: model.periods.first_week.is_some(),
-                            set_icon_name: "edit-delete-symbolic",
-                            add_css_class: "flat",
-                            set_tooltip_text: Some("Effacer"),
-                            connect_clicked => GeneralPlanningInput::DeleteFirstWeekClicked,
-                        },
-                    },
-                    gtk::Label {
-                        set_halign: gtk::Align::Start,
-                        #[watch]
-                        set_label: &model.generate_interrogation_week_count_text(),
-                        set_use_markup: true,
-                    },
-                },
-                #[local_ref]
-                periods_box -> gtk::Box {
+
+            adw::Clamp {
+                set_maximum_size: 840,
+                set_tightening_threshold: 600,
+
+                #[wrap(Some)]
+                set_child = &gtk::Box {
                     set_hexpand: true,
                     set_orientation: gtk::Orientation::Vertical,
-                    set_margin_top: 20,
+                    set_margin_top: 24,
+                    set_margin_bottom: 32,
+                    set_margin_start: 18,
+                    set_margin_end: 18,
                     set_spacing: 30,
-                    #[watch]
-                    set_visible: !model.periods.is_empty(),
-                },
-                gtk::Button {
-                    set_margin_top: 10,
-                    connect_clicked => GeneralPlanningInput::AddPeriodClicked,
-                    adw::ButtonContent {
-                        set_icon_name: "list-add-symbolic",
-                        set_label: "Ajouter une période",
+
+                    // Global start-date setting (no competing section heading above it)
+                    gtk::ListBox {
+                        add_css_class: "boxed-list",
+                        set_selection_mode: gtk::SelectionMode::None,
+
+                        adw::ActionRow {
+                            set_use_markup: false,
+                            set_activatable: false,
+                            set_title: "Début de la première semaine",
+                            set_subtitle: "Lundi de la première semaine de colles",
+
+                            add_suffix = &gtk::Box {
+                                set_orientation: gtk::Orientation::Horizontal,
+                                set_spacing: 4,
+                                set_valign: gtk::Align::Center,
+
+                                gtk::Label {
+                                    set_use_markup: false,
+                                    set_valign: gtk::Align::Center,
+                                    set_margin_end: 6,
+                                    #[watch]
+                                    set_label: &model.first_week_value_text(),
+                                    #[watch]
+                                    set_css_classes: model.first_week_css_classes(),
+                                },
+
+                                gtk::Button {
+                                    set_icon_name: "document-edit-symbolic",
+                                    add_css_class: "flat",
+                                    add_css_class: "circular",
+                                    set_valign: gtk::Align::Center,
+                                    set_tooltip_text: Some("Modifier la date de début"),
+                                    connect_clicked => GeneralPlanningInput::EditFirstWeekClicked,
+                                },
+                            },
+                        },
+                    },
+
+                    // Periods section
+                    gtk::Box {
+                        set_orientation: gtk::Orientation::Vertical,
+                        set_spacing: 16,
+
+                        gtk::Box {
+                            set_orientation: gtk::Orientation::Horizontal,
+                            set_spacing: 12,
+                            set_valign: gtk::Align::Center,
+
+                            gtk::Box {
+                                set_orientation: gtk::Orientation::Vertical,
+                                set_hexpand: true,
+                                set_spacing: 2,
+                                set_valign: gtk::Align::Center,
+
+                                gtk::Label {
+                                    add_css_class: "title-3",
+                                    set_halign: gtk::Align::Start,
+                                    set_label: "Périodes",
+                                },
+
+                                gtk::Label {
+                                    add_css_class: "dimmed",
+                                    set_use_markup: false,
+                                    set_halign: gtk::Align::Start,
+                                    set_xalign: 0.0,
+                                    set_wrap: true,
+                                    #[watch]
+                                    set_label: &model.periods_section_subtitle(),
+                                },
+                            },
+
+                            gtk::Button {
+                                add_css_class: "suggested-action",
+                                set_valign: gtk::Align::Center,
+                                set_tooltip_text: Some("Ajouter une nouvelle période à la fin du planning"),
+                                connect_clicked => GeneralPlanningInput::AddPeriodClicked,
+                                adw::ButtonContent {
+                                    set_icon_name: "list-add-symbolic",
+                                    set_label: "Ajouter une période",
+                                },
+                            },
+                        },
+
+                        #[local_ref]
+                        periods_box -> gtk::Box {
+                            set_hexpand: true,
+                            set_orientation: gtk::Orientation::Vertical,
+                            set_spacing: 22,
+                            #[watch]
+                            set_visible: !model.periods.is_empty(),
+                        },
+
+                        // Empty state (directly on background, no card, since items are period groups)
+                        gtk::Box {
+                            set_orientation: gtk::Orientation::Vertical,
+                            set_spacing: 8,
+                            set_halign: gtk::Align::Center,
+                            set_margin_top: 32,
+                            set_margin_bottom: 32,
+                            set_margin_start: 24,
+                            set_margin_end: 24,
+                            #[watch]
+                            set_visible: model.periods.is_empty(),
+
+                            gtk::Label {
+                                add_css_class: "title-4",
+                                add_css_class: "dimmed",
+                                set_halign: gtk::Align::Center,
+                                set_justify: gtk::Justification::Center,
+                                set_wrap: true,
+                                set_label: "Aucune période configurée",
+                            },
+
+                            gtk::Label {
+                                add_css_class: "dimmed",
+                                set_halign: gtk::Align::Center,
+                                set_justify: gtk::Justification::Center,
+                                set_wrap: true,
+                                set_label: "Ajoutez une première période pour définir les semaines de colles de l'année.",
+                            },
+                        },
                     },
                 },
-            }
+            },
         }
     }
 
@@ -304,30 +414,23 @@ impl Component for GeneralPlanning {
                     periods_display::EntryInput::UpdateData,
                 );
             }
-            GeneralPlanningInput::DeleteFirstWeekClicked => {
-                sender
-                    .output(GeneralPlanningOutput::UpdateOp(
-                        GeneralPlanningUpdateOp::DeleteFirstWeek,
-                    ))
-                    .unwrap();
-            }
             GeneralPlanningInput::EditFirstWeekClicked => {
                 self.select_start_date_dialog
                     .sender()
                     .send(select_start_date::DialogInput::Show(
-                        match &self.periods.first_week {
-                            Some(date) => date.clone(),
-                            None => collomatique_time::WeekStart::from_today(),
-                        },
+                        self.periods.first_week.clone(),
                     ))
                     .unwrap();
             }
             GeneralPlanningInput::FirstWeekChanged(date) => {
-                sender
-                    .output(GeneralPlanningOutput::UpdateOp(
-                        GeneralPlanningUpdateOp::UpdateFirstWeek(date),
-                    ))
-                    .unwrap();
+                if self.periods.first_week == date {
+                    return;
+                }
+                let op = match date {
+                    Some(date) => GeneralPlanningUpdateOp::UpdateFirstWeek(date),
+                    None => GeneralPlanningUpdateOp::DeleteFirstWeek,
+                };
+                sender.output(GeneralPlanningOutput::UpdateOp(op)).unwrap();
             }
             GeneralPlanningInput::AddPeriodClicked => {
                 self.week_selection_reason = WeekCountSelectionReason::New;

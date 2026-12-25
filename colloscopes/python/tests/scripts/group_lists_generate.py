@@ -43,8 +43,8 @@ assert default.rebuild == {
 # `generate_group_lists`'s gate, not this one's.
 assert (p1.id, sortileges.id) not in default.rebuild
 
-# Every prefilled list, and only those: an automatic one has no groups yet to
-# respect.
+# Every list with placements, and only those: an empty list has no groups yet
+# to respect.
 assert default.kept_lists == {maisons.id}
 
 # It holds ids, never handles — a detached value carries no document around.
@@ -99,7 +99,7 @@ assert isinstance(entries, list)
 assert len(entries) == 2
 
 coverage = {
-    entry[0].name: entry[1] for entry in entries
+    value.name: covered for value, _placements, covered in entries
 }
 assert coverage == {
     "Sortilèges et Métamorphose (période 1)": frozenset(
@@ -108,8 +108,8 @@ assert coverage == {
     "Sortilèges (période 2)": frozenset({(p2.id, sortileges.id)}),
 }
 
-# The lists themselves: prefilled, unnamed groups, and a real partition of the
-# students the pair assigns, at sizes the subject allows.
+# The lists themselves: unnamed groups, and a real partition of the students
+# the pair assigns in `placements`, at sizes the subject allows.
 # The pairs a request names, as the ids an entry reports them by.
 asked = {
     (p1.id, sortileges.id),
@@ -119,16 +119,21 @@ asked = {
 }
 
 sizes = {}
-for value, covered in entries:
+for value, placements, covered in entries:
     assert isinstance(value, collomatique.GroupListData)
-    assert isinstance(value.filling, collomatique.PrefilledGroups)
+    assert isinstance(placements, dict)
+    assert all(
+        isinstance(student, collomatique.StudentId) and isinstance(group, int)
+        for student, group in placements.items()
+    )
     assert value.students_per_group == (2, 3)
-    assert value.group_names == [None] * len(value.filling.groups)
+    assert all(name is None for name in value.group_names)
 
-    placed = [student for group in value.filling.groups for student in group]
-    assert len(placed) == len(set(placed)), "no student sits in two groups"
-    assert all(2 <= len(group) <= 3 for group in value.filling.groups)
-    sizes[value.name] = sorted(len(group) for group in value.filling.groups)
+    counts = [0] * len(value.group_names)
+    for group in placements.values():
+        counts[group] += 1
+    assert all(2 <= count <= 3 for count in counts)
+    sizes[value.name] = sorted(counts)
 
     # An entry covers pairs the request asked for, and nothing else.
     assert covered <= asked
@@ -161,16 +166,14 @@ skipped_labels = sorted(label(pair) for pair in result.skipped)
 
 # Read before the rename below, which is a script's edit and not the
 # generator's answer.
-entry_names = [value.name for value, _covered in entries]
-entry_sizes = [
-    sorted(len(group) for group in value.filling.groups) for value, _covered in entries
-]
+entry_names = [value.name for value, _placements, _covered in entries]
+entry_sizes = [sizes[value.name] for value, _placements, _covered in entries]
 
 # The same document and the same request, so the same lists: the generator is
 # not a random search that happens to have converged.
 again = doc.generate_group_lists(request)
-assert [(v.name, v.filling.groups) for v, _ in again.entries] == [
-    (v.name, v.filling.groups) for v, _ in entries
+assert [(v.name, p) for v, p, _ in again.entries] == [
+    (v.name, p) for v, p, _ in entries
 ]
 assert again.skipped == result.skipped
 
@@ -192,7 +195,7 @@ assert doc.group_lists.association_for(p2, sortileges) is None
 
 # Renaming is editing the value, before it is landed. The other list keeps the
 # name the generator gave it.
-for value, _covered in entries:
+for value, _placements, _covered in entries:
     if value.name == "Sortilèges (période 2)":
         value.name = "Second semestre"
 
@@ -211,6 +214,10 @@ assert names == {"Maisons", "Automatique", "Sortilèges et Métamorphose (pério
 
 first = next(gl for gl in doc.group_lists if gl.name == "Sortilèges et Métamorphose (période 1)")
 second = next(gl for gl in doc.group_lists if gl.name == "Second semestre")
+assert doc.colloscope.group_list(first) is not None
+assert len(doc.colloscope.group_list(first)) == 5
+assert doc.colloscope.group_list(second) is not None
+assert len(doc.colloscope.group_list(second)) == 4
 
 # Every covered pair points at the list built for it — including the pair
 # « Maisons » used to serve, whose association is overwritten.
@@ -233,6 +240,13 @@ assert doc.can_undo is False
 
 # The shape is what the door takes, not the class that produced it: entries a
 # script builds by hand land the same way, with no generation behind them.
+students_list = list(doc.students)
+by_hand_placements = {
+    students_list[0]: 0,
+    students_list[1]: 0,
+    students_list[2]: 1,
+    students_list[3]: 1,
+}
 by_hand = doc.group_lists.add_generated(
     [
         (
@@ -240,19 +254,19 @@ by_hand = doc.group_lists.add_generated(
                 "À la main",
                 students_per_group=(2, 3),
                 group_names=[None, None],
-                filling=collomatique.PrefilledGroups(
-                    (set(list(doc.students)[:2]), set(list(doc.students)[2:4]))
-                ),
             ),
+            by_hand_placements,
             {(p2, metamorphose)},
         )
     ]
 )
 assert isinstance(by_hand, collomatique.OpResult)
-assert doc.group_lists.association_for(p2, metamorphose).name == "À la main"
+manual = doc.group_lists.association_for(p2, metamorphose)
+assert manual.name == "À la main"
+assert dict(doc.colloscope.group_list(manual)) == by_hand_placements
 
 doc.undo()
 assert len(doc.group_lists) == 2
 
-# The automatic list was never touched by any of this.
-assert automatique.groups is None
+# The empty list was never touched by any of this.
+assert doc.colloscope.group_list(automatique) is None

@@ -1,9 +1,9 @@
-use gtk::prelude::{BoxExt, ButtonExt, OrientableExt, WidgetExt};
+use adw::prelude::{ActionRowExt, PreferencesRowExt};
+use gtk::prelude::{BoxExt, ButtonExt, ListBoxRowExt, OrientableExt, WidgetExt};
 use relm4::FactorySender;
-use relm4::RelmWidgetExt;
 use relm4::factory::FactoryView;
-use relm4::gtk;
 use relm4::prelude::{DynamicIndex, FactoryComponent, FactoryVecDeque};
+use relm4::{adw, gtk};
 
 use crate::tools::messages::MessageIcon;
 
@@ -26,6 +26,8 @@ pub struct Entry {
 #[derive(Debug, Clone)]
 pub enum EntryInput {
     UpdateData(EntryData),
+    EditClicked,
+    DeleteClicked,
 }
 
 #[derive(Debug)]
@@ -35,13 +37,16 @@ pub enum EntryOutput {
 }
 
 impl Entry {
-    fn generate_summary(&self) -> String {
-        let soft_text = if self.data.rule.soft() {
-            " (souple)"
-        } else {
-            ""
-        };
-        format!("{}{}", self.data.summary, soft_text)
+    fn generate_subtitle(&self) -> String {
+        let mut parts = Vec::new();
+        if self.data.rule.soft() {
+            parts.push(String::from("Contrainte souple"));
+        }
+        let excluded = self.generate_excluded_periods_info();
+        if !excluded.is_empty() {
+            parts.push(excluded);
+        }
+        parts.join(" · ")
     }
 
     fn generate_excluded_periods_info(&self) -> String {
@@ -102,62 +107,48 @@ impl FactoryComponent for Entry {
 
     view! {
         #[root]
-        root_widget = gtk::Box {
-            set_hexpand: true,
-            set_margin_all: 5,
-            set_orientation: gtk::Orientation::Horizontal,
-            set_spacing: 5,
-            gtk::Button {
-                set_icon_name: "document-edit-symbolic",
-                add_css_class: "flat",
-                connect_clicked[sender, rule_id = self.data.rule_id] => move |_| {
-                    sender
-                        .output(EntryOutput::EditPairing(rule_id))
-                        .unwrap();
-                },
-                set_tooltip_text: Some("Modifier l'appariement"),
-            },
-            gtk::Separator {
-                set_orientation: gtk::Orientation::Vertical,
-            },
-            gtk::Label {
-                set_halign: gtk::Align::Start,
-                set_xalign: 0.,
-                set_margin_start: 5,
-                set_margin_end: 5,
-                #[watch]
-                set_label: &self.generate_summary(),
-            },
-            gtk::Box {
-                set_hexpand: true,
-            },
-            gtk::Label {
-                set_halign: gtk::Align::End,
-                set_margin_end: 5,
-                #[watch]
-                set_label: &self.generate_excluded_periods_info(),
-                set_attributes: Some(&gtk::pango::AttrList::from_string("style italic, scale 0.8").unwrap()),
-                #[watch]
-                set_visible: !self.data.rule.excluded_periods().is_empty(),
-            },
-            #[local_ref]
-            messages_box -> gtk::Box {
+        root_widget = adw::ActionRow {
+            set_use_markup: false,
+            set_activatable: false,
+            set_title_lines: 2,
+            set_subtitle_lines: 1,
+            #[watch]
+            set_title: &self.data.summary,
+            #[watch]
+            set_subtitle: &self.generate_subtitle(),
+            #[watch]
+            set_tooltip_text: Some(&self.data.summary),
+
+            add_suffix = &gtk::Box {
                 set_orientation: gtk::Orientation::Horizontal,
-                set_spacing: 5,
-                set_margin_end: 5,
-            },
-            gtk::Separator {
-                set_orientation: gtk::Orientation::Vertical,
-            },
-            gtk::Button {
-                set_icon_name: "edit-delete-symbolic",
-                add_css_class: "flat",
-                connect_clicked[sender, rule_id = self.data.rule_id] => move |_| {
-                    sender
-                        .output(EntryOutput::DeletePairing(rule_id))
-                        .unwrap();
+                set_spacing: 4,
+                set_valign: gtk::Align::Center,
+
+                #[local_ref]
+                messages_box -> gtk::Box {
+                    set_orientation: gtk::Orientation::Horizontal,
+                    set_spacing: 4,
+                    set_valign: gtk::Align::Center,
+                    set_margin_end: 4,
                 },
-                set_tooltip_text: Some("Supprimer l'appariement"),
+
+                gtk::Button {
+                    set_icon_name: "document-edit-symbolic",
+                    add_css_class: "flat",
+                    add_css_class: "circular",
+                    set_valign: gtk::Align::Center,
+                    set_tooltip_text: Some("Modifier l'appariement"),
+                    connect_clicked => EntryInput::EditClicked,
+                },
+
+                gtk::Button {
+                    set_icon_name: "user-trash-symbolic",
+                    add_css_class: "flat",
+                    add_css_class: "circular",
+                    set_valign: gtk::Align::Center,
+                    set_tooltip_text: Some("Supprimer l'appariement"),
+                    connect_clicked => EntryInput::DeleteClicked,
+                },
             },
         }
     }
@@ -187,11 +178,21 @@ impl FactoryComponent for Entry {
         widgets
     }
 
-    fn update(&mut self, msg: Self::Input, _sender: FactorySender<Self>) {
+    fn update(&mut self, msg: Self::Input, sender: FactorySender<Self>) {
         match msg {
             EntryInput::UpdateData(new_data) => {
                 self.data = new_data;
                 self.update_messages();
+            }
+            EntryInput::EditClicked => {
+                sender
+                    .output(EntryOutput::EditPairing(self.data.rule_id))
+                    .unwrap();
+            }
+            EntryInput::DeleteClicked => {
+                sender
+                    .output(EntryOutput::DeletePairing(self.data.rule_id))
+                    .unwrap();
             }
         }
     }

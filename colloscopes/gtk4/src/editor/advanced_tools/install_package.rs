@@ -4,9 +4,7 @@ use gtk::prelude::{
     BoxExt, ButtonExt, EntryBufferExt, EntryBufferExtManual, EntryExt, GtkWindowExt, OrientableExt,
     WidgetExt,
 };
-use relm4::{
-    Component, ComponentController, ComponentParts, ComponentSender, Controller, RelmWidgetExt,
-};
+use relm4::{Component, ComponentController, ComponentParts, ComponentSender, Controller};
 use relm4::{SimpleComponent, adw, gtk};
 
 use collomatique_subprocesses::{Process, ProcessEvent};
@@ -69,11 +67,29 @@ impl SimpleComponent for Dialog {
             #[watch]
             set_visible: !model.hidden,
             set_title: Some("Installer un paquet Python"),
+            connect_close_request[sender] => move |_| {
+                sender.input(DialogInput::Close);
+                gtk::glib::Propagation::Stop
+            },
+            add_controller = gtk::EventControllerKey {
+                connect_key_pressed[sender] => move |_, key, _, _| {
+                    if key == gtk::gdk::Key::Escape {
+                        sender.input(DialogInput::Close);
+                        gtk::glib::Propagation::Stop
+                    } else {
+                        gtk::glib::Propagation::Proceed
+                    }
+                }
+            },
 
             adw::ToolbarView {
                 add_top_bar = &adw::HeaderBar {
                     set_show_start_title_buttons: false,
                     set_show_end_title_buttons: false,
+                    #[wrap(Some)]
+                    set_title_widget = &adw::WindowTitle {
+                        set_title: "Installer un paquet Python",
+                    },
                     pack_end = &gtk::Button {
                         set_label: "Fermer",
                         connect_clicked => DialogInput::Close,
@@ -82,19 +98,22 @@ impl SimpleComponent for Dialog {
                 #[wrap(Some)]
                 set_content = &gtk::Box {
                     set_orientation: gtk::Orientation::Vertical,
-                    set_margin_all: 5,
-                    set_spacing: 10,
+                    set_margin_top: 16,
+                    set_margin_bottom: 16,
+                    set_margin_start: 16,
+                    set_margin_end: 16,
+                    set_spacing: 12,
                     set_hexpand: true,
                     set_vexpand: true,
 
                     gtk::Box {
-                        set_margin_all: 5,
                         set_orientation: gtk::Orientation::Horizontal,
-                        set_spacing: 10,
+                        set_spacing: 8,
                         #[name(package_entry)]
                         gtk::Entry {
                             set_hexpand: true,
                             set_placeholder_text: Some("Nom du module, par exemple : xlsxwriter"),
+                            connect_activate => DialogInput::Install,
                             set_buffer = &gtk::EntryBuffer {
                                 connect_text_notify[sender] => move |widget| {
                                     let text: String = widget.text().into();
@@ -252,6 +271,7 @@ impl SimpleComponent for Dialog {
     fn post_view(&self, widgets: &mut Self::Widgets, _sender: ComponentSender<Self>) {
         if self.move_front {
             widgets.root_window.present();
+            widgets.package_entry.grab_focus();
         }
     }
 }

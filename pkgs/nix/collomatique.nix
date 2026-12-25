@@ -14,10 +14,11 @@
     python3,
     python3Packages,
     clippy,
+    rustfmt,
 }:
 rustPlatform.buildRustPackage rec {
     pname = "collomatique";
-    version = "0.1.0-alpha.4";
+    version = "0.1.0-alpha.5";
 
     src = lib.cleanSourceWith {
         # The whole repository: this file lives two levels down from its root.
@@ -31,7 +32,9 @@ rustPlatform.buildRustPackage rec {
             !(baseName == "target" && type == "directory");
     };
 
-    cargoHash = "sha256-UJp2E4fBxspkB4QRG/kqJMtmE3XKqAfV6BjB2addlnM=";
+    cargoLock = {
+        lockFile = ../../Cargo.lock;
+    };
 
     # The test suite is run from the dev shell, not from the package build.
     doCheck = false;
@@ -43,6 +46,7 @@ rustPlatform.buildRustPackage rec {
         wrapGAppsHook4
         cbc # We need it for tests
         clippy
+        rustfmt
         python3
     ];
 

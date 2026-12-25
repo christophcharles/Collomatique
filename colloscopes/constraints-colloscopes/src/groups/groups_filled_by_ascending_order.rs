@@ -2,14 +2,13 @@ use crate::extras::{MyBundle, V, extra_var, groups_for_group_list};
 use crate::types::{ExtraVarName, PreferenceConstraint};
 use crate::vars::VarEnv;
 use collomatique_ilp::int_linexpr::IntLinExpr;
-use collomatique_state_colloscopes::group_lists::GroupListFilling;
 
 pub(super) fn build(env: &VarEnv) -> MyBundle {
     let mut bundle = MyBundle::new();
-    for (group_list, gl) in env.group_lists.group_list_map.iter() {
-        let GroupListFilling::Automatic { .. } = gl.filling() else {
+    for group_list in env.group_lists.group_list_map.keys() {
+        if env.is_group_list_fixed(group_list) {
             continue;
-        };
+        }
         let groups = groups_for_group_list(env, group_list);
         if groups.len() < 2 {
             continue;

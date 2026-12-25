@@ -102,8 +102,8 @@ use std::collections::BTreeSet;
 use thiserror::Error;
 
 use crate::ids::{
-    GroupListId, PairingRuleId, PeriodId, SlotId, SlotPairingRuleId, StudentId, SubjectId,
-    TeacherId, WeekId, WeekPatternId,
+    GroupListId, IncompatId, PairingRuleId, PeriodId, SlotId, SlotPairingRuleId, StudentId,
+    SubjectId, TeacherId, WeekId, WeekPatternId,
 };
 use crate::refs::Reference;
 
@@ -253,16 +253,20 @@ pub enum Convergence {
     /// A slot pairing rule whose two slots are on different subjects
     #[error("slot pairing rule {0:?} pairs slots {1:?} and {2:?} of different subjects")]
     PairedSlotsNotInSameSubject(SlotPairingRuleId, SlotId, SlotId),
-    /// A colloscope row for a prefilled group list
-    #[error("colloscope holds a row for prefilled group list {0:?}")]
-    ColloscopeGroupListPrefilled(GroupListId),
-    /// A placed student who is in the automatic filling's excluded set
-    #[error("colloscope group list {0:?} places excluded student {1:?}")]
-    ColloscopeStudentExcluded(GroupListId, StudentId),
     /// A placed student with a group number ≥ the list's group count —
     /// the third field is that offending group number
     #[error("colloscope group list {0:?} places student {1:?} in out-of-bounds group {2}")]
     ColloscopeStudentGroupOutOfBounds(GroupListId, StudentId, u32),
+    /// A per-student incompatibility override for a student who is not assigned
+    /// to the incompatibility's subject on the period
+    #[error(
+        "incompatibility override ({period:?}, {student:?}, {incompat:?}): student is not assigned to the incompatibility's subject on the period"
+    )]
+    IncompatOverrideStudentNotAssigned {
+        period: PeriodId,
+        student: StudentId,
+        incompat: IncompatId,
+    },
 }
 
 /// A broken invariant the *data* is responsible for — the `Ok` payload of the
@@ -413,13 +417,10 @@ impl crate::InnerData {
             }
         }
 
-        // (Prefilled group lists cannot violate the count/duplicate invariants:
-        // `GroupList::new` enforces them by construction, so no state can hold a
-        // mismatched or duplicate-student filling. Likewise a pairing rule cannot
-        // have both parts on one subject, and a slot pairing rule cannot have
-        // both parts on one slot: `PairingRule::new` and `SlotPairingRule::new`
-        // enforce it by construction — there is nothing to sweep for any of
-        // these.)
+        // (A pairing rule cannot have both parts on one subject, and a slot
+        // pairing rule cannot have both parts on one slot: `PairingRule::new`
+        // and `SlotPairingRule::new` enforce it by construction — there is
+        // nothing to sweep for either of these.)
 
         errors
     }
@@ -427,7 +428,7 @@ impl crate::InnerData {
     /// Layer B: every registry edge ([Self::for_each_reference]) whose target
     /// id does not resolve, as [FixableInvariant::DanglingFk] entries.
     ///
-    /// The eight existence sets are read from the entities' own tables (not the
+    /// The nine existence sets are read from the entities' own tables (not the
     /// ordering sidecars), so the sweep stays sound on potentially inconsistent
     /// data. `Week@WeekPeriodFk` — a week whose `period_id` points at an absent
     /// period — fires when `force_apply` removes a period that still has weeks
@@ -450,6 +451,7 @@ impl crate::InnerData {
         let slots: BTreeSet<SlotId> = self.params.slots.slot_ids().collect();
         let group_lists: BTreeSet<GroupListId> =
             self.params.group_lists.group_list_map.keys().collect();
+        let incompats: BTreeSet<IncompatId> = self.params.incompats.incompat_map.keys().collect();
 
         let mut dangling = BTreeSet::new();
         self.for_each_reference(&mut |reference| {
@@ -462,6 +464,7 @@ impl crate::InnerData {
                 Reference::WeekPattern { target, .. } => week_patterns.contains(&target),
                 Reference::Slot { target, .. } => slots.contains(&target),
                 Reference::GroupList { target, .. } => group_lists.contains(&target),
+                Reference::Incompat { target, .. } => incompats.contains(&target),
             };
             if !resolves {
                 dangling.insert(FixableInvariant::DanglingFk(reference));
@@ -671,12 +674,21 @@ impl crate::InnerData {
             }
 
             // A dangling week pattern counts as "no exclusion"
-            // (`is_week_active`); layer B reports the dangle itself.
+            // (`is_week_active`); layer B reports the dangle itself. The
+            // subject's own pattern disables a week as strongly as the slot's,
+            // so both are tested here.
             if period.is_some()
-                && let Some((_, slot_desc)) = slot
-                && !params.is_week_active(week_id, slot_desc.week_pattern)
+                && let Some((subject_id, slot_desc)) = slot
             {
-                out.insert(Convergence::InterrogationOnInactiveWeek(slot_id, week_id));
+                let subject_pattern = params
+                    .subjects
+                    .find_subject(subject_id)
+                    .and_then(|subject| subject.week_pattern);
+                if !params.is_week_active(week_id, slot_desc.week_pattern)
+                    || !params.is_week_active(week_id, subject_pattern)
+                {
+                    out.insert(Convergence::InterrogationOnInactiveWeek(slot_id, week_id));
+                }
             }
 
             // Group-number bound. A missing association means bound 0; an
@@ -706,26 +718,14 @@ impl crate::InnerData {
             }
         }
 
-        // ---- Colloscope group-list rows. Mirrors what the retired
-        // `validate_against_params` + `validate_group_list_placements` checked:
-        // the list must not be prefilled, and every placement must name a
-        // non-excluded student in an in-bounds group.
+        // ---- Colloscope group-list rows. Every placement must name an
+        // in-bounds group.
         for (group_list_id, placements) in self.colloscope.group_lists_iter() {
             let Some(group_list) = params.group_lists.group_list_map.get(&group_list_id) else {
                 continue;
             };
-            if group_list.is_prefilled() {
-                out.insert(Convergence::ColloscopeGroupListPrefilled(group_list_id));
-            }
-            let excluded = group_list.filling().excluded_students();
             let bound = group_list.params().group_names.len() as u32;
             for (&student_id, &group_num) in placements {
-                if excluded.contains(&student_id) {
-                    out.insert(Convergence::ColloscopeStudentExcluded(
-                        group_list_id,
-                        student_id,
-                    ));
-                }
                 if group_num >= bound {
                     out.insert(Convergence::ColloscopeStudentGroupOutOfBounds(
                         group_list_id,
@@ -733,6 +733,37 @@ impl crate::InnerData {
                         group_num,
                     ));
                 }
+            }
+        }
+
+        // ---- Incompatibility overrides: the student must be assigned to the
+        // incompatibility's subject on the period. Gated on all three key ids
+        // AND `incompat.subject_id` resolving: a dangling period, student,
+        // incompat or incompat subject is already reported by layer B as a
+        // `DanglingFk`. Deliberately NOT coupled to `incompat.week_pattern_id`.
+        for ((period_id, student_id, incompat_id), _level) in params.incompats.overrides.iter() {
+            if params.periods.find_period_position(period_id).is_none() {
+                continue;
+            }
+            if !params.students.student_map.contains(&student_id) {
+                continue;
+            }
+            let Some(incompat) = params.incompats.incompat_map.get(&incompat_id) else {
+                continue;
+            };
+            if params.subjects.find_subject(incompat.subject_id).is_none() {
+                continue;
+            }
+            if !params
+                .assignments
+                .students(period_id, incompat.subject_id)
+                .is_some_and(|s| s.contains(&student_id))
+            {
+                out.insert(Convergence::IncompatOverrideStudentNotAssigned {
+                    period: period_id,
+                    student: student_id,
+                    incompat: incompat_id,
+                });
             }
         }
 
@@ -745,14 +776,14 @@ pub(crate) mod tests {
     use super::*;
     use crate::InnerData;
     use crate::balancing::BalancingOptions;
-    use crate::group_lists::{GroupList, GroupListFilling, GroupListParameters, PrefilledGroup};
+    use crate::group_lists::{GroupList, GroupListParameters};
     use crate::ids::{Id, IncompatId, PairingRuleId};
-    use crate::incompats::Incompatibility;
+    use crate::incompats::{IncompatLevel, Incompatibility};
     use crate::pairings::{PairingRule, RulePart};
     use crate::periods::Periods;
     use crate::refs::{
-        GroupListRefSite, PeriodRefSite, Reference, SlotRefSite, StudentRefSite, SubjectRefSite,
-        TeacherRefSite, WeekPatternRefSite, WeekRefSite,
+        GroupListRefSite, IncompatRefSite, PeriodRefSite, Reference, SlotRefSite, StudentRefSite,
+        SubjectRefSite, TeacherRefSite, WeekPatternRefSite, WeekRefSite,
     };
     use crate::settings::Limits;
     use crate::slot_pairings::{SlotPairingRule, SlotRulePart};
@@ -1180,6 +1211,7 @@ pub(crate) mod tests {
         let student = unsafe { StudentId::new(7) };
         let slot_pairing_rule = unsafe { SlotPairingRuleId::new(8) };
         let pairing_rule = unsafe { PairingRuleId::new(9) };
+        let incompat = unsafe { IncompatId::new(10) };
         let group = 9u32;
         let start = SlotStart {
             weekday: chrono::Weekday::Mon.into(),
@@ -1217,9 +1249,12 @@ pub(crate) mod tests {
                 subject,
             ),
             Convergence::PairedSlotsNotInSameSubject(slot_pairing_rule, slot, slot),
-            Convergence::ColloscopeGroupListPrefilled(group_list),
-            Convergence::ColloscopeStudentExcluded(group_list, student),
             Convergence::ColloscopeStudentGroupOutOfBounds(group_list, student, group),
+            Convergence::IncompatOverrideStudentNotAssigned {
+                period,
+                student,
+                incompat,
+            },
         ];
         assert!(all.windows(2).all(|w| w[0] < w[1]));
     }
@@ -1229,9 +1264,12 @@ pub(crate) mod tests {
         // The *largest* possible DanglingFk (last Reference kind, last site
         // variant, big id) still sorts before the *smallest* Convergence
         // (first variant, id 0): the variant tag dominates every payload.
-        let biggest_dangling = FixableInvariant::DanglingFk(Reference::GroupList {
-            target: unsafe { GroupListId::new(999) },
-            site: GroupListRefSite::ColloscopeGroupListKey,
+        let biggest_dangling = FixableInvariant::DanglingFk(Reference::Incompat {
+            target: unsafe { IncompatId::new(999) },
+            site: IncompatRefSite::OverrideEntry {
+                period: unsafe { PeriodId::new(999) },
+                student: unsafe { StudentId::new(999) },
+            },
         });
         let smallest_convergence =
             FixableInvariant::Convergence(Convergence::SlotTeacherDoesNotTeachSubject(
@@ -1251,9 +1289,11 @@ pub(crate) mod tests {
             site: GroupListRefSite::ColloscopeGroupListKey,
         });
         let convergence =
-            FixableInvariant::Convergence(Convergence::ColloscopeGroupListPrefilled(unsafe {
-                GroupListId::new(1)
-            }));
+            FixableInvariant::Convergence(Convergence::ColloscopeStudentGroupOutOfBounds(
+                unsafe { GroupListId::new(1) },
+                unsafe { StudentId::new(2) },
+                5,
+            ));
         let mut set = BTreeSet::new();
         set.insert(convergence);
         set.insert(dangling);
@@ -1667,19 +1707,13 @@ pub(crate) mod tests {
         }
     }
 
-    /// An automatic (non-prefilled) group list with `n` unnamed groups and no
+    /// A non-prefilled group list with `n` unnamed groups and no legacy
     /// excluded students.
     fn automatic_group_list(n: usize) -> GroupList {
-        GroupList::new(
-            GroupListParameters {
-                group_names: vec![None; n],
-                ..Default::default()
-            },
-            GroupListFilling::Automatic {
-                excluded_students: BTreeSet::new(),
-            },
-        )
-        .expect("automatic filling is always consistent")
+        GroupList::from_params(GroupListParameters {
+            group_names: vec![None; n],
+            ..Default::default()
+        })
     }
 
     /// A copy of [test_slot] with the start time set to `h:m`.
@@ -2062,6 +2096,7 @@ pub(crate) mod tests {
                         ..Default::default()
                     },
                     excluded_periods: BTreeSet::from([period]),
+                    week_pattern: None,
                 },
             )
             .unwrap();
@@ -2316,6 +2351,37 @@ pub(crate) mod tests {
         );
     }
 
+    /// The subject's own pattern switches the week off, and the slot wears no
+    /// pattern at all: the cell is as dead as if the slot had excluded the week.
+    #[test]
+    fn interrogation_on_subject_pattern_excluded_week() {
+        let mut fx = colloscope_fixture();
+        let pattern = unsafe { WeekPatternId::new(8) };
+        fx.data.params.week_patterns.week_pattern_map.insert(
+            pattern,
+            WeekPattern {
+                name: "P".into(),
+                excluded_weeks: BTreeSet::from([fx.week]),
+            },
+        );
+        fx.data
+            .params
+            .subjects
+            .ordered_subject_list
+            .get_mut(&fx.subject)
+            .unwrap()
+            .week_pattern = Some(pattern);
+        fx.data
+            .colloscope
+            .set_interrogation(fx.slot, fx.week, BTreeSet::from([0]));
+        assert_eq!(
+            broken_invariants(&fx.data),
+            Ok(BTreeSet::from([FixableInvariant::Convergence(
+                Convergence::InterrogationOnInactiveWeek(fx.slot, fx.week)
+            )]))
+        );
+    }
+
     #[test]
     fn interrogation_group_out_of_bounds() {
         // Group list has 2 groups: group 2 is out of range.
@@ -2380,24 +2446,17 @@ pub(crate) mod tests {
     }
 
     #[test]
-    fn colloscope_group_list_prefilled() {
+    fn colloscope_group_list_row_is_valid_and_checks_bounds_and_dangling_fk() {
         let mut data = InnerData::default();
         let group_list = unsafe { GroupListId::new(1) };
         let student = unsafe { StudentId::new(2) };
-        // A consistent prefilled list (one group, matching group name, no
-        // duplicated student) with a colloscope placement row.
+        let dangling_student = unsafe { StudentId::new(3) };
         data.params.group_lists.group_list_map.insert(
             group_list,
-            GroupList::new(
-                GroupListParameters {
-                    group_names: vec![None],
-                    ..Default::default()
-                },
-                GroupListFilling::Prefilled {
-                    groups: vec![PrefilledGroup::default()],
-                },
-            )
-            .expect("consistent prefilled list"),
+            GroupList::from_params(GroupListParameters {
+                group_names: vec![None],
+                ..Default::default()
+            }),
         );
         data.params
             .students
@@ -2405,43 +2464,24 @@ pub(crate) mod tests {
             .insert(student, Student::default());
         data.colloscope
             .set_group_list(group_list, BTreeMap::from([(student, 0)]));
-        assert_eq!(
-            broken_invariants(&data),
-            Ok(BTreeSet::from([FixableInvariant::Convergence(
-                Convergence::ColloscopeGroupListPrefilled(group_list)
-            )]))
-        );
-    }
+        assert_eq!(broken_invariants(&data), Ok(BTreeSet::new()));
 
-    #[test]
-    fn colloscope_student_excluded() {
-        let mut data = InnerData::default();
-        let group_list = unsafe { GroupListId::new(1) };
-        let student = unsafe { StudentId::new(2) };
-        data.params.group_lists.group_list_map.insert(
+        // Out-of-bounds group and dangling student are detected.
+        data.colloscope.set_group_list(
             group_list,
-            GroupList::new(
-                GroupListParameters {
-                    group_names: vec![None, None],
-                    ..Default::default()
-                },
-                GroupListFilling::Automatic {
-                    excluded_students: BTreeSet::from([student]),
-                },
-            )
-            .expect("automatic filling is always consistent"),
+            BTreeMap::from([(student, 3), (dangling_student, 0)]),
         );
-        data.params
-            .students
-            .student_map
-            .insert(student, Student::default());
-        data.colloscope
-            .set_group_list(group_list, BTreeMap::from([(student, 0)]));
         assert_eq!(
             broken_invariants(&data),
-            Ok(BTreeSet::from([FixableInvariant::Convergence(
-                Convergence::ColloscopeStudentExcluded(group_list, student)
-            )]))
+            Ok(BTreeSet::from([
+                FixableInvariant::DanglingFk(Reference::Student {
+                    target: dangling_student,
+                    site: StudentRefSite::ColloscopeGroupListStudent(group_list),
+                }),
+                FixableInvariant::Convergence(Convergence::ColloscopeStudentGroupOutOfBounds(
+                    group_list, student, 3
+                )),
+            ]))
         );
     }
 
@@ -2902,6 +2942,7 @@ pub(crate) mod tests {
                 slots: vec![],
                 minimum_free_slots: NonZeroU32::new(1).unwrap(),
                 week_pattern_id: None,
+                level: IncompatLevel::Hard,
             },
         );
         assert_single_dangling_fk(
@@ -2995,6 +3036,43 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn dangling_week_in_display_config_week_colors_is_reported() {
+        let mut data = InnerData::default();
+        let week = unsafe { WeekId::new(1) };
+        data.display_config.week_colors.insert(
+            week,
+            crate::display_config::Color {
+                red: 200,
+                green: 210,
+                blue: 220,
+            },
+        );
+        assert_single_dangling_fk(
+            &data,
+            Reference::Week {
+                target: week,
+                site: WeekRefSite::DisplayWeekColorKey,
+            },
+        );
+    }
+
+    #[test]
+    fn dangling_slot_in_display_config_slot_orientations_is_reported() {
+        let mut data = InnerData::default();
+        let slot = unsafe { SlotId::new(1) };
+        data.display_config
+            .slot_orientations
+            .insert(slot, crate::display_config::TextOrientation::Vertical);
+        assert_single_dangling_fk(
+            &data,
+            Reference::Slot {
+                target: slot,
+                site: SlotRefSite::DisplaySlotOrientationKey,
+            },
+        );
+    }
+
+    #[test]
     fn dangling_subject_in_association_is_reported() {
         let mut data = InnerData::default();
         let period = unsafe { PeriodId::new(1) };
@@ -3037,65 +3115,6 @@ pub(crate) mod tests {
             Reference::GroupList {
                 target: group_list,
                 site: GroupListRefSite::AssociationEntry { period, subject },
-            },
-        );
-    }
-
-    #[test]
-    fn dangling_student_in_prefilled_group_is_reported() {
-        let mut data = InnerData::default();
-        let group_list = unsafe { GroupListId::new(1) };
-        let student = unsafe { StudentId::new(2) };
-        // One named group and one prefilled group (counts match, no duplicate) so
-        // the first old-checker failure is the dangling student, not a prefill
-        // logic error.
-        data.params.group_lists.group_list_map.insert(
-            group_list,
-            GroupList::new(
-                GroupListParameters {
-                    group_names: vec![None],
-                    ..Default::default()
-                },
-                GroupListFilling::Prefilled {
-                    groups: vec![PrefilledGroup {
-                        students: BTreeSet::from([student]),
-                    }],
-                },
-            )
-            .expect("consistent prefilled list (student existence is not checked here)"),
-        );
-        assert_single_dangling_fk(
-            &data,
-            Reference::Student {
-                target: student,
-                site: StudentRefSite::GroupListPrefilledStudent(group_list),
-            },
-        );
-    }
-
-    #[test]
-    fn dangling_student_in_excluded_set_is_reported() {
-        let mut data = InnerData::default();
-        let group_list = unsafe { GroupListId::new(1) };
-        let student = unsafe { StudentId::new(2) };
-        data.params.group_lists.group_list_map.insert(
-            group_list,
-            GroupList::new(
-                GroupListParameters {
-                    group_names: vec![None, None],
-                    ..Default::default()
-                },
-                GroupListFilling::Automatic {
-                    excluded_students: BTreeSet::from([student]),
-                },
-            )
-            .expect("automatic filling is always consistent"),
-        );
-        assert_single_dangling_fk(
-            &data,
-            Reference::Student {
-                target: student,
-                site: StudentRefSite::GroupListExcludedStudent(group_list),
             },
         );
     }
@@ -3157,6 +3176,7 @@ pub(crate) mod tests {
                 slots: vec![],
                 minimum_free_slots: NonZeroU32::new(1).unwrap(),
                 week_pattern_id: Some(pattern),
+                level: IncompatLevel::Hard,
             },
         );
         assert_single_dangling_fk(
@@ -3164,6 +3184,32 @@ pub(crate) mod tests {
             Reference::WeekPattern {
                 target: pattern,
                 site: WeekPatternRefSite::IncompatWeekPattern(incompat),
+            },
+        );
+    }
+
+    #[test]
+    fn dangling_week_pattern_in_subject_is_reported() {
+        let mut data = InnerData::default();
+        let subject = unsafe { SubjectId::new(1) };
+        let pattern = unsafe { WeekPatternId::new(2) };
+        data.params
+            .subjects
+            .ordered_subject_list
+            .insert_at(
+                0,
+                subject,
+                Subject {
+                    week_pattern: Some(pattern),
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+        assert_single_dangling_fk(
+            &data,
+            Reference::WeekPattern {
+                target: pattern,
+                site: WeekPatternRefSite::SubjectWeekPattern(subject),
             },
         );
     }
@@ -3330,5 +3376,225 @@ pub(crate) mod tests {
                 }),
             ]))
         );
+    }
+
+    #[test]
+    fn dangling_period_in_incompat_override_is_reported() {
+        let mut data = InnerData::default();
+        let dangling_period = unsafe { PeriodId::new(1) };
+        let student = unsafe { StudentId::new(2) };
+        let subject = unsafe { SubjectId::new(3) };
+        let incompat = unsafe { IncompatId::new(4) };
+        data.params
+            .students
+            .student_map
+            .insert(student, Student::default());
+        register_subject(&mut data, subject);
+        data.params.incompats.incompat_map.insert(
+            incompat,
+            Incompatibility {
+                subject_id: subject,
+                name: String::new(),
+                slots: vec![],
+                minimum_free_slots: NonZeroU32::new(1).unwrap(),
+                week_pattern_id: None,
+                level: IncompatLevel::Hard,
+            },
+        );
+        data.params
+            .incompats
+            .overrides
+            .insert((dangling_period, student, incompat), IncompatLevel::Soft);
+        assert_single_dangling_fk(
+            &data,
+            Reference::Period {
+                target: dangling_period,
+                site: PeriodRefSite::IncompatOverride { student, incompat },
+            },
+        );
+    }
+
+    #[test]
+    fn dangling_student_in_incompat_override_is_reported() {
+        let mut data = InnerData::default();
+        let period = unsafe { PeriodId::new(1) };
+        let week = unsafe { WeekId::new(2) };
+        let dangling_student = unsafe { StudentId::new(3) };
+        let subject = unsafe { SubjectId::new(4) };
+        let incompat = unsafe { IncompatId::new(5) };
+        (data.params.periods, data.params.weeks) = test_periods(period, week, WeekDesc::default());
+        register_subject(&mut data, subject);
+        data.params.incompats.incompat_map.insert(
+            incompat,
+            Incompatibility {
+                subject_id: subject,
+                name: String::new(),
+                slots: vec![],
+                minimum_free_slots: NonZeroU32::new(1).unwrap(),
+                week_pattern_id: None,
+                level: IncompatLevel::Hard,
+            },
+        );
+        data.params
+            .incompats
+            .overrides
+            .insert((period, dangling_student, incompat), IncompatLevel::Soft);
+        assert_single_dangling_fk(
+            &data,
+            Reference::Student {
+                target: dangling_student,
+                site: StudentRefSite::IncompatOverride { period, incompat },
+            },
+        );
+    }
+
+    #[test]
+    fn dangling_incompat_in_incompat_override_is_reported() {
+        let mut data = InnerData::default();
+        let period = unsafe { PeriodId::new(1) };
+        let week = unsafe { WeekId::new(2) };
+        let student = unsafe { StudentId::new(3) };
+        let dangling_incompat = unsafe { IncompatId::new(4) };
+        (data.params.periods, data.params.weeks) = test_periods(period, week, WeekDesc::default());
+        data.params
+            .students
+            .student_map
+            .insert(student, Student::default());
+        data.params
+            .incompats
+            .overrides
+            .insert((period, student, dangling_incompat), IncompatLevel::Soft);
+        assert_single_dangling_fk(
+            &data,
+            Reference::Incompat {
+                target: dangling_incompat,
+                site: IncompatRefSite::OverrideEntry { period, student },
+            },
+        );
+    }
+
+    #[test]
+    fn incompat_override_for_unassigned_student_is_reported() {
+        let mut data = InnerData::default();
+        let period = unsafe { PeriodId::new(1) };
+        let week = unsafe { WeekId::new(2) };
+        let student = unsafe { StudentId::new(3) };
+        let subject = unsafe { SubjectId::new(4) };
+        let incompat = unsafe { IncompatId::new(5) };
+        (data.params.periods, data.params.weeks) = test_periods(period, week, WeekDesc::default());
+        data.params
+            .students
+            .student_map
+            .insert(student, Student::default());
+        register_subject(&mut data, subject);
+        data.params.incompats.incompat_map.insert(
+            incompat,
+            Incompatibility {
+                subject_id: subject,
+                name: String::new(),
+                slots: vec![],
+                minimum_free_slots: NonZeroU32::new(1).unwrap(),
+                week_pattern_id: None,
+                level: IncompatLevel::Hard,
+            },
+        );
+        data.params
+            .incompats
+            .overrides
+            .insert((period, student, incompat), IncompatLevel::NotEnforced);
+        assert_eq!(
+            broken_invariants(&data),
+            Ok(BTreeSet::from([FixableInvariant::Convergence(
+                Convergence::IncompatOverrideStudentNotAssigned {
+                    period,
+                    student,
+                    incompat,
+                }
+            )]))
+        );
+    }
+
+    #[test]
+    fn incompat_override_skips_convergence_when_incompat_subject_dangles() {
+        let mut data = InnerData::default();
+        let period = unsafe { PeriodId::new(1) };
+        let week = unsafe { WeekId::new(2) };
+        let student = unsafe { StudentId::new(3) };
+        let dangling_subject = unsafe { SubjectId::new(4) };
+        let incompat = unsafe { IncompatId::new(5) };
+        (data.params.periods, data.params.weeks) = test_periods(period, week, WeekDesc::default());
+        data.params
+            .students
+            .student_map
+            .insert(student, Student::default());
+        data.params.incompats.incompat_map.insert(
+            incompat,
+            Incompatibility {
+                subject_id: dangling_subject,
+                name: String::new(),
+                slots: vec![],
+                minimum_free_slots: NonZeroU32::new(1).unwrap(),
+                week_pattern_id: None,
+                level: IncompatLevel::Hard,
+            },
+        );
+        data.params
+            .incompats
+            .overrides
+            .insert((period, student, incompat), IncompatLevel::Soft);
+        // Only the Layer B dangling subject reference is reported; Layer C
+        // gates on live `incompat.subject_id`.
+        assert_single_dangling_fk(
+            &data,
+            Reference::Subject {
+                target: dangling_subject,
+                site: SubjectRefSite::IncompatSubject(incompat),
+            },
+        );
+    }
+
+    #[test]
+    fn valid_incompat_override_is_unaffected_by_week_pattern() {
+        let mut data = InnerData::default();
+        let period = unsafe { PeriodId::new(1) };
+        let week = unsafe { WeekId::new(2) };
+        let student = unsafe { StudentId::new(3) };
+        let subject = unsafe { SubjectId::new(4) };
+        let pattern = unsafe { WeekPatternId::new(5) };
+        let incompat = unsafe { IncompatId::new(6) };
+        (data.params.periods, data.params.weeks) = test_periods(period, week, WeekDesc::default());
+        data.params
+            .students
+            .student_map
+            .insert(student, Student::default());
+        register_subject(&mut data, subject);
+        // Pattern excludes the period's only week, yet the override stays valid.
+        data.params.week_patterns.week_pattern_map.insert(
+            pattern,
+            WeekPattern {
+                name: "Off".into(),
+                excluded_weeks: BTreeSet::from([week]),
+            },
+        );
+        data.params.incompats.incompat_map.insert(
+            incompat,
+            Incompatibility {
+                subject_id: subject,
+                name: String::new(),
+                slots: vec![],
+                minimum_free_slots: NonZeroU32::new(1).unwrap(),
+                week_pattern_id: Some(pattern),
+                level: IncompatLevel::Hard,
+            },
+        );
+        data.params
+            .assignments
+            .map
+            .insert((period, subject), BTreeSet::from([student]));
+        data.params
+            .incompats
+            .overrides
+            .insert((period, student, incompat), IncompatLevel::Soft);
+        assert_eq!(broken_invariants(&data), Ok(BTreeSet::new()));
     }
 }

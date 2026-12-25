@@ -17,13 +17,13 @@
 //! moves the weeks first and keeps them — which is what the merge fixture below
 //! now pins.
 
-use collomatique_ops::{CascadeWarning, GeneralPlanningUpdateOp, OpCategory, UpdateOp};
+use collomatique_ops::{CascadeWarning, GeneralPlanningUpdateOp, UpdateOp};
 use collomatique_state::{AppState, traits::Manager};
 use collomatique_state_colloscopes::{
     ColloscopeOp, Data, Fix, GroupListOp, NewId, NonEmptyRangeInclusive, Op, PeriodOp, SlotOp,
     Subject, SubjectInterrogationParameters, SubjectOp, SubjectParameters, SubjectPeriodicity,
     TeacherOp, WeekOp, WeekPatternOp,
-    group_lists::{GroupList, GroupListFilling, GroupListParameters},
+    group_lists::{GroupList, GroupListParameters},
     ids::{GroupListId, PeriodId, SlotId, SubjectId, WeekId, WeekPatternId},
     slots::Slot,
     teachers::Teacher,
@@ -33,10 +33,8 @@ use collomatique_state_colloscopes::{
 use std::collections::BTreeSet;
 use std::num::NonZeroU32;
 
-type Desc = (OpCategory, String);
-
-fn desc(text: &str) -> Desc {
-    (OpCategory::None, text.to_string())
+fn desc(text: &str) -> String {
+    text.to_string()
 }
 
 /// The repairs a cascade logged, read back as the [Fix] values the fixtures
@@ -47,7 +45,7 @@ fn fixes(warnings: &[CascadeWarning]) -> Vec<Fix> {
 
 /// Creates a front period with `weeks` trivially-active weeks, spliced in one
 /// at a time via the `WeekOp` family — periods are created empty.
-fn add_active_period(app: &mut AppState<Data, Desc>, weeks: usize) -> PeriodId {
+fn add_active_period(app: &mut AppState<Data, String>, weeks: usize) -> PeriodId {
     let period = match app.apply(Op::Period(PeriodOp::AddFront), desc("Add period")) {
         Ok(Some(NewId::PeriodId(id))) => id,
         other => panic!("adding a period should return a period id, got {other:?}"),
@@ -84,8 +82,8 @@ struct Document {
 /// A four-week period holding one filled colloscope cell (on the third week)
 /// and one week-pattern exclusion (on the fourth): cut after two weeks, both
 /// sit in the tail that must carry its content into the new period.
-fn build_document() -> (AppState<Data, Desc>, Document) {
-    let mut app_state = AppState::<_, Desc>::new(Data::new());
+fn build_document() -> (AppState<Data, String>, Document) {
+    let mut app_state = AppState::<_, String>::new(Data::new());
 
     let period_id = add_active_period(&mut app_state, 4);
     // The week at the tail (global position 3) the pattern will exclude; its id
@@ -121,6 +119,7 @@ fn build_document() -> (AppState<Data, Desc>, Document) {
                     }),
                 },
                 excluded_periods: BTreeSet::new(),
+                week_pattern: None,
             },
         )),
         desc("Add subject"),
@@ -162,9 +161,9 @@ fn build_document() -> (AppState<Data, Desc>, Document) {
     };
 
     let Ok(Some(NewId::GroupListId(group_list_id))) = app_state.apply(
-        Op::GroupList(GroupListOp::Add(
-            GroupList::new(GroupListParameters::default(), GroupListFilling::default()).unwrap(),
-        )),
+        Op::GroupList(GroupListOp::Add(GroupList::from_params(
+            GroupListParameters::default(),
+        ))),
         desc("Add group list"),
     ) else {
         panic!("Unexpected result after adding the group list");
@@ -242,7 +241,7 @@ fn build_document() -> (AppState<Data, Desc>, Document) {
 /// weeks are split evenly, the pattern is untouched, and the filled cell is now
 /// the new period's first week.
 fn assert_cut_preserved_content(
-    app_state: &AppState<Data, Desc>,
+    app_state: &AppState<Data, String>,
     document: &Document,
     new_period_id: PeriodId,
 ) {
@@ -309,7 +308,7 @@ fn assert_cut_preserved_content(
 /// What a merge of the tail back into the original must have done: one period
 /// again, holding all four weeks, with the pattern untouched. What becomes of
 /// the colles is asserted by the caller.
-fn assert_merged_structure(app_state: &AppState<Data, Desc>, document: &Document) {
+fn assert_merged_structure(app_state: &AppState<Data, String>, document: &Document) {
     assert_eq!(
         app_state
             .get_data()

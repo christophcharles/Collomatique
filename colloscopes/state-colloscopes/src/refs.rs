@@ -26,7 +26,8 @@
 //! walks below):
 //!
 //! 1. weeks (`week_map` id order) — `period_id`
-//! 2. subjects (`OrderedTable` order) — `excluded_periods` (set order)
+//! 2. subjects (`OrderedTable` order) — `excluded_periods` (set order), then
+//!    `week_pattern`
 //! 3. teachers (id order) — `subjects`
 //! 4. students (id order) — `excluded_periods`
 //! 5. slots (`slot_map` id order) — `subject_id`, `teacher_id`, `week_pattern`
@@ -35,19 +36,21 @@
 //!    (antecedent and consequent yield distinct sites)
 //! 8. slot pairings (id order) — `antecedent`, `consequent`, `excluded_periods`
 //!    (antecedent and consequent yield distinct sites)
-//! 9. group lists (id order) — filling students
-//! 10. `settings.students` keys
-//! 11. `balancing.subjects` keys
-//! 12. week patterns (id order) — `excluded_weeks` → weeks (set order)
-//! 13. sparse mirrors, in this order:
+//! 9. `settings.students` keys
+//! 10. `balancing.subjects` keys
+//! 11. week patterns (id order) — `excluded_weeks` → weeks (set order)
+//! 12. sparse mirrors, in this order:
 //!     a. `assignments.map` (per entry: key site to period then subject, then the
 //!        assigned students), in `(period, subject)` key order
 //!     b. `group_lists.subjects_associations` (per entry: period, subject, group
 //!        list), in `(period, subject)` key order
-//! 14. colloscope: interrogation rows keyed `(slot, week)` — each emits a slot
+//!     c. `incompats.overrides` (per entry: period, student, incompat), in
+//!        `(period, student, incompat)` key order
+//! 13. colloscope: interrogation rows keyed `(slot, week)` — each emits a slot
 //!     key site then a week key site, in `(slot, week)` key order — then
 //!     `group_lists` rows (group-list key site, then that list's placed
 //!     students → student)
+//! 14. `display_config`: `week_colors` keys, then `slot_orientations` keys
 //!
 //! ## Documented exclusions
 //!
@@ -77,7 +80,7 @@ use collomatique_state::References;
 use crate::InnerData;
 use crate::colloscope_params::Parameters;
 use crate::colloscopes::Colloscope;
-use crate::group_lists::GroupListFilling;
+use crate::display_config::DisplayConfig;
 use crate::ids::{
     GroupListId, IncompatId, NewId, PairingRuleId, PeriodId, SlotId, SlotPairingRuleId, StudentId,
     SubjectId, TeacherId, WeekId, WeekPatternId,
@@ -105,6 +108,11 @@ pub enum PeriodRefSite {
     AssignmentsKey { subject: SubjectId },
     /// The period component of a `group_lists.subjects_associations` key
     AssociationEntry { subject: SubjectId },
+    /// The period component of an `incompats.overrides` key
+    IncompatOverride {
+        student: StudentId,
+        incompat: IncompatId,
+    },
 }
 
 /// One place a reference to a *week* lives.
@@ -119,6 +127,8 @@ pub enum WeekRefSite {
     /// row exists iff it holds an assigned group), so a walked row is always
     /// non-trivial.
     ColloscopeInterrogation { slot: SlotId },
+    /// The key of a `display_config.week_colors` row → a week
+    DisplayWeekColorKey,
 }
 
 /// One place a reference to a *subject* lives.
@@ -152,10 +162,6 @@ pub enum TeacherRefSite {
 /// One place a reference to a *student* lives.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub enum StudentRefSite {
-    /// A prefilled group of the group list references a student
-    GroupListPrefilledStudent(GroupListId),
-    /// An automatic group list excludes a student
-    GroupListExcludedStudent(GroupListId),
     /// `settings.students` has a per-student entry keyed by a student
     SettingsStudentKey,
     /// A student assigned in an `assignments.map` cell `(period, subject)` — here
@@ -166,6 +172,11 @@ pub enum StudentRefSite {
     },
     /// A student placed in a colloscope group-list row
     ColloscopeGroupListStudent(GroupListId),
+    /// The student component of an `incompats.overrides` key
+    IncompatOverride {
+        period: PeriodId,
+        incompat: IncompatId,
+    },
 }
 
 /// One place a reference to a *week pattern* lives.
@@ -175,6 +186,8 @@ pub enum WeekPatternRefSite {
     SlotWeekPattern(SlotId),
     /// `Incompatibility::week_pattern_id` → a week pattern
     IncompatWeekPattern(IncompatId),
+    /// `Subject::week_pattern` → a week pattern
+    SubjectWeekPattern(SubjectId),
 }
 
 /// One place a reference to a *slot* lives.
@@ -188,6 +201,8 @@ pub enum SlotRefSite {
     /// plus `week` form the full `(slot, week)` key. Rows are canonical-absent,
     /// so a walked row is always non-trivial.
     ColloscopeInterrogation { week: WeekId },
+    /// The key of a `display_config.slot_orientations` row → a slot
+    DisplaySlotOrientationKey,
 }
 
 /// One place a reference to a *group list* lives.
@@ -204,6 +219,16 @@ pub enum GroupListRefSite {
     /// there is no complement to carry. Rows are canonical-absent (a row exists
     /// iff it holds a placement).
     ColloscopeGroupListKey,
+}
+
+/// One place a reference to an *incompatibility* lives.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub enum IncompatRefSite {
+    /// The incompatibility component of an `incompats.overrides` key
+    OverrideEntry {
+        period: PeriodId,
+        student: StudentId,
+    },
 }
 
 /// One full reference edge: a target id plus the site where it lives.
@@ -249,12 +274,17 @@ pub enum Reference {
         target: GroupListId,
         site: GroupListRefSite,
     },
+    /// A reference to an incompatibility.
+    Incompat {
+        target: IncompatId,
+        site: IncompatRefSite,
+    },
 }
 
 /// Visitor over every reference in a document.
 ///
-/// One callback per referenced kind (`IncompatId`, `PairingRuleId` and
-/// `SlotPairingRuleId` are never *referenced*, so they get no callback). Each
+/// One callback per referenced kind (`PairingRuleId` and `SlotPairingRuleId`
+/// are never *referenced*, so they get no callback). Each
 /// callback takes its own per-kind site type, so a filtering visitor matches
 /// exhaustively over that kind's real cases only — no impossible arms, no
 /// catchall. Every callback defaults to a no-op so a visitor implements only the
@@ -276,10 +306,12 @@ pub trait RefVisitor {
     fn slot_ref(&mut self, _target: SlotId, _site: SlotRefSite) {}
     /// A reference to `target` (a group list) lives at `site`.
     fn group_list_ref(&mut self, _target: GroupListId, _site: GroupListRefSite) {}
+    /// A reference to `target` (an incompatibility) lives at `site`.
+    fn incompat_ref(&mut self, _target: IncompatId, _site: IncompatRefSite) {}
 }
 
 /// Walks the reference sites that live directly in [Parameters] entity families
-/// (steps 1–12 of the module walk order), in the fixed documented order.
+/// (steps 1–11 of the module walk order), in the fixed documented order.
 ///
 /// The dense-mirror and colloscope sites are walked separately;
 /// [InnerData::walk_refs] composes all three.
@@ -292,7 +324,6 @@ pub(crate) fn walk_params_refs(params: &Parameters, v: &mut impl RefVisitor) {
     walk_incompats(params, v);
     walk_pairings(params, v);
     walk_slot_pairings(params, v);
-    walk_group_lists(params, v);
     walk_settings_keys(params, v);
     walk_balancing_keys(params, v);
     walk_week_patterns(params, v);
@@ -324,7 +355,10 @@ fn walk_subjects(params: &Parameters, v: &mut impl RefVisitor) {
             NewId::PeriodId(p) => {
                 v.period_ref(p, PeriodRefSite::SubjectExcludedPeriods(subject_id))
             }
-            _ => unreachable!("Subject only references periods"),
+            NewId::WeekPatternId(w) => {
+                v.week_pattern_ref(w, WeekPatternRefSite::SubjectWeekPattern(subject_id))
+            }
+            _ => unreachable!("Subject only references periods and its week pattern"),
         });
     }
 }
@@ -420,22 +454,6 @@ fn walk_slot_pairings(params: &Parameters, v: &mut impl RefVisitor) {
     }
 }
 
-fn walk_group_lists(params: &Parameters, v: &mut impl RefVisitor) {
-    for (gl_id, gl) in params.group_lists.group_list_map.iter() {
-        // A group list value is exactly one filling variant, so pre-matching once
-        // picks the site constructor soundly (the two student sites are
-        // distinguished by variant, not by which student is referenced).
-        let site = match gl.filling() {
-            GroupListFilling::Prefilled { .. } => StudentRefSite::GroupListPrefilledStudent(gl_id),
-            GroupListFilling::Automatic { .. } => StudentRefSite::GroupListExcludedStudent(gl_id),
-        };
-        gl.for_each_ref(&mut |id: NewId| match id {
-            NewId::StudentId(s) => v.student_ref(s, site),
-            _ => unreachable!("GroupList only references students"),
-        });
-    }
-}
-
 fn walk_settings_keys(params: &Parameters, v: &mut impl RefVisitor) {
     for student_id in params.settings.students.keys() {
         v.student_ref(student_id, StudentRefSite::SettingsStudentKey);
@@ -489,6 +507,23 @@ fn walk_associations(params: &Parameters, v: &mut impl RefVisitor) {
     }
 }
 
+/// Walks the incompatibility override mirror (step 13c): each entry references
+/// a period, a student and an incompatibility at once. Each site carries the
+/// other two key components as payload.
+fn walk_incompat_overrides(params: &Parameters, v: &mut impl RefVisitor) {
+    for (period, student, incompat) in params.incompats.overrides.keys() {
+        v.period_ref(
+            period,
+            PeriodRefSite::IncompatOverride { student, incompat },
+        );
+        v.student_ref(
+            student,
+            StudentRefSite::IncompatOverride { period, incompat },
+        );
+        v.incompat_ref(incompat, IncompatRefSite::OverrideEntry { period, student });
+    }
+}
+
 /// Walks the colloscope (step 14): each interrogation row references both a
 /// slot and a week (two-sided, like the assignments mirror) — each site carries
 /// the other key component — then each group-list row references its list (the
@@ -516,15 +551,29 @@ fn walk_colloscope(colloscope: &Colloscope, v: &mut impl RefVisitor) {
     }
 }
 
+/// Walks `display_config` (step 15): per-week color override keys, then
+/// per-slot text orientation override keys.
+fn walk_display_config(display_config: &DisplayConfig, v: &mut impl RefVisitor) {
+    for week_id in display_config.week_colors.keys() {
+        v.week_ref(week_id, WeekRefSite::DisplayWeekColorKey);
+    }
+    for slot_id in display_config.slot_orientations.keys() {
+        v.slot_ref(slot_id, SlotRefSite::DisplaySlotOrientationKey);
+    }
+}
+
 impl InnerData {
     /// Walks every reference in the document, in the documented fixed order (see
     /// the module docs): first the [Parameters] entity families (steps 1–12),
-    /// then the sparse mirrors (step 13), then the colloscope (step 14).
+    /// then the sparse mirrors (step 13), then the colloscope (step 14), then
+    /// the display configuration (step 15).
     pub fn walk_refs(&self, v: &mut impl RefVisitor) {
         walk_params_refs(&self.params, v);
         walk_assignments(&self.params, v);
         walk_associations(&self.params, v);
+        walk_incompat_overrides(&self.params, v);
         walk_colloscope(&self.colloscope, v);
+        walk_display_config(&self.display_config, v);
     }
 
     /// Walks every reference as a full [Reference] edge, in the same fixed order
@@ -562,6 +611,9 @@ impl InnerData {
             fn group_list_ref(&mut self, target: GroupListId, site: GroupListRefSite) {
                 (self.0)(Reference::GroupList { target, site });
             }
+            fn incompat_ref(&mut self, target: IncompatId, site: IncompatRefSite) {
+                (self.0)(Reference::Incompat { target, site });
+            }
         }
         self.walk_refs(&mut Funnel(f));
     }
@@ -597,34 +649,65 @@ macro_rules! references_to_impl {
 impl InnerData {
     references_to_impl!(
         /// Every reference site targeting the given period, in walk order.
-        references_to_period, PeriodId, PeriodRefSite, period_ref
+        references_to_period,
+        PeriodId,
+        PeriodRefSite,
+        period_ref
     );
     references_to_impl!(
         /// Every reference site targeting the given week, in walk order.
-        references_to_week, WeekId, WeekRefSite, week_ref
+        references_to_week,
+        WeekId,
+        WeekRefSite,
+        week_ref
     );
     references_to_impl!(
         /// Every reference site targeting the given subject, in walk order.
-        references_to_subject, SubjectId, SubjectRefSite, subject_ref
+        references_to_subject,
+        SubjectId,
+        SubjectRefSite,
+        subject_ref
     );
     references_to_impl!(
         /// Every reference site targeting the given teacher, in walk order.
-        references_to_teacher, TeacherId, TeacherRefSite, teacher_ref
+        references_to_teacher,
+        TeacherId,
+        TeacherRefSite,
+        teacher_ref
     );
     references_to_impl!(
         /// Every reference site targeting the given student, in walk order.
-        references_to_student, StudentId, StudentRefSite, student_ref
+        references_to_student,
+        StudentId,
+        StudentRefSite,
+        student_ref
     );
     references_to_impl!(
         /// Every reference site targeting the given week pattern, in walk order.
-        references_to_week_pattern, WeekPatternId, WeekPatternRefSite, week_pattern_ref
+        references_to_week_pattern,
+        WeekPatternId,
+        WeekPatternRefSite,
+        week_pattern_ref
     );
     references_to_impl!(
         /// Every reference site targeting the given slot, in walk order.
-        references_to_slot, SlotId, SlotRefSite, slot_ref
+        references_to_slot,
+        SlotId,
+        SlotRefSite,
+        slot_ref
     );
     references_to_impl!(
         /// Every reference site targeting the given group list, in walk order.
-        references_to_group_list, GroupListId, GroupListRefSite, group_list_ref
+        references_to_group_list,
+        GroupListId,
+        GroupListRefSite,
+        group_list_ref
+    );
+    references_to_impl!(
+        /// Every reference site targeting the given incompatibility, in walk order.
+        references_to_incompat,
+        IncompatId,
+        IncompatRefSite,
+        incompat_ref
     );
 }

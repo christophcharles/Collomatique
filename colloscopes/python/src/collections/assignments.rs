@@ -16,7 +16,8 @@
 //! Whether a subject *runs* in a period is not this table's question —
 //! `subject.excluded_periods` answers it.
 //!
-//! Written through `set`, `set_all` and `duplicate_previous_period`. There is
+//! Written through `set`, `set_all`, `set_for_all_periods`,
+//! `set_all_for_all_periods` and `duplicate_period`. There is
 //! no value class here and no `add`: a row is nothing but the three ids it is
 //! made of, so the whole family is argument-convention wiring, and none of it
 //! creates an entity. It never removes one either — an emptied row is stored
@@ -33,8 +34,8 @@
 //! The family keeps three refusals for the model, and they all reach a script
 //! as `AssignmentsError`: a subject that does not run on a period holds
 //! nobody there (`set` and `set_all`), a student who takes no part in a period
-//! cannot be assigned in it (`set`), and the first period has no previous one
-//! to copy from (`duplicate_previous_period`). All three are statements about
+//! cannot be assigned in it (`set`), and a period cannot duplicate its
+//! assignments onto itself (`duplicate_period`). All three are statements about
 //! the document rather than about an argument's shape — which is what tells
 //! them from the argument convention, where a period, a subject or a student
 //! this document does not hold is caught before the op is even built, and
@@ -55,7 +56,7 @@ use crate::Document;
 use crate::collections::periods::Period;
 use crate::collections::students::Student;
 use crate::collections::subjects::Subject;
-use crate::handles::{Handle, argument, shown};
+use crate::handles::{Handle, argument, argument_set, shown};
 use crate::results::OpResult;
 
 /// The assignments of one document
@@ -220,32 +221,116 @@ impl Assignments {
         )
     }
 
-    /// Copies the previous period's assignments into this one
+    /// Assigns one student to one subject across every period where both run,
+    /// or takes them off it everywhere
     ///
-    /// The whole point of the op is the second period of a year looking like
-    /// the first: every subject that has a row on `period` takes the
-    /// membership the *previous* period gives it. A subject with no row on
-    /// `period` is not given one, and neither is one the previous period
-    /// leaves empty — this rewrites the rows that are there rather than
-    /// rebuilding the table.
+    /// [Assignments::set] run over every period where `subject` runs and
+    /// `student` takes part, in one operation and one undo slot. Periods
+    /// excluded by either the subject or the student are skipped rather than
+    /// refused.
     ///
-    /// A student either of the two periods excludes is left exactly as they
-    /// are: they cannot be assigned in a period they take no part in, and what
-    /// the period they missed says about them is no reason to change what this
-    /// one does.
+    /// ```python
+    /// doc.assignments.set_for_all_periods(maths, student, True)
+    /// doc.assignments.set_for_all_periods(maths, student, False)
+    /// ```
     ///
-    /// The first period has nothing before it, and asking anyway is refused
-    /// with an `AssignmentsError` rather than quietly doing nothing.
-    fn duplicate_previous_period(
+    /// `assigned` says what each qualifying row must hold afterwards rather
+    /// than toggling anything: a student who is already in (or out of) every
+    /// qualifying period, or a pair that shares no active period at all, is
+    /// accepted and changes nothing.
+    ///
+    /// The two addresses are handles or ids, interchangeably, ordered
+    /// `(subject, student)` to match [Assignments::set] without the period. A
+    /// subject or student this document does not hold raises
+    /// `StaleHandleError` before the op is built.
+    fn set_for_all_periods(
         &self,
         py: Python<'_>,
-        period: &Bound<'_, PyAny>,
+        subject: &Bound<'_, PyAny>,
+        student: &Bound<'_, PyAny>,
+        assigned: bool,
     ) -> PyResult<OpResult> {
-        let period_id = argument::<Period>(&self.doc, period)?;
+        let subject_id = argument::<Subject>(&self.doc, subject)?;
+        let student_id = argument::<Student>(&self.doc, student)?;
+
+        // The op spells its two ids `(student, subject)`; the surface keeps
+        // `set`'s `(subject, student)` order and this is where the two meet.
+        self.write(
+            py,
+            UpdateOp::Assignments(AssignmentsUpdateOp::AssignAllPeriods(
+                student_id, subject_id, assigned,
+            )),
+        )
+    }
+
+    /// Assigns every student to one subject across every period it runs on,
+    /// or empties every row for that subject
+    ///
+    /// [Assignments::set_all] run over every active period of `subject` in one
+    /// operation and one undo slot. Periods `subject` excludes are skipped
+    /// rather than refused, and on each active period `True` assigns every
+    /// student that period does not exclude while `False` leaves nobody
+    /// assigned at all.
+    ///
+    /// ```python
+    /// doc.assignments.set_all_for_all_periods(maths, True)
+    /// doc.assignments.set_all_for_all_periods(maths, False)
+    /// ```
+    ///
+    /// A subject that runs on no period at all is accepted and changes
+    /// nothing. A subject this document does not hold raises
+    /// `StaleHandleError` before the op is built.
+    fn set_all_for_all_periods(
+        &self,
+        py: Python<'_>,
+        subject: &Bound<'_, PyAny>,
+        assigned: bool,
+    ) -> PyResult<OpResult> {
+        let subject_id = argument::<Subject>(&self.doc, subject)?;
 
         self.write(
             py,
-            UpdateOp::Assignments(AssignmentsUpdateOp::DuplicatePreviousPeriod(period_id)),
+            UpdateOp::Assignments(AssignmentsUpdateOp::AssignAllForAllPeriods(
+                subject_id, assigned,
+            )),
+        )
+    }
+
+    /// Copies a period's assignments into one or more target periods
+    ///
+    /// For every period in `targets`, every subject that runs on both `source`
+    /// and that target period takes the membership `source` gives it —
+    /// emptying a target row where `source` has none, so this really is a copy
+    /// and not a merge. Everything lands in one operation and one undo slot.
+    ///
+    /// ```python
+    /// doc.assignments.duplicate_period(p1, [p2, p3])
+    /// ```
+    ///
+    /// A subject excluded from `source` or from a target period is left
+    /// untouched on that target. A student excluded from `source` or from a
+    /// target period keeps their current status on that target: they cannot be
+    /// assigned in a period they take no part in, and what a period they missed
+    /// says about them is no reason to change another one. An empty `targets`
+    /// iterable is a valid no-op on a valid `source`.
+    ///
+    /// `source` and every element of `targets` accept `Period` handles or
+    /// `PeriodId`s interchangeably. Naming `source` inside `targets` is refused
+    /// atomically with `AssignmentsError` (`op="DuplicatePeriod"`,
+    /// `case="SourceInTargets"`).
+    #[pyo3(signature = (source, targets))]
+    fn duplicate_period(
+        &self,
+        py: Python<'_>,
+        source: &Bound<'_, PyAny>,
+        targets: &Bound<'_, PyAny>,
+    ) -> PyResult<OpResult> {
+        let source_id = argument::<Period>(&self.doc, source)?;
+        let target_ids = argument_set::<Period>(&self.doc, "targets", targets)?;
+
+        self.write(
+            py,
+            UpdateOp::Assignments(AssignmentsUpdateOp::DuplicatePeriod(source_id, target_ids)),
         )
     }
 
@@ -261,7 +346,7 @@ impl Assignments {
 impl Assignments {
     /// Writes through the document the view came from
     ///
-    /// The whole family ends here: none of its three ops creates anything, so
+    /// The whole family ends here: none of its five ops creates anything, so
     /// none of them needs [crate::results::created]'s second half.
     fn write(&self, py: Python<'_>, op: UpdateOp) -> PyResult<OpResult> {
         let mut doc = self.doc.borrow_mut(py);

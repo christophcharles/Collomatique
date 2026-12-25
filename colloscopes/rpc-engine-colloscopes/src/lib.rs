@@ -121,7 +121,11 @@ fn run_python_repl() -> Result<(), anyhow::Error> {
     )
 }
 
-fn run_python_script(script: String) -> Result<(), anyhow::Error> {
+fn run_python_script(
+    script: String,
+    script_name: String,
+    args: Vec<String>,
+) -> Result<(), anyhow::Error> {
     eprintln!("Receiving file data...");
     let data_msg = send_command(ColloCmdMsg::App(AppCmdMsg::GetData))
         .map_err(|e| anyhow!("Error on GetData: {}", e))?;
@@ -140,6 +144,8 @@ fn run_python_script(script: String) -> Result<(), anyhow::Error> {
     // may solve a document it loaded itself.
     collomatique_python_runner::run_python_script(
         script,
+        &script_name,
+        &args,
         Some(host),
         Some(collomatique_python_runner::EngineExe::Current),
     )?;
@@ -156,7 +162,11 @@ fn run_python_script(script: String) -> Result<(), anyhow::Error> {
 /// need a colloscope document.
 pub fn run_rpc_engine() -> Result<(), anyhow::Error> {
     collomatique_rpc_engine::run_engine::<ColloProtocol, _>(|app| match app {
-        AppInitMsg::RunPythonScript(script) => run_python_script(script),
+        AppInitMsg::RunPythonScript {
+            script,
+            script_name,
+            args,
+        } => run_python_script(script, script_name, args),
         AppInitMsg::StartPythonRepl => run_python_repl(),
     })
 }

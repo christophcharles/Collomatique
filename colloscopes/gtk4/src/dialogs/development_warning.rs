@@ -82,8 +82,8 @@ impl SimpleComponent for Dialog {
                 set_margin_all: 25,
 
                 gtk::Label {
-                    set_label: "<big><b>Attention !</b></big>",
-                    set_use_markup: true,
+                    add_css_class: "title-2",
+                    set_label: "Attention !",
                     set_halign: gtk::Align::Center,
                 },
 
@@ -93,6 +93,7 @@ impl SimpleComponent for Dialog {
                     set_use_markup: true,
                     set_wrap: true,
                     set_halign: gtk::Align::Center,
+                    set_justify: gtk::Justification::Center,
                 },
 
                 // « pour cette version » is not padding: acknowledging one

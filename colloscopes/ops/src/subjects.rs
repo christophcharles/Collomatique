@@ -4,14 +4,19 @@ use super::*;
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub enum SubjectsUpdateOp {
-    AddNewSubject(collomatique_state_colloscopes::subjects::SubjectParameters),
+    AddNewSubject(
+        collomatique_state_colloscopes::subjects::SubjectParameters,
+        Option<collomatique_state_colloscopes::WeekPatternId>,
+    ),
     UpdateSubject(
         collomatique_state_colloscopes::SubjectId,
         collomatique_state_colloscopes::subjects::SubjectParameters,
+        Option<collomatique_state_colloscopes::WeekPatternId>,
     ),
     DeleteSubject(collomatique_state_colloscopes::SubjectId),
     MoveSubjectUp(collomatique_state_colloscopes::SubjectId),
     MoveSubjectDown(collomatique_state_colloscopes::SubjectId),
+    ChangeSubjectPosition(collomatique_state_colloscopes::SubjectId, usize),
     UpdatePeriodStatus(
         collomatique_state_colloscopes::SubjectId,
         collomatique_state_colloscopes::PeriodId,
@@ -22,6 +27,8 @@ pub enum SubjectsUpdateOp {
 #[derive(Clone, Debug, Error, Serialize, Deserialize, PartialEq, Eq)]
 pub enum SubjectsUpdateError {
     #[error(transparent)]
+    AddNewSubject(#[from] AddNewSubjectError),
+    #[error(transparent)]
     UpdateSubject(#[from] UpdateSubjectError),
     #[error(transparent)]
     DeleteSubject(#[from] DeleteSubjectError),
@@ -30,13 +37,23 @@ pub enum SubjectsUpdateError {
     #[error(transparent)]
     MoveSubjectDown(#[from] MoveSubjectDownError),
     #[error(transparent)]
+    ChangeSubjectPosition(#[from] ChangeSubjectPositionError),
+    #[error(transparent)]
     UpdatePeriodStatus(#[from] UpdatePeriodStatusError),
+}
+
+#[derive(Clone, Debug, Error, Serialize, Deserialize, PartialEq, Eq)]
+pub enum AddNewSubjectError {
+    #[error("Week pattern ID {0:?} is invalid")]
+    InvalidWeekPatternId(collomatique_state_colloscopes::WeekPatternId),
 }
 
 #[derive(Clone, Debug, Error, Serialize, Deserialize, PartialEq, Eq)]
 pub enum UpdateSubjectError {
     #[error("Subject ID {0:?} is invalid")]
     InvalidSubjectId(collomatique_state_colloscopes::SubjectId),
+    #[error("Week pattern ID {0:?} is invalid")]
+    InvalidWeekPatternId(collomatique_state_colloscopes::WeekPatternId),
 }
 
 #[derive(Clone, Debug, Error, Serialize, Deserialize, PartialEq, Eq)]
@@ -62,6 +79,14 @@ pub enum MoveSubjectDownError {
 }
 
 #[derive(Clone, Debug, Error, Serialize, Deserialize, PartialEq, Eq)]
+pub enum ChangeSubjectPositionError {
+    #[error("Subject ID {0:?} is invalid")]
+    InvalidSubjectId(collomatique_state_colloscopes::SubjectId),
+    #[error("Position {0} is out of bounds (subject count: {1})")]
+    PositionOutOfBounds(usize, usize),
+}
+
+#[derive(Clone, Debug, Error, Serialize, Deserialize, PartialEq, Eq)]
 pub enum UpdatePeriodStatusError {
     #[error("Subject ID {0:?} is invalid")]
     InvalidSubjectId(collomatique_state_colloscopes::SubjectId),
@@ -70,14 +95,12 @@ pub enum UpdatePeriodStatusError {
 }
 
 impl SubjectsUpdateOp {
-    pub(crate) fn apply_to_session<
-        T: collomatique_state::traits::Manager<Data = Data, Desc = Desc>,
-    >(
+    pub(crate) fn apply_to_session<T: collomatique_state::traits::Manager<Data = Data>>(
         &self,
         session: &mut CascadeSession<T>,
     ) -> Result<Option<collomatique_state_colloscopes::SubjectId>, SubjectsUpdateError> {
         match self {
-            Self::AddNewSubject(params) => {
+            Self::AddNewSubject(params, week_pattern) => {
                 let last_subject = session
                     .get_data()
                     .get_inner_data()
@@ -89,64 +112,114 @@ impl SubjectsUpdateOp {
                     .map(|(id, _)| id);
 
                 let result = session
-                    .apply(
-                        collomatique_state_colloscopes::Op::Subject(
-                            collomatique_state_colloscopes::SubjectOp::AddAfter(
-                                last_subject,
-                                collomatique_state_colloscopes::Subject {
-                                    parameters: params.clone(),
-                                    excluded_periods: BTreeSet::new(),
-                                },
-                            ),
+                    .apply(collomatique_state_colloscopes::Op::Subject(
+                        collomatique_state_colloscopes::SubjectOp::AddAfter(
+                            last_subject,
+                            collomatique_state_colloscopes::Subject {
+                                parameters: params.clone(),
+                                excluded_periods: BTreeSet::new(),
+                                week_pattern: *week_pattern,
+                            },
                         ),
-                        self.get_desc(),
-                    )
-                    // A brand new subject runs on every period, so it names no
-                    // period; and nothing in the document can name *it* yet. The
-                    // anchor is the list's own last subject, read one line above.
-                    .expect("a subject nothing names yet contradicts nothing");
+                    ))
+                    .map_err(|e| {
+                        use collomatique_state_colloscopes::{
+                            Error, FixableInvariant, Reference, WeekPatternRefSite,
+                        };
+                        match &e {
+                            // A brand new subject runs on every period, so it
+                            // names no period; and nothing in the document can
+                            // name *it* yet. The anchor is the list's own last
+                            // subject, read a few lines above. The one thing it
+                            // can be wrong about is the pattern it comes with,
+                            // and that break is not the cascade's to repair: the
+                            // subject goes away again with the rolled-back op, so
+                            // the map finds no subject naming the dead id,
+                            // answers nothing, and the target is convicted.
+                            Error::BrokenInvariants(set) => {
+                                for inv in set {
+                                    if let FixableInvariant::DanglingFk(Reference::WeekPattern {
+                                        target,
+                                        site: WeekPatternRefSite::SubjectWeekPattern(_),
+                                    }) = inv
+                                    {
+                                        return AddNewSubjectError::InvalidWeekPatternId(*target);
+                                    }
+                                }
+                                panic!("Unexpected invariant breaks during AddNewSubject: {set:?}");
+                            }
+                            _ => panic!("Unexpected error during AddNewSubject: {e:?}"),
+                        }
+                    })?;
                 let Some(collomatique_state_colloscopes::NewId::SubjectId(new_id)) = result else {
                     panic!("Unexpected result from SubjectOp::AddAfter");
                 };
                 Ok(Some(new_id))
             }
-            Self::UpdateSubject(subject_id, params) => {
+            Self::UpdateSubject(subject_id, params, week_pattern) => {
                 // An address check, not a cleaning guard: the op carries the
-                // subject's *parameters* only, so the excluded-period set has to
-                // be read off the live subject to be written back unchanged.
-                let current_subject = session
+                // subject's *parameters* and its week pattern, so only the
+                // excluded-period set has to be read off the live subject to be
+                // written back unchanged.
+                let excluded_periods = session
                     .get_data()
                     .get_inner_data()
                     .params
                     .subjects
                     .find_subject(*subject_id)
-                    .ok_or(UpdateSubjectError::InvalidSubjectId(*subject_id))?;
-
-                let excluded_periods = current_subject.excluded_periods.clone();
+                    .ok_or(UpdateSubjectError::InvalidSubjectId(*subject_id))?
+                    .excluded_periods
+                    .clone();
 
                 let result = session
-                    .apply(
-                        collomatique_state_colloscopes::Op::Subject(
-                            collomatique_state_colloscopes::SubjectOp::Update(
-                                *subject_id,
-                                collomatique_state_colloscopes::Subject {
-                                    parameters: params.clone(),
-                                    excluded_periods,
-                                },
-                            ),
+                    .apply(collomatique_state_colloscopes::Op::Subject(
+                        collomatique_state_colloscopes::SubjectOp::Update(
+                            *subject_id,
+                            collomatique_state_colloscopes::Subject {
+                                parameters: params.clone(),
+                                excluded_periods,
+                                week_pattern: *week_pattern,
+                            },
                         ),
-                        self.get_desc(),
-                    )
-                    // Everything new parameters can contradict is material that
-                    // was already there, so the cascade repairs all of it: the
-                    // teachers declared on a subject that no longer holds colles
-                    // lose it, its slots go, its group-list associations, its
-                    // balancing options and the pairing rules naming it are
-                    // dropped. That includes the case the
-                    // old body could not survive — a longer interrogation that
-                    // would push a late slot past midnight kills the slot now
-                    // (`Fix::DeleteOverflowingSlot`) instead of the process.
-                    .expect("the cascade repairs whatever new parameters contradict");
+                    ))
+                    .map_err(|e| {
+                        use collomatique_state_colloscopes::{
+                            Error, FixableInvariant, Reference, WeekPatternRefSite,
+                        };
+                        match &e {
+                            // Everything new parameters can contradict is
+                            // material that was already there, so the cascade
+                            // repairs all of it: the teachers declared on a
+                            // subject that no longer holds colles lose it, its
+                            // slots go, its group-list associations, its
+                            // balancing options and the pairing rules naming it
+                            // are dropped. That includes the case the old body
+                            // could not survive — a longer interrogation that
+                            // would push a late slot past midnight kills the slot
+                            // now (`Fix::DeleteOverflowingSlot`) instead of the
+                            // process — and the colles standing on the weeks a
+                            // new pattern switches off, which the cascade clears.
+                            //
+                            // What it cannot repair is a pattern id that resolves
+                            // to nothing: the subject goes back to its old pattern
+                            // with the rolled-back op, so the map finds no subject
+                            // naming the dead id, answers nothing, and the target
+                            // is convicted.
+                            Error::BrokenInvariants(set) => {
+                                for inv in set {
+                                    if let FixableInvariant::DanglingFk(Reference::WeekPattern {
+                                        target,
+                                        site: WeekPatternRefSite::SubjectWeekPattern(_),
+                                    }) = inv
+                                    {
+                                        return UpdateSubjectError::InvalidWeekPatternId(*target);
+                                    }
+                                }
+                                panic!("Unexpected invariant breaks during UpdateSubject: {set:?}");
+                            }
+                            _ => panic!("Unexpected error during UpdateSubject: {e:?}"),
+                        }
+                    })?;
 
                 assert!(result.is_none());
 
@@ -154,12 +227,9 @@ impl SubjectsUpdateOp {
             }
             Self::DeleteSubject(subject_id) => {
                 let result = session
-                    .apply(
-                        collomatique_state_colloscopes::Op::Subject(
-                            collomatique_state_colloscopes::SubjectOp::Remove(*subject_id),
-                        ),
-                        self.get_desc(),
-                    )
+                    .apply(collomatique_state_colloscopes::Op::Subject(
+                        collomatique_state_colloscopes::SubjectOp::Remove(*subject_id),
+                    ))
                     .map_err(|e| {
                         use collomatique_state_colloscopes::{
                             Error, InvalidOp, PrecheckError, SubjectPrecheckError,
@@ -205,15 +275,12 @@ impl SubjectsUpdateOp {
                 }
 
                 let result = session
-                    .apply(
-                        collomatique_state_colloscopes::Op::Subject(
-                            collomatique_state_colloscopes::SubjectOp::ChangePosition(
-                                *subject_id,
-                                current_position - 1,
-                            ),
+                    .apply(collomatique_state_colloscopes::Op::Subject(
+                        collomatique_state_colloscopes::SubjectOp::ChangePosition(
+                            *subject_id,
+                            current_position - 1,
                         ),
-                        self.get_desc(),
-                    )
+                    ))
                     // The list order is presentation: nothing in the document
                     // depends on where a subject sits in it. Both the id and the
                     // target position are checked just above.
@@ -246,16 +313,50 @@ impl SubjectsUpdateOp {
                 }
 
                 let result = session
-                    .apply(
-                        collomatique_state_colloscopes::Op::Subject(
-                            collomatique_state_colloscopes::SubjectOp::ChangePosition(
-                                *subject_id,
-                                current_position + 1,
-                            ),
+                    .apply(collomatique_state_colloscopes::Op::Subject(
+                        collomatique_state_colloscopes::SubjectOp::ChangePosition(
+                            *subject_id,
+                            current_position + 1,
                         ),
-                        self.get_desc(),
-                    )
+                    ))
                     .expect("moving a subject in the list contradicts nothing");
+
+                assert!(result.is_none());
+
+                Ok(None)
+            }
+            Self::ChangeSubjectPosition(subject_id, new_position) => {
+                let result = session
+                    .apply(collomatique_state_colloscopes::Op::Subject(
+                        collomatique_state_colloscopes::SubjectOp::ChangePosition(
+                            *subject_id,
+                            *new_position,
+                        ),
+                    ))
+                    .map_err(|e| {
+                        use collomatique_state_colloscopes::{
+                            Error, InvalidOp, PrecheckError, SubjectPrecheckError,
+                        };
+                        match &e {
+                            Error::InvalidOp(InvalidOp::Precheck(PrecheckError::Subject(se))) => {
+                                match se {
+                                    SubjectPrecheckError::InvalidSubjectId(id) => {
+                                        ChangeSubjectPositionError::InvalidSubjectId(*id)
+                                    }
+                                    SubjectPrecheckError::PositionOutOfBounds {
+                                        position,
+                                        size,
+                                    } => ChangeSubjectPositionError::PositionOutOfBounds(
+                                        *position, *size,
+                                    ),
+                                    SubjectPrecheckError::SubjectIdAlreadyExists(_) => panic!(
+                                        "Unexpected SubjectPrecheckError during ChangeSubjectPosition: {e:?}"
+                                    ),
+                                }
+                            }
+                            _ => panic!("Unexpected error during ChangeSubjectPosition: {e:?}"),
+                        }
+                    })?;
 
                 assert!(result.is_none());
 
@@ -292,12 +393,9 @@ impl SubjectsUpdateOp {
                 }
 
                 let result = session
-                    .apply(
-                        collomatique_state_colloscopes::Op::Subject(
-                            collomatique_state_colloscopes::SubjectOp::Update(*subject_id, subject),
-                        ),
-                        self.get_desc(),
-                    )
+                    .apply(collomatique_state_colloscopes::Op::Subject(
+                        collomatique_state_colloscopes::SubjectOp::Update(*subject_id, subject),
+                    ))
                     // Taking the subject off a period cannot be refused: the
                     // enrolments, the colles and the group-list association it
                     // holds there are all pre-existing material, and the cascade
@@ -312,24 +410,24 @@ impl SubjectsUpdateOp {
         }
     }
 
-    pub fn get_desc(&self) -> (OpCategory, String) {
-        (
-            OpCategory::Subjects,
-            match self {
-                SubjectsUpdateOp::AddNewSubject(_desc) => "Ajouter une matière".into(),
-                SubjectsUpdateOp::UpdateSubject(_id, _desc) => "Modifier une matière".into(),
-                SubjectsUpdateOp::DeleteSubject(_id) => "Supprimer une matière".into(),
-                SubjectsUpdateOp::MoveSubjectUp(_id) => "Remonter une matière".into(),
-                SubjectsUpdateOp::MoveSubjectDown(_id) => "Descendre une matière".into(),
-                Self::UpdatePeriodStatus(_subject_id, _period_id, status) => {
-                    if *status {
-                        "Dispenser une matière sur une période".into()
-                    } else {
-                        "Ne pas dispenser une matière sur une période".into()
-                    }
+    pub fn get_desc(&self) -> String {
+        match self {
+            SubjectsUpdateOp::AddNewSubject(_desc, _week_pattern) => "Ajouter une matière".into(),
+            SubjectsUpdateOp::UpdateSubject(_id, _desc, _week_pattern) => {
+                "Modifier une matière".into()
+            }
+            SubjectsUpdateOp::DeleteSubject(_id) => "Supprimer une matière".into(),
+            SubjectsUpdateOp::MoveSubjectUp(_id) => "Remonter une matière".into(),
+            SubjectsUpdateOp::MoveSubjectDown(_id) => "Descendre une matière".into(),
+            SubjectsUpdateOp::ChangeSubjectPosition(_id, _pos) => "Déplacer une matière".into(),
+            Self::UpdatePeriodStatus(_subject_id, _period_id, status) => {
+                if *status {
+                    "Dispenser une matière sur une période".into()
+                } else {
+                    "Ne pas dispenser une matière sur une période".into()
                 }
-            },
-        )
+            }
+        }
     }
 }
 
@@ -373,11 +471,12 @@ mod tests {
     use collomatique_state::traits::Manager;
     use collomatique_state_colloscopes::{
         AssignmentOp, BalancingOp, ColloscopeOp, Fix, GroupListOp, IncompatOp, NewId, Op,
-        PairingOp, SlotOp, SubjectOp, TeacherOp,
-        ids::{Id, IncompatId, PeriodId, SlotId, SubjectId, TeacherId, WeekId},
+        PairingOp, SlotOp, SubjectOp, TeacherOp, WeekPatternOp,
+        ids::{Id, IncompatId, PeriodId, SlotId, SubjectId, TeacherId, WeekId, WeekPatternId},
         pairings::{PairingRule, RulePart},
         subjects::{Subject, SubjectParameters},
         teachers::Teacher,
+        week_patterns::WeekPattern,
     };
 
     fn subject_by_name(data: &Data, name: &str) -> SubjectId {
@@ -579,14 +678,18 @@ mod tests {
         unsafe { PeriodId::new(1u64 << 40) }
     }
 
+    fn dangling_week_pattern() -> WeekPatternId {
+        unsafe { WeekPatternId::new(1u64 << 40) }
+    }
+
     /// Replays `ops` on a clone of `base`: the document a fixture expects,
     /// written as the elementary ops it expects the cascade to have landed —
     /// each of them valid in that order, exactly as the cascade lands them.
-    fn expected_document(base: &AppState<Data, Desc>, ops: Vec<Op>) -> AppState<Data, Desc> {
+    fn expected_document(base: &AppState<Data, String>, ops: Vec<Op>) -> AppState<Data, String> {
         let mut expected = base.clone();
         for op in ops {
             expected
-                .apply(op, (OpCategory::Subjects, "Expected".into()))
+                .apply(op, "Expected".into())
                 .expect("each expected op lands in the order the cascade landed it");
         }
 
@@ -596,9 +699,9 @@ mod tests {
     /// Runs one op alone on `base` and hands back what the document became and
     /// what the cascade had to repair on the way.
     fn apply_alone(
-        base: &AppState<Data, Desc>,
+        base: &AppState<Data, String>,
         op: &SubjectsUpdateOp,
-    ) -> (AppState<Data, Desc>, Vec<CascadeWarning>) {
+    ) -> (AppState<Data, String>, Vec<CascadeWarning>) {
         let mut session = CascadeSession::new(base.clone());
         op.apply_to_session(&mut session)
             .unwrap_or_else(|e| panic!("{op:?} should land, got {e:?}"));
@@ -616,7 +719,7 @@ mod tests {
         added.name = "Botanique".into();
 
         let mut session = CascadeSession::new(base.clone());
-        let op = SubjectsUpdateOp::AddNewSubject(added.clone());
+        let op = SubjectsUpdateOp::AddNewSubject(added.clone(), None);
         let new_id = op
             .apply_to_session(&mut session)
             .expect("a fresh subject names nothing");
@@ -629,6 +732,7 @@ mod tests {
             Subject {
                 parameters: added,
                 excluded_periods: BTreeSet::new(),
+                week_pattern: None,
             },
         );
         assert_eq!(
@@ -640,25 +744,47 @@ mod tests {
 
     /// Renaming touches nothing anything else depends on. Worth its own
     /// fixture because the op replaces the *whole* subject: the excluded-period
-    /// set the payload does not carry has to be read off the live subject and
-    /// written back untouched.
+    /// set and the week pattern the payload does not carry have to be read off
+    /// the live subject and written back untouched.
     #[test]
     fn renaming_a_subject_warns_about_nothing() {
         let mut base = hogwarts();
         let potions = subject_by_name(base.get_data(), "Potions");
         let first_period = period_at(base.get_data(), 0);
+        let last_week = base
+            .get_data()
+            .get_inner_data()
+            .params
+            .week_ids()
+            .last()
+            .expect("the fixture has weeks");
+        let NewId::WeekPatternId(pattern) = base
+            .apply(
+                Op::WeekPattern(WeekPatternOp::Add(WeekPattern {
+                    name: "Pause colles".into(),
+                    excluded_weeks: BTreeSet::from([last_week]),
+                })),
+                "Préparation".into(),
+            )
+            .expect("a pattern naming a live week breaks nothing")
+            .expect("adding a week pattern issues an id")
+        else {
+            panic!("WeekPatternOp::Add should issue a week pattern id");
+        };
 
-        // A subject that skips a period, so the fixture can see the set survive
-        // an update that says nothing about it. Emptying the enrolment row and
-        // dropping the association first is what makes the exclusion legal.
+        // A subject that skips a period and follows a pattern. The exclusion is
+        // the field the op does not carry, so the fixture sees it survive an
+        // update that says nothing about it; the pattern is carried, and the
+        // fixture sees the op hand it back unchanged. Emptying the enrolment row
+        // and dropping the association first is what makes the exclusion legal.
         base.apply(
             Op::Assignment(AssignmentOp::SetRow(first_period, potions, BTreeSet::new())),
-            (OpCategory::Assignments, "Préparation".into()),
+            "Préparation".into(),
         )
         .expect("emptying an enrolment row breaks nothing");
         base.apply(
             Op::GroupList(GroupListOp::AssignToSubject(first_period, potions, None)),
-            (OpCategory::GroupLists, "Préparation".into()),
+            "Préparation".into(),
         )
         .expect("dropping an association breaks nothing");
         base.apply(
@@ -667,16 +793,17 @@ mod tests {
                 Subject {
                     parameters: params_of(base.get_data(), potions),
                     excluded_periods: BTreeSet::from([first_period]),
+                    week_pattern: Some(pattern),
                 },
             )),
-            (OpCategory::Subjects, "Préparation".into()),
+            "Préparation".into(),
         )
         .expect("the period was emptied of everything the subject had on it");
 
         let mut renamed = params_of(base.get_data(), potions);
         renamed.name = "Potions et poisons".into();
 
-        let op = SubjectsUpdateOp::UpdateSubject(potions, renamed.clone());
+        let op = SubjectsUpdateOp::UpdateSubject(potions, renamed.clone(), Some(pattern));
         let (state, warnings) = apply_alone(&base, &op);
 
         assert!(warnings.is_empty(), "nothing to repair: {warnings:?}");
@@ -689,6 +816,7 @@ mod tests {
                     Subject {
                         parameters: renamed,
                         excluded_periods: BTreeSet::from([first_period]),
+                        week_pattern: Some(pattern),
                     },
                 ))],
             )
@@ -730,7 +858,7 @@ mod tests {
         let NewId::PairingRuleId(pairing) = base
             .apply(
                 Op::Pairing(PairingOp::Add(rule(potions, metamorphose))),
-                (OpCategory::Pairings, "Amorce".into()),
+                "Amorce".into(),
             )
             .expect("both subjects are live and run interrogations")
             .expect("adding a pairing rule issues an id")
@@ -756,7 +884,7 @@ mod tests {
         let mut without_colles = params_of(base.get_data(), potions);
         without_colles.interrogation_parameters = None;
 
-        let op = SubjectsUpdateOp::UpdateSubject(potions, without_colles.clone());
+        let op = SubjectsUpdateOp::UpdateSubject(potions, without_colles.clone(), None);
         let (state, warnings) = apply_alone(&base, &op);
 
         let mut expected_fixes: Vec<_> = slots
@@ -796,6 +924,7 @@ mod tests {
             Subject {
                 parameters: without_colles,
                 excluded_periods: BTreeSet::new(),
+                week_pattern: None,
             },
         )));
         assert_eq!(
@@ -838,7 +967,7 @@ mod tests {
             .expect("the fixture's Potions runs interrogations")
             .duration = long;
 
-        let op = SubjectsUpdateOp::UpdateSubject(potions, stretched.clone());
+        let op = SubjectsUpdateOp::UpdateSubject(potions, stretched.clone(), None);
         let (state, warnings) = apply_alone(&base, &op);
 
         assert_eq!(
@@ -858,6 +987,7 @@ mod tests {
                         Subject {
                             parameters: stretched,
                             excluded_periods: BTreeSet::new(),
+                            week_pattern: None,
                         },
                     )),
                 ],
@@ -903,7 +1033,7 @@ mod tests {
                     *week,
                     BTreeSet::from([0]),
                 )),
-                (OpCategory::Colloscope, "Préparation".into()),
+                "Préparation".into(),
             )
             .expect("a group of the associated list may be placed on an active week");
         }
@@ -944,6 +1074,7 @@ mod tests {
             Subject {
                 parameters: params_of(base.get_data(), potions),
                 excluded_periods: BTreeSet::from([first_period]),
+                week_pattern: None,
             },
         )));
         assert_eq!(
@@ -967,7 +1098,7 @@ mod tests {
         SubjectsUpdateOp::UpdatePeriodStatus(potions, first_period, true)
             .apply_to_session(&mut session)
             .expect("re-including a period contradicts nothing");
-        let (state, warnings) = session.commit((OpCategory::Subjects, "Aller-retour".into()));
+        let (state, warnings) = session.commit("Aller-retour".into());
 
         assert_eq!(
             fixes(&warnings),
@@ -988,6 +1119,177 @@ mod tests {
             BTreeSet::new(),
             "the subject runs on every period again",
         );
+    }
+
+    /// A subject's week pattern switches weeks off for *every* slot it holds,
+    /// as strongly as a period it does not run on: the colles already written
+    /// on a week the pattern excludes are pre-existing material, so the cascade
+    /// clears them and the op lands. The colle on the week the pattern leaves
+    /// alone stays where it is — the pattern is an exception set, not a
+    /// timetable.
+    ///
+    /// Hogwarts carries no colloscope, so the setup writes the two colles on
+    /// the first Potions slot, exactly as the period-status fixture does.
+    #[test]
+    fn giving_a_subject_a_week_pattern_clears_the_colles_it_switches_off() {
+        let mut base = hogwarts();
+        let potions = subject_by_name(base.get_data(), "Potions");
+        let first_period = period_at(base.get_data(), 0);
+        let slot = slots_of_subject(base.get_data(), potions)[0];
+        let weeks = writable_weeks(base.get_data(), slot, first_period);
+        assert_eq!(
+            weeks.len(),
+            2,
+            "the first period opens with two weeks without colles",
+        );
+        for week in &weeks {
+            base.apply(
+                Op::Colloscope(ColloscopeOp::SetInterrogation(
+                    slot,
+                    *week,
+                    BTreeSet::from([0]),
+                )),
+                "Préparation".into(),
+            )
+            .expect("a group of the associated list may be placed on an active week");
+        }
+        let NewId::WeekPatternId(pattern) = base
+            .apply(
+                Op::WeekPattern(WeekPatternOp::Add(WeekPattern {
+                    name: "Pause colles".into(),
+                    excluded_weeks: BTreeSet::from([weeks[0]]),
+                })),
+                "Préparation".into(),
+            )
+            .expect("a pattern naming a live week breaks nothing")
+            .expect("adding a week pattern issues an id")
+        else {
+            panic!("WeekPatternOp::Add should issue a week pattern id");
+        };
+
+        let op = SubjectsUpdateOp::UpdateSubject(
+            potions,
+            params_of(base.get_data(), potions),
+            Some(pattern),
+        );
+        let (state, warnings) = apply_alone(&base, &op);
+
+        assert_eq!(
+            fixes(&warnings),
+            vec![Fix::ClearInterrogationCell {
+                slot,
+                week: weeks[0],
+            }],
+        );
+
+        let mut following = subject_of(base.get_data(), potions);
+        following.week_pattern = Some(pattern);
+        assert_eq!(
+            state.get_data(),
+            expected_document(
+                &base,
+                vec![
+                    Op::Colloscope(ColloscopeOp::SetInterrogation(
+                        slot,
+                        weeks[0],
+                        BTreeSet::new()
+                    )),
+                    Op::Subject(SubjectOp::Update(potions, following)),
+                ],
+            )
+            .get_data(),
+        );
+        assert!(
+            state
+                .get_data()
+                .get_inner_data()
+                .colloscope
+                .interrogation(slot, weeks[1])
+                .is_some(),
+            "the colle on the week the pattern leaves alone stays",
+        );
+    }
+
+    /// Taking the pattern back off only ever *widens* what the subject allows,
+    /// so there is nothing to repair — the mirror of putting a subject back on
+    /// a period.
+    #[test]
+    fn clearing_a_subject_week_pattern_warns_about_nothing() {
+        let mut base = hogwarts();
+        let potions = subject_by_name(base.get_data(), "Potions");
+        let first_week = base
+            .get_data()
+            .get_inner_data()
+            .params
+            .week_ids()
+            .next()
+            .expect("the fixture has weeks");
+        let NewId::WeekPatternId(pattern) = base
+            .apply(
+                Op::WeekPattern(WeekPatternOp::Add(WeekPattern {
+                    name: "Pause colles".into(),
+                    excluded_weeks: BTreeSet::from([first_week]),
+                })),
+                "Préparation".into(),
+            )
+            .expect("a pattern naming a live week breaks nothing")
+            .expect("adding a week pattern issues an id")
+        else {
+            panic!("WeekPatternOp::Add should issue a week pattern id");
+        };
+
+        let params = params_of(base.get_data(), potions);
+
+        let mut session = CascadeSession::new(base.clone());
+        SubjectsUpdateOp::UpdateSubject(potions, params.clone(), Some(pattern))
+            .apply_to_session(&mut session)
+            .expect("the subject may follow a live pattern");
+        SubjectsUpdateOp::UpdateSubject(potions, params, None)
+            .apply_to_session(&mut session)
+            .expect("dropping the pattern contradicts nothing");
+        let (state, warnings) = session.commit("Aller-retour".into());
+
+        assert!(
+            warnings.is_empty(),
+            "the fixture holds no colle, so neither op repairs anything: {warnings:?}",
+        );
+        assert_eq!(
+            subject_of(state.get_data(), potions).week_pattern,
+            None,
+            "the subject follows no pattern again",
+        );
+    }
+
+    /// A pattern id no document issued cannot be repaired away, on either of
+    /// the two ops that carry one: the updated subject goes back to the pattern
+    /// it had with the rolled-back op and the added one goes away entirely, so
+    /// in both cases the map has no subject naming the dead id and the op is
+    /// convicted.
+    #[test]
+    fn a_dead_week_pattern_id_is_rejected_by_both_ops_that_carry_one() {
+        let base = hogwarts();
+        let potions = subject_by_name(base.get_data(), "Potions");
+        let params = params_of(base.get_data(), potions);
+        let dangling = dangling_week_pattern();
+
+        let mut session = CascadeSession::new(base.clone());
+
+        assert_eq!(
+            SubjectsUpdateOp::UpdateSubject(potions, params.clone(), Some(dangling))
+                .apply_to_session(&mut session)
+                .unwrap_err(),
+            SubjectsUpdateError::UpdateSubject(UpdateSubjectError::InvalidWeekPatternId(dangling)),
+        );
+        assert_eq!(
+            SubjectsUpdateOp::AddNewSubject(params, Some(dangling))
+                .apply_to_session(&mut session)
+                .unwrap_err(),
+            SubjectsUpdateError::AddNewSubject(AddNewSubjectError::InvalidWeekPatternId(dangling)),
+        );
+
+        assert_eq!(session.get_data(), base.get_data());
+        let (_state, warnings) = session.commit("Rien".into());
+        assert!(warnings.is_empty(), "nothing was applied: {warnings:?}");
     }
 
     /// The removal, with all eight reference sites at once. Hogwarts gives
@@ -1030,7 +1332,7 @@ mod tests {
         let NewId::IncompatId(incompat) = base
             .apply(
                 Op::Incompat(IncompatOp::Add(incompat)),
-                (OpCategory::Incompatibilities, "Préparation".into()),
+                "Préparation".into(),
             )
             .expect("an incompatibility may be built on any live subject")
             .expect("adding an incompatibility issues an id")
@@ -1040,7 +1342,7 @@ mod tests {
         let NewId::PairingRuleId(as_antecedent) = base
             .apply(
                 Op::Pairing(PairingOp::Add(rule(potions, divination))),
-                (OpCategory::Pairings, "Préparation".into()),
+                "Préparation".into(),
             )
             .expect("both subjects are live")
             .expect("adding a pairing rule issues an id")
@@ -1050,7 +1352,7 @@ mod tests {
         let NewId::PairingRuleId(as_consequent) = base
             .apply(
                 Op::Pairing(PairingOp::Add(rule(divination, potions))),
-                (OpCategory::Pairings, "Préparation".into()),
+                "Préparation".into(),
             )
             .expect("both subjects are live")
             .expect("adding a pairing rule issues an id")
@@ -1179,10 +1481,71 @@ mod tests {
         assert_eq!(session.get_data(), base.get_data());
     }
 
+    /// Direct repositioning moves a subject to any valid index — forward,
+    /// backward, or in place — and repairs nothing.
+    #[test]
+    fn changing_subject_position_reorders_directly_and_warns_about_nothing() {
+        let base = hogwarts();
+        let order = subject_order(base.get_data());
+        let len = order.len();
+        assert!(len >= 3, "the fixture should have at least three subjects");
+        let first = order[0];
+
+        // Forward: 0 -> last
+        let forward = SubjectsUpdateOp::ChangeSubjectPosition(first, len - 1);
+        let (state, warnings) = apply_alone(&base, &forward);
+        assert!(warnings.is_empty(), "nothing to repair: {warnings:?}");
+        let mut expected_forward = order[1..].to_vec();
+        expected_forward.push(first);
+        assert_eq!(subject_order(state.get_data()), expected_forward);
+
+        // Backward: last -> 0
+        let backward = SubjectsUpdateOp::ChangeSubjectPosition(first, 0);
+        let (state, warnings) = apply_alone(&state, &backward);
+        assert!(warnings.is_empty(), "nothing to repair: {warnings:?}");
+        assert_eq!(subject_order(state.get_data()), order);
+
+        // Same index (no-op)
+        let same = SubjectsUpdateOp::ChangeSubjectPosition(order[1], 1);
+        let (state, warnings) = apply_alone(&state, &same);
+        assert!(warnings.is_empty(), "nothing to repair: {warnings:?}");
+        assert_eq!(subject_order(state.get_data()), order);
+    }
+
+    /// Out-of-bounds positions are refused cleanly without touching the state.
+    #[test]
+    fn changing_subject_position_out_of_bounds_is_refused() {
+        let base = hogwarts();
+        let order = subject_order(base.get_data());
+        let len = order.len();
+        let first = order[0];
+
+        let mut session = CascadeSession::new(base.clone());
+
+        assert_eq!(
+            SubjectsUpdateOp::ChangeSubjectPosition(first, len)
+                .apply_to_session(&mut session)
+                .unwrap_err(),
+            SubjectsUpdateError::ChangeSubjectPosition(
+                ChangeSubjectPositionError::PositionOutOfBounds(len, len),
+            ),
+        );
+        assert_eq!(
+            SubjectsUpdateOp::ChangeSubjectPosition(first, len + 5)
+                .apply_to_session(&mut session)
+                .unwrap_err(),
+            SubjectsUpdateError::ChangeSubjectPosition(
+                ChangeSubjectPositionError::PositionOutOfBounds(len + 5, len),
+            ),
+        );
+
+        assert_eq!(session.get_data(), base.get_data());
+    }
+
     /// Every op that names an existing subject, on an id no document issued.
-    /// Four of the five answer from the family's own address check; the
-    /// removal is the one that lets the state layer's precheck answer and
-    /// translates it. A rejected op changes nothing and logs nothing.
+    /// Four of the six answer from the family's own address check; the
+    /// removal and direct move let the state layer's precheck answer and
+    /// translate it. A rejected op changes nothing and logs nothing.
     #[test]
     fn a_dead_subject_id_is_rejected_by_every_op_that_names_one() {
         let base = hogwarts();
@@ -1193,7 +1556,7 @@ mod tests {
         let mut session = CascadeSession::new(base.clone());
 
         assert_eq!(
-            SubjectsUpdateOp::UpdateSubject(dangling, params)
+            SubjectsUpdateOp::UpdateSubject(dangling, params, None)
                 .apply_to_session(&mut session)
                 .unwrap_err(),
             SubjectsUpdateError::UpdateSubject(UpdateSubjectError::InvalidSubjectId(dangling)),
@@ -1217,6 +1580,22 @@ mod tests {
             SubjectsUpdateError::MoveSubjectDown(MoveSubjectDownError::InvalidSubjectId(dangling)),
         );
         assert_eq!(
+            SubjectsUpdateOp::ChangeSubjectPosition(dangling, 0)
+                .apply_to_session(&mut session)
+                .unwrap_err(),
+            SubjectsUpdateError::ChangeSubjectPosition(
+                ChangeSubjectPositionError::InvalidSubjectId(dangling),
+            ),
+        );
+        assert_eq!(
+            SubjectsUpdateOp::ChangeSubjectPosition(dangling, 999)
+                .apply_to_session(&mut session)
+                .unwrap_err(),
+            SubjectsUpdateError::ChangeSubjectPosition(
+                ChangeSubjectPositionError::InvalidSubjectId(dangling),
+            ),
+        );
+        assert_eq!(
             SubjectsUpdateOp::UpdatePeriodStatus(dangling, first_period, false)
                 .apply_to_session(&mut session)
                 .unwrap_err(),
@@ -1226,7 +1605,7 @@ mod tests {
         );
 
         assert_eq!(session.get_data(), base.get_data());
-        let (_state, warnings) = session.commit((OpCategory::Subjects, "Rien".into()));
+        let (_state, warnings) = session.commit("Rien".into());
         assert!(warnings.is_empty(), "nothing was applied: {warnings:?}");
     }
 

@@ -14,7 +14,7 @@ use collomatique_state_colloscopes::{
     Data, GroupListOp, IncompatOp, JoinedRulePart, NewId, NonEmptyRangeInclusive, Op, PairingOp,
     PeriodOp, SlotOp, SlotPairingOp, StudentOp, Subject, SubjectInterrogationParameters, SubjectOp,
     SubjectParameters, SubjectPeriodicity, TeacherOp, WeekOp, WeekPatternOp,
-    group_lists::{GroupList, GroupListFilling, GroupListParameters},
+    group_lists::{GroupList, GroupListParameters},
     ids::{
         GroupListId, Id, IncompatId, PairingRuleId, PeriodId, SlotId, SlotPairingRuleId, StudentId,
         SubjectId, TeacherId, WeekId, WeekPatternId,
@@ -53,6 +53,7 @@ fn interrogation_subject(name: &str) -> Subject {
             }),
         },
         excluded_periods: BTreeSet::new(),
+        week_pattern: None,
     }
 }
 
@@ -187,14 +188,15 @@ fn build_document(app: &mut AppState<Data, String>) -> Built {
             slots: vec![],
             minimum_free_slots: NonZeroU32::new(1).unwrap(),
             week_pattern_id: Some(week_pattern),
+            level: collomatique_state_colloscopes::IncompatLevel::Hard,
         })),
         NewId::IncompatId,
         "add incompat"
     );
     let group_list = apply_new!(
-        Op::GroupList(GroupListOp::Add(
-            GroupList::new(one_group_params("GL"), GroupListFilling::default()).unwrap(),
-        )),
+        Op::GroupList(GroupListOp::Add(GroupList::from_params(one_group_params(
+            "GL"
+        )))),
         NewId::GroupListId,
         "add group list"
     );

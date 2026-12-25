@@ -1,6 +1,10 @@
 //! Spec-2 decode submodule
 //!
-//! This module builds an [InnerData] from the raw entries of a spec-2
+//! The name is historical: the pipeline reads spec-2 files and every
+//! later revision, each of which is a superset — a block introduced by
+//! spec 3 simply carries its own `minimum_spec_version`.
+//!
+//! This module builds an [InnerData] from the raw entries of such a
 //! document, in two layers:
 //!
 //! 1. [collect_blocks]: sort the entries into typed blocks. Unknown
@@ -21,21 +25,16 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 
-use super::{Caveat, DecodeError, IdKind, RowKey};
+use super::{Caveat, DecodeError, IdKind, LegacyDataIgnored, RowKey};
 use crate::format::{self, BlockName, Blocks};
 use crate::json::{CURRENT_SPEC_VERSION, RawEntry, Version};
 
 use collomatique_state_colloscopes as mem;
 use mem::ids::Id;
 use mem::{
-    GroupListId, InnerData, PairingRuleId, PeriodId, SlotId, SlotPairingRuleId, StudentId,
-    SubjectId, TeacherId, WeekId, WeekPatternId,
+    GroupListId, IncompatId, InnerData, PairingRuleId, PeriodId, SlotId, SlotPairingRuleId,
+    StudentId, SubjectId, TeacherId, WeekId, WeekPatternId,
 };
-
-/// Every spec-2 block name declares these canonical envelope values
-/// (spec §2); they are frozen with the block names themselves.
-const CANONICAL_MINIMUM_SPEC_VERSION: u32 = 2;
-const CANONICAL_NEEDED_ENTRY: bool = true;
 
 pub fn decode(
     entries: &[RawEntry],
@@ -49,7 +48,7 @@ pub fn decode(
     // the in-memory invariant gate. Running that gate is the caller's
     // business: whoever needs a Data decides what a rejection — a bug in
     // this crate, not a bad file — means for them.
-    reconstruct(blocks)
+    reconstruct(blocks, caveats)
 }
 
 fn store_block<T>(slot: &mut Option<T>, value: T, name: &'static str) -> Result<(), DecodeError> {
@@ -83,6 +82,12 @@ impl format::Blocks {
             Block::Balancing(b) => store_block(&mut self.balancing, b, name),
             Block::Colloscope(b) => store_block(&mut self.colloscope, b, name),
             Block::ExportConfig(b) => store_block(&mut self.export_config, b, name),
+            Block::SubjectWeekPatterns(b) => store_block(&mut self.subject_week_patterns, b, name),
+            Block::DisplayConfig(b) => store_block(&mut self.display_config, b, name),
+            Block::IncompatLevels(b) => store_block(&mut self.incompat_levels, b, name),
+            Block::IncompatOverrides(b) => store_block(&mut self.incompat_overrides, b, name),
+            Block::ExportSettings(b) => store_block(&mut self.export_settings, b, name),
+            Block::UnifiedGroupLists(b) => store_block(&mut self.unified_group_lists, b, name),
         }
     }
 }
@@ -124,8 +129,10 @@ fn collect_blocks(
             continue;
         };
 
-        if entry.minimum_spec_version != CANONICAL_MINIMUM_SPEC_VERSION
-            || entry.needed_entry != CANONICAL_NEEDED_ENTRY
+        // Both canonical envelope values are frozen per block name (spec §2):
+        // see the two `BlockName::canonical_*` methods.
+        if entry.minimum_spec_version != block_name.canonical_spec_version()
+            || entry.needed_entry != block_name.canonical_needed_entry()
         {
             return Err(DecodeError::MismatchedSpecRequirementInEntry(
                 block_name.as_str(),
@@ -141,6 +148,32 @@ fn collect_blocks(
                 });
             }
         }
+    }
+
+    // Spec §2 / §4.16: legacy `ExportConfig` cannot coexist with either of
+    // its spec-3 replacements (`DisplayConfig`, `ExportSettings`).
+    if blocks.export_config.is_some() {
+        if blocks.display_config.is_some() {
+            return Err(DecodeError::ConflictingBlocks {
+                first: BlockName::ExportConfig.as_str(),
+                second: BlockName::DisplayConfig.as_str(),
+            });
+        }
+        if blocks.export_settings.is_some() {
+            return Err(DecodeError::ConflictingBlocks {
+                first: BlockName::ExportConfig.as_str(),
+                second: BlockName::ExportSettings.as_str(),
+            });
+        }
+    }
+
+    // Spec §2 / §4.9 / §4.22: legacy `GroupLists` cannot coexist with its
+    // spec-3 replacement `UnifiedGroupLists`.
+    if blocks.group_lists.is_some() && blocks.unified_group_lists.is_some() {
+        return Err(DecodeError::ConflictingBlocks {
+            first: BlockName::GroupLists.as_str(),
+            second: BlockName::UnifiedGroupLists.as_str(),
+        });
     }
 
     Ok(blocks)
@@ -268,9 +301,23 @@ fn for_each_defining_id(blocks: &Blocks, f: &mut impl FnMut(&'static str, u64)) 
             f(BlockName::SlotPairings.as_str(), slot_pairing.id);
         }
     }
+    if let Some(b) = &blocks.unified_group_lists {
+        for group_list in b.iter() {
+            f(BlockName::UnifiedGroupLists.as_str(), group_list.id);
+        }
+    }
 }
 
-fn reconstruct(blocks: Blocks) -> Result<InnerData, DecodeError> {
+/// Metadata extracted from a spec-2 `GroupLists` block for cross-block
+/// validation against `Colloscope` and post-validation migration caveats.
+#[derive(Default)]
+struct LegacyGroupListsMeta {
+    prefilled_ids: BTreeSet<GroupListId>,
+    prefilled_placements: BTreeMap<GroupListId, BTreeMap<StudentId, u32>>,
+    automatic_excluded: BTreeMap<GroupListId, BTreeSet<StudentId>>,
+}
+
+fn reconstruct(blocks: Blocks, caveats: &mut BTreeSet<Caveat>) -> Result<InnerData, DecodeError> {
     // The two id-space rules of spec §3 in one walk over the defining ids:
     // every id is at most 2^63 - 1, and an id value is defined at most once
     // across the whole file. Same-block duplicates keep the established
@@ -303,7 +350,7 @@ fn reconstruct(blocks: Blocks) -> Result<InnerData, DecodeError> {
         return Err(error);
     }
     let (periods, weeks) = reconstruct_periods(blocks.general_planning.unwrap_or_default())?;
-    let subjects = reconstruct_subjects(blocks.subjects.unwrap_or_default(), &periods)?;
+    let mut subjects = reconstruct_subjects(blocks.subjects.unwrap_or_default(), &periods)?;
     let teachers = reconstruct_teachers(blocks.teachers.unwrap_or_default(), &subjects)?;
     let students = reconstruct_students(blocks.students.unwrap_or_default(), &periods)?;
     let assignments = reconstruct_assignments(
@@ -314,24 +361,50 @@ fn reconstruct(blocks: Blocks) -> Result<InnerData, DecodeError> {
     )?;
     let week_patterns =
         reconstruct_week_patterns(blocks.week_patterns.unwrap_or_default(), &weeks)?;
+    // The subject rows are complete only once the week patterns exist, so
+    // the `SubjectWeekPatterns` block is applied on top of them here rather
+    // than inside `reconstruct_subjects`.
+    reconstruct_subject_week_patterns(
+        blocks.subject_week_patterns.unwrap_or_default(),
+        &mut subjects,
+        &week_patterns,
+    )?;
     let slots = reconstruct_slots(
         blocks.slots.unwrap_or_default(),
         &subjects,
         &teachers,
         &week_patterns,
     )?;
-    let incompats = reconstruct_incompats(
+    let mut incompats = reconstruct_incompats(
         blocks.incompatibilities.unwrap_or_default(),
         &subjects,
         &week_patterns,
     )?;
-    let group_lists = reconstruct_group_lists(
-        blocks.group_lists.unwrap_or_default(),
-        blocks.group_list_associations.unwrap_or_default(),
+    reconstruct_incompat_levels(blocks.incompat_levels.unwrap_or_default(), &mut incompats)?;
+    reconstruct_incompat_overrides(
+        blocks.incompat_overrides.unwrap_or_default(),
+        &mut incompats,
         &periods,
-        &subjects,
         &students,
+        &assignments,
     )?;
+    let (group_lists, legacy_group_lists_meta) = if let Some(unified) = blocks.unified_group_lists {
+        let group_lists = reconstruct_unified_group_lists(
+            unified,
+            blocks.group_list_associations.unwrap_or_default(),
+            &periods,
+            &subjects,
+        )?;
+        (group_lists, LegacyGroupListsMeta::default())
+    } else {
+        reconstruct_legacy_group_lists(
+            blocks.group_lists.unwrap_or_default(),
+            blocks.group_list_associations.unwrap_or_default(),
+            &periods,
+            &subjects,
+            &students,
+        )?
+    };
     let settings = reconstruct_settings(blocks.settings.unwrap_or_default(), &students)?;
     let pairings = reconstruct_pairings(blocks.pairings.unwrap_or_default(), &subjects, &periods)?;
     let slot_pairings =
@@ -355,12 +428,54 @@ fn reconstruct(blocks: Blocks) -> Result<InnerData, DecodeError> {
         balancing,
     };
 
-    let colloscope = reconstruct_colloscope(blocks.colloscope.unwrap_or_default(), &params)?;
-    let export_config = reconstruct_export_config(blocks.export_config.unwrap_or_default());
+    let colloscope = reconstruct_colloscope(
+        blocks.colloscope.unwrap_or_default(),
+        &params,
+        &legacy_group_lists_meta,
+    )?;
+
+    let (display_config, export_config) = if let Some(legacy) = blocks.export_config {
+        migrate_legacy_export_config(legacy, &params, caveats)
+    } else {
+        let display_config = reconstruct_display_config(
+            blocks.display_config.unwrap_or_default(),
+            &params.weeks,
+            &params.slots,
+        )?;
+        let export_config = reconstruct_export_settings(blocks.export_settings.unwrap_or_default());
+        (display_config, export_config)
+    };
+
+    // Emit migration caveats for spec-2 automatic group lists whose
+    // `excluded_students` complement differs from the derived concerned set
+    // S(L), only after all fallible reconstruction steps have succeeded so
+    // `caveats` is never mutated on an `Err` path.
+    if !legacy_group_lists_meta.automatic_excluded.is_empty() {
+        let all_students: BTreeSet<StudentId> = params.students.student_map.keys().collect();
+        for (gl_id, excluded) in &legacy_group_lists_meta.automatic_excluded {
+            let legacy_included: BTreeSet<StudentId> =
+                all_students.difference(excluded).copied().collect();
+            let concerned = params.concerned_students_for_group_list(*gl_id);
+            if legacy_included != concerned {
+                let group_list_name = params
+                    .group_lists
+                    .group_list_map
+                    .get(gl_id)
+                    .expect("group list exists")
+                    .params()
+                    .name
+                    .clone();
+                caveats.insert(Caveat::LegacyDataIgnored(
+                    LegacyDataIgnored::GroupListExcludedStudents { group_list_name },
+                ));
+            }
+        }
+    }
 
     Ok(InnerData {
         params,
         colloscope,
+        display_config,
         export_config,
     })
 }
@@ -444,6 +559,7 @@ fn reconstruct_subjects(
                         .map(interrogation_parameters),
                 },
                 excluded_periods: id_set(subject.excluded_periods),
+                week_pattern: None,
             },
         ));
     }
@@ -681,6 +797,41 @@ fn reconstruct_week_patterns(
     Ok(mem::week_patterns::WeekPatterns { week_pattern_map })
 }
 
+fn reconstruct_subject_week_patterns(
+    block: format::subject_week_patterns::SubjectWeekPatterns,
+    subjects: &mut mem::subjects::Subjects,
+    week_patterns: &mem::week_patterns::WeekPatterns,
+) -> Result<(), DecodeError> {
+    for row in block.into_inner() {
+        if week_patterns
+            .week_pattern_map
+            .get(&id::<WeekPatternId>(row.week_pattern_id))
+            .is_none()
+        {
+            return Err(DecodeError::DanglingReference {
+                block: BlockName::SubjectWeekPatterns.as_str(),
+                row: RowKey::Id(row.subject_id),
+                referenced: IdKind::WeekPattern,
+                id: row.week_pattern_id,
+            });
+        }
+        let Some(subject) = subjects
+            .ordered_subject_list
+            .get_mut(&id::<SubjectId>(row.subject_id))
+        else {
+            return Err(DecodeError::DanglingReference {
+                block: BlockName::SubjectWeekPatterns.as_str(),
+                row: RowKey::Id(row.subject_id),
+                referenced: IdKind::Subject,
+                id: row.subject_id,
+            });
+        };
+        subject.week_pattern = Some(id(row.week_pattern_id));
+    }
+
+    Ok(())
+}
+
 fn reconstruct_slots(
     block: format::slots::Slots,
     subjects: &mem::subjects::Subjects,
@@ -780,6 +931,68 @@ fn reconstruct_slots(
     })
 }
 
+fn text_orientation(
+    orientation: format::display_config::TextOrientation,
+) -> mem::display_config::TextOrientation {
+    match orientation {
+        format::display_config::TextOrientation::Horizontal => {
+            mem::display_config::TextOrientation::Horizontal
+        }
+        format::display_config::TextOrientation::Vertical => {
+            mem::display_config::TextOrientation::Vertical
+        }
+    }
+}
+
+fn reconstruct_display_config(
+    block: format::display_config::DisplayConfig,
+    weeks: &mem::weeks::Weeks,
+    slots: &mem::slots::Slots,
+) -> Result<mem::display_config::DisplayConfig, DecodeError> {
+    let mut week_colors = BTreeMap::new();
+    for row in block.week_colors.into_inner() {
+        let week_id = id::<WeekId>(row.week_id);
+        if weeks.find_week(week_id).is_none() {
+            return Err(DecodeError::DanglingReference {
+                block: BlockName::DisplayConfig.as_str(),
+                row: RowKey::Id(row.week_id),
+                referenced: IdKind::Week,
+                id: row.week_id,
+            });
+        }
+        week_colors.insert(week_id, color(row.color));
+    }
+
+    let mut slot_orientations = BTreeMap::new();
+    for row in block.slot_orientations.into_inner() {
+        let slot_id = id::<SlotId>(row.slot_id);
+        if slots.find_slot(slot_id).is_none() {
+            return Err(DecodeError::DanglingReference {
+                block: BlockName::DisplayConfig.as_str(),
+                row: RowKey::Id(row.slot_id),
+                referenced: IdKind::Slot,
+                id: row.slot_id,
+            });
+        }
+        slot_orientations.insert(slot_id, text_orientation(row.orientation));
+    }
+
+    Ok(mem::display_config::DisplayConfig {
+        palette: mem::display_config::DisplayPalette {
+            background_color: color(block.background_color),
+            stripes_color_enabled: block.stripes_color_enabled,
+            stripes_color: color(block.stripes_color),
+            no_interrogation_color: color(block.no_interrogation_color),
+            annotation_color_enabled: block.annotation_color_enabled,
+            annotation_color: color(block.annotation_color),
+            incompat_violation_color_enabled: block.incompat_violation_color_enabled,
+            incompat_violation_color: color(block.incompat_violation_color),
+        },
+        week_colors: week_colors.into(),
+        slot_orientations: slot_orientations.into(),
+    })
+}
+
 fn reconstruct_incompats(
     block: format::incompatibilities::Incompatibilities,
     subjects: &mem::subjects::Subjects,
@@ -840,28 +1053,156 @@ fn reconstruct_incompats(
                 slots,
                 minimum_free_slots: row.minimum_free_slots,
                 week_pattern_id: row.week_pattern_id.map(id),
+                level: mem::IncompatLevel::Hard,
             },
         );
     }
 
     Ok(mem::incompats::Incompats {
         incompat_map: incompat_map.into(),
+        overrides: Default::default(),
     })
 }
 
-fn reconstruct_group_lists(
+fn incompat_level(level: format::incompat_levels::IncompatLevel) -> mem::IncompatLevel {
+    match level {
+        format::incompat_levels::IncompatLevel::Hard => mem::IncompatLevel::Hard,
+        format::incompat_levels::IncompatLevel::Soft => mem::IncompatLevel::Soft,
+        format::incompat_levels::IncompatLevel::NotEnforced => mem::IncompatLevel::NotEnforced,
+    }
+}
+
+fn reconstruct_incompat_levels(
+    block: format::incompat_levels::IncompatLevels,
+    incompats: &mut mem::incompats::Incompats,
+) -> Result<(), DecodeError> {
+    for row in block.into_inner() {
+        let Some(incompat) = incompats
+            .incompat_map
+            .get_mut(&id::<IncompatId>(row.incompat_id))
+        else {
+            return Err(DecodeError::DanglingReference {
+                block: BlockName::IncompatLevels.as_str(),
+                row: RowKey::Id(row.incompat_id),
+                referenced: IdKind::Incompat,
+                id: row.incompat_id,
+            });
+        };
+        incompat.level = incompat_level(row.level);
+    }
+
+    Ok(())
+}
+
+fn reconstruct_incompat_overrides(
+    block: format::incompat_overrides::IncompatOverrides,
+    incompats: &mut mem::incompats::Incompats,
+    periods: &mem::periods::Periods,
+    students: &mem::students::Students,
+    assignments: &mem::assignments::Assignments,
+) -> Result<(), DecodeError> {
+    let mut overrides = BTreeMap::new();
+    for row in block.into_inner() {
+        let row_key = RowKey::PeriodStudentIncompat {
+            period_id: row.period_id,
+            student_id: row.student_id,
+            incompat_id: row.incompat_id,
+        };
+        let period_id = id::<PeriodId>(row.period_id);
+        if periods.find_period_position(period_id).is_none() {
+            return Err(DecodeError::DanglingReference {
+                block: BlockName::IncompatOverrides.as_str(),
+                row: row_key,
+                referenced: IdKind::Period,
+                id: row.period_id,
+            });
+        }
+        let student_id = id::<StudentId>(row.student_id);
+        if students.student_map.get(&student_id).is_none() {
+            return Err(DecodeError::DanglingReference {
+                block: BlockName::IncompatOverrides.as_str(),
+                row: row_key,
+                referenced: IdKind::Student,
+                id: row.student_id,
+            });
+        }
+        let incompat_id = id::<IncompatId>(row.incompat_id);
+        let Some(incompat) = incompats.incompat_map.get(&incompat_id) else {
+            return Err(DecodeError::DanglingReference {
+                block: BlockName::IncompatOverrides.as_str(),
+                row: row_key,
+                referenced: IdKind::Incompat,
+                id: row.incompat_id,
+            });
+        };
+        // §4.20: the student must be assigned to the incompatibility's
+        // subject on the period. Deliberately not coupled to the
+        // incompatibility's week pattern.
+        if !assignments
+            .students(period_id, incompat.subject_id)
+            .is_some_and(|s| s.contains(&student_id))
+        {
+            return Err(DecodeError::IncompatOverrideStudentNotAssigned {
+                period_id: row.period_id,
+                student_id: row.student_id,
+                incompat_id: row.incompat_id,
+            });
+        }
+        overrides.insert(
+            (period_id, student_id, incompat_id),
+            incompat_level(row.level),
+        );
+    }
+
+    incompats.overrides = overrides.into();
+    Ok(())
+}
+
+fn reconstruct_unified_group_lists(
+    block: format::unified_group_lists::UnifiedGroupLists,
+    associations: format::group_list_associations::GroupListAssociations,
+    periods: &mem::periods::Periods,
+    subjects: &mem::subjects::Subjects,
+) -> Result<mem::group_lists::GroupLists, DecodeError> {
+    let mut group_list_map = BTreeMap::new();
+    for group_list in block.into_inner() {
+        let group_list_id = id::<GroupListId>(group_list.id);
+        let params = mem::group_lists::GroupListParameters {
+            name: group_list.name,
+            students_per_group: range(group_list.students_per_group),
+            group_names: group_list.group_names,
+        };
+        group_list_map.insert(
+            group_list_id,
+            mem::group_lists::GroupList::from_params(params),
+        );
+    }
+
+    let subjects_associations =
+        reconstruct_group_list_associations(associations, periods, subjects, &group_list_map)?;
+
+    Ok(mem::group_lists::GroupLists {
+        group_list_map: group_list_map.into(),
+        subjects_associations: subjects_associations.into(),
+    })
+}
+
+fn reconstruct_legacy_group_lists(
     block: format::group_lists::GroupLists,
     associations: format::group_list_associations::GroupListAssociations,
     periods: &mem::periods::Periods,
     subjects: &mem::subjects::Subjects,
     students: &mem::students::Students,
-) -> Result<mem::group_lists::GroupLists, DecodeError> {
+) -> Result<(mem::group_lists::GroupLists, LegacyGroupListsMeta), DecodeError> {
     let mut group_list_map = BTreeMap::new();
+    let mut meta = LegacyGroupListsMeta::default();
     for group_list in block.into_inner() {
         let raw_id = group_list.id;
+        let group_list_id = id::<GroupListId>(raw_id);
+        let group_count = group_list.group_names.len();
         // The student ids of the filling, kept raw so they can be checked
-        // after the internal seal below (same order as the pairings block:
-        // seal first, then references).
+        // after the spec-2 prefilled consistency checks below (same order as
+        // the pairings block: internal consistency first, then references).
         let raw_students: Vec<u64> = match &group_list.filling {
             format::group_lists::Filling::Prefilled(prefilled) => prefilled
                 .groups
@@ -872,22 +1213,32 @@ fn reconstruct_group_lists(
                 automatic.excluded_students.iter().copied().collect()
             }
         };
-        let filling = match group_list.filling {
+        enum LegacyFilling {
+            Prefilled(BTreeMap<StudentId, u32>),
+            Automatic(BTreeSet<StudentId>),
+        }
+        let legacy_filling = match group_list.filling {
             format::group_lists::Filling::Prefilled(prefilled) => {
-                mem::group_lists::GroupListFilling::Prefilled {
-                    groups: prefilled
-                        .groups
-                        .into_iter()
-                        .map(|group| mem::group_lists::PrefilledGroup {
-                            students: id_set(group.students),
-                        })
-                        .collect(),
+                if prefilled.groups.len() != group_count {
+                    return Err(DecodeError::InconsistentGroupList(raw_id));
                 }
+                let mut placements = BTreeMap::new();
+                for (group_idx, group) in prefilled.groups.into_iter().enumerate() {
+                    let group_num = u32::try_from(group_idx)
+                        .map_err(|_| DecodeError::InconsistentGroupList(raw_id))?;
+                    for student_raw in group.students.into_inner() {
+                        if placements
+                            .insert(id::<StudentId>(student_raw), group_num)
+                            .is_some()
+                        {
+                            return Err(DecodeError::InconsistentGroupList(raw_id));
+                        }
+                    }
+                }
+                LegacyFilling::Prefilled(placements)
             }
             format::group_lists::Filling::Automatic(automatic) => {
-                mem::group_lists::GroupListFilling::Automatic {
-                    excluded_students: id_set(automatic.excluded_students),
-                }
+                LegacyFilling::Automatic(id_set(automatic.excluded_students))
             }
         };
         let params = mem::group_lists::GroupListParameters {
@@ -895,10 +1246,7 @@ fn reconstruct_group_lists(
             students_per_group: range(group_list.students_per_group),
             group_names: group_list.group_names,
         };
-        // Honest decode: an inconsistent (params, filling) pair is a hard
-        // error here rather than being caught later by layer 3.
-        let value = mem::group_lists::GroupList::new(params, filling)
-            .map_err(|_| DecodeError::InconsistentGroupList(raw_id))?;
+        let value = mem::group_lists::GroupList::from_params(params);
         for student_raw in raw_students {
             if students
                 .student_map
@@ -913,9 +1261,38 @@ fn reconstruct_group_lists(
                 });
             }
         }
-        group_list_map.insert(id::<GroupListId>(raw_id), value);
+        match legacy_filling {
+            LegacyFilling::Prefilled(placements) => {
+                meta.prefilled_ids.insert(group_list_id);
+                if !placements.is_empty() {
+                    meta.prefilled_placements.insert(group_list_id, placements);
+                }
+            }
+            LegacyFilling::Automatic(excluded) => {
+                meta.automatic_excluded.insert(group_list_id, excluded);
+            }
+        }
+        group_list_map.insert(group_list_id, value);
     }
 
+    let subjects_associations =
+        reconstruct_group_list_associations(associations, periods, subjects, &group_list_map)?;
+
+    Ok((
+        mem::group_lists::GroupLists {
+            group_list_map: group_list_map.into(),
+            subjects_associations: subjects_associations.into(),
+        },
+        meta,
+    ))
+}
+
+fn reconstruct_group_list_associations(
+    associations: format::group_list_associations::GroupListAssociations,
+    periods: &mem::periods::Periods,
+    subjects: &mem::subjects::Subjects,
+    group_list_map: &BTreeMap<GroupListId, mem::group_lists::GroupList>,
+) -> Result<BTreeMap<(PeriodId, SubjectId), GroupListId>, DecodeError> {
     // The associations table is sparse: one row per associated
     // `(period, subject)` (spec §4.10).
     let mut subjects_associations = BTreeMap::new();
@@ -973,10 +1350,7 @@ fn reconstruct_group_lists(
         );
     }
 
-    Ok(mem::group_lists::GroupLists {
-        group_list_map: group_list_map.into(),
-        subjects_associations: subjects_associations.into(),
-    })
+    Ok(subjects_associations)
 }
 
 fn limits(limits: format::settings::Limits) -> mem::settings::Limits {
@@ -1197,6 +1571,7 @@ fn reconstruct_balancing(
 fn reconstruct_colloscope(
     block: format::colloscope::Colloscope,
     params: &mem::colloscope_params::Parameters,
+    legacy_meta: &LegacyGroupListsMeta,
 ) -> Result<mem::colloscopes::Colloscope, DecodeError> {
     let interrogations = block.interrogations.into_inner();
     let filled_group_lists = block.group_lists;
@@ -1272,23 +1647,18 @@ fn reconstruct_colloscope(
     for row in filled_group_lists.into_inner() {
         let group_list_id = id::<GroupListId>(row.group_list_id);
         let Some(group_list) = params.group_lists.group_list_map.get(&group_list_id) else {
-            // Only automatic group lists carry placements.
             return Err(DecodeError::InvalidColloscopeGroupList(row.group_list_id));
         };
-        if group_list.is_prefilled() {
-            // A prefilled list's composition lives in the GroupLists block.
+        if legacy_meta.prefilled_ids.contains(&group_list_id) {
+            // In spec 2, a prefilled list's composition lives in the GroupLists block.
             return Err(DecodeError::InvalidColloscopeGroupList(row.group_list_id));
         }
-        let excluded_students = group_list.filling().excluded_students();
+        let excluded_students = legacy_meta.automatic_excluded.get(&group_list_id);
         let group_count = group_list.params().group_names.len() as u32;
         let mut placements: BTreeMap<StudentId, u32> = BTreeMap::new();
         for placement in row.students.into_inner() {
-            if params
-                .students
-                .student_map
-                .get(&id::<StudentId>(placement.student_id))
-                .is_none()
-            {
+            let student_id = id::<StudentId>(placement.student_id);
+            if params.students.student_map.get(&student_id).is_none() {
                 return Err(DecodeError::DanglingReference {
                     block: BlockName::Colloscope.as_str(),
                     row: RowKey::Id(row.group_list_id),
@@ -1296,10 +1666,9 @@ fn reconstruct_colloscope(
                     id: placement.student_id,
                 });
             }
-            // §4.15: the placed student is not excluded from the list, and
-            // the group number is within the list's bounds — checked in the
-            // invariant sweep's declaration order.
-            if excluded_students.contains(&id::<StudentId>(placement.student_id)) {
+            // Spec 2 §4.15: for legacy automatic group lists, a placed student
+            // cannot be in the list's excluded_students set.
+            if excluded_students.is_some_and(|excl| excl.contains(&student_id)) {
                 return Err(DecodeError::ColloscopeStudentExcluded {
                     group_list_id: row.group_list_id,
                     student_id: placement.student_id,
@@ -1313,18 +1682,22 @@ fn reconstruct_colloscope(
                     group_count,
                 });
             }
-            placements.insert(id::<StudentId>(placement.student_id), placement.group);
+            placements.insert(student_id, placement.group);
         }
         if !placements.is_empty() {
             colloscope.set_group_list(group_list_id, placements);
         }
     }
 
+    for (group_list_id, placements) in &legacy_meta.prefilled_placements {
+        colloscope.set_group_list(*group_list_id, placements.clone());
+    }
+
     Ok(colloscope)
 }
 
-fn color(color: format::scalars::Color) -> mem::export_config::Color {
-    mem::export_config::Color {
+fn color(color: format::scalars::Color) -> mem::display_config::Color {
+    mem::display_config::Color {
         red: color.red,
         green: color.green,
         blue: color.blue,
@@ -1355,19 +1728,54 @@ fn per_student_groups_config(
     }
 }
 
-fn reconstruct_export_config(
-    block: format::export_config::ExportConfig,
+fn teacher_name_format(
+    format: format::export_settings::TeacherNameFormat,
+) -> mem::export_config::TeacherNameFormat {
+    match format {
+        format::export_settings::TeacherNameFormat::SurnameOnly => {
+            mem::export_config::TeacherNameFormat::SurnameOnly
+        }
+        format::export_settings::TeacherNameFormat::FirstnameOnly => {
+            mem::export_config::TeacherNameFormat::FirstnameOnly
+        }
+        format::export_settings::TeacherNameFormat::SurnameFirstname => {
+            mem::export_config::TeacherNameFormat::SurnameFirstname
+        }
+        format::export_settings::TeacherNameFormat::FirstnameSurname => {
+            mem::export_config::TeacherNameFormat::FirstnameSurname
+        }
+        format::export_settings::TeacherNameFormat::InitialSurname => {
+            mem::export_config::TeacherNameFormat::InitialSurname
+        }
+    }
+}
+
+fn student_name_format(
+    format: format::export_settings::StudentNameFormat,
+) -> mem::export_config::StudentNameFormat {
+    match format {
+        format::export_settings::StudentNameFormat::SurnameAndFirstname => {
+            mem::export_config::StudentNameFormat::SurnameAndFirstname
+        }
+        format::export_settings::StudentNameFormat::SurnameOnly => {
+            mem::export_config::StudentNameFormat::SurnameOnly
+        }
+        format::export_settings::StudentNameFormat::FirstnameOnly => {
+            mem::export_config::StudentNameFormat::FirstnameOnly
+        }
+    }
+}
+
+fn reconstruct_export_settings(
+    block: format::export_settings::ExportSettings,
 ) -> mem::export_config::ExportConfig {
     mem::export_config::ExportConfig {
         global: mem::export_config::GlobalConfig {
-            background_color: color(block.global.background_color),
-            stripes_color_enabled: block.global.stripes_color_enabled,
-            stripes_color: color(block.global.stripes_color),
+            teacher_name_format: teacher_name_format(block.global.teacher_name_format),
+            student_name_format: student_name_format(block.global.student_name_format),
         },
         colloscope_enabled: block.colloscope_enabled,
         all_groups_enabled: block.all_groups_enabled,
-        automatic_groups_enabled: block.automatic_groups_enabled,
-        prefilled_groups_enabled: block.prefilled_groups_enabled,
         per_group_list_enabled: block.per_group_list_enabled,
         colloscope_config: mem::export_config::ColloscopeConfig {
             sheet_name: block.colloscope_config.sheet_name,
@@ -1378,22 +1786,11 @@ fn reconstruct_export_config(
             teacher_tel_enabled: block.colloscope_config.teacher_tel_enabled,
             teacher_tel: block.colloscope_config.teacher_tel,
             orientation: orientation(block.colloscope_config.orientation),
+            display_periods: block.colloscope_config.display_periods,
             display_week_dates: block.colloscope_config.display_week_dates,
             display_annotations: block.colloscope_config.display_annotations,
-            no_interrogation_color: color(block.colloscope_config.no_interrogation_color),
-            annotation_color_enabled: block.colloscope_config.annotation_color_enabled,
-            annotation_color: color(block.colloscope_config.annotation_color),
-            extra_colors: block
-                .colloscope_config
-                .extra_colors
-                .into_inner()
-                .into_iter()
-                .map(|extra| (extra.name, color(extra.color)))
-                .collect(),
         },
         all_groups_config: per_student_groups_config(block.all_groups_config),
-        automatic_groups_config: per_student_groups_config(block.automatic_groups_config),
-        prefilled_groups_config: per_student_groups_config(block.prefilled_groups_config),
         per_group_list_config: mem::export_config::PerGroupListConfig {
             orientation: orientation(block.per_group_list_config.orientation),
             show_emails: block.per_group_list_config.show_emails,
@@ -1401,4 +1798,100 @@ fn reconstruct_export_config(
             center_vertically: block.per_group_list_config.center_vertically,
         },
     }
+}
+
+fn migrate_legacy_export_config(
+    legacy: format::export_config::ExportConfig,
+    params: &mem::colloscope_params::Parameters,
+    caveats: &mut BTreeSet<Caveat>,
+) -> (
+    mem::display_config::DisplayConfig,
+    mem::export_config::ExportConfig,
+) {
+    let default_palette = mem::display_config::DisplayPalette::default();
+    let palette = mem::display_config::DisplayPalette {
+        background_color: color(legacy.global.background_color),
+        stripes_color_enabled: legacy.global.stripes_color_enabled,
+        stripes_color: color(legacy.global.stripes_color),
+        no_interrogation_color: color(legacy.colloscope_config.no_interrogation_color),
+        annotation_color_enabled: legacy.colloscope_config.annotation_color_enabled,
+        annotation_color: color(legacy.colloscope_config.annotation_color),
+        incompat_violation_color_enabled: default_palette.incompat_violation_color_enabled,
+        incompat_violation_color: default_palette.incompat_violation_color,
+    };
+
+    let extra_colors: BTreeMap<String, mem::display_config::Color> = legacy
+        .colloscope_config
+        .extra_colors
+        .into_inner()
+        .into_iter()
+        .map(|extra| (extra.name, color(extra.color)))
+        .collect();
+
+    let mut week_colors = BTreeMap::new();
+    for (_period_id, week_id, week) in params.walk_weeks() {
+        if let Some(annotation) = &week.annotation
+            && let Some(&week_color) = extra_colors.get(annotation.as_str())
+        {
+            week_colors.insert(week_id, week_color);
+        }
+    }
+
+    let display_config = mem::display_config::DisplayConfig {
+        palette,
+        week_colors: week_colors.into(),
+        slot_orientations: Default::default(),
+    };
+
+    let (all_groups_enabled, all_groups_config) =
+        if !legacy.prefilled_groups_enabled && !legacy.automatic_groups_enabled {
+            (
+                legacy.all_groups_enabled,
+                per_student_groups_config(legacy.all_groups_config),
+            )
+        } else {
+            caveats.insert(Caveat::LegacyDataIgnored(
+                LegacyDataIgnored::SplitGroupExportSheets,
+            ));
+            let chosen = if legacy.all_groups_enabled {
+                legacy.all_groups_config
+            } else if legacy.prefilled_groups_enabled {
+                legacy.prefilled_groups_config
+            } else {
+                legacy.automatic_groups_config
+            };
+            (true, per_student_groups_config(chosen))
+        };
+
+    let export_config = mem::export_config::ExportConfig {
+        global: mem::export_config::GlobalConfig {
+            teacher_name_format: mem::export_config::TeacherNameFormat::SurnameOnly,
+            student_name_format: mem::export_config::StudentNameFormat::SurnameAndFirstname,
+        },
+        colloscope_enabled: legacy.colloscope_enabled,
+        all_groups_enabled,
+        per_group_list_enabled: legacy.per_group_list_enabled,
+        colloscope_config: mem::export_config::ColloscopeConfig {
+            sheet_name: legacy.colloscope_config.sheet_name,
+            extra_info_column_enabled: legacy.colloscope_config.extra_info_column_enabled,
+            extra_info_column_name: legacy.colloscope_config.extra_info_column_name,
+            teacher_email_enabled: legacy.colloscope_config.teacher_email_enabled,
+            teacher_email: legacy.colloscope_config.teacher_email,
+            teacher_tel_enabled: legacy.colloscope_config.teacher_tel_enabled,
+            teacher_tel: legacy.colloscope_config.teacher_tel,
+            orientation: orientation(legacy.colloscope_config.orientation),
+            display_periods: true,
+            display_week_dates: legacy.colloscope_config.display_week_dates,
+            display_annotations: legacy.colloscope_config.display_annotations,
+        },
+        all_groups_config,
+        per_group_list_config: mem::export_config::PerGroupListConfig {
+            orientation: orientation(legacy.per_group_list_config.orientation),
+            show_emails: legacy.per_group_list_config.show_emails,
+            show_tel: legacy.per_group_list_config.show_tel,
+            center_vertically: legacy.per_group_list_config.center_vertically,
+        },
+    };
+
+    (display_config, export_config)
 }

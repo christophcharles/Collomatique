@@ -4,13 +4,13 @@
 //! workflow, every test is committed *before* the corresponding fix and
 //! was verified to fail against the unfixed code.
 
-use collomatique_ops::{GeneralPlanningUpdateOp, OpCategory, SubjectsUpdateOp, UpdateOp};
+use collomatique_ops::{GeneralPlanningUpdateOp, SubjectsUpdateOp, UpdateOp};
 use collomatique_state::{AppState, traits::Manager};
 use collomatique_state_colloscopes::{
     ColloscopeOp, Data, Fix, GroupListOp, NewId, NonEmptyRangeInclusive, Op, PeriodOp, SlotOp,
     Subject, SubjectInterrogationParameters, SubjectOp, SubjectParameters, SubjectPeriodicity,
     TeacherOp, WeekOp,
-    group_lists::{GroupList, GroupListFilling, GroupListParameters},
+    group_lists::{GroupList, GroupListParameters},
     ids::PeriodId,
     slots::Slot,
     teachers::Teacher,
@@ -19,15 +19,13 @@ use collomatique_state_colloscopes::{
 use std::collections::BTreeSet;
 use std::num::NonZeroU32;
 
-type Desc = (OpCategory, String);
-
-fn desc(text: &str) -> Desc {
-    (OpCategory::None, text.to_string())
+fn desc(text: &str) -> String {
+    text.to_string()
 }
 
 /// Creates a front period with `weeks` trivially-active weeks, spliced in one
 /// at a time via the `WeekOp` family — periods are created empty.
-fn add_active_period(app: &mut AppState<Data, Desc>, weeks: usize) -> PeriodId {
+fn add_active_period(app: &mut AppState<Data, String>, weeks: usize) -> PeriodId {
     let period = match app.apply(Op::Period(PeriodOp::AddFront), desc("Add period")) {
         Ok(Some(NewId::PeriodId(id))) => id,
         other => panic!("adding a period should return a period id, got {other:?}"),
@@ -57,7 +55,7 @@ fn add_active_period(app: &mut AppState<Data, Desc>, weeks: usize) -> PeriodId {
 /// is what the fix list below reads back.
 #[test]
 fn shrinking_a_period_cleans_colloscope_on_removed_weeks() {
-    let mut app_state = AppState::<_, Desc>::new(Data::new());
+    let mut app_state = AppState::<_, String>::new(Data::new());
 
     // A three-week period; we will later shrink it down to two weeks and
     // put a non-empty interrogation on the third (doomed) week.
@@ -86,6 +84,7 @@ fn shrinking_a_period_cleans_colloscope_on_removed_weeks() {
                     }),
                 },
                 excluded_periods: BTreeSet::new(),
+                week_pattern: None,
             },
         )),
         desc("Add subject"),
@@ -129,9 +128,9 @@ fn shrinking_a_period_cleans_colloscope_on_removed_weeks() {
     // A group list associated with the subject so that group number 0 is
     // a valid assignment in an interrogation.
     let Ok(Some(NewId::GroupListId(group_list_id))) = app_state.apply(
-        Op::GroupList(GroupListOp::Add(
-            GroupList::new(GroupListParameters::default(), GroupListFilling::default()).unwrap(),
-        )),
+        Op::GroupList(GroupListOp::Add(GroupList::from_params(
+            GroupListParameters::default(),
+        ))),
         desc("Add group list"),
     ) else {
         panic!("Unexpected result after adding the group list");
@@ -238,7 +237,7 @@ fn lone_interrogation_parameters(name: &str) -> SubjectParameters {
 /// subjects created before any slot).
 #[test]
 fn removing_interrogations_from_zero_slot_subject_does_not_panic() {
-    let mut app_state = AppState::<_, Desc>::new(Data::new());
+    let mut app_state = AppState::<_, String>::new(Data::new());
 
     let period_id = add_active_period(&mut app_state, 2);
     let _ = period_id;
@@ -249,6 +248,7 @@ fn removing_interrogations_from_zero_slot_subject_does_not_panic() {
             Subject {
                 parameters: lone_interrogation_parameters("Math"),
                 excluded_periods: BTreeSet::new(),
+                week_pattern: None,
             },
         )),
         desc("Add subject"),
@@ -262,9 +262,11 @@ fn removing_interrogations_from_zero_slot_subject_does_not_panic() {
     let mut new_params = lone_interrogation_parameters("Math");
     new_params.interrogation_parameters = None;
 
-    UpdateOp::Subjects(SubjectsUpdateOp::UpdateSubject(subject_id, new_params))
-        .dry_apply(&app_state)
-        .expect("removing interrogations from a zero-slot subject must succeed, not panic");
+    UpdateOp::Subjects(SubjectsUpdateOp::UpdateSubject(
+        subject_id, new_params, None,
+    ))
+    .dry_apply(&app_state)
+    .expect("removing interrogations from a zero-slot subject must succeed, not panic");
 }
 
 /// Excluding a zero-slot interrogation subject from a period must not panic.
@@ -274,7 +276,7 @@ fn removing_interrogations_from_zero_slot_subject_does_not_panic() {
 /// panics under the sparse ordering when the subject has no slots.
 #[test]
 fn excluding_zero_slot_subject_from_period_does_not_panic() {
-    let mut app_state = AppState::<_, Desc>::new(Data::new());
+    let mut app_state = AppState::<_, String>::new(Data::new());
 
     let period_id = add_active_period(&mut app_state, 2);
 
@@ -284,6 +286,7 @@ fn excluding_zero_slot_subject_from_period_does_not_panic() {
             Subject {
                 parameters: lone_interrogation_parameters("Math"),
                 excluded_periods: BTreeSet::new(),
+                week_pattern: None,
             },
         )),
         desc("Add subject"),

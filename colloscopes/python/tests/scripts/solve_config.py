@@ -2,16 +2,13 @@ import dataclasses
 
 import collomatique
 
-# `source` is a throwaway copy of the document the value commits built for the
-# two filling shapes: two periods, an automatic group list and a prefilled one
-# side by side. Both shapes are needed here — a solve config speaks about the
-# automatic list, and naming the prefilled one is one of the refusals.
+# `source` is a throwaway copy of the synthetic group-lists document: two
+# periods and two group lists (one without placements, one with placements).
+# Every group list is eligible for solve configuration.
 doc = collomatique.load(source)
 
 first_period, second_period = list(doc.periods)
-group_list_list = list(doc.group_lists)
-automatic = next(gl for gl in group_list_list if gl.groups is None)
-prefilled = next(gl for gl in group_list_list if gl.groups is not None)
+first_list, second_list = list(doc.group_lists)
 
 # The field order of each class, which is what a positional call depends on.
 assert [f.name for f in dataclasses.fields(collomatique.PeriodSolveConfig)] == [
@@ -45,13 +42,13 @@ assert bare.objectify_cross_fixed_period == 1000.0
 assert bare.l1_anchor_weight == 1000.0
 assert collomatique.PeriodSolveConfig() == collomatique.PeriodSolveConfig(True, False)
 assert collomatique.GroupListSolveConfig() == collomatique.GroupListSolveConfig(
-    True, False
+    False, False
 )
 
 # A config that says something about everything it can: the first period
-# pinned and believed, the second recomputed and anchored, the automatic list
-# recomputed and anchored, the cross-period constraints kept hard, and an
-# anchor that prices nothing.
+# pinned and believed, the second recomputed and anchored, both group lists
+# configured (the first recomputed and anchored, the second recomputed freely),
+# the cross-period constraints kept hard, and an anchor that prices nothing.
 spelled_out = collomatique.ColloscopeSolveConfig(
     periods={
         first_period: collomatique.PeriodSolveConfig(
@@ -62,9 +59,10 @@ spelled_out = collomatique.ColloscopeSolveConfig(
         ),
     },
     group_lists={
-        automatic: collomatique.GroupListSolveConfig(
-            previous_values_as_objective=True
+        first_list: collomatique.GroupListSolveConfig(
+            recompute=True, previous_values_as_objective=True
         ),
+        second_list: collomatique.GroupListSolveConfig(recompute=True),
     },
     objectify_cross_fixed_period=None,
     l1_anchor_weight=0.0,
@@ -75,11 +73,11 @@ spelled_out = collomatique.ColloscopeSolveConfig(
 # compare equal, because a handle and an id hash differently.
 by_handle = collomatique.ColloscopeSolveConfig(
     periods={first_period: collomatique.PeriodSolveConfig(recompute=False)},
-    group_lists={automatic: collomatique.GroupListSolveConfig(recompute=False)},
+    group_lists={first_list: collomatique.GroupListSolveConfig(recompute=False)},
 )
 by_id = collomatique.ColloscopeSolveConfig(
     periods={first_period.id: collomatique.PeriodSolveConfig(recompute=False)},
-    group_lists={automatic.id: collomatique.GroupListSolveConfig(recompute=False)},
+    group_lists={first_list.id: collomatique.GroupListSolveConfig(recompute=False)},
 )
 assert by_handle != by_id
 
@@ -95,16 +93,11 @@ named_twice = collomatique.ColloscopeSolveConfig(
     },
 )
 
-# A prefilled list has no groups to work out, so it has no solve to configure.
-prefilled_list = collomatique.ColloscopeSolveConfig(
-    group_lists={prefilled: collomatique.GroupListSolveConfig()},
-)
-
 # The one combination that means nothing: a list that is not recomputed keeps
 # its groups, so there is nothing left for an anchor to hold on to.
 nothing_to_anchor = collomatique.ColloscopeSolveConfig(
     group_lists={
-        automatic: collomatique.GroupListSolveConfig(
+        first_list: collomatique.GroupListSolveConfig(
             recompute=False, previous_values_as_objective=True
         )
     },

@@ -232,7 +232,7 @@ $RustToolchain = 'stable-x86_64-pc-windows-msvc'
 # The tool that builds GTK and libadwaita. Pinned, unlike the bare command in
 # gvsbuild's documentation: everything else in this build is pinned, and a tool
 # that decides what the whole GTK stack is has no business moving on its own.
-$GvsbuildVersion = '2026.8.0'
+$GvsbuildVersion = '2026.12.0'
 
 # ---------------------------------------------------------------------------
 # Helpers

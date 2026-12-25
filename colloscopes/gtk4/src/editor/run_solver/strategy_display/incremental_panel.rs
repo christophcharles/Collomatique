@@ -1,7 +1,7 @@
 use std::time::{Duration, Instant};
 
 use gtk::prelude::{BoxExt, OrientableExt, WidgetExt};
-use relm4::{ComponentParts, ComponentSender, RelmWidgetExt, SimpleComponent, gtk};
+use relm4::{ComponentParts, ComponentSender, SimpleComponent, gtk};
 
 use collomatique_strategies::{IncrementalProgressData, NoObjectiveSolveProgress};
 
@@ -62,19 +62,19 @@ impl SimpleComponent for IncrementalPanel {
         #[root]
         gtk::Box {
             set_orientation: gtk::Orientation::Vertical,
-            set_margin_all: 5,
             set_hexpand: true,
             set_vexpand: true,
             set_halign: gtk::Align::Start,
             set_valign: gtk::Align::Center,
-            set_spacing: 5,
+            set_spacing: 8,
             #[watch]
             set_visible: model.visible,
             gtk::Box {
                 set_orientation: gtk::Orientation::Horizontal,
+                set_spacing: 6,
                 gtk::Label {
-                    set_label: "Étape : ",
-                    set_attributes: Some(&gtk::pango::AttrList::from_string("weight bold").unwrap()),
+                    set_label: "Étape :",
+                    add_css_class: "heading",
                 },
                 gtk::Label {
                     #[watch]
@@ -83,67 +83,79 @@ impl SimpleComponent for IncrementalPanel {
             },
             gtk::Box {
                 set_orientation: gtk::Orientation::Horizontal,
+                set_spacing: 6,
                 gtk::Label {
                     #[watch]
                     set_label: model.var_count_label(),
-                    set_attributes: Some(&gtk::pango::AttrList::from_string("weight bold").unwrap()),
+                    add_css_class: "heading",
                 },
                 gtk::Label {
+                    add_css_class: "numeric",
                     #[watch]
                     set_label: &model.var_count(),
                 },
             },
             gtk::Box {
                 set_orientation: gtk::Orientation::Horizontal,
+                set_spacing: 6,
                 gtk::Label {
-                    set_label: "Objectif obtenu : ",
-                    set_attributes: Some(&gtk::pango::AttrList::from_string("weight bold").unwrap()),
+                    set_label: "Objectif obtenu :",
+                    add_css_class: "heading",
                 },
                 gtk::Label {
+                    add_css_class: "numeric",
                     #[watch]
                     set_label: &model.cost(),
                 },
             },
             gtk::Box {
                 set_orientation: gtk::Orientation::Horizontal,
+                set_spacing: 6,
                 gtk::Label {
-                    set_label: "Nœuds explorés : ",
-                    set_attributes: Some(&gtk::pango::AttrList::from_string("weight bold").unwrap()),
+                    set_label: "Nœuds explorés :",
+                    add_css_class: "heading",
                 },
                 gtk::Label {
+                    add_css_class: "numeric",
                     #[watch]
                     set_label: &model.node_count(),
                 },
             },
             gtk::Box {
                 set_orientation: gtk::Orientation::Horizontal,
+                set_spacing: 6,
                 gtk::Label {
-                    set_label: "Solutions trouvées : ",
-                    set_attributes: Some(&gtk::pango::AttrList::from_string("weight bold").unwrap()),
+                    set_label: "Solutions trouvées :",
+                    add_css_class: "heading",
                 },
                 gtk::Label {
+                    add_css_class: "numeric",
                     #[watch]
                     set_label: &model.solutions_found(),
                 },
             },
             gtk::Box {
                 set_orientation: gtk::Orientation::Horizontal,
+                set_spacing: 6,
                 gtk::Label {
-                    set_label: "Durée de l'étape : ",
-                    set_attributes: Some(&gtk::pango::AttrList::from_string("weight bold").unwrap()),
+                    set_label: "Durée de l'étape :",
+                    add_css_class: "heading",
                 },
                 gtk::Label {
+                    add_css_class: "monospace",
                     #[watch]
                     set_label: &model.step_duration(),
                 },
             },
             gtk::Box {
                 set_orientation: gtk::Orientation::Horizontal,
+                set_spacing: 6,
                 gtk::Label {
-                    set_label: "Durée typique : ",
-                    set_attributes: Some(&gtk::pango::AttrList::from_string("weight bold").unwrap()),
+                    set_label: "Durée typique :",
+                    add_css_class: "heading",
                 },
                 gtk::Label {
+                    add_css_class: "monospace",
                     #[watch]
                     set_label: &model.typical_duration(),
                 },
@@ -266,9 +278,9 @@ impl IncrementalPanel {
 
     fn var_count_label(&self) -> &'static str {
         if self.in_cost_phase() {
-            "Variables : "
+            "Variables :"
         } else {
-            "Variables ajoutées : "
+            "Variables ajoutées :"
         }
     }
 

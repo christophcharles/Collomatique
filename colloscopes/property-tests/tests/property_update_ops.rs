@@ -1,4 +1,4 @@
-//! Property fuzz over the fifteen user-facing [`UpdateOp`] families, driven
+//! Property fuzz over the seventeen user-facing [`UpdateOp`] families, driven
 //! through the new cascade path.
 //!
 //! `colloscopes/ops/` had no fuzz at all until this file: every user-facing op was pinned
@@ -27,15 +27,13 @@
 //! * **`Err` is fine.** A clean rejection is a legitimate outcome (bad address,
 //!   convicted target); the walk never predicts which ops will land.
 //!
-//! **Two deliberate deviations from `colloscopes/state-colloscopes/tests/property_cascade.rs`**,
-//! whose shape this file otherwise follows. First, the seed loop is written out
-//! here instead of calling [`harness::for_each_seed`]: that helper's cross-seed
-//! guard asserts every entry of `generator::CATEGORIES` — the seventeen
+//! **One deliberate deviation from `colloscopes/state-colloscopes/tests/property_cascade.rs`**,
+//! whose shape this file otherwise follows: the seed loop is written out here
+//! instead of calling [`harness::for_each_seed`]. That helper's cross-seed
+//! guard asserts every entry of `generator::CATEGORIES` — the eighteen
 //! *elementary* op categories — was attempted, and its `OpLog::push` is typed to
 //! the elementary [`collomatique_state_colloscopes::Op`]. Both are the wrong
-//! vocabulary here; the fifteen families get their own coverage guard below.
-//! Second, `start_points::open` builds an `AppState<Data, String>`, so the
-//! document it opens is re-homed onto this crate's `Desc`.
+//! vocabulary here; the seventeen families get their own coverage guard below.
 //!
 //! Writing its own loop is also why this walk repeats what
 //! [`harness::for_each_start_and_seed`] does for the others: the outer loop
@@ -62,15 +60,16 @@ use std::cell::{Cell, RefCell};
 use std::collections::{BTreeMap, BTreeSet};
 
 use collomatique_ops::{
-    AssignmentsUpdateOp, BalancingUpdateOp, ColloscopeContents, ColloscopeUpdateOp, Desc,
-    ExportConfigUpdateOp, GeneralPlanningUpdateOp, GroupListsUpdateOp, IncompatibilitiesUpdateOp,
-    PairingsUpdateOp, SettingsUpdateOp, SlotPairingsUpdateOp, SlotsUpdateOp, StudentsUpdateOp,
-    SubjectsUpdateOp, TeachersUpdateOp, UpdateOp, WeekPatternsUpdateOp,
+    AnonymizeUpdateOp, AssignmentsUpdateOp, BalancingUpdateOp, ColloscopeContents,
+    ColloscopeUpdateOp, DisplayConfigContents, DisplayConfigUpdateOp, ExportConfigUpdateOp,
+    GeneralPlanningUpdateOp, GroupListsUpdateOp, IncompatibilitiesUpdateOp, PairingsUpdateOp,
+    SettingsUpdateOp, SlotPairingsUpdateOp, SlotsUpdateOp, StudentsUpdateOp, SubjectsUpdateOp,
+    TeachersUpdateOp, UpdateOp, WeekPatternsUpdateOp,
 };
 use collomatique_state::{AppState, traits::Manager};
 use collomatique_state_colloscopes::{
     Data, Fix, InnerData,
-    group_lists::{GroupList, GroupListFilling},
+    group_lists::GroupList,
     ids::{
         GroupListId, Id, IncompatId, PairingRuleId, PeriodId, SlotId, SlotPairingRuleId, StudentId,
         SubjectId, TeacherId, WeekId, WeekPatternId,
@@ -103,9 +102,9 @@ const CONFIG: RunConfig = RunConfig {
     invalid_fraction: 0.15,
 };
 
-/// The fifteen families, for the coverage guard. Same names, same order as
+/// The seventeen families, for the coverage guard. Same names, same order as
 /// [`UpdateOp`]'s own variants.
-const FAMILIES: [&str; 15] = [
+const FAMILIES: [&str; 17] = [
     "general_planning",
     "subjects",
     "teachers",
@@ -120,7 +119,9 @@ const FAMILIES: [&str; 15] = [
     "settings",
     "balancing",
     "colloscope",
+    "display_config",
     "export_config",
+    "anonymize",
 ];
 
 /// The [`Fix`] variants a user-facing op can reach, for the rendering coverage
@@ -129,7 +130,7 @@ const FAMILIES: [&str; 15] = [
 /// variant the walk renders that is on neither this list nor
 /// [`OPS_UNREACHABLE_FIX_VARIANTS`] fails it too (the vocabulary grew and this
 /// guard has to be told). Names as [`Fix`]'s own `Debug` prints them.
-const FIX_VARIANTS: [&str; 24] = [
+const FIX_VARIANTS: [&str; 26] = [
     "RemoveSubjectPeriodExclusion",
     "RemoveStudentPeriodExclusion",
     "RemovePairingRulePeriodExclusion",
@@ -144,16 +145,18 @@ const FIX_VARIANTS: [&str; 24] = [
     "DeleteIncompat",
     "DeletePairingRule",
     "ClearSubjectBalancing",
-    "RemoveStudentFromGroupListPrefill",
-    "RemoveStudentGroupListExclusion",
+    "ClearWeekColor",
+    "ClearSlotOrientation",
     "ClearStudentSettings",
     "RemoveStudentFromAssignmentRow",
     "RemoveStudentColloscopePlacement",
     "ClearSlotWeekPattern",
     "ClearIncompatWeekPattern",
+    "ClearSubjectWeekPattern",
     "DeleteSlotPairingRule",
     "ClearColloscopeGroupListRow",
     "RemoveGroupsFromInterrogationCell",
+    "ClearIncompatOverride",
 ];
 
 /// The one repair shape no user-facing op can produce, asserted absent rather
@@ -354,7 +357,7 @@ fn gen_update_op(
     let pools = Pools::extract(inner);
     let invalid = rng.random_bool(invalid_fraction);
 
-    let weights: [u32; 15] = [
+    let weights: [u32; 17] = [
         6, // general_planning
         7, // subjects
         6, // teachers
@@ -369,7 +372,13 @@ fn gen_update_op(
         3, // settings
         3, // balancing
         6, // colloscope
+        3, // display_config
         2, // export_config
+        // One op that rewrites every student and every teacher: it is the most
+        // expensive draw in the table and the one with the least to say, so it
+        // is drawn rarely — often enough for the coverage guard, not often
+        // enough to crowd out the families that make the cascade work.
+        1, // anonymize
     ];
     let family = FAMILIES[weighted(rng, &weights)];
 
@@ -384,7 +393,7 @@ fn gen_update_op(
         "week_patterns" => UpdateOp::WeekPatterns(gen_week_patterns(rng, &pools, invalid)),
         "slots" => UpdateOp::Slots(gen_slots(rng, inner, &pools, invalid)),
         "incompatibilities" => {
-            UpdateOp::Incompatibilities(gen_incompatibilities(rng, &pools, invalid))
+            UpdateOp::Incompatibilities(gen_incompatibilities(rng, inner, &pools, invalid))
         }
         "pairings" => UpdateOp::Pairings(gen_pairings(rng, &pools, invalid)),
         "slot_pairings" => UpdateOp::SlotPairings(gen_slot_pairings(rng, &pools, invalid)),
@@ -392,7 +401,11 @@ fn gen_update_op(
         "settings" => UpdateOp::Settings(gen_settings(rng, &pools, invalid)),
         "balancing" => UpdateOp::Balancing(gen_balancing(rng, &pools, invalid)),
         "colloscope" => UpdateOp::Colloscope(gen_colloscope(rng, inner, &pools, invalid)),
+        "display_config" => {
+            UpdateOp::DisplayConfig(gen_display_config(rng, inner, &pools, invalid))
+        }
         "export_config" => UpdateOp::ExportConfig(gen_export_config(rng)),
+        "anonymize" => UpdateOp::Anonymize(gen_anonymize(rng)),
         _ => unreachable!(),
     };
 
@@ -465,12 +478,25 @@ fn gen_general_planning(
 fn gen_subjects(rng: &mut ChaCha8Rng, pools: &Pools, invalid: bool) -> SubjectsUpdateOp {
     if invalid {
         let ghost = unsafe { SubjectId::new(dangling(rng)) };
-        return match rng.random_range(0..3) {
+        return match rng.random_range(0..5) {
             0 => SubjectsUpdateOp::DeleteSubject(ghost),
             1 => SubjectsUpdateOp::UpdateSubject(
                 ghost,
-                synth::subject(rng, &pools.period_ids, true).parameters,
+                synth::subject(rng, &pools.period_ids, &[], true).parameters,
+                None,
             ),
+            2 => SubjectsUpdateOp::ChangeSubjectPosition(ghost, 0),
+            3 => {
+                let target = if pools.subject_ids.is_empty() {
+                    ghost
+                } else {
+                    pick(rng, &pools.subject_ids)
+                };
+                SubjectsUpdateOp::ChangeSubjectPosition(
+                    target,
+                    pools.subject_ids.len() + rng.random_range(0..3),
+                )
+            }
             _ => SubjectsUpdateOp::UpdatePeriodStatus(
                 ghost,
                 some_period(rng, pools),
@@ -489,21 +515,36 @@ fn gen_subjects(rng: &mut ChaCha8Rng, pools: &Pools, invalid: bool) -> SubjectsU
         0
     };
 
-    match weighted(rng, &[add_w, live_w, live_w, move_w, move_w, status_w]) {
+    match weighted(
+        rng,
+        &[add_w, live_w, live_w, move_w, move_w, move_w, status_w],
+    ) {
         0 => {
             let with_interrogation = rng.random_bool(0.75);
-            SubjectsUpdateOp::AddNewSubject(
-                synth::subject(rng, &pools.period_ids, with_interrogation).parameters,
-            )
+            let subject = synth::subject(
+                rng,
+                &pools.period_ids,
+                &pools.week_pattern_ids,
+                with_interrogation,
+            );
+            SubjectsUpdateOp::AddNewSubject(subject.parameters, subject.week_pattern)
         }
         1 => {
             let subject_id = pick(rng, &pools.subject_ids);
             // Interrogation-ness is deliberately re-drawn: turning it off is
             // what makes the cascade drop the subject's slots, its balancing
-            // options and its group-list associations.
+            // options and its group-list associations. So is the week pattern:
+            // putting one on is what makes it clear the colles that stand on
+            // the weeks the pattern switches off.
             let with_interrogation = rng.random_bool(0.6);
-            let mut parameters =
-                synth::subject(rng, &pools.period_ids, with_interrogation).parameters;
+            let drawn = synth::subject(
+                rng,
+                &pools.period_ids,
+                &pools.week_pattern_ids,
+                with_interrogation,
+            );
+            let week_pattern = drawn.week_pattern;
+            let mut parameters = drawn.parameters;
             // …and so is the duration, occasionally. testgen keeps its
             // durations at 30 or 60 minutes and its start times between 8:00
             // and 18:00 precisely so a slot can never overflow its day, so
@@ -517,11 +558,15 @@ fn gen_subjects(rng: &mut ChaCha8Rng, pools: &Pools, invalid: bool) -> SubjectsU
                 interrogation.duration =
                     collomatique_time::NonZeroMinutes::new(10 * 60).expect("statically non-zero");
             }
-            SubjectsUpdateOp::UpdateSubject(subject_id, parameters)
+            SubjectsUpdateOp::UpdateSubject(subject_id, parameters, week_pattern)
         }
         2 => SubjectsUpdateOp::DeleteSubject(pick(rng, &pools.subject_ids)),
         3 => SubjectsUpdateOp::MoveSubjectUp(pick(rng, &pools.subject_ids)),
         4 => SubjectsUpdateOp::MoveSubjectDown(pick(rng, &pools.subject_ids)),
+        5 => SubjectsUpdateOp::ChangeSubjectPosition(
+            pick(rng, &pools.subject_ids),
+            rng.random_range(0..n),
+        ),
         _ => SubjectsUpdateOp::UpdatePeriodStatus(
             pick(rng, &pools.subject_ids),
             pick(rng, &pools.period_ids),
@@ -562,51 +607,143 @@ fn gen_teachers(rng: &mut ChaCha8Rng, pools: &Pools, invalid: bool) -> TeachersU
 fn gen_students(rng: &mut ChaCha8Rng, pools: &Pools, invalid: bool) -> StudentsUpdateOp {
     if invalid {
         let ghost = unsafe { StudentId::new(dangling(rng)) };
-        return if rng.random_bool(0.5) {
-            StudentsUpdateOp::DeleteStudent(ghost)
-        } else {
-            let mut student = synth::student(rng, &pools.period_ids);
-            student
-                .excluded_periods
-                .insert(unsafe { PeriodId::new(dangling(rng)) });
-            StudentsUpdateOp::AddNewStudent(student)
+        return match rng.random_range(0..3) {
+            0 => StudentsUpdateOp::DeleteStudent(ghost),
+            1 => {
+                let mut student = synth::student(rng, &pools.period_ids);
+                student
+                    .excluded_periods
+                    .insert(unsafe { PeriodId::new(dangling(rng)) });
+                StudentsUpdateOp::AddNewStudent(student)
+            }
+            _ => {
+                let ghost_period = unsafe { PeriodId::new(dangling(rng)) };
+                if !pools.period_ids.is_empty() && rng.random_bool(0.5) {
+                    let source = pick(rng, &pools.period_ids);
+                    let mut targets = BTreeSet::new();
+                    if rng.random_bool(0.5) {
+                        targets.insert(source);
+                    } else {
+                        targets.insert(ghost_period);
+                    }
+                    StudentsUpdateOp::DuplicatePeriodPresence(source, targets)
+                } else {
+                    StudentsUpdateOp::DuplicatePeriodPresence(ghost_period, BTreeSet::new())
+                }
+            }
         };
     }
 
     let n = pools.student_ids.len();
     let add_w = if n < 10 { 6 } else { 2 };
     let live_w = if n > 0 { 3 } else { 0 };
+    let dup_w = if pools.period_ids.is_empty() { 0 } else { 2 };
 
-    match weighted(rng, &[add_w, live_w, live_w]) {
+    match weighted(rng, &[add_w, live_w, live_w, dup_w]) {
         0 => StudentsUpdateOp::AddNewStudent(synth::student(rng, &pools.period_ids)),
         1 => StudentsUpdateOp::UpdateStudent(
             pick(rng, &pools.student_ids),
             synth::student(rng, &pools.period_ids),
         ),
-        _ => StudentsUpdateOp::DeleteStudent(pick(rng, &pools.student_ids)),
+        2 => StudentsUpdateOp::DeleteStudent(pick(rng, &pools.student_ids)),
+        _ => {
+            let source = pick(rng, &pools.period_ids);
+            let others: Vec<_> = pools
+                .period_ids
+                .iter()
+                .copied()
+                .filter(|&p| p != source)
+                .collect();
+            let mut targets = BTreeSet::new();
+            if !others.is_empty() {
+                let count = rng.random_range(0..=others.len().min(3));
+                for _ in 0..count {
+                    targets.insert(pick(rng, &others));
+                }
+            }
+            StudentsUpdateOp::DuplicatePeriodPresence(source, targets)
+        }
     }
 }
 
 fn gen_assignments(rng: &mut ChaCha8Rng, pools: &Pools, invalid: bool) -> AssignmentsUpdateOp {
     if invalid {
-        return AssignmentsUpdateOp::Assign(
-            some_period(rng, pools),
-            unsafe { StudentId::new(dangling(rng)) },
-            some_subject(rng, pools),
-            rng.random_bool(0.5),
-        );
+        return match rng.random_range(0..5) {
+            0 => AssignmentsUpdateOp::Assign(
+                some_period(rng, pools),
+                unsafe { StudentId::new(dangling(rng)) },
+                some_subject(rng, pools),
+                rng.random_bool(0.5),
+            ),
+            1 => AssignmentsUpdateOp::AssignAllPeriods(
+                unsafe { StudentId::new(dangling(rng)) },
+                some_subject(rng, pools),
+                rng.random_bool(0.5),
+            ),
+            2 => AssignmentsUpdateOp::AssignAllPeriods(
+                some_student(rng, pools),
+                unsafe { SubjectId::new(dangling(rng)) },
+                rng.random_bool(0.5),
+            ),
+            3 => AssignmentsUpdateOp::AssignAllForAllPeriods(
+                unsafe { SubjectId::new(dangling(rng)) },
+                rng.random_bool(0.5),
+            ),
+            _ => {
+                let ghost_period = unsafe { PeriodId::new(dangling(rng)) };
+                if !pools.period_ids.is_empty() && rng.random_bool(0.5) {
+                    let source = pick(rng, &pools.period_ids);
+                    let mut targets = BTreeSet::new();
+                    if rng.random_bool(0.5) {
+                        targets.insert(source);
+                    } else {
+                        targets.insert(ghost_period);
+                    }
+                    AssignmentsUpdateOp::DuplicatePeriod(source, targets)
+                } else {
+                    AssignmentsUpdateOp::DuplicatePeriod(ghost_period, BTreeSet::new())
+                }
+            }
+        };
     }
 
-    match weighted(rng, &[6, 2, 3]) {
+    let dup_w = if pools.period_ids.is_empty() { 0 } else { 2 };
+
+    match weighted(rng, &[6, dup_w, 3, 3, 2]) {
         0 => AssignmentsUpdateOp::Assign(
             some_period(rng, pools),
             some_student(rng, pools),
             some_subject(rng, pools),
             rng.random_bool(0.6),
         ),
-        1 => AssignmentsUpdateOp::DuplicatePreviousPeriod(some_period(rng, pools)),
-        _ => AssignmentsUpdateOp::AssignAll(
+        1 => {
+            let source = pick(rng, &pools.period_ids);
+            let others: Vec<_> = pools
+                .period_ids
+                .iter()
+                .copied()
+                .filter(|&p| p != source)
+                .collect();
+            let mut targets = BTreeSet::new();
+            if !others.is_empty() {
+                let count = rng.random_range(0..=others.len().min(3));
+                for _ in 0..count {
+                    targets.insert(pick(rng, &others));
+                }
+            }
+            AssignmentsUpdateOp::DuplicatePeriod(source, targets)
+        }
+        2 => AssignmentsUpdateOp::AssignAll(
             some_period(rng, pools),
+            some_subject(rng, pools),
+            rng.random_bool(0.6),
+        ),
+        3 => AssignmentsUpdateOp::AssignAllPeriods(
+            some_student(rng, pools),
+            some_subject(rng, pools),
+            rng.random_bool(0.6),
+        ),
+        _ => AssignmentsUpdateOp::AssignAllForAllPeriods(
             some_subject(rng, pools),
             rng.random_bool(0.6),
         ),
@@ -647,9 +784,28 @@ fn gen_slots(
 
     if invalid {
         let ghost = unsafe { SlotId::new(dangling(rng)) };
-        return match rng.random_range(0..3) {
+        return match rng.random_range(0..5) {
             0 => SlotsUpdateOp::DeleteSlot(ghost),
             1 => SlotsUpdateOp::MoveSlotDown(ghost),
+            2 => SlotsUpdateOp::ChangeSlotPosition(ghost, 0),
+            3 => {
+                if pools.slot_ids.is_empty() {
+                    SlotsUpdateOp::ChangeSlotPosition(ghost, rng.random_range(0..3))
+                } else {
+                    let target = pick(rng, &pools.slot_ids);
+                    let (subject_id, _pos) = inner
+                        .params
+                        .slots
+                        .find_slot_subject_and_position(target)
+                        .expect("the slot id comes from the live pool");
+                    let count = inner
+                        .params
+                        .slots
+                        .slot_count_for_subject(subject_id)
+                        .expect("the subject id comes from a live slot");
+                    SlotsUpdateOp::ChangeSlotPosition(target, count + rng.random_range(0..3))
+                }
+            }
             // A slot on a live subject, but taught by nobody.
             _ => {
                 let subject_id = some_interrogation_subject(rng, pools);
@@ -681,7 +837,7 @@ fn gen_slots(
         return SlotsUpdateOp::DeleteSlot(unsafe { SlotId::new(dangling(rng)) });
     }
 
-    match weighted(rng, &[add_w, update_w, delete_w, move_w, move_w]) {
+    match weighted(rng, &[add_w, update_w, delete_w, move_w, move_w, move_w]) {
         0 => {
             let subject_id = pick(rng, &addable);
             let teacher_id = pick(rng, &teachers_for_subject(inner, subject_id));
@@ -712,29 +868,133 @@ fn gen_slots(
         }
         2 => SlotsUpdateOp::DeleteSlot(pick(rng, &pools.slot_ids)),
         3 => SlotsUpdateOp::MoveSlotUp(pick(rng, &pools.slot_ids)),
-        _ => SlotsUpdateOp::MoveSlotDown(pick(rng, &pools.slot_ids)),
+        4 => SlotsUpdateOp::MoveSlotDown(pick(rng, &pools.slot_ids)),
+        _ => {
+            let slot_id = pick(rng, &pools.slot_ids);
+            let (subject_id, _pos) = inner
+                .params
+                .slots
+                .find_slot_subject_and_position(slot_id)
+                .expect("the slot id comes from the live pool");
+            let count = inner
+                .params
+                .slots
+                .slot_count_for_subject(subject_id)
+                .expect("the subject id comes from a live slot");
+            SlotsUpdateOp::ChangeSlotPosition(slot_id, rng.random_range(0..count))
+        }
     }
 }
 
 fn gen_incompatibilities(
     rng: &mut ChaCha8Rng,
+    inner: &InnerData,
     pools: &Pools,
     invalid: bool,
 ) -> IncompatibilitiesUpdateOp {
     if invalid {
-        return if rng.random_bool(0.5) {
-            IncompatibilitiesUpdateOp::DeleteIncompat(unsafe { IncompatId::new(dangling(rng)) })
-        } else {
-            let ghost = unsafe { SubjectId::new(dangling(rng)) };
-            IncompatibilitiesUpdateOp::AddNewIncompat(synth::incompatibility(
-                rng,
-                ghost,
-                &pools.week_pattern_ids,
-            ))
+        return match rng.random_range(0..8) {
+            0 => {
+                IncompatibilitiesUpdateOp::DeleteIncompat(unsafe { IncompatId::new(dangling(rng)) })
+            }
+            1 => {
+                let ghost = unsafe { SubjectId::new(dangling(rng)) };
+                IncompatibilitiesUpdateOp::AddNewIncompat(synth::incompatibility(
+                    rng,
+                    ghost,
+                    &pools.week_pattern_ids,
+                ))
+            }
+            2 => IncompatibilitiesUpdateOp::SetStudentLevel(
+                some_period(rng, pools),
+                unsafe { StudentId::new(dangling(rng)) },
+                unsafe { IncompatId::new(dangling(rng)) },
+                Some(synth::incompat_level(rng)),
+            ),
+            3 => {
+                let mut map = BTreeMap::new();
+                if !pools.incompat_ids.is_empty() && rng.random_bool(0.5) {
+                    map.insert(
+                        pick(rng, &pools.incompat_ids),
+                        rng.random_bool(0.5).then(|| synth::incompat_level(rng)),
+                    );
+                }
+                if !pools.student_ids.is_empty() && rng.random_bool(0.5) {
+                    map.insert(
+                        unsafe { IncompatId::new(dangling(rng)) },
+                        Some(synth::incompat_level(rng)),
+                    );
+                    IncompatibilitiesUpdateOp::SetStudentLevelsAllPeriods(
+                        pick(rng, &pools.student_ids),
+                        map,
+                    )
+                } else {
+                    IncompatibilitiesUpdateOp::SetStudentLevelsAllPeriods(
+                        unsafe { StudentId::new(dangling(rng)) },
+                        map,
+                    )
+                }
+            }
+            4 => {
+                let ghost_period = unsafe { PeriodId::new(dangling(rng)) };
+                if !pools.period_ids.is_empty() && rng.random_bool(0.5) {
+                    let source = pick(rng, &pools.period_ids);
+                    let mut targets = BTreeSet::new();
+                    if rng.random_bool(0.5) {
+                        targets.insert(source);
+                    } else {
+                        targets.insert(ghost_period);
+                    }
+                    IncompatibilitiesUpdateOp::DuplicatePeriodOverrides(source, targets)
+                } else {
+                    IncompatibilitiesUpdateOp::DuplicatePeriodOverrides(
+                        ghost_period,
+                        BTreeSet::new(),
+                    )
+                }
+            }
+            5 => {
+                if !pools.period_ids.is_empty() && rng.random_bool(0.5) {
+                    IncompatibilitiesUpdateOp::ClearStudentPeriodOverrides(
+                        pick(rng, &pools.period_ids),
+                        unsafe { StudentId::new(dangling(rng)) },
+                    )
+                } else {
+                    IncompatibilitiesUpdateOp::ClearStudentPeriodOverrides(
+                        unsafe { PeriodId::new(dangling(rng)) },
+                        some_student(rng, pools),
+                    )
+                }
+            }
+            6 => IncompatibilitiesUpdateOp::ClearStudentAllOverrides(unsafe {
+                StudentId::new(dangling(rng))
+            }),
+            _ => IncompatibilitiesUpdateOp::ClearPeriodOverrides(unsafe {
+                PeriodId::new(dangling(rng))
+            }),
         };
     }
 
     let n = pools.incompat_ids.len();
+    let valid_triples: Vec<(PeriodId, StudentId, IncompatId)> = inner
+        .params
+        .incompats
+        .incompat_map
+        .iter()
+        .flat_map(|(incompat_id, incompat)| {
+            inner
+                .params
+                .assignments
+                .iter()
+                .filter(move |(_, subject_id, _)| *subject_id == incompat.subject_id)
+                .flat_map(move |(period_id, _, students)| {
+                    students
+                        .iter()
+                        .map(move |&student_id| (period_id, student_id, incompat_id))
+                })
+        })
+        .collect();
+
     let add_w = if pools.subject_ids.is_empty() {
         0
     } else if n < 3 {
@@ -748,15 +1008,60 @@ fn gen_incompatibilities(
         0
     };
     let remove_w = if n > 0 { 2 } else { 0 };
+    let override_w = if !valid_triples.is_empty() { 5 } else { 0 };
+    let set_all_periods_w = if !pools.student_ids.is_empty() && n > 0 {
+        3
+    } else {
+        0
+    };
+    let dup_w = if pools.period_ids.is_empty() { 0 } else { 2 };
+    let clear_student_period_w = if !pools.period_ids.is_empty() && !pools.student_ids.is_empty() {
+        1
+    } else {
+        0
+    };
+    let clear_student_all_w = if !pools.student_ids.is_empty() { 1 } else { 0 };
+    let clear_period_w = if !pools.period_ids.is_empty() { 1 } else { 0 };
+    // Kept low so overrides survive long enough for cascade repairs to reach them.
+    let clear_all_w = if !inner.params.incompats.overrides.is_empty() {
+        1
+    } else {
+        0
+    };
 
-    if add_w + update_w + remove_w == 0 {
-        // No subject to hang an incompatibility on and none to remove.
+    if add_w
+        + update_w
+        + remove_w
+        + override_w
+        + set_all_periods_w
+        + dup_w
+        + clear_student_period_w
+        + clear_student_all_w
+        + clear_period_w
+        + clear_all_w
+        == 0
+    {
+        // No subject, incompatibility, student, or period to operate on.
         return IncompatibilitiesUpdateOp::DeleteIncompat(unsafe {
             IncompatId::new(dangling(rng))
         });
     }
 
-    match weighted(rng, &[add_w, update_w, remove_w]) {
+    match weighted(
+        rng,
+        &[
+            add_w,
+            update_w,
+            remove_w,
+            override_w,
+            set_all_periods_w,
+            dup_w,
+            clear_student_period_w,
+            clear_student_all_w,
+            clear_period_w,
+            clear_all_w,
+        ],
+    ) {
         0 => {
             let subject_id = pick(rng, &pools.subject_ids);
             IncompatibilitiesUpdateOp::AddNewIncompat(synth::incompatibility(
@@ -773,7 +1078,55 @@ fn gen_incompatibilities(
                 synth::incompatibility(rng, subject_id, &pools.week_pattern_ids),
             )
         }
-        _ => IncompatibilitiesUpdateOp::DeleteIncompat(pick(rng, &pools.incompat_ids)),
+        2 => IncompatibilitiesUpdateOp::DeleteIncompat(pick(rng, &pools.incompat_ids)),
+        3 => {
+            let (period_id, student_id, incompat_id) = pick(rng, &valid_triples);
+            let level = if rng.random_bool(0.75) {
+                Some(synth::incompat_level(rng))
+            } else {
+                None
+            };
+            IncompatibilitiesUpdateOp::SetStudentLevel(period_id, student_id, incompat_id, level)
+        }
+        4 => {
+            let student_id = pick(rng, &pools.student_ids);
+            let count = rng.random_range(0..=n.min(4));
+            let mut levels = BTreeMap::new();
+            for _ in 0..count {
+                let incompat_id = pick(rng, &pools.incompat_ids);
+                let level = if rng.random_bool(0.75) {
+                    Some(synth::incompat_level(rng))
+                } else {
+                    None
+                };
+                levels.insert(incompat_id, level);
+            }
+            IncompatibilitiesUpdateOp::SetStudentLevelsAllPeriods(student_id, levels)
+        }
+        5 => {
+            let source = pick(rng, &pools.period_ids);
+            let others: Vec<_> = pools
+                .period_ids
+                .iter()
+                .copied()
+                .filter(|&p| p != source)
+                .collect();
+            let mut targets = BTreeSet::new();
+            if !others.is_empty() {
+                let count = rng.random_range(0..=others.len().min(3));
+                for _ in 0..count {
+                    targets.insert(pick(rng, &others));
+                }
+            }
+            IncompatibilitiesUpdateOp::DuplicatePeriodOverrides(source, targets)
+        }
+        6 => IncompatibilitiesUpdateOp::ClearStudentPeriodOverrides(
+            pick(rng, &pools.period_ids),
+            pick(rng, &pools.student_ids),
+        ),
+        7 => IncompatibilitiesUpdateOp::ClearStudentAllOverrides(pick(rng, &pools.student_ids)),
+        8 => IncompatibilitiesUpdateOp::ClearPeriodOverrides(pick(rng, &pools.period_ids)),
+        _ => IncompatibilitiesUpdateOp::ClearAllOverrides,
     }
 }
 
@@ -918,14 +1271,81 @@ fn gen_group_lists(
 ) -> GroupListsUpdateOp {
     if invalid {
         let ghost = unsafe { GroupListId::new(dangling(rng)) };
-        return if rng.random_bool(0.5) {
-            GroupListsUpdateOp::DeleteGroupList(ghost)
-        } else {
-            GroupListsUpdateOp::AssignGroupListToSubject(
+        return match rng.random_range(0..7) {
+            0 => GroupListsUpdateOp::DeleteGroupList(ghost),
+            1 => GroupListsUpdateOp::AssignGroupListToSubject(
                 some_period(rng, pools),
                 some_subject(rng, pools),
                 Some(ghost),
-            )
+            ),
+            2 => GroupListsUpdateOp::DuplicateGroupList(
+                ghost,
+                synth::group_list_parameters(rng, 1).name,
+            ),
+            3 => GroupListsUpdateOp::AssignGroupListToSubjectAllPeriods(
+                if rng.random_bool(0.5) {
+                    unsafe { SubjectId::new(dangling(rng)) }
+                } else {
+                    some_subject(rng, pools)
+                },
+                Some(ghost),
+            ),
+            4 => {
+                let mut map = BTreeMap::new();
+                if !pools.period_ids.is_empty() && rng.random_bool(0.5) {
+                    map.insert(
+                        pick(rng, &pools.period_ids),
+                        (!pools.group_list_ids.is_empty() && rng.random_bool(0.5))
+                            .then(|| pick(rng, &pools.group_list_ids)),
+                    );
+                }
+                match rng.random_range(0..3) {
+                    0 => {
+                        map.insert(some_period(rng, pools), Some(ghost));
+                        GroupListsUpdateOp::UpdateSubjectAssociations(
+                            if rng.random_bool(0.5) {
+                                unsafe { SubjectId::new(dangling(rng)) }
+                            } else {
+                                some_subject(rng, pools)
+                            },
+                            map,
+                        )
+                    }
+                    1 => {
+                        map.insert(unsafe { PeriodId::new(dangling(rng)) }, None);
+                        GroupListsUpdateOp::UpdateSubjectAssociations(
+                            some_interrogation_subject(rng, pools),
+                            map,
+                        )
+                    }
+                    _ => {
+                        map.insert(some_period(rng, pools), Some(ghost));
+                        GroupListsUpdateOp::UpdateSubjectAssociations(
+                            some_interrogation_subject(rng, pools),
+                            map,
+                        )
+                    }
+                }
+            }
+            5 => {
+                let ghost_period = unsafe { PeriodId::new(dangling(rng)) };
+                if !pools.period_ids.is_empty() && rng.random_bool(0.5) {
+                    let source = pick(rng, &pools.period_ids);
+                    let mut targets = BTreeSet::new();
+                    if rng.random_bool(0.5) {
+                        targets.insert(source);
+                    } else {
+                        targets.insert(ghost_period);
+                    }
+                    GroupListsUpdateOp::DuplicatePeriodAssociations(source, targets)
+                } else {
+                    GroupListsUpdateOp::DuplicatePeriodAssociations(ghost_period, BTreeSet::new())
+                }
+            }
+            _ => GroupListsUpdateOp::UpdateGroupList(
+                ghost,
+                GroupList::from_params(synth::group_list_parameters(rng, 2)),
+            ),
         };
     }
 
@@ -948,6 +1368,9 @@ fn gen_group_lists(
     } else {
         0
     };
+    let duplicate_list_w = if n > 0 { 2 } else { 0 };
+    let assign_all_periods_w = if !pools.subject_ids.is_empty() { 3 } else { 0 };
+    let update_subject_associations_w = if !pools.subject_ids.is_empty() { 3 } else { 0 };
 
     match weighted(
         rng,
@@ -960,51 +1383,34 @@ fn gen_group_lists(
             remove_all_w,
             clear_period_w,
             generate_w,
+            duplicate_list_w,
+            assign_all_periods_w,
+            update_subject_associations_w,
         ],
     ) {
         0 => {
             let group_count = rng.random_range(2..=5);
             let params = synth::group_list_parameters(rng, group_count);
-            let filling = if rng.random_bool(0.5) {
-                synth::prefilled_filling(rng, group_count, &pools.student_ids)
-            } else {
-                synth::automatic_filling(rng, &pools.student_ids)
-            };
-            GroupListsUpdateOp::AddNewGroupList(
-                GroupList::new(params, filling).expect("the group count matches the parameters"),
-            )
+            GroupListsUpdateOp::AddNewGroupList(GroupList::from_params(params))
         }
         1 => {
-            // The whole list travels in one payload (parameters *and* filling),
-            // so the shrink is expressed by simply drawing fewer groups — the
-            // dropped students are the caller's own edit.
             let group_list_id = pick(rng, &pools.group_list_ids);
-            let current = inner
+            let cur_len = inner
                 .params
                 .group_lists
                 .group_list_map
                 .get(&group_list_id)
-                .expect("the group list id comes from the live pool");
-            let group_count = match current.filling() {
-                GroupListFilling::Prefilled { groups } => {
-                    if rng.random_bool(0.4) {
-                        rng.random_range(1..=groups.len().max(1))
-                    } else {
-                        groups.len()
-                    }
-                }
-                GroupListFilling::Automatic { .. } => rng.random_range(1..=5),
+                .expect("the group list id comes from the live pool")
+                .params()
+                .group_names
+                .len();
+            let group_count = if rng.random_bool(0.4) {
+                rng.random_range(1..=cur_len.max(1))
+            } else {
+                rng.random_range(1..=5)
             };
             let params = synth::group_list_parameters(rng, group_count);
-            let filling = if rng.random_bool(0.5) {
-                synth::prefilled_filling(rng, group_count, &pools.student_ids)
-            } else {
-                synth::automatic_filling(rng, &pools.student_ids)
-            };
-            GroupListsUpdateOp::UpdateGroupList(
-                group_list_id,
-                GroupList::new(params, filling).expect("the group count matches the parameters"),
-            )
+            GroupListsUpdateOp::UpdateGroupList(group_list_id, GroupList::from_params(params))
         }
         2 => GroupListsUpdateOp::AssignGroupListToSubject(
             pick(rng, &pools.period_ids),
@@ -1012,7 +1418,23 @@ fn gen_group_lists(
             (n > 0 && rng.random_bool(0.8)).then(|| pick(rng, &pools.group_list_ids)),
         ),
         3 => GroupListsUpdateOp::DeleteGroupList(pick(rng, &pools.group_list_ids)),
-        4 => GroupListsUpdateOp::DuplicatePreviousPeriod(pick(rng, &pools.period_ids)),
+        4 => {
+            let source = pick(rng, &pools.period_ids);
+            let others: Vec<_> = pools
+                .period_ids
+                .iter()
+                .copied()
+                .filter(|&p| p != source)
+                .collect();
+            let mut targets = BTreeSet::new();
+            if !others.is_empty() {
+                let count = rng.random_range(0..=others.len().min(3));
+                for _ in 0..count {
+                    targets.insert(pick(rng, &others));
+                }
+            }
+            GroupListsUpdateOp::DuplicatePeriodAssociations(source, targets)
+        }
         5 => GroupListsUpdateOp::DeleteAllGroupLists,
         6 => GroupListsUpdateOp::ClearPeriodAssociations(pick(rng, &pools.period_ids)),
         // The generation's composite: one or two fresh lists, each with the
@@ -1020,15 +1442,15 @@ fn gen_group_lists(
         // excluded from the drawn period, so some of these ops are refused —
         // an `Err` outcome still exercises the atomicity assertion, exactly as
         // it does for the single assignment above.
-        _ => {
+        7 => {
             let entries = (0..rng.random_range(1..=2))
                 .map(|_| {
                     let group_count = rng.random_range(2..=5);
                     let params = synth::group_list_parameters(rng, group_count);
-                    let filling = if rng.random_bool(0.5) {
-                        synth::prefilled_filling(rng, group_count, &pools.student_ids)
+                    let placements = if rng.random_bool(0.5) {
+                        synth::prefilled_placements(rng, group_count, &pools.student_ids)
                     } else {
-                        synth::automatic_filling(rng, &pools.student_ids)
+                        BTreeMap::new()
                     };
                     let coverage = (0..rng.random_range(0..=2))
                         .map(|_| {
@@ -1038,14 +1460,67 @@ fn gen_group_lists(
                             )
                         })
                         .collect();
-                    (
-                        GroupList::new(params, filling)
-                            .expect("the group count matches the parameters"),
-                        coverage,
-                    )
+                    (GroupList::from_params(params), placements, coverage)
                 })
                 .collect();
             GroupListsUpdateOp::AddGeneratedGroupLists(entries)
+        }
+        8 => {
+            let source_id = pick(rng, &pools.group_list_ids);
+            let source_name = &inner
+                .params
+                .group_lists
+                .group_list_map
+                .get(&source_id)
+                .expect("the group list id comes from the live pool")
+                .params()
+                .name;
+            let new_name = collomatique_ops::disambiguate_group_list_name(
+                source_name,
+                inner
+                    .params
+                    .group_lists
+                    .group_list_map
+                    .iter()
+                    .map(|(_, gl)| gl.params().name.as_str()),
+            );
+            GroupListsUpdateOp::DuplicateGroupList(source_id, new_name)
+        }
+        9 => GroupListsUpdateOp::AssignGroupListToSubjectAllPeriods(
+            some_interrogation_subject(rng, pools),
+            (n > 0 && rng.random_bool(0.8)).then(|| pick(rng, &pools.group_list_ids)),
+        ),
+        _ => {
+            let subject_id = some_interrogation_subject(rng, pools);
+            let mut associations = BTreeMap::new();
+            if !pools.period_ids.is_empty() {
+                let active_periods: Vec<PeriodId> = inner
+                    .params
+                    .subjects
+                    .find_subject(subject_id)
+                    .map(|subject| {
+                        pools
+                            .period_ids
+                            .iter()
+                            .copied()
+                            .filter(|p| !subject.excluded_periods.contains(p))
+                            .collect()
+                    })
+                    .unwrap_or_default();
+                let source = if !active_periods.is_empty() && rng.random_bool(0.85) {
+                    &active_periods
+                } else {
+                    &pools.period_ids
+                };
+                let count = rng.random_range(0..=source.len().min(4));
+                for _ in 0..count {
+                    let period_id = pick(rng, source);
+                    let list_opt =
+                        (n > 0 && rng.random_bool(0.8)).then(|| pick(rng, &pools.group_list_ids));
+                    associations.insert(period_id, list_opt);
+                }
+            }
+            GroupListsUpdateOp::UpdateSubjectAssociations(subject_id, associations)
         }
     }
 }
@@ -1101,7 +1576,7 @@ fn gen_colloscope(
     invalid: bool,
 ) -> ColloscopeUpdateOp {
     if invalid {
-        return match rng.random_range(0..3u32) {
+        return match rng.random_range(0..4u32) {
             0 => ColloscopeUpdateOp::UpdateColloscopeGroupList(
                 some_group_list(rng, pools),
                 BTreeMap::from([(unsafe { StudentId::new(dangling(rng)) }, 0)]),
@@ -1111,6 +1586,7 @@ fn gen_colloscope(
                 unsafe { WeekId::new(dangling(rng)) },
                 BTreeSet::from([0]),
             ),
+            2 => ColloscopeUpdateOp::EraseGroupList(unsafe { GroupListId::new(dangling(rng)) }),
             // The install has residual `panic!` arms of its own, so it needs
             // its own dangling draws rather than inheriting the argument the
             // two single-row variants make above.
@@ -1139,8 +1615,16 @@ fn gen_colloscope(
     } else {
         5
     };
+    let erase_group_list_w = if pools.group_list_ids.is_empty() {
+        0
+    } else {
+        2
+    };
 
-    match weighted(rng, &[group_list_w, interrogation_w, 1, 1, 3]) {
+    match weighted(
+        rng,
+        &[group_list_w, interrogation_w, 1, erase_group_list_w, 3],
+    ) {
         0 => {
             let group_list_id = pick(rng, &pools.group_list_ids);
             let group_list = inner
@@ -1168,7 +1652,7 @@ fn gen_colloscope(
             ColloscopeUpdateOp::UpdateColloscopeInterrogation(slot_id, week_id, assigned_groups)
         }
         2 => ColloscopeUpdateOp::EraseColloscope,
-        3 => ColloscopeUpdateOp::EraseGroupLists,
+        3 => ColloscopeUpdateOp::EraseGroupList(pick(rng, &pools.group_list_ids)),
         _ => ColloscopeUpdateOp::InstallColloscope(gen_install_colloscope(rng, inner, pools)),
     }
 }
@@ -1233,23 +1717,109 @@ fn gen_install_colloscope(
     contents
 }
 
+fn gen_display_config(
+    rng: &mut ChaCha8Rng,
+    inner: &InnerData,
+    pools: &Pools,
+    invalid: bool,
+) -> DisplayConfigUpdateOp {
+    if invalid {
+        return match rng.random_range(0..4u32) {
+            0 => DisplayConfigUpdateOp::SetWeekColor(
+                unsafe { WeekId::new(dangling(rng)) },
+                Some(synth::color(rng)),
+            ),
+            1 => DisplayConfigUpdateOp::SetSlotOrientation(
+                unsafe { SlotId::new(dangling(rng)) },
+                Some(synth::text_orientation(rng)),
+            ),
+            2 => DisplayConfigUpdateOp::UpdateDisplayConfig(DisplayConfigContents {
+                palette: synth::display_palette(rng),
+                week_colors: BTreeMap::from([(
+                    unsafe { WeekId::new(dangling(rng)) },
+                    synth::color(rng),
+                )]),
+                slot_orientations: BTreeMap::new(),
+            }),
+            _ => DisplayConfigUpdateOp::UpdateDisplayConfig(DisplayConfigContents {
+                palette: synth::display_palette(rng),
+                week_colors: BTreeMap::new(),
+                slot_orientations: BTreeMap::from([(
+                    unsafe { SlotId::new(dangling(rng)) },
+                    synth::text_orientation(rng),
+                )]),
+            }),
+        };
+    }
+
+    let week_w = if pools.week_ids.is_empty() { 0 } else { 4 };
+    let slot_w = if pools.slot_ids.is_empty() { 0 } else { 4 };
+    match weighted(rng, &[2, week_w, slot_w, 3]) {
+        0 => DisplayConfigUpdateOp::UpdatePalette(synth::display_palette(rng)),
+        1 => {
+            let week_id = pick(rng, &pools.week_ids);
+            let color = if rng.random_bool(0.8) {
+                Some(synth::color(rng))
+            } else {
+                None
+            };
+            DisplayConfigUpdateOp::SetWeekColor(week_id, color)
+        }
+        2 => {
+            let slot_id = pick(rng, &pools.slot_ids);
+            let orientation = if rng.random_bool(0.8) {
+                Some(synth::text_orientation(rng))
+            } else {
+                None
+            };
+            DisplayConfigUpdateOp::SetSlotOrientation(slot_id, orientation)
+        }
+        _ => {
+            let mut contents = DisplayConfigContents::from(&inner.display_config);
+            if rng.random_bool(0.5) {
+                contents.palette = synth::display_palette(rng);
+            }
+            contents.week_colors.retain(|_, _| rng.random_bool(0.7));
+            contents
+                .slot_orientations
+                .retain(|_, _| rng.random_bool(0.7));
+            if !pools.week_ids.is_empty() {
+                for _ in 0..rng.random_range(0..=3u32) {
+                    contents
+                        .week_colors
+                        .insert(pick(rng, &pools.week_ids), synth::color(rng));
+                }
+            }
+            if !pools.slot_ids.is_empty() {
+                for _ in 0..rng.random_range(0..=3u32) {
+                    contents
+                        .slot_orientations
+                        .insert(pick(rng, &pools.slot_ids), synth::text_orientation(rng));
+                }
+            }
+            DisplayConfigUpdateOp::UpdateDisplayConfig(contents)
+        }
+    }
+}
+
 fn gen_export_config(rng: &mut ChaCha8Rng) -> ExportConfigUpdateOp {
-    match rng.random_range(0..11) {
+    match rng.random_range(0..7) {
         0 => ExportConfigUpdateOp::UpdateGlobalConfig(synth::global_config(rng)),
         1 => ExportConfigUpdateOp::UpdateColloscopeEnabled(rng.random_bool(0.5)),
         2 => ExportConfigUpdateOp::UpdateAllGroupsEnabled(rng.random_bool(0.5)),
-        3 => ExportConfigUpdateOp::UpdatePrefilledGroupsEnabled(rng.random_bool(0.5)),
-        4 => ExportConfigUpdateOp::UpdateAutomaticGroupsEnabled(rng.random_bool(0.5)),
-        5 => ExportConfigUpdateOp::UpdatePerGroupListEnabled(rng.random_bool(0.5)),
-        6 => ExportConfigUpdateOp::UpdateColloscopeConfig(synth::colloscope_config(rng)),
-        7 => ExportConfigUpdateOp::UpdateAllGroupsConfig(synth::per_student_groups_config(rng)),
-        8 => {
-            ExportConfigUpdateOp::UpdatePrefilledGroupsConfig(synth::per_student_groups_config(rng))
-        }
-        9 => {
-            ExportConfigUpdateOp::UpdateAutomaticGroupsConfig(synth::per_student_groups_config(rng))
-        }
+        3 => ExportConfigUpdateOp::UpdatePerGroupListEnabled(rng.random_bool(0.5)),
+        4 => ExportConfigUpdateOp::UpdateColloscopeConfig(synth::colloscope_config(rng)),
+        5 => ExportConfigUpdateOp::UpdateAllGroupsConfig(synth::per_student_groups_config(rng)),
         _ => ExportConfigUpdateOp::UpdatePerGroupListConfig(synth::per_group_list_config(rng)),
+    }
+}
+
+/// The family's one op, and its whole payload is a seed — there is no address
+/// to point at nothing and no payload the state layer can refuse, so `invalid`
+/// has nothing to act on here.
+fn gen_anonymize(rng: &mut ChaCha8Rng) -> AnonymizeUpdateOp {
+    AnonymizeUpdateOp::AnonymizeNames {
+        seed: rng.random::<u64>(),
     }
 }
 
@@ -1401,13 +1971,11 @@ fn assert_clean(data: &Data) {
     );
 }
 
-/// The document one start point opens on, re-homed onto this crate's `Desc`.
-/// [`start_points::open`] hands back an `AppState<Data, String>` and its own
-/// history; only the document is kept.
-fn open(start: &Start, rng: &mut ChaCha8Rng) -> AppState<Data, Desc> {
+/// The document one start point opens on.
+fn open(start: &Start, rng: &mut ChaCha8Rng) -> AppState<Data, String> {
     let (state, _snapshots) = start_points::open(start, rng);
 
-    AppState::new(state.get_data().clone())
+    state
 }
 
 #[test]
