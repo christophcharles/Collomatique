@@ -335,6 +335,26 @@ impl OnboardingStatus {
         }
     }
 
+    pub fn group_lists_can_generate(&self) -> bool {
+        self.periods_ready() && self.interrogation_subject_count > 0 && self.student_count > 0
+    }
+
+    fn group_lists_action_tooltip(&self) -> &'static str {
+        if !self.periods_ready() {
+            match self.periods {
+                PeriodsOnboardingState::NoPeriods => "Ajoutez d'abord une période",
+                PeriodsOnboardingState::NoWeeks => "Ajoutez d'abord des semaines à votre période",
+                PeriodsOnboardingState::Ready { .. } => unreachable!(),
+            }
+        } else if self.interrogation_subject_count == 0 {
+            "Ajoutez d'abord une matière avec colles"
+        } else if self.student_count == 0 {
+            "Ajoutez ou importez d'abord des élèves"
+        } else {
+            "Générer automatiquement les listes de groupes et les associer aux matières"
+        }
+    }
+
     fn group_lists_icon(&self) -> &'static str {
         if self.group_lists_ready() {
             "emblem-ok-symbolic"
@@ -362,6 +382,7 @@ pub enum OnboardingGuideInput {
     AddSingleSlotClicked,
     AddSlotForSubject(SubjectId),
     AddStudentClicked,
+    GenerateGroupListsClicked,
     AddGroupListClicked,
     NavigatePanel(PanelNumbers),
     OpenGroupListsAssociations,
@@ -371,6 +392,7 @@ pub enum OnboardingGuideInput {
 #[derive(Debug)]
 pub enum OnboardingGuideOutput {
     DirectEdit(DirectEditRequest, PanelNumbers),
+    GenerateGroupLists,
     NavigatePanel(PanelNumbers),
     OpenGroupListsAssociations,
     Dismiss,
@@ -933,9 +955,14 @@ impl SimpleComponent for OnboardingGuide {
                                 #[name(group_lists_action_btn)]
                                 gtk::Button {
                                     set_valign: gtk::Align::Center,
-                                    set_label: "Ajouter…",
-                                    set_tooltip_text: Some("Ajouter une nouvelle liste de groupes"),
-                                    connect_clicked => OnboardingGuideInput::AddGroupListClicked,
+                                    set_label: "Générer…",
+                                    #[watch]
+                                    set_sensitive: model.status.group_lists_can_generate(),
+                                    #[watch]
+                                    set_tooltip_text: Some(
+                                        model.status.group_lists_action_tooltip(),
+                                    ),
+                                    connect_clicked => OnboardingGuideInput::GenerateGroupListsClicked,
                                 },
 
                                 #[name(group_lists_menu_btn)]
@@ -1112,15 +1139,23 @@ impl SimpleComponent for OnboardingGuide {
         {
             let s1 = sender.clone();
             let s2 = sender.clone();
+            let s3 = sender.clone();
             widgets
                 .group_lists_menu_btn
                 .set_popover(Some(&build_step_menu_popover(
                     vec![
                         (
+                            "list-add-symbolic",
+                            "Ajouter une liste…",
+                            Box::new(move || {
+                                s1.input(OnboardingGuideInput::AddGroupListClicked);
+                            }),
+                        ),
+                        (
                             "view-grid-symbolic",
                             "Ouvrir le panneau Groupes de colle",
                             Box::new(move || {
-                                s1.input(OnboardingGuideInput::NavigatePanel(
+                                s2.input(OnboardingGuideInput::NavigatePanel(
                                     PanelNumbers::ColloscopeGroupLists,
                                 ));
                             }),
@@ -1129,7 +1164,7 @@ impl SimpleComponent for OnboardingGuide {
                             "insert-link-symbolic",
                             "Associer aux matières",
                             Box::new(move || {
-                                s2.input(OnboardingGuideInput::OpenGroupListsAssociations);
+                                s3.input(OnboardingGuideInput::OpenGroupListsAssociations);
                             }),
                         ),
                     ],
@@ -1207,6 +1242,11 @@ impl SimpleComponent for OnboardingGuide {
                         DirectEditRequest::AddStudent,
                         PanelNumbers::ColloscopeStudents,
                     ))
+                    .unwrap();
+            }
+            OnboardingGuideInput::GenerateGroupListsClicked => {
+                sender
+                    .output(OnboardingGuideOutput::GenerateGroupLists)
                     .unwrap();
             }
             OnboardingGuideInput::AddGroupListClicked => {
@@ -1468,10 +1508,11 @@ mod tests {
         assert_eq!(status.primary_step(), OnboardingHighlight::Students);
         assert_eq!(status.slots_summary(), "1 créneau");
 
-        // Students ready -> GroupLists
+        // Students ready -> GroupLists (can now generate automatically)
         status.student_count = 32;
         assert_eq!(status.primary_step(), OnboardingHighlight::GroupLists);
         assert_eq!(status.students_summary(), "32 élèves");
+        assert!(status.group_lists_can_generate());
 
         // GroupLists ready -> Close
         status.group_list_count = 1;

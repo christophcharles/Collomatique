@@ -1,7 +1,8 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use gtk::prelude::{
-    AdjustmentExt, BoxExt, ButtonExt, ObjectExt, OrientableExt, ToggleButtonExt, WidgetExt,
+    AdjustmentExt, BoxExt, ButtonExt, CastNone, GtkWindowExt, ObjectExt, OrientableExt,
+    ToggleButtonExt, WidgetExt,
 };
 use relm4::FactorySender;
 use relm4::prelude::{DynamicIndex, FactoryComponent, FactoryVecDeque};
@@ -71,6 +72,7 @@ enum EditDialogMode {
 }
 
 pub struct ColloscopeGroupLists {
+    root_widget: gtk::Box,
     freeze_headers: bool,
     zoom: f64,
     zoom_controls: ZoomControls,
@@ -770,6 +772,7 @@ impl SimpleComponent for ColloscopeGroupLists {
         };
 
         let model = ColloscopeGroupLists {
+            root_widget: root.clone(),
             freeze_headers: true,
             zoom: DEFAULT_ZOOM,
             zoom_controls,
@@ -1101,6 +1104,14 @@ impl SimpleComponent for ColloscopeGroupLists {
             }
             ColloscopeGroupListsInput::GenerateClicked => {
                 self.dismiss_all_popovers();
+                if let Some(win) = self.root_widget.root().and_downcast::<gtk::Window>() {
+                    if self.generate_dialog.widget().transient_for().is_none() {
+                        self.generate_dialog.widget().set_transient_for(Some(&win));
+                    }
+                    if self.naming_dialog.widget().transient_for().is_none() {
+                        self.naming_dialog.widget().set_transient_for(Some(&win));
+                    }
+                }
                 self.generate_dialog
                     .sender()
                     .send(generate_dialog::DialogInput::Show(

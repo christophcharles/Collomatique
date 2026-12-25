@@ -124,6 +124,7 @@ pub enum EditorInput {
     ToggleOnboardingGuide(bool),
     DismissOnboardingGuide,
     NavigateFromGuide(PanelNumbers),
+    GenerateGroupListsFromGuide,
     ZoomInActivePanel,
     ZoomOutActivePanel,
     ZoomResetActivePanel,
@@ -1615,6 +1616,9 @@ impl Component for EditorPanel {
                 onboarding_guide::OnboardingGuideOutput::DirectEdit(req, panel) => {
                     EditorInput::DirectEdit(req, panel)
                 }
+                onboarding_guide::OnboardingGuideOutput::GenerateGroupLists => {
+                    EditorInput::GenerateGroupListsFromGuide
+                }
                 onboarding_guide::OnboardingGuideOutput::NavigatePanel(panel) => {
                     EditorInput::NavigateFromGuide(panel)
                 }
@@ -1887,6 +1891,10 @@ impl Component for EditorPanel {
             }
             EditorInput::NavigateFromGuide(panel) => {
                 self.set_active_panel(panel, true);
+            }
+            EditorInput::GenerateGroupListsFromGuide => {
+                self.colloscope_group_lists
+                    .emit(colloscope_group_lists::ColloscopeGroupListsInput::GenerateClicked);
             }
             EditorInput::ZoomInActivePanel => match self.active_panel {
                 PanelNumbers::Colloscope => {
