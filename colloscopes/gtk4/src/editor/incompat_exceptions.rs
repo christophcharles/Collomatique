@@ -144,34 +144,23 @@ impl Component for IncompatExceptions {
             // Top header bar
             gtk::Box {
                 set_hexpand: true,
-                set_orientation: gtk::Orientation::Horizontal,
-                set_spacing: 8,
-                set_valign: gtk::Align::Center,
+                set_orientation: gtk::Orientation::Vertical,
+                set_spacing: 2,
 
                 gtk::Box {
-                    set_orientation: gtk::Orientation::Vertical,
-                    set_spacing: 2,
                     set_hexpand: true,
+                    set_orientation: gtk::Orientation::Horizontal,
+                    set_spacing: 8,
                     set_valign: gtk::Align::Center,
 
                     gtk::Label {
                         add_css_class: "title-3",
                         set_halign: gtk::Align::Start,
+                        set_valign: gtk::Align::Center,
                         set_label: "Exceptions aux incompatibilités",
                     },
 
-                    gtk::Label {
-                        add_css_class: "dimmed",
-                        set_use_markup: false,
-                        set_halign: gtk::Align::Start,
-                        set_xalign: 0.0,
-                        set_wrap: true,
-                        #[watch]
-                        set_label: &model.section_subtitle(),
-                    },
-                },
-
-                gtk::ToggleButton {
+                    gtk::ToggleButton {
                     set_active: true,
                     add_css_class: "flat",
                     add_css_class: "circular",
@@ -278,6 +267,17 @@ impl Component for IncompatExceptions {
                             },
                         },
                     },
+                },
+                },
+
+                gtk::Label {
+                    add_css_class: "dimmed",
+                    set_use_markup: false,
+                    set_halign: gtk::Align::Start,
+                    set_xalign: 0.0,
+                    set_wrap: true,
+                    #[watch]
+                    set_label: &model.section_subtitle(),
                 },
             },
 
