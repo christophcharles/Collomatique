@@ -18,7 +18,7 @@
 }:
 rustPlatform.buildRustPackage rec {
     pname = "collomatique";
-    version = "0.1.0-alpha.4.99";
+    version = "0.1.0-alpha.5";
 
     src = lib.cleanSourceWith {
         # The whole repository: this file lives two levels down from its root.
