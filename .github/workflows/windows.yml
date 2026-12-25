@@ -44,15 +44,16 @@ jobs:
       # skip projects already built. Keyed on the run id so every run saves its
       # own copy and the restore-keys prefix picks up the newest earlier one --
       # that is what lets a run which died mid-build, or timed out, resume from
-      # where it got to. The toolset is part of the key (keep it in step with
-      # build.ps1's --vs-ver): a toolset change would otherwise leave
-      # --fast-build trusting stale build markers.
+      # where it got to. The toolset and gvsbuild version are part of the key
+      # (keep them in step with build.ps1's --vs-ver and bootstrap.ps1's
+      # $GvsbuildVersion): changing either would otherwise leave --fast-build
+      # trusting stale build markers.
       - name: Restore the gvsbuild tree
         uses: actions/cache/restore@v6
         with:
           path: C:\collo-build\gtk-build
-          key: windows-gtk-vs2026-${{ github.run_id }}
-          restore-keys: windows-gtk-vs2026-
+          key: windows-gtk-vs2026-2026.12.0-${{ github.run_id }}
+          restore-keys: windows-gtk-vs2026-2026.12.0-
 
       # vcpkg's binary cache: finished packages, content-addressed by vcpkg's own
       # ABI hash, so stale entries are dead weight rather than wrong -- the bare
@@ -79,7 +80,7 @@ jobs:
         uses: actions/cache/save@v6
         with:
           path: C:\collo-build\gtk-build
-          key: windows-gtk-vs2026-${{ github.run_id }}
+          key: windows-gtk-vs2026-2026.12.0-${{ github.run_id }}
 
       - name: Save the vcpkg binary cache
         if: always()
