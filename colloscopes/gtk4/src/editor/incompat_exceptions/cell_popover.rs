@@ -1,10 +1,10 @@
-//! Anchored summary popover for a `(student, period)` cell in the incompatibility
-//! exceptions table.
+//! Anchored popover for direct editing of a `(student, period)` cell in the
+//! incompatibility exceptions table.
 //!
-//! Displays the active exceptions on that period (or `"Aucune exception"` when none
-//! are defined), with a **`Modifier…`** button opening the transactional single-period
-//! modal dialog and a **`Effacer les exceptions sur cette période`** action.
-//! Live-syncs when the document changes underneath.
+//! Lists every applicable incompatibility grouped by subject, with wrapping
+//! arrow steppers (`◀ … ▶`) that immediately emit `SetStudentLevel` without
+//! closing the popover, plus a bottom action to clear all overrides on that
+//! period. Live-syncs when the document changes underneath.
 
 use std::cell::Cell;
 use std::rc::Rc;
@@ -13,13 +13,17 @@ use gtk::pango;
 use gtk::prelude::{
     AdjustmentExt, BoxExt, ButtonExt, ObjectExt, OrientableExt, PopoverExt, WidgetExt,
 };
+use relm4::factory::FactoryView;
 use relm4::gtk;
 use relm4::prelude::{DynamicIndex, FactoryComponent, FactoryVecDeque};
 use relm4::{Component, ComponentParts, ComponentSender, FactorySender};
 
-use collomatique_state_colloscopes::{PeriodId, StudentId};
+use collomatique_state_colloscopes::{IncompatId, IncompatLevel, PeriodId, StudentId};
 
-use super::model::CellOverrideSummaryRow;
+use super::model::{
+    StudentIncompatItem, StudentSubjectIncompats, format_override_stepper_label,
+    incompat_display_name, step_override_next, step_override_prev,
+};
 
 #[derive(Debug, Clone)]
 pub(crate) struct CellPopoverOpenData {
@@ -27,8 +31,8 @@ pub(crate) struct CellPopoverOpenData {
     pub period_id: PeriodId,
     pub student_name: String,
     pub period_label: String,
-    pub applicable_incompat_count: usize,
-    pub overrides: Vec<CellOverrideSummaryRow>,
+    pub subjects: Vec<StudentSubjectIncompats>,
+    pub override_count: usize,
     pub pointing_to: gtk::gdk::Rectangle,
 }
 
@@ -36,8 +40,8 @@ pub(crate) struct CellPopoverOpenData {
 pub(crate) struct CellPopoverSyncData {
     pub student_name: String,
     pub period_label: String,
-    pub applicable_incompat_count: usize,
-    pub overrides: Vec<CellOverrideSummaryRow>,
+    pub subjects: Vec<StudentSubjectIncompats>,
+    pub override_count: usize,
 }
 
 #[derive(Debug)]
@@ -46,13 +50,13 @@ pub(crate) enum CellPopoverInput {
     Sync(CellPopoverSyncData),
     Close,
     Closed,
-    EditClicked,
+    SetLevel(IncompatId, Option<IncompatLevel>),
     ClearClicked,
 }
 
 #[derive(Debug)]
 pub(crate) enum CellPopoverOutput {
-    Edit(PeriodId, StudentId),
+    SetLevel(PeriodId, StudentId, IncompatId, Option<IncompatLevel>),
     ClearStudentPeriod(PeriodId, StudentId),
     Closed,
 }
@@ -61,9 +65,10 @@ pub(crate) struct Popover {
     open_cell: Option<(StudentId, PeriodId)>,
     student_name: String,
     period_label: String,
-    applicable_incompat_count: usize,
+    subject_count: usize,
+    incompat_count: usize,
     override_count: usize,
-    overrides: FactoryVecDeque<OverrideSummaryRowEntry>,
+    subjects: FactoryVecDeque<SubjectGroupEntry>,
 
     pending_popup: Option<gtk::gdk::Rectangle>,
     pending_popdown: bool,
@@ -72,31 +77,8 @@ pub(crate) struct Popover {
 }
 
 impl Popover {
-    fn applicable_caption(&self) -> String {
-        if self.applicable_incompat_count == 1 {
-            String::from("1 incompatibilité applicable")
-        } else {
-            format!(
-                "{} incompatibilités applicables",
-                self.applicable_incompat_count
-            )
-        }
-    }
-
-    fn trigger_action(
-        &mut self,
-        root: &gtk::Popover,
-        sender: &ComponentSender<Self>,
-        build_output: impl FnOnce(PeriodId, StudentId) -> CellPopoverOutput,
-    ) {
-        let Some((student_id, period_id)) = self.open_cell.take() else {
-            return;
-        };
-        self.suppress_closed.set(true);
-        root.popdown();
-        self.suppress_closed.set(false);
-        sender.output(CellPopoverOutput::Closed).unwrap();
-        sender.output(build_output(period_id, student_id)).unwrap();
+    fn needs_vertical_scroll(&self) -> bool {
+        self.incompat_count * 44 + self.subject_count * 26 > 340
     }
 }
 
@@ -112,7 +94,7 @@ impl Component for Popover {
         root_popover = gtk::Popover {
             set_autohide: false,
             set_has_arrow: true,
-            set_width_request: 300,
+            set_width_request: 360,
 
             gtk::Box {
                 set_orientation: gtk::Orientation::Vertical,
@@ -135,7 +117,7 @@ impl Component for Popover {
                         set_halign: gtk::Align::Start,
                         set_xalign: 0.0,
                         set_ellipsize: pango::EllipsizeMode::End,
-                        set_max_width_chars: 32,
+                        set_max_width_chars: 36,
                         #[watch]
                         set_label: &model.student_name,
                         #[watch]
@@ -149,7 +131,7 @@ impl Component for Popover {
                         set_halign: gtk::Align::Start,
                         set_xalign: 0.0,
                         set_ellipsize: pango::EllipsizeMode::End,
-                        set_max_width_chars: 38,
+                        set_max_width_chars: 42,
                         #[watch]
                         set_label: &model.period_label,
                         #[watch]
@@ -161,49 +143,24 @@ impl Component for Popover {
                     set_orientation: gtk::Orientation::Horizontal,
                 },
 
-                // Summary when 0 overrides
-                gtk::Box {
-                    set_orientation: gtk::Orientation::Vertical,
-                    set_spacing: 2,
-                    set_margin_start: 4,
-                    set_margin_end: 4,
-                    #[watch]
-                    set_visible: model.override_count == 0,
-
-                    gtk::Label {
-                        add_css_class: "dimmed",
-                        set_use_markup: false,
-                        set_halign: gtk::Align::Start,
-                        set_xalign: 0.0,
-                        set_label: "Aucune exception",
-                    },
-
-                    gtk::Label {
-                        add_css_class: "dimmed",
-                        add_css_class: "caption",
-                        set_use_markup: false,
-                        set_halign: gtk::Align::Start,
-                        set_xalign: 0.0,
-                        #[watch]
-                        set_label: &model.applicable_caption(),
-                    },
-                },
-
-                // Scrollable active exceptions list when >=1 overrides
+                // Applicable incompatibilities grouped by subject
                 #[name(scrolled_window)]
                 gtk::ScrolledWindow {
                     set_hexpand: true,
                     set_propagate_natural_height: true,
-                    set_max_content_height: 220,
+                    set_max_content_height: 360,
                     set_hscrollbar_policy: gtk::PolicyType::Never,
-                    set_vscrollbar_policy: gtk::PolicyType::Automatic,
                     #[watch]
-                    set_visible: model.override_count > 0,
+                    set_vscrollbar_policy: if model.needs_vertical_scroll() {
+                        gtk::PolicyType::Automatic
+                    } else {
+                        gtk::PolicyType::Never
+                    },
 
                     #[local_ref]
-                    overrides_widget -> gtk::Box {
+                    subjects_widget -> gtk::Box {
                         set_orientation: gtk::Orientation::Vertical,
-                        set_spacing: 4,
+                        set_spacing: 10,
                         set_margin_start: 4,
                         set_margin_end: 4,
                     },
@@ -213,63 +170,33 @@ impl Component for Popover {
                     set_orientation: gtk::Orientation::Horizontal,
                 },
 
-                // Actions
-                gtk::Box {
-                    set_orientation: gtk::Orientation::Vertical,
-                    set_spacing: 2,
+                // Bottom action: clear all overrides on this period
+                gtk::Button {
+                    add_css_class: "flat",
+                    set_hexpand: true,
+                    #[watch]
+                    set_sensitive: model.override_count > 0,
+                    #[watch]
+                    set_tooltip_text: Some(if model.override_count > 0 {
+                        "Rétablir les niveaux par défaut pour cet élève sur cette période"
+                    } else {
+                        "Aucune exception sur cette période"
+                    }),
+                    connect_clicked => CellPopoverInput::ClearClicked,
 
-                    gtk::Button {
-                        add_css_class: "flat",
-                        set_hexpand: true,
-                        set_tooltip_text: Some(
-                            "Modifier les exceptions de cet élève sur cette période",
-                        ),
-                        connect_clicked => CellPopoverInput::EditClicked,
+                    gtk::Box {
+                        set_orientation: gtk::Orientation::Horizontal,
+                        set_spacing: 8,
 
-                        gtk::Box {
-                            set_orientation: gtk::Orientation::Horizontal,
-                            set_spacing: 8,
-
-                            gtk::Image {
-                                set_icon_name: Some("document-edit-symbolic"),
-                            },
-
-                            gtk::Label {
-                                set_use_markup: false,
-                                set_halign: gtk::Align::Start,
-                                set_xalign: 0.0,
-                                set_label: "Modifier…",
-                            },
+                        gtk::Image {
+                            set_icon_name: Some("edit-clear-symbolic"),
                         },
-                    },
 
-                    gtk::Button {
-                        add_css_class: "flat",
-                        set_hexpand: true,
-                        #[watch]
-                        set_sensitive: model.override_count > 0,
-                        #[watch]
-                        set_tooltip_text: Some(if model.override_count > 0 {
-                            "Rétablir les niveaux par défaut pour cet élève sur cette période"
-                        } else {
-                            "Aucune exception sur cette période"
-                        }),
-                        connect_clicked => CellPopoverInput::ClearClicked,
-
-                        gtk::Box {
-                            set_orientation: gtk::Orientation::Horizontal,
-                            set_spacing: 8,
-
-                            gtk::Image {
-                                set_icon_name: Some("edit-clear-symbolic"),
-                            },
-
-                            gtk::Label {
-                                set_use_markup: false,
-                                set_halign: gtk::Align::Start,
-                                set_xalign: 0.0,
-                                set_label: "Effacer les exceptions sur cette période",
-                            },
+                        gtk::Label {
+                            set_use_markup: false,
+                            set_halign: gtk::Align::Start,
+                            set_xalign: 0.0,
+                            set_label: "Effacer les exceptions sur cette période",
                         },
                     },
                 },
@@ -282,9 +209,13 @@ impl Component for Popover {
         root: Self::Root,
         sender: ComponentSender<Self>,
     ) -> ComponentParts<Self> {
-        let overrides = FactoryVecDeque::builder()
+        let subjects = FactoryVecDeque::builder()
             .launch(gtk::Box::default())
-            .detach();
+            .forward(sender.input_sender(), |msg| match msg {
+                SubjectGroupOutput::SetLevel(incompat_id, level) => {
+                    CellPopoverInput::SetLevel(incompat_id, level)
+                }
+            });
 
         let suppress_closed = Rc::new(Cell::new(false));
         {
@@ -317,16 +248,17 @@ impl Component for Popover {
             open_cell: None,
             student_name: String::new(),
             period_label: String::new(),
-            applicable_incompat_count: 0,
+            subject_count: 0,
+            incompat_count: 0,
             override_count: 0,
-            overrides,
+            subjects,
             pending_popup: None,
             pending_popdown: false,
             reset_scroll: false,
             suppress_closed,
         };
 
-        let overrides_widget = model.overrides.widget();
+        let subjects_widget = model.subjects.widget();
         let widgets = view_output!();
 
         ComponentParts { model, widgets }
@@ -342,12 +274,13 @@ impl Component for Popover {
                 self.open_cell = Some((data.student_id, data.period_id));
                 self.student_name = data.student_name;
                 self.period_label = data.period_label;
-                self.applicable_incompat_count = data.applicable_incompat_count;
-                self.override_count = data.overrides.len();
+                self.subject_count = data.subjects.len();
+                self.incompat_count = data.subjects.iter().map(|s| s.incompats.len()).sum();
+                self.override_count = data.override_count;
                 crate::tools::factories::update_vec_deque(
-                    &mut self.overrides,
-                    data.overrides.into_iter(),
-                    OverrideSummaryRowInput::UpdateData,
+                    &mut self.subjects,
+                    data.subjects.into_iter(),
+                    SubjectGroupInput::UpdateData,
                 );
                 self.reset_scroll = true;
                 self.pending_popup = Some(data.pointing_to);
@@ -358,12 +291,13 @@ impl Component for Popover {
                 }
                 self.student_name = data.student_name;
                 self.period_label = data.period_label;
-                self.applicable_incompat_count = data.applicable_incompat_count;
-                self.override_count = data.overrides.len();
+                self.subject_count = data.subjects.len();
+                self.incompat_count = data.subjects.iter().map(|s| s.incompats.len()).sum();
+                self.override_count = data.override_count;
                 crate::tools::factories::update_vec_deque(
-                    &mut self.overrides,
-                    data.overrides.into_iter(),
-                    OverrideSummaryRowInput::UpdateData,
+                    &mut self.subjects,
+                    data.subjects.into_iter(),
+                    SubjectGroupInput::UpdateData,
                 );
             }
             CellPopoverInput::Close => {
@@ -376,8 +310,18 @@ impl Component for Popover {
                     sender.output(CellPopoverOutput::Closed).unwrap();
                 }
             }
-            CellPopoverInput::EditClicked => {
-                self.trigger_action(root, &sender, CellPopoverOutput::Edit);
+            CellPopoverInput::SetLevel(incompat_id, level) => {
+                let Some((student_id, period_id)) = self.open_cell else {
+                    return;
+                };
+                sender
+                    .output(CellPopoverOutput::SetLevel(
+                        period_id,
+                        student_id,
+                        incompat_id,
+                        level,
+                    ))
+                    .unwrap();
             }
             CellPopoverInput::ClearClicked => {
                 let Some((student_id, period_id)) = self.open_cell else {
@@ -408,20 +352,153 @@ impl Component for Popover {
     }
 }
 
-struct OverrideSummaryRowEntry {
-    data: CellOverrideSummaryRow,
+struct SubjectGroupEntry {
+    subject_name: String,
+    incompats: FactoryVecDeque<IncompatRowEntry>,
 }
 
 #[derive(Debug)]
-enum OverrideSummaryRowInput {
-    UpdateData(CellOverrideSummaryRow),
+enum SubjectGroupInput {
+    UpdateData(StudentSubjectIncompats),
+    SetLevel(IncompatId, Option<IncompatLevel>),
+}
+
+#[derive(Debug)]
+enum SubjectGroupOutput {
+    SetLevel(IncompatId, Option<IncompatLevel>),
 }
 
 #[relm4::factory]
-impl FactoryComponent for OverrideSummaryRowEntry {
-    type Init = CellOverrideSummaryRow;
-    type Input = OverrideSummaryRowInput;
-    type Output = ();
+impl FactoryComponent for SubjectGroupEntry {
+    type Init = StudentSubjectIncompats;
+    type Input = SubjectGroupInput;
+    type Output = SubjectGroupOutput;
+    type CommandOutput = ();
+    type ParentWidget = gtk::Box;
+
+    view! {
+        #[root]
+        gtk::Box {
+            set_orientation: gtk::Orientation::Vertical,
+            set_spacing: 4,
+
+            gtk::Label {
+                add_css_class: "dimmed",
+                add_css_class: "caption",
+                set_use_markup: false,
+                set_halign: gtk::Align::Start,
+                set_xalign: 0.0,
+                set_ellipsize: pango::EllipsizeMode::End,
+                set_max_width_chars: 40,
+                #[watch]
+                set_label: &self.subject_name,
+                #[watch]
+                set_tooltip_text: Some(&self.subject_name),
+            },
+
+            #[local_ref]
+            incompats_widget -> gtk::Box {
+                set_orientation: gtk::Orientation::Vertical,
+                set_spacing: 6,
+            },
+        }
+    }
+
+    fn init_model(data: Self::Init, _index: &DynamicIndex, sender: FactorySender<Self>) -> Self {
+        let mut incompats = FactoryVecDeque::builder()
+            .launch(gtk::Box::default())
+            .forward(sender.input_sender(), |msg| match msg {
+                IncompatRowOutput::SetLevel(incompat_id, level) => {
+                    SubjectGroupInput::SetLevel(incompat_id, level)
+                }
+            });
+
+        {
+            let mut guard = incompats.guard();
+            for item in data.incompats {
+                guard.push_back(item);
+            }
+        }
+
+        Self {
+            subject_name: data.subject_name,
+            incompats,
+        }
+    }
+
+    fn init_widgets(
+        &mut self,
+        _index: &DynamicIndex,
+        root: Self::Root,
+        _returned_widget: &<Self::ParentWidget as FactoryView>::ReturnedWidget,
+        _sender: FactorySender<Self>,
+    ) -> Self::Widgets {
+        let incompats_widget = self.incompats.widget();
+        let widgets = view_output!();
+        widgets
+    }
+
+    fn update(&mut self, msg: Self::Input, sender: FactorySender<Self>) {
+        match msg {
+            SubjectGroupInput::UpdateData(data) => {
+                self.subject_name = data.subject_name;
+                crate::tools::factories::update_vec_deque(
+                    &mut self.incompats,
+                    data.incompats.into_iter(),
+                    IncompatRowInput::UpdateData,
+                );
+            }
+            SubjectGroupInput::SetLevel(incompat_id, level) => {
+                sender
+                    .output(SubjectGroupOutput::SetLevel(incompat_id, level))
+                    .unwrap();
+            }
+        }
+    }
+}
+
+struct IncompatRowEntry {
+    data: StudentIncompatItem,
+    display_name: String,
+    default_caption: String,
+}
+
+#[derive(Debug)]
+enum IncompatRowInput {
+    UpdateData(StudentIncompatItem),
+    StepPrev,
+    StepNext,
+}
+
+#[derive(Debug)]
+enum IncompatRowOutput {
+    SetLevel(IncompatId, Option<IncompatLevel>),
+}
+
+impl IncompatRowEntry {
+    fn format_default_caption(default_level: IncompatLevel) -> String {
+        format!(
+            "Par défaut : {}",
+            collomatique_ui_text::rendering::render_incompat_level(default_level)
+        )
+    }
+
+    fn apply_level_label_style(&self, label: &gtk::Label) {
+        if self.data.override_level.is_some() {
+            label.remove_css_class("dimmed");
+            label.add_css_class("accent");
+        } else {
+            label.remove_css_class("accent");
+            label.add_css_class("dimmed");
+        }
+    }
+}
+
+#[relm4::factory]
+impl FactoryComponent for IncompatRowEntry {
+    type Init = StudentIncompatItem;
+    type Input = IncompatRowInput;
+    type Output = IncompatRowOutput;
     type CommandOutput = ();
     type ParentWidget = gtk::Box;
 
@@ -432,40 +509,128 @@ impl FactoryComponent for OverrideSummaryRowEntry {
             set_spacing: 10,
             set_valign: gtk::Align::Center,
 
-            gtk::Label {
-                set_use_markup: false,
+            gtk::Box {
+                set_orientation: gtk::Orientation::Vertical,
+                set_spacing: 1,
                 set_hexpand: true,
                 set_halign: gtk::Align::Fill,
-                set_xalign: 0.0,
-                set_ellipsize: pango::EllipsizeMode::End,
-                set_max_width_chars: 26,
-                #[watch]
-                set_label: &self.data.label,
-                #[watch]
-                set_tooltip_text: Some(&self.data.label),
+                set_valign: gtk::Align::Center,
+
+                gtk::Label {
+                    set_use_markup: false,
+                    set_halign: gtk::Align::Start,
+                    set_xalign: 0.0,
+                    set_ellipsize: pango::EllipsizeMode::End,
+                    set_max_width_chars: 22,
+                    #[watch]
+                    set_label: &self.display_name,
+                    #[watch]
+                    set_tooltip_text: Some(&self.display_name),
+                },
+
+                gtk::Label {
+                    add_css_class: "dimmed",
+                    add_css_class: "caption",
+                    set_use_markup: false,
+                    set_halign: gtk::Align::Start,
+                    set_xalign: 0.0,
+                    #[watch]
+                    set_label: &self.default_caption,
+                },
             },
 
-            gtk::Label {
-                add_css_class: "dimmed",
-                add_css_class: "caption",
-                set_use_markup: false,
-                set_halign: gtk::Align::End,
+            gtk::Box {
+                set_orientation: gtk::Orientation::Horizontal,
+                set_spacing: 2,
                 set_valign: gtk::Align::Center,
-                #[watch]
-                set_label: self.data.level_label,
+                set_halign: gtk::Align::End,
+
+                gtk::Button {
+                    set_icon_name: "go-previous-symbolic",
+                    add_css_class: "flat",
+                    add_css_class: "circular",
+                    set_valign: gtk::Align::Center,
+                    set_tooltip_text: Some("Niveau précédent"),
+                    connect_clicked => IncompatRowInput::StepPrev,
+                },
+
+                #[name(level_label)]
+                gtk::Label {
+                    set_use_markup: false,
+                    set_halign: gtk::Align::Center,
+                    set_valign: gtk::Align::Center,
+                    set_xalign: 0.5,
+                    set_width_chars: 14,
+                    set_max_width_chars: 14,
+                    #[watch]
+                    set_label: format_override_stepper_label(self.data.override_level),
+                },
+
+                gtk::Button {
+                    set_icon_name: "go-next-symbolic",
+                    add_css_class: "flat",
+                    add_css_class: "circular",
+                    set_valign: gtk::Align::Center,
+                    set_tooltip_text: Some("Niveau suivant"),
+                    connect_clicked => IncompatRowInput::StepNext,
+                },
             },
         }
     }
 
     fn init_model(data: Self::Init, _index: &DynamicIndex, _sender: FactorySender<Self>) -> Self {
-        Self { data }
+        let display_name = incompat_display_name(&data.name);
+        let default_caption = Self::format_default_caption(data.default_level);
+        Self {
+            data,
+            display_name,
+            default_caption,
+        }
     }
 
-    fn update(&mut self, msg: Self::Input, _sender: FactorySender<Self>) {
+    fn init_widgets(
+        &mut self,
+        _index: &DynamicIndex,
+        root: Self::Root,
+        _returned_widget: &<Self::ParentWidget as FactoryView>::ReturnedWidget,
+        sender: FactorySender<Self>,
+    ) -> Self::Widgets {
+        let widgets = view_output!();
+        self.apply_level_label_style(&widgets.level_label);
+        widgets
+    }
+
+    fn update(&mut self, msg: Self::Input, sender: FactorySender<Self>) {
         match msg {
-            OverrideSummaryRowInput::UpdateData(data) => {
+            IncompatRowInput::UpdateData(data) => {
+                self.display_name = incompat_display_name(&data.name);
+                self.default_caption = Self::format_default_caption(data.default_level);
                 self.data = data;
             }
+            IncompatRowInput::StepPrev => {
+                let new_level = step_override_prev(self.data.override_level);
+                self.data.override_level = new_level;
+                sender
+                    .output(IncompatRowOutput::SetLevel(
+                        self.data.incompat_id,
+                        new_level,
+                    ))
+                    .unwrap();
+            }
+            IncompatRowInput::StepNext => {
+                let new_level = step_override_next(self.data.override_level);
+                self.data.override_level = new_level;
+                sender
+                    .output(IncompatRowOutput::SetLevel(
+                        self.data.incompat_id,
+                        new_level,
+                    ))
+                    .unwrap();
+            }
         }
+    }
+
+    fn post_view(&self, widgets: &mut Self::Widgets, _sender: ComponentSender<Self>) {
+        self.apply_level_label_style(&widgets.level_label);
     }
 }

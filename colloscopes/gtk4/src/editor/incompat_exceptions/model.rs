@@ -32,13 +32,6 @@ pub(crate) struct StudentSubjectIncompats {
     pub incompats: Vec<StudentIncompatItem>,
 }
 
-/// One active override row displayed in the cell summary popover.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub(crate) struct CellOverrideSummaryRow {
-    pub label: String,
-    pub level_label: &'static str,
-}
-
 /// Content of an active `(student, period)` cell where the student has at least
 /// one applicable incompatibility.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -47,31 +40,6 @@ pub(crate) struct ActiveCellData {
     pub override_count: usize,
     pub summary: String,
     pub tooltip: String,
-}
-
-impl ActiveCellData {
-    pub fn applicable_incompat_count(&self) -> usize {
-        self.subjects.iter().map(|s| s.incompats.len()).sum()
-    }
-
-    pub fn active_override_rows(&self) -> Vec<CellOverrideSummaryRow> {
-        let mut rows = Vec::with_capacity(self.override_count);
-        for subject in &self.subjects {
-            for item in &subject.incompats {
-                if let Some(level) = item.override_level {
-                    rows.push(CellOverrideSummaryRow {
-                        label: format!(
-                            "{} · {}",
-                            subject.subject_name,
-                            incompat_display_name(&item.name)
-                        ),
-                        level_label: format_incompat_level_title(level),
-                    });
-                }
-            }
-        }
-        rows
-    }
 }
 
 /// State of a `(student, period)` cell in the exceptions table.
@@ -167,16 +135,6 @@ pub(crate) struct AllPeriodsDialogData {
     pub subjects: Vec<AllPeriodsSubjectGroup>,
 }
 
-/// Payload for the student single-period modal dialog.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub(crate) struct SinglePeriodDialogData {
-    pub period_id: PeriodId,
-    pub student_id: StudentId,
-    pub student_name: String,
-    pub period_short_title: String,
-    pub subjects: Vec<StudentSubjectIncompats>,
-}
-
 /// Pure data snapshot powering the `Élèves × Périodes` incompatibility exceptions table.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub(crate) struct IncompatExceptionsModel {
@@ -214,6 +172,31 @@ pub(crate) fn dropdown_index_to_override(selected: u32) -> Option<Option<Incompa
         2 => Some(Some(IncompatLevel::Soft)),
         3 => Some(Some(IncompatLevel::NotEnforced)),
         _ => None,
+    }
+}
+
+pub(crate) fn step_override_prev(current: Option<IncompatLevel>) -> Option<IncompatLevel> {
+    match current {
+        None => Some(IncompatLevel::NotEnforced),
+        Some(IncompatLevel::NotEnforced) => Some(IncompatLevel::Soft),
+        Some(IncompatLevel::Soft) => Some(IncompatLevel::Hard),
+        Some(IncompatLevel::Hard) => None,
+    }
+}
+
+pub(crate) fn step_override_next(current: Option<IncompatLevel>) -> Option<IncompatLevel> {
+    match current {
+        None => Some(IncompatLevel::Hard),
+        Some(IncompatLevel::Hard) => Some(IncompatLevel::Soft),
+        Some(IncompatLevel::Soft) => Some(IncompatLevel::NotEnforced),
+        Some(IncompatLevel::NotEnforced) => None,
+    }
+}
+
+pub(crate) fn format_override_stepper_label(override_level: Option<IncompatLevel>) -> &'static str {
+    match override_level {
+        None => "Par défaut",
+        Some(level) => format_incompat_level_title(level),
     }
 }
 
@@ -982,27 +965,6 @@ impl IncompatExceptionsModel {
             subjects,
         })
     }
-
-    /// Build the payload for the student single-period modal dialog.
-    ///
-    /// Returns `None` if the student or period does not exist, or if the cell
-    /// is inactive (no applicable incompatibilities on that period).
-    pub fn build_single_period_dialog_data(
-        &self,
-        student_id: StudentId,
-        period_id: PeriodId,
-    ) -> Option<SinglePeriodDialogData> {
-        let s_idx = self.find_student(student_id)?;
-        let p_idx = self.find_period(period_id)?;
-        let active = self.cells[s_idx][p_idx].as_active()?;
-        Some(SinglePeriodDialogData {
-            period_id,
-            student_id,
-            student_name: self.students[s_idx].full_name.clone(),
-            period_short_title: self.periods[p_idx].short_title.clone(),
-            subjects: active.subjects.clone(),
-        })
-    }
 }
 
 #[cfg(test)]
@@ -1186,6 +1148,40 @@ mod tests {
         );
         assert_eq!(incompat_display_name(""), "(Sans nom)");
         assert_eq!(incompat_display_name("Lundi Midi"), "Lundi Midi");
+    }
+
+    #[test]
+    fn override_stepper_cycles_and_labels() {
+        let cycle = [
+            None,
+            Some(IncompatLevel::Hard),
+            Some(IncompatLevel::Soft),
+            Some(IncompatLevel::NotEnforced),
+        ];
+
+        for i in 0..cycle.len() {
+            let cur = cycle[i];
+            let next = cycle[(i + 1) % cycle.len()];
+            let prev = cycle[(i + cycle.len() - 1) % cycle.len()];
+            assert_eq!(step_override_next(cur), next);
+            assert_eq!(step_override_prev(cur), prev);
+            assert_eq!(step_override_prev(step_override_next(cur)), cur);
+            assert_eq!(step_override_next(step_override_prev(cur)), cur);
+        }
+
+        assert_eq!(format_override_stepper_label(None), "Par défaut");
+        assert_eq!(
+            format_override_stepper_label(Some(IncompatLevel::Hard)),
+            "Stricte"
+        );
+        assert_eq!(
+            format_override_stepper_label(Some(IncompatLevel::Soft)),
+            "Souple"
+        );
+        assert_eq!(
+            format_override_stepper_label(Some(IncompatLevel::NotEnforced)),
+            "Non appliquée"
+        );
     }
 
     #[test]
@@ -1530,36 +1526,6 @@ mod tests {
         assert_eq!(
             dialog.subjects[1].incompats[0].initial_state,
             AllPeriodsInitialState::Uniform(None)
-        );
-
-        // Single-period dialog data: Alice P2 has Maths (M1=Soft, M2=None) and Physique (P1=None)
-        assert!(model.build_single_period_dialog_data(bob, p1).is_none());
-        let sp = model
-            .build_single_period_dialog_data(alice, p2)
-            .expect("Alice P2 is active");
-        assert_eq!(sp.period_id, p2);
-        assert_eq!(sp.student_id, alice);
-        assert_eq!(sp.student_name, "Alice Adam");
-        assert_eq!(sp.period_short_title, "Période 2");
-        assert_eq!(sp.subjects.len(), 2);
-        assert_eq!(sp.subjects[0].subject_id, s_maths);
-        assert_eq!(
-            sp.subjects[0].incompats[0].override_level,
-            Some(IncompatLevel::Soft)
-        );
-        assert_eq!(sp.subjects[0].incompats[1].override_level, None);
-        assert_eq!(sp.subjects[1].subject_id, s_phys);
-        assert_eq!(sp.subjects[1].incompats[0].override_level, None);
-
-        // ActiveCellData summary helpers
-        let active_p2 = model.cell_by_ids(alice, p2).unwrap().as_active().unwrap();
-        assert_eq!(active_p2.applicable_incompat_count(), 3);
-        assert_eq!(
-            active_p2.active_override_rows(),
-            vec![CellOverrideSummaryRow {
-                label: String::from("Maths · M1"),
-                level_label: "Souple",
-            }]
         );
     }
 }

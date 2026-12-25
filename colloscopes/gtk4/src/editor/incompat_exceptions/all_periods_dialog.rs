@@ -1,6 +1,6 @@
 //! Transactional modal dialog for setting a student's incompatibility overrides
-//! either on a single period (`SetStudentPeriodLevels`) or across all periods
-//! where the student is enrolled in each subject (`SetStudentLevelsAllPeriods`).
+//! across all periods where the student is enrolled in each subject
+//! (`SetStudentLevelsAllPeriods`).
 
 use std::cell::Cell;
 use std::collections::BTreeMap;
@@ -14,10 +14,10 @@ use relm4::prelude::{DynamicIndex, FactoryComponent, FactoryVecDeque};
 use relm4::{ComponentParts, ComponentSender, SimpleComponent};
 use relm4::{adw, gtk};
 
-use collomatique_state_colloscopes::{IncompatId, IncompatLevel, PeriodId, StudentId};
+use collomatique_state_colloscopes::{IncompatId, IncompatLevel, StudentId};
 
 use super::model::{
-    AllPeriodsDialogData, AllPeriodsIncompatItem, AllPeriodsInitialState, SinglePeriodDialogData,
+    AllPeriodsDialogData, AllPeriodsIncompatItem, AllPeriodsInitialState, AllPeriodsSubjectGroup,
     dropdown_entries, dropdown_index_to_override, incompat_display_name, mixed_dropdown_entries,
     override_to_dropdown_index,
 };
@@ -53,28 +53,9 @@ fn compute_override_changes(
     changes
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum DialogMode {
-    AllPeriods {
-        student_id: StudentId,
-    },
-    SinglePeriod {
-        period_id: PeriodId,
-        student_id: StudentId,
-    },
-}
-
-#[derive(Debug)]
-struct SubjectGroupData {
-    subject_name: String,
-    periods_description: Option<String>,
-    incompats: Vec<AllPeriodsIncompatItem>,
-}
-
 #[derive(Debug)]
 pub(crate) enum DialogInput {
-    OpenAllPeriods(AllPeriodsDialogData),
-    OpenSinglePeriod(SinglePeriodDialogData),
+    Open(AllPeriodsDialogData),
     Cancel,
     Accept,
     UpdateSelection(IncompatId, RowSelection),
@@ -82,12 +63,7 @@ pub(crate) enum DialogInput {
 
 #[derive(Debug)]
 pub(crate) enum DialogOutput {
-    AcceptedAllPeriods {
-        student_id: StudentId,
-        changes: BTreeMap<IncompatId, Option<IncompatLevel>>,
-    },
-    AcceptedSinglePeriod {
-        period_id: PeriodId,
+    Accepted {
         student_id: StudentId,
         changes: BTreeMap<IncompatId, Option<IncompatLevel>>,
     },
@@ -100,38 +76,11 @@ pub(crate) struct Dialog {
     hidden: bool,
     move_front: bool,
     reset_scroll: bool,
-    mode: Option<DialogMode>,
-    window_title: String,
-    window_subtitle: String,
-    intro_caption: String,
+    student_id: Option<StudentId>,
+    student_name: String,
     initial_states: BTreeMap<IncompatId, AllPeriodsInitialState>,
     current_selections: BTreeMap<IncompatId, RowSelection>,
     subject_groups: FactoryVecDeque<SubjectGroup>,
-}
-
-impl Dialog {
-    fn populate_groups(&mut self, groups: Vec<SubjectGroupData>) {
-        self.initial_states.clear();
-        self.current_selections.clear();
-        for subject in &groups {
-            for item in &subject.incompats {
-                self.initial_states
-                    .insert(item.incompat_id, item.initial_state);
-                let initial_sel = match item.initial_state {
-                    AllPeriodsInitialState::Mixed => RowSelection::KeepMixed,
-                    AllPeriodsInitialState::Uniform(level) => RowSelection::Concrete(level),
-                };
-                self.current_selections
-                    .insert(item.incompat_id, initial_sel);
-            }
-        }
-
-        let mut guard = self.subject_groups.guard();
-        guard.clear();
-        for subject in groups {
-            guard.push_back(subject);
-        }
-    }
 }
 
 #[relm4::component(pub(crate))]
@@ -148,8 +97,7 @@ impl SimpleComponent for Dialog {
             set_hide_on_close: true,
             #[watch]
             set_visible: !model.hidden,
-            #[watch]
-            set_title: Some(&model.window_title),
+            set_title: Some("Exceptions sur toutes les périodes"),
             set_default_size: (540, 480),
             connect_close_request[sender] => move |_| {
                 sender.input(DialogInput::Cancel);
@@ -173,10 +121,9 @@ impl SimpleComponent for Dialog {
 
                     #[wrap(Some)]
                     set_title_widget = &adw::WindowTitle {
+                        set_title: "Exceptions sur toutes les périodes",
                         #[watch]
-                        set_title: &model.window_title,
-                        #[watch]
-                        set_subtitle: &model.window_subtitle,
+                        set_subtitle: &model.student_name,
                     },
 
                     pack_start = &gtk::Button {
@@ -206,8 +153,7 @@ impl SimpleComponent for Dialog {
                         set_margin_bottom: 4,
                         set_margin_start: 16,
                         set_margin_end: 16,
-                        #[watch]
-                        set_label: &model.intro_caption,
+                        set_label: "Les niveaux choisis seront appliqués sur toutes les périodes où l'élève est inscrit à chaque matière.",
                     },
 
                     #[name(scrolled_window)]
@@ -249,10 +195,8 @@ impl SimpleComponent for Dialog {
             hidden: true,
             move_front: false,
             reset_scroll: false,
-            mode: None,
-            window_title: String::from("Exceptions aux incompatibilités"),
-            window_subtitle: String::new(),
-            intro_caption: String::new(),
+            student_id: None,
+            student_name: String::new(),
             initial_states: BTreeMap::new(),
             current_selections: BTreeMap::new(),
             subject_groups,
@@ -269,64 +213,33 @@ impl SimpleComponent for Dialog {
         self.move_front = false;
 
         match msg {
-            DialogInput::OpenAllPeriods(data) => {
+            DialogInput::Open(data) => {
                 self.hidden = false;
                 self.move_front = true;
                 self.reset_scroll = true;
-                self.mode = Some(DialogMode::AllPeriods {
-                    student_id: data.student_id,
-                });
-                self.window_title = String::from("Exceptions sur toutes les périodes");
-                self.window_subtitle = data.student_name;
-                self.intro_caption = String::from(
-                    "Les niveaux choisis seront appliqués sur toutes les périodes où l'élève est inscrit à chaque matière.",
-                );
+                self.student_id = Some(data.student_id);
+                self.student_name = data.student_name;
 
-                let groups = data
-                    .subjects
-                    .into_iter()
-                    .map(|subject| SubjectGroupData {
-                        subject_name: subject.subject_name,
-                        periods_description: Some(subject.periods_description),
-                        incompats: subject.incompats,
-                    })
-                    .collect();
-                self.populate_groups(groups);
-            }
-            DialogInput::OpenSinglePeriod(data) => {
-                self.hidden = false;
-                self.move_front = true;
-                self.reset_scroll = true;
-                self.mode = Some(DialogMode::SinglePeriod {
-                    period_id: data.period_id,
-                    student_id: data.student_id,
-                });
-                self.window_title = String::from("Exceptions aux incompatibilités");
-                self.window_subtitle =
-                    format!("{} · {}", data.student_name, data.period_short_title);
-                self.intro_caption = String::from(
-                    "Choisissez le niveau d'application de chaque incompatibilité pour cette période.",
-                );
+                self.initial_states.clear();
+                self.current_selections.clear();
+                for subject in &data.subjects {
+                    for item in &subject.incompats {
+                        self.initial_states
+                            .insert(item.incompat_id, item.initial_state);
+                        let initial_sel = match item.initial_state {
+                            AllPeriodsInitialState::Mixed => RowSelection::KeepMixed,
+                            AllPeriodsInitialState::Uniform(level) => RowSelection::Concrete(level),
+                        };
+                        self.current_selections
+                            .insert(item.incompat_id, initial_sel);
+                    }
+                }
 
-                let groups = data
-                    .subjects
-                    .into_iter()
-                    .map(|subject| SubjectGroupData {
-                        subject_name: subject.subject_name,
-                        periods_description: None,
-                        incompats: subject
-                            .incompats
-                            .into_iter()
-                            .map(|item| AllPeriodsIncompatItem {
-                                incompat_id: item.incompat_id,
-                                name: item.name,
-                                default_level: item.default_level,
-                                initial_state: AllPeriodsInitialState::Uniform(item.override_level),
-                            })
-                            .collect(),
-                    })
-                    .collect();
-                self.populate_groups(groups);
+                let mut guard = self.subject_groups.guard();
+                guard.clear();
+                for subject in data.subjects {
+                    guard.push_back(subject);
+                }
             }
             DialogInput::Cancel => {
                 if !self.hidden {
@@ -338,29 +251,18 @@ impl SimpleComponent for Dialog {
                 if !self.hidden {
                     self.hidden = true;
                     sender.output(DialogOutput::PresentParent).unwrap();
-                    if let Some(mode) = self.mode {
+                    if let Some(student_id) = self.student_id {
                         let changes = compute_override_changes(
                             &self.initial_states,
                             &self.current_selections,
                         );
                         if !changes.is_empty() {
-                            let output = match mode {
-                                DialogMode::AllPeriods { student_id } => {
-                                    DialogOutput::AcceptedAllPeriods {
-                                        student_id,
-                                        changes,
-                                    }
-                                }
-                                DialogMode::SinglePeriod {
-                                    period_id,
-                                    student_id,
-                                } => DialogOutput::AcceptedSinglePeriod {
-                                    period_id,
+                            sender
+                                .output(DialogOutput::Accepted {
                                     student_id,
                                     changes,
-                                },
-                            };
-                            sender.output(output).unwrap();
+                                })
+                                .unwrap();
                         }
                     }
                 }
@@ -526,13 +428,13 @@ impl FactoryComponent for IncompatRow {
 
 struct SubjectGroup {
     escaped_title: String,
-    escaped_description: Option<String>,
+    escaped_description: String,
     incompat_rows: FactoryVecDeque<IncompatRow>,
 }
 
 #[relm4::factory]
 impl FactoryComponent for SubjectGroup {
-    type Init = SubjectGroupData;
+    type Init = AllPeriodsSubjectGroup;
     type Input = IncompatRowOutput;
     type Output = IncompatRowOutput;
     type CommandOutput = ();
@@ -547,7 +449,7 @@ impl FactoryComponent for SubjectGroup {
             #[local_ref]
             group_widget -> adw::PreferencesGroup {
                 set_title: &self.escaped_title,
-                set_description: self.escaped_description.as_deref(),
+                set_description: Some(&self.escaped_description),
                 set_hexpand: true,
             },
         }
@@ -567,9 +469,8 @@ impl FactoryComponent for SubjectGroup {
 
         Self {
             escaped_title: gtk::glib::markup_escape_text(&data.subject_name).to_string(),
-            escaped_description: data
-                .periods_description
-                .map(|desc| gtk::glib::markup_escape_text(&desc).to_string()),
+            escaped_description: gtk::glib::markup_escape_text(&data.periods_description)
+                .to_string(),
             incompat_rows,
         }
     }

@@ -66,12 +66,7 @@ pub enum IncompatExceptionsInput {
     PopoverClosed(PopoverKind),
     AddStudentClicked,
     OpenImportClicked,
-    EditCell(PeriodId, StudentId),
-    SinglePeriodAccepted {
-        period_id: PeriodId,
-        student_id: StudentId,
-        changes: BTreeMap<IncompatId, Option<IncompatLevel>>,
-    },
+    SetStudentLevel(PeriodId, StudentId, IncompatId, Option<IncompatLevel>),
     ClearStudentPeriod(PeriodId, StudentId),
     StudentEdit(StudentId),
     StudentSetPeriodPresence(StudentId, PeriodId, bool),
@@ -484,9 +479,17 @@ impl Component for IncompatExceptions {
             cell_popover::Popover::builder()
                 .launch(())
                 .forward(sender.input_sender(), |msg| match msg {
-                    cell_popover::CellPopoverOutput::Edit(period_id, student_id) => {
-                        IncompatExceptionsInput::EditCell(period_id, student_id)
-                    }
+                    cell_popover::CellPopoverOutput::SetLevel(
+                        period_id,
+                        student_id,
+                        incompat_id,
+                        level,
+                    ) => IncompatExceptionsInput::SetStudentLevel(
+                        period_id,
+                        student_id,
+                        incompat_id,
+                        level,
+                    ),
                     cell_popover::CellPopoverOutput::ClearStudentPeriod(period_id, student_id) => {
                         IncompatExceptionsInput::ClearStudentPeriod(period_id, student_id)
                     }
@@ -557,19 +560,10 @@ impl Component for IncompatExceptions {
             .transient_for(&root)
             .launch(())
             .forward(sender.input_sender(), |msg| match msg {
-                all_periods_dialog::DialogOutput::AcceptedAllPeriods {
+                all_periods_dialog::DialogOutput::Accepted {
                     student_id,
                     changes,
                 } => IncompatExceptionsInput::AllPeriodsAccepted {
-                    student_id,
-                    changes,
-                },
-                all_periods_dialog::DialogOutput::AcceptedSinglePeriod {
-                    period_id,
-                    student_id,
-                    changes,
-                } => IncompatExceptionsInput::SinglePeriodAccepted {
-                    period_id,
                     student_id,
                     changes,
                 },
@@ -793,33 +787,17 @@ impl Component for IncompatExceptions {
                     .output(IncompatExceptionsOutput::OpenImportPanel)
                     .unwrap();
             }
-            IncompatExceptionsInput::EditCell(period_id, student_id) => {
-                if let Some(data) = self
-                    .grid_model
-                    .build_single_period_dialog_data(student_id, period_id)
-                {
-                    self.all_periods_dialog
-                        .sender()
-                        .send(all_periods_dialog::DialogInput::OpenSinglePeriod(data))
-                        .unwrap();
-                }
-            }
-            IncompatExceptionsInput::SinglePeriodAccepted {
-                period_id,
-                student_id,
-                changes,
-            } => {
-                if !changes.is_empty() {
-                    sender
-                        .output(IncompatExceptionsOutput::UpdateOp(
-                            UpdateOp::Incompatibilities(
-                                IncompatibilitiesUpdateOp::SetStudentPeriodLevels(
-                                    period_id, student_id, changes,
-                                ),
-                            ),
-                        ))
-                        .unwrap();
-                }
+            IncompatExceptionsInput::SetStudentLevel(period_id, student_id, incompat_id, level) => {
+                sender
+                    .output(IncompatExceptionsOutput::UpdateOp(
+                        UpdateOp::Incompatibilities(IncompatibilitiesUpdateOp::SetStudentLevel(
+                            period_id,
+                            student_id,
+                            incompat_id,
+                            level,
+                        )),
+                    ))
+                    .unwrap();
             }
             IncompatExceptionsInput::ClearStudentPeriod(period_id, student_id) => {
                 sender
@@ -859,7 +837,7 @@ impl Component for IncompatExceptions {
                 if let Some(data) = self.grid_model.build_all_periods_dialog_data(student_id) {
                     self.all_periods_dialog
                         .sender()
-                        .send(all_periods_dialog::DialogInput::OpenAllPeriods(data))
+                        .send(all_periods_dialog::DialogInput::Open(data))
                         .unwrap();
                 }
             }
@@ -1112,8 +1090,8 @@ impl IncompatExceptions {
         Some(cell_popover::CellPopoverSyncData {
             student_name: student.full_name.clone(),
             period_label: period.full_label.clone(),
-            applicable_incompat_count: active.applicable_incompat_count(),
-            overrides: active.active_override_rows(),
+            subjects: active.subjects.clone(),
+            override_count: active.override_count,
         })
     }
 
@@ -1204,8 +1182,8 @@ impl IncompatExceptions {
                     period_id,
                     student_name: sync.student_name,
                     period_label: sync.period_label,
-                    applicable_incompat_count: sync.applicable_incompat_count,
-                    overrides: sync.overrides,
+                    subjects: sync.subjects,
+                    override_count: sync.override_count,
                     pointing_to,
                 },
             ))

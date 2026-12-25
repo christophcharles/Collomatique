@@ -14,9 +14,7 @@
 //! Each `(period, student, incompat)` triple may carry an explicit enforcement
 //! override (`set_student_level`), stored verbatim even when equal to the
 //! incompatibility's default level. Bulk override operations are also provided
-//! in one write and one undo slot: `set_student_period_levels` applies a
-//! mapping of incompatibilities to levels (or `None` to clear) for a student on
-//! a single period atomically; `set_student_levels_all_periods` applies a
+//! in one write and one undo slot: `set_student_levels_all_periods` applies a
 //! mapping of incompatibilities to levels (or `None` to clear) across every
 //! period where the student is assigned to each incompatibility's subject;
 //! `duplicate_period_overrides` copies a source period's overrides into one or
@@ -33,10 +31,9 @@
 //! [crate::handles::argument], [crate::handles::argument_set] and
 //! [crate::data::IncompatData], raising `StaleHandleError`. The family keeps
 //! two refusals for the model, both raising `IncompatibilitiesError`:
-//! `set_student_level` and `set_student_period_levels` reject a student not
-//! assigned to an incompatibility's subject on the requested period, and
-//! `duplicate_period_overrides` refuses to name the source period among its
-//! own targets.
+//! `set_student_level` rejects a student not assigned to an incompatibility's
+//! subject on the requested period, and `duplicate_period_overrides` refuses
+//! to name the source period among its own targets.
 
 use std::collections::BTreeMap;
 
@@ -318,48 +315,6 @@ impl Incompats {
                 student_id,
                 incompat_id,
                 level.map(IncompatLevel::to_model),
-            )),
-        )
-    }
-
-    /// Sets or clears incompatibility overrides for `student` on `period`
-    ///
-    /// Runs atomically in one operation and one undo slot over every
-    /// `(incompat, level)` entry of `levels`. An `IncompatLevel` stores an
-    /// explicit override verbatim and `None` clears any existing override;
-    /// incompatibilities omitted from `levels` are left untouched, and an
-    /// empty mapping is a valid no-op on a valid `(period, student)` pair.
-    ///
-    /// ```python
-    /// doc.incompats.set_student_period_levels(
-    ///     p1,
-    ///     alice,
-    ///     {inc1: collomatique.IncompatLevel.SOFT, inc2: None},
-    /// )
-    /// ```
-    ///
-    /// `period`, `student`, and the keys of `levels` accept handles or ids
-    /// interchangeably. An incompatibility named twice — once by handle and
-    /// once by id — raises `ValueError`, and a dead or foreign reference
-    /// raises `StaleHandleError` before the write runs. Raises
-    /// `IncompatibilitiesError` atomically (without mutating any entry) if
-    /// `student` is not assigned to an incompatibility's subject on `period`.
-    #[pyo3(signature = (period, student, levels))]
-    fn set_student_period_levels(
-        &self,
-        py: Python<'_>,
-        period: &Bound<'_, PyAny>,
-        student: &Bound<'_, PyAny>,
-        levels: &Bound<'_, PyAny>,
-    ) -> PyResult<OpResult> {
-        let period_id = argument::<Period>(&self.doc, period)?;
-        let student_id = argument::<Student>(&self.doc, student)?;
-        let levels = student_levels(&self.doc, levels)?;
-
-        self.write(
-            py,
-            UpdateOp::Incompatibilities(IncompatibilitiesUpdateOp::SetStudentPeriodLevels(
-                period_id, student_id, levels,
             )),
         )
     }
