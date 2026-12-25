@@ -17,9 +17,8 @@ use crate::editor::colloscope::{
 };
 
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub struct BulkEnrollmentScopeOption {
-    pub period_id: Option<PeriodId>,
-    pub label: String,
+pub struct BulkEnrollmentScope {
+    pub period: Option<(PeriodId, String)>,
     pub enroll_availability: Result<(), &'static str>,
     pub unenroll_availability: Result<(), &'static str>,
 }
@@ -35,7 +34,7 @@ pub struct PopoverOpenData {
     pub enrollment_line: String,
     pub periods: Vec<SubjectPeriodItem>,
     pub associations_summary: SubjectAssociationsSummary,
-    pub bulk_scopes: Vec<BulkEnrollmentScopeOption>,
+    pub bulk_scope: Option<BulkEnrollmentScope>,
     pub can_move_left: bool,
     pub can_move_right: bool,
     pub pointing_to: gtk::gdk::Rectangle,
@@ -51,7 +50,7 @@ pub struct PopoverSyncData {
     pub enrollment_line: String,
     pub periods: Vec<SubjectPeriodItem>,
     pub associations_summary: SubjectAssociationsSummary,
-    pub bulk_scopes: Vec<BulkEnrollmentScopeOption>,
+    pub bulk_scope: Option<BulkEnrollmentScope>,
     pub can_move_left: bool,
     pub can_move_right: bool,
 }
@@ -65,7 +64,6 @@ pub enum PopoverInput {
     PeriodToggled(PeriodId, bool),
     EditAssociationsClicked,
     EditClicked,
-    BulkScopeSelected(u32),
     EnrollAllClicked,
     UnenrollAllClicked,
     MoveLeftClicked,
@@ -100,12 +98,7 @@ pub struct Popover {
     periods: FactoryVecDeque<PeriodRowEntry>,
     associations_summary: SubjectAssociationsSummary,
     association_rows: FactoryVecDeque<AssociationRowEntry>,
-    bulk_scopes: Vec<BulkEnrollmentScopeOption>,
-    selected_bulk_scope: Option<PeriodId>,
-    scope_labels_cache: Vec<String>,
-    scope_model_dirty: bool,
-    scope_selection_dirty: bool,
-    suppress_scope_dropdown: Rc<Cell<bool>>,
+    bulk_scope: Option<BulkEnrollmentScope>,
     can_move_left: bool,
     can_move_right: bool,
 
@@ -116,24 +109,15 @@ pub struct Popover {
 }
 
 impl Popover {
-    fn selected_bulk_scope_index(&self) -> usize {
-        self.bulk_scopes
-            .iter()
-            .position(|s| s.period_id == self.selected_bulk_scope)
-            .unwrap_or(0)
-    }
-
-    fn current_bulk_scope(&self) -> Option<&BulkEnrollmentScopeOption> {
-        self.bulk_scopes.get(self.selected_bulk_scope_index())
-    }
-
     fn current_enroll_availability(&self) -> Result<(), &'static str> {
-        self.current_bulk_scope()
+        self.bulk_scope
+            .as_ref()
             .map_or(Err("Aucun élève enregistré"), |s| s.enroll_availability)
     }
 
     fn current_unenroll_availability(&self) -> Result<(), &'static str> {
-        self.current_bulk_scope()
+        self.bulk_scope
+            .as_ref()
             .map_or(Err("Aucun élève inscrit dans cette matière"), |s| {
                 s.unenroll_availability
             })
@@ -141,15 +125,11 @@ impl Popover {
 
     fn enroll_button_tooltip(&self) -> String {
         match self.current_enroll_availability() {
-            Ok(()) => match self.current_bulk_scope() {
-                Some(scope) if scope.period_id.is_some() => {
-                    if self.bulk_scopes.len() == 1 {
-                        format!("Inscrire tous les élèves présents en {}", scope.label)
-                    } else {
-                        "Inscrire tous les élèves présents sur cette période".to_string()
-                    }
+            Ok(()) => match self.bulk_scope.as_ref().and_then(|s| s.period.as_ref()) {
+                Some((_, in_label)) => {
+                    format!("Inscrire tous les élèves présents {in_label}")
                 }
-                _ => {
+                None => {
                     "Inscrire tous les élèves présents sur toutes les périodes actives".to_string()
                 }
             },
@@ -159,15 +139,11 @@ impl Popover {
 
     fn unenroll_button_tooltip(&self) -> String {
         match self.current_unenroll_availability() {
-            Ok(()) => match self.current_bulk_scope() {
-                Some(scope) if scope.period_id.is_some() => {
-                    if self.bulk_scopes.len() == 1 {
-                        format!("Désinscrire tous les élèves en {}", scope.label)
-                    } else {
-                        "Désinscrire tous les élèves sur cette période".to_string()
-                    }
+            Ok(()) => match self.bulk_scope.as_ref().and_then(|s| s.period.as_ref()) {
+                Some((_, in_label)) => {
+                    format!("Désinscrire tous les élèves {in_label}")
                 }
-                _ => "Désinscrire tous les élèves sur toutes les périodes".to_string(),
+                None => "Désinscrire tous les élèves sur toutes les périodes".to_string(),
             },
             Err(reason) => reason.to_string(),
         }
@@ -502,17 +478,6 @@ impl Component for Popover {
                     set_orientation: gtk::Orientation::Vertical,
                     set_spacing: 2,
 
-                    #[name(bulk_scope_dropdown)]
-                    gtk::DropDown {
-                        set_hexpand: true,
-                        set_margin_start: 4,
-                        set_margin_end: 4,
-                        set_margin_bottom: 4,
-                        set_tooltip_text: Some("Portée des inscriptions groupées"),
-                        #[watch]
-                        set_visible: model.bulk_scopes.len() > 2,
-                    },
-
                     gtk::Button {
                         add_css_class: "flat",
                         set_hexpand: true,
@@ -712,7 +677,6 @@ impl Component for Popover {
         }
         root.add_controller(key_controller);
 
-        let suppress_scope_dropdown = Rc::new(Cell::new(false));
         let model = Self {
             open_subject: None,
             name: String::new(),
@@ -724,12 +688,7 @@ impl Component for Popover {
             periods,
             associations_summary: SubjectAssociationsSummary::NoActivePeriods,
             association_rows,
-            bulk_scopes: Vec::new(),
-            selected_bulk_scope: None,
-            scope_labels_cache: Vec::new(),
-            scope_model_dirty: false,
-            scope_selection_dirty: false,
-            suppress_scope_dropdown: Rc::clone(&suppress_scope_dropdown),
+            bulk_scope: None,
             can_move_left: false,
             can_move_right: false,
             pending_popup: None,
@@ -742,18 +701,6 @@ impl Component for Popover {
         let associations_widget = model.association_rows.widget();
         let widgets = view_output!();
 
-        {
-            let input_sender = sender.input_sender().clone();
-            let suppress = Rc::clone(&suppress_scope_dropdown);
-            widgets
-                .bulk_scope_dropdown
-                .connect_selected_notify(move |dd| {
-                    if !suppress.get() {
-                        input_sender.emit(PopoverInput::BulkScopeSelected(dd.selected()));
-                    }
-                });
-        }
-
         ComponentParts { model, widgets }
     }
 
@@ -761,8 +708,6 @@ impl Component for Popover {
         self.pending_popup = None;
         self.pending_popdown = false;
         self.reset_scroll = false;
-        self.scope_model_dirty = false;
-        self.scope_selection_dirty = false;
 
         match msg {
             PopoverInput::Open(data) => {
@@ -780,15 +725,7 @@ impl Component for Popover {
                 );
                 self.associations_summary = data.associations_summary;
                 self.sync_association_rows();
-                self.bulk_scopes = data.bulk_scopes;
-                self.selected_bulk_scope = self.bulk_scopes.first().and_then(|s| s.period_id);
-                let new_labels: Vec<String> =
-                    self.bulk_scopes.iter().map(|s| s.label.clone()).collect();
-                if new_labels != self.scope_labels_cache {
-                    self.scope_labels_cache = new_labels;
-                    self.scope_model_dirty = true;
-                }
-                self.scope_selection_dirty = true;
+                self.bulk_scope = data.bulk_scope;
                 self.can_move_left = data.can_move_left;
                 self.can_move_right = data.can_move_right;
                 self.reset_scroll = true;
@@ -811,24 +748,7 @@ impl Component for Popover {
                 );
                 self.associations_summary = data.associations_summary;
                 self.sync_association_rows();
-                self.bulk_scopes = data.bulk_scopes;
-                if self.bulk_scopes.len() <= 2
-                    || !self
-                        .bulk_scopes
-                        .iter()
-                        .any(|s| s.period_id == self.selected_bulk_scope)
-                {
-                    self.selected_bulk_scope = self.bulk_scopes.first().and_then(|s| s.period_id);
-                }
-                // Always verify dropdown visual index against the current period order
-                // (post_view only calls set_selected when the index actually changed).
-                self.scope_selection_dirty = true;
-                let new_labels: Vec<String> =
-                    self.bulk_scopes.iter().map(|s| s.label.clone()).collect();
-                if new_labels != self.scope_labels_cache {
-                    self.scope_labels_cache = new_labels;
-                    self.scope_model_dirty = true;
-                }
+                self.bulk_scope = data.bulk_scope;
                 self.can_move_left = data.can_move_left;
                 self.can_move_right = data.can_move_right;
             }
@@ -858,11 +778,6 @@ impl Component for Popover {
             PopoverInput::EditClicked => {
                 self.trigger_action(root, &sender, PopoverOutput::Edit);
             }
-            PopoverInput::BulkScopeSelected(idx) => {
-                if let Some(scope) = self.bulk_scopes.get(idx as usize) {
-                    self.selected_bulk_scope = scope.period_id;
-                }
-            }
             PopoverInput::EnrollAllClicked => {
                 let Some(subject_id) = self.open_subject else {
                     return;
@@ -870,7 +785,10 @@ impl Component for Popover {
                 if self.current_enroll_availability().is_err() {
                     return;
                 }
-                let period_id = self.current_bulk_scope().and_then(|s| s.period_id);
+                let period_id = self
+                    .bulk_scope
+                    .as_ref()
+                    .and_then(|s| s.period.as_ref().map(|(id, _)| *id));
                 sender
                     .output(PopoverOutput::AssignAll {
                         subject_id,
@@ -886,7 +804,10 @@ impl Component for Popover {
                 if self.current_unenroll_availability().is_err() {
                     return;
                 }
-                let period_id = self.current_bulk_scope().and_then(|s| s.period_id);
+                let period_id = self
+                    .bulk_scope
+                    .as_ref()
+                    .and_then(|s| s.period.as_ref().map(|(id, _)| *id));
                 sender
                     .output(PopoverOutput::AssignAll {
                         subject_id,
@@ -914,24 +835,6 @@ impl Component for Popover {
     }
 
     fn post_view(&self, widgets: &mut Self::Widgets, _sender: ComponentSender<Self>) {
-        if self.scope_model_dirty {
-            self.suppress_scope_dropdown.set(true);
-            let refs: Vec<&str> = self.scope_labels_cache.iter().map(String::as_str).collect();
-            let list = gtk::StringList::new(&refs);
-            widgets.bulk_scope_dropdown.set_model(Some(&list));
-            let target_idx = self.selected_bulk_scope_index() as u32;
-            if widgets.bulk_scope_dropdown.selected() != target_idx {
-                widgets.bulk_scope_dropdown.set_selected(target_idx);
-            }
-            self.suppress_scope_dropdown.set(false);
-        } else if self.scope_selection_dirty {
-            let target_idx = self.selected_bulk_scope_index() as u32;
-            if widgets.bulk_scope_dropdown.selected() != target_idx {
-                self.suppress_scope_dropdown.set(true);
-                widgets.bulk_scope_dropdown.set_selected(target_idx);
-                self.suppress_scope_dropdown.set(false);
-            }
-        }
         if self.reset_scroll {
             widgets.periods_scrolled.vadjustment().set_value(0.0);
             widgets.associations_scrolled.vadjustment().set_value(0.0);

@@ -868,12 +868,11 @@ impl Display {
             SubjectAssociationsSummary::NoActivePeriods
         };
 
-        let bulk_scopes = if self.mode == DisplayMode::SinglePeriod {
-            if let Some(scope) = &self.grid_model.period_scope {
+        let bulk_scope = if self.mode == DisplayMode::SinglePeriod {
+            self.grid_model.period_scope.as_ref().map(|scope| {
                 let period_id = scope.period_id;
-                vec![subject_popover::BulkEnrollmentScopeOption {
-                    period_id: Some(period_id),
-                    label: scope.title.clone(),
+                subject_popover::BulkEnrollmentScope {
+                    period: Some((period_id, scope.in_label.clone())),
                     enroll_availability: subject_bulk_enroll_availability_for_period(
                         &self.params,
                         period_id,
@@ -884,47 +883,14 @@ impl Display {
                         period_id,
                         subject_id,
                     ),
-                }]
-            } else {
-                Vec::new()
-            }
+                }
+            })
         } else {
-            let mut scopes = Vec::with_capacity(self.params.periods.ordered_period_list.len() + 1);
-            scopes.push(subject_popover::BulkEnrollmentScopeOption {
-                period_id: None,
-                label: "Toutes les périodes".to_string(),
+            Some(subject_popover::BulkEnrollmentScope {
+                period: None,
                 enroll_availability: subject_bulk_enroll_availability(&self.params, subject_id),
                 unenroll_availability: subject_bulk_unenroll_availability(&self.params, subject_id),
-            });
-            for (idx, period_id) in self.params.periods.period_ids().enumerate() {
-                let subtitle = crate::editor::colloscope_group_lists::format_period_subtitle(
-                    &self.params,
-                    period_id,
-                );
-                let mut label = if subtitle.is_empty() {
-                    format!("Période {}", idx + 1)
-                } else {
-                    format!("Période {} ({subtitle})", idx + 1)
-                };
-                if subj.excluded_periods.contains(&period_id) {
-                    label.push_str(" (inactive)");
-                }
-                scopes.push(subject_popover::BulkEnrollmentScopeOption {
-                    period_id: Some(period_id),
-                    label,
-                    enroll_availability: subject_bulk_enroll_availability_for_period(
-                        &self.params,
-                        period_id,
-                        subject_id,
-                    ),
-                    unenroll_availability: subject_bulk_unenroll_availability_for_period(
-                        &self.params,
-                        period_id,
-                        subject_id,
-                    ),
-                });
-            }
-            scopes
+            })
         };
 
         Some(subject_popover::PopoverSyncData {
@@ -936,7 +902,7 @@ impl Display {
             enrollment_line,
             periods,
             associations_summary,
-            bulk_scopes,
+            bulk_scope,
             can_move_left: pos > 0,
             can_move_right: pos + 1 < total_subjects,
         })
@@ -1106,7 +1072,7 @@ impl Display {
                     enrollment_line: sync.enrollment_line,
                     periods: sync.periods,
                     associations_summary: sync.associations_summary,
-                    bulk_scopes: sync.bulk_scopes,
+                    bulk_scope: sync.bulk_scope,
                     can_move_left: sync.can_move_left,
                     can_move_right: sync.can_move_right,
                     pointing_to,
