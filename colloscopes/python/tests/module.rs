@@ -16249,16 +16249,41 @@ fn incompatibility_overrides_are_read_set_cleared_and_cascaded() {
     let set_level_label =
         collomatique_ops::IncompatibilitiesUpdateOp::SetStudentLevel(p1, alice, inc, None)
             .get_desc();
+    let set_levels_all_periods_label =
+        collomatique_ops::IncompatibilitiesUpdateOp::SetStudentLevelsAllPeriods(
+            alice,
+            BTreeMap::new(),
+        )
+        .get_desc();
     let duplicate_overrides_label =
-        collomatique_ops::IncompatibilitiesUpdateOp::DuplicatePreviousPeriodOverrides(p2)
+        collomatique_ops::IncompatibilitiesUpdateOp::DuplicatePeriodOverrides(
+            p1,
+            BTreeSet::from([p2]),
+        )
+        .get_desc();
+    let clear_student_period_label =
+        collomatique_ops::IncompatibilitiesUpdateOp::ClearStudentPeriodOverrides(p1, alice)
             .get_desc();
+    let clear_student_all_label =
+        collomatique_ops::IncompatibilitiesUpdateOp::ClearStudentAllOverrides(alice).get_desc();
+    let clear_period_label =
+        collomatique_ops::IncompatibilitiesUpdateOp::ClearPeriodOverrides(p1).get_desc();
+    let clear_all_label = collomatique_ops::IncompatibilitiesUpdateOp::ClearAllOverrides.get_desc();
 
     run(include_str!("scripts/incompats_overrides.py"), |globals| {
         globals.set_item("source", &source)?;
         globals.set_item("other_source", &other_source)?;
         globals.set_item("target", &target)?;
         globals.set_item("set_level_label", &set_level_label)?;
+        globals.set_item(
+            "set_levels_all_periods_label",
+            &set_levels_all_periods_label,
+        )?;
         globals.set_item("duplicate_overrides_label", &duplicate_overrides_label)?;
+        globals.set_item("clear_student_period_label", &clear_student_period_label)?;
+        globals.set_item("clear_student_all_label", &clear_student_all_label)?;
+        globals.set_item("clear_period_label", &clear_period_label)?;
+        globals.set_item("clear_all_label", &clear_all_label)?;
         Ok(())
     });
 

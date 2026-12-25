@@ -13,26 +13,38 @@
 //!
 //! Each `(period, student, incompat)` triple may carry an explicit enforcement
 //! override (`set_student_level`), stored verbatim even when equal to the
-//! incompatibility's default level, and a period's overrides can be copied from
-//! the previous period in one write (`duplicate_previous_period_overrides`),
-//! keeping only entries whose student is assigned to the incompatibility's
-//! subject on the target period. Removing an incompatibility clears every
-//! override naming it, and updating its subject clears overrides for students
-//! not assigned to the new subject — both reported on the returned `OpResult`.
+//! incompatibility's default level. Bulk override operations are also provided
+//! in one write and one undo slot: `set_student_levels_all_periods` applies a
+//! mapping of incompatibilities to levels (or `None` to clear) across every
+//! period where the student is assigned to each incompatibility's subject;
+//! `duplicate_period_overrides` copies a source period's overrides into one or
+//! more target periods, keeping only entries whose student is assigned to the
+//! incompatibility's subject on each target period and clearing unmatched
+//! target overrides; and `clear_student_period_overrides`,
+//! `clear_student_all_overrides`, `clear_period_overrides` and
+//! `clear_all_overrides` clear overrides at their respective scopes. Removing
+//! an incompatibility clears every override naming it, and updating its
+//! subject clears overrides for students not assigned to the new subject —
+//! both reported on the returned `OpResult`.
 //!
 //! Dead or foreign arguments are caught on this side of the ops by
-//! [crate::handles::argument] and [crate::data::IncompatData], raising
-//! `StaleHandleError`. The family keeps two refusals for the model, both
-//! raising `IncompatibilitiesError`: `set_student_level` rejects a student not
-//! assigned to the incompatibility's subject on the requested period, and
-//! `duplicate_previous_period_overrides` rejects the first period, which has
-//! no previous period to copy from.
+//! [crate::handles::argument], [crate::handles::argument_set] and
+//! [crate::data::IncompatData], raising `StaleHandleError`. The family keeps
+//! two refusals for the model, both raising `IncompatibilitiesError`:
+//! `set_student_level` rejects a student not assigned to the
+//! incompatibility's subject on the requested period, and
+//! `duplicate_period_overrides` refuses to name the source period among its
+//! own targets.
 
+use std::collections::BTreeMap;
+
+use pyo3::exceptions::{PyTypeError, PyValueError};
 use pyo3::prelude::*;
 use pyo3::types::{PyAny, PyTuple};
 
 use collomatique_ops::{IncompatibilitiesUpdateOp, UpdateOp};
 use collomatique_state_colloscopes::IncompatId as RawIncompatId;
+use collomatique_state_colloscopes::IncompatLevel as RawIncompatLevel;
 use collomatique_state_colloscopes::StudentId as RawStudentId;
 use collomatique_state_colloscopes::{InnerData, NewId};
 
@@ -42,7 +54,9 @@ use crate::collections::students::Student;
 use crate::collections::subjects::Subject;
 use crate::collections::week_patterns::WeekPattern;
 use crate::data::{IncompatData, Value as _};
-use crate::handles::{Handle, argument, handle_iterator, named, no_such, quoted};
+use crate::handles::{
+    Handle, argument, argument_set, handle_iterator, named, no_such, quoted, shown,
+};
 use crate::ids::{IdClass, IncompatId};
 use crate::results::{AddResult, OpResult};
 use crate::values::{IncompatLevel, TimeSlot};
@@ -306,16 +320,131 @@ impl Incompats {
         )
     }
 
-    /// Copies the previous period's per-student overrides into `period`
+    /// Sets or clears incompatibility overrides for `student` across every
+    /// period where the student is assigned to each incompatibility's subject
     ///
-    /// Replaces every override on `period` with the previous period's overrides
-    /// for students assigned to each incompatibility's subject on `period`, in
-    /// one write and one undo step. Unassigned students and subjects excluded
-    /// on `period` are skipped; existing overrides on `period` that do not
-    /// carry over are cleared.
+    /// Runs in one operation and one undo slot over every `(incompat, level)`
+    /// entry of `levels`. On each period where `student` is assigned to
+    /// `incompat.subject`, an `IncompatLevel` stores an explicit override
+    /// verbatim and `None` clears any existing override; periods where
+    /// `student` is not assigned to that subject are silently skipped.
+    /// Incompatibilities omitted from `levels` are left untouched, and an
+    /// empty mapping is a valid no-op on a valid student.
     ///
-    /// Raises `IncompatibilitiesError` if `period` is the first period.
-    fn duplicate_previous_period_overrides(
+    /// ```python
+    /// doc.incompats.set_student_levels_all_periods(
+    ///     alice,
+    ///     {inc1: collomatique.IncompatLevel.SOFT, inc2: None},
+    /// )
+    /// ```
+    ///
+    /// `student` and the keys of `levels` accept handles or ids
+    /// interchangeably. An incompatibility named twice — once by handle and
+    /// once by id — raises `ValueError`, and a dead or foreign reference
+    /// raises `StaleHandleError` before the write runs.
+    #[pyo3(signature = (student, levels))]
+    fn set_student_levels_all_periods(
+        &self,
+        py: Python<'_>,
+        student: &Bound<'_, PyAny>,
+        levels: &Bound<'_, PyAny>,
+    ) -> PyResult<OpResult> {
+        let student_id = argument::<Student>(&self.doc, student)?;
+        let levels = student_levels(&self.doc, levels)?;
+
+        self.write(
+            py,
+            UpdateOp::Incompatibilities(IncompatibilitiesUpdateOp::SetStudentLevelsAllPeriods(
+                student_id, levels,
+            )),
+        )
+    }
+
+    /// Copies a period's per-student overrides into one or more target periods
+    ///
+    /// For every period in `targets`, replaces every override on that target
+    /// period with `source`'s overrides for students assigned to each
+    /// incompatibility's subject on that target period, in one operation and
+    /// one undo slot. Unassigned students and subjects excluded on a target
+    /// period are skipped; existing overrides on a target period that do not
+    /// carry over are cleared. An empty `targets` iterable is a valid no-op on
+    /// a valid `source`.
+    ///
+    /// ```python
+    /// doc.incompats.duplicate_period_overrides(p1, [p2, p3])
+    /// ```
+    ///
+    /// `source` and every element of `targets` accept `Period` handles or
+    /// `PeriodId`s interchangeably. Naming `source` inside `targets` is refused
+    /// atomically with `IncompatibilitiesError`
+    /// (`op="DuplicatePeriodOverrides"`, `case="SourceInTargets"`).
+    #[pyo3(signature = (source, targets))]
+    fn duplicate_period_overrides(
+        &self,
+        py: Python<'_>,
+        source: &Bound<'_, PyAny>,
+        targets: &Bound<'_, PyAny>,
+    ) -> PyResult<OpResult> {
+        let source_id = argument::<Period>(&self.doc, source)?;
+        let target_ids = argument_set::<Period>(&self.doc, "targets", targets)?;
+
+        self.write(
+            py,
+            UpdateOp::Incompatibilities(IncompatibilitiesUpdateOp::DuplicatePeriodOverrides(
+                source_id, target_ids,
+            )),
+        )
+    }
+
+    /// Clears every incompatibility override for `student` on `period`
+    ///
+    /// Runs in one operation and one undo slot, leaving overrides for other
+    /// students on `period` and for `student` on other periods untouched. A
+    /// `(period, student)` pair holding no overrides is a valid no-op.
+    #[pyo3(signature = (period, student))]
+    fn clear_student_period_overrides(
+        &self,
+        py: Python<'_>,
+        period: &Bound<'_, PyAny>,
+        student: &Bound<'_, PyAny>,
+    ) -> PyResult<OpResult> {
+        let period_id = argument::<Period>(&self.doc, period)?;
+        let student_id = argument::<Student>(&self.doc, student)?;
+
+        self.write(
+            py,
+            UpdateOp::Incompatibilities(IncompatibilitiesUpdateOp::ClearStudentPeriodOverrides(
+                period_id, student_id,
+            )),
+        )
+    }
+
+    /// Clears every incompatibility override for `student` across all periods
+    ///
+    /// Runs in one operation and one undo slot, leaving other students'
+    /// overrides untouched. A student holding no overrides is a valid no-op.
+    #[pyo3(signature = (student))]
+    fn clear_student_all_overrides(
+        &self,
+        py: Python<'_>,
+        student: &Bound<'_, PyAny>,
+    ) -> PyResult<OpResult> {
+        let student_id = argument::<Student>(&self.doc, student)?;
+
+        self.write(
+            py,
+            UpdateOp::Incompatibilities(IncompatibilitiesUpdateOp::ClearStudentAllOverrides(
+                student_id,
+            )),
+        )
+    }
+
+    /// Clears every incompatibility override on `period`
+    ///
+    /// Runs in one operation and one undo slot, leaving overrides on other
+    /// periods untouched. A period holding no overrides is a valid no-op.
+    #[pyo3(signature = (period))]
+    fn clear_period_overrides(
         &self,
         py: Python<'_>,
         period: &Bound<'_, PyAny>,
@@ -324,9 +453,18 @@ impl Incompats {
 
         self.write(
             py,
-            UpdateOp::Incompatibilities(
-                IncompatibilitiesUpdateOp::DuplicatePreviousPeriodOverrides(period_id),
-            ),
+            UpdateOp::Incompatibilities(IncompatibilitiesUpdateOp::ClearPeriodOverrides(period_id)),
+        )
+    }
+
+    /// Clears every incompatibility override in the document
+    ///
+    /// Runs in one operation and one undo slot. A document holding no
+    /// overrides is a valid no-op.
+    fn clear_all_overrides(&self, py: Python<'_>) -> PyResult<OpResult> {
+        self.write(
+            py,
+            UpdateOp::Incompatibilities(IncompatibilitiesUpdateOp::ClearAllOverrides),
         )
     }
 
@@ -338,13 +476,70 @@ impl Incompats {
 impl Incompats {
     /// Writes through the document the view came from
     ///
-    /// The two mutators that create nothing end here. The creating one ends in
+    /// Every mutator that creates nothing ends here. The creating one ends in
     /// [crate::results::created], which takes the same borrow and keeps the id
     /// the op issued as well.
     fn write(&self, py: Python<'_>, op: UpdateOp) -> PyResult<OpResult> {
         let mut doc = self.doc.borrow_mut(py);
         doc.update(py, op)
     }
+}
+
+/// The per-incompatibility enforcement overrides one student is being given
+///
+/// A mapping of incompatibilities to [IncompatLevel] or `None`, read the way
+/// `group_lists::subject_associations` reads a subject's associations: every
+/// incompatibility is a handle or an id, resolved against this document, so a
+/// foreign handle and a dead id are refused here rather than by the model. An
+/// incompatibility named twice — once by handle and once by id, the only way a
+/// mapping can hold them both — is a call that says two things at once, and it
+/// is refused rather than settled by iteration order.
+fn student_levels(
+    doc: &Py<Document>,
+    obj: &Bound<'_, PyAny>,
+) -> PyResult<BTreeMap<RawIncompatId, Option<RawIncompatLevel>>> {
+    let items = obj.call_method0("items").map_err(|_| {
+        PyTypeError::new_err(format!(
+            "the incompatibility levels of a student are a mapping of incompatibilities to \
+             IncompatLevel or None, and {} is not one",
+            shown(obj, "that value"),
+        ))
+    })?;
+
+    let mut levels = BTreeMap::new();
+    for entry in items.try_iter()? {
+        let entry = entry?;
+        let (incompat, level): (Bound<'_, PyAny>, Bound<'_, PyAny>) =
+            entry.extract().map_err(|_| {
+                PyTypeError::new_err(format!(
+                    "the incompatibility levels of a student are pairs of an incompatibility and \
+                     an IncompatLevel or None, and {} is not one",
+                    shown(&entry, "that pair"),
+                ))
+            })?;
+        let incompat_id = argument::<Incompat>(doc, &incompat)?;
+        if levels.contains_key(&incompat_id) {
+            return Err(PyValueError::new_err(format!(
+                "the incompatibility levels of a student name {} twice",
+                IncompatId::text(incompat_id),
+            )));
+        }
+        let level = if level.is_none() {
+            None
+        } else {
+            let level = level.extract::<IncompatLevel>().map_err(|_| {
+                PyTypeError::new_err(format!(
+                    "an incompatibility level override must be an IncompatLevel or None, and {} \
+                     is neither",
+                    shown(&level, "that object"),
+                ))
+            })?;
+            Some(level.to_model())
+        };
+        levels.insert(incompat_id, level);
+    }
+
+    Ok(levels)
 }
 
 handle_iterator! {

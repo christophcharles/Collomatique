@@ -32,6 +32,25 @@ pub(crate) enum DuplicateCell {
         /// Whether this cell represents an empty / unassigned state.
         is_empty: bool,
     },
+    /// Pre-projected summary cell whose target value after copying depends on
+    /// per-period eligibility (e.g. incompatibility exceptions filtered by
+    /// subject enrollment on the target period).
+    Projected {
+        /// Current summary label on this period (e.g. `"Aucune"`, `"Lundi Midi : souple"`, `"2 exceptions"`).
+        current_label: String,
+        /// Whether the current state is empty / default.
+        current_is_empty: bool,
+        /// Summary label that would result after copying from the source period.
+        after_label: String,
+        /// Whether the after state is empty / default.
+        after_is_empty: bool,
+        /// Whether copying from source actually modifies this cell.
+        is_changed: bool,
+        /// Full multiline tooltip when unchanged, on the source column, or when unselected.
+        tooltip_current: String,
+        /// Full multiline tooltip when selected and modified (`Avant / Après` breakdown).
+        tooltip_diff: String,
+    },
 }
 
 /// One row in the period-duplication preview table (a student or a subject).
@@ -45,6 +64,8 @@ pub(crate) struct DuplicatePeriodRow {
     pub row_title: String,
     /// Optional explicit row background color (used by Associations; `None` uses theme striping).
     pub row_bg: Option<Rgb>,
+    /// Whether this row is considered relevant when the optional filter checkbox is active.
+    pub is_relevant: bool,
     /// One cell per period column in `DuplicatePeriodDialogData::periods`.
     pub cells: Vec<DuplicateCell>,
 }
@@ -63,6 +84,12 @@ pub(crate) enum CellDiff<'a> {
         after_label: &'a str,
         after_empty: bool,
     },
+    StackedText {
+        before_label: &'a str,
+        before_empty: bool,
+        after_label: &'a str,
+        after_empty: bool,
+    },
 }
 
 /// Pure input payload for [`super::Dialog`].
@@ -74,6 +101,12 @@ pub(crate) struct DuplicatePeriodDialogData {
     pub row_header_titles: Vec<String>,
     pub periods: Vec<DuplicatePeriodColumn>,
     pub rows: Vec<DuplicatePeriodRow>,
+    /// Custom tooltip message for [`DuplicateCell::Inactive`] cells. When `None`,
+    /// falls back to the default subject-inactivity message.
+    pub inactive_tooltip: Option<String>,
+    /// Optional label for a row-filter checkbox in the dialog header that restricts
+    /// visible rows to those with `DuplicatePeriodRow::is_relevant == true`.
+    pub filter_relevant_label: Option<String>,
 }
 
 impl DuplicatePeriodDialogData {
@@ -145,6 +178,24 @@ impl DuplicatePeriodDialogData {
         target_count > 0 && selected.len() == target_count && self.target_period_ids() == *selected
     }
 
+    /// Number of rows marked as relevant (used by the optional row-filter checkbox).
+    pub fn relevant_row_count(&self) -> usize {
+        self.rows.iter().filter(|r| r.is_relevant).count()
+    }
+
+    /// Indices into `self.rows` that should be displayed for the given filter state.
+    pub fn visible_row_indices(&self, filter_relevant: bool) -> Vec<usize> {
+        if !filter_relevant {
+            (0..self.rows.len()).collect()
+        } else {
+            self.rows
+                .iter()
+                .enumerate()
+                .filter_map(|(idx, row)| row.is_relevant.then_some(idx))
+                .collect()
+        }
+    }
+
     /// Compute the diff for `(row_idx, target_col_idx)` given the currently selected targets.
     ///
     /// Returns `None` when:
@@ -179,6 +230,23 @@ impl DuplicatePeriodDialogData {
         let row = self.rows.get(row_idx)?;
         let src = row.cells.get(source_col_idx)?;
         let dst = row.cells.get(target_col_idx)?;
+
+        if let DuplicateCell::Projected {
+            current_label,
+            current_is_empty,
+            after_label,
+            after_is_empty,
+            is_changed,
+            ..
+        } = dst
+        {
+            return (*is_changed).then_some(CellDiff::StackedText {
+                before_label: current_label.as_str(),
+                before_empty: *current_is_empty,
+                after_label: after_label.as_str(),
+                after_empty: *after_is_empty,
+            });
+        }
 
         match (src, dst) {
             (DuplicateCell::Inactive, _) | (_, DuplicateCell::Inactive) => None,
@@ -233,7 +301,10 @@ impl DuplicatePeriodDialogData {
             return false;
         };
         matches!(row.cells.get(source_col_idx), Some(DuplicateCell::Inactive))
-            && !matches!(row.cells.get(target_col_idx), Some(DuplicateCell::Inactive))
+            && matches!(
+                row.cells.get(target_col_idx),
+                Some(DuplicateCell::Presence(_) | DuplicateCell::Text { .. })
+            )
     }
 
     /// Total number of cells that will change across all currently selected target periods.
@@ -310,18 +381,39 @@ impl DuplicatePeriodDialogData {
         let period = self.periods.get(col_idx)?;
         let cell = row.cells.get(col_idx)?;
         let header = format!("{} · {}", row.row_title, period.short_title);
+        let inactive_msg = self
+            .inactive_tooltip
+            .as_deref()
+            .unwrap_or("Matière inactive sur cette période");
 
         if period.is_source {
             let state = match cell {
-                DuplicateCell::Inactive => "Matière inactive sur cette période",
+                DuplicateCell::Inactive => inactive_msg,
                 DuplicateCell::Presence(true) => "Présent",
                 DuplicateCell::Presence(false) => "Absent",
                 DuplicateCell::Text { label, .. } => label.as_str(),
+                DuplicateCell::Projected {
+                    tooltip_current, ..
+                } => tooltip_current.as_str(),
             };
             return Some(format!("{header}\nPériode source\n{state}"));
         }
 
         if selected_targets.contains(&period.period_id) {
+            if let DuplicateCell::Projected {
+                is_changed,
+                tooltip_current,
+                tooltip_diff,
+                ..
+            } = cell
+            {
+                return Some(if *is_changed {
+                    format!("{header}\n{tooltip_diff}")
+                } else {
+                    format!("{header}\n{tooltip_current} (inchangé)")
+                });
+            }
+
             if let Some(diff) = self.cell_diff(row_idx, col_idx, selected_targets) {
                 return Some(match diff {
                     CellDiff::Presence { before, after } => {
@@ -333,14 +425,20 @@ impl DuplicatePeriodDialogData {
                         before_label,
                         after_label,
                         ..
+                    }
+                    | CellDiff::StackedText {
+                        before_label,
+                        after_label,
+                        ..
                     } => format!("{header}\nAvant : {before_label}\nAprès : {after_label}"),
                 });
             }
 
             if matches!(cell, DuplicateCell::Inactive) {
-                return Some(format!(
-                    "{header}\nMatière inactive sur cette période : inchangée"
-                ));
+                return Some(match &self.inactive_tooltip {
+                    Some(custom) => format!("{header}\n{custom} (inchangé)"),
+                    None => format!("{header}\n{inactive_msg} : inchangée"),
+                });
             }
             if self.is_source_inactive_for_active_target(row_idx, col_idx, selected_targets) {
                 return Some(format!(
@@ -349,7 +447,7 @@ impl DuplicatePeriodDialogData {
             }
 
             let state = match cell {
-                DuplicateCell::Inactive => unreachable!(),
+                DuplicateCell::Inactive | DuplicateCell::Projected { .. } => unreachable!(),
                 DuplicateCell::Presence(true) => "Présent (inchangé)",
                 DuplicateCell::Presence(false) => "Absent (inchangé)",
                 DuplicateCell::Text { label, .. } => {
@@ -360,10 +458,13 @@ impl DuplicatePeriodDialogData {
         }
 
         let state = match cell {
-            DuplicateCell::Inactive => "Matière inactive sur cette période",
+            DuplicateCell::Inactive => inactive_msg,
             DuplicateCell::Presence(true) => "Présent",
             DuplicateCell::Presence(false) => "Absent",
             DuplicateCell::Text { label, .. } => label.as_str(),
+            DuplicateCell::Projected {
+                tooltip_current, ..
+            } => tooltip_current.as_str(),
         };
         Some(format!("{header}\n{state}"))
     }
@@ -420,6 +521,7 @@ mod tests {
                     sublabel: None,
                     row_title: String::from("Alice Adam"),
                     row_bg: None,
+                    is_relevant: true,
                     cells: vec![
                         DuplicateCell::Presence(true),
                         DuplicateCell::Presence(true),
@@ -432,6 +534,7 @@ mod tests {
                     sublabel: None,
                     row_title: String::from("Bruno Benoît"),
                     row_bg: None,
+                    is_relevant: true,
                     cells: vec![
                         DuplicateCell::Presence(false),
                         DuplicateCell::Presence(true),
@@ -439,6 +542,8 @@ mod tests {
                     ],
                 },
             ],
+            inactive_tooltip: None,
+            filter_relevant_label: None,
         }
     }
 
@@ -488,6 +593,7 @@ mod tests {
                     sublabel: Some(String::from("3 élèves / groupe")),
                     row_title: String::from("Maths"),
                     row_bg: Some(Rgb::new(245, 245, 245)),
+                    is_relevant: true,
                     cells: vec![
                         text(None, "Aucune"),
                         text(Some("gl1"), "Liste A"),
@@ -500,6 +606,7 @@ mod tests {
                     sublabel: Some(String::from("2 élèves / groupe")),
                     row_title: String::from("Physique"),
                     row_bg: Some(Rgb::new(255, 255, 255)),
+                    is_relevant: true,
                     cells: vec![
                         text(Some("gl1"), "Liste A"),
                         DuplicateCell::Inactive,
@@ -512,6 +619,7 @@ mod tests {
                     sublabel: Some(String::from("3 élèves / groupe")),
                     row_title: String::from("Chimie"),
                     row_bg: Some(Rgb::new(245, 245, 245)),
+                    is_relevant: true,
                     cells: vec![
                         DuplicateCell::Inactive,
                         text(Some("gl1"), "Liste A"),
@@ -524,6 +632,7 @@ mod tests {
                     sublabel: Some(String::from("3 élèves / groupe")),
                     row_title: String::from("Anglais"),
                     row_bg: Some(Rgb::new(255, 255, 255)),
+                    is_relevant: true,
                     cells: vec![
                         text(Some("gl1"), "Liste A"),
                         text(None, "Aucune"),
@@ -531,6 +640,8 @@ mod tests {
                     ],
                 },
             ],
+            inactive_tooltip: None,
+            filter_relevant_label: None,
         }
     }
 
@@ -731,8 +842,11 @@ mod tests {
                 sublabel: None,
                 row_title: String::from("Adam"),
                 row_bg: None,
+                is_relevant: true,
                 cells: vec![DuplicateCell::Presence(true), DuplicateCell::Presence(true)],
             }],
+            inactive_tooltip: None,
+            filter_relevant_label: None,
         };
 
         let selected = BTreeSet::from([p2]);
@@ -740,6 +854,245 @@ mod tests {
         assert_eq!(
             data.selection_summary(&selected),
             "1 période sélectionnée · aucune modification"
+        );
+    }
+
+    fn projected_sample() -> DuplicatePeriodDialogData {
+        let p1 = pid(1);
+        let p2 = pid(2);
+        let p3 = pid(3);
+        let proj = |cur: &str,
+                    cur_empty: bool,
+                    after: &str,
+                    after_empty: bool,
+                    changed: bool,
+                    tip_cur: &str,
+                    tip_diff: &str| {
+            DuplicateCell::Projected {
+                current_label: String::from(cur),
+                current_is_empty: cur_empty,
+                after_label: String::from(after),
+                after_is_empty: after_empty,
+                is_changed: changed,
+                tooltip_current: String::from(tip_cur),
+                tooltip_diff: String::from(tip_diff),
+            }
+        };
+        DuplicatePeriodDialogData {
+            title: String::from("Dupliquer la période 1"),
+            subtitle: String::from(
+                "Cochez les périodes vers lesquelles copier les exceptions de la période 1.",
+            ),
+            source_period_id: p1,
+            row_header_titles: vec![String::from("Nom"), String::from("Prénom")],
+            periods: vec![
+                DuplicatePeriodColumn {
+                    period_id: p1,
+                    short_title: String::from("Période 1"),
+                    subtitle: String::from("Semaines 1 à 2"),
+                    full_label: String::from("Période 1 (Semaines 1 à 2)"),
+                    is_source: true,
+                },
+                DuplicatePeriodColumn {
+                    period_id: p2,
+                    short_title: String::from("Période 2"),
+                    subtitle: String::from("Semaines 3 à 4"),
+                    full_label: String::from("Période 2 (Semaines 3 à 4)"),
+                    is_source: false,
+                },
+                DuplicatePeriodColumn {
+                    period_id: p3,
+                    short_title: String::from("Période 3"),
+                    subtitle: String::from("Semaines 5 à 6"),
+                    full_label: String::from("Période 3 (Semaines 5 à 6)"),
+                    is_source: false,
+                },
+            ],
+            rows: vec![
+                // Alice (relevant): P1=1 exception, P2 changes Aucune->Lundi Midi : souple, P3 unchanged
+                DuplicatePeriodRow {
+                    labels: vec![String::from("Adam"), String::from("Alice")],
+                    sublabel: None,
+                    row_title: String::from("Alice Adam"),
+                    row_bg: None,
+                    is_relevant: true,
+                    cells: vec![
+                        proj(
+                            "Lundi Midi : souple",
+                            false,
+                            "Lundi Midi : souple",
+                            false,
+                            false,
+                            "Lundi Midi : souple",
+                            "",
+                        ),
+                        proj(
+                            "Aucune",
+                            true,
+                            "Lundi Midi : souple",
+                            false,
+                            true,
+                            "Aucune exception",
+                            "Avant : Aucune\nAprès : Lundi Midi : souple",
+                        ),
+                        proj(
+                            "Lundi Midi : souple",
+                            false,
+                            "Lundi Midi : souple",
+                            false,
+                            false,
+                            "Lundi Midi : souple",
+                            "",
+                        ),
+                    ],
+                },
+                // Bruno (relevant): P1=Inactive (not enrolled), P2 has override cleared by copy, P3=Inactive
+                DuplicatePeriodRow {
+                    labels: vec![String::from("Benoît"), String::from("Bruno")],
+                    sublabel: None,
+                    row_title: String::from("Bruno Benoît"),
+                    row_bg: None,
+                    is_relevant: true,
+                    cells: vec![
+                        DuplicateCell::Inactive,
+                        proj(
+                            "2 exceptions",
+                            false,
+                            "Aucune",
+                            true,
+                            true,
+                            "2 exceptions :\n- Lundi Midi : souple\n- Mardi Soir : ignorée",
+                            "Avant : 2 exceptions\nAprès : Aucune",
+                        ),
+                        DuplicateCell::Inactive,
+                    ],
+                },
+                // Claire (not relevant): Aucune everywhere
+                DuplicatePeriodRow {
+                    labels: vec![String::from("Caron"), String::from("Claire")],
+                    sublabel: None,
+                    row_title: String::from("Claire Caron"),
+                    row_bg: None,
+                    is_relevant: false,
+                    cells: vec![
+                        proj(
+                            "Aucune",
+                            true,
+                            "Aucune",
+                            true,
+                            false,
+                            "Aucune exception",
+                            "",
+                        ),
+                        proj(
+                            "Aucune",
+                            true,
+                            "Aucune",
+                            true,
+                            false,
+                            "Aucune exception",
+                            "",
+                        ),
+                        proj(
+                            "Aucune",
+                            true,
+                            "Aucune",
+                            true,
+                            false,
+                            "Aucune exception",
+                            "",
+                        ),
+                    ],
+                },
+            ],
+            inactive_tooltip: Some(String::from("Élève non concerné sur cette période")),
+            filter_relevant_label: Some(String::from("Uniquement les élèves concernés")),
+        }
+    }
+
+    #[test]
+    fn projected_cells_diff_tooltips_and_relevance_filter() {
+        let data = projected_sample();
+        let p2 = pid(2);
+        let p3 = pid(3);
+
+        // Relevance helpers
+        assert_eq!(data.relevant_row_count(), 2);
+        assert_eq!(data.visible_row_indices(false), vec![0, 1, 2]);
+        assert_eq!(data.visible_row_indices(true), vec![0, 1]);
+
+        let empty = BTreeSet::new();
+        // Unselected tooltips show tooltip_current / custom inactive_tooltip
+        assert_eq!(
+            data.cell_tooltip(0, 0, &empty).as_deref(),
+            Some("Alice Adam · Période 1\nPériode source\nLundi Midi : souple")
+        );
+        assert_eq!(
+            data.cell_tooltip(0, 1, &empty).as_deref(),
+            Some("Alice Adam · Période 2\nAucune exception")
+        );
+        assert_eq!(
+            data.cell_tooltip(1, 0, &empty).as_deref(),
+            Some("Bruno Benoît · Période 1\nPériode source\nÉlève non concerné sur cette période")
+        );
+        assert_eq!(
+            data.cell_tooltip(1, 2, &empty).as_deref(),
+            Some("Bruno Benoît · Période 3\nÉlève non concerné sur cette période")
+        );
+
+        let selected = BTreeSet::from([p2, p3]);
+
+        // Row 0 (Alice): P2 changes (StackedText), P3 unchanged
+        assert_eq!(
+            data.cell_diff(0, 1, &selected),
+            Some(CellDiff::StackedText {
+                before_label: "Aucune",
+                before_empty: true,
+                after_label: "Lundi Midi : souple",
+                after_empty: false,
+            })
+        );
+        assert_eq!(data.cell_diff(0, 2, &selected), None);
+        assert_eq!(
+            data.cell_tooltip(0, 1, &selected).as_deref(),
+            Some("Alice Adam · Période 2\nAvant : Aucune\nAprès : Lundi Midi : souple")
+        );
+        assert_eq!(
+            data.cell_tooltip(0, 2, &selected).as_deref(),
+            Some("Alice Adam · Période 3\nLundi Midi : souple (inchangé)")
+        );
+
+        // Row 1 (Bruno): source is Inactive, yet P2 (Projected, is_changed=true) STILL produces a diff!
+        assert!(!data.is_source_inactive_for_active_target(1, 1, &selected));
+        assert_eq!(
+            data.cell_diff(1, 1, &selected),
+            Some(CellDiff::StackedText {
+                before_label: "2 exceptions",
+                before_empty: false,
+                after_label: "Aucune",
+                after_empty: true,
+            })
+        );
+        assert_eq!(
+            data.cell_tooltip(1, 1, &selected).as_deref(),
+            Some("Bruno Benoît · Période 2\nAvant : 2 exceptions\nAprès : Aucune")
+        );
+        // Row 1 P3 is Inactive -> unchanged with custom inactive_tooltip
+        assert_eq!(data.cell_diff(1, 2, &selected), None);
+        assert_eq!(
+            data.cell_tooltip(1, 2, &selected).as_deref(),
+            Some("Bruno Benoît · Période 3\nÉlève non concerné sur cette période (inchangé)")
+        );
+
+        // Row 2 (Claire): unchanged everywhere
+        assert_eq!(data.cell_diff(2, 1, &selected), None);
+        assert_eq!(data.cell_diff(2, 2, &selected), None);
+
+        // Total modifications: Alice P2 + Bruno P2 = 2
+        assert_eq!(data.count_modifications(&selected), 2);
+        assert_eq!(
+            data.selection_summary(&selected),
+            "2 périodes sélectionnées · 2 modifications"
         );
     }
 }

@@ -234,3 +234,58 @@ fn assignments_duplicate_period_source_in_targets_maps_to_assignments_error() {
         );
     });
 }
+
+#[test]
+fn incompatibilities_duplicate_period_overrides_source_in_targets_maps_to_incompatibilities_error()
+{
+    use crate::ids::IdClass as _;
+    use collomatique_ops::{
+        DuplicatePeriodOverridesError, IncompatibilitiesUpdateError, UpdateError as RawUpdateError,
+    };
+    use collomatique_state_colloscopes::ids::{Id as _, PeriodId as RawPeriodId};
+
+    attach(|py| {
+        let raw_period = unsafe { RawPeriodId::new(42) };
+        let expected_period = crate::ids::PeriodId::wrap(raw_period);
+
+        let incompats_err = RawUpdateError::Incompatibilities(
+            IncompatibilitiesUpdateError::DuplicatePeriodOverrides(
+                DuplicatePeriodOverridesError::SourceInTargets(raw_period),
+            ),
+        );
+        let py_err = refused(py, &incompats_err);
+        let value = py_err.value(py);
+        assert!(value.is_instance_of::<IncompatibilitiesError>());
+        assert!(value.is_instance_of::<UpdateError>());
+        assert!(!value.str().unwrap().to_string().is_empty());
+        assert_eq!(
+            value
+                .getattr("op")
+                .unwrap()
+                .extract::<Option<String>>()
+                .unwrap(),
+            Some("DuplicatePeriodOverrides".to_string())
+        );
+        assert_eq!(
+            value
+                .getattr("case")
+                .unwrap()
+                .extract::<Option<String>>()
+                .unwrap(),
+            Some("SourceInTargets".to_string())
+        );
+        let details = value.getattr("details").unwrap();
+        let tuple = details.cast::<PyTuple>().unwrap();
+        assert_eq!(tuple.len(), 1);
+        assert_eq!(
+            tuple
+                .get_item(0)
+                .unwrap()
+                .cast::<crate::ids::PeriodId>()
+                .unwrap()
+                .get()
+                .raw(),
+            expected_period.raw()
+        );
+    });
+}

@@ -141,6 +141,7 @@ pub enum EditorInput {
     OpenSubjects,
     OpenTeachers,
     OpenSlots,
+    OpenIncompatibilities,
     /// Install the colloscope a solver window produced. Unlike `UpdateOp`, the outcome is
     /// reported back to that window (through the colloscope panel, which named it with the
     /// id — echoed back verbatim), so a rejected install keeps the window open with an
@@ -1237,6 +1238,9 @@ impl Component for EditorPanel {
                         PanelNumbers::IncompatExceptions,
                     )
                 }
+                incompat_exceptions::IncompatExceptionsOutput::OpenIncompatibilities => {
+                    EditorInput::OpenIncompatibilities
+                }
                 incompat_exceptions::IncompatExceptionsOutput::PresentParent => {
                     EditorInput::PresentParent
                 }
@@ -1957,6 +1961,9 @@ impl Component for EditorPanel {
             }
             EditorInput::OpenSlots => {
                 self.set_active_panel(PanelNumbers::Slots, true);
+            }
+            EditorInput::OpenIncompatibilities => {
+                self.set_active_panel(PanelNumbers::Incompats, true);
             }
             EditorInput::InstallSolverColloscope(id, colloscope) => {
                 let op = collomatique_ops::UpdateOp::Colloscope(

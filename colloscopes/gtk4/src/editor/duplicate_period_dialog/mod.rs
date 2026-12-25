@@ -1,5 +1,5 @@
-//! Reusable modal dialog for duplicating a period's data (presences or group-list associations)
-//! onto one or more target periods with a live diff preview.
+//! Reusable modal dialog for duplicating a period's data (presences, group-list associations,
+//! or incompatibility exceptions) onto one or more target periods with a live diff preview.
 
 mod canvas;
 mod model;
@@ -7,7 +7,8 @@ mod model;
 use std::collections::BTreeSet;
 
 use gtk::prelude::{
-    AdjustmentExt, BoxExt, ButtonExt, GridExt, GtkWindowExt, OrientableExt, WidgetExt,
+    AdjustmentExt, BoxExt, ButtonExt, CheckButtonExt, GridExt, GtkWindowExt, OrientableExt,
+    WidgetExt,
 };
 use relm4::{ComponentParts, ComponentSender, SimpleComponent, adw, gtk};
 
@@ -25,6 +26,7 @@ pub struct Dialog {
     move_front: bool,
     data: Option<DuplicatePeriodDialogData>,
     selected_targets: BTreeSet<PeriodId>,
+    filter_relevant: bool,
     canvas: DuplicatePeriodCanvas,
 }
 
@@ -62,12 +64,47 @@ impl Dialog {
             .as_ref()
             .is_some_and(|d| d.all_targets_selected(&self.selected_targets))
     }
+
+    fn filter_relevant_label(&self) -> Option<&str> {
+        self.data
+            .as_ref()
+            .and_then(|d| d.filter_relevant_label.as_deref())
+    }
+
+    fn has_filter_relevant(&self) -> bool {
+        self.filter_relevant_label().is_some()
+    }
+
+    fn filter_relevant_sensitive(&self) -> bool {
+        let Some(data) = self.data.as_ref() else {
+            return false;
+        };
+        let total = data.rows.len();
+        let relevant = data.relevant_row_count();
+        relevant > 0 && relevant < total
+    }
+
+    fn filter_relevant_tooltip(&self) -> Option<&'static str> {
+        let data = self.data.as_ref()?;
+        let total = data.rows.len();
+        let relevant = data.relevant_row_count();
+        if relevant == 0 {
+            Some("Aucune exception définie")
+        } else if relevant == total {
+            Some("Tous les élèves sont déjà concernés")
+        } else if self.filter_relevant {
+            Some("Afficher tous les élèves")
+        } else {
+            Some("Masquer les élèves sans aucune exception")
+        }
+    }
 }
 
 #[derive(Debug)]
 pub enum DialogInput {
     Open(DuplicatePeriodDialogData),
     ToggleTarget(PeriodId),
+    SetFilterRelevant(bool),
     SelectAll,
     DeselectAll,
     Cancel,
@@ -189,37 +226,71 @@ impl SimpleComponent for Dialog {
 
                         gtk::Box {
                             set_orientation: gtk::Orientation::Horizontal,
-                            set_spacing: 6,
+                            set_spacing: 10,
                             set_valign: gtk::Align::Center,
                             #[watch]
-                            set_visible: model.target_count() >= 2,
+                            set_visible: model.has_filter_relevant() || model.target_count() >= 2,
 
-                            gtk::Button {
-                                add_css_class: "flat",
-                                set_label: "Tout sélectionner",
+                            gtk::CheckButton {
+                                set_use_underline: false,
+                                set_valign: gtk::Align::Center,
                                 #[watch]
-                                set_sensitive: !model.all_targets_selected(),
+                                set_visible: model.has_filter_relevant(),
                                 #[watch]
-                                set_tooltip_text: Some(if model.all_targets_selected() {
-                                    "Toutes les périodes cibles sont déjà sélectionnées"
-                                } else {
-                                    "Sélectionner toutes les périodes cibles"
-                                }),
-                                connect_clicked => DialogInput::SelectAll,
+                                set_label: model.filter_relevant_label(),
+                                #[watch]
+                                set_active: model.filter_relevant,
+                                #[watch]
+                                set_sensitive: model.filter_relevant_sensitive(),
+                                #[watch]
+                                set_tooltip_text: model.filter_relevant_tooltip(),
+                                connect_toggled[sender] => move |btn| {
+                                    sender.input(DialogInput::SetFilterRelevant(btn.is_active()));
+                                },
                             },
 
-                            gtk::Button {
-                                add_css_class: "flat",
-                                set_label: "Tout désélectionner",
+                            gtk::Separator {
+                                set_orientation: gtk::Orientation::Vertical,
+                                set_margin_top: 4,
+                                set_margin_bottom: 4,
                                 #[watch]
-                                set_sensitive: !model.selected_targets.is_empty(),
+                                set_visible: model.has_filter_relevant() && model.target_count() >= 2,
+                            },
+
+                            gtk::Box {
+                                set_orientation: gtk::Orientation::Horizontal,
+                                set_spacing: 6,
+                                set_valign: gtk::Align::Center,
                                 #[watch]
-                                set_tooltip_text: Some(if model.selected_targets.is_empty() {
-                                    "Aucune période cible sélectionnée"
-                                } else {
-                                    "Désélectionner toutes les périodes cibles"
-                                }),
-                                connect_clicked => DialogInput::DeselectAll,
+                                set_visible: model.target_count() >= 2,
+
+                                gtk::Button {
+                                    add_css_class: "flat",
+                                    set_label: "Tout sélectionner",
+                                    #[watch]
+                                    set_sensitive: !model.all_targets_selected(),
+                                    #[watch]
+                                    set_tooltip_text: Some(if model.all_targets_selected() {
+                                        "Toutes les périodes cibles sont déjà sélectionnées"
+                                    } else {
+                                        "Sélectionner toutes les périodes cibles"
+                                    }),
+                                    connect_clicked => DialogInput::SelectAll,
+                                },
+
+                                gtk::Button {
+                                    add_css_class: "flat",
+                                    set_label: "Tout désélectionner",
+                                    #[watch]
+                                    set_sensitive: !model.selected_targets.is_empty(),
+                                    #[watch]
+                                    set_tooltip_text: Some(if model.selected_targets.is_empty() {
+                                        "Aucune période cible sélectionnée"
+                                    } else {
+                                        "Désélectionner toutes les périodes cibles"
+                                    }),
+                                    connect_clicked => DialogInput::DeselectAll,
+                                },
                             },
                         },
                     },
@@ -277,6 +348,7 @@ impl SimpleComponent for Dialog {
             move_front: false,
             data: None,
             selected_targets: BTreeSet::new(),
+            filter_relevant: false,
             canvas,
         };
 
@@ -300,6 +372,7 @@ impl SimpleComponent for Dialog {
             DialogInput::Open(data) => {
                 // Intentionally start with no targets selected.
                 self.selected_targets.clear();
+                self.filter_relevant = false;
                 self.canvas
                     .set_data(Some(data.clone()), &self.selected_targets);
                 self.data = Some(data);
@@ -312,6 +385,13 @@ impl SimpleComponent for Dialog {
                 {
                     self.canvas.set_selected_targets(&self.selected_targets);
                 }
+            }
+            DialogInput::SetFilterRelevant(active) => {
+                if self.filter_relevant == active {
+                    return;
+                }
+                self.filter_relevant = active;
+                self.canvas.set_filter_relevant(active);
             }
             DialogInput::SelectAll => {
                 if let Some(data) = &self.data

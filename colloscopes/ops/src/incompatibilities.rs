@@ -14,7 +14,38 @@ pub enum IncompatibilitiesUpdateOp {
         collomatique_state_colloscopes::IncompatId,
         Option<collomatique_state_colloscopes::IncompatLevel>,
     ),
-    DuplicatePreviousPeriodOverrides(collomatique_state_colloscopes::PeriodId),
+    /// Sets or clears incompatibility overrides for a student across every
+    /// period where the student is assigned to each incompatibility's subject,
+    /// in one undo slot.
+    SetStudentLevelsAllPeriods(
+        collomatique_state_colloscopes::StudentId,
+        std::collections::BTreeMap<
+            collomatique_state_colloscopes::IncompatId,
+            Option<collomatique_state_colloscopes::IncompatLevel>,
+        >,
+    ),
+    /// Copies all incompatibility overrides from the source period to each
+    /// target period in one undo slot, skipping students not assigned to an
+    /// incompatibility's subject on the target period and clearing unmatched
+    /// target overrides.
+    DuplicatePeriodOverrides(
+        collomatique_state_colloscopes::PeriodId,
+        std::collections::BTreeSet<collomatique_state_colloscopes::PeriodId>,
+    ),
+    /// Clears every incompatibility override for a student on a single period
+    /// in one undo slot.
+    ClearStudentPeriodOverrides(
+        collomatique_state_colloscopes::PeriodId,
+        collomatique_state_colloscopes::StudentId,
+    ),
+    /// Clears every incompatibility override for a student across all periods
+    /// in one undo slot.
+    ClearStudentAllOverrides(collomatique_state_colloscopes::StudentId),
+    /// Clears every incompatibility override on a single period in one undo
+    /// slot.
+    ClearPeriodOverrides(collomatique_state_colloscopes::PeriodId),
+    /// Clears every incompatibility override in the document in one undo slot.
+    ClearAllOverrides,
 }
 
 #[derive(Clone, Debug, Error, Serialize, Deserialize, PartialEq, Eq)]
@@ -28,7 +59,15 @@ pub enum IncompatibilitiesUpdateError {
     #[error(transparent)]
     SetStudentLevel(#[from] SetStudentLevelError),
     #[error(transparent)]
-    DuplicatePreviousPeriodOverrides(#[from] DuplicatePreviousPeriodOverridesError),
+    SetStudentLevelsAllPeriods(#[from] SetStudentLevelsAllPeriodsError),
+    #[error(transparent)]
+    DuplicatePeriodOverrides(#[from] DuplicatePeriodOverridesError),
+    #[error(transparent)]
+    ClearStudentPeriodOverrides(#[from] ClearStudentPeriodOverridesError),
+    #[error(transparent)]
+    ClearStudentAllOverrides(#[from] ClearStudentAllOverridesError),
+    #[error(transparent)]
+    ClearPeriodOverrides(#[from] ClearPeriodOverridesError),
 }
 
 #[derive(Clone, Debug, Error, Serialize, Deserialize, PartialEq, Eq)]
@@ -72,11 +111,39 @@ pub enum SetStudentLevelError {
 }
 
 #[derive(Clone, Debug, Error, Serialize, Deserialize, PartialEq, Eq)]
-pub enum DuplicatePreviousPeriodOverridesError {
+pub enum SetStudentLevelsAllPeriodsError {
+    #[error("invalid student id ({0:?})")]
+    InvalidStudentId(collomatique_state_colloscopes::StudentId),
+    #[error("invalid incompat id ({0:?})")]
+    InvalidIncompatId(collomatique_state_colloscopes::IncompatId),
+}
+
+#[derive(Clone, Debug, Error, Serialize, Deserialize, PartialEq, Eq)]
+pub enum DuplicatePeriodOverridesError {
     #[error("invalid period id ({0:?})")]
     InvalidPeriodId(collomatique_state_colloscopes::PeriodId),
-    #[error("given period ({0:?}) is the first period")]
-    FirstPeriodHasNoPreviousPeriod(collomatique_state_colloscopes::PeriodId),
+    #[error("source period id ({0:?}) cannot also be a target period")]
+    SourceInTargets(collomatique_state_colloscopes::PeriodId),
+}
+
+#[derive(Clone, Debug, Error, Serialize, Deserialize, PartialEq, Eq)]
+pub enum ClearStudentPeriodOverridesError {
+    #[error("invalid period id ({0:?})")]
+    InvalidPeriodId(collomatique_state_colloscopes::PeriodId),
+    #[error("invalid student id ({0:?})")]
+    InvalidStudentId(collomatique_state_colloscopes::StudentId),
+}
+
+#[derive(Clone, Debug, Error, Serialize, Deserialize, PartialEq, Eq)]
+pub enum ClearStudentAllOverridesError {
+    #[error("invalid student id ({0:?})")]
+    InvalidStudentId(collomatique_state_colloscopes::StudentId),
+}
+
+#[derive(Clone, Debug, Error, Serialize, Deserialize, PartialEq, Eq)]
+pub enum ClearPeriodOverridesError {
+    #[error("invalid period id ({0:?})")]
+    InvalidPeriodId(collomatique_state_colloscopes::PeriodId),
 }
 
 impl IncompatibilitiesUpdateOp {
@@ -277,98 +344,340 @@ impl IncompatibilitiesUpdateOp {
 
                 Ok(None)
             }
-            Self::DuplicatePreviousPeriodOverrides(period_id) => {
-                let (current, desired) = {
+            Self::SetStudentLevelsAllPeriods(student_id, levels) => {
+                let changes: Vec<_> = {
                     let params = &session.get_data().get_inner_data().params;
-                    let Some(position) = params.periods.find_period_position(*period_id) else {
-                        return Err(DuplicatePreviousPeriodOverridesError::InvalidPeriodId(
-                            *period_id,
-                        )
-                        .into());
-                    };
-                    if position == 0 {
+                    if !params.students.student_map.contains(student_id) {
                         return Err(
-                            DuplicatePreviousPeriodOverridesError::FirstPeriodHasNoPreviousPeriod(
-                                *period_id,
-                            )
-                            .into(),
+                            SetStudentLevelsAllPeriodsError::InvalidStudentId(*student_id).into(),
                         );
                     }
-                    let previous_period_id = params
+                    for &incompat_id in levels.keys() {
+                        if !params.incompats.incompat_map.contains(&incompat_id) {
+                            return Err(SetStudentLevelsAllPeriodsError::InvalidIncompatId(
+                                incompat_id,
+                            )
+                            .into());
+                        }
+                    }
+
+                    let mut changes = Vec::new();
+                    for period_id in params.periods.period_ids() {
+                        for (&incompat_id, &new_level) in levels {
+                            let incompat = params
+                                .incompats
+                                .incompat_map
+                                .get(&incompat_id)
+                                .expect("incompat id validated above");
+                            if params
+                                .assignments
+                                .students(period_id, incompat.subject_id)
+                                .is_some_and(|students| students.contains(student_id))
+                            {
+                                let current_level = params
+                                    .incompats
+                                    .overrides
+                                    .get(&(period_id, *student_id, incompat_id))
+                                    .copied();
+                                if current_level != new_level {
+                                    changes.push((period_id, incompat_id, new_level));
+                                }
+                            }
+                        }
+                    }
+                    changes
+                };
+
+                for (period_id, incompat_id, new_level) in changes {
+                    let result = session
+                        .apply(collomatique_state_colloscopes::Op::Incompat(
+                            collomatique_state_colloscopes::IncompatOp::SetOverride(
+                                period_id,
+                                *student_id,
+                                incompat_id,
+                                new_level,
+                            ),
+                        ))
+                        .unwrap_or_else(|e| {
+                            panic!("Unexpected error during SetStudentLevelsAllPeriods: {e:?}")
+                        });
+                    assert!(result.is_none());
+                }
+
+                Ok(None)
+            }
+            Self::DuplicatePeriodOverrides(source_period_id, target_period_ids) => {
+                {
+                    let params = &session.get_data().get_inner_data().params;
+                    if params
                         .periods
-                        .period_id_at(position - 1)
-                        .expect("position > 0 checked above");
+                        .find_period_position(*source_period_id)
+                        .is_none()
+                    {
+                        return Err(DuplicatePeriodOverridesError::InvalidPeriodId(
+                            *source_period_id,
+                        )
+                        .into());
+                    }
 
-                    let current: std::collections::BTreeMap<_, _> = params
+                    for target_period_id in target_period_ids {
+                        if params
+                            .periods
+                            .find_period_position(*target_period_id)
+                            .is_none()
+                        {
+                            return Err(DuplicatePeriodOverridesError::InvalidPeriodId(
+                                *target_period_id,
+                            )
+                            .into());
+                        }
+                    }
+
+                    if target_period_ids.contains(source_period_id) {
+                        return Err(DuplicatePeriodOverridesError::SourceInTargets(
+                            *source_period_id,
+                        )
+                        .into());
+                    }
+                }
+
+                if target_period_ids.is_empty() {
+                    return Ok(None);
+                }
+
+                // Read once, before mutating (the frame rule): setting or
+                // clearing overrides on distinct target periods never touches
+                // the source period, assignments, or incompatibilities.
+                let source_overrides: std::collections::BTreeMap<_, _> = {
+                    let params = &session.get_data().get_inner_data().params;
+                    params
                         .incompats
                         .overrides
                         .iter()
-                        .filter(|((p, _, _), _)| *p == *period_id)
+                        .filter(|((p, _, _), _)| *p == *source_period_id)
                         .map(|((_, student_id, incompat_id), level)| {
-                            ((student_id, incompat_id), *level)
-                        })
-                        .collect();
-
-                    let desired: std::collections::BTreeMap<_, _> = params
-                        .incompats
-                        .overrides
-                        .iter()
-                        .filter(|((p, _, _), _)| *p == previous_period_id)
-                        .filter_map(|((_, student_id, incompat_id), level)| {
                             let incompat = params
                                 .incompats
                                 .incompat_map
                                 .get(&incompat_id)
                                 .expect("valid state overrides only reference live incompats");
-                            params
-                                .assignments
-                                .students(*period_id, incompat.subject_id)
-                                .is_some_and(|students| students.contains(&student_id))
-                                .then_some(((student_id, incompat_id), *level))
+                            ((student_id, incompat_id), (incompat.subject_id, *level))
                         })
-                        .collect();
-
-                    (current, desired)
+                        .collect()
                 };
 
-                for &(student_id, incompat_id) in current.keys() {
-                    if !desired.contains_key(&(student_id, incompat_id)) {
-                        let result = session
-                            .apply(collomatique_state_colloscopes::Op::Incompat(
-                                collomatique_state_colloscopes::IncompatOp::SetOverride(
-                                    *period_id,
-                                    student_id,
-                                    incompat_id,
-                                    None,
-                                ),
-                            ))
-                            .unwrap_or_else(|e| {
-                                panic!(
-                                    "Unexpected error clearing override during DuplicatePreviousPeriodOverrides: {e:?}"
-                                )
-                            });
-                        assert!(result.is_none());
+                for &target_period_id in target_period_ids {
+                    let (current, desired) = {
+                        let params = &session.get_data().get_inner_data().params;
+                        let current: std::collections::BTreeMap<_, _> = params
+                            .incompats
+                            .overrides
+                            .iter()
+                            .filter(|((p, _, _), _)| *p == target_period_id)
+                            .map(|((_, student_id, incompat_id), level)| {
+                                ((student_id, incompat_id), *level)
+                            })
+                            .collect();
+
+                        let desired: std::collections::BTreeMap<_, _> = source_overrides
+                            .iter()
+                            .filter_map(|(&(student_id, incompat_id), &(subject_id, level))| {
+                                params
+                                    .assignments
+                                    .students(target_period_id, subject_id)
+                                    .is_some_and(|students| students.contains(&student_id))
+                                    .then_some(((student_id, incompat_id), level))
+                            })
+                            .collect();
+
+                        (current, desired)
+                    };
+
+                    for &(student_id, incompat_id) in current.keys() {
+                        if !desired.contains_key(&(student_id, incompat_id)) {
+                            let result = session
+                                .apply(collomatique_state_colloscopes::Op::Incompat(
+                                    collomatique_state_colloscopes::IncompatOp::SetOverride(
+                                        target_period_id,
+                                        student_id,
+                                        incompat_id,
+                                        None,
+                                    ),
+                                ))
+                                .unwrap_or_else(|e| {
+                                    panic!(
+                                        "Unexpected error clearing override during DuplicatePeriodOverrides: {e:?}"
+                                    )
+                                });
+                            assert!(result.is_none());
+                        }
+                    }
+
+                    for (&(student_id, incompat_id), &level) in &desired {
+                        if current.get(&(student_id, incompat_id)) != Some(&level) {
+                            let result = session
+                                .apply(collomatique_state_colloscopes::Op::Incompat(
+                                    collomatique_state_colloscopes::IncompatOp::SetOverride(
+                                        target_period_id,
+                                        student_id,
+                                        incompat_id,
+                                        Some(level),
+                                    ),
+                                ))
+                                .unwrap_or_else(|e| {
+                                    panic!(
+                                        "Unexpected error setting override during DuplicatePeriodOverrides: {e:?}"
+                                    )
+                                });
+                            assert!(result.is_none());
+                        }
                     }
                 }
 
-                for (&(student_id, incompat_id), &level) in &desired {
-                    if current.get(&(student_id, incompat_id)) != Some(&level) {
-                        let result = session
-                            .apply(collomatique_state_colloscopes::Op::Incompat(
-                                collomatique_state_colloscopes::IncompatOp::SetOverride(
-                                    *period_id,
-                                    student_id,
-                                    incompat_id,
-                                    Some(level),
-                                ),
-                            ))
-                            .unwrap_or_else(|e| {
-                                panic!(
-                                    "Unexpected error setting override during DuplicatePreviousPeriodOverrides: {e:?}"
-                                )
-                            });
-                        assert!(result.is_none());
+                Ok(None)
+            }
+            Self::ClearStudentPeriodOverrides(period_id, student_id) => {
+                let incompat_ids: Vec<_> = {
+                    let params = &session.get_data().get_inner_data().params;
+                    if params.periods.find_period_position(*period_id).is_none() {
+                        return Err(
+                            ClearStudentPeriodOverridesError::InvalidPeriodId(*period_id).into(),
+                        );
                     }
+                    if !params.students.student_map.contains(student_id) {
+                        return Err(ClearStudentPeriodOverridesError::InvalidStudentId(
+                            *student_id,
+                        )
+                        .into());
+                    }
+
+                    params
+                        .incompats
+                        .overrides
+                        .iter()
+                        .filter_map(|((p, s, incompat_id), _)| {
+                            (p == *period_id && s == *student_id).then_some(incompat_id)
+                        })
+                        .collect()
+                };
+
+                for incompat_id in incompat_ids {
+                    let result = session
+                        .apply(collomatique_state_colloscopes::Op::Incompat(
+                            collomatique_state_colloscopes::IncompatOp::SetOverride(
+                                *period_id,
+                                *student_id,
+                                incompat_id,
+                                None,
+                            ),
+                        ))
+                        .unwrap_or_else(|e| {
+                            panic!("Unexpected error during ClearStudentPeriodOverrides: {e:?}")
+                        });
+                    assert!(result.is_none());
+                }
+
+                Ok(None)
+            }
+            Self::ClearStudentAllOverrides(student_id) => {
+                let entries: Vec<_> = {
+                    let params = &session.get_data().get_inner_data().params;
+                    if !params.students.student_map.contains(student_id) {
+                        return Err(
+                            ClearStudentAllOverridesError::InvalidStudentId(*student_id).into()
+                        );
+                    }
+
+                    params
+                        .incompats
+                        .overrides
+                        .iter()
+                        .filter_map(|((period_id, s, incompat_id), _)| {
+                            (s == *student_id).then_some((period_id, incompat_id))
+                        })
+                        .collect()
+                };
+
+                for (period_id, incompat_id) in entries {
+                    let result = session
+                        .apply(collomatique_state_colloscopes::Op::Incompat(
+                            collomatique_state_colloscopes::IncompatOp::SetOverride(
+                                period_id,
+                                *student_id,
+                                incompat_id,
+                                None,
+                            ),
+                        ))
+                        .unwrap_or_else(|e| {
+                            panic!("Unexpected error during ClearStudentAllOverrides: {e:?}")
+                        });
+                    assert!(result.is_none());
+                }
+
+                Ok(None)
+            }
+            Self::ClearPeriodOverrides(period_id) => {
+                let entries: Vec<_> = {
+                    let params = &session.get_data().get_inner_data().params;
+                    if params.periods.find_period_position(*period_id).is_none() {
+                        return Err(ClearPeriodOverridesError::InvalidPeriodId(*period_id).into());
+                    }
+
+                    params
+                        .incompats
+                        .overrides
+                        .iter()
+                        .filter_map(|((p, student_id, incompat_id), _)| {
+                            (p == *period_id).then_some((student_id, incompat_id))
+                        })
+                        .collect()
+                };
+
+                for (student_id, incompat_id) in entries {
+                    let result = session
+                        .apply(collomatique_state_colloscopes::Op::Incompat(
+                            collomatique_state_colloscopes::IncompatOp::SetOverride(
+                                *period_id,
+                                student_id,
+                                incompat_id,
+                                None,
+                            ),
+                        ))
+                        .unwrap_or_else(|e| {
+                            panic!("Unexpected error during ClearPeriodOverrides: {e:?}")
+                        });
+                    assert!(result.is_none());
+                }
+
+                Ok(None)
+            }
+            Self::ClearAllOverrides => {
+                let entries: Vec<_> = session
+                    .get_data()
+                    .get_inner_data()
+                    .params
+                    .incompats
+                    .overrides
+                    .iter()
+                    .map(|((period_id, student_id, incompat_id), _)| {
+                        (period_id, student_id, incompat_id)
+                    })
+                    .collect();
+
+                for (period_id, student_id, incompat_id) in entries {
+                    let result = session
+                        .apply(collomatique_state_colloscopes::Op::Incompat(
+                            collomatique_state_colloscopes::IncompatOp::SetOverride(
+                                period_id,
+                                student_id,
+                                incompat_id,
+                                None,
+                            ),
+                        ))
+                        .unwrap_or_else(|e| {
+                            panic!("Unexpected error during ClearAllOverrides: {e:?}")
+                        });
+                    assert!(result.is_none());
                 }
 
                 Ok(None)
@@ -390,8 +699,23 @@ impl IncompatibilitiesUpdateOp {
             IncompatibilitiesUpdateOp::SetStudentLevel(_, _, _, _) => {
                 "Modifier une exception d'incompatibilité".into()
             }
-            IncompatibilitiesUpdateOp::DuplicatePreviousPeriodOverrides(_) => {
-                "Copier les exceptions d'incompatibilités de la période précédente".into()
+            IncompatibilitiesUpdateOp::SetStudentLevelsAllPeriods(_, _) => {
+                "Modifier les exceptions d'incompatibilités d'un élève".into()
+            }
+            IncompatibilitiesUpdateOp::DuplicatePeriodOverrides(_, _) => {
+                "Dupliquer les exceptions d'incompatibilités d'une période".into()
+            }
+            IncompatibilitiesUpdateOp::ClearStudentPeriodOverrides(_, _) => {
+                "Effacer les exceptions d'incompatibilités d'un élève sur une période".into()
+            }
+            IncompatibilitiesUpdateOp::ClearStudentAllOverrides(_) => {
+                "Effacer toutes les exceptions d'incompatibilités d'un élève".into()
+            }
+            IncompatibilitiesUpdateOp::ClearPeriodOverrides(_) => {
+                "Effacer les exceptions d'incompatibilités d'une période".into()
+            }
+            IncompatibilitiesUpdateOp::ClearAllOverrides => {
+                "Effacer toutes les exceptions d'incompatibilités".into()
             }
         }
     }
@@ -1216,9 +1540,53 @@ mod tests {
         next
     }
 
+    /// Returns `(incompat_a, incompat_b, alice, bob)` where both students are
+    /// assigned to both incompats' subjects on all three periods `p0`, `p1`, `p2`.
+    fn two_incompats_and_two_students_across_three_periods(
+        data: &Data,
+        p0: PeriodId,
+        p1: PeriodId,
+        p2: PeriodId,
+    ) -> (IncompatId, IncompatId, StudentId, StudentId) {
+        let params = &data.get_inner_data().params;
+        let incompats: Vec<_> = params
+            .incompats
+            .incompat_map
+            .iter()
+            .map(|(id, inc)| (id, inc.subject_id))
+            .collect();
+        for i in 0..incompats.len() {
+            for j in (i + 1)..incompats.len() {
+                let (inc_a, subj_a) = incompats[i];
+                let (inc_b, subj_b) = incompats[j];
+                let sets = [
+                    params.assignments.students(p0, subj_a),
+                    params.assignments.students(p1, subj_a),
+                    params.assignments.students(p2, subj_a),
+                    params.assignments.students(p0, subj_b),
+                    params.assignments.students(p1, subj_b),
+                    params.assignments.students(p2, subj_b),
+                ];
+                let Some(first) = sets[0] else {
+                    continue;
+                };
+                let mut common = first.iter().copied().filter(|student| {
+                    sets[1..]
+                        .iter()
+                        .all(|s| s.is_some_and(|set| set.contains(student)))
+                });
+                if let (Some(a), Some(b)) = (common.next(), common.next()) {
+                    return (inc_a, inc_b, a, b);
+                }
+            }
+        }
+        panic!(
+            "hogwarts should have two incompats with two students assigned on all three periods"
+        );
+    }
+
     #[test]
-    fn duplicate_previous_period_overrides_copies_eligible_verbatim_with_label_and_empty_warnings()
-    {
+    fn duplicate_period_overrides_copies_eligible_verbatim_to_single_target() {
         let base = hogwarts();
         let p0 = period_at(base.get_data(), 0);
         let p1 = period_at(base.get_data(), 1);
@@ -1233,23 +1601,26 @@ mod tests {
         let state = set_override_checked(base, p0, alice, incompat, Some(IncompatLevel::Hard));
         let state = set_override_checked(state, p0, bob, incompat, Some(IncompatLevel::Soft));
 
-        let op = IncompatibilitiesUpdateOp::DuplicatePreviousPeriodOverrides(p1);
+        let op = IncompatibilitiesUpdateOp::DuplicatePeriodOverrides(
+            p0,
+            std::collections::BTreeSet::from([p1]),
+        );
         assert_eq!(
             op.get_desc(),
-            "Copier les exceptions d'incompatibilités de la période précédente"
+            "Dupliquer les exceptions d'incompatibilités d'une période"
         );
 
         let mut session = CascadeSession::new(state);
         let res = op
             .apply_to_session(&mut session)
-            .expect("duplicating from previous period should succeed");
+            .expect("duplicating to a single target period should succeed");
         assert_eq!(res, None);
         let (after, warnings) = session.commit(op.get_desc());
         assert!(warnings.is_empty(), "nothing to repair: {warnings:?}");
 
         assert_eq!(
             after.get_undo_name().map(String::as_str),
-            Some("Copier les exceptions d'incompatibilités de la période précédente")
+            Some("Dupliquer les exceptions d'incompatibilités d'une période")
         );
 
         let overrides = &after.get_data().get_inner_data().params.incompats.overrides;
@@ -1261,7 +1632,7 @@ mod tests {
             overrides.get(&(p1, bob, incompat)),
             Some(&IncompatLevel::Soft)
         );
-        // Previous period's overrides remain intact.
+        // Source period's overrides remain intact.
         assert_eq!(
             overrides.get(&(p0, alice, incompat)),
             Some(&IncompatLevel::Hard)
@@ -1273,30 +1644,38 @@ mod tests {
     }
 
     #[test]
-    fn duplicate_previous_period_overrides_skips_students_unassigned_on_target_period() {
+    fn duplicate_period_overrides_copies_to_multiple_targets_replaces_stale_and_undoes_in_one_step()
+    {
         let base = hogwarts();
         let p0 = period_at(base.get_data(), 0);
         let p1 = period_at(base.get_data(), 1);
-        let (incompat, alice, bob) =
-            incompat_with_two_students_across_periods(base.get_data(), p0, p1);
+        let p2 = period_at(base.get_data(), 2);
+        let (incompat, _, alice, bob) =
+            two_incompats_and_two_students_across_three_periods(base.get_data(), p0, p1, p2);
         let subject_id = incompat_of(base.get_data(), incompat).subject_id;
 
+        // Source p0 has Alice -> Soft and Bob -> NotEnforced.
         let state = set_override_checked(base, p0, alice, incompat, Some(IncompatLevel::Soft));
         let state =
             set_override_checked(state, p0, bob, incompat, Some(IncompatLevel::NotEnforced));
-
-        // Unassign Bob from the subject on target period p1.
+        // Target p1 has stale Alice -> Hard and Bob is unassigned on p1.
+        let state = set_override_checked(state, p1, alice, incompat, Some(IncompatLevel::Hard));
         let mut prep = CascadeSession::new(state);
         AssignmentsUpdateOp::Assign(p1, bob, subject_id, false)
             .apply_to_session(&mut prep)
             .expect("unassigning bob on p1 should succeed");
         let (state, _) = prep.commit("Prep".into());
+        // Target p2 has stale Bob -> Hard.
+        let before = set_override_checked(state, p2, bob, incompat, Some(IncompatLevel::Hard));
 
-        let op = IncompatibilitiesUpdateOp::DuplicatePreviousPeriodOverrides(p1);
-        let mut session = CascadeSession::new(state);
+        let op = IncompatibilitiesUpdateOp::DuplicatePeriodOverrides(
+            p0,
+            std::collections::BTreeSet::from([p1, p2]),
+        );
+        let mut session = CascadeSession::new(before.clone());
         op.apply_to_session(&mut session)
-            .expect("duplicating should skip unassigned students cleanly");
-        let (after, warnings) = session.commit(op.get_desc());
+            .expect("duplicating to multiple targets should succeed");
+        let (mut after, warnings) = session.commit(op.get_desc());
         assert!(warnings.is_empty(), "nothing to repair: {warnings:?}");
 
         let overrides = &after.get_data().get_inner_data().params.incompats.overrides;
@@ -1305,11 +1684,23 @@ mod tests {
             Some(&IncompatLevel::Soft)
         );
         assert_eq!(overrides.get(&(p1, bob, incompat)), None);
+        assert_eq!(
+            overrides.get(&(p2, alice, incompat)),
+            Some(&IncompatLevel::Soft)
+        );
+        assert_eq!(
+            overrides.get(&(p2, bob, incompat)),
+            Some(&IncompatLevel::NotEnforced)
+        );
         assert!(Data::from_inner_data(after.get_data().get_inner_data().clone()).is_ok());
+
+        // One single undo restores both target periods.
+        after.undo().expect("single undo should succeed");
+        assert_eq!(after.get_data(), before.get_data());
     }
 
     #[test]
-    fn duplicate_previous_period_overrides_skips_subjects_excluded_on_target_period() {
+    fn duplicate_period_overrides_skips_subjects_excluded_on_target_period() {
         let base = hogwarts();
         let p0 = period_at(base.get_data(), 0);
         let p1 = period_at(base.get_data(), 1);
@@ -1327,7 +1718,10 @@ mod tests {
             .expect("excluding subject on p1 should succeed");
         let (state, _) = prep.commit("Prep".into());
 
-        let op = IncompatibilitiesUpdateOp::DuplicatePreviousPeriodOverrides(p1);
+        let op = IncompatibilitiesUpdateOp::DuplicatePeriodOverrides(
+            p0,
+            std::collections::BTreeSet::from([p1]),
+        );
         let mut session = CascadeSession::new(state);
         op.apply_to_session(&mut session)
             .expect("duplicating should skip excluded subject cleanly");
@@ -1349,54 +1743,36 @@ mod tests {
     }
 
     #[test]
-    fn duplicate_previous_period_overrides_replaces_target_and_undoes_in_one_step() {
-        let base = hogwarts();
-        let p0 = period_at(base.get_data(), 0);
-        let p1 = period_at(base.get_data(), 1);
-        let (incompat, alice, bob) =
-            incompat_with_two_students_across_periods(base.get_data(), p0, p1);
-
-        // Previous period has only Alice -> Soft.
-        let state = set_override_checked(base, p0, alice, incompat, Some(IncompatLevel::Soft));
-        // Target period already has Alice -> NotEnforced (differs) and Bob -> Hard (unmatched).
-        let state =
-            set_override_checked(state, p1, alice, incompat, Some(IncompatLevel::NotEnforced));
-        let before = set_override_checked(state, p1, bob, incompat, Some(IncompatLevel::Hard));
-
-        let op = IncompatibilitiesUpdateOp::DuplicatePreviousPeriodOverrides(p1);
-        let mut session = CascadeSession::new(before.clone());
-        op.apply_to_session(&mut session)
-            .expect("duplicating over pre-existing target overrides should succeed");
-        let (mut after, warnings) = session.commit(op.get_desc());
-        assert!(warnings.is_empty(), "nothing to repair: {warnings:?}");
-
-        let overrides = &after.get_data().get_inner_data().params.incompats.overrides;
-        assert_eq!(
-            overrides.get(&(p1, alice, incompat)),
-            Some(&IncompatLevel::Soft)
-        );
-        assert_eq!(overrides.get(&(p1, bob, incompat)), None);
-
-        // One single undo restores the entire pre-copy state on p1.
-        after.undo().expect("single undo should succeed");
-        assert_eq!(after.get_data(), before.get_data());
-    }
-
-    #[test]
-    fn duplicate_previous_period_overrides_clears_from_empty_previous_and_allows_noop_repeat() {
+    fn duplicate_period_overrides_clears_from_empty_source_and_allows_empty_targets_and_noop_repeat()
+     {
         let base = hogwarts();
         let p0 = period_at(base.get_data(), 0);
         let p1 = period_at(base.get_data(), 1);
         let (incompat, alice, _) =
             incompat_with_two_students_across_periods(base.get_data(), p0, p1);
 
-        // p0 has no overrides; p1 has one override.
+        // Empty targets set is a valid no-op.
         let state = set_override_checked(base, p1, alice, incompat, Some(IncompatLevel::Soft));
+        let empty_targets_op = IncompatibilitiesUpdateOp::DuplicatePeriodOverrides(
+            p0,
+            std::collections::BTreeSet::new(),
+        );
+        let mut session = CascadeSession::new(state.clone());
+        empty_targets_op
+            .apply_to_session(&mut session)
+            .expect("empty targets should be a valid no-op");
+        let (after_noop, warnings) = session.commit(empty_targets_op.get_desc());
+        assert!(warnings.is_empty());
+        assert_eq!(after_noop.get_data(), state.get_data());
 
-        let op = IncompatibilitiesUpdateOp::DuplicatePreviousPeriodOverrides(p1);
+        // Copying from empty p0 clears p1.
+        let op = IncompatibilitiesUpdateOp::DuplicatePeriodOverrides(
+            p0,
+            std::collections::BTreeSet::from([p1]),
+        );
         let mut session = CascadeSession::new(state);
         op.apply_to_session(&mut session)
-            .expect("copying from empty previous period should clear target");
+            .expect("copying from empty source period should clear target");
         let (after_clear, warnings) = session.commit(op.get_desc());
         assert!(warnings.is_empty(), "nothing to repair: {warnings:?}");
         assert!(
@@ -1409,17 +1785,9 @@ mod tests {
                 .is_empty()
         );
 
-        // Repeated copy with identical state (no-op diff) succeeds cleanly.
-        let mut session = CascadeSession::new(after_clear.clone());
-        op.apply_to_session(&mut session)
-            .expect("repeating copy with no diff should succeed");
-        let (after_repeat, warnings) = session.commit(op.get_desc());
-        assert!(warnings.is_empty(), "nothing to repair: {warnings:?}");
-        assert_eq!(after_repeat.get_data(), after_clear.get_data());
-
-        // Also test repeated copy when overrides are non-empty and already match.
+        // Repeated copy with identical non-empty overrides succeeds as a no-op.
         let state_non_empty = set_override_checked(
-            after_repeat,
+            after_clear,
             p0,
             alice,
             incompat,
@@ -1440,30 +1808,412 @@ mod tests {
     }
 
     #[test]
-    fn duplicate_previous_period_overrides_rejects_invalid_and_first_period() {
+    fn duplicate_period_overrides_rejects_invalid_source_invalid_target_and_source_in_targets() {
         let base = hogwarts();
-        let first = period_at(base.get_data(), 0);
+        let p0 = period_at(base.get_data(), 0);
+        let p1 = period_at(base.get_data(), 1);
         let dangling = dangling_period();
+        let (incompat, alice, _) =
+            incompat_with_two_students_across_periods(base.get_data(), p0, p1);
+        let state = set_override_checked(base, p0, alice, incompat, Some(IncompatLevel::Soft));
+
+        let mut session = CascadeSession::new(state.clone());
+
+        assert_eq!(
+            IncompatibilitiesUpdateOp::DuplicatePeriodOverrides(
+                dangling,
+                std::collections::BTreeSet::from([p1]),
+            )
+            .apply_to_session(&mut session)
+            .unwrap_err(),
+            IncompatibilitiesUpdateError::DuplicatePeriodOverrides(
+                DuplicatePeriodOverridesError::InvalidPeriodId(dangling)
+            ),
+        );
+        // Invalid source is rejected even when targets is empty.
+        assert_eq!(
+            IncompatibilitiesUpdateOp::DuplicatePeriodOverrides(
+                dangling,
+                std::collections::BTreeSet::new(),
+            )
+            .apply_to_session(&mut session)
+            .unwrap_err(),
+            IncompatibilitiesUpdateError::DuplicatePeriodOverrides(
+                DuplicatePeriodOverridesError::InvalidPeriodId(dangling)
+            ),
+        );
+        assert_eq!(
+            IncompatibilitiesUpdateOp::DuplicatePeriodOverrides(
+                p0,
+                std::collections::BTreeSet::from([p1, dangling]),
+            )
+            .apply_to_session(&mut session)
+            .unwrap_err(),
+            IncompatibilitiesUpdateError::DuplicatePeriodOverrides(
+                DuplicatePeriodOverridesError::InvalidPeriodId(dangling)
+            ),
+        );
+        assert_eq!(
+            IncompatibilitiesUpdateOp::DuplicatePeriodOverrides(
+                p0,
+                std::collections::BTreeSet::from([p0, p1]),
+            )
+            .apply_to_session(&mut session)
+            .unwrap_err(),
+            IncompatibilitiesUpdateError::DuplicatePeriodOverrides(
+                DuplicatePeriodOverridesError::SourceInTargets(p0)
+            ),
+        );
+
+        assert_eq!(session.get_data(), state.get_data());
+    }
+
+    #[test]
+    fn set_student_levels_all_periods_sets_and_clears_respecting_enrollment_in_one_undo_slot() {
+        let base = hogwarts();
+        let p0 = period_at(base.get_data(), 0);
+        let p1 = period_at(base.get_data(), 1);
+        let p2 = period_at(base.get_data(), 2);
+        let (inc_a, inc_b, alice, bob) =
+            two_incompats_and_two_students_across_three_periods(base.get_data(), p0, p1, p2);
+        let subj_a = incompat_of(base.get_data(), inc_a).subject_id;
+
+        // Unassign Alice from inc_a's subject on p1 so p1 must be skipped for inc_a.
+        let mut prep = CascadeSession::new(base);
+        AssignmentsUpdateOp::Assign(p1, alice, subj_a, false)
+            .apply_to_session(&mut prep)
+            .expect("unassigning alice on p1 should succeed");
+        let (state, _) = prep.commit("Prep".into());
+
+        // Seed pre-existing overrides: Alice has inc_b on p0 and p2 (to be cleared),
+        // and Bob has inc_a on p0 (must remain untouched).
+        let state = set_override_checked(state, p0, alice, inc_b, Some(IncompatLevel::Soft));
+        let state = set_override_checked(state, p2, alice, inc_b, Some(IncompatLevel::Hard));
+        let before = set_override_checked(state, p0, bob, inc_a, Some(IncompatLevel::NotEnforced));
+
+        let op = IncompatibilitiesUpdateOp::SetStudentLevelsAllPeriods(
+            alice,
+            std::collections::BTreeMap::from([(inc_a, Some(IncompatLevel::Soft)), (inc_b, None)]),
+        );
+        assert_eq!(
+            op.get_desc(),
+            "Modifier les exceptions d'incompatibilités d'un élève"
+        );
+
+        let mut session = CascadeSession::new(before.clone());
+        let res = op
+            .apply_to_session(&mut session)
+            .expect("setting student levels across all periods should succeed");
+        assert_eq!(res, None);
+        let (mut after, warnings) = session.commit(op.get_desc());
+        assert!(warnings.is_empty(), "nothing to repair: {warnings:?}");
+
+        let overrides = &after.get_data().get_inner_data().params.incompats.overrides;
+        assert_eq!(
+            overrides.get(&(p0, alice, inc_a)),
+            Some(&IncompatLevel::Soft)
+        );
+        assert_eq!(
+            overrides.get(&(p1, alice, inc_a)),
+            None,
+            "unassigned period p1 must be skipped"
+        );
+        assert_eq!(
+            overrides.get(&(p2, alice, inc_a)),
+            Some(&IncompatLevel::Soft)
+        );
+        assert_eq!(overrides.get(&(p0, alice, inc_b)), None);
+        assert_eq!(overrides.get(&(p1, alice, inc_b)), None);
+        assert_eq!(overrides.get(&(p2, alice, inc_b)), None);
+        assert_eq!(
+            overrides.get(&(p0, bob, inc_a)),
+            Some(&IncompatLevel::NotEnforced),
+            "other student's overrides must remain untouched"
+        );
+        assert!(Data::from_inner_data(after.get_data().get_inner_data().clone()).is_ok());
+
+        // Empty map is a valid no-op.
+        let noop = IncompatibilitiesUpdateOp::SetStudentLevelsAllPeriods(
+            alice,
+            std::collections::BTreeMap::new(),
+        );
+        let mut session = CascadeSession::new(after.clone());
+        noop.apply_to_session(&mut session)
+            .expect("empty map should be a valid no-op");
+        let (after_noop, warnings) = session.commit(noop.get_desc());
+        assert!(warnings.is_empty());
+        assert_eq!(after_noop.get_data(), after.get_data());
+
+        // Single undo restores the whole pre-op state.
+        after.undo().expect("single undo should succeed");
+        assert_eq!(after.get_data(), before.get_data());
+    }
+
+    #[test]
+    fn set_student_levels_all_periods_rejects_invalid_ids() {
+        let base = hogwarts();
+        let (_, alice, incompat) = assigned_triple(base.get_data());
+        let bad_student = dangling_student();
+        let bad_incompat = dangling_incompat();
 
         let mut session = CascadeSession::new(base.clone());
-
         assert_eq!(
-            IncompatibilitiesUpdateOp::DuplicatePreviousPeriodOverrides(dangling)
-                .apply_to_session(&mut session)
-                .unwrap_err(),
-            IncompatibilitiesUpdateError::DuplicatePreviousPeriodOverrides(
-                DuplicatePreviousPeriodOverridesError::InvalidPeriodId(dangling)
+            IncompatibilitiesUpdateOp::SetStudentLevelsAllPeriods(
+                bad_student,
+                std::collections::BTreeMap::from([(incompat, Some(IncompatLevel::Soft))]),
+            )
+            .apply_to_session(&mut session)
+            .unwrap_err(),
+            IncompatibilitiesUpdateError::SetStudentLevelsAllPeriods(
+                SetStudentLevelsAllPeriodsError::InvalidStudentId(bad_student)
             ),
         );
         assert_eq!(
-            IncompatibilitiesUpdateOp::DuplicatePreviousPeriodOverrides(first)
-                .apply_to_session(&mut session)
-                .unwrap_err(),
-            IncompatibilitiesUpdateError::DuplicatePreviousPeriodOverrides(
-                DuplicatePreviousPeriodOverridesError::FirstPeriodHasNoPreviousPeriod(first)
+            IncompatibilitiesUpdateOp::SetStudentLevelsAllPeriods(
+                alice,
+                std::collections::BTreeMap::from([
+                    (incompat, Some(IncompatLevel::Soft)),
+                    (bad_incompat, None),
+                ]),
+            )
+            .apply_to_session(&mut session)
+            .unwrap_err(),
+            IncompatibilitiesUpdateError::SetStudentLevelsAllPeriods(
+                SetStudentLevelsAllPeriodsError::InvalidIncompatId(bad_incompat)
             ),
         );
-
         assert_eq!(session.get_data(), base.get_data());
+    }
+
+    #[test]
+    fn clear_student_period_overrides_clears_matching_entries_handles_noop_and_rejects_bad_ids() {
+        let base = hogwarts();
+        let p0 = period_at(base.get_data(), 0);
+        let p1 = period_at(base.get_data(), 1);
+        let p2 = period_at(base.get_data(), 2);
+        let (inc_a, inc_b, alice, bob) =
+            two_incompats_and_two_students_across_three_periods(base.get_data(), p0, p1, p2);
+
+        let state = set_override_checked(base.clone(), p0, alice, inc_a, Some(IncompatLevel::Soft));
+        let state = set_override_checked(state, p0, alice, inc_b, Some(IncompatLevel::NotEnforced));
+        let state = set_override_checked(state, p1, alice, inc_a, Some(IncompatLevel::Hard));
+        let before = set_override_checked(state, p0, bob, inc_a, Some(IncompatLevel::Soft));
+
+        let op = IncompatibilitiesUpdateOp::ClearStudentPeriodOverrides(p0, alice);
+        assert_eq!(
+            op.get_desc(),
+            "Effacer les exceptions d'incompatibilités d'un élève sur une période"
+        );
+        let mut session = CascadeSession::new(before.clone());
+        let res = op
+            .apply_to_session(&mut session)
+            .expect("clearing student period overrides should succeed");
+        assert_eq!(res, None);
+        let (mut after, warnings) = session.commit(op.get_desc());
+        assert!(warnings.is_empty());
+
+        let overrides = &after.get_data().get_inner_data().params.incompats.overrides;
+        assert_eq!(overrides.get(&(p0, alice, inc_a)), None);
+        assert_eq!(overrides.get(&(p0, alice, inc_b)), None);
+        assert_eq!(
+            overrides.get(&(p1, alice, inc_a)),
+            Some(&IncompatLevel::Hard)
+        );
+        assert_eq!(overrides.get(&(p0, bob, inc_a)), Some(&IncompatLevel::Soft));
+
+        // No-op when nothing matches.
+        let mut session = CascadeSession::new(after.clone());
+        op.apply_to_session(&mut session)
+            .expect("repeating clear should be a no-op");
+        let (after_noop, warnings) = session.commit(op.get_desc());
+        assert!(warnings.is_empty());
+        assert_eq!(after_noop.get_data(), after.get_data());
+
+        // Single undo restores both cleared overrides.
+        after.undo().expect("undo should succeed");
+        assert_eq!(after.get_data(), before.get_data());
+
+        // Rejects invalid period id and invalid student id.
+        let mut session = CascadeSession::new(base.clone());
+        assert_eq!(
+            IncompatibilitiesUpdateOp::ClearStudentPeriodOverrides(dangling_period(), alice)
+                .apply_to_session(&mut session)
+                .unwrap_err(),
+            IncompatibilitiesUpdateError::ClearStudentPeriodOverrides(
+                ClearStudentPeriodOverridesError::InvalidPeriodId(dangling_period())
+            ),
+        );
+        assert_eq!(
+            IncompatibilitiesUpdateOp::ClearStudentPeriodOverrides(p0, dangling_student())
+                .apply_to_session(&mut session)
+                .unwrap_err(),
+            IncompatibilitiesUpdateError::ClearStudentPeriodOverrides(
+                ClearStudentPeriodOverridesError::InvalidStudentId(dangling_student())
+            ),
+        );
+        assert_eq!(session.get_data(), base.get_data());
+    }
+
+    #[test]
+    fn clear_student_all_overrides_clears_all_periods_handles_noop_and_rejects_bad_student() {
+        let base = hogwarts();
+        let p0 = period_at(base.get_data(), 0);
+        let p1 = period_at(base.get_data(), 1);
+        let p2 = period_at(base.get_data(), 2);
+        let (inc_a, inc_b, alice, bob) =
+            two_incompats_and_two_students_across_three_periods(base.get_data(), p0, p1, p2);
+
+        let state = set_override_checked(base.clone(), p0, alice, inc_a, Some(IncompatLevel::Soft));
+        let state = set_override_checked(state, p1, alice, inc_b, Some(IncompatLevel::NotEnforced));
+        let before = set_override_checked(state, p0, bob, inc_a, Some(IncompatLevel::Hard));
+
+        let op = IncompatibilitiesUpdateOp::ClearStudentAllOverrides(alice);
+        assert_eq!(
+            op.get_desc(),
+            "Effacer toutes les exceptions d'incompatibilités d'un élève"
+        );
+        let mut session = CascadeSession::new(before.clone());
+        let res = op
+            .apply_to_session(&mut session)
+            .expect("clearing all overrides for student should succeed");
+        assert_eq!(res, None);
+        let (mut after, warnings) = session.commit(op.get_desc());
+        assert!(warnings.is_empty());
+
+        let overrides = &after.get_data().get_inner_data().params.incompats.overrides;
+        assert_eq!(overrides.get(&(p0, alice, inc_a)), None);
+        assert_eq!(overrides.get(&(p1, alice, inc_b)), None);
+        assert_eq!(overrides.get(&(p0, bob, inc_a)), Some(&IncompatLevel::Hard));
+
+        // No-op when already cleared.
+        let mut session = CascadeSession::new(after.clone());
+        op.apply_to_session(&mut session)
+            .expect("repeating clear should be a no-op");
+        let (after_noop, warnings) = session.commit(op.get_desc());
+        assert!(warnings.is_empty());
+        assert_eq!(after_noop.get_data(), after.get_data());
+
+        // Single undo restores all cleared overrides.
+        after.undo().expect("undo should succeed");
+        assert_eq!(after.get_data(), before.get_data());
+
+        // Rejects invalid student id.
+        let mut session = CascadeSession::new(base.clone());
+        assert_eq!(
+            IncompatibilitiesUpdateOp::ClearStudentAllOverrides(dangling_student())
+                .apply_to_session(&mut session)
+                .unwrap_err(),
+            IncompatibilitiesUpdateError::ClearStudentAllOverrides(
+                ClearStudentAllOverridesError::InvalidStudentId(dangling_student())
+            ),
+        );
+        assert_eq!(session.get_data(), base.get_data());
+    }
+
+    #[test]
+    fn clear_period_overrides_clears_matching_period_handles_noop_and_rejects_bad_period() {
+        let base = hogwarts();
+        let p0 = period_at(base.get_data(), 0);
+        let p1 = period_at(base.get_data(), 1);
+        let p2 = period_at(base.get_data(), 2);
+        let (inc_a, inc_b, alice, bob) =
+            two_incompats_and_two_students_across_three_periods(base.get_data(), p0, p1, p2);
+
+        let state = set_override_checked(base.clone(), p0, alice, inc_a, Some(IncompatLevel::Soft));
+        let state = set_override_checked(state, p0, bob, inc_b, Some(IncompatLevel::NotEnforced));
+        let before = set_override_checked(state, p1, alice, inc_a, Some(IncompatLevel::Hard));
+
+        let op = IncompatibilitiesUpdateOp::ClearPeriodOverrides(p0);
+        assert_eq!(
+            op.get_desc(),
+            "Effacer les exceptions d'incompatibilités d'une période"
+        );
+        let mut session = CascadeSession::new(before.clone());
+        let res = op
+            .apply_to_session(&mut session)
+            .expect("clearing period overrides should succeed");
+        assert_eq!(res, None);
+        let (mut after, warnings) = session.commit(op.get_desc());
+        assert!(warnings.is_empty());
+
+        let overrides = &after.get_data().get_inner_data().params.incompats.overrides;
+        assert_eq!(overrides.get(&(p0, alice, inc_a)), None);
+        assert_eq!(overrides.get(&(p0, bob, inc_b)), None);
+        assert_eq!(
+            overrides.get(&(p1, alice, inc_a)),
+            Some(&IncompatLevel::Hard)
+        );
+
+        // No-op when period has no overrides.
+        let mut session = CascadeSession::new(after.clone());
+        op.apply_to_session(&mut session)
+            .expect("repeating clear should be a no-op");
+        let (after_noop, warnings) = session.commit(op.get_desc());
+        assert!(warnings.is_empty());
+        assert_eq!(after_noop.get_data(), after.get_data());
+
+        // Single undo restores all cleared overrides.
+        after.undo().expect("undo should succeed");
+        assert_eq!(after.get_data(), before.get_data());
+
+        // Rejects invalid period id.
+        let mut session = CascadeSession::new(base.clone());
+        assert_eq!(
+            IncompatibilitiesUpdateOp::ClearPeriodOverrides(dangling_period())
+                .apply_to_session(&mut session)
+                .unwrap_err(),
+            IncompatibilitiesUpdateError::ClearPeriodOverrides(
+                ClearPeriodOverridesError::InvalidPeriodId(dangling_period())
+            ),
+        );
+        assert_eq!(session.get_data(), base.get_data());
+    }
+
+    #[test]
+    fn clear_all_overrides_clears_entire_map_and_handles_empty_noop() {
+        let base = hogwarts();
+        let p0 = period_at(base.get_data(), 0);
+        let p1 = period_at(base.get_data(), 1);
+        let p2 = period_at(base.get_data(), 2);
+        let (inc_a, inc_b, alice, bob) =
+            two_incompats_and_two_students_across_three_periods(base.get_data(), p0, p1, p2);
+
+        let op = IncompatibilitiesUpdateOp::ClearAllOverrides;
+        assert_eq!(
+            op.get_desc(),
+            "Effacer toutes les exceptions d'incompatibilités"
+        );
+
+        // No-op when already empty.
+        let mut session = CascadeSession::new(base.clone());
+        let res = op
+            .apply_to_session(&mut session)
+            .expect("clearing empty overrides should succeed");
+        assert_eq!(res, None);
+        let (after_noop, warnings) = session.commit(op.get_desc());
+        assert!(warnings.is_empty());
+        assert_eq!(after_noop.get_data(), base.get_data());
+
+        let state = set_override_checked(base, p0, alice, inc_a, Some(IncompatLevel::Soft));
+        let before = set_override_checked(state, p1, bob, inc_b, Some(IncompatLevel::NotEnforced));
+
+        let mut session = CascadeSession::new(before.clone());
+        op.apply_to_session(&mut session)
+            .expect("clearing all overrides should succeed");
+        let (mut after, warnings) = session.commit(op.get_desc());
+        assert!(warnings.is_empty());
+        assert!(
+            after
+                .get_data()
+                .get_inner_data()
+                .params
+                .incompats
+                .overrides
+                .is_empty()
+        );
+
+        // Single undo restores all cleared overrides.
+        after.undo().expect("undo should succeed");
+        assert_eq!(after.get_data(), before.get_data());
     }
 }
