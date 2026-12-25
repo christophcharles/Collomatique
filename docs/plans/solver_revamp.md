@@ -13,7 +13,7 @@ Mettre en place une **Représentation Intermédiaire (IR) déclarative** génér
 
 - **Nouvelle crate `generic/model-ir`** :
   - noyau IR compact (stockage plat en arène CSR `u32` / `i64`),
-  - transformations génériques (`DependencyGraph`, propagation de bornes, `specialize`, `filter`, `objectify`),
+  - transformations nécessaires au Plan 1 (ordre topologique, propagation de bornes `[min, max]`, `specialize`),
   - **évaluateur programmatique** (`CompiledEvaluator`),
   - **compilateur ILP** (`IrModel → collomatique_ilp::Problem` + adaptateur transitoire vers `collomatique_ilp_modeler::Model` pour ne casser aucun consommateur en aval).
 - **Refonte interne de `colloscopes/constraints-colloscopes`** :
@@ -21,7 +21,7 @@ Mettre en place une **Représentation Intermédiaire (IR) déclarative** génér
   - exposition d'un `ColloscopeEvaluator` basé sur la même IR,
   - validation par tests différentiels contre l'ancien générateur ILP, contre l'ancienne implémentation de `group_list_checker.rs` et contre `state-colloscopes::all_incompat_violations`,
   - jalon de benchmark sur documents réels et gros documents synthétiques,
-  - substitution de l'ancien chemin de génération ILP (`build_model`, `SolveConfig::build_model`) par le chemin IR → ILP et retrait des anciens builders ILP dans `constraints-colloscopes`,
+  - substitution de l'ancien chemin de génération ILP (`build_model` / `build_model_with_log`) par le chemin IR → ILP (`SolveConfig::build_model` restant inchangé et bénéficiant déjà de `specialize` via `build_model_with_log`) et retrait des anciens builders ILP dans `constraints-colloscopes`,
   - **unification de `group_list_checker.rs`** : remplacer l'implémentation manuelle dupliquée dans `check_group_list` / `check_group_lists` par l'évaluation de l'IR des groupes via `CompiledEvaluator`, tout en conservant sa signature publique (`GroupListViolation`, `check_group_list`, `check_group_lists`, `merge_minimal_blame`) pour ne rien casser dans GTK4 et Python.
 
 ### Hors périmètre (reporté à des plans ultérieurs)
@@ -108,7 +108,7 @@ Pour que la génération de l'IR reste rapide même quand `Parameters` change :
   - un unique `Vec<(BoolLit, BoolLit)>` pour `BoolDot`,
   - un unique `Vec<LinExprRef>` pour `IntMin` / `IntMax`.
 - Mode `BuildMode::CheckerOnly` vs `BuildMode::Full` : en mode `CheckerOnly`, les builders n'émettent ni objectifs soft ni extras purement liés à l'objectif.
-- Expansion paresseuse par DFS au `build()` : détection de cycles, élagage des extras non référencés, calcul en une passe de l'ordre topologique, du `DependencyGraph` (empreintes en vecteurs triés / bitsets sur `BaseVarId`) et des bornes `[min, max]` par propagation d'intervalles sur le DAG.
+- Expansion paresseuse par DFS au `build()` : détection de cycles, élagage des extras non référencés, calcul en une passe de l'ordre topologique et des bornes `[min, max]` par propagation d'intervalles sur le DAG. (`DependencyGraph`, `filter` et `objectify` viendront au Plan 3 avec la migration de `SolveConfig` et `strategies`.)
 
 ### 3.3 Primitives de l'IR
 
@@ -206,14 +206,11 @@ Mesures relevées :
 
 ---
 
-## 5. Points ouverts (limités à ce plan)
+## 5. Décisions tranchées (pour ce Plan 1)
 
 1. **[Tranché] Poids d'objectif dans `model-ir`** : `ObjectiveWeight { num: i64, den: u64 }` (rationnel exact, `den > 0`). Couvre exactement tous les poids actuels et de `better_balancing`, se convertit directement en `f64` pour l'ILP et proprement par facteur d'échelle global borné pour CP-SAT.
-2. **[Ouvert — avant Étape 4] `ExtraVarName::StudentAtInterrogationInGroup`** : avec `BoolDot`, cet extra n'est plus nécessaire dans l'IR (ses variables de linéarisation ILP deviennent des `HelperId` internes de `StudentAtInterrogation`).
-   - *Recommandation* : vérifier si des tests ou crates externes nomment explicitement `StudentAtInterrogationInGroup` ; si non, le retirer lors de la bascule à l'étape 5.
-3. **[Ouvert — avant Étape 5] `SolveConfig::build_model`** : deux options pour la bascule à l'étape 5 :
-   - *Option A (recommandée)* : faire les transformations `SolveConfig` (`specialize` des groupes fixés, filtrage par périodes via `DependencyGraph`, pins, anchors L1, cross-period soft) directement sur `IrModel`, puis appeler `lower_to_modeler_model` une seule fois à la fin (évite le double build `Model → filter → Modeler::from_model_problem → Model`).
-   - *Option B* : ne changer que `build_model` et laisser `SolveConfig::build_model` filtrer le `Model` abaissé comme aujourd'hui (encore plus minimal, mais moins propre et ne bénéficie pas de `specialize` sur les `BoolDot` dans `SolveConfig`).
+2. **[Tranché] Suppression de `ExtraVarName::StudentAtInterrogationInGroup`** : aucun crate externe n'en dépend (uniquement `types.rs`, `extras.rs` et un test dans `tests/group_lists_unification.rs`). Retiré à l'étape 5, remplacé par `BoolDot` sur `StudentAtInterrogation` (dont les variables de linéarisation ILP deviennent des `HelperId` internes en mode libre, et disparaissent totalement en mode fixé via `specialize`).
+3. **[Tranché] `SolveConfig::build_model` (Option B dans le Plan 1, Option A au Plan 3)** : `SolveConfig::build_model` reste inchangé dans le Plan 1. Comme il appelle déjà `build_model_with_log(params, &fixed, log)`, il bénéficie automatiquement de `specialize(fixed)` sur les `BoolDot`. Cela évite d'implémenter `DependencyGraph`, `filter`, `objectify` et une réécriture transitoire de `config.rs` dans le Plan 1 ; l'Option A (`SolveConfig::build_ir`) sera réalisée au Plan 3 en même temps que la migration de `strategies`.
 
 ---
 
@@ -223,10 +220,10 @@ Mesures relevées :
 
 - Ajouter la crate `generic/model-ir` au workspace (et à `[profile.dev.package]` en `opt-level = 2` dans `Cargo.toml`).
 - Implémenter les types denses (`BaseVarId`, `ExtraId`, `NodeId`, `ConstraintId`, `SliceRef`), l'arène CSR, `IrBuilder<B, E, C, O = ()>` et `IrModel<B, E, C, O = ()>` (avec `ObjectiveTerm<O>` tagué).
-- Implémenter au `build()` : expansion paresseuse par DFS, détection de cycles, ordre topologique, `DependencyGraph` et propagation de bornes `[min, max]`.
-- Implémenter les transformations : `specialize(pins)` (avec réduction de `BoolDot`), `filter(...)`, `objectify(...)`.
+- Implémenter au `build()` : expansion paresseuse par DFS, détection de cycles, ordre topologique et propagation de bornes `[min, max]`.
+- Implémenter `specialize(pins)` (propagation de constantes, réduction de `BoolDot`, élagage des contraintes trivialement vraies et des extras morts).
 - Partager `ViolationImplication` / `MinimalBlame` (soit déplacés dans `generic/model-ir` et réexportés par `generic/ilp-modeler`, soit via un petit module commun) et `DescribeVar`.
-- **Tests** : tests unitaires complets sur toutes les primitives, cycles, pruning, bornes, `DependencyGraph`, `specialize` (notamment `BoolDot` partiel/total), `filter`, `objectify`.
+- **Tests** : tests unitaires complets sur toutes les primitives, cycles, pruning, bornes et `specialize` (notamment `BoolDot` partiel/total).
 
 ### Étape 2 — Évaluateur programmatique (`CompiledEvaluator`)
 
@@ -248,7 +245,6 @@ Mesures relevées :
 
 - Écrire les builders IR de toutes les familles (`extras` avec `BoolDot`, `groups`, `schedule_structure`, `pairings`, `misc`, `periodicity`, `balancing`) et `build_ir(params: &Parameters, mode: BuildMode)` **à côté** des anciens builders (rien n'est encore remplacé).
 - Implémenter `ColloscopeEvaluator::new(params)` (mode `CheckerOnly`, lecture directe `Colloscope → Vec<i64>`, détection de `StudentNotConcernedByGroupList`, `check(&colloscope)` et `check_group_list(&colloscope, gl_id)`).
-- Implémenter `SolveConfig::build_ir` (si Option A retenue au §5.3).
 - **Tests différentiels / oracles** (dans `constraints-colloscopes/tests/` et `colloscopes/property-tests/`) :
   - `ColloscopeEvaluator::check` vs ancien `checker_solution_from_data + check_group_lists` (exactement le même `MinimalBlame` sur `examples/`, toutes les fixtures et des documents/colloscopes générés aléatoirement),
   - `ColloscopeEvaluator::check_group_list` vs `group_list_checker::check_group_list`,
@@ -258,7 +254,8 @@ Mesures relevées :
 
 ### Étape 5 — Substitution de l'ancien chemin de génération et unification de `group_list_checker.rs`
 
-- Basculer `build_model` / `build_model_with_log` (et `SolveConfig::build_model`) pour qu'ils passent par `build_ir` → `specialize(fixed_group_lists)` → `lower_to_modeler_model`.
+- Basculer `build_model` / `build_model_with_log` pour qu'ils passent par `build_ir` → `specialize(fixed_group_lists)` → `lower_to_modeler_model` (`SolveConfig::build_model` reste inchangé et bénéficie automatiquement de `specialize` via `build_model_with_log`).
+- Retirer `ExtraVarName::StudentAtInterrogationInGroup` et mettre à jour le test correspondant dans `tests/group_lists_unification.rs`.
 - **Unifier `group_list_checker.rs`** : remplacer le corps manuel de `check_group_list` et `check_group_lists` par l'évaluation de l'IR des listes de groupes (via `CompiledEvaluator` + détection de `StudentNotConcerned` au pont `Colloscope.group_lists`), en convertissant les `ConstraintDesc` violés vers `GroupListViolation` afin de conserver intacte la surface publique utilisée par GTK4 (`config_dialog.rs`, `colloscope.rs`), Python (`model.rs`) et les tests (`group_lists_unification.rs`). Toute logique dupliquée entre `groups/*.rs` et `group_list_checker.rs` disparaît dès la fin de ce Plan 1.
 - Exposer publiquement `build_ir` et `ColloscopeEvaluator` depuis `colloscopes/constraints-colloscopes` (prêts pour le Plan 2).
 - Supprimer les anciens builders basés sur `ilp-modeler` à l'intérieur de `colloscopes/constraints-colloscopes`.
@@ -275,7 +272,8 @@ Une fois ce Plan 1 terminé et stabilisé, la suite se découpe naturellement en
   - remplacer `IlpProblem` / `IlpRepr` / `SolverSubprocess` / debounce 500 ms dans `colloscopes/gtk4/src/editor/colloscope.rs` par un cache `(Parameters, Arc<ColloscopeEvaluator>)`,
   - basculer `ColloscopeModel::check` (et éventuellement `Document::check`) côté Python sur `ColloscopeEvaluator` en mémoire,
   - simplifier/retirer `merge_minimal_blame` (et éventuellement `GroupListViolation` si `config_dialog.rs` consomme directement `ColloscopeEvaluator::check_group_list` / `ConstraintDesc`).
-- **Plan 3 (ultérieur) — Refonte du pipeline de résolution (`strategies`, `rpc`, `subprocesses`, `rpc-engine`) et multi-solveurs** :
+- **Plan 3 (ultérieur) — Refonte du pipeline de résolution (`SolveConfig`, `strategies`, `rpc`, `subprocesses`, `rpc-engine`) et multi-solveurs** :
+  - ajouter `DependencyGraph`, `filter` et `objectify` dans `generic/model-ir` et basculer `SolveConfig` sur `IrModel` (Option A),
   - faire transiter `IrModelDesc` + choix de solveur à travers l'IPC,
   - remplacer les reconstructions d'extras par solveur dans les stratégies par `reconstruct_extras()`,
   - brancher CP-SAT (OR-Tools) et éventuellement HiGHS, avec presets de stratégies adaptés,
