@@ -14,17 +14,21 @@ Collomatique est en développement actif et au stade alpha. L'interface et le fo
 
 ## Copies d'écran
 
-Le colloscope : une ligne par créneau, une colonne par semaine. Il peut être modifié à la main ou construit automatiquement.
+Le colloscope : une ligne par créneau, une colonne par semaine. Il peut être modifié directement à la main ou construit automatiquement.
 
 ![Colloscope](screenshots/colloscope.png?raw=true "Le colloscope")
 
-Les créneaux de colles, regroupés par matière avec leurs colleurs, horaires et périodicités.
+Les élèves et leurs inscriptions dans les matières, par période.
 
-![Créneaux de colles](screenshots/slots.png?raw=true "Créneaux de colles")
+![Élèves](screenshots/students.png?raw=true "Élèves et inscriptions")
 
-La résolution en cours.
+Les groupes de colle, avec plusieurs listes possibles selon les matières.
 
-![Résolution en cours](screenshots/solver.png?raw=true "Résolution du colloscope en cours")
+![Groupes de colle](screenshots/group_lists.png?raw=true "Groupes de colle")
+
+Le guide de démarrage, pour configurer pas à pas un nouveau colloscope.
+
+![Guide de démarrage](screenshots/onboarding.png?raw=true "Guide de démarrage")
 
 ## Installation
 
