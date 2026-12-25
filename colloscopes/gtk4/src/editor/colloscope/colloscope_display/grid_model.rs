@@ -540,6 +540,57 @@ pub(crate) fn format_subjects_summary(total: usize, no_interrogation: usize) -> 
     }
 }
 
+/// A `(subject_block, period)` area whose slot cells have no associated group
+/// list, displayed as a clickable hint in the colloscope grid.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct NoGroupListRegion {
+    pub subject_id: SubjectId,
+    pub subject_name: String,
+    pub subject_block_index: usize,
+    pub period_id: PeriodId,
+    pub period_index: usize,
+    pub period_label: String,
+    pub first_row: usize,
+    pub row_count: usize,
+    pub first_col: usize,
+    pub col_count: usize,
+    pub has_any_group_list: bool,
+}
+
+impl NoGroupListRegion {
+    pub fn hint_text(&self) -> &'static str {
+        if self.has_any_group_list {
+            "Aucune liste associée · Cliquer pour associer"
+        } else {
+            "Aucune liste de groupes · Cliquer pour configurer"
+        }
+    }
+
+    pub fn short_hint_text(&self) -> &'static str {
+        if self.has_any_group_list {
+            "Associer une liste"
+        } else {
+            "Aucune liste"
+        }
+    }
+
+    pub fn tooltip(&self) -> String {
+        format!(
+            "{} · {}\n{}",
+            self.subject_name,
+            self.period_label,
+            self.hint_text()
+        )
+    }
+
+    pub fn contains_cell(&self, row: usize, col: usize) -> bool {
+        row >= self.first_row
+            && row < self.first_row + self.row_count
+            && col >= self.first_col
+            && col < self.first_col + self.col_count
+    }
+}
+
 /// Complete view model for the colloscope canvas.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct GridModel {
@@ -548,6 +599,7 @@ pub(crate) struct GridModel {
     pub weeks: Vec<WeekColumnModel>,
     pub subject_blocks: Vec<SubjectBlockModel>,
     pub rows: Vec<GridRow>,
+    pub no_group_list_regions: Vec<NoGroupListRegion>,
     pub has_week_dates: bool,
     pub has_annotations: bool,
     pub cell_violations: BTreeMap<(SlotId, WeekId), String>,
@@ -565,6 +617,7 @@ impl Default for GridModel {
             weeks: Vec::new(),
             subject_blocks: Vec::new(),
             rows: Vec::new(),
+            no_group_list_regions: Vec::new(),
             has_week_dates: false,
             has_annotations: false,
             cell_violations: BTreeMap::new(),
@@ -891,12 +944,55 @@ impl GridModel {
             .filter(|id| !assigned_teachers.contains(id))
             .count();
 
+        let has_any_group_list = !params.group_lists.group_list_map.is_empty();
+        let mut no_group_list_regions = Vec::new();
+        for (block_idx, block) in subject_blocks.iter().enumerate() {
+            if !rows
+                .get(block.first_row)
+                .is_some_and(|row| matches!(row, GridRow::Slot(_)))
+            {
+                continue;
+            }
+            for period in &periods {
+                let has_no_group_list_cell = (block.first_row..block.first_row + block.row_count)
+                    .any(|row_idx| {
+                        rows.get(row_idx)
+                            .and_then(GridRow::as_slot)
+                            .is_some_and(|slot_row| {
+                                (period.first_col..period.first_col + period.week_count).any(
+                                    |col_idx| {
+                                        slot_row.cells.get(col_idx).is_some_and(|c| {
+                                            matches!(c.state, CellState::NoGroupList { .. })
+                                        })
+                                    },
+                                )
+                            })
+                    });
+                if has_no_group_list_cell {
+                    no_group_list_regions.push(NoGroupListRegion {
+                        subject_id: block.subject_id,
+                        subject_name: block.subject_name.clone(),
+                        subject_block_index: block_idx,
+                        period_id: period.period_id,
+                        period_index: period.period_index,
+                        period_label: format!("Période {}", period.period_index + 1),
+                        first_row: block.first_row,
+                        row_count: block.row_count,
+                        first_col: period.first_col,
+                        col_count: period.week_count,
+                        has_any_group_list,
+                    });
+                }
+            }
+        }
+
         Self {
             palette,
             periods,
             weeks,
             subject_blocks,
             rows,
+            no_group_list_regions,
             has_week_dates,
             has_annotations,
             cell_violations,
@@ -963,6 +1059,22 @@ impl GridModel {
         let row = self.find_slot_row(slot_id)?;
         let col = self.find_week_col(week_id)?;
         Some((row, col))
+    }
+
+    pub fn find_no_group_list_region_at(&self, row: usize, col: usize) -> Option<usize> {
+        self.no_group_list_regions
+            .iter()
+            .position(|r| r.contains_cell(row, col))
+    }
+
+    pub fn find_no_group_list_region_idx(
+        &self,
+        subject_id: SubjectId,
+        period_id: PeriodId,
+    ) -> Option<usize> {
+        self.no_group_list_regions
+            .iter()
+            .position(|r| r.subject_id == subject_id && r.period_id == period_id)
     }
 }
 
@@ -2444,5 +2556,166 @@ mod tests {
             ang_row.tooltip(),
             "Aucun créneau pour Anglais\nAssociez d'abord un colleur à cette matière"
         );
+    }
+
+    #[test]
+    fn no_group_list_regions_track_unassociated_subject_periods() {
+        use collomatique_state_colloscopes::group_lists::GroupList;
+        use collomatique_state_colloscopes::slots::Slot;
+        use collomatique_state_colloscopes::subjects::SubjectInterrogationParameters;
+        use collomatique_state_colloscopes::teachers::Teacher;
+        use collomatique_state_colloscopes::weeks::WeekDesc;
+        use collomatique_state_colloscopes::{GroupListOp, PeriodOp, SlotOp, TeacherOp, WeekOp};
+
+        let mut state = AppState::<Data, String>::new(Data::default());
+
+        let p1 = match state
+            .apply(Op::Period(PeriodOp::AddFront), make_desc())
+            .unwrap()
+        {
+            Some(NewId::PeriodId(id)) => id,
+            other => panic!("expected PeriodId, got {other:?}"),
+        };
+        let p2 = match state
+            .apply(Op::Period(PeriodOp::AddAfter(p1)), make_desc())
+            .unwrap()
+        {
+            Some(NewId::PeriodId(id)) => id,
+            other => panic!("expected PeriodId, got {other:?}"),
+        };
+        state
+            .apply(
+                Op::Week(WeekOp::AddFront(
+                    p1,
+                    WeekDesc {
+                        interrogations: true,
+                        annotation: None,
+                    },
+                )),
+                make_desc(),
+            )
+            .unwrap();
+        state
+            .apply(
+                Op::Week(WeekOp::AddFront(
+                    p2,
+                    WeekDesc {
+                        interrogations: false,
+                        annotation: None,
+                    },
+                )),
+                make_desc(),
+            )
+            .unwrap();
+
+        let s_maths = match state
+            .apply(
+                Op::Subject(SubjectOp::AddAfter(
+                    None,
+                    Subject {
+                        parameters: SubjectParameters {
+                            name: "Maths".into(),
+                            interrogation_parameters: Some(
+                                SubjectInterrogationParameters::default(),
+                            ),
+                        },
+                        ..Default::default()
+                    },
+                )),
+                make_desc(),
+            )
+            .unwrap()
+        {
+            Some(NewId::SubjectId(id)) => id,
+            other => panic!("expected SubjectId, got {other:?}"),
+        };
+
+        // Subject without slots -> no NoGroupListRegion
+        let inner = state.get_data().get_inner_data();
+        let model =
+            GridModel::from_document(&inner.params, &inner.colloscope, &inner.display_config);
+        assert!(model.no_group_list_regions.is_empty());
+
+        let mut teacher = Teacher::default();
+        teacher.subjects = BTreeSet::from([s_maths]);
+        let t_id = match state
+            .apply(Op::Teacher(TeacherOp::Add(teacher)), make_desc())
+            .unwrap()
+        {
+            Some(NewId::TeacherId(id)) => id,
+            other => panic!("expected TeacherId, got {other:?}"),
+        };
+        state
+            .apply(
+                Op::Slot(SlotOp::AddAfter(
+                    None,
+                    Slot {
+                        subject_id: s_maths,
+                        teacher_id: t_id,
+                        start_time: collomatique_time::SlotStart {
+                            weekday: collomatique_time::Weekday(chrono::Weekday::Mon),
+                            start_time: collomatique_time::WholeMinuteTime::new(
+                                chrono::NaiveTime::from_hms_opt(18, 0, 0).unwrap(),
+                            )
+                            .unwrap(),
+                        },
+                        extra_info: String::new(),
+                        week_pattern: None,
+                        cost: 0,
+                    },
+                )),
+                make_desc(),
+            )
+            .unwrap();
+
+        // Now P1 has active interrogation cell without group list; P2 only has non-interrogation week
+        let inner = state.get_data().get_inner_data();
+        let model =
+            GridModel::from_document(&inner.params, &inner.colloscope, &inner.display_config);
+        assert_eq!(model.no_group_list_regions.len(), 1);
+        let region = &model.no_group_list_regions[0];
+        assert_eq!(region.subject_id, s_maths);
+        assert_eq!(region.period_id, p1);
+        assert_eq!(region.period_label, "Période 1");
+        assert!(!region.has_any_group_list);
+        assert_eq!(
+            region.hint_text(),
+            "Aucune liste de groupes · Cliquer pour configurer"
+        );
+        assert_eq!(model.find_no_group_list_region_at(0, 0), Some(0));
+        assert_eq!(model.find_no_group_list_region_at(0, 1), None);
+
+        // Add a group list (unassociated) -> hint switches to "associer"
+        let gl_id = match state
+            .apply(
+                Op::GroupList(GroupListOp::Add(GroupList::default())),
+                make_desc(),
+            )
+            .unwrap()
+        {
+            Some(NewId::GroupListId(id)) => id,
+            other => panic!("expected GroupListId, got {other:?}"),
+        };
+        let inner = state.get_data().get_inner_data();
+        let model =
+            GridModel::from_document(&inner.params, &inner.colloscope, &inner.display_config);
+        assert_eq!(model.no_group_list_regions.len(), 1);
+        assert!(model.no_group_list_regions[0].has_any_group_list);
+        assert_eq!(
+            model.no_group_list_regions[0].hint_text(),
+            "Aucune liste associée · Cliquer pour associer"
+        );
+
+        // Associate group list to (p1, s_maths) -> region disappears
+        state
+            .apply(
+                Op::GroupList(GroupListOp::AssignToSubject(p1, s_maths, Some(gl_id))),
+                make_desc(),
+            )
+            .unwrap();
+        let inner = state.get_data().get_inner_data();
+        let model =
+            GridModel::from_document(&inner.params, &inner.colloscope, &inner.display_config);
+        assert!(model.no_group_list_regions.is_empty());
     }
 }

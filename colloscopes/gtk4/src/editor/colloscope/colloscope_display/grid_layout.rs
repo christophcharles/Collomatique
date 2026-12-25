@@ -1020,6 +1020,7 @@ mod tests {
             weeks,
             subject_blocks,
             rows,
+            no_group_list_regions: Vec::new(),
             has_week_dates: has_dates,
             has_annotations,
             cell_violations: Default::default(),
