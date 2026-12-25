@@ -41,8 +41,9 @@ Même si ces chantiers sont hors périmètre d'exécution de ce plan, la concept
 1. **Priorité réactivité éditeur (Plan 2)** : l'IR canonique ne doit dépendre que de `Parameters` (jamais de `Colloscope`, ni de ses placements de groupes), afin que toute édition du colloscope ou des groupes de colle s'évalue avec **0 ms de reconstruction d'IR**, et que la reconstruction sur changement de `Parameters` soit suffisamment rapide.
 2. **Design `better_balancing` (`docs/plans/balancing_unification_design.md`)** : l'IR doit pouvoir exprimer nativement la primitive de déviation entière $D(g, s, W) = A(W) \cdot U_g - A_g(W) \cdot U$, les poids de créneaux entiers (y compris `0`), les bornes dures bidirectionnelles (`HardDeviation` et `HardAbsolute`), les pénalités soft L1 $|D|$ à poids rationnels, et surtout l'**équité dure (`TeachersOverStudents`) en formulation min/max** (`min ≤ count(s, t) ≤ max`, `max − min ≤ tol`).
 3. **Future refonte de la périodicité** : comptages sur fenêtres/blocs et séparations minimales (déjà couverts par `Linear` + `Infeasible`).
-4. **Futurs solveurs discrets, notamment CP-SAT (OR-Tools)** : l'IR conserve la sémantique structurée (opérateurs booléens, implications, réifications, min/max/abs, poids rationnels/entiers) au lieu de l'abaisser prématurément en big-M + `epsilon` + variables continues, ce qui permettra plus tard un compilateur CP-SAT natif (`AddBoolAnd`, `AddBoolOr`, `OnlyEnforceIf`, `AddMinEquality`, `AddMaxEquality`, `AddAbsEquality`, mise à l'échelle entière de l'objectif).
-5. **Réutilisabilité `generic/`** : garder `generic/model-ir` agnostique du domaine (comme `generic/ilp-modeler`), compatible avec une migration ultérieure de `rooms/constraints-rooms` et de `generic/strategies`.
+4. **Futurs solveurs discrets, notamment CP-SAT (OR-Tools)** : l'IR conserve la sémantique structurée (opérateurs booléens, implications, réifications, min/max/abs, poids rationnels/entiers) au lieu de l'abaisser prématurément en big-M + `epsilon` + variables continues, ce qui permettra plus tard un compilateur CP-SAT natif (`AddBoolAnd`, `AddBoolOr`, `OnlyEnforceIf`, `AddMinEquality`, `AddMaxEquality`, `AddAbsEquality` — ou simples inégalités linéaires pour `Abs`/`MaxZero` en polarité `PosOnly` — et mise à l'échelle entière de l'objectif par facteur global borné `S` + `scaling_factor = 1.0 / S`, sans PPCM global qui exploserait `i64`).
+5. **Poids personnalisés et suivi fin des objectifs (`todo_soft_constraint_weights.md`)** : chaque terme d'objectif porte un tag générique `O` (par défaut `()`), permettant sans surcoût solveur d'évaluer l'objectif décomposé par famille/règle dans l'évaluateur et, plus tard, de repondérer les objectifs sans reconstruire l'IR.
+6. **Réutilisabilité `generic/`** : garder `generic/model-ir` agnostique du domaine (comme `generic/ilp-modeler`), compatible avec une migration ultérieure de `rooms/constraints-rooms` et de `generic/strategies`.
 
 ---
 
@@ -147,6 +148,12 @@ pub struct ObjectiveWeight {
     pub num: i64,
     pub den: u64, // > 0
 }
+
+pub struct ObjectiveTerm<O = ()> {
+    pub weight: ObjectiveWeight,
+    pub expr: LinExprRef,
+    pub tag: O,
+}
 ```
 
 ### 3.4 Backend 1 : Évaluateur programmatique (`CompiledEvaluator`)
@@ -158,7 +165,7 @@ pub struct ObjectiveWeight {
   - `check(&self, base_values: &[i64], scratch: &mut EvalScratch) -> Vec<ConstraintId>` + construction de `MinimalBlame<&C>` (en réutilisant `ViolationImplication` / `MinimalBlame`),
   - `check_subset(&self, base_values: &[i64], ids: &[ConstraintId], ...)` (permettra au Plan 2 de remplacer `check_group_list` sans duplication),
   - `reconstruct_extras(&self, base_values: &[i64]) -> Vec<i64>`,
-  - `eval_objective(&self, base_values: &[i64], scratch: &mut EvalScratch) -> f64`.
+  - `eval_objective(&self, base_values: &[i64], scratch: &mut EvalScratch) -> f64` et `eval_objective_by_tag(...)` (décomposition du score par tag `O`, sans coût pour les solveurs qui aplatissent simplement les termes).
 - Côté `constraints-colloscopes`, `ColloscopeEvaluator::new(params: &Parameters)` encapsule `CompiledEvaluator` (construit en `BuildMode::CheckerOnly`) et ajoute la lecture directe `Colloscope → Vec<i64>` sans `HashMap` intermédiaire, ainsi que :
   - la détection des élèves placés hors `concerned_students` (`PreferenceConstraint::StudentNotConcernedByGroupList`, unique vérification de domaine absente des variables libres du solveur),
   - une construction/évaluation ciblée sur les seules contraintes de groupes (`build_group_lists_ir` / `check_group_list(&self, colloscope, gl_id)`) qui **remplace directement l'implémentation manuelle de `group_list_checker.rs`** (les 6 règles métier — appartenance, tailles min/max globales et par matière, ordre croissant — viennent alors à 100 % de l'IR, et `StudentNotConcerned` du pont de lecture `Colloscope.group_lists` ; un numéro de groupe hors bornes laisse tous les bits `StudentInGroup` à 0 et déclenche automatiquement `StudentHasGroup` dans l'IR).
@@ -173,7 +180,7 @@ pub struct ObjectiveWeight {
    - `IntMin`, `IntMax`, `MaxZero`, `Abs` → **analyse de polarité** sur le DAG :
      - si monotone convexe (cas de 100 % des usages actuels et de `better_balancing` : `max − min ≤ tol`, minimisation de `MaxZero` / `Abs` / `IntMax`) → inégalités linéaires pures (**zéro variable binaire**) ;
      - si polarité mixte → linéarisation exacte avec indicateurs.
-   - *(Note d'ouverture CP-SAT)* : chacune de ces primitives a un équivalent 1-pour-1 natif en CP-SAT (`AddBoolAnd`, `AddBoolOr`, `OnlyEnforceIf`, `AddMinEquality`, `AddMaxEquality`, `AddAbsEquality`), sans aucune modification de l'IR.
+   - *(Note d'ouverture CP-SAT)* : chacune de ces primitives a un équivalent 1-pour-1 natif en CP-SAT (`AddBoolAnd`, `AddBoolOr`, `OnlyEnforceIf`, `AddMinEquality`, `AddMaxEquality`, `AddAbsEquality`), sans aucune modification de l'IR. En outre, l'analyse de polarité sert aussi à CP-SAT (pour `Abs`/`MaxZero` en `PosOnly`, deux inégalités linéaires simples sont plus légères que `AddAbsEquality`/`AddMaxEquality`), et le scaling des `ObjectiveWeight` vers `i64` se fera par facteur d'échelle global borné `S` (calculé depuis les bornes propagées sur le DAG pour éviter tout overflow `i64`, avec `scaling_factor = 1.0 / S` dans `CpObjectiveProto`), jamais par PPCM global des dénominateurs.
 
 2. **Adaptateur transitoire `IrModel → collomatique_ilp_modeler::Model<B, E, C>`** :
    - C'est le **point de couture** qui permet de limiter strictement le périmètre de ce plan.
@@ -201,8 +208,7 @@ Mesures relevées :
 
 ## 5. Points ouverts (limités à ce plan)
 
-1. **[Ouvert — avant Étape 1] Poids d'objectif dans `model-ir`** : `ObjectiveWeight { num: i64, den: u64 }` (rationnel exact) vs `f64`.
-   - *Recommandation* : rationnel exact `(i64, u64)` — couvre exactement tous les poids actuels et de `better_balancing`, trivial à convertir en `f64` pour l'ILP et propre pour le futur scaling entier CP-SAT.
+1. **[Tranché] Poids d'objectif dans `model-ir`** : `ObjectiveWeight { num: i64, den: u64 }` (rationnel exact, `den > 0`). Couvre exactement tous les poids actuels et de `better_balancing`, se convertit directement en `f64` pour l'ILP et proprement par facteur d'échelle global borné pour CP-SAT.
 2. **[Ouvert — avant Étape 4] `ExtraVarName::StudentAtInterrogationInGroup`** : avec `BoolDot`, cet extra n'est plus nécessaire dans l'IR (ses variables de linéarisation ILP deviennent des `HelperId` internes de `StudentAtInterrogation`).
    - *Recommandation* : vérifier si des tests ou crates externes nomment explicitement `StudentAtInterrogationInGroup` ; si non, le retirer lors de la bascule à l'étape 5.
 3. **[Ouvert — avant Étape 5] `SolveConfig::build_model`** : deux options pour la bascule à l'étape 5 :
@@ -216,7 +222,7 @@ Mesures relevées :
 ### Étape 1 — Noyau `generic/model-ir`
 
 - Ajouter la crate `generic/model-ir` au workspace (et à `[profile.dev.package]` en `opt-level = 2` dans `Cargo.toml`).
-- Implémenter les types denses (`BaseVarId`, `ExtraId`, `NodeId`, `ConstraintId`, `SliceRef`), l'arène CSR, `IrBuilder<B, E, C>` et `IrModel<B, E, C>`.
+- Implémenter les types denses (`BaseVarId`, `ExtraId`, `NodeId`, `ConstraintId`, `SliceRef`), l'arène CSR, `IrBuilder<B, E, C, O = ()>` et `IrModel<B, E, C, O = ()>` (avec `ObjectiveTerm<O>` tagué).
 - Implémenter au `build()` : expansion paresseuse par DFS, détection de cycles, ordre topologique, `DependencyGraph` et propagation de bornes `[min, max]`.
 - Implémenter les transformations : `specialize(pins)` (avec réduction de `BoolDot`), `filter(...)`, `objectify(...)`.
 - Partager `ViolationImplication` / `MinimalBlame` (soit déplacés dans `generic/model-ir` et réexportés par `generic/ilp-modeler`, soit via un petit module commun) et `DescribeVar`.
@@ -226,7 +232,7 @@ Mesures relevées :
 
 - Implémenter `CompiledEvaluator<B, C>` et `EvalScratch` dans `generic/model-ir`.
 - Évaluation topologique en `i64` exact de toutes les `ExtraDef` (`BoolAnd`, `BoolOr`, `BoolDot`, `Reify`, `IntMin`, `IntMax`, `MaxZero`, `Abs`) et `ConstraintExpr` (`Linear`, `Implies`, `Infeasible`).
-- Méthodes : `check`, `minimal_blame`, `check_subset`, `reconstruct_extras`, `eval_objective`.
+- Méthodes : `check`, `minimal_blame`, `check_subset`, `reconstruct_extras`, `eval_objective`, `eval_objective_by_tag`.
 - **Tests** : tests unitaires sur chaque primitive et cas limites (slices vides, valeurs négatives dans `IntMin`/`IntMax`, `Implies` à antécédent faux, `Infeasible`, `BoolDot`).
 
 ### Étape 3 — Compilateur ILP + adaptateur `ilp_modeler::Model`
