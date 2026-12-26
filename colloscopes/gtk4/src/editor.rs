@@ -74,6 +74,7 @@ mod import_assistant;
 mod import_panel;
 mod incompat_exceptions;
 mod incompats;
+mod ir_solver;
 mod onboarding_guide;
 mod pairings;
 mod python_repl;

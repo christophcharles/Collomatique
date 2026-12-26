@@ -467,6 +467,8 @@ dependencies = [
  "collomatique-greedy-groups",
  "collomatique-ilp",
  "collomatique-ilp-modeler",
+ "collomatique-ir-solver",
+ "collomatique-model-ir",
  "collomatique-mps",
  "collomatique-ops",
  "collomatique-python-runner",

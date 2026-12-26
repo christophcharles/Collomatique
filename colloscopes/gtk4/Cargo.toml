@@ -33,6 +33,8 @@ collomatique-rpc-engine-colloscopes = { path = "../../colloscopes/rpc-engine-col
 collomatique-settings = { path = "../../colloscopes/settings" }
 collomatique-sheets = { path = "../../generic/sheets" }
 collomatique-constraints-colloscopes = { path = "../../colloscopes/constraints-colloscopes" }
+collomatique-model-ir = { path = "../../generic/model-ir" }
+collomatique-ir-solver = { path = "../../generic/ir-solver" }
 collomatique-greedy-groups = { path = "../../colloscopes/greedy-groups" }
 collomatique-xlsx = { path = "../../colloscopes/xlsx" }
 collomatique-mps = { path = "../../generic/mps" }
@@ -44,7 +46,7 @@ gtk4 = { version = "0.11", features = [ "v4_10" ] }
 relm4 = { version = "0.11", features = [ "libadwaita" ] }
 rfd.workspace = true
 clap = { workspace = true, features = ["derive"] }
-tokio = { workspace = true, features = ["rt", "rt-multi-thread", "time", "process"] }
+tokio = { workspace = true, features = ["rt", "rt-multi-thread", "time", "process", "sync"] }
 chrono = { workspace = true, features = ["serde"] }
 anyhow.workspace = true
 serde = { workspace = true, features = ["derive"] }
