@@ -15767,7 +15767,7 @@ fn the_conductor_warnings_are_preflight() {
 #[test]
 fn a_document_builds_its_colloscope_model() {
     use collomatique_constraints_colloscopes::{
-        GroupListRecompute, GroupListSolveData, SolveConfig,
+        GroupListRecompute, GroupListSolveData, IrStats, SolveConfig,
     };
 
     let dir = workspace("build-model");
@@ -15805,18 +15805,15 @@ fn a_document_builds_its_colloscope_model() {
         ..SolveConfig::default()
     };
     let built = free_config
-        .build_model(data.get_inner_data(), &mut |_line| {})
-        .expect("the fixture's model builds");
+        .build_ir(data.get_inner_data(), &mut |_line| {})
+        .expect("the fixture's IR builds");
     let stats = built.stats();
 
-    // The repr's two numbers, each summed over the three kinds the modeler
-    // distinguishes.
-    let counts = |stats: &collomatique_constraints_colloscopes::ModelStats| {
+    // The repr's two numbers: base variables + helper extras, and constraints.
+    let counts = |stats: &IrStats| {
         (
-            stats.base_variable_count + stats.constraint_extra_count + stats.objective_extra_count,
-            stats.user_constraint_count
-                + stats.constraint_defining_constraint_count
-                + stats.objective_defining_constraint_count,
+            stats.num_base_vars + stats.num_extras,
+            stats.num_constraints,
         )
     };
 
@@ -15833,9 +15830,9 @@ fn a_document_builds_its_colloscope_model() {
     );
 
     // The same, for the model the anchored config builds. The plain build has
-    // no objective at all, so it is this one that says the objective half of
-    // both counts is in the repr — and that the group-list half of the config
-    // reached the builder, since the anchor is what it asked for.
+    // no anchor objective, so it is this one that says the objective extras
+    // show up in the repr — and that the group-list half of the config reached
+    // the builder, since the anchor is what it asked for.
     let anchored_config = SolveConfig {
         group_lists: BTreeMap::from([(
             automatic,
@@ -15848,11 +15845,11 @@ fn a_document_builds_its_colloscope_model() {
         ..SolveConfig::default()
     };
     let anchored_stats = anchored_config
-        .build_model(data.get_inner_data(), &mut |_line| {})
-        .expect("the anchored model builds")
+        .build_ir(data.get_inner_data(), &mut |_line| {})
+        .expect("the anchored IR builds")
         .stats();
-    assert!(anchored_stats.objective_extra_count > 0);
-    assert!(anchored_stats.objective_defining_constraint_count > 0);
+    assert!(anchored_stats.num_extras > stats.num_extras);
+    assert!(anchored_stats.num_objectives > stats.num_objectives);
 
     let (anchored_variables, anchored_constraints) = counts(&anchored_stats);
     assert_eq!(
@@ -15866,7 +15863,7 @@ fn a_document_builds_its_colloscope_model() {
     // The log the script collected is the builder's own, verbatim: the first
     // line rust's own build emits is the first line python was handed.
     let mut first = None;
-    let _ = free_config.build_model(data.get_inner_data(), &mut |line| {
+    let _ = free_config.build_ir(data.get_inner_data(), &mut |line| {
         first.get_or_insert_with(|| line.to_owned());
     });
     let lines = global::<Vec<String>>(&globals, "lines");
@@ -15878,18 +15875,19 @@ fn a_document_builds_its_colloscope_model() {
 /// A built problem goes out as an MPS file, the whole one or the checker one
 ///
 /// The file format is the mps crate's business and is tested there; what this
-/// says is that python reaches that writer with the problem the config built,
-/// that `checker=True` picks the other of the two problems one build carries,
-/// and that a failure on the way arrives as an `ExportError` naming the file.
+/// says is that python reaches that writer with the problem lowered directly
+/// from the configured IR, that `checker=True` strips objectives before
+/// lowering, and that a failure on the way arrives as an `ExportError` naming
+/// the file.
 ///
 /// Each file is read back and asked how many rows it holds — an MPS file has
 /// one row for the objective and one per constraint — and the answer is
-/// compared with the problem rust builds here from the same document. A file
+/// compared with the problem rust lowers here from the same document. A file
 /// written from the wrong problem, or from no config at all, would not match.
 #[test]
 fn a_model_exports_to_mps() {
     use collomatique_constraints_colloscopes::{
-        GroupListRecompute, GroupListSolveData, SolveConfig,
+        GroupListRecompute, GroupListSolveData, SolveConfig, lower_to_ilp_problem,
     };
 
     let dir = workspace("export-mps");
@@ -15939,13 +15937,13 @@ fn a_model_exports_to_mps() {
         .map(|(id, _group_list)| id)
         .expect("the fixture holds the Automatique list");
 
-    let build = |config: SolveConfig| {
+    let build_ir = |config: SolveConfig| {
         config
-            .build_model(data.get_inner_data(), &mut |_line| {})
-            .expect("the fixture's model builds")
+            .build_ir(data.get_inner_data(), &mut |_line| {})
+            .expect("the fixture's IR builds")
     };
 
-    let built = build(SolveConfig {
+    let built_ir = build_ir(SolveConfig {
         group_lists: BTreeMap::from([(
             automatic,
             GroupListSolveData {
@@ -15956,7 +15954,8 @@ fn a_model_exports_to_mps() {
         )]),
         ..SolveConfig::default()
     });
-    let full_rows = built.problem().get_constraints().len() + 1;
+    let full_pb = lower_to_ilp_problem(&built_ir).expect("full IR lowers to ILP");
+    let full_rows = full_pb.get_constraints().len() + 1;
     assert!(full_rows > 1);
     assert_eq!(rows(&full_target), full_rows);
 
@@ -15966,9 +15965,8 @@ fn a_model_exports_to_mps() {
     assert_eq!(rows(&again_target), full_rows);
 
     // The anchored problem carries an objective, and its checker problem is the
-    // constraints without what only that objective needed. Two problems out of
-    // one build, and the flag chooses between them.
-    let anchored = build(SolveConfig {
+    // constraints without what only that objective needed.
+    let anchored_ir = build_ir(SolveConfig {
         group_lists: BTreeMap::from([(
             automatic,
             GroupListSolveData {
@@ -15979,21 +15977,39 @@ fn a_model_exports_to_mps() {
         )]),
         ..SolveConfig::default()
     });
-    let checker_rows = anchored.checker_problem().get_constraints().len() + 1;
-    assert!(checker_rows < anchored.problem().get_constraints().len() + 1);
-    assert_eq!(
-        rows(&anchored_target),
-        anchored.problem().get_constraints().len() + 1
+    let anchored_pb = lower_to_ilp_problem(&anchored_ir).expect("anchored IR lowers to ILP");
+    let checker_pb =
+        lower_to_ilp_problem(&anchored_ir.without_objectives()).expect("checker IR lowers to ILP");
+    assert!(
+        anchored_pb
+            .get_objective()
+            .get_function()
+            .coefficients()
+            .len()
+            > 0
     );
+    assert_eq!(
+        checker_pb
+            .get_objective()
+            .get_function()
+            .coefficients()
+            .len(),
+        0
+    );
+    let anchored_rows = anchored_pb.get_constraints().len() + 1;
+    let checker_rows = checker_pb.get_constraints().len() + 1;
+    assert!(checker_rows < anchored_rows);
+    assert_eq!(rows(&anchored_target), anchored_rows);
     assert_eq!(rows(&checker_target), checker_rows);
 
     // And the pinned config's problem, which is a third one again: the group
     // list keeps the groups it has, so there is less to write down.
-    let pinned = build(SolveConfig {
+    let pinned_ir = build_ir(SolveConfig {
         group_lists: BTreeMap::from([(automatic, GroupListSolveData { recompute: None })]),
         ..SolveConfig::default()
     });
-    let pinned_rows = pinned.problem().get_constraints().len() + 1;
+    let pinned_pb = lower_to_ilp_problem(&pinned_ir).expect("pinned IR lowers to ILP");
+    let pinned_rows = pinned_pb.get_constraints().len() + 1;
     assert_ne!(pinned_rows, full_rows);
     assert_eq!(rows(&pinned_target), pinned_rows);
 
@@ -16003,6 +16019,258 @@ fn a_model_exports_to_mps() {
     assert!(!bad_target.exists());
     let failure = global::<String>(&globals, "failure");
     assert!(failure.contains("no-such-directory"));
+
+    std::fs::remove_dir_all(&dir).expect("the temporary directory should be removable");
+}
+
+/// Direct IR MPS export matches `lower_to_ilp_problem` byte-for-byte, preserves
+/// polarity binary/constraint reductions relative to legacy `build_model`, and
+/// agrees with `ColloCbcSolver` and `CompiledEvaluator` within `1e-6`.
+#[test]
+fn a_model_mps_export_preserves_polarity_and_solves_with_cbc() {
+    use std::collections::HashMap;
+
+    use collomatique_constraints_colloscopes::{
+        CompiledEvaluator, GroupListRecompute, GroupListSolveData, InternalVar, PeriodSolveData,
+        SolveConfig, lower_to_ilp_problem,
+    };
+    use collomatique_ilp::solvers::collo_cbc::ColloCbcSolver;
+    use collomatique_ilp::solvers::{Solver, SolverModel};
+
+    let dir = workspace("export-mps-polarity");
+    let source = dir.join("polarity.collomatique");
+    blame_happy_path_document(&source);
+
+    let full_target = dir.join("full.mps");
+    let checker_target = dir.join("checker.mps");
+
+    run(include_str!("scripts/export_mps_polarity.py"), |globals| {
+        globals.set_item("source", &source)?;
+        globals.set_item("full_target", &full_target)?;
+        globals.set_item("checker_target", &checker_target)?;
+        Ok(())
+    });
+
+    let data = reload(&source);
+    let inner = data.get_inner_data();
+    let periods: Vec<_> = inner.params.periods.period_ids().collect();
+    let (p0, p1) = (periods[0], periods[1]);
+    let gl0 = inner
+        .params
+        .group_lists
+        .group_list_map
+        .keys()
+        .next()
+        .expect("the fixture holds a group list");
+
+    let config = SolveConfig {
+        periods: BTreeMap::from([
+            (
+                p0,
+                PeriodSolveData {
+                    recompute: false,
+                    use_current_values: true,
+                },
+            ),
+            (
+                p1,
+                PeriodSolveData {
+                    recompute: true,
+                    use_current_values: true,
+                },
+            ),
+        ]),
+        group_lists: BTreeMap::from([(
+            gl0,
+            GroupListSolveData {
+                recompute: Some(GroupListRecompute {
+                    previous_values_as_objective: true,
+                }),
+            },
+        )]),
+        objectify_cross_fixed_period: Some(1000.0),
+        l1_anchor_weight: 500.0,
+    };
+
+    let ir = config
+        .build_ir(inner, &mut |_line| {})
+        .expect("configured IR builds");
+    let checker_ir = ir.without_objectives();
+
+    let direct_pb = lower_to_ilp_problem(&ir).expect("direct IR lowers to ILP");
+    let checker_pb = lower_to_ilp_problem(&checker_ir).expect("checker IR lowers to ILP");
+
+    // 1. Byte-for-byte MPS parity with direct IR -> ILP lowering.
+    let expected_full =
+        collomatique_mps::generate_mps(&direct_pb, &collomatique_mps::generate_names(&direct_pb));
+    let expected_checker =
+        collomatique_mps::generate_mps(&checker_pb, &collomatique_mps::generate_names(&checker_pb));
+    assert_eq!(
+        std::fs::read_to_string(&full_target).expect("read full.mps"),
+        expected_full,
+        "Python export_mps(full) must match lower_to_ilp_problem byte-for-byte"
+    );
+    assert_eq!(
+        std::fs::read_to_string(&checker_target).expect("read checker.mps"),
+        expected_checker,
+        "Python export_mps(checker=True) must match lower_to_ilp_problem(without_objectives) byte-for-byte"
+    );
+
+    // 2. Polarity binary/constraint reduction (<=) vs legacy build_model.
+    let legacy_model = config
+        .build_model(inner, &mut |_line| {})
+        .expect("legacy build_model succeeds");
+    let legacy_pb = legacy_model.problem();
+    let legacy_checker_pb = legacy_model.checker_problem();
+
+    let direct_binaries = direct_pb
+        .get_variables()
+        .values()
+        .filter(|v| v.is_binary())
+        .count();
+    let legacy_binaries = legacy_pb
+        .get_variables()
+        .values()
+        .filter(|v| v.is_binary())
+        .count();
+    assert!(
+        direct_binaries <= legacy_binaries,
+        "direct IR lowering must not introduce more binaries than legacy ({direct_binaries} > {legacy_binaries})"
+    );
+    assert!(
+        direct_pb.get_constraints().len() <= legacy_pb.get_constraints().len(),
+        "direct IR lowering must not introduce more constraints than legacy ({} > {})",
+        direct_pb.get_constraints().len(),
+        legacy_pb.get_constraints().len()
+    );
+
+    let checker_binaries = checker_pb
+        .get_variables()
+        .values()
+        .filter(|v| v.is_binary())
+        .count();
+    let legacy_checker_binaries = legacy_checker_pb
+        .get_variables()
+        .values()
+        .filter(|v| v.is_binary())
+        .count();
+    assert!(
+        checker_binaries <= legacy_checker_binaries,
+        "checker IR lowering must not introduce more binaries than legacy checker ({checker_binaries} > {legacy_checker_binaries})"
+    );
+    assert!(
+        checker_pb.get_constraints().len() <= legacy_checker_pb.get_constraints().len(),
+        "checker IR lowering must not introduce more constraints than legacy checker ({} > {})",
+        checker_pb.get_constraints().len(),
+        legacy_checker_pb.get_constraints().len()
+    );
+
+    // 3. CoinCBC feasibility & CompiledEvaluator objective parity within 1e-6.
+    let solver = ColloCbcSolver::new();
+    let direct_sol = solver
+        .build_model(&direct_pb)
+        .solve()
+        .expect("direct ILP problem must be feasible");
+    let legacy_sol = solver
+        .build_model(legacy_pb)
+        .solve()
+        .expect("legacy ILP problem must be feasible");
+    let checker_sol = solver
+        .build_model(&checker_pb)
+        .solve()
+        .expect("checker ILP problem must be feasible");
+
+    let direct_obj = direct_sol.eval();
+    let legacy_obj = legacy_sol.eval();
+    assert!(
+        (direct_obj - legacy_obj).abs() < 1e-6,
+        "optimal objective mismatch: direct={direct_obj} vs legacy={legacy_obj}"
+    );
+    assert!(
+        checker_sol.eval().abs() < 1e-6,
+        "checker problem must have zero objective, got {}",
+        checker_sol.eval()
+    );
+
+    let eval = CompiledEvaluator::from_model(&ir);
+    let mut scratch = eval.new_scratch();
+
+    let direct_values: HashMap<String, f64> = direct_sol
+        .get_values()
+        .into_iter()
+        .map(|(k, v)| (format!("{k:?}"), v))
+        .collect();
+    let direct_base_vals: Vec<i64> = ir
+        .base_vars()
+        .iter()
+        .map(|(var, _)| {
+            let key = format!("Base({var:?})");
+            direct_values
+                .get(&key)
+                .unwrap_or_else(|| panic!("missing base var {key} in direct ILP solution"))
+                .round() as i64
+        })
+        .collect();
+    assert!(
+        eval.is_feasible(&direct_base_vals, &mut scratch)
+            .expect("direct base values valid"),
+        "direct ILP optimal solution must be feasible in CompiledEvaluator"
+    );
+    let direct_eval_obj = eval
+        .eval_objective(&direct_base_vals, &mut scratch)
+        .expect("direct eval_objective valid");
+    assert!(
+        (direct_eval_obj - direct_obj).abs() < 1e-6,
+        "CompiledEvaluator::eval_objective ({direct_eval_obj}) != direct CBC optimal ({direct_obj})"
+    );
+
+    let legacy_base_vals: Vec<i64> = ir
+        .base_vars()
+        .iter()
+        .map(|(var, _)| {
+            legacy_sol
+                .get(InternalVar::Base(var.clone()))
+                .unwrap_or_else(|| panic!("missing base var {var:?} in legacy ILP solution"))
+                .round() as i64
+        })
+        .collect();
+    assert!(
+        eval.is_feasible(&legacy_base_vals, &mut scratch)
+            .expect("legacy base values valid"),
+        "legacy ILP optimal solution must be feasible in CompiledEvaluator"
+    );
+    let legacy_eval_obj = eval
+        .eval_objective(&legacy_base_vals, &mut scratch)
+        .expect("legacy eval_objective valid");
+    assert!(
+        (legacy_eval_obj - legacy_obj).abs() < 1e-6,
+        "CompiledEvaluator::eval_objective ({legacy_eval_obj}) != legacy CBC optimal ({legacy_obj})"
+    );
+
+    let checker_values: HashMap<String, f64> = checker_sol
+        .get_values()
+        .into_iter()
+        .map(|(k, v)| (format!("{k:?}"), v))
+        .collect();
+    let checker_base_vals: Vec<i64> = checker_ir
+        .base_vars()
+        .iter()
+        .map(|(var, _)| {
+            let key = format!("Base({var:?})");
+            checker_values
+                .get(&key)
+                .unwrap_or_else(|| panic!("missing base var {key} in checker ILP solution"))
+                .round() as i64
+        })
+        .collect();
+    let checker_eval = CompiledEvaluator::from_model(&checker_ir);
+    let mut checker_scratch = checker_eval.new_scratch();
+    assert!(
+        checker_eval
+            .is_feasible(&checker_base_vals, &mut checker_scratch)
+            .expect("checker base values valid"),
+        "checker ILP solution must be feasible in CompiledEvaluator"
+    );
 
     std::fs::remove_dir_all(&dir).expect("the temporary directory should be removable");
 }

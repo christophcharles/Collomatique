@@ -24,13 +24,14 @@ use pyo3::prelude::*;
 
 use collomatique_constraints_colloscopes::{
     ConfiguredColloscopeEvaluator, ConfiguredColloscopeModel, ConfiguredConstraintDesc,
+    ConfiguredIrModel,
 };
 use collomatique_state_colloscopes::colloscope_params::Parameters;
 use collomatique_state_colloscopes::colloscopes::Colloscope;
 use collomatique_state_colloscopes::ids::{GroupListId, StudentId};
 
 use crate::blame::{ConstraintViolation, SeverityLevel};
-use crate::errors::ExportError;
+use crate::errors::{ExportError, SolveError};
 
 /// What a colloscope the model's own parameters cannot read is refused with
 ///
@@ -58,11 +59,8 @@ const INCOMPATIBLE: &str = "this colloscope is not compatible with the model: it
 /// it holds cannot be looked at, only used.
 #[pyclass(module = "collomatique", frozen)]
 pub struct ColloscopeModel {
-    /// The built problem, in the shape `SolveConfig::build_model` left it —
-    /// which already carries both the real problem and the constraints-only
-    /// checker one, so the choice between them belongs to the export and not
-    /// to the build.
-    model: ConfiguredColloscopeModel,
+    /// Configured IR model built by `SolveConfig::build_ir`.
+    ir: ConfiguredIrModel,
     /// The parameters the model was built against
     ///
     /// Kept because a solution is a set of variable values and nothing more:
@@ -81,36 +79,44 @@ pub struct ColloscopeModel {
     /// for scripts that only call `export_mps()` or `solve()`, and reused
     /// across repeated `blame()` calls on the same model.
     evaluator: OnceLock<ConfiguredColloscopeEvaluator>,
+    /// Lazily lowered legacy `ilp-modeler` model, built only if `solve()` is
+    /// called (transitional Strangler bridge until the native IR solver lands).
+    legacy_model: OnceLock<Result<ConfiguredColloscopeModel, String>>,
 }
 
 impl ColloscopeModel {
     /// The python object for one built model
     pub(crate) fn new(
-        model: ConfiguredColloscopeModel,
+        ir: ConfiguredIrModel,
         params: Parameters,
         fixed_group_lists: BTreeMap<GroupListId, BTreeMap<StudentId, u32>>,
     ) -> Self {
         ColloscopeModel {
-            model,
+            ir,
             params,
             fixed_group_lists,
             evaluator: OnceLock::new(),
+            legacy_model: OnceLock::new(),
         }
     }
 
-    /// The problem itself, for the doors this crate opens on it
-    ///
-    /// Crate-private on purpose: `export_mps` and, later, `solve` are the only
-    /// things that ever see it.
-    pub(crate) fn inner(&self) -> &ConfiguredColloscopeModel {
-        &self.model
+    /// Lazily lowers the configured IR into the legacy `ilp-modeler` model
+    /// expected by `SolveRun::start`.
+    fn legacy_model(&self) -> Result<&ConfiguredColloscopeModel, String> {
+        self.legacy_model
+            .get_or_init(|| {
+                collomatique_constraints_colloscopes::lower_to_modeler_model(&self.ir)
+                    .map_err(|e| format!("failed to lower model for solver: {e}"))
+            })
+            .as_ref()
+            .map_err(Clone::clone)
     }
 
     /// What a solution of this model is read against
     ///
-    /// Crate-private for the same reason as [ColloscopeModel::inner]: the
-    /// parameters are the document's own structures, and publishing them would
-    /// publish a second way of reading a document alongside the collections.
+    /// Crate-private on purpose: the parameters are the document's own
+    /// structures, and publishing them would publish a second way of reading a
+    /// document alongside the collections.
     pub(crate) fn params(&self) -> &Parameters {
         &self.params
     }
@@ -125,19 +131,13 @@ impl ColloscopeModel {
 impl ColloscopeModel {
     /// How big the problem is, and nothing else
     ///
-    /// The two counts the application's own advanced-tools panel shows, each
-    /// summed over the three kinds the modeler distinguishes: the base
-    /// variables plus the helper variables the constraints and the objective
-    /// needed, and the constraints written down plus the ones those helpers
-    /// are defined by. No names: what a variable *is* is not part of the API.
+    /// Reports the configured IR's variable count (base variables plus helper
+    /// extras) and constraint count. No names: what a variable *is* is not part
+    /// of the API.
     fn __repr__(&self) -> String {
-        let stats = self.model.stats();
-
-        let variables =
-            stats.base_variable_count + stats.constraint_extra_count + stats.objective_extra_count;
-        let constraints = stats.user_constraint_count
-            + stats.constraint_defining_constraint_count
-            + stats.objective_defining_constraint_count;
+        let stats = self.ir.stats();
+        let variables = stats.num_base_vars + stats.num_extras;
+        let constraints = stats.num_constraints;
 
         format!("<ColloscopeModel: {variables} variables, {constraints} constraints>")
     }
@@ -163,31 +163,35 @@ impl ColloscopeModel {
     ///
     /// With `checker=True` a second, smaller problem is written instead: the
     /// constraints alone, with no objective and without what only the objective
-    /// needed. It answers « is this colloscope allowed », where the full file
-    /// answers « what is the best colloscope ». One build carries both, so the
-    /// choice is made here and not at `build_colloscope_model`.
+    /// needed (`without_objectives()`). It answers « is this colloscope allowed »,
+    /// where the full file answers « what is the best colloscope ». Both are
+    /// lowered directly from the same configured IR, so the choice is made here
+    /// and not at `build_colloscope_model`.
     ///
     /// The model is not touched and the document is not touched either — an
     /// export writes a file, so it takes no undo slot. A path that cannot be
-    /// written raises `ExportError`, and the message names the path.
+    /// written (or a model that cannot be lowered to ILP) raises `ExportError`,
+    /// with I/O failures naming the path.
     #[pyo3(signature = (path, *, checker=false))]
     fn export_mps(&self, py: Python<'_>, path: PathBuf, checker: bool) -> PyResult<()> {
-        let model = self.inner();
-        let problem = if checker {
-            model.checker_problem()
-        } else {
-            model.problem()
-        };
-
-        // Released for the duration: a whole colloscope written out variable by
-        // variable is long enough to be worth not blocking the interpreter over
-        // (`document.rs`'s own `export_xlsx`).
-        py.detach(|| {
-            let names = collomatique_mps::generate_names(problem);
-            let contents = collomatique_mps::generate_mps(problem, &names);
-            std::fs::write(&path, contents)
+        // Released for the duration: lowering the IR and writing a whole
+        // colloscope variable by variable is long enough to be worth not
+        // blocking the interpreter over (`document.rs`'s own `export_xlsx`).
+        py.detach(|| -> Result<(), String> {
+            let stripped;
+            let target = if checker {
+                stripped = self.ir.without_objectives();
+                &stripped
+            } else {
+                &self.ir
+            };
+            let problem = collomatique_constraints_colloscopes::lower_to_ilp_problem(target)
+                .map_err(|e| format!("failed to lower model to ILP: {e}"))?;
+            let names = collomatique_mps::generate_names(&problem);
+            let contents = collomatique_mps::generate_mps(&problem, &names);
+            std::fs::write(&path, contents).map_err(|e| format!("{}: {e}", path.display()))
         })
-        .map_err(|e| ExportError::new_err(format!("{}: {e}", path.display())))
+        .map_err(ExportError::new_err)
     }
 
     /// Launches the solver on this model
@@ -237,13 +241,18 @@ impl ColloscopeModel {
         on_log: Option<Py<PyAny>>,
     ) -> PyResult<crate::solve::SolveRun> {
         // The refusal order a script can reason about: what it wrote down
-        // first, then what the machine was asked for, and only then the spawn.
+        // first, then what the machine was asked for, and only then lowering
+        // and spawning the engine.
         let strategy = crate::data::ConductorStrategy::from_py(strategy)?;
         let engine = crate::engine::resolve(engine)?;
 
+        let legacy_model = py
+            .detach(|| self.legacy_model())
+            .map_err(SolveError::new_err)?;
+
         crate::solve::SolveRun::start(
             py,
-            self.inner(),
+            legacy_model,
             self.params(),
             self.fixed_group_lists(),
             &strategy,
@@ -314,9 +323,9 @@ impl ColloscopeModel {
         let blame = py
             .detach(|| {
                 let evaluator = self.evaluator.get_or_init(|| {
-                    ConfiguredColloscopeEvaluator::new(
+                    ConfiguredColloscopeEvaluator::from_ir(
                         &self.params,
-                        &self.model,
+                        &self.ir,
                         &self.fixed_group_lists,
                     )
                 });
@@ -359,4 +368,244 @@ impl ColloscopeModel {
 /// Adds the model class to the module
 pub fn register(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_class::<ColloscopeModel>()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    use std::collections::BTreeSet;
+    use std::num::NonZeroU32;
+
+    use collomatique_constraints_colloscopes::{
+        GroupListRecompute, GroupListSolveData, SolveConfig, lower_to_ilp_problem,
+    };
+    use collomatique_state_colloscopes::assignments::Assignments;
+    use collomatique_state_colloscopes::group_lists::{GroupList, GroupListParameters, GroupLists};
+    use collomatique_state_colloscopes::ids::Id as _;
+    use collomatique_state_colloscopes::periods::Periods;
+    use collomatique_state_colloscopes::slots::{Slot, Slots};
+    use collomatique_state_colloscopes::students::{Student, Students};
+    use collomatique_state_colloscopes::subjects::Subjects;
+    use collomatique_state_colloscopes::teachers::{Teacher, Teachers};
+    use collomatique_state_colloscopes::weeks::{WeekDesc, Weeks};
+    use collomatique_state_colloscopes::{
+        Data, InnerData, NonEmptyRangeInclusive, PeriodId, PersonWithContact, SlotId, Subject,
+        SubjectId, SubjectInterrogationParameters, SubjectParameters, SubjectPeriodicity,
+        TeacherId, WeekId,
+    };
+
+    fn make_small_document() -> (Data, GroupListId) {
+        let p0 = unsafe { PeriodId::new(1) };
+        let w0 = unsafe { WeekId::new(10) };
+        let w1 = unsafe { WeekId::new(11) };
+        let subj0 = unsafe { SubjectId::new(20) };
+        let teacher0 = unsafe { TeacherId::new(30) };
+        let slot0 = unsafe { SlotId::new(40) };
+        let s0 = unsafe { StudentId::new(50) };
+        let s1 = unsafe { StudentId::new(51) };
+        let gl0 = unsafe { GroupListId::new(60) };
+
+        let nz = |n: u32| NonZeroU32::new(n).unwrap();
+        let range = |lo: u32, hi: u32| NonEmptyRangeInclusive::try_from(nz(lo)..=nz(hi)).unwrap();
+        let person = |firstname: &str, surname: &str| PersonWithContact {
+            firstname: firstname.to_owned(),
+            surname: surname.to_owned(),
+            tel: None,
+            email: None,
+        };
+
+        let mut inner = InnerData::default();
+        inner.params.periods = Periods::from_ordered_ids(None, vec![p0]).unwrap();
+        inner.params.weeks = Weeks::from_period_rows(vec![(
+            p0,
+            vec![(w0, WeekDesc::new(true)), (w1, WeekDesc::new(true))],
+        )])
+        .unwrap();
+        inner.params.subjects = Subjects {
+            ordered_subject_list: vec![(
+                subj0,
+                Subject {
+                    parameters: SubjectParameters {
+                        name: "Maths".to_owned(),
+                        interrogation_parameters: Some(SubjectInterrogationParameters {
+                            students_per_group: range(1, 2),
+                            groups_per_interrogation: range(1, 1),
+                            duration: collomatique_time::NonZeroMinutes::new(60).unwrap(),
+                            take_duration_into_account: true,
+                            periodicity: SubjectPeriodicity::ExactlyPeriodic {
+                                periodicity_in_weeks: nz(2),
+                            },
+                        }),
+                    },
+                    excluded_periods: BTreeSet::new(),
+                    week_pattern: None,
+                },
+            )]
+            .try_into()
+            .unwrap(),
+        };
+        inner.params.teachers = Teachers {
+            teacher_map: [(
+                teacher0,
+                Teacher {
+                    desc: person("Alice", "Euler"),
+                    subjects: BTreeSet::from([subj0]),
+                },
+            )]
+            .into_iter()
+            .collect(),
+        };
+        let slot_start = collomatique_time::SlotStart {
+            weekday: collomatique_time::Weekday(chrono::Weekday::Mon),
+            start_time: collomatique_time::WholeMinuteTime::new(
+                chrono::NaiveTime::from_hms_opt(9, 0, 0).unwrap(),
+            )
+            .unwrap(),
+        };
+        inner.params.slots = Slots::from_subject_rows(vec![(
+            subj0,
+            vec![(
+                slot0,
+                Slot {
+                    subject_id: subj0,
+                    teacher_id: teacher0,
+                    start_time: slot_start,
+                    extra_info: String::new(),
+                    week_pattern: None,
+                    cost: 0,
+                },
+            )],
+        )])
+        .unwrap();
+        inner.params.students = Students {
+            student_map: [
+                (
+                    s0,
+                    Student {
+                        desc: person("Bob", "Alpha"),
+                        excluded_periods: BTreeSet::new(),
+                    },
+                ),
+                (
+                    s1,
+                    Student {
+                        desc: person("Clara", "Beta"),
+                        excluded_periods: BTreeSet::new(),
+                    },
+                ),
+            ]
+            .into_iter()
+            .collect(),
+        };
+        inner.params.assignments = Assignments {
+            map: [((p0, subj0), BTreeSet::from([s0, s1]))]
+                .into_iter()
+                .collect(),
+        };
+        inner.params.group_lists = GroupLists {
+            group_list_map: [(
+                gl0,
+                GroupList::from_params(GroupListParameters {
+                    name: "Groupes".to_owned(),
+                    students_per_group: range(1, 2),
+                    group_names: vec![None, None],
+                }),
+            )]
+            .into_iter()
+            .collect(),
+            subjects_associations: [((p0, subj0), gl0)].into_iter().collect(),
+        };
+        inner
+            .colloscope
+            .set_interrogation(slot0, w0, BTreeSet::from([0]));
+        inner
+            .colloscope
+            .set_interrogation(slot0, w1, BTreeSet::from([1]));
+        inner
+            .colloscope
+            .set_group_list(gl0, [(s0, 0), (s1, 1)].into_iter().collect());
+
+        (Data::from_inner_data(inner).expect("valid fixture"), gl0)
+    }
+
+    #[test]
+    fn lazy_legacy_model_is_untouched_by_build_repr_blame_and_mps() {
+        let (data, gl0) = make_small_document();
+        let inner = data.get_inner_data();
+        let config = SolveConfig {
+            group_lists: BTreeMap::from([(
+                gl0,
+                GroupListSolveData {
+                    recompute: Some(GroupListRecompute {
+                        previous_values_as_objective: true,
+                    }),
+                },
+            )]),
+            ..SolveConfig::default()
+        };
+        let fixed = config.fixed_group_lists(&inner.params, &inner.colloscope);
+        let ir = config
+            .build_ir(inner, &mut |_| {})
+            .expect("configured IR builds");
+
+        let model = ColloscopeModel::new(ir, inner.params.clone(), fixed);
+        assert!(
+            model.legacy_model.get().is_none(),
+            "building ColloscopeModel must not trigger legacy lowering"
+        );
+
+        let repr = model.__repr__();
+        assert!(repr.starts_with("<ColloscopeModel: "));
+        assert!(
+            model.legacy_model.get().is_none(),
+            "__repr__ must not trigger legacy lowering"
+        );
+
+        let evaluator = model.evaluator.get_or_init(|| {
+            ConfiguredColloscopeEvaluator::from_ir(
+                &model.params,
+                &model.ir,
+                &model.fixed_group_lists,
+            )
+        });
+        evaluator
+            .validate_compatible(&model.params, &inner.colloscope, &model.fixed_group_lists)
+            .expect("compatible colloscope");
+        assert!(evaluator.check(&inner.colloscope).is_empty());
+        assert!(
+            model.legacy_model.get().is_none(),
+            "from_ir blame must not trigger legacy lowering"
+        );
+
+        let full_pb = lower_to_ilp_problem(&model.ir).expect("full ILP lowers");
+        let full_mps =
+            collomatique_mps::generate_mps(&full_pb, &collomatique_mps::generate_names(&full_pb));
+        assert!(full_mps.starts_with("NAME"));
+
+        let checker_ir = model.ir.without_objectives();
+        let checker_pb = lower_to_ilp_problem(&checker_ir).expect("checker ILP lowers");
+        let checker_mps = collomatique_mps::generate_mps(
+            &checker_pb,
+            &collomatique_mps::generate_names(&checker_pb),
+        );
+        assert!(checker_mps.starts_with("NAME"));
+        assert!(checker_mps.len() < full_mps.len());
+        assert!(
+            model.legacy_model.get().is_none(),
+            "full and checker MPS lowering must not trigger legacy lowering"
+        );
+
+        let first = model
+            .legacy_model()
+            .expect("lazy legacy lowering succeeds when requested");
+        assert!(model.legacy_model.get().is_some());
+        let second = model
+            .legacy_model()
+            .expect("cached legacy model succeeds on second call");
+        assert!(
+            std::ptr::eq(first, second),
+            "legacy_model() must return the same cached instance"
+        );
+    }
 }

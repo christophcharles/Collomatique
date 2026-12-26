@@ -78,3 +78,8 @@ tokio = { workspace = true, features = [ "rt", "rt-multi-thread", "net", "time" 
 # `tokio`: nothing here calls it. `rfd`'s blocking calls go through `zbus`,
 # which spawns onto whatever runtime is in context, and a python interpreter
 # has none — so a dialog brings its own.
+
+[dev-dependencies]
+# Used by integration tests (`tests/module.rs`) to run CoinCBC optimization
+# oracles on exported ILP problems.
+collomatique-ilp = { path = "../../generic/ilp" }

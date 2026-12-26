@@ -1,12 +1,14 @@
 //! The MPS export, from the click in the *Outils avancés* panel down to the file on disk:
-//! configure the model, choose the file, build the model, write it.
+//! configure the model, choose the file, build the configured IR, lower directly to ILP, and write
+//! it.
 //!
 //! Nothing here is visible. The component owns no widget of its own — its root is an
-//! unattached, invisible box — and only sequences the two [`build_model`] dialogs and the file
-//! chooser. It is a component rather than a handful of panel messages because it has to own
-//! dialog controllers, which a relm4 `Worker` (running off the main thread) cannot do.
+//! unattached, invisible box — and only sequences the [`config_dialog`] and the file
+//! chooser before running the IR build and MPS export off the main thread. It is a component
+//! rather than a handful of panel messages because it has to own the dialog controller, which a
+//! relm4 `Worker` (running off the main thread) cannot do.
 //!
-//! [`build_model`]: crate::editor::build_model
+//! [`config_dialog`]: crate::editor::build_model::config_dialog
 
 pub mod checker_extension;
 
@@ -16,11 +18,11 @@ use gtk::prelude::WidgetExt;
 use relm4::gtk;
 use relm4::{Component, ComponentController, ComponentParts, ComponentSender, Controller};
 
-use collomatique_constraints_colloscopes::{ConfiguredColloscopeModel, SolveConfig};
+use collomatique_constraints_colloscopes::SolveConfig;
 use collomatique_state_colloscopes::colloscope_params::Parameters;
 use collomatique_state_colloscopes::colloscopes::Colloscope;
 
-use crate::editor::build_model::{config_dialog, loading_dialog};
+use crate::editor::build_model::config_dialog;
 use crate::editor::diagnostics;
 use crate::tools::open_save::{self, DefaultSaveFile, ParentWindowHandle};
 
@@ -32,7 +34,7 @@ use checker_extension::MpsExportOptions;
 type ConfigDialog = config_dialog::Dialog<checker_extension::Extension>;
 
 /// Where the export in flight stands. Each step hands the next one what it still needs; there is
-/// never more than one export in flight, because every step of the flow is modal.
+/// never more than one interactive step in flight, because both dialogs are modal.
 enum Pending {
     /// The configuration dialog is up.
     Configuring {
@@ -43,10 +45,8 @@ enum Pending {
     ChoosingFile {
         colloscope: Colloscope,
         /// The parameters the configuration was validated against.
-        params: Parameters,
+        params: Box<Parameters>,
     },
-    /// The file is chosen and the model is building.
-    Building { path: PathBuf },
 }
 
 pub struct Workflow {
@@ -59,7 +59,6 @@ pub struct Workflow {
     options: MpsExportOptions,
     pending: Option<Pending>,
     config_dialog: Controller<ConfigDialog>,
-    loading_dialog: Controller<loading_dialog::Dialog>,
 }
 
 #[derive(Debug)]
@@ -74,8 +73,6 @@ pub enum WorkflowInput {
     },
     ConfigAccepted(SolveConfig, MpsExportOptions, Parameters),
     ConfigCancelled,
-    ModelBuilt(ConfiguredColloscopeModel),
-    BuildCancelled,
     /// One of this component's dialogs just closed: the window underneath must come back to the
     /// front.
     PresentParent,
@@ -85,7 +82,7 @@ pub enum WorkflowInput {
 
 #[derive(Debug)]
 pub enum WorkflowOutput {
-    /// The model is built and the file is being written.
+    /// The file is chosen; the configured IR is being built, lowered to ILP, and written to disk.
     Writing(PathBuf),
     Successful(PathBuf),
     Failed(PathBuf, String),
@@ -98,6 +95,7 @@ pub enum WorkflowOutput {
 pub enum WorkflowCommandOutput {
     /// The file chooser answered: `None` when it was dismissed.
     FileChosen(Option<PathBuf>),
+    /// The off-thread IR build, ILP lowering, and MPS write finished.
     Written(PathBuf, Result<(), String>),
 }
 
@@ -135,26 +133,12 @@ impl Component for Workflow {
                 config_dialog::DialogOutput::PresentParent => WorkflowInput::PresentParent,
             });
 
-        let loading_dialog = loading_dialog::Dialog::builder()
-            .transient_for(&parent)
-            .launch(())
-            .forward(sender.input_sender(), |msg| match msg {
-                // The MPS export writes the model out as it is; it decodes no solution, so the
-                // env the model was built from is of no use here.
-                loading_dialog::DialogOutput::ModelReady(model, _env, _fixed_group_lists) => {
-                    WorkflowInput::ModelBuilt(model)
-                }
-                loading_dialog::DialogOutput::Cancelled => WorkflowInput::BuildCancelled,
-                loading_dialog::DialogOutput::PresentParent => WorkflowInput::PresentParent,
-            });
-
         let model = Workflow {
             parent,
             config: SolveConfig::default(),
             options: MpsExportOptions::default(),
             pending: None,
             config_dialog,
-            loading_dialog,
         };
 
         let widgets = view_output!();
@@ -195,7 +179,10 @@ impl Component for Workflow {
                 else {
                     return;
                 };
-                self.pending = Some(Pending::ChoosingFile { colloscope, params });
+                self.pending = Some(Pending::ChoosingFile {
+                    colloscope,
+                    params: Box::new(params),
+                });
 
                 let parent = ParentWindowHandle::from_widget(&self.parent);
                 sender.oneshot_command(async move {
@@ -204,30 +191,7 @@ impl Component for Workflow {
                     )
                 });
             }
-            WorkflowInput::ModelBuilt(model) => {
-                let Some(Pending::Building { path }) = self.pending.take() else {
-                    return;
-                };
-
-                // One build carries both problems; which one is written was settled in the
-                // configuration dialog.
-                let problem = if self.options.checker {
-                    model.checker_problem().clone()
-                } else {
-                    model.problem().clone()
-                };
-
-                sender
-                    .output(WorkflowOutput::Writing(path.clone()))
-                    .unwrap();
-                sender.oneshot_command(async move {
-                    let result = diagnostics::export_to_mps(&problem, &path)
-                        .await
-                        .map_err(|e| e.to_string());
-                    WorkflowCommandOutput::Written(path, result)
-                });
-            }
-            WorkflowInput::ConfigCancelled | WorkflowInput::BuildCancelled => {
+            WorkflowInput::ConfigCancelled => {
                 // The export was abandoned before anything was written.
                 self.pending = None;
             }
@@ -255,15 +219,23 @@ impl Component for Workflow {
                 let Some(Pending::ChoosingFile { colloscope, params }) = self.pending.take() else {
                     return;
                 };
-                self.pending = Some(Pending::Building { path });
-                self.loading_dialog
-                    .sender()
-                    .send(loading_dialog::DialogInput::Show(
-                        self.config.clone(),
-                        params,
-                        colloscope,
-                    ))
+                let config = self.config.clone();
+                let checker = self.options.checker;
+                sender
+                    .output(WorkflowOutput::Writing(path.clone()))
                     .unwrap();
+                sender.spawn_oneshot_command(move || {
+                    let inner = collomatique_state_colloscopes::InnerData {
+                        params: *params,
+                        colloscope,
+                        ..Default::default()
+                    };
+                    let result = config.build_ir(&inner, &mut |_| {}).and_then(|ir| {
+                        diagnostics::export_ir_to_mps(&ir, checker, &path)
+                            .map_err(|e| e.to_string())
+                    });
+                    WorkflowCommandOutput::Written(path, result)
+                });
             }
             WorkflowCommandOutput::Written(path, Ok(())) => {
                 sender.output(WorkflowOutput::Successful(path)).unwrap();
