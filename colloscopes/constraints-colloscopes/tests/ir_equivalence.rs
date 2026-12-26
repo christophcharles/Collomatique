@@ -3,7 +3,8 @@
 //! 1. **Oracle 1**: `ColloscopeEvaluator::check` vs ILP checker
 //!    (`build_model` + `checker_solution_from_data` + `check_group_lists` + `merge_minimal_blame`)
 //!    on `examples/*`, all `tests/fixtures/*`, and synthetic fixtures covering every constraint family.
-//! 2. **Oracle 2**: `ColloscopeEvaluator::check_group_list*` vs `group_list_checker::check_group_list*`
+//! 2. **Oracle 2**: `ColloscopeEvaluator::check_group_list*` (multi-list IR subset evaluation)
+//!    vs `group_list_checker::check_group_list*` (single-list / all-lists `build_group_lists_ir`)
 //!    (including zero-group lists, out-of-range group indices, non-concerned placements, and
 //!    unassociated group lists).
 //! 3. **Oracle 3**: `ColloscopeEvaluator` vs `state-colloscopes::all_incompat_violations` on
@@ -23,7 +24,8 @@ use collomatique_constraints_colloscopes::convert::{build_colloscope, build_comp
 use collomatique_constraints_colloscopes::ids::GlobalWeek;
 use collomatique_constraints_colloscopes::{
     BuildMode, ColloscopeEvaluator, ConstraintDesc, GroupListViolation, MinimalBlame, ObjectiveTag,
-    StructuralConstraint, build_ir, build_model, check_group_list, check_group_lists,
+    PreferenceConstraint, ProgressiveConstraint, QualityConstraint, StructuralConstraint, Var,
+    build_group_lists_ir, build_ir, build_model, check_group_list, check_group_lists,
     fixed_all_group_lists, fixed_group_lists_subset, lower_to_ilp_problem, merge_minimal_blame,
     specialize_for_fixed_group_lists,
 };
@@ -280,6 +282,8 @@ fn assert_oracle1_matches(label: &str, params: &Parameters, colloscope: &Collosc
     );
 }
 
+/// Verify parity between `ColloscopeEvaluator` (multi-list IR with subset evaluation)
+/// and `group_list_checker` (single-list / all-lists `build_group_lists_ir`).
 fn assert_oracle2_matches(label: &str, params: &Parameters, colloscope: &Colloscope) {
     let evaluator = ColloscopeEvaluator::new(params);
     let mut scratch = evaluator.new_scratch();
@@ -288,10 +292,10 @@ fn assert_oracle2_matches(label: &str, params: &Parameters, colloscope: &Collosc
         .check_group_lists_violations_with_scratch(colloscope, &mut scratch)
         .into_iter()
         .collect();
-    let legacy_all: HashSet<GroupListViolation> =
+    let checker_all: HashSet<GroupListViolation> =
         check_group_lists(params, colloscope).into_iter().collect();
     assert_eq!(
-        eval_all, legacy_all,
+        eval_all, checker_all,
         "[{label}] Oracle 2 check_group_lists_violations mismatch"
     );
 
@@ -300,13 +304,13 @@ fn assert_oracle2_matches(label: &str, params: &Parameters, colloscope: &Collosc
         .iter()
         .cloned()
         .collect();
-    let mut legacy_all_blame_mb = MinimalBlame::new();
-    for v in &legacy_all {
-        legacy_all_blame_mb.push(ConstraintDesc::from(v.clone()));
+    let mut checker_all_blame_mb = MinimalBlame::new();
+    for v in &checker_all {
+        checker_all_blame_mb.push(ConstraintDesc::from(v.clone()));
     }
-    let legacy_all_blame: HashSet<ConstraintDesc> = legacy_all_blame_mb.iter().cloned().collect();
+    let checker_all_blame: HashSet<ConstraintDesc> = checker_all_blame_mb.iter().cloned().collect();
     assert_eq!(
-        eval_all_blame, legacy_all_blame,
+        eval_all_blame, checker_all_blame,
         "[{label}] Oracle 2 check_group_lists MinimalBlame mismatch"
     );
 
@@ -315,11 +319,11 @@ fn assert_oracle2_matches(label: &str, params: &Parameters, colloscope: &Collosc
             .check_group_list_violations_with_scratch(colloscope, gl_id, &mut scratch)
             .into_iter()
             .collect();
-        let legacy_one: HashSet<GroupListViolation> = check_group_list(params, colloscope, gl_id)
+        let checker_one: HashSet<GroupListViolation> = check_group_list(params, colloscope, gl_id)
             .into_iter()
             .collect();
         assert_eq!(
-            eval_one, legacy_one,
+            eval_one, checker_one,
             "[{label}] Oracle 2 check_group_list_violations mismatch for {gl_id:?}"
         );
 
@@ -328,13 +332,13 @@ fn assert_oracle2_matches(label: &str, params: &Parameters, colloscope: &Collosc
             .iter()
             .cloned()
             .collect();
-        let mut legacy_one_mb = MinimalBlame::new();
-        for v in &legacy_one {
-            legacy_one_mb.push(ConstraintDesc::from(v.clone()));
+        let mut checker_one_mb = MinimalBlame::new();
+        for v in &checker_one {
+            checker_one_mb.push(ConstraintDesc::from(v.clone()));
         }
-        let legacy_one_blame: HashSet<ConstraintDesc> = legacy_one_mb.iter().cloned().collect();
+        let checker_one_blame: HashSet<ConstraintDesc> = checker_one_mb.iter().cloned().collect();
         assert_eq!(
-            eval_one_blame, legacy_one_blame,
+            eval_one_blame, checker_one_blame,
             "[{label}] Oracle 2 check_group_list MinimalBlame mismatch for {gl_id:?}"
         );
     }
@@ -347,6 +351,7 @@ fn assert_oracle2_matches(label: &str, params: &Parameters, colloscope: &Collosc
             .check_group_list_violations(colloscope, bogus)
             .is_empty()
     );
+    assert!(check_group_list(params, colloscope, bogus).is_empty());
 }
 
 fn assert_oracle3_incompats_matches(label: &str, params: &Parameters, colloscope: &Colloscope) {
@@ -1762,7 +1767,341 @@ fn oracle4_fixed_free_mixed_and_invalid_fixed_group_lists() {
     // 5. Invalid fixed group list with out-of-range group index (treated as unplaced -> 0)
     let mut invalid_oob = invalid_but_schedulable.clone();
     invalid_oob.get_mut(&gl_a).unwrap().insert(students[3], 99);
-    let _ = assert_oracle4_solve_matches("invalid_fixed_oob", &params, &invalid_oob, false);
+    let res_oob = assert_oracle4_solve_matches("invalid_fixed_oob", &params, &invalid_oob, false);
+    assert!(
+        res_oob.is_none(),
+        "out-of-range fixed group leaves enrolled student unplaced, making periodicity infeasible"
+    );
+}
+
+#[test]
+fn build_group_lists_ir_single_list_isolation_and_edge_cases() {
+    let mut app = AppState::new(Data::new());
+    let p0 = add_period(&mut app, None);
+    let _w0 = add_week(&mut app, p0, None, true);
+
+    let mut students = Vec::new();
+    for _ in 0..4 {
+        let s = apply_new!(
+            app,
+            Op::Student(StudentOp::Add(Student::default())),
+            NewId::StudentId,
+            "student"
+        );
+        students.push(s);
+    }
+
+    let make_ep_subject = |name: &str| {
+        make_subject(
+            name,
+            1..=2,
+            1..=1,
+            SubjectPeriodicity::ExactlyPeriodic {
+                periodicity_in_weeks: nz(1),
+            },
+        )
+    };
+    let subj_a = apply_new!(
+        app,
+        Op::Subject(SubjectOp::AddAfter(None, make_ep_subject("SubjA"))),
+        NewId::SubjectId,
+        "subj_a"
+    );
+    let subj_b = apply_new!(
+        app,
+        Op::Subject(SubjectOp::AddAfter(Some(subj_a), make_ep_subject("SubjB"))),
+        NewId::SubjectId,
+        "subj_b"
+    );
+    let subj_zero = apply_new!(
+        app,
+        Op::Subject(SubjectOp::AddAfter(
+            Some(subj_b),
+            make_ep_subject("SubjZero")
+        )),
+        NewId::SubjectId,
+        "subj_zero"
+    );
+
+    let t0 = apply_new!(
+        app,
+        Op::Teacher(TeacherOp::Add(Teacher {
+            desc: Default::default(),
+            subjects: BTreeSet::from([subj_a, subj_b, subj_zero]),
+        })),
+        NewId::TeacherId,
+        "t0"
+    );
+    let _sl_a = apply_new!(
+        app,
+        Op::Slot(SlotOp::AddAfter(
+            None,
+            make_slot(subj_a, t0, chrono::Weekday::Mon, 10, 0),
+        )),
+        NewId::SlotId,
+        "sl_a"
+    );
+    let _sl_b = apply_new!(
+        app,
+        Op::Slot(SlotOp::AddAfter(
+            None,
+            make_slot(subj_b, t0, chrono::Weekday::Tue, 10, 0),
+        )),
+        NewId::SlotId,
+        "sl_b"
+    );
+    let _sl_z = apply_new!(
+        app,
+        Op::Slot(SlotOp::AddAfter(
+            None,
+            make_slot(subj_zero, t0, chrono::Weekday::Wed, 10, 0),
+        )),
+        NewId::SlotId,
+        "sl_z"
+    );
+
+    let gl_a = apply_new!(
+        app,
+        Op::GroupList(GroupListOp::Add(make_group_list("GL_A", 1, 2, 2))),
+        NewId::GroupListId,
+        "gl_a"
+    );
+    let gl_b = apply_new!(
+        app,
+        Op::GroupList(GroupListOp::Add(make_group_list("GL_B", 1, 2, 3))),
+        NewId::GroupListId,
+        "gl_b"
+    );
+    let gl_unused = apply_new!(
+        app,
+        Op::GroupList(GroupListOp::Add(make_group_list("GL_Unused", 1, 2, 2))),
+        NewId::GroupListId,
+        "gl_unused"
+    );
+    let gl_zero = apply_new!(
+        app,
+        Op::GroupList(GroupListOp::Add(make_group_list("GL_Zero", 1, 2, 0))),
+        NewId::GroupListId,
+        "gl_zero"
+    );
+    let unknown_gl = unsafe { GroupListId::new(999_999) };
+
+    // s0, s1 -> subj_a (gl_a); s1, s2 -> subj_b (gl_b); s3 -> subj_zero (gl_zero); gl_unused unassociated.
+    apply_ok!(
+        app,
+        Op::Assignment(AssignmentOp::SetRow(
+            p0,
+            subj_a,
+            BTreeSet::from([students[0], students[1]]),
+        )),
+        "assign a"
+    );
+    apply_ok!(
+        app,
+        Op::Assignment(AssignmentOp::SetRow(
+            p0,
+            subj_b,
+            BTreeSet::from([students[1], students[2]]),
+        )),
+        "assign b"
+    );
+    apply_ok!(
+        app,
+        Op::Assignment(AssignmentOp::SetRow(
+            p0,
+            subj_zero,
+            BTreeSet::from([students[3]]),
+        )),
+        "assign zero"
+    );
+    apply_ok!(
+        app,
+        Op::GroupList(GroupListOp::AssignToSubject(p0, subj_a, Some(gl_a))),
+        "assoc a"
+    );
+    apply_ok!(
+        app,
+        Op::GroupList(GroupListOp::AssignToSubject(p0, subj_b, Some(gl_b))),
+        "assoc b"
+    );
+    apply_ok!(
+        app,
+        Op::GroupList(GroupListOp::AssignToSubject(p0, subj_zero, Some(gl_zero))),
+        "assoc zero"
+    );
+
+    let params = app.get_data().get_inner_data().params.clone();
+
+    // Confirm the full IR really emits ForbiddenGroup on this fixture so our
+    // "no ForbiddenGroup" checks below are non-vacuous.
+    let full_ir = build_ir(&params, BuildMode::CheckerOnly);
+    assert!(
+        full_ir.iter_constraints().any(|(_, _, desc)| matches!(
+            desc,
+            ConstraintDesc::Level1(StructuralConstraint::ForbiddenGroup { .. })
+        )),
+        "fixture must emit ForbiddenGroup in full IR"
+    );
+
+    let pure_gl_id = |desc: &ConstraintDesc| -> Option<GroupListId> {
+        match desc {
+            ConstraintDesc::Level1(
+                StructuralConstraint::StudentHasGroup { group_list, .. }
+                | StructuralConstraint::StudentInAtMostOneGroup { group_list, .. },
+            )
+            | ConstraintDesc::Level2(
+                QualityConstraint::StudentsPerGroupMax { group_list, .. }
+                | QualityConstraint::StudentsPerGroupForSubjectMax { group_list, .. },
+            )
+            | ConstraintDesc::Level3(
+                ProgressiveConstraint::StudentsPerGroupMin { group_list, .. }
+                | ProgressiveConstraint::StudentsPerGroupForSubjectMin { group_list, .. },
+            )
+            | ConstraintDesc::Level4(PreferenceConstraint::GroupFilledByAscendingOrder {
+                group_list,
+                ..
+            }) => Some(*group_list),
+            _ => None,
+        }
+    };
+
+    // 1. gl_a: 2 concerned students * 2 groups = 4 base vars, only gl_a pure constraints, 0 objectives.
+    let ir_a = build_group_lists_ir(&params, Some(gl_a));
+    assert_eq!(ir_a.num_base_vars(), 4);
+    assert_eq!(ir_a.num_objectives(), 0);
+    for (var, _) in ir_a.base_vars() {
+        match var {
+            Var::StudentInGroup {
+                group_list,
+                student,
+                ..
+            } => {
+                assert_eq!(*group_list, gl_a);
+                assert!(*student == students[0] || *student == students[1]);
+            }
+            other => panic!("unexpected non-StudentInGroup var in gl_a IR: {other:?}"),
+        }
+    }
+    assert!(ir_a.num_constraints() > 0);
+    for (_, _, desc) in ir_a.iter_constraints() {
+        assert_eq!(
+            pure_gl_id(desc),
+            Some(gl_a),
+            "unexpected constraint in gl_a IR: {desc:?}"
+        );
+    }
+
+    // 2. gl_b: 2 concerned students * 3 groups = 6 base vars, only gl_b pure constraints, 0 objectives.
+    let ir_b = build_group_lists_ir(&params, Some(gl_b));
+    assert_eq!(ir_b.num_base_vars(), 6);
+    assert_eq!(ir_b.num_objectives(), 0);
+    for (var, _) in ir_b.base_vars() {
+        match var {
+            Var::StudentInGroup {
+                group_list,
+                student,
+                ..
+            } => {
+                assert_eq!(*group_list, gl_b);
+                assert!(*student == students[1] || *student == students[2]);
+            }
+            other => panic!("unexpected non-StudentInGroup var in gl_b IR: {other:?}"),
+        }
+    }
+    assert!(ir_b.num_constraints() > 0);
+    for (_, _, desc) in ir_b.iter_constraints() {
+        assert_eq!(
+            pure_gl_id(desc),
+            Some(gl_b),
+            "unexpected constraint in gl_b IR: {desc:?}"
+        );
+    }
+
+    // 3. gl_unused: 0 concerned students -> 0 base vars, 0 objectives, only gl_unused constraints;
+    // placing a student produces StudentNotConcerned.
+    let ir_unused = build_group_lists_ir(&params, Some(gl_unused));
+    assert_eq!(ir_unused.num_base_vars(), 0);
+    assert_eq!(ir_unused.num_objectives(), 0);
+    for (_, _, desc) in ir_unused.iter_constraints() {
+        assert_eq!(
+            pure_gl_id(desc),
+            Some(gl_unused),
+            "unexpected constraint in gl_unused IR: {desc:?}"
+        );
+    }
+
+    // 4. gl_zero: 0 groups -> 0 base vars, 0 objectives, exactly one StudentHasGroup for s3.
+    let ir_zero = build_group_lists_ir(&params, Some(gl_zero));
+    assert_eq!(ir_zero.num_base_vars(), 0);
+    assert_eq!(ir_zero.num_objectives(), 0);
+    assert_eq!(ir_zero.num_constraints(), 1);
+    assert_eq!(
+        ir_zero.constraints()[0].1,
+        ConstraintDesc::Level1(StructuralConstraint::StudentHasGroup {
+            student: students[3],
+            group_list: gl_zero,
+        })
+    );
+
+    // 5. unknown_gl: completely empty IR.
+    let ir_unknown = build_group_lists_ir(&params, Some(unknown_gl));
+    assert_eq!(ir_unknown.num_base_vars(), 0);
+    assert_eq!(ir_unknown.num_extras(), 0);
+    assert_eq!(ir_unknown.num_constraints(), 0);
+    assert_eq!(ir_unknown.num_objectives(), 0);
+
+    // 6. All-lists IR matches exact sum of isolated lists and has 0 objectives / no ForbiddenGroup.
+    let ir_all = build_group_lists_ir(&params, None);
+    assert_eq!(ir_all.num_base_vars(), 4 + 6);
+    assert_eq!(
+        ir_all.num_constraints(),
+        ir_a.num_constraints()
+            + ir_b.num_constraints()
+            + ir_unused.num_constraints()
+            + ir_zero.num_constraints()
+    );
+    assert_eq!(ir_all.num_objectives(), 0);
+    for (_, _, desc) in ir_all.iter_constraints() {
+        assert!(
+            pure_gl_id(desc).is_some(),
+            "unexpected non-pure constraint in all-lists IR: {desc:?}"
+        );
+    }
+
+    // 7. End-to-end check on unassociated list, 0-group list, and unknown list.
+    let mut colloscope = Colloscope::default();
+    colloscope.set_group_list(gl_unused, BTreeMap::from([(students[0], 0)]));
+    colloscope.set_group_list(
+        gl_zero,
+        BTreeMap::from([(students[3], 0), (students[0], 0)]),
+    );
+    colloscope.set_group_list(unknown_gl, BTreeMap::from([(students[0], 0)]));
+
+    assert_eq!(
+        check_group_list(&params, &colloscope, gl_unused),
+        vec![GroupListViolation::StudentNotConcerned {
+            student: students[0],
+            group_list: gl_unused,
+        }]
+    );
+    let zero_viols: HashSet<_> = check_group_list(&params, &colloscope, gl_zero)
+        .into_iter()
+        .collect();
+    assert_eq!(
+        zero_viols,
+        HashSet::from([
+            GroupListViolation::StudentHasGroup {
+                student: students[3],
+                group_list: gl_zero,
+            },
+            GroupListViolation::StudentNotConcerned {
+                student: students[0],
+                group_list: gl_zero,
+            },
+        ])
+    );
+    assert!(check_group_list(&params, &colloscope, unknown_gl).is_empty());
+    assert_oracle2_matches("single_list_isolation_fixture", &params, &colloscope);
 }
 
 #[test]

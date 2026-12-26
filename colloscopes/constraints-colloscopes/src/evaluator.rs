@@ -36,28 +36,347 @@ pub struct ColloscopeEvalScratch {
 }
 
 #[derive(Debug, Clone)]
-struct GroupListEncoding {
+struct GroupListMeta {
     group_count: usize,
     /// Map from every concerned student $s \in S(L)$ to the starting offset of its
-    /// contiguous `StudentInGroup` slice in `full_eval` (length `group_count`).
+    /// contiguous `StudentInGroup` slice in [`GroupListsCore::eval`] (length `group_count`).
     ///
-    /// Concerned students are inserted even when `group_count == 0` so that membership
-    /// checks (`contains_key`) distinguish concerned students from
-    /// `StudentNotConcernedByGroupList`.
-    full_student_offsets: HashMap<StudentId, usize>,
-    /// Same mapping for `group_lists_eval`.
-    gl_student_offsets: HashMap<StudentId, usize>,
-    /// All constraint IDs in `group_lists_eval` belonging to this group list.
-    gl_constraint_ids: Vec<ConstraintId>,
+    /// Concerned students are pre-inserted even when `group_count == 0` (with placeholder
+    /// offset `0`) so that `contains_key` is the exact membership oracle distinguishing
+    /// concerned students from `StudentNotConcernedByGroupList`.
+    student_offsets: HashMap<StudentId, usize>,
+    /// All constraint IDs in [`GroupListsCore::eval`] belonging to this group list.
+    constraint_ids: Vec<ConstraintId>,
+}
+
+/// Compiled pure group-lists IR evaluator shared by [`ColloscopeEvaluator`] and
+/// [`crate::check_group_list`] / [`crate::check_group_lists`].
+#[derive(Debug, Clone)]
+pub(crate) struct GroupListsCore {
+    pub(crate) eval: CompiledEvaluator<Var, ConstraintDesc, ObjectiveTag>,
+    group_list_order: Vec<GroupListId>,
+    group_lists: HashMap<GroupListId, GroupListMeta>,
+}
+
+impl GroupListsCore {
+    pub(crate) fn new(params: &Parameters, only_group_list: Option<GroupListId>) -> Self {
+        let eval = build_group_lists_ir(params, only_group_list).into_evaluator();
+
+        let group_list_order: Vec<GroupListId> = match only_group_list {
+            Some(gl_id) => {
+                if params.group_lists.group_list_map.contains(&gl_id) {
+                    vec![gl_id]
+                } else {
+                    Vec::new()
+                }
+            }
+            None => params.group_lists.group_list_map.keys().collect(),
+        };
+
+        // Compute concerned students S(L) once across all (period, subject) associations
+        // for the target group list(s).
+        let mut concerned_by_gl: BTreeMap<GroupListId, BTreeSet<StudentId>> = BTreeMap::new();
+        for ((period_id, subject_id), &gl_id) in params.group_lists.subjects_associations.iter() {
+            if only_group_list.is_some_and(|only| only != gl_id) {
+                continue;
+            }
+            if let Some(students) = params.assignments.students(period_id, subject_id) {
+                concerned_by_gl
+                    .entry(gl_id)
+                    .or_default()
+                    .extend(students.iter().copied());
+            }
+        }
+
+        let mut group_lists = HashMap::with_capacity(group_list_order.len());
+        for &gl_id in &group_list_order {
+            let gl = params
+                .group_lists
+                .group_list_map
+                .get(&gl_id)
+                .expect("group_list_order contains only existing group lists");
+            let group_count = gl.params().group_names.len();
+            let concerned = concerned_by_gl.get(&gl_id);
+            let mut student_offsets = HashMap::with_capacity(concerned.map_or(0, BTreeSet::len));
+            if let Some(students) = concerned {
+                for &student in students {
+                    student_offsets.insert(student, 0);
+                }
+            }
+            group_lists.insert(
+                gl_id,
+                GroupListMeta {
+                    group_count,
+                    student_offsets,
+                    constraint_ids: Vec::new(),
+                },
+            );
+        }
+
+        // Single linear pass over eval base variables to record contiguous offsets.
+        for (idx, (var, _kind)) in eval.base_vars().iter().enumerate() {
+            if let Var::StudentInGroup {
+                group_list,
+                student,
+                group,
+            } = var
+            {
+                let meta = group_lists
+                    .get_mut(group_list)
+                    .expect("group_lists eval StudentInGroup references known group list");
+                let g_idx = group.index();
+                if g_idx == 0 {
+                    meta.student_offsets.insert(*student, idx);
+                } else {
+                    debug_assert_eq!(
+                        meta.student_offsets[student] + g_idx,
+                        idx,
+                        "group_lists eval StudentInGroup base vars must be contiguous"
+                    );
+                }
+            }
+        }
+
+        // Partition eval constraint IDs by GroupListId for targeted single-list checks.
+        for (cid, _expr, desc) in eval.iter_constraints() {
+            if let Some(gl_id) = group_list_id_of_desc(desc)
+                && let Some(meta) = group_lists.get_mut(&gl_id)
+            {
+                meta.constraint_ids.push(cid);
+            }
+        }
+
+        Self {
+            eval,
+            group_list_order,
+            group_lists,
+        }
+    }
+
+    pub(crate) fn check_single_minimal_blame(
+        &self,
+        colloscope: &Colloscope,
+        gl_id: GroupListId,
+        buf: &mut Vec<i64>,
+        scratch: &mut EvalScratch,
+    ) -> MinimalBlame<ConstraintDesc> {
+        let Some(meta) = self.group_lists.get(&gl_id) else {
+            return MinimalBlame::new();
+        };
+        self.encode_single(colloscope, gl_id, meta, buf);
+        let ir_blame = self
+            .eval
+            .minimal_blame_subset(buf, &meta.constraint_ids, scratch)
+            .expect("encoded group-list values and constraint IDs are valid");
+
+        let mut blame = MinimalBlame::new();
+        for desc in ir_blame.iter() {
+            blame.push((*desc).clone());
+        }
+        Self::collect_not_concerned_for_list(colloscope, gl_id, meta, |student| {
+            blame.push(
+                PreferenceConstraint::StudentNotConcernedByGroupList {
+                    student,
+                    group_list: gl_id,
+                }
+                .into(),
+            );
+        });
+        blame
+    }
+
+    pub(crate) fn check_all_minimal_blame(
+        &self,
+        colloscope: &Colloscope,
+        buf: &mut Vec<i64>,
+        scratch: &mut EvalScratch,
+    ) -> MinimalBlame<ConstraintDesc> {
+        self.encode_all(colloscope, buf);
+        let ir_blame = self
+            .eval
+            .minimal_blame(buf, scratch)
+            .expect("encoded group-list values are valid");
+
+        let mut blame = MinimalBlame::new();
+        for desc in ir_blame.iter() {
+            blame.push((*desc).clone());
+        }
+        self.collect_all_not_concerned_descs(colloscope, |desc| {
+            blame.push(desc);
+        });
+        blame
+    }
+
+    pub(crate) fn check_single_violations(
+        &self,
+        colloscope: &Colloscope,
+        gl_id: GroupListId,
+        buf: &mut Vec<i64>,
+        scratch: &mut EvalScratch,
+    ) -> Vec<GroupListViolation> {
+        let Some(meta) = self.group_lists.get(&gl_id) else {
+            return Vec::new();
+        };
+        self.encode_single(colloscope, gl_id, meta, buf);
+        let violated_ids = self
+            .eval
+            .check_subset(buf, &meta.constraint_ids, scratch)
+            .expect("encoded group-list values and constraint IDs are valid");
+
+        let mut violations = Vec::with_capacity(violated_ids.len());
+        for cid in violated_ids {
+            let desc = self.eval.constraint_desc(cid);
+            if let Some(v) = constraint_desc_to_group_list_violation(desc) {
+                violations.push(v);
+            } else {
+                debug_assert!(
+                    false,
+                    "unexpected non-GroupListViolation constraint violated in group_lists_ir: {desc:?}"
+                );
+            }
+        }
+        Self::collect_not_concerned_for_list(colloscope, gl_id, meta, |student| {
+            violations.push(GroupListViolation::StudentNotConcerned {
+                student,
+                group_list: gl_id,
+            });
+        });
+        violations
+    }
+
+    pub(crate) fn check_all_violations(
+        &self,
+        colloscope: &Colloscope,
+        buf: &mut Vec<i64>,
+        scratch: &mut EvalScratch,
+    ) -> Vec<GroupListViolation> {
+        self.encode_all(colloscope, buf);
+        let violated_ids = self
+            .eval
+            .check(buf, scratch)
+            .expect("encoded group-list values are valid");
+
+        let mut violations = Vec::with_capacity(violated_ids.len());
+        for cid in violated_ids {
+            let desc = self.eval.constraint_desc(cid);
+            if let Some(v) = constraint_desc_to_group_list_violation(desc) {
+                violations.push(v);
+            } else {
+                debug_assert!(
+                    false,
+                    "unexpected non-GroupListViolation constraint violated in group_lists_ir: {desc:?}"
+                );
+            }
+        }
+        for &gl_id in &self.group_list_order {
+            if let Some(meta) = self.group_lists.get(&gl_id) {
+                Self::collect_not_concerned_for_list(colloscope, gl_id, meta, |student| {
+                    violations.push(GroupListViolation::StudentNotConcerned {
+                        student,
+                        group_list: gl_id,
+                    });
+                });
+            }
+        }
+        violations
+    }
+
+    #[inline]
+    fn encode_list_into(
+        colloscope: &Colloscope,
+        gl_id: GroupListId,
+        meta: &GroupListMeta,
+        buf: &mut [i64],
+    ) {
+        if meta.group_count == 0 {
+            return;
+        }
+        if let Some(placements) = colloscope.group_list(gl_id) {
+            for (&student, &g) in placements {
+                let g = g as usize;
+                if g < meta.group_count
+                    && let Some(&offset) = meta.student_offsets.get(&student)
+                {
+                    buf[offset + g] = 1;
+                }
+            }
+        }
+    }
+
+    fn encode_all(&self, colloscope: &Colloscope, buf: &mut Vec<i64>) {
+        let expected = self.eval.num_base_vars();
+        if buf.len() != expected {
+            buf.resize(expected, 0);
+        }
+        buf.fill(0);
+
+        for &gl_id in &self.group_list_order {
+            if let Some(meta) = self.group_lists.get(&gl_id) {
+                Self::encode_list_into(colloscope, gl_id, meta, buf);
+            }
+        }
+    }
+
+    fn encode_single(
+        &self,
+        colloscope: &Colloscope,
+        gl_id: GroupListId,
+        meta: &GroupListMeta,
+        buf: &mut Vec<i64>,
+    ) {
+        let expected = self.eval.num_base_vars();
+        if buf.len() != expected {
+            buf.resize(expected, 0);
+        }
+        buf.fill(0);
+
+        Self::encode_list_into(colloscope, gl_id, meta, buf);
+    }
+
+    #[inline]
+    fn collect_not_concerned_for_list(
+        colloscope: &Colloscope,
+        gl_id: GroupListId,
+        meta: &GroupListMeta,
+        mut emit: impl FnMut(StudentId),
+    ) {
+        if let Some(placements) = colloscope.group_list(gl_id) {
+            for &student in placements.keys() {
+                if !meta.student_offsets.contains_key(&student) {
+                    emit(student);
+                }
+            }
+        }
+    }
+
+    pub(crate) fn collect_all_not_concerned_descs(
+        &self,
+        colloscope: &Colloscope,
+        mut emit: impl FnMut(ConstraintDesc),
+    ) {
+        for &gl_id in &self.group_list_order {
+            if let Some(meta) = self.group_lists.get(&gl_id) {
+                Self::collect_not_concerned_for_list(colloscope, gl_id, meta, |student| {
+                    emit(
+                        PreferenceConstraint::StudentNotConcernedByGroupList {
+                            student,
+                            group_list: gl_id,
+                        }
+                        .into(),
+                    );
+                });
+            }
+        }
+    }
 }
 
 /// Programmatic constraint checker and objective evaluator for a fixed [`Parameters`].
 #[derive(Debug, Clone)]
 pub struct ColloscopeEvaluator {
     full_eval: CompiledEvaluator<Var, ConstraintDesc, ObjectiveTag>,
-    group_lists_eval: CompiledEvaluator<Var, ConstraintDesc, ObjectiveTag>,
-    group_list_order: Vec<GroupListId>,
-    group_lists: HashMap<GroupListId, GroupListEncoding>,
+    gl_core: GroupListsCore,
+    /// Per group list: `(group_count, concerned student -> starting offset in full_eval)`.
+    full_group_lists: HashMap<GroupListId, (usize, HashMap<StudentId, usize>)>,
     slot_index: HashMap<SlotId, usize>,
     week_index: HashMap<WeekId, usize>,
     num_weeks: usize,
@@ -79,43 +398,17 @@ impl ColloscopeEvaluator {
     /// [`Self::eval_objective_by_tag`].
     pub fn new_with_mode(params: &Parameters, mode: BuildMode) -> Self {
         let full_eval = build_ir(params, mode).into_evaluator();
-        let group_lists_eval = build_group_lists_ir(params, None).into_evaluator();
+        let gl_core = GroupListsCore::new(params, None);
 
-        // Compute concerned students S(L) once across all (period, subject) associations.
-        let mut concerned_by_gl: BTreeMap<GroupListId, BTreeSet<StudentId>> = BTreeMap::new();
-        for ((period_id, subject_id), &gl_id) in params.group_lists.subjects_associations.iter() {
-            if let Some(students) = params.assignments.students(period_id, subject_id) {
-                concerned_by_gl
-                    .entry(gl_id)
-                    .or_default()
-                    .extend(students.iter().copied());
-            }
-        }
-
-        let mut group_list_order = Vec::with_capacity(params.group_lists.group_list_map.len());
-        let mut group_lists = HashMap::with_capacity(params.group_lists.group_list_map.len());
+        let mut full_group_lists: HashMap<GroupListId, (usize, HashMap<StudentId, usize>)> =
+            HashMap::with_capacity(params.group_lists.group_list_map.len());
         for (gl_id, gl) in params.group_lists.group_list_map.iter() {
-            group_list_order.push(gl_id);
             let group_count = gl.params().group_names.len();
-            let concerned = concerned_by_gl.get(&gl_id);
-            let cap = concerned.map_or(0, BTreeSet::len);
-            let mut full_student_offsets = HashMap::with_capacity(cap);
-            let mut gl_student_offsets = HashMap::with_capacity(cap);
-            if let Some(students) = concerned {
-                for &student in students {
-                    full_student_offsets.insert(student, 0);
-                    gl_student_offsets.insert(student, 0);
-                }
-            }
-            group_lists.insert(
-                gl_id,
-                GroupListEncoding {
-                    group_count,
-                    full_student_offsets,
-                    gl_student_offsets,
-                    gl_constraint_ids: Vec::new(),
-                },
-            );
+            let cap = gl_core
+                .group_lists
+                .get(&gl_id)
+                .map_or(0, |meta| meta.student_offsets.len());
+            full_group_lists.insert(gl_id, (group_count, HashMap::with_capacity(cap)));
         }
 
         // Dense slot and week indices for O(1) GroupInInterrogation encoding.
@@ -141,15 +434,15 @@ impl ColloscopeEvaluator {
                     student,
                     group,
                 } => {
-                    let enc = group_lists
+                    let (_group_count, student_offsets) = full_group_lists
                         .get_mut(group_list)
                         .expect("StudentInGroup references known group list");
                     let g_idx = group.index();
                     if g_idx == 0 {
-                        enc.full_student_offsets.insert(*student, idx);
+                        student_offsets.insert(*student, idx);
                     } else {
                         debug_assert_eq!(
-                            enc.full_student_offsets[student] + g_idx,
+                            student_offsets[student] + g_idx,
                             idx,
                             "StudentInGroup base vars must be contiguous per (group_list, student)"
                         );
@@ -177,44 +470,10 @@ impl ColloscopeEvaluator {
             }
         }
 
-        // Single linear pass over group_lists_eval base variables.
-        for (idx, (var, _kind)) in group_lists_eval.base_vars().iter().enumerate() {
-            if let Var::StudentInGroup {
-                group_list,
-                student,
-                group,
-            } = var
-            {
-                let enc = group_lists
-                    .get_mut(group_list)
-                    .expect("group_lists_eval StudentInGroup references known group list");
-                let g_idx = group.index();
-                if g_idx == 0 {
-                    enc.gl_student_offsets.insert(*student, idx);
-                } else {
-                    debug_assert_eq!(
-                        enc.gl_student_offsets[student] + g_idx,
-                        idx,
-                        "group_lists_eval StudentInGroup base vars must be contiguous"
-                    );
-                }
-            }
-        }
-
-        // Partition group_lists_eval constraint IDs by GroupListId for check_group_list.
-        for (cid, _expr, desc) in group_lists_eval.iter_constraints() {
-            if let Some(gl_id) = group_list_id_of_desc(desc)
-                && let Some(enc) = group_lists.get_mut(&gl_id)
-            {
-                enc.gl_constraint_ids.push(cid);
-            }
-        }
-
         Self {
             full_eval,
-            group_lists_eval,
-            group_list_order,
-            group_lists,
+            gl_core,
+            full_group_lists,
             slot_index,
             week_index,
             num_weeks,
@@ -227,8 +486,8 @@ impl ColloscopeEvaluator {
         ColloscopeEvalScratch {
             full_base_values: vec![0; self.full_eval.num_base_vars()],
             full_eval_scratch: self.full_eval.new_scratch(),
-            gl_base_values: vec![0; self.group_lists_eval.num_base_vars()],
-            gl_eval_scratch: self.group_lists_eval.new_scratch(),
+            gl_base_values: vec![0; self.gl_core.eval.num_base_vars()],
+            gl_eval_scratch: self.gl_core.eval.new_scratch(),
         }
     }
 
@@ -241,7 +500,7 @@ impl ColloscopeEvaluator {
     /// Access the underlying compiled evaluator for the pure group-lists model.
     #[inline]
     pub fn group_lists_evaluator(&self) -> &CompiledEvaluator<Var, ConstraintDesc, ObjectiveTag> {
-        &self.group_lists_eval
+        &self.gl_core.eval
     }
 
     // -----------------------------------------------------------------------
@@ -271,9 +530,10 @@ impl ColloscopeEvaluator {
         for desc in ir_blame.iter() {
             blame.push((*desc).clone());
         }
-        self.collect_all_not_concerned_descs(colloscope, |desc| {
-            blame.push(desc);
-        });
+        self.gl_core
+            .collect_all_not_concerned_descs(colloscope, |desc| {
+                blame.push(desc);
+            });
         blame
     }
 
@@ -300,9 +560,10 @@ impl ColloscopeEvaluator {
             .into_iter()
             .map(|cid| self.full_eval.constraint_desc(cid).clone())
             .collect();
-        self.collect_all_not_concerned_descs(colloscope, |desc| {
-            violations.push(desc);
-        });
+        self.gl_core
+            .collect_all_not_concerned_descs(colloscope, |desc| {
+                violations.push(desc);
+            });
         violations
     }
 
@@ -327,33 +588,12 @@ impl ColloscopeEvaluator {
         gl_id: GroupListId,
         scratch: &mut ColloscopeEvalScratch,
     ) -> MinimalBlame<ConstraintDesc> {
-        let Some(enc) = self.group_lists.get(&gl_id) else {
-            return MinimalBlame::new();
-        };
-        self.encode_single_group_list(colloscope, gl_id, enc, &mut scratch.gl_base_values);
-        let ir_blame = self
-            .group_lists_eval
-            .minimal_blame_subset(
-                &scratch.gl_base_values,
-                &enc.gl_constraint_ids,
-                &mut scratch.gl_eval_scratch,
-            )
-            .expect("encoded group-list values and constraint IDs are valid");
-
-        let mut blame = MinimalBlame::new();
-        for desc in ir_blame.iter() {
-            blame.push((*desc).clone());
-        }
-        Self::collect_not_concerned_for_list(colloscope, gl_id, enc, |student| {
-            blame.push(
-                PreferenceConstraint::StudentNotConcernedByGroupList {
-                    student,
-                    group_list: gl_id,
-                }
-                .into(),
-            );
-        });
-        blame
+        self.gl_core.check_single_minimal_blame(
+            colloscope,
+            gl_id,
+            &mut scratch.gl_base_values,
+            &mut scratch.gl_eval_scratch,
+        )
     }
 
     /// Check all group lists and return their combined [`MinimalBlame<ConstraintDesc>`].
@@ -368,20 +608,11 @@ impl ColloscopeEvaluator {
         colloscope: &Colloscope,
         scratch: &mut ColloscopeEvalScratch,
     ) -> MinimalBlame<ConstraintDesc> {
-        self.encode_all_group_lists(colloscope, &mut scratch.gl_base_values);
-        let ir_blame = self
-            .group_lists_eval
-            .minimal_blame(&scratch.gl_base_values, &mut scratch.gl_eval_scratch)
-            .expect("encoded group-list values are valid");
-
-        let mut blame = MinimalBlame::new();
-        for desc in ir_blame.iter() {
-            blame.push((*desc).clone());
-        }
-        self.collect_all_not_concerned_descs(colloscope, |desc| {
-            blame.push(desc);
-        });
-        blame
+        self.gl_core.check_all_minimal_blame(
+            colloscope,
+            &mut scratch.gl_base_values,
+            &mut scratch.gl_eval_scratch,
+        )
     }
 
     /// Check a single group list and return all [`GroupListViolation`]s (unpruned, matching
@@ -402,33 +633,12 @@ impl ColloscopeEvaluator {
         gl_id: GroupListId,
         scratch: &mut ColloscopeEvalScratch,
     ) -> Vec<GroupListViolation> {
-        let Some(enc) = self.group_lists.get(&gl_id) else {
-            return Vec::new();
-        };
-        self.encode_single_group_list(colloscope, gl_id, enc, &mut scratch.gl_base_values);
-        let violated_ids = self
-            .group_lists_eval
-            .check_subset(
-                &scratch.gl_base_values,
-                &enc.gl_constraint_ids,
-                &mut scratch.gl_eval_scratch,
-            )
-            .expect("encoded group-list values and constraint IDs are valid");
-
-        let mut violations = Vec::with_capacity(violated_ids.len());
-        for cid in violated_ids {
-            let desc = self.group_lists_eval.constraint_desc(cid);
-            if let Some(v) = constraint_desc_to_group_list_violation(desc) {
-                violations.push(v);
-            }
-        }
-        Self::collect_not_concerned_for_list(colloscope, gl_id, enc, |student| {
-            violations.push(GroupListViolation::StudentNotConcerned {
-                student,
-                group_list: gl_id,
-            });
-        });
-        violations
+        self.gl_core.check_single_violations(
+            colloscope,
+            gl_id,
+            &mut scratch.gl_base_values,
+            &mut scratch.gl_eval_scratch,
+        )
     }
 
     /// Check all group lists and return all [`GroupListViolation`]s (unpruned, matching
@@ -444,30 +654,11 @@ impl ColloscopeEvaluator {
         colloscope: &Colloscope,
         scratch: &mut ColloscopeEvalScratch,
     ) -> Vec<GroupListViolation> {
-        self.encode_all_group_lists(colloscope, &mut scratch.gl_base_values);
-        let violated_ids = self
-            .group_lists_eval
-            .check(&scratch.gl_base_values, &mut scratch.gl_eval_scratch)
-            .expect("encoded group-list values are valid");
-
-        let mut violations = Vec::with_capacity(violated_ids.len());
-        for cid in violated_ids {
-            let desc = self.group_lists_eval.constraint_desc(cid);
-            if let Some(v) = constraint_desc_to_group_list_violation(desc) {
-                violations.push(v);
-            }
-        }
-        for &gl_id in &self.group_list_order {
-            if let Some(enc) = self.group_lists.get(&gl_id) {
-                Self::collect_not_concerned_for_list(colloscope, gl_id, enc, |student| {
-                    violations.push(GroupListViolation::StudentNotConcerned {
-                        student,
-                        group_list: gl_id,
-                    });
-                });
-            }
-        }
-        violations
+        self.gl_core.check_all_violations(
+            colloscope,
+            &mut scratch.gl_base_values,
+            &mut scratch.gl_eval_scratch,
+        )
     }
 
     // -----------------------------------------------------------------------
@@ -526,16 +717,17 @@ impl ColloscopeEvaluator {
         buf.fill(0);
 
         for (gl_id, placements) in colloscope.group_lists_iter() {
-            let Some(enc) = self.group_lists.get(&gl_id) else {
+            let Some((group_count, student_offsets)) = self.full_group_lists.get(&gl_id) else {
                 continue;
             };
-            if enc.group_count == 0 {
+            let group_count = *group_count;
+            if group_count == 0 {
                 continue;
             }
             for (&student, &g) in placements {
                 let g = g as usize;
-                if g < enc.group_count
-                    && let Some(&offset) = enc.full_student_offsets.get(&student)
+                if g < group_count
+                    && let Some(&offset) = student_offsets.get(&student)
                 {
                     buf[offset + g] = 1;
                 }
@@ -559,95 +751,6 @@ impl ColloscopeEvaluator {
                         buf[offset + g] = 1;
                     }
                 }
-            }
-        }
-    }
-
-    fn encode_all_group_lists(&self, colloscope: &Colloscope, buf: &mut Vec<i64>) {
-        let expected = self.group_lists_eval.num_base_vars();
-        if buf.len() != expected {
-            buf.resize(expected, 0);
-        }
-        buf.fill(0);
-
-        for (gl_id, placements) in colloscope.group_lists_iter() {
-            let Some(enc) = self.group_lists.get(&gl_id) else {
-                continue;
-            };
-            if enc.group_count == 0 {
-                continue;
-            }
-            for (&student, &g) in placements {
-                let g = g as usize;
-                if g < enc.group_count
-                    && let Some(&offset) = enc.gl_student_offsets.get(&student)
-                {
-                    buf[offset + g] = 1;
-                }
-            }
-        }
-    }
-
-    fn encode_single_group_list(
-        &self,
-        colloscope: &Colloscope,
-        gl_id: GroupListId,
-        enc: &GroupListEncoding,
-        buf: &mut Vec<i64>,
-    ) {
-        let expected = self.group_lists_eval.num_base_vars();
-        if buf.len() != expected {
-            buf.resize(expected, 0);
-        }
-        buf.fill(0);
-
-        if enc.group_count == 0 {
-            return;
-        }
-        if let Some(placements) = colloscope.group_list(gl_id) {
-            for (&student, &g) in placements {
-                let g = g as usize;
-                if g < enc.group_count
-                    && let Some(&offset) = enc.gl_student_offsets.get(&student)
-                {
-                    buf[offset + g] = 1;
-                }
-            }
-        }
-    }
-
-    #[inline]
-    fn collect_not_concerned_for_list(
-        colloscope: &Colloscope,
-        gl_id: GroupListId,
-        enc: &GroupListEncoding,
-        mut emit: impl FnMut(StudentId),
-    ) {
-        if let Some(placements) = colloscope.group_list(gl_id) {
-            for &student in placements.keys() {
-                if !enc.full_student_offsets.contains_key(&student) {
-                    emit(student);
-                }
-            }
-        }
-    }
-
-    fn collect_all_not_concerned_descs(
-        &self,
-        colloscope: &Colloscope,
-        mut emit: impl FnMut(ConstraintDesc),
-    ) {
-        for &gl_id in &self.group_list_order {
-            if let Some(enc) = self.group_lists.get(&gl_id) {
-                Self::collect_not_concerned_for_list(colloscope, gl_id, enc, |student| {
-                    emit(
-                        PreferenceConstraint::StudentNotConcernedByGroupList {
-                            student,
-                            group_list: gl_id,
-                        }
-                        .into(),
-                    );
-                });
             }
         }
     }
