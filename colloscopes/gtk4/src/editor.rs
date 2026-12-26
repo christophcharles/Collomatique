@@ -531,6 +531,7 @@ pub struct EditorPanel {
     entity_dialogs: Controller<entity_dialogs::EntityDialogs>,
     onboarding_guide: Controller<onboarding_guide::OnboardingGuide>,
     onboarding_guide_visible: bool,
+    onboarding_guide_relevant: bool,
     onboarding_guide_visible_flag: std::rc::Rc<std::cell::Cell<bool>>,
     suppress_guide_toggle: std::rc::Rc<std::cell::Cell<bool>>,
 
@@ -901,6 +902,20 @@ impl EditorPanel {
             .emit(onboarding_guide::OnboardingGuideInput::SetVisible(visible));
     }
 
+    fn sync_guide_toggle(&self, guide_toggle: &gtk::ToggleButton) {
+        if guide_toggle.is_active() != self.onboarding_guide_visible {
+            self.suppress_guide_toggle.set(true);
+            guide_toggle.set_active(self.onboarding_guide_visible);
+            self.suppress_guide_toggle.set(false);
+        }
+        let has_accent = guide_toggle.has_css_class("suggested-action");
+        if self.onboarding_guide_relevant && !has_accent {
+            guide_toggle.add_css_class("suggested-action");
+        } else if !self.onboarding_guide_relevant && has_accent {
+            guide_toggle.remove_css_class("suggested-action");
+        }
+    }
+
     fn set_active_panel(&mut self, panel: PanelNumbers, programmatic: bool) {
         self.set_onboarding_guide_visible(false);
         let changed = self.active_panel != panel;
@@ -1017,10 +1032,23 @@ impl Component for EditorPanel {
                         gtk::Separator {
                             set_orientation: gtk::Orientation::Horizontal,
                         },
+                        #[name(guide_toggle)]
+                        gtk::ToggleButton {
+                            set_hexpand: true,
+                            set_margin_top: 8,
+                            set_margin_bottom: 2,
+                            set_margin_start: 12,
+                            set_margin_end: 12,
+                            set_tooltip_text: Some("Afficher ou masquer le guide de démarrage"),
+                            adw::ButtonContent {
+                                set_icon_name: "help-about-symbolic",
+                                set_label: "Guide de démarrage",
+                            },
+                        },
                         gtk::Box {
                             set_orientation: gtk::Orientation::Horizontal,
                             set_spacing: 8,
-                            set_margin_top: 8,
+                            set_margin_top: 6,
                             set_margin_bottom: 8,
                             set_margin_start: 14,
                             set_margin_end: 14,
@@ -1083,14 +1111,6 @@ impl Component for EditorPanel {
                                 #[watch]
                                 set_tooltip_text: Some(&model.generate_redo_tooltip()),
                                 connect_clicked => EditorInput::RedoClicked,
-                            },
-                        },
-                        #[name(guide_toggle)]
-                        pack_start = &gtk::ToggleButton {
-                            set_tooltip_text: Some("Afficher ou masquer le guide de démarrage"),
-                            adw::ButtonContent {
-                                set_icon_name: "help-about-symbolic",
-                                set_label: "Guide",
                             },
                         },
                         #[name(menu_button)]
@@ -1633,9 +1653,15 @@ impl Component for EditorPanel {
         let onboarding_guide_visible_flag = std::rc::Rc::new(std::cell::Cell::new(false));
         let suppress_guide_toggle = std::rc::Rc::new(std::cell::Cell::new(false));
 
+        let initial_data = AppState::new(Data::new());
+        let onboarding_guide_relevant = !onboarding_guide::OnboardingStatus::from_params(
+            &initial_data.get_data().get_inner_data().params,
+        )
+        .all_ready();
+
         let mut model = EditorPanel {
             file_name: FileName::NewFile,
-            data: AppState::new(Data::new()),
+            data: initial_data,
             dirty: false,
             toast_info: None,
             active_panel: PanelNumbers::Colloscope,
@@ -1653,6 +1679,7 @@ impl Component for EditorPanel {
             entity_dialogs,
             onboarding_guide,
             onboarding_guide_visible: false,
+            onboarding_guide_relevant,
             onboarding_guide_visible_flag: std::rc::Rc::clone(&onboarding_guide_visible_flag),
             suppress_guide_toggle: std::rc::Rc::clone(&suppress_guide_toggle),
             general_planning,
@@ -1688,11 +1715,16 @@ impl Component for EditorPanel {
         {
             let toggle_sender = sender.clone();
             let suppress = std::rc::Rc::clone(&suppress_guide_toggle);
+            let split_view = widgets.split_view.clone();
             widgets.guide_toggle.connect_toggled(move |btn| {
                 if suppress.get() {
                     return;
                 }
-                toggle_sender.input(EditorInput::ToggleOnboardingGuide(btn.is_active()));
+                let active = btn.is_active();
+                toggle_sender.input(EditorInput::ToggleOnboardingGuide(active));
+                if active && split_view.is_collapsed() {
+                    split_view.set_show_sidebar(false);
+                }
             });
         }
 
@@ -1867,6 +1899,7 @@ impl Component for EditorPanel {
         widgets
             .main_stack
             .set_visible_child_name(model.active_panel.panel_name());
+        model.sync_guide_toggle(&widgets.guide_toggle);
         model.sync_sidebar(&widgets.sidebar_list);
 
         ComponentParts { model, widgets }
@@ -1955,10 +1988,8 @@ impl Component for EditorPanel {
                 self.dirty = false;
                 self.bump_import_flow();
                 self.set_active_panel(PanelNumbers::Colloscope, true);
-                let guide_status =
-                    onboarding_guide::OnboardingStatus::from_params(&data.get_inner_data().params);
-                self.set_onboarding_guide_visible(!guide_status.all_ready());
                 self.update_data(DataUpdate::Replace(AppState::new(data)));
+                self.set_onboarding_guide_visible(self.onboarding_guide_relevant);
                 self.colloscope
                     .sender()
                     .send(colloscope::ColloscopeInput::ResetSolveConfig)
@@ -2782,13 +2813,7 @@ impl Component for EditorPanel {
         if widgets.main_stack.visible_child_name().as_deref() != Some(target_name) {
             widgets.main_stack.set_visible_child_name(target_name);
         }
-        if widgets.guide_toggle.is_active() != self.onboarding_guide_visible {
-            self.suppress_guide_toggle.set(true);
-            widgets
-                .guide_toggle
-                .set_active(self.onboarding_guide_visible);
-            self.suppress_guide_toggle.set(false);
-        }
+        self.sync_guide_toggle(&widgets.guide_toggle);
         self.sync_sidebar(&widgets.sidebar_list);
     }
 }
@@ -2940,6 +2965,10 @@ impl EditorPanel {
                 self.data = new_state;
             }
         }
+        self.onboarding_guide_relevant = !onboarding_guide::OnboardingStatus::from_params(
+            &self.data.get_data().get_inner_data().params,
+        )
+        .all_ready();
     }
 }
 
