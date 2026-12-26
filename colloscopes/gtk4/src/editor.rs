@@ -197,7 +197,6 @@ pub enum EditorInput {
     ExportMpsWriting(PathBuf),
     ExportMpsSuccessful(PathBuf),
     ExportMpsFailed(PathBuf, String),
-    UpdateIlpProblem(Option<std::sync::Arc<colloscope::IlpProblem>>),
     CreateNewImportScript,
     ReopenImportScriptInAssistant(Box<import_assistant::persistence::LoadedImportPlan>),
     RunManagedImportScript {
@@ -1361,9 +1360,6 @@ impl Component for EditorPanel {
                     ColloscopeOutput::NewColloscope(id, colloscope) => {
                         EditorInput::InstallSolverColloscope(id, colloscope)
                     }
-                    ColloscopeOutput::UpdateIlpProblem(problem) => {
-                        EditorInput::UpdateIlpProblem(problem)
-                    }
                     ColloscopeOutput::PresentParent => EditorInput::PresentParent,
                 });
 
@@ -2507,15 +2503,6 @@ impl Component for EditorPanel {
                 sender
                     .output(EditorOutput::ExportError(path, error))
                     .unwrap();
-            }
-            EditorInput::UpdateIlpProblem(problem) => {
-                let info = problem
-                    .as_ref()
-                    .map(|p| advanced_tools::IlpProblemInfo::from_problem(p.inner()));
-                self.advanced_tools
-                    .emit(advanced_tools::AdvancedToolsInput::UpdateIlpProblemInfo(
-                        info,
-                    ));
             }
             EditorInput::ShowToast(text) => {
                 self.toast_info = Some(ToastInfo::Toast {

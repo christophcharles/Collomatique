@@ -6,8 +6,6 @@ use relm4::gtk::prelude::OrientableExt;
 use relm4::{Component, ComponentController, ComponentParts, ComponentSender, Controller};
 use relm4::{adw, gtk};
 
-use collomatique_constraints_colloscopes::IlpInnerProblem;
-
 use python_packages::python_is_bundled;
 
 mod install_package;
@@ -139,51 +137,6 @@ impl Stats {
     }
 }
 
-/// The size of the current ILP problem, when there is one.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub struct IlpProblemInfo {
-    pub base_variables: usize,
-    pub extra_variables: usize,
-    pub helper_variables: usize,
-    pub user_constraints: usize,
-    pub defining_constraints: usize,
-}
-
-impl IlpProblemInfo {
-    /// The counterpart of [Stats::from_inner_data]: the panel only ever
-    /// receives counters, never the problem itself.
-    pub fn from_problem(problem: &IlpInnerProblem) -> Self {
-        use collomatique_constraints_colloscopes::{ConstraintSource, InternalVar};
-
-        let mut info = IlpProblemInfo::default();
-
-        for var in problem.get_variables().keys() {
-            match var {
-                InternalVar::Base(_) => info.base_variables += 1,
-                InternalVar::Extra(_) => info.extra_variables += 1,
-                InternalVar::Helper { .. } => info.helper_variables += 1,
-            }
-        }
-
-        for (_constraint, source) in problem.get_constraints() {
-            match source {
-                ConstraintSource::User(_) => info.user_constraints += 1,
-                ConstraintSource::DefiningExtra { .. } => info.defining_constraints += 1,
-            }
-        }
-
-        info
-    }
-
-    fn total_variables(&self) -> usize {
-        self.base_variables + self.extra_variables + self.helper_variables
-    }
-
-    fn total_constraints(&self) -> usize {
-        self.user_constraints + self.defining_constraints
-    }
-}
-
 /// What the "Interpréteur Python" section says.
 ///
 /// Read once, in [Component::init]: neither answer can change while the
@@ -205,7 +158,6 @@ impl PythonInfo {
 
 pub struct AdvancedTools {
     stats: Stats,
-    ilp_info: Option<IlpProblemInfo>,
     python: PythonInfo,
     /// Owned here rather than by the editor: installing a module concerns
     /// nothing outside this panel -- it does not touch the document, and there
@@ -219,7 +171,6 @@ pub struct AdvancedTools {
 #[derive(Debug)]
 pub enum AdvancedToolsInput {
     Update(Stats),
-    UpdateIlpProblemInfo(Option<IlpProblemInfo>),
 
     RunPythonScriptClicked,
     OpenPythonConsoleClicked,
@@ -295,31 +246,6 @@ impl AdvancedTools {
         )
     }
 
-    fn ilp_variables_stat(&self) -> String {
-        match &self.ilp_info {
-            Some(info) => format!(
-                "{} ({} de base, {} intermédiaires, {} auxiliaires)",
-                info.total_variables(),
-                info.base_variables,
-                info.extra_variables,
-                info.helper_variables,
-            ),
-            None => String::from("Non calculées"),
-        }
-    }
-
-    fn ilp_constraints_stat(&self) -> String {
-        match &self.ilp_info {
-            Some(info) => format!(
-                "{} ({} du modèle, {} de définition)",
-                info.total_constraints(),
-                info.user_constraints,
-                info.defining_constraints,
-            ),
-            None => String::from("Non calculées"),
-        }
-    }
-
     /// Subtitle under "Interpréteur Python": version, origin, and where extra
     /// modules come from.
     ///
@@ -343,14 +269,6 @@ impl AdvancedTools {
         };
 
         format!("Python {} ({}). {}", self.python.version, origin, packages)
-    }
-
-    fn export_mps_tooltip(&self) -> &'static str {
-        if self.ilp_info.is_some() {
-            "Exporter le problème d'optimisation au format MPS"
-        } else {
-            "Aucun problème ILP calculé pour le moment"
-        }
     }
 }
 
@@ -480,10 +398,7 @@ impl Component for AdvancedTools {
                                 add_suffix = &gtk::Button {
                                     set_valign: gtk::Align::Center,
                                     set_label: "Exporter",
-                                    #[watch]
-                                    set_sensitive: model.ilp_info.is_some(),
-                                    #[watch]
-                                    set_tooltip_text: Some(model.export_mps_tooltip()),
+                                    set_tooltip_text: Some("Exporter le problème d'optimisation au format MPS"),
                                     connect_clicked => AdvancedToolsInput::ExportMpsClicked,
                                 },
                             },
@@ -644,7 +559,7 @@ impl Component for AdvancedTools {
                                 set_halign: gtk::Align::Start,
                                 set_xalign: 0.0,
                                 set_wrap: true,
-                                set_label: "Vue d'ensemble en lecture seule des éléments du document et du problème ILP.",
+                                set_label: "Vue d'ensemble en lecture seule des éléments du document.",
                             },
                         },
 
@@ -889,40 +804,6 @@ impl Component for AdvancedTools {
                                     #[watch]
                                     set_label: &model.ids_stat(),
                                 },
-
-                                attach[0, 14, 1, 1] = &gtk::Label {
-                                    add_css_class: "dimmed",
-                                    set_halign: gtk::Align::Start,
-                                    set_xalign: 0.0,
-                                    set_label: "Variables ILP",
-                                },
-                                attach[1, 14, 1, 1] = &gtk::Label {
-                                    add_css_class: "numeric",
-                                    set_use_markup: false,
-                                    set_halign: gtk::Align::Start,
-                                    set_xalign: 0.0,
-                                    set_hexpand: true,
-                                    set_wrap: true,
-                                    #[watch]
-                                    set_label: &model.ilp_variables_stat(),
-                                },
-
-                                attach[0, 15, 1, 1] = &gtk::Label {
-                                    add_css_class: "dimmed",
-                                    set_halign: gtk::Align::Start,
-                                    set_xalign: 0.0,
-                                    set_label: "Contraintes ILP",
-                                },
-                                attach[1, 15, 1, 1] = &gtk::Label {
-                                    add_css_class: "numeric",
-                                    set_use_markup: false,
-                                    set_halign: gtk::Align::Start,
-                                    set_xalign: 0.0,
-                                    set_hexpand: true,
-                                    set_wrap: true,
-                                    #[watch]
-                                    set_label: &model.ilp_constraints_stat(),
-                                },
                             },
                         },
                     },
@@ -961,7 +842,6 @@ impl Component for AdvancedTools {
 
         let model = AdvancedTools {
             stats: Stats::default(),
-            ilp_info: None,
             python: PythonInfo::read(),
             install_package_dialog,
             mps_workflow,
@@ -975,9 +855,6 @@ impl Component for AdvancedTools {
         match message {
             AdvancedToolsInput::Update(stats) => {
                 self.stats = stats;
-            }
-            AdvancedToolsInput::UpdateIlpProblemInfo(info) => {
-                self.ilp_info = info;
             }
             AdvancedToolsInput::RunPythonScriptClicked => {
                 sender
