@@ -6,6 +6,7 @@ mod group_list_checker;
 pub mod ids;
 mod incremental;
 pub mod ir_builder;
+pub mod ir_solve;
 pub mod tools;
 mod types;
 pub mod vars;
@@ -24,6 +25,9 @@ pub use incremental::build_incremental_epochs;
 pub use ir_builder::{
     ColloscopeIrModel, ObjectiveTag, build_group_lists_ir, build_ir, group_list_pins,
     specialize_for_fixed_group_lists,
+};
+pub use ir_solve::{
+    build_ir_epoch_plan, decode_ir_solution, solve_configured_ir, solve_configured_ir_with_events,
 };
 pub use types::{
     ConstraintDesc, ExtraVarName, InfeasibleConstraint, PreferenceConstraint,

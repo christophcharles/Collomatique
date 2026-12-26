@@ -970,9 +970,10 @@ mod tests {
         }
 
         let assert_sound_against = |prop: &Propagator, sols: &[(Vec<i64>, Vec<i64>)]| {
-            let (exp_min, exp_max) = prop.state.recompute_activities(&compiled);
+            let (exp_min, exp_max, exp_lb) = prop.state.recompute_activities(&compiled);
             assert_eq!(prop.state.min_act, exp_min);
             assert_eq!(prop.state.max_act, exp_max);
+            assert_eq!(prop.state.lb_act, exp_lb);
             for (vals, extras) in sols {
                 for (b_idx, &v) in vals.iter().enumerate() {
                     assert!(

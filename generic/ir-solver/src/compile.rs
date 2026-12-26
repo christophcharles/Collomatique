@@ -183,6 +183,11 @@ pub struct CompiledProblem {
     pub e_lin_exprs: Vec<PropLinExpr>,
     pub node_fwd_extras_offsets: Vec<u32>,
     pub node_fwd_extras: Vec<PropExtraIdx>,
+    /// Latest epoch among all base variables in each propagated node's transitive footprint.
+    /// For base variables `0..num_base_vars`, equals `var_epoch[i]`.
+    pub node_max_epoch: Vec<usize>,
+    /// Latest epoch among all nodes referenced by each compiled constraint (condition + terms).
+    pub constraint_max_epoch: Vec<usize>,
 }
 
 impl CompiledProblem {
@@ -407,8 +412,10 @@ impl CompiledProblem {
 
         let mut fwd_deps_per_extra: Vec<Vec<PropNodeId>> = Vec::with_capacity(prop_to_extra.len());
         let mut fwd_counts = vec![0u32; num_prop_nodes];
+        let mut node_max_epoch = vec![0usize; num_prop_nodes];
+        node_max_epoch[..num_base_vars].copy_from_slice(&var_epoch);
 
-        for &extra_id in &prop_to_extra {
+        for (e_idx, &extra_id) in prop_to_extra.iter().enumerate() {
             let mut deps: Vec<PropNodeId> = Vec::new();
             let compiled_def = match model.extra_def(extra_id) {
                 ExtraDef::BoolAnd(slice) => {
@@ -532,9 +539,12 @@ impl CompiledProblem {
 
             deps.sort_unstable();
             deps.dedup();
+            let mut max_ep = 0usize;
             for &dep in &deps {
                 fwd_counts[dep.index()] += 1;
+                max_ep = max_ep.max(node_max_epoch[dep.index()]);
             }
+            node_max_epoch[num_base_vars + e_idx] = max_ep;
             fwd_deps_per_extra.push(deps);
             extra_defs.push(compiled_def);
         }
@@ -562,6 +572,27 @@ impl CompiledProblem {
             }
         }
 
+        // Sort each node's forward-extra slice by `(extra_max_epoch, extra_idx)` so
+        // epoch-scoped heuristics can stop at the first future-epoch extra in O(1).
+        for n in 0..num_prop_nodes {
+            let start = node_fwd_extras_offsets[n] as usize;
+            let end = node_fwd_extras_offsets[n + 1] as usize;
+            node_fwd_extras[start..end]
+                .sort_unstable_by_key(|&e| (node_max_epoch[num_base_vars + e.index()], e));
+        }
+
+        // Compute latest epoch touched by each compiled constraint (condition + terms).
+        let mut constraint_max_epoch = Vec::with_capacity(constraints.len());
+        for c in &constraints {
+            let mut max_ep = c.cond.map_or(0, |lit| node_max_epoch[lit.node.index()]);
+            let start = c.terms_start as usize;
+            let end = start + c.terms_len as usize;
+            for &(node, _) in &c_terms[start..end] {
+                max_ep = max_ep.max(node_max_epoch[node.index()]);
+            }
+            constraint_max_epoch.push(max_ep);
+        }
+
         Ok(Self {
             num_base_vars,
             num_prop_nodes,
@@ -586,6 +617,8 @@ impl CompiledProblem {
             e_lin_exprs,
             node_fwd_extras_offsets,
             node_fwd_extras,
+            node_max_epoch,
+            constraint_max_epoch,
         })
     }
 
@@ -615,6 +648,12 @@ impl CompiledProblem {
     #[inline]
     pub fn extra_node(&self, extra: PropExtraIdx) -> PropNodeId {
         PropNodeId::new((self.num_base_vars + extra.index()) as u32)
+    }
+
+    /// Latest epoch among all base variables in propagated extra `extra`'s transitive footprint.
+    #[inline]
+    pub fn extra_max_epoch(&self, extra: PropExtraIdx) -> usize {
+        self.node_max_epoch[self.num_base_vars + extra.index()]
     }
 
     #[inline]

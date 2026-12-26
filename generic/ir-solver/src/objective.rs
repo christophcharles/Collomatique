@@ -541,9 +541,14 @@ pub fn demand_pressure(compiled: &CompiledProblem, state: &BoundTrail, node: Pro
         }
     }
 
-    // 2. 1-hop monotone forward extras consuming `node` positively.
+    // 2. 1-hop monotone forward extras consuming `node` positively whose footprint
+    //    completes at or before `node`'s epoch (`node_fwd_extras` is sorted by `extra_max_epoch`).
+    let node_epoch = compiled.node_max_epoch[node.index()];
     let pos_lit = PropBoolLit::pos(node);
     for &e in compiled.node_fwd_extras(node) {
+        if compiled.extra_max_epoch(e) > node_epoch {
+            break;
+        }
         let z = compiled.extra_node(e);
         // Skip extras already fixed to 1 (satisfied) or 0 (cannot become 1).
         if state.lb[z.index()] >= 1 || state.ub[z.index()] <= 0 {
@@ -631,7 +636,7 @@ fn constraint_demand_urgency(
             return 0.0;
         }
     }
-    if state.max_act[c.index()] <= cc.rhs {
+    if state.max_act[c.index()] <= cc.rhs || state.lb_act[c.index()] <= cc.rhs {
         return 0.0;
     }
     let slack = cc.rhs.saturating_sub(state.min_act[c.index()]).max(0);
@@ -939,5 +944,74 @@ mod tests {
         prop.assign_and_propagate(&compiled, n_gii0, 1).unwrap();
         let p_entailed = demand_pressure(&compiled, &prop.state, n_gii0);
         assert!(p_entailed.abs() < 1e-12, "got {p_entailed}");
+    }
+
+    #[test]
+    fn demand_pressure_ignores_satisfied_at_lb_and_future_epoch_extras() {
+        let mut b: IrBuilder<&str, &str, &str> = IrBuilder::new();
+        let x0 = b.declare_base_var("x0", VarKind::Bool).unwrap();
+        let x1 = b.declare_base_var("x1", VarKind::Bool).unwrap();
+        let y = b.declare_base_var("y", VarKind::Bool).unwrap();
+
+        // Coupling constraint: y - x0 - x1 <= 0 (satisfied at lb = 0 until y = 1).
+        let e_couple = b.lin_expr(
+            [
+                (NodeId::Base(y), 1),
+                (NodeId::Base(x0), -1),
+                (NodeId::Base(x1), -1),
+            ],
+            0,
+        );
+        b.add_constraint(ConstraintExpr::Linear(LinPred::leq(e_couple, 0)), "couple");
+
+        // Cross-epoch BoolDot(x0, y) feeding a future-epoch lower bound `z >= 1`.
+        let def_z = b.extra_bool_dot([(
+            BoolLit::Pos(NodeId::Base(x0)),
+            BoolLit::Pos(NodeId::Base(y)),
+        )]);
+        let z = b.define_extra("z", def_z).unwrap();
+        let e_z = b.lin_expr([(NodeId::Extra(z), 1)], 0);
+        // Use y2 so z >= 1 doesn't immediately force x0 = 1 at root.
+        let y2 = b.declare_base_var("y2", VarKind::Bool).unwrap();
+        let e_lb = b.lin_expr([(NodeId::Extra(z), 1), (NodeId::Base(y2), 1)], 0);
+        b.add_constraint(ConstraintExpr::Linear(LinPred::geq(e_lb, 1)), "future_lb");
+        let _ = e_z;
+
+        let model = b.build().unwrap();
+        let plan = EpochPlan {
+            epochs: vec![
+                Epoch {
+                    label: "e0".to_string(),
+                    vars: vec![x0, x1],
+                    visual_week: None,
+                },
+                Epoch {
+                    label: "e1".to_string(),
+                    vars: vec![y, y2],
+                    visual_week: Some(0),
+                },
+            ],
+        };
+        let compiled = CompiledProblem::compile(&model, &plan).unwrap();
+        let mut prop = Propagator::new(&compiled);
+        prop.propagate_root(&compiled).unwrap();
+
+        let n_x0 = PropNodeId::new(x0.as_u32());
+        let n_y = PropNodeId::new(y.as_u32());
+
+        // In epoch 0: `couple` is satisfied at lb (lb_act = 0 <= 0) AND `z` has
+        // `extra_max_epoch == 1 > 0`, so x0 receives zero bogus demand pressure!
+        assert!(
+            demand_pressure(&compiled, &prop.state, n_x0).abs() < 1e-12,
+            "x0 must not receive demand pressure from satisfied-at-lb or future-epoch extras"
+        );
+
+        // Once y = 1: `couple` now has lb_act = 1 > 0, so x0 receives active demand pressure!
+        prop.push_level();
+        prop.assign_and_propagate(&compiled, n_y, 1).unwrap();
+        assert!(
+            demand_pressure(&compiled, &prop.state, n_x0) > 0.0,
+            "x0 must receive demand pressure once y = 1 makes lb_act > rhs"
+        );
     }
 }

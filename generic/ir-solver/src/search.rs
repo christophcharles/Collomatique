@@ -640,45 +640,96 @@ where
     fn compute_wdeg(&self, node: PropNodeId) -> f64 {
         let mut wdeg = self.var_conflict_weights[node.index()];
         let state = &self.prop.state;
+        let node_epoch = self.compiled.node_max_epoch[node.index()];
 
         for &(c, _) in self.compiled.node_constraints(node) {
             let cc = self.compiled.constraints[c.index()];
-            if let Some(cond) = cc.cond
-                && prop_lit_ub(state, cond) == 0
-            {
-                continue;
-            }
+            let cond_active = match cc.cond {
+                Some(cond) => {
+                    let (lo, hi) = prop_lit_bounds(state, cond);
+                    if hi == 0 {
+                        continue;
+                    }
+                    lo == 1
+                }
+                None => true,
+            };
             if state.max_act[c.index()] <= cc.rhs {
                 continue;
             }
             let w = self.constraint_weights[c.index()];
+            let has_lb_deficit = cond_active && state.lb_act[c.index()] > cc.rhs;
+            // Skip untouched future-epoch constraints that are already satisfied at lb
+            // (e.g. cross-epoch coupling inequalities whose future positive vars are still 0).
+            if self.compiled.constraint_max_epoch[c.index()] > node_epoch
+                && !has_lb_deficit
+                && w <= 1.0
+            {
+                continue;
+            }
             wdeg += w;
             if cc.rhs.saturating_sub(state.min_act[c.index()]) <= 1 {
                 wdeg += 2.0 * w;
+            } else if has_lb_deficit {
+                wdeg += w;
             }
         }
 
-        // 1-hop active extras and their incident active constraints.
+        // 1-hop active extras (completing at or before `node`'s epoch) and their incident
+        // active constraints (`node_fwd_extras` is sorted by `extra_max_epoch`).
         for &e in self.compiled.node_fwd_extras(node) {
+            if self.compiled.extra_max_epoch(e) > node_epoch {
+                break;
+            }
             let z = self.compiled.extra_node(e);
             if state.is_fixed(z) {
                 continue;
             }
+            // For `BoolDot`, skip extras where every pair involving `node` already has
+            // its partner fixed to 0 (so `node` cannot influence `z` under current bounds).
+            if let PropExtraDef::BoolDot { start, len } = self.compiled.extra_defs[e.index()] {
+                let mut alive = false;
+                for &(a, b) in self.compiled.extra_pairs(start, len) {
+                    if (a.node == node && prop_lit_bounds(state, b).1 != 0)
+                        || (b.node == node && prop_lit_bounds(state, a).1 != 0)
+                    {
+                        alive = true;
+                        break;
+                    }
+                }
+                if !alive {
+                    continue;
+                }
+            }
             wdeg += 0.5 * self.extra_weights[e.index()];
             for &(c, _) in self.compiled.node_constraints(z) {
                 let cc = self.compiled.constraints[c.index()];
-                if let Some(cond) = cc.cond
-                    && prop_lit_ub(state, cond) == 0
-                {
-                    continue;
-                }
+                let cond_active = match cc.cond {
+                    Some(cond) => {
+                        let (lo, hi) = prop_lit_bounds(state, cond);
+                        if hi == 0 {
+                            continue;
+                        }
+                        lo == 1
+                    }
+                    None => true,
+                };
                 if state.max_act[c.index()] <= cc.rhs {
                     continue;
                 }
                 let w = self.constraint_weights[c.index()];
+                let has_lb_deficit = cond_active && state.lb_act[c.index()] > cc.rhs;
+                if self.compiled.constraint_max_epoch[c.index()] > node_epoch
+                    && !has_lb_deficit
+                    && w <= 1.0
+                {
+                    continue;
+                }
                 wdeg += 0.5 * w;
                 if cc.rhs.saturating_sub(state.min_act[c.index()]) <= 1 {
                     wdeg += w;
+                } else if has_lb_deficit {
+                    wdeg += 0.5 * w;
                 }
             }
         }
@@ -1017,12 +1068,14 @@ fn apply_branch_action(
 }
 
 #[inline]
-fn prop_lit_ub(state: &BoundTrail, lit: PropBoolLit) -> i64 {
+fn prop_lit_bounds(state: &BoundTrail, lit: PropBoolLit) -> (i64, i64) {
     let idx = lit.node.index();
+    let lo = state.lb[idx];
+    let hi = state.ub[idx];
     if !lit.negated {
-        state.ub[idx]
+        (lo, hi)
     } else {
-        1 - state.lb[idx]
+        (1 - hi, 1 - lo)
     }
 }
 

@@ -11,13 +11,15 @@ pub struct BoundChange {
 }
 
 /// Reversible domain bounds `[lb, ub]` and exact incremental constraint activities
-/// (`min_act`, `max_act`) with decision-level and epoch rollback markers.
+/// (`min_act`, `max_act`, `lb_act`) with decision-level and epoch rollback markers.
 #[derive(Debug, Clone)]
 pub struct BoundTrail {
     pub lb: Vec<i64>,
     pub ub: Vec<i64>,
     pub min_act: Vec<i128>,
     pub max_act: Vec<i128>,
+    /// Exact LHS evaluated with every term at its current lower bound (`sum_i a_i * lb_i`).
+    pub lb_act: Vec<i128>,
     pub trail: Vec<BoundChange>,
     pub level_marks: Vec<usize>,
     pub epoch_level_start: Vec<usize>,
@@ -31,13 +33,16 @@ impl BoundTrail {
         let num_c = compiled.num_constraints();
         let mut min_act = Vec::with_capacity(num_c);
         let mut max_act = Vec::with_capacity(num_c);
+        let mut lb_act = Vec::with_capacity(num_c);
 
         for c_idx in 0..num_c {
             let mut min_a = 0i128;
             let mut max_a = 0i128;
+            let mut lb_a = 0i128;
             for &(node, coeff) in compiled.constraint_terms(ConstraintIdx::new(c_idx as u32)) {
                 let lo = lb[node.index()] as i128;
                 let hi = ub[node.index()] as i128;
+                lb_a += coeff * lo;
                 if coeff > 0 {
                     min_a += coeff * lo;
                     max_a += coeff * hi;
@@ -48,6 +53,7 @@ impl BoundTrail {
             }
             min_act.push(min_a);
             max_act.push(max_a);
+            lb_act.push(lb_a);
         }
 
         Self {
@@ -55,6 +61,7 @@ impl BoundTrail {
             ub,
             min_act,
             max_act,
+            lb_act,
             trail: Vec::new(),
             level_marks: Vec::new(),
             epoch_level_start: vec![0; compiled.epochs.len()],
@@ -115,9 +122,13 @@ impl BoundTrail {
         self.lb[idx] = new_lb;
         for &(c, coeff) in compiled.node_constraints(node) {
             if coeff > 0 {
-                self.min_act[c.index()] += coeff * dlb;
+                let delta = coeff * dlb;
+                self.min_act[c.index()] += delta;
+                self.lb_act[c.index()] += delta;
             } else if coeff < 0 {
-                self.max_act[c.index()] += coeff * dlb;
+                let delta = coeff * dlb;
+                self.max_act[c.index()] += delta;
+                self.lb_act[c.index()] += delta;
             }
         }
     }
@@ -183,11 +194,15 @@ impl BoundTrail {
             if dlb != 0 || dub != 0 {
                 for &(c, coeff) in compiled.node_constraints(change.node) {
                     if coeff > 0 {
-                        self.min_act[c.index()] += coeff * dlb;
+                        let d_lo = coeff * dlb;
+                        self.min_act[c.index()] += d_lo;
                         self.max_act[c.index()] += coeff * dub;
+                        self.lb_act[c.index()] += d_lo;
                     } else if coeff < 0 {
+                        let d_lo = coeff * dlb;
                         self.min_act[c.index()] += coeff * dub;
-                        self.max_act[c.index()] += coeff * dlb;
+                        self.max_act[c.index()] += d_lo;
+                        self.lb_act[c.index()] += d_lo;
                     }
                 }
             }
@@ -197,17 +212,23 @@ impl BoundTrail {
         }
     }
 
-    /// Recompute `(min_act, max_act)` from scratch for every constraint (debug/test oracle).
-    pub fn recompute_activities(&self, compiled: &CompiledProblem) -> (Vec<i128>, Vec<i128>) {
+    /// Recompute `(min_act, max_act, lb_act)` from scratch for every constraint (debug/test oracle).
+    pub fn recompute_activities(
+        &self,
+        compiled: &CompiledProblem,
+    ) -> (Vec<i128>, Vec<i128>, Vec<i128>) {
         let num_c = compiled.num_constraints();
         let mut min_a_vec = Vec::with_capacity(num_c);
         let mut max_a_vec = Vec::with_capacity(num_c);
+        let mut lb_a_vec = Vec::with_capacity(num_c);
         for c_idx in 0..num_c {
             let mut min_a = 0i128;
             let mut max_a = 0i128;
+            let mut lb_a = 0i128;
             for &(node, coeff) in compiled.constraint_terms(ConstraintIdx::new(c_idx as u32)) {
                 let lo = self.lb[node.index()] as i128;
                 let hi = self.ub[node.index()] as i128;
+                lb_a += coeff * lo;
                 if coeff > 0 {
                     min_a += coeff * lo;
                     max_a += coeff * hi;
@@ -218,8 +239,9 @@ impl BoundTrail {
             }
             min_a_vec.push(min_a);
             max_a_vec.push(max_a);
+            lb_a_vec.push(lb_a);
         }
-        (min_a_vec, max_a_vec)
+        (min_a_vec, max_a_vec, lb_a_vec)
     }
 }
 
@@ -230,9 +252,10 @@ mod tests {
     use collomatique_model_ir::{BoolLit, ConstraintExpr, IrBuilder, LinPred, NodeId, VarKind};
 
     fn assert_activities_exact(trail: &BoundTrail, compiled: &CompiledProblem) {
-        let (exp_min, exp_max) = trail.recompute_activities(compiled);
+        let (exp_min, exp_max, exp_lb) = trail.recompute_activities(compiled);
         assert_eq!(trail.min_act, exp_min, "min_act drifted");
         assert_eq!(trail.max_act, exp_max, "max_act drifted");
+        assert_eq!(trail.lb_act, exp_lb, "lb_act drifted");
     }
 
     #[test]
@@ -271,6 +294,7 @@ mod tests {
             trail.ub.clone(),
             trail.min_act.clone(),
             trail.max_act.clone(),
+            trail.lb_act.clone(),
         );
 
         // Level 1: multiple tightenings on the same node nx at the same level!
@@ -292,6 +316,7 @@ mod tests {
             trail.ub.clone(),
             trail.min_act.clone(),
             trail.max_act.clone(),
+            trail.lb_act.clone(),
         );
 
         // Level 2: fix nx, ny, nc
@@ -310,8 +335,14 @@ mod tests {
         trail.undo_to_level_with(&compiled, 1, |n| unfixed.push(n));
         assert_eq!(trail.current_level(), 1);
         assert_eq!(
-            (&trail.lb, &trail.ub, &trail.min_act, &trail.max_act),
-            (&snap_l1.0, &snap_l1.1, &snap_l1.2, &snap_l1.3)
+            (
+                &trail.lb,
+                &trail.ub,
+                &trail.min_act,
+                &trail.max_act,
+                &trail.lb_act,
+            ),
+            (&snap_l1.0, &snap_l1.1, &snap_l1.2, &snap_l1.3, &snap_l1.4)
         );
         assert_activities_exact(&trail, &compiled);
         assert!(unfixed.contains(&nx));
@@ -323,8 +354,14 @@ mod tests {
         assert_eq!(trail.current_level(), 0);
         assert!(trail.trail.is_empty());
         assert_eq!(
-            (&trail.lb, &trail.ub, &trail.min_act, &trail.max_act),
-            (&snap_l0.0, &snap_l0.1, &snap_l0.2, &snap_l0.3)
+            (
+                &trail.lb,
+                &trail.ub,
+                &trail.min_act,
+                &trail.max_act,
+                &trail.lb_act,
+            ),
+            (&snap_l0.0, &snap_l0.1, &snap_l0.2, &snap_l0.3, &snap_l0.4)
         );
         assert_activities_exact(&trail, &compiled);
     }
