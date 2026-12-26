@@ -1,6 +1,6 @@
 //! Tests for unified group lists (Step 2 of `docs/plans/unify_group_lists.md`):
 //! 1. Parameterized fixed vs free group-list ILP model: no `StudentInGroup` or
-//!    `StudentAtInterrogationInGroup` variables for fixed lists, concerned-student
+//!    `StudentAtInterrogation` BoolDot helper variables for fixed lists, concerned-student
 //!    set $S(L)$ for free lists, and `StudentAtInterrogation` reduction.
 //! 2. `StudentNotConcernedByGroupList` (Level 4, `!recommends_recompute()`) and
 //!    non-pollution of `StudentsPerGroup*` and `GroupFilledByAscendingOrder`,
@@ -340,7 +340,7 @@ fn build_base_fixture(
 // ============================================================================
 
 #[test]
-fn fixed_group_lists_have_no_student_in_group_or_at_interrogation_in_group_vars() {
+fn fixed_group_lists_have_no_student_in_group_or_bool_dot_helpers() {
     let mut fx = build_base_fixture(2, 3, 2, 3, 2, 3, 3);
     let [s0, s1, s2, s3] = fx.students;
     // Place s0, s1 in group 0, leave s2 unplaced, place non-concerned s3 in group 1.
@@ -360,9 +360,12 @@ fn fixed_group_lists_have_no_student_in_group_or_at_interrogation_in_group_vars(
         assert!(
             !matches!(
                 var,
-                InternalVar::Extra(ExtraVarName::StudentAtInterrogationInGroup { .. })
+                InternalVar::Helper {
+                    owner: ExtraVarName::StudentAtInterrogation { .. },
+                    ..
+                }
             ),
-            "fixed model must contain no StudentAtInterrogationInGroup variable, found {var:?}"
+            "fixed model must contain no StudentAtInterrogation BoolDot helper variable, found {var:?}"
         );
     }
 
@@ -380,18 +383,20 @@ fn fixed_group_lists_have_no_student_in_group_or_at_interrogation_in_group_vars(
         assert!(
             !matches!(
                 var,
-                InternalVar::Extra(ConfiguredExtra::Inner(
-                    ExtraVarName::StudentAtInterrogationInGroup { .. }
-                ))
+                InternalVar::Helper {
+                    owner: ConfiguredExtra::Inner(ExtraVarName::StudentAtInterrogation { .. }),
+                    ..
+                }
             ),
-            "default SolveConfig must contain no StudentAtInterrogationInGroup variable, found {var:?}"
+            "default SolveConfig must contain no StudentAtInterrogation BoolDot helper variable, found {var:?}"
         );
     }
 
     // (c) Direct `build_model` with all lists FREE: StudentInGroup exists ONLY for S(L).
     let free_model = build_model(&fx.inner.params, &BTreeMap::new());
     let mut sig_students_by_list: BTreeMap<GroupListId, BTreeSet<StudentId>> = BTreeMap::new();
-    let mut has_at_interrog_in_group = false;
+    let mut has_at_interrog_extra = false;
+    let mut has_at_interrog_helper = false;
     for var in free_model.problem().get_variables().keys() {
         match var {
             InternalVar::Base(Var::StudentInGroup {
@@ -404,8 +409,14 @@ fn fixed_group_lists_have_no_student_in_group_or_at_interrogation_in_group_vars(
                     .or_default()
                     .insert(*student);
             }
-            InternalVar::Extra(ExtraVarName::StudentAtInterrogationInGroup { .. }) => {
-                has_at_interrog_in_group = true;
+            InternalVar::Extra(ExtraVarName::StudentAtInterrogation { .. }) => {
+                has_at_interrog_extra = true;
+            }
+            InternalVar::Helper {
+                owner: ExtraVarName::StudentAtInterrogation { .. },
+                ..
+            } => {
+                has_at_interrog_helper = true;
             }
             _ => {}
         }
@@ -421,8 +432,12 @@ fn fixed_group_lists_have_no_student_in_group_or_at_interrogation_in_group_vars(
         "unassociated gl_unused has S(L) = empty and must declare no StudentInGroup variables"
     );
     assert!(
-        has_at_interrog_in_group,
-        "free gl_main must instantiate StudentAtInterrogationInGroup extras"
+        has_at_interrog_extra,
+        "free gl_main must instantiate StudentAtInterrogation extras"
+    );
+    assert!(
+        has_at_interrog_helper,
+        "free gl_main must instantiate StudentAtInterrogation BoolDot helpers"
     );
 
     // (d) StudentAtInterrogation in fixed mode:

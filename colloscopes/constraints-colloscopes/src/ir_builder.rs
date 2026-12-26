@@ -1,9 +1,9 @@
 //! Canonical Intermediate Representation (IR) builders for colloscope constraints.
 //!
-//! Unlike the legacy `ilp-modeler` builders, [`build_ir`] depends **exclusively**
-//! on [`Parameters`] — never on a [`Colloscope`](collomatique_state_colloscopes::colloscopes::Colloscope)
-//! or on `fixed_group_lists`. Fixed group-list assignments are injected afterwards
-//! via [`specialize_for_fixed_group_lists`] (using [`IrModel::specialize_filtered`]),
+//! [`build_ir`] depends **exclusively** on [`Parameters`] — never on a
+//! [`Colloscope`](collomatique_state_colloscopes::colloscopes::Colloscope) or on
+//! `fixed_group_lists`. Fixed group-list assignments are injected afterwards via
+//! [`specialize_for_fixed_group_lists`] (using [`IrModel::specialize_filtered`]),
 //! while the programmatic [`ColloscopeEvaluator`](crate::evaluator::ColloscopeEvaluator)
 //! evaluates the canonical IR directly with zero rebuild cost on edits.
 
@@ -36,11 +36,19 @@ use crate::types::{
 };
 use crate::vars::Var;
 
-/// Integer counterpart of [`crate::weights::BASE`] (`100`) used for exact rational
+/// Reference magnitude (`100`) for soft constraint penalties (balancing, limits,
+/// pairings, and incompatibilities), stored as an integer for exact rational
 /// [`collomatique_model_ir::ObjectiveWeight`]s.
+///
+/// Chosen well above `InterrogationCost` (unit weight `1`, see
+/// `ir_builder/misc.rs`) so that soft constraints dominate and interrogation
+/// costs act as a tie-breaker, while staying in the low hundreds for ILP
+/// conditioning. Every family uses a plain weighted sum (no whole-year `L∞`
+/// term) so incremental solving can pick penalties up epoch by epoch; the
+/// rotation families weight each deviation by `BASE_WEIGHT / n` (where `n` is
+/// the subject's active-week count) so each subject contributes `BASE_WEIGHT·Σ|dᵢ|`
+/// independent of year length.
 pub(crate) const BASE_WEIGHT: i64 = 100;
-
-const _: () = assert!(BASE_WEIGHT as f64 == crate::weights::BASE);
 
 /// Tag attached to every [`collomatique_model_ir::ObjectiveTerm`] in a colloscope IR model,
 /// allowing per-family objective breakdown in the programmatic evaluator.

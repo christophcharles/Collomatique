@@ -319,8 +319,8 @@ impl SolveConfig {
     /// lines through `log`.
     ///
     /// Group lists with `recompute: None` are passed directly as fixed lists to
-    /// [`crate::build_model_with_log`], avoiding any `StudentInGroup` or
-    /// `StudentAtInterrogationInGroup` variables for them. The remaining base model is then
+    /// [`crate::build_model_with_log`], avoiding any `StudentInGroup` variables or
+    /// `StudentAtInterrogation` linearization helpers for them. The remaining base model is then
     /// filtered down to the constraints and objective terms that concern the recomputed part of
     /// the problem, non-recomputed interrogation variables are pinned to their current colloscope
     /// values, recomputed opt-in variables are softly anchored to those values, and

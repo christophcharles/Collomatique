@@ -1,16 +1,17 @@
-//! Property-based differential equivalence tests for Step 4 of `docs/plans/solver_revamp.md`.
+//! Property-based differential equivalence tests for `docs/plans/solver_revamp.md`.
 //!
 //! Walks random valid documents using `collomatique-testgen-colloscopes` and at every
 //! probe point verifies:
-//! 1. **Oracle 1**: `ColloscopeEvaluator::check` == legacy `build_model` +
-//!    `checker_solution_from_data_with` + `check_group_lists` + `merge_minimal_blame`.
+//! 1. **Oracle 1**: `ColloscopeEvaluator::check` == ILP checker (`build_model` +
+//!    `checker_solution_from_data_with` + `check_group_lists` + `merge_minimal_blame`).
 //! 2. **Oracle 2**: `ColloscopeEvaluator::check_group_list*` ==
 //!    `group_list_checker::check_group_list*` (both per-list and global, both raw
 //!    `GroupListViolation` sets and `MinimalBlame`).
 //! 3. **Oracle 3**: `ColloscopeEvaluator` hard incompatibility violations ==
 //!    `state-colloscopes::all_incompat_violations` filtered to `IncompatLevel::Hard`.
 //! 4. **IR pipeline smoke**: `build_ir(Full)` -> `specialize_for_fixed_group_lists` ->
-//!    `lower_to_modeler_model` succeeds cleanly on both fixed and random mixed subsets.
+//!    both `lower_to_modeler_model` and `lower_to_ilp_problem` succeed cleanly on
+//!    random mixed subsets.
 
 use std::collections::{BTreeSet, HashSet};
 
@@ -19,8 +20,8 @@ use collomatique_constraints_colloscopes::ids::GlobalWeek;
 use collomatique_constraints_colloscopes::{
     BuildMode, ColloscopeEvaluator, ConstraintDesc, GroupListViolation, MinimalBlame,
     StructuralConstraint, build_ir, build_model, check_group_list, check_group_lists,
-    fixed_all_group_lists, fixed_group_lists_subset, lower_to_modeler_model, merge_minimal_blame,
-    specialize_for_fixed_group_lists,
+    fixed_all_group_lists, fixed_group_lists_subset, lower_to_ilp_problem, lower_to_modeler_model,
+    merge_minimal_blame, specialize_for_fixed_group_lists,
 };
 use collomatique_ilp::solvers::collo_cbc::ColloCbcSolver;
 use collomatique_ilp::solvers::{CallbackSolverModel, ProgressIncumbentInfo, Solver};
@@ -47,7 +48,7 @@ fn check_state_equivalence(rng: &mut ChaCha8Rng, inner: &InnerData) {
     let evaluator = ColloscopeEvaluator::new(params);
     let mut scratch = evaluator.new_scratch();
 
-    // --- Oracle 1: ColloscopeEvaluator::check vs legacy ILP checker + check_group_lists ---
+    // --- Oracle 1: ColloscopeEvaluator::check vs ILP checker + check_group_lists ---
     let eval_blame: HashSet<ConstraintDesc> = evaluator
         .check_with_scratch(colloscope, &mut scratch)
         .iter()
@@ -56,31 +57,31 @@ fn check_state_equivalence(rng: &mut ChaCha8Rng, inner: &InnerData) {
 
     let fixed = fixed_all_group_lists(params, colloscope);
     let fixed_ids: BTreeSet<GroupListId> = fixed.keys().copied().collect();
-    let old_model = build_model(params, &fixed);
+    let ilp_model = build_model(params, &fixed);
     let config = build_complete_config(params, colloscope, &fixed_ids)
         .expect("valid state colloscope must be compatible with params");
     let solver = ColloCbcSolver::new();
-    let sol = old_model
+    let sol = ilp_model
         .checker_solution_from_data_with(&config, |pb| {
             solver
                 .build_model(pb)
                 .solve_with_callback(|progress| progress.incumbent_info().is_none())
                 .config
         })
-        .expect("legacy checker reconstruction must succeed");
-    let legacy_gl_violations = check_group_lists(params, colloscope);
-    let legacy_blame: HashSet<ConstraintDesc> =
-        merge_minimal_blame(sol.minimal_blame(), legacy_gl_violations.clone())
+        .expect("ILP checker reconstruction must succeed");
+    let gl_violations = check_group_lists(params, colloscope);
+    let ilp_blame: HashSet<ConstraintDesc> =
+        merge_minimal_blame(sol.minimal_blame(), gl_violations.clone())
             .iter()
             .cloned()
             .collect();
 
     assert_eq!(
         eval_blame,
-        legacy_blame,
-        "Oracle 1 mismatch!\n  only in evaluator: {:?}\n  only in legacy: {:?}",
-        eval_blame.difference(&legacy_blame).collect::<Vec<_>>(),
-        legacy_blame.difference(&eval_blame).collect::<Vec<_>>(),
+        ilp_blame,
+        "Oracle 1 mismatch!\n  only in evaluator: {:?}\n  only in ILP: {:?}",
+        eval_blame.difference(&ilp_blame).collect::<Vec<_>>(),
+        ilp_blame.difference(&eval_blame).collect::<Vec<_>>(),
     );
 
     // --- Oracle 2: check_group_lists / check_group_list vs group_list_checker ---
@@ -88,9 +89,9 @@ fn check_state_equivalence(rng: &mut ChaCha8Rng, inner: &InnerData) {
         .check_group_lists_violations_with_scratch(colloscope, &mut scratch)
         .into_iter()
         .collect();
-    let legacy_gl_all: HashSet<GroupListViolation> = legacy_gl_violations.into_iter().collect();
+    let checker_gl_all: HashSet<GroupListViolation> = gl_violations.into_iter().collect();
     assert_eq!(
-        eval_gl_all, legacy_gl_all,
+        eval_gl_all, checker_gl_all,
         "Oracle 2 check_group_lists_violations mismatch"
     );
 
@@ -166,7 +167,7 @@ fn check_state_equivalence(rng: &mut ChaCha8Rng, inner: &InnerData) {
         "Oracle 3 Hard incompat mismatch"
     );
 
-    // --- IR Full build + specialize (random subset of fixed group lists) + lower_to_modeler_model ---
+    // --- IR Full build + specialize (random subset of fixed group lists) + both ILP lowerings ---
     let subset_ids: BTreeSet<GroupListId> = params
         .group_lists
         .group_list_map
@@ -176,8 +177,10 @@ fn check_state_equivalence(rng: &mut ChaCha8Rng, inner: &InnerData) {
     let subset_fixed = fixed_group_lists_subset(params, colloscope, &subset_ids);
     let ir_full = build_ir(params, BuildMode::Full);
     let ir_spec = specialize_for_fixed_group_lists(&ir_full, params, &subset_fixed);
-    let _new_model = lower_to_modeler_model(&ir_spec)
-        .expect("IR lowering must succeed on every reachable valid state");
+    let _modeler_model = lower_to_modeler_model(&ir_spec)
+        .expect("lower_to_modeler_model must succeed on every reachable valid state");
+    let _ilp_problem = lower_to_ilp_problem(&ir_spec)
+        .expect("lower_to_ilp_problem must succeed on every reachable valid state");
 }
 
 #[test]

@@ -802,10 +802,13 @@ fn non_saturated_hard_infeasible_soft_feasible_and_excess_semantics() {
         week: GlobalWeek(0),
     };
     let excess_internal = InternalVar::Extra(excess_extra.clone());
+    // `IncompatExcess` is defined via `ExtraDef::MaxZero`, which lowers as a bounded
+    // continuous variable in `[0, max]` (exact at integer vertices since the inner
+    // expression is integer-valued and minimized).
     assert_eq!(
         soft_model.problem().get_variables().get(&excess_internal),
-        Some(&Variable::uinteger().max(2.0)),
-        "IncompatExcess must be declared in problem with Variable::uinteger().max(2.0)"
+        Some(&Variable::continuous().min(0.0).max(2.0)),
+        "IncompatExcess must be declared in problem with Variable::continuous().min(0.0).max(2.0)"
     );
     assert!(
         !soft_model

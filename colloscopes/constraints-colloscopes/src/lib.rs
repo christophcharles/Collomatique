@@ -1,23 +1,14 @@
-mod balancing;
 mod builder;
 pub mod config;
 pub mod convert;
 pub mod evaluator;
-mod extras;
 mod group_list_checker;
-mod groups;
-mod helpers;
 pub mod ids;
 mod incremental;
 pub mod ir_builder;
-mod misc;
-mod pairings;
-mod periodicity;
-mod schedule_structure;
 pub mod tools;
 mod types;
 pub mod vars;
-mod weights;
 
 pub use builder::{
     build_model, build_model_with_log, fixed_all_group_lists, fixed_group_lists_subset,

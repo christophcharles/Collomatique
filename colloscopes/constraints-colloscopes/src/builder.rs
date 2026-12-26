@@ -1,18 +1,13 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::time::Instant;
 
-use crate::ColloscopeModel;
-use crate::extras::build_extras;
-use crate::types::{ConstraintDesc, ExtraVarName};
-use crate::vars::{Var, VarEnv};
-use collomatique_ilp_modeler::Modeler;
-use collomatique_ilp_modeler::bundle::ReifyError;
+use collomatique_model_ir::BuildMode;
 use collomatique_state_colloscopes::colloscope_params::Parameters;
 use collomatique_state_colloscopes::colloscopes::Colloscope;
 use collomatique_state_colloscopes::ids::{GroupListId, StudentId};
 
-pub(crate) type MyModeler<'m> =
-    Modeler<'m, Var, ExtraVarName, ConstraintDesc, VarEnv, ReifyError<Var, ExtraVarName>>;
+use crate::ColloscopeModel;
+use crate::ir_builder::{build_ir, specialize_for_fixed_group_lists};
 
 pub fn fixed_all_group_lists(
     params: &Parameters,
@@ -64,39 +59,47 @@ pub fn build_model_with_log(
 ) -> ColloscopeModel {
     let t_total = Instant::now();
 
-    let env = VarEnv::new(params.clone(), fixed_group_lists.clone());
-
-    let mut modeler: MyModeler<'_> = Modeler::from_described(&env);
-
-    macro_rules! apply {
-        ($name:expr, $bundle:expr) => {{
-            let t = Instant::now();
-            log(&format!("[build_model] Applying bundle: {}...", $name));
-            modeler
-                .apply_bundle($bundle.into_general())
-                .unwrap_or_else(|_| panic!("no duplicate extras from {}", $name));
-            log(&format!(
-                "[build_model] Bundle applied ({:.2?})",
-                t.elapsed()
-            ));
-        }};
-    }
-
-    apply!("extras", build_extras(&env));
-    apply!("groups", crate::groups::build(&env));
-    apply!("schedule_structure", crate::schedule_structure::build(&env));
-    apply!("pairings", crate::pairings::build(&env));
-    apply!("misc", crate::misc::build(&env));
-    apply!("periodicity", crate::periodicity::build(&env));
-    apply!("balancing", crate::balancing::build(&env));
-
-    log("[build_model] Running Modeler::build()...");
+    log("[build_model] Building canonical IR...");
     let t = Instant::now();
-    let model = modeler
-        .build_with_log(&env, log)
-        .unwrap_or_else(|e| panic!("model build should succeed: {:?}", e));
+    let ir = build_ir(params, BuildMode::Full);
+    let ir_stats = ir.stats();
     log(&format!(
-        "[build_model] Modeler::build() complete ({:.2?})",
+        "[build_model] Canonical IR built ({:.2?}: {} base vars, {} extras, {} constraints, {} objectives)",
+        t.elapsed(),
+        ir_stats.num_base_vars,
+        ir_stats.num_extras,
+        ir_stats.num_constraints,
+        ir_stats.num_objectives,
+    ));
+
+    let specialized = if fixed_group_lists.is_empty() {
+        ir
+    } else {
+        log(&format!(
+            "[build_model] Specializing IR for {} fixed group list(s)...",
+            fixed_group_lists.len()
+        ));
+        let t = Instant::now();
+        let spec = specialize_for_fixed_group_lists(&ir, params, fixed_group_lists);
+        let spec_stats = spec.stats();
+        log(&format!(
+            "[build_model] IR specialized ({:.2?}: {} base vars, {} extras, {} constraints, {} objectives)",
+            t.elapsed(),
+            spec_stats.num_base_vars,
+            spec_stats.num_extras,
+            spec_stats.num_constraints,
+            spec_stats.num_objectives,
+        ));
+        spec
+    };
+
+    log("[build_model] Lowering IR to ILP model...");
+    let t = Instant::now();
+    let model =
+        collomatique_model_ir::lower_to_modeler_model_with_log(&specialized, &mut |line| log(line))
+            .unwrap_or_else(|e| panic!("model build should succeed: {:?}", e));
+    log(&format!(
+        "[build_model] Lowering complete ({:.2?})",
         t.elapsed()
     ));
 

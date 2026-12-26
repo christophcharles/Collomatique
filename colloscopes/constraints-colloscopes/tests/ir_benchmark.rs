@@ -18,7 +18,7 @@ use std::time::{Duration, Instant};
 
 use collomatique_constraints_colloscopes::{
     BuildMode, ColloscopeEvaluator, build_ir, build_model, fixed_all_group_lists,
-    lower_to_modeler_model, specialize_for_fixed_group_lists,
+    lower_to_ilp_problem, lower_to_modeler_model, specialize_for_fixed_group_lists,
 };
 use collomatique_state::{AppState, traits::Manager};
 use collomatique_state_colloscopes::balancing::BalancingOptions;
@@ -337,7 +337,7 @@ fn run_scenario(name: &str, params: &Parameters, colloscope: &Colloscope) {
         warmup_blame.len(),
     );
 
-    // Metric 3: build_ir(Full) + specialize + lower_to_modeler_model vs legacy build_model
+    // Metric 3: build_ir(Full) + specialize + lower_to_modeler_model / lower_to_ilp_problem / build_model
     let fixed = fixed_all_group_lists(params, colloscope);
 
     let t0 = Instant::now();
@@ -351,19 +351,22 @@ fn run_scenario(name: &str, params: &Parameters, colloscope: &Colloscope) {
     let spec_stats = ir_spec.stats();
 
     let t0 = Instant::now();
-    let new_model = lower_to_modeler_model(&ir_spec).expect("lower_to_modeler_model succeeds");
-    let dt_lower = t0.elapsed();
-    let dt_ir_total = dt_ir_full + dt_spec + dt_lower;
+    let modeler_model = lower_to_modeler_model(&ir_spec).expect("lower_to_modeler_model succeeds");
+    let dt_lower_modeler = t0.elapsed();
 
     let t0 = Instant::now();
-    let old_model = build_model(params, &fixed);
-    let dt_legacy = t0.elapsed();
+    let ilp_problem = lower_to_ilp_problem(&ir_spec).expect("lower_to_ilp_problem succeeds");
+    let dt_lower_ilp = t0.elapsed();
 
-    let new_mstats = new_model.stats();
-    let old_mstats = old_model.stats();
+    let t0 = Instant::now();
+    let built_model = build_model(params, &fixed);
+    let dt_build_model = t0.elapsed();
+
+    let modeler_mstats = modeler_model.stats();
+    let built_mstats = built_model.stats();
 
     println!(
-        "[Metric 3] IR Full build:               {} (base={}, extras={}, constraints={}, objectives={})",
+        "[Metric 3] build_ir(Full):              {} (base={}, extras={}, constraints={}, objectives={})",
         fmt_ms(dt_ir_full),
         full_stats.num_base_vars,
         full_stats.num_extras,
@@ -371,7 +374,7 @@ fn run_scenario(name: &str, params: &Parameters, colloscope: &Colloscope) {
         full_stats.num_objectives,
     );
     println!(
-        "[Metric 3] IR specialize(fixed):        {} (base={}, extras={}, constraints={}, objectives={})",
+        "[Metric 3] specialize(fixed):           {} (base={}, extras={}, constraints={}, objectives={})",
         fmt_ms(dt_spec),
         spec_stats.num_base_vars,
         spec_stats.num_extras,
@@ -379,32 +382,30 @@ fn run_scenario(name: &str, params: &Parameters, colloscope: &Colloscope) {
         spec_stats.num_objectives,
     );
     println!(
-        "[Metric 3] IR lower_to_modeler_model(): {}",
-        fmt_ms(dt_lower),
+        "[Metric 3] lower_to_modeler_model():    {} (problem vars={}, rows={}, base={}, user_rows={}, c_extras={}, o_extras={})",
+        fmt_ms(dt_lower_modeler),
+        modeler_model.problem().get_variables().len(),
+        modeler_model.problem().get_constraints().len(),
+        modeler_mstats.base_variable_count,
+        modeler_mstats.user_constraint_count,
+        modeler_mstats.constraint_extra_count,
+        modeler_mstats.objective_extra_count,
     );
     println!(
-        "[Metric 3] IR pipeline TOTAL:           {} (problem vars={}, rows={}, base={}, user_rows={}, c_extras={}, o_extras={})",
-        fmt_ms(dt_ir_total),
-        new_model.problem().get_variables().len(),
-        new_model.problem().get_constraints().len(),
-        new_mstats.base_variable_count,
-        new_mstats.user_constraint_count,
-        new_mstats.constraint_extra_count,
-        new_mstats.objective_extra_count,
+        "[Metric 3] lower_to_ilp_problem():      {} (problem vars={}, rows={})",
+        fmt_ms(dt_lower_ilp),
+        ilp_problem.get_variables().len(),
+        ilp_problem.get_constraints().len(),
     );
     println!(
-        "[Metric 3] Legacy build_model():        {} (problem vars={}, rows={}, base={}, user_rows={}, c_extras={}, o_extras={})",
-        fmt_ms(dt_legacy),
-        old_model.problem().get_variables().len(),
-        old_model.problem().get_constraints().len(),
-        old_mstats.base_variable_count,
-        old_mstats.user_constraint_count,
-        old_mstats.constraint_extra_count,
-        old_mstats.objective_extra_count,
-    );
-    println!(
-        "[Metric 3] Speedup (Legacy / IR total): {:.2}x",
-        dt_legacy.as_secs_f64() / dt_ir_total.as_secs_f64(),
+        "[Metric 3] build_model() (end-to-end):  {} (problem vars={}, rows={}, base={}, user_rows={}, c_extras={}, o_extras={})",
+        fmt_ms(dt_build_model),
+        built_model.problem().get_variables().len(),
+        built_model.problem().get_constraints().len(),
+        built_mstats.base_variable_count,
+        built_mstats.user_constraint_count,
+        built_mstats.constraint_extra_count,
+        built_mstats.objective_extra_count,
     );
 }
 

@@ -1,6 +1,6 @@
-//! Differential equivalence oracles for Step 4 of `docs/plans/solver_revamp.md`:
+//! Differential equivalence oracles for `docs/plans/solver_revamp.md`:
 //!
-//! 1. **Oracle 1**: `ColloscopeEvaluator::check` vs legacy ILP checker
+//! 1. **Oracle 1**: `ColloscopeEvaluator::check` vs ILP checker
 //!    (`build_model` + `checker_solution_from_data` + `check_group_lists` + `merge_minimal_blame`)
 //!    on `examples/*`, all `tests/fixtures/*`, and synthetic fixtures covering every constraint family.
 //! 2. **Oracle 2**: `ColloscopeEvaluator::check_group_list*` vs `group_list_checker::check_group_list*`
@@ -8,10 +8,11 @@
 //!    unassociated group lists).
 //! 3. **Oracle 3**: `ColloscopeEvaluator` vs `state-colloscopes::all_incompat_violations` on
 //!    `IncompatLevel::Hard` (saturated, non-saturated, Soft/NotEnforced overrides, and `examples/*`).
-//! 4. **Oracle 4**: `lower_to_modeler_model(specialize_for_fixed_group_lists(build_ir(Full)))`
-//!    vs legacy `build_model` with `ColloCbcSolver` on fixed, free, mixed, invalid-fixed,
-//!    infeasible, and every soft objective family, verifying optimal objective equality AND
-//!    `ColloscopeEvaluator::eval_objective` / `eval_objective_by_tag` parity!
+//! 4. **Oracle 4**: `build_model` (`lower_to_modeler_model` path) vs direct
+//!    `lower_to_ilp_problem` (pure `collomatique_ilp::Problem` path) with `ColloCbcSolver` on
+//!    fixed, free, mixed, invalid-fixed, infeasible, and every soft objective family, verifying
+//!    optimal objective equality AND `ColloscopeEvaluator::check` / `eval_objective` /
+//!    `eval_objective_by_tag` parity!
 
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::num::NonZeroU32;
@@ -23,11 +24,13 @@ use collomatique_constraints_colloscopes::ids::GlobalWeek;
 use collomatique_constraints_colloscopes::{
     BuildMode, ColloscopeEvaluator, ConstraintDesc, GroupListViolation, MinimalBlame, ObjectiveTag,
     StructuralConstraint, build_ir, build_model, check_group_list, check_group_lists,
-    fixed_all_group_lists, fixed_group_lists_subset, lower_to_modeler_model, merge_minimal_blame,
+    fixed_all_group_lists, fixed_group_lists_subset, lower_to_ilp_problem, merge_minimal_blame,
     specialize_for_fixed_group_lists,
 };
+use collomatique_ilp::ConfigData;
 use collomatique_ilp::solvers::collo_cbc::ColloCbcSolver;
-use collomatique_ilp::solvers::{CallbackSolverModel, ProgressIncumbentInfo, Solver};
+use collomatique_ilp::solvers::{CallbackSolverModel, ProgressIncumbentInfo, Solver, SolverModel};
+use collomatique_model_ir::IlpVar;
 use collomatique_state::{AppState, traits::Manager};
 use collomatique_state_colloscopes::balancing::BalancingOptions;
 use collomatique_state_colloscopes::colloscope_params::Parameters;
@@ -221,7 +224,7 @@ fn load_collomatique_files(dir: PathBuf) -> Vec<(String, InnerData)> {
         .collect()
 }
 
-fn old_check_blame_with_model(
+fn ilp_check_blame_with_model(
     model: &collomatique_constraints_colloscopes::ColloscopeModel,
     params: &Parameters,
     colloscope: &Colloscope,
@@ -237,7 +240,7 @@ fn old_check_blame_with_model(
                 .solve_with_callback(|progress| progress.incumbent_info().is_none())
                 .config
         })
-        .expect("legacy checker reconstruction should succeed");
+        .expect("ILP checker reconstruction should succeed");
     let ilp_blame = sol.minimal_blame();
     let gl_violations = check_group_lists(params, colloscope);
     merge_minimal_blame(ilp_blame, gl_violations)
@@ -246,11 +249,11 @@ fn old_check_blame_with_model(
         .collect()
 }
 
-fn old_check_blame(params: &Parameters, colloscope: &Colloscope) -> HashSet<ConstraintDesc> {
+fn ilp_check_blame(params: &Parameters, colloscope: &Colloscope) -> HashSet<ConstraintDesc> {
     let fixed = fixed_all_group_lists(params, colloscope);
     let fixed_ids: BTreeSet<GroupListId> = fixed.keys().copied().collect();
     let model = build_model(params, &fixed);
-    old_check_blame_with_model(&model, params, colloscope, &fixed_ids)
+    ilp_check_blame_with_model(&model, params, colloscope, &fixed_ids)
 }
 
 fn assert_oracle1_matches(label: &str, params: &Parameters, colloscope: &Colloscope) {
@@ -267,13 +270,13 @@ fn assert_oracle1_matches(label: &str, params: &Parameters, colloscope: &Collosc
         "[{label}] check() vs check_with_scratch() mismatch"
     );
 
-    let legacy_blame = old_check_blame(params, colloscope);
+    let ilp_blame = ilp_check_blame(params, colloscope);
     assert_eq!(
         eval_blame,
-        legacy_blame,
-        "[{label}] Oracle 1 mismatch!\n  only in evaluator: {:?}\n  only in legacy: {:?}",
-        eval_blame.difference(&legacy_blame).collect::<Vec<_>>(),
-        legacy_blame.difference(&eval_blame).collect::<Vec<_>>(),
+        ilp_blame,
+        "[{label}] Oracle 1 mismatch!\n  only in evaluator: {:?}\n  only in ILP: {:?}",
+        eval_blame.difference(&ilp_blame).collect::<Vec<_>>(),
+        ilp_blame.difference(&eval_blame).collect::<Vec<_>>(),
     );
 }
 
@@ -400,56 +403,58 @@ fn assert_oracle4_solve_matches(
 ) -> Option<(f64, Colloscope, HashMap<ObjectiveTag, f64>)> {
     let solver = ColloCbcSolver::new();
 
-    let old_model = build_model(params, fixed_group_lists);
-    let old_sol = old_model.solve(&solver);
+    // Path A: `build_model` (canonical IR -> specialize -> `lower_to_modeler_model`).
+    let modeler_model = build_model(params, fixed_group_lists);
+    let modeler_sol = modeler_model.solve(&solver);
 
+    // Path B: direct `lower_to_ilp_problem` (canonical IR -> specialize -> pure `collomatique_ilp::Problem`).
     let ir = build_ir(params, BuildMode::Full);
     let spec = specialize_for_fixed_group_lists(&ir, params, fixed_group_lists);
-    let new_model = lower_to_modeler_model(&spec).expect("IR lowering should succeed");
-    let new_sol = new_model.solve(&solver);
+    let ilp_problem = lower_to_ilp_problem(&spec).expect("direct ILP lowering should succeed");
+    let ilp_sol = solver.build_model(&ilp_problem).solve();
 
     assert_eq!(
-        old_sol.is_some(),
-        new_sol.is_some(),
-        "[{label}] Oracle 4 feasibility mismatch (old={}, new={})",
-        old_sol.is_some(),
-        new_sol.is_some(),
+        modeler_sol.is_some(),
+        ilp_sol.is_some(),
+        "[{label}] Oracle 4 feasibility mismatch (modeler={}, direct_ilp={})",
+        modeler_sol.is_some(),
+        ilp_sol.is_some(),
     );
 
-    let (old_fs, new_fs) = match (old_sol, new_sol) {
-        (Some(o), Some(n)) => (o, n),
+    let (modeler_fs, ilp_cfg) = match (modeler_sol, ilp_sol) {
+        (Some(m), Some(i)) => (m, i),
         (None, None) => return None,
         _ => unreachable!(),
     };
 
-    let old_obj = old_fs.into_solution().eval();
-    let new_data = new_fs.get_data();
-    let new_obj = new_fs.into_solution().eval();
+    let modeler_data = modeler_fs.get_data();
+    let modeler_obj = modeler_fs.into_solution().eval();
+    let ilp_obj = ilp_cfg.eval();
 
     assert!(
-        (old_obj - new_obj).abs() < 1e-4,
-        "[{label}] Oracle 4 optimal objective mismatch: old={old_obj}, new={new_obj}"
+        (modeler_obj - ilp_obj).abs() < 1e-4,
+        "[{label}] Oracle 4 optimal objective mismatch: modeler={modeler_obj}, direct_ilp={ilp_obj}"
     );
 
     if !expect_valid_fixed_groups {
-        return Some((new_obj, Colloscope::default(), HashMap::new()));
+        return Some((modeler_obj, Colloscope::default(), HashMap::new()));
     }
 
-    let colloscope = build_colloscope(params, &new_data, fixed_group_lists)
-        .expect("reconstructing Colloscope from IR optimal solution should succeed");
+    let colloscope = build_colloscope(params, &modeler_data, fixed_group_lists)
+        .expect("reconstructing Colloscope from modeler optimal solution should succeed");
 
     let eval_full = ColloscopeEvaluator::new_with_mode(params, BuildMode::Full);
     let blame = eval_full.check(&colloscope);
     assert!(
         blame.is_empty(),
-        "[{label}] optimal solution must have zero constraint violations, got: {:?}",
+        "[{label}] modeler optimal solution must have zero constraint violations, got: {:?}",
         blame.iter().collect::<Vec<_>>()
     );
 
     let eval_obj = eval_full.eval_objective(&colloscope);
     assert!(
-        (eval_obj - new_obj).abs() < 1e-4,
-        "[{label}] ColloscopeEvaluator::eval_objective ({eval_obj}) != CBC optimal ({new_obj})"
+        (eval_obj - modeler_obj).abs() < 1e-4,
+        "[{label}] ColloscopeEvaluator::eval_objective ({eval_obj}) != CBC optimal ({modeler_obj})"
     );
 
     let by_tag = eval_full.eval_objective_by_tag(&colloscope);
@@ -459,7 +464,29 @@ fn assert_oracle4_solve_matches(
         "[{label}] sum of eval_objective_by_tag ({tag_sum}) != eval_objective ({eval_obj})"
     );
 
-    Some((new_obj, colloscope, by_tag))
+    // Also decode the direct `lower_to_ilp_problem` solution and verify 0 violations + matching objective.
+    let mut ilp_base_data = ConfigData::new();
+    for (var, _) in spec.base_vars() {
+        let val = ilp_cfg
+            .get(IlpVar::Base(var.clone()))
+            .expect("base var present in direct ILP solution");
+        ilp_base_data = ilp_base_data.set(var.clone(), val);
+    }
+    let ilp_colloscope = build_colloscope(params, &ilp_base_data, fixed_group_lists)
+        .expect("reconstructing Colloscope from direct ILP optimal solution should succeed");
+    let ilp_blame = eval_full.check(&ilp_colloscope);
+    assert!(
+        ilp_blame.is_empty(),
+        "[{label}] direct ILP optimal solution must have zero constraint violations, got: {:?}",
+        ilp_blame.iter().collect::<Vec<_>>()
+    );
+    let ilp_eval_obj = eval_full.eval_objective(&ilp_colloscope);
+    assert!(
+        (ilp_eval_obj - ilp_obj).abs() < 1e-4,
+        "[{label}] ColloscopeEvaluator::eval_objective ({ilp_eval_obj}) != direct ILP optimal ({ilp_obj})"
+    );
+
+    Some((modeler_obj, colloscope, by_tag))
 }
 
 // ===========================================================================
@@ -476,11 +503,11 @@ fn oracle1_oracle2_oracle3_on_examples_and_all_fixtures() {
     for (name, inner) in files {
         let params = &inner.params;
         // All 3 variants below share the exact same Parameters and group-list placements,
-        // so build the legacy model and ColloscopeEvaluator ONCE per document and reuse
+        // so build the ILP model and ColloscopeEvaluator ONCE per document and reuse
         // both (also verifying zero-rebuild ColloscopeEvalScratch reuse across edits!).
         let fixed = fixed_all_group_lists(params, &inner.colloscope);
         let fixed_ids: BTreeSet<GroupListId> = fixed.keys().copied().collect();
-        let old_model = build_model(params, &fixed);
+        let ilp_model = build_model(params, &fixed);
         let evaluator = ColloscopeEvaluator::new(params);
         let mut scratch = evaluator.new_scratch();
 
@@ -540,13 +567,13 @@ fn oracle1_oracle2_oracle3_on_examples_and_all_fixtures() {
                 .iter()
                 .cloned()
                 .collect();
-            let legacy_blame = old_check_blame_with_model(&old_model, params, collo, &fixed_ids);
+            let ilp_blame = ilp_check_blame_with_model(&ilp_model, params, collo, &fixed_ids);
             assert_eq!(
                 eval_blame,
-                legacy_blame,
-                "[{label}] Oracle 1 mismatch!\n  only in evaluator: {:?}\n  only in legacy: {:?}",
-                eval_blame.difference(&legacy_blame).collect::<Vec<_>>(),
-                legacy_blame.difference(&eval_blame).collect::<Vec<_>>(),
+                ilp_blame,
+                "[{label}] Oracle 1 mismatch!\n  only in evaluator: {:?}\n  only in ILP: {:?}",
+                eval_blame.difference(&ilp_blame).collect::<Vec<_>>(),
+                ilp_blame.difference(&eval_blame).collect::<Vec<_>>(),
             );
             assert_oracle3_incompats_matches(&label, params, collo);
         }
