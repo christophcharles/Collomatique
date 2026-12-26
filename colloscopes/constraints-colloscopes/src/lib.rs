@@ -14,8 +14,8 @@ pub use builder::{
     build_model, build_model_with_log, fixed_all_group_lists, fixed_group_lists_subset,
 };
 pub use config::{
-    ConfiguredConstraintDesc, ConfiguredExtra, GroupListRecompute, GroupListSolveData,
-    PeriodSolveData, SolveConfig,
+    ConfiguredConstraintDesc, ConfiguredExtra, ConfiguredObjectiveTag, GroupListRecompute,
+    GroupListSolveData, PeriodSolveData, SolveConfig,
 };
 pub use evaluator::{
     ColloscopeEvalScratch, ColloscopeEvaluator, ConfiguredColloscopeEvaluator,
@@ -38,12 +38,15 @@ pub use collomatique_ilp_modeler::{
     ViolationImplication,
 };
 pub use collomatique_model_ir::{
-    BuildMode, CompiledEvaluator, EvalScratch, IrModel, lower_to_ilp_problem,
+    BuildMode, CompiledEvaluator, EvalScratch, IrModel, IrStats, lower_to_ilp_problem,
     lower_to_modeler_model, lower_to_modeler_model_with_log,
 };
 pub use vars::Var;
 
 pub type ColloscopeModel = Model<Var, ExtraVarName, ConstraintDesc>;
+/// Configured IR model produced by [`SolveConfig::build_ir`].
+pub type ConfiguredIrModel =
+    IrModel<Var, ConfiguredExtra, ConfiguredConstraintDesc, ConfiguredObjectiveTag>;
 /// The model produced by [`SolveConfig::build_model`]: the base [`ColloscopeModel`]'s
 /// variable/constraint spaces extended with the configuration wrappers
 /// ([`ConfiguredExtra`] penalty variables and [`ConfiguredConstraintDesc`] pin/anchor

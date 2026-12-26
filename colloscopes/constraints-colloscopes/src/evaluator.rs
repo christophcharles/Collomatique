@@ -10,15 +10,14 @@ use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 
 use collomatique_ilp_modeler::ConstraintSource;
 use collomatique_model_ir::{
-    BaseVarId, BuildMode, CompiledEvaluator, ConstraintId, EvalScratch, MinimalBlame,
+    BaseVarId, BuildMode, CompiledEvaluator, ConstraintId, EvalScratch, MinimalBlame, VarKind,
 };
 use collomatique_state_colloscopes::colloscope_params::Parameters;
 use collomatique_state_colloscopes::colloscopes::Colloscope;
 use collomatique_state_colloscopes::ids::{GroupListId, SlotId, StudentId, WeekId};
 use ordered_float::OrderedFloat;
 
-use crate::ConfiguredColloscopeModel;
-use crate::config::ConfiguredConstraintDesc;
+use crate::config::{ConfiguredConstraintDesc, ConfiguredObjectiveTag};
 use crate::convert::ConvertError;
 use crate::group_list_checker::GroupListViolation;
 use crate::ir_builder::{
@@ -30,6 +29,7 @@ use crate::types::{
     StructuralConstraint,
 };
 use crate::vars::Var;
+use crate::{ConfiguredColloscopeModel, ConfiguredIrModel};
 
 /// Reusable scratch buffers for [`ColloscopeEvaluator`] evaluations.
 ///
@@ -399,46 +399,31 @@ impl GroupListsCore {
     }
 }
 
-/// Programmatic constraint checker and objective evaluator for a fixed [`Parameters`].
 #[derive(Debug, Clone)]
-pub struct ColloscopeEvaluator {
-    full_eval: CompiledEvaluator<Var, ConstraintDesc, ObjectiveTag>,
-    gl_core: GroupListsCore,
-    /// Per group list: `(group_count, concerned student -> starting offset in full_eval)`.
-    full_group_lists: HashMap<GroupListId, (usize, HashMap<StudentId, usize>)>,
+struct EncodedGroupList {
+    group_count: usize,
+    student_offsets: HashMap<StudentId, usize>,
+}
+
+/// Shared zero-allocation base-variable encoder and structural validator for
+/// [`ColloscopeEvaluator`] and [`ConfiguredColloscopeEvaluator`].
+#[derive(Debug, Clone)]
+struct BaseVarEncoder {
+    num_base_vars: usize,
+    /// Maps free group lists present in `base_vars` to their contiguous offsets.
+    group_lists: HashMap<GroupListId, EncodedGroupList>,
     slot_index: HashMap<SlotId, usize>,
     week_index: HashMap<WeekId, usize>,
     num_weeks: usize,
     /// Flat 2D table `[slot_idx * num_weeks + week_idx] -> Option<(base_offset, group_count)>`
-    /// into `full_eval`'s base-variable array.
+    /// into the evaluator's base-variable array.
     cell_offsets: Vec<Option<(usize, usize)>>,
 }
 
-impl ColloscopeEvaluator {
-    /// Compile an evaluator in [`BuildMode::CheckerOnly`] (omitting objective terms and
-    /// objective-only extras for minimal build and evaluation cost).
-    pub fn new(params: &Parameters) -> Self {
-        Self::new_with_mode(params, BuildMode::CheckerOnly)
-    }
-
-    /// Compile an evaluator with an explicit [`BuildMode`] (`CheckerOnly` or `Full`).
-    ///
-    /// Use [`BuildMode::Full`] when calling [`Self::eval_objective`] or
-    /// [`Self::eval_objective_by_tag`].
-    pub fn new_with_mode(params: &Parameters, mode: BuildMode) -> Self {
-        let full_eval = build_ir(params, mode).into_evaluator();
-        let gl_core = GroupListsCore::new(params, None);
-
-        let mut full_group_lists: HashMap<GroupListId, (usize, HashMap<StudentId, usize>)> =
-            HashMap::with_capacity(params.group_lists.group_list_map.len());
-        for (gl_id, gl) in params.group_lists.group_list_map.iter() {
-            let group_count = gl.params().group_names.len();
-            let cap = gl_core
-                .group_lists
-                .get(&gl_id)
-                .map_or(0, |meta| meta.student_offsets.len());
-            full_group_lists.insert(gl_id, (group_count, HashMap::with_capacity(cap)));
-        }
+impl BaseVarEncoder {
+    fn from_base_vars(params: &Parameters, base_vars: &[(Var, VarKind)]) -> Self {
+        let num_base_vars = base_vars.len();
+        let mut group_lists: HashMap<GroupListId, EncodedGroupList> = HashMap::new();
 
         // Dense slot and week indices for O(1) GroupInInterrogation encoding.
         let mut slot_index = HashMap::new();
@@ -455,23 +440,34 @@ impl ColloscopeEvaluator {
         let num_weeks = week_index.len();
         let mut cell_offsets: Vec<Option<(usize, usize)>> = vec![None; num_slots * num_weeks];
 
-        // Single linear pass over full_eval base variables to populate contiguous offsets.
-        for (idx, (var, _kind)) in full_eval.base_vars().iter().enumerate() {
+        // Single linear pass over base variables to populate contiguous offsets.
+        for (idx, (var, _kind)) in base_vars.iter().enumerate() {
             match var {
                 Var::StudentInGroup {
                     group_list,
                     student,
                     group,
                 } => {
-                    let (_group_count, student_offsets) = full_group_lists
-                        .get_mut(group_list)
-                        .expect("StudentInGroup references known group list");
+                    let entry = group_lists.entry(*group_list).or_insert_with(|| {
+                        let group_count = params
+                            .group_lists
+                            .group_list_map
+                            .get(group_list)
+                            .expect("StudentInGroup references known group list")
+                            .params()
+                            .group_names
+                            .len();
+                        EncodedGroupList {
+                            group_count,
+                            student_offsets: HashMap::new(),
+                        }
+                    });
                     let g_idx = group.index();
                     if g_idx == 0 {
-                        student_offsets.insert(*student, idx);
+                        entry.student_offsets.insert(*student, idx);
                     } else {
                         debug_assert_eq!(
-                            student_offsets[student] + g_idx,
+                            entry.student_offsets[student] + g_idx,
                             idx,
                             "StudentInGroup base vars must be contiguous per (group_list, student)"
                         );
@@ -500,9 +496,8 @@ impl ColloscopeEvaluator {
         }
 
         Self {
-            full_eval,
-            gl_core,
-            full_group_lists,
+            num_base_vars,
+            group_lists,
             slot_index,
             week_index,
             num_weeks,
@@ -510,37 +505,51 @@ impl ColloscopeEvaluator {
         }
     }
 
-    /// Allocate a reusable [`ColloscopeEvalScratch`] sized for this evaluator.
-    pub fn new_scratch(&self) -> ColloscopeEvalScratch {
-        ColloscopeEvalScratch {
-            full_base_values: vec![0; self.full_eval.num_base_vars()],
-            full_eval_scratch: self.full_eval.new_scratch(),
-            gl_base_values: vec![0; self.gl_core.eval.num_base_vars()],
-            gl_eval_scratch: self.gl_core.eval.new_scratch(),
+    fn encode(&self, colloscope: &Colloscope, buf: &mut Vec<i64>) {
+        if buf.len() != self.num_base_vars {
+            buf.resize(self.num_base_vars, 0);
+        }
+        buf.fill(0);
+
+        for (gl_id, placements) in colloscope.group_lists_iter() {
+            let Some(gl) = self.group_lists.get(&gl_id) else {
+                continue;
+            };
+            if gl.group_count == 0 {
+                continue;
+            }
+            for (&student, &g) in placements {
+                let g = g as usize;
+                if g < gl.group_count
+                    && let Some(&offset) = gl.student_offsets.get(&student)
+                {
+                    buf[offset + g] = 1;
+                }
+            }
+        }
+
+        if self.num_weeks > 0 {
+            for ((slot_id, week_id), assigned_groups) in colloscope.iter() {
+                let (Some(&si), Some(&wi)) =
+                    (self.slot_index.get(&slot_id), self.week_index.get(&week_id))
+                else {
+                    continue;
+                };
+                let Some((offset, group_count)) = self.cell_offsets[si * self.num_weeks + wi]
+                else {
+                    continue;
+                };
+                for &g in assigned_groups {
+                    let g = g as usize;
+                    if g < group_count {
+                        buf[offset + g] = 1;
+                    }
+                }
+            }
         }
     }
 
-    /// Access the underlying compiled evaluator for the full colloscope model.
-    #[inline]
-    pub fn full_evaluator(&self) -> &CompiledEvaluator<Var, ConstraintDesc, ObjectiveTag> {
-        &self.full_eval
-    }
-
-    /// Access the underlying compiled evaluator for the pure group-lists model.
-    #[inline]
-    pub fn group_lists_evaluator(&self) -> &CompiledEvaluator<Var, ConstraintDesc, ObjectiveTag> {
-        &self.gl_core.eval
-    }
-
-    /// Validate that `colloscope` is structurally compatible with `params` and
-    /// agrees exactly with `fixed_group_lists`.
-    ///
-    /// Rejects unknown group lists/students/slots/weeks, out-of-range group indices,
-    /// disagreements with `fixed_group_lists`, and interrogations placed on impossible
-    /// or unassociated/zero-group `(slot, week)` cells. Existing students who are not
-    /// concerned by a free group list are accepted here (and reported as
-    /// `StudentNotConcernedByGroupList` violations during checking).
-    pub fn validate_compatible(
+    fn validate_compatible(
         &self,
         params: &Parameters,
         colloscope: &Colloscope,
@@ -591,6 +600,78 @@ impl ColloscopeEvaluator {
         }
 
         Ok(())
+    }
+}
+
+/// Programmatic constraint checker and objective evaluator for a fixed [`Parameters`].
+#[derive(Debug, Clone)]
+pub struct ColloscopeEvaluator {
+    full_eval: CompiledEvaluator<Var, ConstraintDesc, ObjectiveTag>,
+    gl_core: GroupListsCore,
+    encoder: BaseVarEncoder,
+}
+
+impl ColloscopeEvaluator {
+    /// Compile an evaluator in [`BuildMode::CheckerOnly`] (omitting objective terms and
+    /// objective-only extras for minimal build and evaluation cost).
+    pub fn new(params: &Parameters) -> Self {
+        Self::new_with_mode(params, BuildMode::CheckerOnly)
+    }
+
+    /// Compile an evaluator with an explicit [`BuildMode`] (`CheckerOnly` or `Full`).
+    ///
+    /// Use [`BuildMode::Full`] when calling [`Self::eval_objective`] or
+    /// [`Self::eval_objective_by_tag`].
+    pub fn new_with_mode(params: &Parameters, mode: BuildMode) -> Self {
+        let full_eval = build_ir(params, mode).into_evaluator();
+        let gl_core = GroupListsCore::new(params, None);
+        let encoder = BaseVarEncoder::from_base_vars(params, full_eval.base_vars());
+
+        Self {
+            full_eval,
+            gl_core,
+            encoder,
+        }
+    }
+
+    /// Allocate a reusable [`ColloscopeEvalScratch`] sized for this evaluator.
+    pub fn new_scratch(&self) -> ColloscopeEvalScratch {
+        ColloscopeEvalScratch {
+            full_base_values: vec![0; self.full_eval.num_base_vars()],
+            full_eval_scratch: self.full_eval.new_scratch(),
+            gl_base_values: vec![0; self.gl_core.eval.num_base_vars()],
+            gl_eval_scratch: self.gl_core.eval.new_scratch(),
+        }
+    }
+
+    /// Access the underlying compiled evaluator for the full colloscope model.
+    #[inline]
+    pub fn full_evaluator(&self) -> &CompiledEvaluator<Var, ConstraintDesc, ObjectiveTag> {
+        &self.full_eval
+    }
+
+    /// Access the underlying compiled evaluator for the pure group-lists model.
+    #[inline]
+    pub fn group_lists_evaluator(&self) -> &CompiledEvaluator<Var, ConstraintDesc, ObjectiveTag> {
+        &self.gl_core.eval
+    }
+
+    /// Validate that `colloscope` is structurally compatible with `params` and
+    /// agrees exactly with `fixed_group_lists`.
+    ///
+    /// Rejects unknown group lists/students/slots/weeks, out-of-range group indices,
+    /// disagreements with `fixed_group_lists`, and interrogations placed on impossible
+    /// or unassociated/zero-group `(slot, week)` cells. Existing students who are not
+    /// concerned by a free group list are accepted here (and reported as
+    /// `StudentNotConcernedByGroupList` violations during checking).
+    pub fn validate_compatible(
+        &self,
+        params: &Parameters,
+        colloscope: &Colloscope,
+        fixed_group_lists: &BTreeMap<GroupListId, BTreeMap<StudentId, u32>>,
+    ) -> Result<(), ConvertError> {
+        self.encoder
+            .validate_compatible(params, colloscope, fixed_group_lists)
     }
 
     // -----------------------------------------------------------------------
@@ -800,67 +881,40 @@ impl ColloscopeEvaluator {
     // -----------------------------------------------------------------------
 
     fn encode_full(&self, colloscope: &Colloscope, buf: &mut Vec<i64>) {
-        let expected = self.full_eval.num_base_vars();
-        if buf.len() != expected {
-            buf.resize(expected, 0);
-        }
-        buf.fill(0);
-
-        for (gl_id, placements) in colloscope.group_lists_iter() {
-            let Some((group_count, student_offsets)) = self.full_group_lists.get(&gl_id) else {
-                continue;
-            };
-            let group_count = *group_count;
-            if group_count == 0 {
-                continue;
-            }
-            for (&student, &g) in placements {
-                let g = g as usize;
-                if g < group_count
-                    && let Some(&offset) = student_offsets.get(&student)
-                {
-                    buf[offset + g] = 1;
-                }
-            }
-        }
-
-        if self.num_weeks > 0 {
-            for ((slot_id, week_id), assigned_groups) in colloscope.iter() {
-                let (Some(&si), Some(&wi)) =
-                    (self.slot_index.get(&slot_id), self.week_index.get(&week_id))
-                else {
-                    continue;
-                };
-                let Some((offset, group_count)) = self.cell_offsets[si * self.num_weeks + wi]
-                else {
-                    continue;
-                };
-                for &g in assigned_groups {
-                    let g = g as usize;
-                    if g < group_count {
-                        buf[offset + g] = 1;
-                    }
-                }
-            }
-        }
+        self.encoder.encode(colloscope, buf);
     }
 }
 
-/// Programmatic constraint evaluator for a [`ConfiguredColloscopeModel`].
+#[derive(Debug, Clone)]
+enum ConfiguredEvalBackend {
+    Legacy {
+        evaluator: ColloscopeEvaluator,
+        active_constraint_ids: Vec<ConstraintId>,
+        fixed_pins: Vec<(BaseVarId, Var, OrderedFloat<f64>)>,
+    },
+    IrNative {
+        eval: CompiledEvaluator<Var, ConfiguredConstraintDesc, ConfiguredObjectiveTag>,
+        encoder: BaseVarEncoder,
+        gl_core: GroupListsCore,
+        fixed_group_list_ids: Vec<GroupListId>,
+    },
+}
+
+/// Programmatic constraint evaluator for a [`ConfiguredIrModel`] (or legacy
+/// [`ConfiguredColloscopeModel`]).
 ///
 /// Mirrors the exact active hard-constraint subset and fixed variable pins of
-/// `model.checker_problem()`, combined with all pure group-list constraints for
+/// the configured model, combined with all pure group-list constraints for
 /// `fixed_group_lists` and `StudentNotConcernedByGroupList` checks, without
 /// invoking an ILP solver.
 #[derive(Debug, Clone)]
 pub struct ConfiguredColloscopeEvaluator {
-    evaluator: ColloscopeEvaluator,
-    active_constraint_ids: Vec<ConstraintId>,
-    fixed_pins: Vec<(BaseVarId, Var, OrderedFloat<f64>)>,
+    backend: ConfiguredEvalBackend,
 }
 
 impl ConfiguredColloscopeEvaluator {
-    /// Compile a configured evaluator matching `model` and `fixed_group_lists` on `params`.
+    /// Compile a configured evaluator matching a legacy [`ConfiguredColloscopeModel`]
+    /// and `fixed_group_lists` on `params`.
     pub fn new(
         params: &Parameters,
         model: &ConfiguredColloscopeModel,
@@ -904,33 +958,67 @@ impl ConfiguredColloscopeEvaluator {
             .collect();
 
         Self {
-            evaluator,
-            active_constraint_ids,
-            fixed_pins,
+            backend: ConfiguredEvalBackend::Legacy {
+                evaluator,
+                active_constraint_ids,
+                fixed_pins,
+            },
+        }
+    }
+
+    /// Compile a configured evaluator directly from a [`ConfiguredIrModel`] and
+    /// `fixed_group_lists` on `params` without touching `ilp-modeler` or rebuilding
+    /// the canonical IR.
+    pub fn from_ir(
+        params: &Parameters,
+        ir: &ConfiguredIrModel,
+        fixed_group_lists: &BTreeMap<GroupListId, BTreeMap<StudentId, u32>>,
+    ) -> Self {
+        let checker_ir = ir.without_objectives();
+        let eval = CompiledEvaluator::from_owned_model(checker_ir);
+        let encoder = BaseVarEncoder::from_base_vars(params, eval.base_vars());
+        let gl_core = GroupListsCore::new(params, None);
+        let fixed_group_list_ids: Vec<GroupListId> = fixed_group_lists.keys().copied().collect();
+
+        Self {
+            backend: ConfiguredEvalBackend::IrNative {
+                eval,
+                encoder,
+                gl_core,
+                fixed_group_list_ids,
+            },
         }
     }
 
     /// Allocate a reusable [`ColloscopeEvalScratch`] sized for this evaluator.
     pub fn new_scratch(&self) -> ColloscopeEvalScratch {
-        self.evaluator.new_scratch()
-    }
-
-    /// Access the underlying canonical [`ColloscopeEvaluator`].
-    #[inline]
-    pub fn evaluator(&self) -> &ColloscopeEvaluator {
-        &self.evaluator
+        match &self.backend {
+            ConfiguredEvalBackend::Legacy { evaluator, .. } => evaluator.new_scratch(),
+            ConfiguredEvalBackend::IrNative { eval, gl_core, .. } => ColloscopeEvalScratch {
+                full_base_values: vec![0; eval.num_base_vars()],
+                full_eval_scratch: eval.new_scratch(),
+                gl_base_values: vec![0; gl_core.eval.num_base_vars()],
+                gl_eval_scratch: gl_core.eval.new_scratch(),
+            },
+        }
     }
 
     /// Validate that `colloscope` is structurally compatible with `params` and
-    /// agrees with `fixed_group_lists` (delegates to [`ColloscopeEvaluator::validate_compatible`]).
+    /// agrees with `fixed_group_lists`.
     pub fn validate_compatible(
         &self,
         params: &Parameters,
         colloscope: &Colloscope,
         fixed_group_lists: &BTreeMap<GroupListId, BTreeMap<StudentId, u32>>,
     ) -> Result<(), ConvertError> {
-        self.evaluator
-            .validate_compatible(params, colloscope, fixed_group_lists)
+        match &self.backend {
+            ConfiguredEvalBackend::Legacy { evaluator, .. } => {
+                evaluator.validate_compatible(params, colloscope, fixed_group_lists)
+            }
+            ConfiguredEvalBackend::IrNative { encoder, .. } => {
+                encoder.validate_compatible(params, colloscope, fixed_group_lists)
+            }
+        }
     }
 
     /// Check all active configured constraints, group lists, and fixed pins on `colloscope`
@@ -946,37 +1034,74 @@ impl ConfiguredColloscopeEvaluator {
         colloscope: &Colloscope,
         scratch: &mut ColloscopeEvalScratch,
     ) -> MinimalBlame<ConfiguredConstraintDesc> {
-        self.evaluator
-            .encode_full(colloscope, &mut scratch.full_base_values);
-        let ir_blame = self
-            .evaluator
-            .full_eval
-            .minimal_blame_subset(
-                &scratch.full_base_values,
-                &self.active_constraint_ids,
-                &mut scratch.full_eval_scratch,
-            )
-            .expect("encoded base values and active constraint IDs are valid");
+        match &self.backend {
+            ConfiguredEvalBackend::Legacy {
+                evaluator,
+                active_constraint_ids,
+                fixed_pins,
+            } => {
+                evaluator.encode_full(colloscope, &mut scratch.full_base_values);
+                let ir_blame = evaluator
+                    .full_eval
+                    .minimal_blame_subset(
+                        &scratch.full_base_values,
+                        active_constraint_ids,
+                        &mut scratch.full_eval_scratch,
+                    )
+                    .expect("encoded base values and active constraint IDs are valid");
 
-        let mut blame = MinimalBlame::new();
-        for desc in ir_blame.iter() {
-            blame.push(ConfiguredConstraintDesc::Inner((*desc).clone()));
-        }
-        self.evaluator
-            .gl_core
-            .collect_all_not_concerned_descs(colloscope, |desc| {
-                blame.push(ConfiguredConstraintDesc::Inner(desc));
-            });
-        for &(base_id, ref var, expected) in &self.fixed_pins {
-            let actual = scratch.full_base_values[base_id.index()] as f64;
-            if (actual - expected.into_inner()).abs() > 0.5 {
-                blame.push(ConfiguredConstraintDesc::Fixed {
-                    var: var.clone(),
-                    value: expected,
+                let mut blame = MinimalBlame::new();
+                for desc in ir_blame.iter() {
+                    blame.push(ConfiguredConstraintDesc::Inner((*desc).clone()));
+                }
+                evaluator
+                    .gl_core
+                    .collect_all_not_concerned_descs(colloscope, |desc| {
+                        blame.push(ConfiguredConstraintDesc::Inner(desc));
+                    });
+                for &(base_id, ref var, expected) in fixed_pins {
+                    let actual = scratch.full_base_values[base_id.index()] as f64;
+                    if (actual - expected.into_inner()).abs() > 0.5 {
+                        blame.push(ConfiguredConstraintDesc::Fixed {
+                            var: var.clone(),
+                            value: expected,
+                        });
+                    }
+                }
+                blame
+            }
+            ConfiguredEvalBackend::IrNative {
+                eval,
+                encoder,
+                gl_core,
+                fixed_group_list_ids,
+            } => {
+                encoder.encode(colloscope, &mut scratch.full_base_values);
+                let ir_blame = eval
+                    .minimal_blame(&scratch.full_base_values, &mut scratch.full_eval_scratch)
+                    .expect("encoded base values are always valid");
+
+                let mut blame = MinimalBlame::new();
+                for desc in ir_blame.iter() {
+                    blame.push((*desc).clone());
+                }
+                for &gl_id in fixed_group_list_ids {
+                    let gl_blame = gl_core.check_single_minimal_blame(
+                        colloscope,
+                        gl_id,
+                        &mut scratch.gl_base_values,
+                        &mut scratch.gl_eval_scratch,
+                    );
+                    for desc in gl_blame.iter() {
+                        blame.push(ConfiguredConstraintDesc::Inner((*desc).clone()));
+                    }
+                }
+                gl_core.collect_all_not_concerned_descs(colloscope, |desc| {
+                    blame.push(ConfiguredConstraintDesc::Inner(desc));
                 });
+                blame
             }
         }
-        blame
     }
 }
 
