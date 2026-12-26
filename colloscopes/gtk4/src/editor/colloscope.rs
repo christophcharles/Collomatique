@@ -13,6 +13,7 @@ use crate::editor::canvas_zoom::{
     DEFAULT_ZOOM, ZoomControls, clamp_zoom, zoom_step_in, zoom_step_out,
 };
 use crate::editor::entity_dialogs::DirectEditRequest;
+use crate::editor::ir_solver;
 use crate::editor::run_solver;
 
 /// The solver dialog instantiated for the configured colloscope ILP model. The solve path runs
@@ -39,6 +40,9 @@ type ConfiguredInternalVar = collomatique_constraints_colloscopes::InternalVar<
 ///
 /// [`SolveConfig`]: collomatique_constraints_colloscopes::SolveConfig
 type ConfigDialog = config_dialog::Dialog<run_solver::strategy_extension::Extension>;
+
+/// The model-configuration dialog instantiated for the new epoch-based IR heuristic solver.
+type IrConfigDialog = config_dialog::Dialog<ir_solver::config_extension::Extension>;
 
 mod appearance_dialog;
 mod blame_dialog;
@@ -116,6 +120,23 @@ pub enum ColloscopeInput {
     /// A solver window closed: its solve is over and no further `SolveResult`
     /// can come from it.
     SolverClosed(SolveId),
+    /// Open the configuration dialog for the experimental epoch-based IR heuristic solver.
+    IrSolveColloscopeClicked,
+    IrConfigAccepted(
+        collomatique_constraints_colloscopes::SolveConfig,
+        ir_solver::IrSolveOptions,
+        collomatique_state_colloscopes::colloscope_params::Parameters,
+    ),
+    IrConfigCancelled,
+    IrSolverIncumbent(
+        SolveId,
+        collomatique_state_colloscopes::colloscopes::Colloscope,
+    ),
+    IrSolveResult(
+        SolveId,
+        collomatique_state_colloscopes::colloscopes::Colloscope,
+    ),
+    IrSolverClosed(SolveId),
     EraseColloscopeClicked,
 
     ShowBlamedConstraints,
@@ -186,6 +207,12 @@ struct SolveInstance {
     incumbent: Option<collomatique_state_colloscopes::colloscopes::Colloscope>,
 }
 
+/// One open IR heuristic solver window and its cached decoded incumbent.
+struct IrSolveInstance {
+    dialog: Controller<ir_solver::Dialog>,
+    incumbent: Option<collomatique_state_colloscopes::colloscopes::Colloscope>,
+}
+
 pub struct Colloscope {
     params: collomatique_state_colloscopes::colloscope_params::Parameters,
     colloscope: collomatique_state_colloscopes::colloscopes::Colloscope,
@@ -198,6 +225,7 @@ pub struct Colloscope {
     colloscope_display: Controller<colloscope_display::Display>,
     blame_dialog: Controller<blame_dialog::Dialog>,
     config_dialog: Controller<ConfigDialog>,
+    ir_config_dialog: Controller<IrConfigDialog>,
     loading_dialog: Controller<loading_dialog::Dialog>,
     /// The last-validated solve configuration, kept so the config dialog reopens pre-primed
     /// instead of resetting every time.
@@ -206,6 +234,8 @@ pub struct Colloscope {
     /// modelization-only [`collomatique_constraints_colloscopes::SolveConfig`] does not carry
     /// it). Defaults to the parallel strategy.
     strategy: collomatique_strategies::ConductorStrategy,
+    /// Last-validated options for the IR heuristic solver.
+    ir_solve_options: ir_solver::IrSolveOptions,
 
     initialized: bool,
     evaluator_cache: Option<EvaluatorCache>,
@@ -215,6 +245,8 @@ pub struct Colloscope {
     /// The open solver windows, one per launched solve. An entry lives from
     /// `ModelBuilt` to `SolverClosed`.
     solves: std::collections::BTreeMap<SolveId, SolveInstance>,
+    /// Open IR heuristic solver windows, sharing disjoint [`SolveId`]s minted from `next_solve_id`.
+    ir_solves: std::collections::BTreeMap<SolveId, IrSolveInstance>,
     /// Feeds `SolveId`s and the numbered default window titles. Starts at 1,
     /// increments on every launch, never resets — two open windows must never
     /// share a number, even across documents.
@@ -262,6 +294,21 @@ impl Colloscope {
             .dialog
             .sender()
             .send(run_solver::DialogInput::SetImportRedundant(redundant))
+            .unwrap();
+    }
+
+    fn push_ir_import_redundancy(
+        instance: &IrSolveInstance,
+        colloscope: &collomatique_state_colloscopes::colloscopes::Colloscope,
+    ) {
+        let redundant = instance
+            .incumbent
+            .as_ref()
+            .is_some_and(|incumbent| incumbent == colloscope);
+        instance
+            .dialog
+            .sender()
+            .send(ir_solver::DialogInput::SetImportRedundant(redundant))
             .unwrap();
     }
 
@@ -781,6 +828,12 @@ impl Component for Colloscope {
                         },
                         connect_clicked => ColloscopeInput::SolveColloscopeClicked,
                     },
+                    gtk::Button {
+                        set_icon_name: "applications-engineering-symbolic",
+                        set_valign: gtk::Align::Center,
+                        set_tooltip_text: Some("Nouveau solveur heuristique IR (expérimental)"),
+                        connect_clicked => ColloscopeInput::IrSolveColloscopeClicked,
+                    },
                 },
             },
             #[local_ref]
@@ -844,6 +897,17 @@ impl Component for Colloscope {
                 config_dialog::DialogOutput::PresentParent => ColloscopeInput::PresentParent,
             });
 
+        let ir_config_dialog = IrConfigDialog::builder()
+            .transient_for(&root)
+            .launch(())
+            .forward(sender.input_sender(), |msg| match msg {
+                config_dialog::DialogOutput::Accepted(config, options, params) => {
+                    ColloscopeInput::IrConfigAccepted(config, options, params)
+                }
+                config_dialog::DialogOutput::Cancelled => ColloscopeInput::IrConfigCancelled,
+                config_dialog::DialogOutput::PresentParent => ColloscopeInput::PresentParent,
+            });
+
         let loading_dialog = loading_dialog::Dialog::builder()
             .transient_for(&root)
             .launch(())
@@ -882,15 +946,18 @@ impl Component for Colloscope {
             colloscope_display,
             blame_dialog,
             config_dialog,
+            ir_config_dialog,
             loading_dialog,
             solve_config: collomatique_constraints_colloscopes::SolveConfig::default(),
             strategy: collomatique_strategies::ConductorStrategy::with_parallelism_defaults(),
+            ir_solve_options: ir_solver::IrSolveOptions::default(),
             initialized: false,
             evaluator_cache: None,
             evaluator_generation: 0,
             evaluator_build_in_flight: false,
             warnings: None,
             solves: std::collections::BTreeMap::new(),
+            ir_solves: std::collections::BTreeMap::new(),
             next_solve_id: 1,
         };
 
@@ -1024,6 +1091,11 @@ impl Component for Colloscope {
                     for instance in self.solves.values() {
                         if instance.incumbent.is_some() {
                             Self::push_import_redundancy(instance, &self.colloscope);
+                        }
+                    }
+                    for instance in self.ir_solves.values() {
+                        if instance.incumbent.is_some() {
+                            Self::push_ir_import_redundancy(instance, &self.colloscope);
                         }
                     }
 
@@ -1256,6 +1328,7 @@ impl Component for Colloscope {
                 self.solve_config = collomatique_constraints_colloscopes::SolveConfig::default();
                 self.strategy =
                     collomatique_strategies::ConductorStrategy::with_parallelism_defaults();
+                self.ir_solve_options = ir_solver::IrSolveOptions::default();
             }
             ColloscopeInput::SolveResult(id, config_data) => {
                 // Decode against the env pinned when this solve was launched: the document may
@@ -1310,11 +1383,6 @@ impl Component for Colloscope {
                 // import, then « Fermer » before the answer lands): the outcome then has
                 // nowhere to go, and nothing needs it — the op either landed as a normal
                 // undo slot or was rejected without touching the document.
-                let Some(instance) = self.solves.get(&id) else {
-                    return;
-                };
-                // The generic dialog knows nothing about colloscopes; the likely story behind
-                // a rejected install is told here.
                 let outcome = outcome.map_err(|e| {
                     format!(
                         "L'importation de la solution a échoué. Les paramètres du colloscope \
@@ -1322,11 +1390,19 @@ impl Component for Colloscope {
                          Détail : {e}"
                     )
                 });
-                instance
-                    .dialog
-                    .sender()
-                    .send(run_solver::DialogInput::ImportOutcome(outcome))
-                    .unwrap();
+                if let Some(instance) = self.solves.get(&id) {
+                    instance
+                        .dialog
+                        .sender()
+                        .send(run_solver::DialogInput::ImportOutcome(outcome))
+                        .unwrap();
+                } else if let Some(instance) = self.ir_solves.get(&id) {
+                    instance
+                        .dialog
+                        .sender()
+                        .send(ir_solver::DialogInput::ImportOutcome(outcome))
+                        .unwrap();
+                }
             }
             ColloscopeInput::SolverClosed(id) => {
                 // The window emits any final `NewConfig` before `Closed`, so the entry is
@@ -1339,6 +1415,82 @@ impl Component for Colloscope {
                     .solves
                     .remove(&id)
                     .expect("a solver window emits Closed exactly once");
+                instance.dialog.widget().destroy();
+            }
+            ColloscopeInput::IrSolveColloscopeClicked => {
+                self.ir_config_dialog
+                    .sender()
+                    .send(config_dialog::DialogInput::Show(
+                        self.solve_config.clone(),
+                        self.ir_solve_options,
+                        self.params.clone(),
+                        self.colloscope.clone(),
+                    ))
+                    .unwrap();
+            }
+            ColloscopeInput::IrConfigAccepted(config, options, params) => {
+                self.solve_config = config.clone();
+                self.ir_solve_options = options;
+                let id = SolveId(self.next_solve_id);
+                self.next_solve_id += 1;
+                let title = if id.0 == 1 {
+                    "Solveur heuristique".to_string()
+                } else {
+                    format!("Solveur heuristique {}", id.0)
+                };
+                // No transient parent: the solver window is non-modal and may sit behind the
+                // main window while exploring in real time.
+                let dialog = ir_solver::Dialog::builder().launch(title).forward(
+                    sender.input_sender(),
+                    move |msg| match msg {
+                        ir_solver::DialogOutput::NewColloscope(colloscope) => {
+                            ColloscopeInput::IrSolveResult(id, colloscope)
+                        }
+                        ir_solver::DialogOutput::NewIncumbent(colloscope) => {
+                            ColloscopeInput::IrSolverIncumbent(id, colloscope)
+                        }
+                        ir_solver::DialogOutput::Closed => ColloscopeInput::IrSolverClosed(id),
+                        ir_solver::DialogOutput::PresentParent => ColloscopeInput::PresentParent,
+                    },
+                );
+                dialog
+                    .sender()
+                    .send(ir_solver::DialogInput::Start {
+                        config: Box::new(config),
+                        options,
+                        params: Box::new(params),
+                        colloscope: Box::new(self.colloscope.clone()),
+                    })
+                    .unwrap();
+                self.ir_solves.insert(
+                    id,
+                    IrSolveInstance {
+                        dialog,
+                        incumbent: None,
+                    },
+                );
+            }
+            ColloscopeInput::IrConfigCancelled => {
+                // Abandoned before launch; nothing to undo.
+            }
+            ColloscopeInput::IrSolverIncumbent(id, colloscope) => {
+                let instance = self.ir_solves.get_mut(&id).expect(
+                    "an IR solver window emits NewColloscope and NewIncumbent before Closed, never after",
+                );
+                instance.incumbent = Some(colloscope);
+                Self::push_ir_import_redundancy(instance, &self.colloscope);
+            }
+            ColloscopeInput::IrSolveResult(id, colloscope) => {
+                debug_assert!(self.ir_solves.contains_key(&id));
+                sender
+                    .output(ColloscopeOutput::NewColloscope(id, colloscope))
+                    .unwrap();
+            }
+            ColloscopeInput::IrSolverClosed(id) => {
+                let instance = self
+                    .ir_solves
+                    .remove(&id)
+                    .expect("an IR solver window emits Closed exactly once");
                 instance.dialog.widget().destroy();
             }
             ColloscopeInput::ShowBlamedConstraints => {

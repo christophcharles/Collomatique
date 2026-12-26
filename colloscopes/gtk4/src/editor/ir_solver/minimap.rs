@@ -761,7 +761,6 @@ fn rgba_u8(r: u8, g: u8, b: u8, a: f32) -> gdk::RGBA {
 /// Complete light/dark color palette for [`ColloscopeMinimap`].
 #[derive(Debug, Clone, Copy)]
 pub struct MinimapColorScheme {
-    pub is_dark: bool,
     pub surface: gdk::RGBA,
     pub vacation: gdk::RGBA,
     pub unavailable: gdk::RGBA,
@@ -784,7 +783,6 @@ impl MinimapColorScheme {
 
         if is_dark {
             Self {
-                is_dark: true,
                 surface: rgba_u8(36, 36, 40, 1.0),
                 vacation: rgba_u8(52, 54, 62, 1.0),
                 unavailable: rgba_u8(42, 43, 49, 1.0),
@@ -810,7 +808,6 @@ impl MinimapColorScheme {
             }
         } else {
             Self {
-                is_dark: false,
                 surface: rgba_u8(252, 252, 254, 1.0),
                 vacation: rgba_u8(216, 220, 228, 1.0),
                 unavailable: rgba_u8(238, 239, 244, 1.0),
