@@ -5,7 +5,9 @@ pub mod arena;
 pub mod builder;
 pub mod errors;
 pub mod eval;
+pub mod ilp;
 pub mod model;
+pub mod polarity;
 pub mod specialize;
 pub mod types;
 
@@ -15,10 +17,16 @@ pub use collomatique_ilp_modeler::{DescribeVar, MinimalBlame, ViolationImplicati
 pub use arena::LinExprBuilder;
 pub use builder::{ExtraCtx, IrBuilder};
 pub use errors::{
-    BaseVarError, BuildError, DuplicateExtra, EvalError, InvalidObjectiveWeight, SpecializeError,
+    BaseVarError, BuildError, DuplicateExtra, EvalError, IlpLoweringError, InvalidObjectiveWeight,
+    SpecializeError,
 };
 pub use eval::{CompiledEvaluator, EvalScratch};
+pub use ilp::{
+    IlpConstraintSource, IlpVar, lower_to_ilp_problem, lower_to_modeler_model,
+    lower_to_modeler_model_with_log,
+};
 pub use model::IrModel;
+pub use polarity::{Polarity, analyze_polarities, constraint_reachable_extras};
 pub use types::{
     BaseVarId, BoolLit, Bounds, BuildMode, CmpOp, ConstraintExpr, ConstraintId, ExtraDef, ExtraId,
     IrStats, LinExprRef, LinPred, NodeId, NodeRef, ObjectiveTerm, ObjectiveWeight, SliceRef,
@@ -27,5 +35,7 @@ pub use types::{
 
 #[cfg(test)]
 mod eval_tests;
+#[cfg(test)]
+mod ilp_tests;
 #[cfg(test)]
 mod tests;

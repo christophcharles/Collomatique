@@ -82,3 +82,14 @@ pub enum EvalError {
     #[error("invalid constraint id {0:?}")]
     InvalidConstraintId(ConstraintId),
 }
+
+/// Error returned when lowering an [`crate::IrModel`] to an ILP problem or model.
+#[derive(Debug, Clone, PartialEq, Eq, Error)]
+pub enum IlpLoweringError {
+    #[error("integer value {value} exceeds exact f64 integer range (±2^53)")]
+    IntegerPrecisionOverflow { value: i128 },
+    #[error("arithmetic overflow while computing ILP linearization bounds")]
+    ArithmeticOverflow,
+    #[error("non-finite floating-point value in objective")]
+    NonFiniteObjective,
+}

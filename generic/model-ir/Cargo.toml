@@ -8,3 +8,6 @@ authors.workspace = true
 collomatique-ilp = { path = "../../generic/ilp", default-features = false }
 collomatique-ilp-modeler = { path = "../../generic/ilp-modeler", default-features = false }
 thiserror.workspace = true
+
+[dev-dependencies]
+collomatique-ilp = { path = "../../generic/ilp" }
