@@ -17,9 +17,10 @@
 //! and subject 1 emitted objectified regularity rows under a
 //! `Balancing(Slot)RotationPenalty` extra.
 
+mod common;
+
 use collomatique_constraints_colloscopes::{
-    ConstraintDesc, ConstraintSource, ExtraVarName, PreferenceConstraint, build_model,
-    fixed_all_group_lists,
+    ConstraintDesc, ConstraintSource, ExtraVarName, PreferenceConstraint, fixed_all_group_lists,
 };
 use collomatique_storage::deserialize_data;
 
@@ -29,7 +30,7 @@ const FIXTURE: &str = include_str!("fixtures/single_teacher_single_slot.collomat
 fn single_teacher_single_slot_subjects_skip_rotation_entirely() {
     let (inner, _caveats) = deserialize_data(FIXTURE).expect("fixture should decode");
     let fixed = fixed_all_group_lists(&inner.params, &inner.colloscope);
-    let model = build_model(&inner.params, &fixed);
+    let model = common::build_legacy_model(&inner.params, &fixed);
 
     for (_constraint, source) in model.problem().get_constraints() {
         match source {

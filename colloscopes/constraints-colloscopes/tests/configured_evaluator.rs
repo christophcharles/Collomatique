@@ -224,7 +224,6 @@ fn build_configured_model_and_evaluator(
 ) -> (
     ConfiguredColloscopeModel,
     ConfiguredColloscopeEvaluator,
-    ConfiguredColloscopeEvaluator,
     BTreeMap<GroupListId, BTreeMap<StudentId, u32>>,
 ) {
     let inner = InnerData {
@@ -237,54 +236,43 @@ fn build_configured_model_and_evaluator(
     let ir = config
         .build_ir(&inner, &mut noop_log)
         .expect("SolveConfig::build_ir should succeed");
-    let eval_ir = ConfiguredColloscopeEvaluator::from_ir(params, &ir, &fixed);
+    let eval = ConfiguredColloscopeEvaluator::new(params, &ir, &fixed);
+    assert_eq!(
+        eval.compiled_evaluator().num_objectives(),
+        0,
+        "ConfiguredColloscopeEvaluator must compile without objectives"
+    );
     let model = config
         .build_model(&inner, &mut noop_log)
         .expect("SolveConfig::build_model should succeed");
-    let eval_legacy = ConfiguredColloscopeEvaluator::new(params, &model, &fixed);
-    (model, eval_ir, eval_legacy, fixed)
+    (model, eval, fixed)
 }
 
 fn assert_eval_matches_ilp(
     label: &str,
     model: &ConfiguredColloscopeModel,
-    eval_ir: &ConfiguredColloscopeEvaluator,
-    eval_legacy: &ConfiguredColloscopeEvaluator,
+    eval: &ConfiguredColloscopeEvaluator,
     params: &Parameters,
     colloscope: &Colloscope,
     fixed: &BTreeMap<GroupListId, BTreeMap<StudentId, u32>>,
 ) -> HashSet<ConfiguredConstraintDesc> {
     let fixed_ids: BTreeSet<GroupListId> = fixed.keys().copied().collect();
-    let ir_blame: HashSet<ConfiguredConstraintDesc> =
-        eval_ir.check(colloscope).iter().cloned().collect();
-    let legacy_blame: HashSet<ConfiguredConstraintDesc> =
-        eval_legacy.check(colloscope).iter().cloned().collect();
+    let eval_blame: HashSet<ConfiguredConstraintDesc> =
+        eval.check(colloscope).iter().cloned().collect();
     let ilp_blame = ilp_configured_blame(model, params, colloscope, &fixed_ids);
 
-    if ir_blame != legacy_blame {
-        let only_ir: Vec<_> = ir_blame.difference(&legacy_blame).collect();
-        let only_legacy: Vec<_> = legacy_blame.difference(&ir_blame).collect();
+    if eval_blame != ilp_blame {
+        let only_eval: Vec<_> = eval_blame.difference(&ilp_blame).collect();
+        let only_ilp: Vec<_> = ilp_blame.difference(&eval_blame).collect();
         panic!(
-            "[{label}] ConfiguredColloscopeEvaluator::from_ir mismatch vs legacy ::new!\n\
-             Only in from_ir ({}): {only_ir:#?}\n\
-             Only in legacy ({}): {only_legacy:#?}",
-            only_ir.len(),
-            only_legacy.len()
-        );
-    }
-
-    if ir_blame != ilp_blame {
-        let only_eval: Vec<_> = ir_blame.difference(&ilp_blame).collect();
-        let only_ilp: Vec<_> = ilp_blame.difference(&ir_blame).collect();
-        panic!(
-            "[{label}] ConfiguredColloscopeEvaluator::from_ir mismatch vs ILP oracle!\n\
+            "[{label}] ConfiguredColloscopeEvaluator::new mismatch vs ILP oracle!\n\
              Only in evaluator ({}): {only_eval:#?}\n\
              Only in ILP oracle ({}): {only_ilp:#?}",
             only_eval.len(),
             only_ilp.len()
         );
     }
-    ir_blame
+    eval_blame
 }
 
 /// Compact 2-period fixture with an exact periodicity of 2 weeks:
@@ -537,13 +525,12 @@ fn oracle_1_default_config_empty_and_solved() {
     let config = SolveConfig::default().sanitize(&fx.params);
 
     // 1a. Solved colloscope: 0 violations.
-    let (model_solved, eval_ir_solved, eval_legacy_solved, fixed_solved) =
+    let (model_solved, eval_solved, fixed_solved) =
         build_configured_model_and_evaluator(&config, &fx.params, &fx.solved);
     let blame_solved = assert_eval_matches_ilp(
         "default_solved",
         &model_solved,
-        &eval_ir_solved,
-        &eval_legacy_solved,
+        &eval_solved,
         &fx.params,
         &fx.solved,
         &fixed_solved,
@@ -555,13 +542,12 @@ fn oracle_1_default_config_empty_and_solved() {
 
     // 1b. Empty colloscope (with group placements kept empty): non-empty blame matching ILP.
     let empty = Colloscope::default();
-    let (model_empty, eval_ir_empty, eval_legacy_empty, fixed_empty) =
+    let (model_empty, eval_empty, fixed_empty) =
         build_configured_model_and_evaluator(&config, &fx.params, &empty);
     let blame_empty = assert_eval_matches_ilp(
         "default_empty",
         &model_empty,
-        &eval_ir_empty,
-        &eval_legacy_empty,
+        &eval_empty,
         &fx.params,
         &empty,
         &fixed_empty,
@@ -577,8 +563,7 @@ fn oracle_1_default_config_empty_and_solved() {
     let blame_empty_interrog = assert_eval_matches_ilp(
         "default_empty_interrogations",
         &model_solved,
-        &eval_ir_solved,
-        &eval_legacy_solved,
+        &eval_solved,
         &fx.params,
         &empty_interrog,
         &fixed_solved,
@@ -608,8 +593,14 @@ fn oracle_2_fixed_period_0_ignore_current_values() {
         },
     );
 
-    let (model, eval_ir, eval_legacy, fixed) =
+    let (model, eval, fixed) =
         build_configured_model_and_evaluator(&config, &fx.params, &fx.solved);
+    assert!(
+        eval.compiled_evaluator()
+            .iter_constraints()
+            .any(|(_, _, desc)| matches!(desc, ConfiguredConstraintDesc::Fixed { .. })),
+        "fixed period 0 must produce Fixed pin constraints in compiled_evaluator()"
+    );
 
     // Modify p0 (clear w0, breaking its Fixed pin and pure-p0 periodicity) AND empty p1.
     let mut candidate = fx.solved.clone();
@@ -620,8 +611,7 @@ fn oracle_2_fixed_period_0_ignore_current_values() {
     let blame = assert_eval_matches_ilp(
         "fixed_p0_ignore_current",
         &model,
-        &eval_ir,
-        &eval_legacy,
+        &eval,
         &fx.params,
         &candidate,
         &fixed,
@@ -663,7 +653,7 @@ fn oracle_3_fixed_period_0_use_current_objectify_cross_period() {
     );
     config.objectify_cross_fixed_period = Some(1000.0);
 
-    let (model, eval_ir, eval_legacy, fixed) =
+    let (model, eval, fixed) =
         build_configured_model_and_evaluator(&config, &fx.params, &fx.solved);
 
     // Keep p0 intact (w0 -> {0}, w1 -> {1}) and swap p1 (w2 -> {1}, w3 -> {0}):
@@ -675,8 +665,7 @@ fn oracle_3_fixed_period_0_use_current_objectify_cross_period() {
     let blame = assert_eval_matches_ilp(
         "fixed_p0_objectify_cross_some",
         &model,
-        &eval_ir,
-        &eval_legacy,
+        &eval,
         &fx.params,
         &candidate,
         &fixed,
@@ -712,7 +701,7 @@ fn oracle_4_fixed_period_0_use_current_hard_cross_period() {
     );
     config.objectify_cross_fixed_period = None;
 
-    let (model, eval_ir, eval_legacy, fixed) =
+    let (model, eval, fixed) =
         build_configured_model_and_evaluator(&config, &fx.params, &fx.solved);
 
     // Same candidate: p0 intact, p1 swapped -> cross-period [1,2] violated.
@@ -723,8 +712,7 @@ fn oracle_4_fixed_period_0_use_current_hard_cross_period() {
     let blame = assert_eval_matches_ilp(
         "fixed_p0_objectify_cross_none",
         &model,
-        &eval_ir,
-        &eval_legacy,
+        &eval,
         &fx.params,
         &candidate,
         &fixed,
@@ -843,23 +831,14 @@ fn oracle_5_recomputed_group_list_broken_placements() {
             },
         );
 
-        let (model, eval_ir, eval_legacy, fixed) =
-            build_configured_model_and_evaluator(&config, &params, &base);
+        let (model, eval, fixed) = build_configured_model_and_evaluator(&config, &params, &base);
         assert!(
             fixed.is_empty(),
             "recomputed group list must not be in fixed_group_lists"
         );
 
         let label = format!("recomputed_gl_prev_obj_{previous_values_as_objective}");
-        let blame = assert_eval_matches_ilp(
-            &label,
-            &model,
-            &eval_ir,
-            &eval_legacy,
-            &params,
-            &broken,
-            &fixed,
-        );
+        let blame = assert_eval_matches_ilp(&label, &model, &eval, &params, &broken, &fixed);
 
         // Soft anchors must never become hard Fixed pins.
         assert!(
@@ -922,32 +901,19 @@ fn oracle_6_hogwarts_as_is_partial_and_fixed_period_with_scratch_reuse() {
 
     // 6a & 6b: SolveConfig::default() on as-is and partial colloscope with shared scratch.
     let default_cfg = SolveConfig::default().sanitize(params);
-    let (model_default, eval_ir_default, eval_legacy_default, fixed_default) =
+    let (model_default, eval_default, fixed_default) =
         build_configured_model_and_evaluator(&default_cfg, params, as_is);
     let fixed_default_ids: BTreeSet<GroupListId> = fixed_default.keys().copied().collect();
 
-    let mut scratch_ir = eval_ir_default.new_scratch();
-    let mut scratch_legacy = eval_legacy_default.new_scratch();
+    let mut scratch = eval_default.new_scratch();
 
-    let eval_ir_as_is: HashSet<_> = eval_ir_default
-        .check_with_scratch(as_is, &mut scratch_ir)
-        .iter()
-        .cloned()
-        .collect();
-    let eval_legacy_as_is: HashSet<_> = eval_legacy_default
-        .check_with_scratch(as_is, &mut scratch_legacy)
+    let eval_as_is: HashSet<_> = eval_default
+        .check_with_scratch(as_is, &mut scratch)
         .iter()
         .cloned()
         .collect();
     let ilp_as_is = ilp_configured_blame(&model_default, params, as_is, &fixed_default_ids);
-    assert_eq!(
-        eval_ir_as_is, ilp_as_is,
-        "hogwarts default as-is from_ir mismatch"
-    );
-    assert_eq!(
-        eval_legacy_as_is, ilp_as_is,
-        "hogwarts default as-is legacy mismatch"
-    );
+    assert_eq!(eval_as_is, ilp_as_is, "hogwarts default as-is mismatch");
 
     // Build a partial colloscope by populating valid `(slot, week)` cells in both period 0
     // and later periods (hogwarts.collomatique ships with an empty interrogation table).
@@ -1008,44 +974,26 @@ fn oracle_6_hogwarts_as_is_partial_and_fixed_period_with_scratch_reuse() {
         "expected to populate valid interrogation cells in period 0 of hogwarts"
     );
 
-    let eval_ir_partial: HashSet<_> = eval_ir_default
-        .check_with_scratch(&partial, &mut scratch_ir)
-        .iter()
-        .cloned()
-        .collect();
-    let eval_legacy_partial: HashSet<_> = eval_legacy_default
-        .check_with_scratch(&partial, &mut scratch_legacy)
+    let eval_partial: HashSet<_> = eval_default
+        .check_with_scratch(&partial, &mut scratch)
         .iter()
         .cloned()
         .collect();
     let ilp_partial = ilp_configured_blame(&model_default, params, &partial, &fixed_default_ids);
     assert_eq!(
-        eval_ir_partial, ilp_partial,
-        "hogwarts default partial from_ir mismatch"
-    );
-    assert_eq!(
-        eval_legacy_partial, ilp_partial,
-        "hogwarts default partial legacy mismatch"
+        eval_partial, ilp_partial,
+        "hogwarts default partial mismatch"
     );
 
     // Re-checking `as_is` with the same reused scratch must reproduce the exact first result.
-    let eval_ir_as_is_again: HashSet<_> = eval_ir_default
-        .check_with_scratch(as_is, &mut scratch_ir)
-        .iter()
-        .cloned()
-        .collect();
-    let eval_legacy_as_is_again: HashSet<_> = eval_legacy_default
-        .check_with_scratch(as_is, &mut scratch_legacy)
+    let eval_as_is_again: HashSet<_> = eval_default
+        .check_with_scratch(as_is, &mut scratch)
         .iter()
         .cloned()
         .collect();
     assert_eq!(
-        eval_ir_as_is_again, eval_ir_as_is,
-        "from_ir scratch reuse must not leak state between checks"
-    );
-    assert_eq!(
-        eval_legacy_as_is_again, eval_legacy_as_is,
-        "legacy scratch reuse must not leak state between checks"
+        eval_as_is_again, eval_as_is,
+        "scratch reuse must not leak state between checks"
     );
 
     // 6c: First period fixed (recompute=false, use_current_values=false) built from `partial`,
@@ -1058,77 +1006,56 @@ fn oracle_6_hogwarts_as_is_partial_and_fixed_period_with_scratch_reuse() {
             use_current_values: false,
         },
     );
-    let (model_p0, eval_ir_p0, eval_legacy_p0, fixed_p0) =
+    let (model_p0, eval_p0, fixed_p0) =
         build_configured_model_and_evaluator(&fixed_p0_cfg, params, &partial);
     let fixed_p0_ids: BTreeSet<GroupListId> = fixed_p0.keys().copied().collect();
+    assert!(
+        eval_p0
+            .compiled_evaluator()
+            .iter_constraints()
+            .any(|(_, _, desc)| matches!(desc, ConfiguredConstraintDesc::Fixed { .. })),
+        "hogwarts fixed-p0 compiled_evaluator() must contain Fixed pin constraints"
+    );
 
-    let mut scratch_ir_p0 = eval_ir_p0.new_scratch();
-    let mut scratch_legacy_p0 = eval_legacy_p0.new_scratch();
+    let mut scratch_p0 = eval_p0.new_scratch();
 
-    let eval_ir_p0_base: HashSet<_> = eval_ir_p0
-        .check_with_scratch(&partial, &mut scratch_ir_p0)
-        .iter()
-        .cloned()
-        .collect();
-    let eval_legacy_p0_base: HashSet<_> = eval_legacy_p0
-        .check_with_scratch(&partial, &mut scratch_legacy_p0)
+    let eval_p0_base: HashSet<_> = eval_p0
+        .check_with_scratch(&partial, &mut scratch_p0)
         .iter()
         .cloned()
         .collect();
     let ilp_p0_base = ilp_configured_blame(&model_p0, params, &partial, &fixed_p0_ids);
-    assert_eq!(
-        eval_ir_p0_base, ilp_p0_base,
-        "hogwarts fixed-p0 base from_ir mismatch"
-    );
-    assert_eq!(
-        eval_legacy_p0_base, ilp_p0_base,
-        "hogwarts fixed-p0 base legacy mismatch"
-    );
+    assert_eq!(eval_p0_base, ilp_p0_base, "hogwarts fixed-p0 base mismatch");
 
     let mut mutated_p0 = partial.clone();
     let (first_p0_slot, first_p0_week) =
         first_p0_cell.expect("hogwarts should have at least one populated cell in period 0");
     mutated_p0.set_interrogation(first_p0_slot, first_p0_week, BTreeSet::new());
 
-    let eval_ir_p0_mutated: HashSet<_> = eval_ir_p0
-        .check_with_scratch(&mutated_p0, &mut scratch_ir_p0)
-        .iter()
-        .cloned()
-        .collect();
-    let eval_legacy_p0_mutated: HashSet<_> = eval_legacy_p0
-        .check_with_scratch(&mutated_p0, &mut scratch_legacy_p0)
+    let eval_p0_mutated: HashSet<_> = eval_p0
+        .check_with_scratch(&mutated_p0, &mut scratch_p0)
         .iter()
         .cloned()
         .collect();
     let ilp_p0_mutated = ilp_configured_blame(&model_p0, params, &mutated_p0, &fixed_p0_ids);
     assert_eq!(
-        eval_ir_p0_mutated, ilp_p0_mutated,
-        "hogwarts fixed-p0 mutated from_ir mismatch"
-    );
-    assert_eq!(
-        eval_legacy_p0_mutated, ilp_p0_mutated,
-        "hogwarts fixed-p0 mutated legacy mismatch"
+        eval_p0_mutated, ilp_p0_mutated,
+        "hogwarts fixed-p0 mutated mismatch"
     );
     assert!(
-        eval_ir_p0_mutated
+        eval_p0_mutated
             .iter()
             .any(|d| matches!(d, ConfiguredConstraintDesc::Fixed { .. })),
         "mutating a p0 cell should trigger Fixed pin violation(s)"
     );
 
     // Re-check base on the same scratch to confirm zero stale state.
-    let eval_ir_p0_base_again: HashSet<_> = eval_ir_p0
-        .check_with_scratch(&partial, &mut scratch_ir_p0)
+    let eval_p0_base_again: HashSet<_> = eval_p0
+        .check_with_scratch(&partial, &mut scratch_p0)
         .iter()
         .cloned()
         .collect();
-    let eval_legacy_p0_base_again: HashSet<_> = eval_legacy_p0
-        .check_with_scratch(&partial, &mut scratch_legacy_p0)
-        .iter()
-        .cloned()
-        .collect();
-    assert_eq!(eval_ir_p0_base_again, eval_ir_p0_base);
-    assert_eq!(eval_legacy_p0_base_again, eval_legacy_p0_base);
+    assert_eq!(eval_p0_base_again, eval_p0_base);
 }
 
 // ===========================================================================
@@ -1652,29 +1579,27 @@ fn validate_compatible_rejects_invalid_interrogation_rows() {
 fn configured_evaluator_validate_compatible_delegates() {
     let fx = make_two_period_fixture();
     let config = SolveConfig::default().sanitize(&fx.params);
-    let (_model, eval_ir, eval_legacy, fixed) =
+    let (_model, evaluator, fixed) =
         build_configured_model_and_evaluator(&config, &fx.params, &fx.solved);
 
-    for evaluator in [&eval_ir, &eval_legacy] {
-        assert_eq!(
-            evaluator.validate_compatible(&fx.params, &fx.solved, &fixed),
-            Ok(())
-        );
+    assert_eq!(
+        evaluator.validate_compatible(&fx.params, &fx.solved, &fixed),
+        Ok(())
+    );
 
-        // Mismatch on fixed group list is rejected.
-        let mut bad_gl = fx.solved.clone();
-        bad_gl.set_group_list(fx.gl, BTreeMap::from([(fx.s0, 1), (fx.s1, 0)]));
-        assert_eq!(
-            evaluator.validate_compatible(&fx.params, &bad_gl, &fixed),
-            Err(ConvertError::ColloscopeNotCompatibleWithParams)
-        );
+    // Mismatch on fixed group list is rejected.
+    let mut bad_gl = fx.solved.clone();
+    bad_gl.set_group_list(fx.gl, BTreeMap::from([(fx.s0, 1), (fx.s1, 0)]));
+    assert_eq!(
+        evaluator.validate_compatible(&fx.params, &bad_gl, &fixed),
+        Err(ConvertError::ColloscopeNotCompatibleWithParams)
+    );
 
-        // Out-of-bounds group in interrogation cell is rejected.
-        let mut bad_cell = fx.solved.clone();
-        bad_cell.set_interrogation(fx.slot0, fx.w0, BTreeSet::from([99]));
-        assert_eq!(
-            evaluator.validate_compatible(&fx.params, &bad_cell, &fixed),
-            Err(ConvertError::ColloscopeNotCompatibleWithParams)
-        );
-    }
+    // Out-of-bounds group in interrogation cell is rejected.
+    let mut bad_cell = fx.solved.clone();
+    bad_cell.set_interrogation(fx.slot0, fx.w0, BTreeSet::from([99]));
+    assert_eq!(
+        evaluator.validate_compatible(&fx.params, &bad_cell, &fixed),
+        Err(ConvertError::ColloscopeNotCompatibleWithParams)
+    );
 }

@@ -13,6 +13,8 @@
 //!    ILP blame on a complete document.
 //! 5. `SolveConfig::sanitize` and `convert::build_colloscope`.
 
+mod common;
+
 use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::num::NonZeroU32;
 use std::ops::RangeInclusive;
@@ -23,7 +25,7 @@ use collomatique_constraints_colloscopes::{
     ColloscopeEvaluator, ColloscopeModel, ConfiguredExtra, ConstraintDesc, ConstraintSource,
     ExtraVarName, GroupListRecompute, GroupListSolveData, GroupListViolation, InternalVar,
     MinimalBlame, PreferenceConstraint, ProgressiveConstraint, QualityConstraint, SeverityLevel,
-    SolveConfig, StructuralConstraint, Var, build_model, check_group_list, check_group_lists,
+    SolveConfig, StructuralConstraint, Var, check_group_list, check_group_lists,
     fixed_all_group_lists, fixed_group_lists_subset,
 };
 use collomatique_ilp::ConfigData;
@@ -150,7 +152,6 @@ fn ilp_blame(
 
     let all_violated: HashSet<ConstraintDesc> = sol
         .blame()
-        .into_iter()
         .filter_map(|(_, src)| match src {
             ConstraintSource::User(desc) => Some(desc.clone()),
             _ => None,
@@ -350,7 +351,7 @@ fn fixed_group_lists_have_no_student_in_group_or_bool_dot_helpers() {
 
     // (a) Direct `build_model` with all group lists fixed.
     let fixed = fixed_all_group_lists(&fx.inner.params, &fx.inner.colloscope);
-    let fixed_model = build_model(&fx.inner.params, &fixed);
+    let fixed_model = common::build_legacy_model(&fx.inner.params, &fixed);
 
     for var in fixed_model.problem().get_variables().keys() {
         assert!(
@@ -393,7 +394,7 @@ fn fixed_group_lists_have_no_student_in_group_or_bool_dot_helpers() {
     }
 
     // (c) Direct `build_model` with all lists FREE: StudentInGroup exists ONLY for S(L).
-    let free_model = build_model(&fx.inner.params, &BTreeMap::new());
+    let free_model = common::build_legacy_model(&fx.inner.params, &BTreeMap::new());
     let mut sig_students_by_list: BTreeMap<GroupListId, BTreeSet<StudentId>> = BTreeMap::new();
     let mut has_at_interrog_extra = false;
     let mut has_at_interrog_helper = false;
@@ -617,7 +618,7 @@ fn programmatic_checker_matches_free_ilp_across_all_violation_kinds_and_edge_cas
     // Maths enrolls {s0, s1, s2}, Physics enrolls {s0, s1}.
     let fx = build_base_fixture(2, 3, 2, 2, 2, 2, 3);
     let [s0, s1, s2, _s3] = fx.students;
-    let free_model = build_model(&fx.inner.params, &BTreeMap::new());
+    let free_model = common::build_legacy_model(&fx.inner.params, &BTreeMap::new());
     let empty_fixed = BTreeSet::new();
 
     // Helper: assert exact set equality between programmatic checker (excluding
@@ -684,7 +685,7 @@ fn programmatic_checker_matches_free_ilp_across_all_violation_kinds_and_edge_cas
     // Scenario 4: General StudentsPerGroupMax exceeded (using a list with gl_max = 1).
     let fx_small_max = build_base_fixture(1, 1, 1, 2, 1, 2, 3);
     let [a0, a1, a2, _] = fx_small_max.students;
-    let small_free = build_model(&fx_small_max.inner.params, &BTreeMap::new());
+    let small_free = common::build_legacy_model(&fx_small_max.inner.params, &BTreeMap::new());
     let mut c4 = Colloscope::default();
     c4.set_group_list(
         fx_small_max.gl_main,
@@ -704,7 +705,7 @@ fn programmatic_checker_matches_free_ilp_across_all_violation_kinds_and_edge_cas
     // Scenario 5: Clean valid placement -> zero group-list violations on both sides.
     let fx_clean = build_base_fixture(1, 3, 1, 3, 1, 3, 2);
     let [c0, c1, c2, _] = fx_clean.students;
-    let clean_free = build_model(&fx_clean.inner.params, &BTreeMap::new());
+    let clean_free = common::build_legacy_model(&fx_clean.inner.params, &BTreeMap::new());
     let mut c5 = Colloscope::default();
     c5.set_group_list(
         fx_clean.gl_main,
@@ -720,7 +721,7 @@ fn programmatic_checker_matches_free_ilp_across_all_violation_kinds_and_edge_cas
 
     // Scenario 6: Zero-group list -> StudentHasGroup for every concerned student on both sides.
     let fx_zero = build_base_fixture(1, 2, 1, 2, 1, 2, 0);
-    let zero_free = build_model(&fx_zero.inner.params, &BTreeMap::new());
+    let zero_free = common::build_legacy_model(&fx_zero.inner.params, &BTreeMap::new());
     let c6 = Colloscope::default();
     let prog6: HashSet<ConstraintDesc> = check_group_lists(&fx_zero.inner.params, &c6)
         .into_iter()
@@ -816,7 +817,7 @@ fn minimal_blame_deduplicates_group_implications_and_matches_free_ilp_end_to_end
         .set_group_list(fx.gl_main, BTreeMap::from([(s0, 0), (s1, 0), (s2, 0)]));
 
     // Free-mode ILP
-    let free_model = build_model(&fx.inner.params, &BTreeMap::new());
+    let free_model = common::build_legacy_model(&fx.inner.params, &BTreeMap::new());
     let (_, free_minimal) = ilp_blame(
         &free_model,
         &fx.inner.params,
@@ -834,7 +835,7 @@ fn minimal_blame_deduplicates_group_implications_and_matches_free_ilp_end_to_end
     // Fixed-mode ILP + programmatic checker merged into `MinimalBlame`
     let fixed = fixed_all_group_lists(&fx.inner.params, &fx.inner.colloscope);
     let fixed_ids: BTreeSet<GroupListId> = fixed.keys().copied().collect();
-    let fixed_model = build_model(&fx.inner.params, &fixed);
+    let fixed_model = common::build_legacy_model(&fx.inner.params, &fixed);
     let fixed_config = build_complete_config(&fx.inner.params, &fx.inner.colloscope, &fixed_ids)
         .expect("fixed complete config builds");
     let solver = ColloCbcSolver::new();
@@ -1054,7 +1055,7 @@ fn fixed_build_model_handles_unknown_group_list_and_out_of_range_group_without_p
         (unknown_gl, BTreeMap::from([(s0, 0)])),
         (fx.gl_main, BTreeMap::from([(s0, 0), (s1, 99)])),
     ]);
-    let model = build_model(&fx.inner.params, &fixed);
+    let model = common::build_legacy_model(&fx.inner.params, &fixed);
 
     for var in model.problem().get_variables().keys() {
         assert!(
@@ -1126,6 +1127,6 @@ fn build_complete_config_on_free_list_skips_non_concerned_student_vars() {
     );
 
     // And the resulting ConfigData must be accepted by the free-mode ILP checker.
-    let free_model = build_model(&fx.inner.params, &BTreeMap::new());
+    let free_model = common::build_legacy_model(&fx.inner.params, &BTreeMap::new());
     let _ = ilp_blame(&free_model, &fx.inner.params, &colloscope, &empty_fixed);
 }

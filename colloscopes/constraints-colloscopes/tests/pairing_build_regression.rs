@@ -10,8 +10,10 @@
 //! 156/157. The state layer accepts both documents (they decode and pass all
 //! invariants), so the model builder must handle both too.
 
+mod common;
+
 use collomatique_constraints_colloscopes::{
-    ConstraintDesc, ConstraintSource, PreferenceConstraint, ProgressiveConstraint, build_model,
+    ConstraintDesc, ConstraintSource, PreferenceConstraint, ProgressiveConstraint,
     fixed_all_group_lists,
 };
 use collomatique_storage::deserialize_data;
@@ -37,7 +39,7 @@ const SUBJECT_PAIRING_NOT_HAVING: &str =
 fn slot_pairing_uses_group_extra_builds() {
     let (inner, _caveats) = deserialize_data(SLOT_PAIRING_USED).expect("fixture should decode");
     let fixed = fixed_all_group_lists(&inner.params, &inner.colloscope);
-    let _ = build_model(&inner.params, &fixed);
+    let _ = common::build_legacy_model(&inner.params, &fixed);
 }
 
 /// Defect B (soundness): a `(should_have = false, true)` slot pairing emits
@@ -58,7 +60,7 @@ fn slot_pairing_uses_group_extra_builds() {
 fn slot_pairing_not_used_has_no_infeasible_constraint() {
     let (inner, _caveats) = deserialize_data(SLOT_PAIRING_NOT_USED).expect("fixture should decode");
     let fixed = fixed_all_group_lists(&inner.params, &inner.colloscope);
-    let model = build_model(&inner.params, &fixed);
+    let model = common::build_legacy_model(&inner.params, &fixed);
 
     for (constraint, source) in model.problem().get_constraints() {
         if let ConstraintSource::User(ConstraintDesc::Level3(
@@ -95,7 +97,7 @@ fn subject_pairing_uses_interrogation_extra_builds() {
     let (inner, _caveats) =
         deserialize_data(SUBJECT_PAIRING_SLOTLESS_ANT).expect("fixture should decode");
     let fixed = fixed_all_group_lists(&inner.params, &inner.colloscope);
-    let _ = build_model(&inner.params, &fixed);
+    let _ = common::build_legacy_model(&inner.params, &fixed);
 }
 
 /// Defect D (soundness): a `(should_have = false, true)` subject pairing emits
@@ -115,7 +117,7 @@ fn subject_pairing_not_having_has_no_infeasible_constraint() {
     let (inner, _caveats) =
         deserialize_data(SUBJECT_PAIRING_NOT_HAVING).expect("fixture should decode");
     let fixed = fixed_all_group_lists(&inner.params, &inner.colloscope);
-    let model = build_model(&inner.params, &fixed);
+    let model = common::build_legacy_model(&inner.params, &fixed);
 
     for (constraint, source) in model.problem().get_constraints() {
         if let ConstraintSource::User(ConstraintDesc::Level4(

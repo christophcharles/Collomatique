@@ -13,19 +13,20 @@
 //!    both `lower_to_modeler_model` and `lower_to_ilp_problem` succeed cleanly on
 //!    random mixed subsets.
 
-use std::collections::{BTreeSet, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashSet};
 
 use collomatique_constraints_colloscopes::convert::build_complete_config;
 use collomatique_constraints_colloscopes::ids::GlobalWeek;
 use collomatique_constraints_colloscopes::{
-    BuildMode, ColloscopeEvaluator, ConstraintDesc, GroupListViolation, MinimalBlame,
-    StructuralConstraint, build_ir, build_model, check_group_list, check_group_lists,
+    BuildMode, ColloscopeEvaluator, ColloscopeModel, ConstraintDesc, GroupListViolation,
+    MinimalBlame, StructuralConstraint, build_ir, check_group_list, check_group_lists,
     fixed_all_group_lists, fixed_group_lists_subset, lower_to_ilp_problem, lower_to_modeler_model,
     specialize_for_fixed_group_lists,
 };
 use collomatique_ilp::solvers::collo_cbc::ColloCbcSolver;
 use collomatique_ilp::solvers::{CallbackSolverModel, ProgressIncumbentInfo, Solver};
 use collomatique_state::traits::Manager;
+use collomatique_state_colloscopes::colloscope_params::Parameters;
 use collomatique_state_colloscopes::ids::{GroupListId, IncompatId, StudentId};
 use collomatique_state_colloscopes::{IncompatLevel, InnerData};
 use collomatique_testgen_colloscopes::rand::Rng;
@@ -40,6 +41,20 @@ const CONFIG: RunConfig = RunConfig {
 };
 
 const PROBE_STRIDE: usize = 8;
+
+fn build_legacy_model(
+    params: &Parameters,
+    fixed_group_lists: &BTreeMap<GroupListId, BTreeMap<StudentId, u32>>,
+) -> ColloscopeModel {
+    let ir = build_ir(params, BuildMode::Full);
+    let specialized = if fixed_group_lists.is_empty() {
+        ir
+    } else {
+        specialize_for_fixed_group_lists(&ir, params, fixed_group_lists)
+    };
+    lower_to_modeler_model(&specialized)
+        .unwrap_or_else(|e| panic!("model build should succeed: {:?}", e))
+}
 
 fn check_state_equivalence(rng: &mut ChaCha8Rng, inner: &InnerData) {
     let params = &inner.params;
@@ -57,7 +72,7 @@ fn check_state_equivalence(rng: &mut ChaCha8Rng, inner: &InnerData) {
 
     let fixed = fixed_all_group_lists(params, colloscope);
     let fixed_ids: BTreeSet<GroupListId> = fixed.keys().copied().collect();
-    let ilp_model = build_model(params, &fixed);
+    let ilp_model = build_legacy_model(params, &fixed);
     let config = build_complete_config(params, colloscope, &fixed_ids)
         .expect("valid state colloscope must be compatible with params");
     let solver = ColloCbcSolver::new();

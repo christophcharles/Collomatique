@@ -1,11 +1,14 @@
-//! Smoke test: the constraint model must build for every file under the
-//! repo-root `examples/` directory.
+//! Smoke test: the IR pipeline, direct ILP lowering (full & checker), and configured
+//! evaluator must build and run cleanly for every file under the repo-root `examples/`
+//! directory.
 //!
-//! `build_model` panics on internal inconsistency, so calling it without a
-//! panic is the assertion; no solver or solution is needed. The directory is
-//! walked at runtime, so a new `.collomatique` example is covered automatically.
+//! The directory is walked at runtime, so any new `.collomatique` example is covered
+//! automatically.
 
-use collomatique_constraints_colloscopes::{build_model, fixed_all_group_lists};
+use collomatique_constraints_colloscopes::{
+    BuildMode, ConfiguredColloscopeEvaluator, SolveConfig, build_ir, fixed_all_group_lists,
+    lower_to_ilp_problem, specialize_for_fixed_group_lists,
+};
 use collomatique_storage::deserialize_data;
 use std::path::PathBuf;
 
@@ -41,8 +44,32 @@ fn all_examples_build() {
             std::fs::read_to_string(&path).unwrap_or_else(|e| panic!("cannot read {name}: {e}"));
         let (inner, _caveats) =
             deserialize_data(&content).unwrap_or_else(|e| panic!("failed to load {name}: {e}"));
-        // Panics on internal inconsistency; building without a panic is the check.
+
         let fixed = fixed_all_group_lists(&inner.params, &inner.colloscope);
-        let _ = build_model(&inner.params, &fixed);
+        let ir = build_ir(&inner.params, BuildMode::Full);
+        let spec = specialize_for_fixed_group_lists(&ir, &inner.params, &fixed);
+        lower_to_ilp_problem(&spec)
+            .unwrap_or_else(|e| panic!("specialized ILP lowering failed for {name}: {e}"));
+
+        let config = SolveConfig::default();
+        let cfg_ir = config
+            .build_ir(&inner, &mut |_| {})
+            .unwrap_or_else(|e| panic!("SolveConfig::default().build_ir failed for {name}: {e}"));
+        let full_pb = lower_to_ilp_problem(&cfg_ir)
+            .unwrap_or_else(|e| panic!("full ILP lowering failed for {name}: {e}"));
+        let checker_pb = lower_to_ilp_problem(&cfg_ir.without_objectives())
+            .unwrap_or_else(|e| panic!("checker ILP lowering failed for {name}: {e}"));
+        assert!(
+            checker_pb.get_variables().len() <= full_pb.get_variables().len(),
+            "checker ILP must not have more variables than full ILP for {name}"
+        );
+
+        let cfg_fixed = config.fixed_group_lists(&inner.params, &inner.colloscope);
+        let evaluator = ConfiguredColloscopeEvaluator::new(&inner.params, &cfg_ir, &cfg_fixed);
+        assert_eq!(evaluator.compiled_evaluator().num_objectives(), 0);
+        evaluator
+            .validate_compatible(&inner.params, &inner.colloscope, &cfg_fixed)
+            .unwrap_or_else(|e| panic!("validate_compatible failed for {name}: {e:?}"));
+        let _blame = evaluator.check(&inner.colloscope);
     }
 }

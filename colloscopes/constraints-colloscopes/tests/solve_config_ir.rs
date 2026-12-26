@@ -4,21 +4,23 @@
 //! - direct ILP lowering (`lower_to_ilp_problem(&ir)` with full polarity analysis),
 //! - the transitional legacy bridge (`SolveConfig::build_model`), and
 //! - programmatic evaluation (`CompiledEvaluator::from_model(&ir)` and
-//!   `ConfiguredColloscopeEvaluator::from_ir`).
+//!   `ConfiguredColloscopeEvaluator::new`).
 
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::num::NonZeroU32;
 use std::ops::RangeInclusive;
 use std::path::PathBuf;
 
+use collomatique_constraints_colloscopes::convert::build_complete_config;
 use collomatique_constraints_colloscopes::ids::GlobalWeek;
 use collomatique_constraints_colloscopes::{
     CompiledEvaluator, ConfiguredColloscopeEvaluator, ConfiguredConstraintDesc, ConfiguredExtra,
-    ConfiguredIrModel, ConfiguredObjectiveTag, GroupListRecompute, GroupListSolveData, InternalVar,
-    ObjectiveTag, PeriodSolveData, SolveConfig, Var, lower_to_ilp_problem,
+    ConfiguredIrModel, ConfiguredObjectiveTag, ConstraintDesc, GroupListRecompute,
+    GroupListSolveData, InternalVar, MinimalBlame, ObjectiveTag, PeriodSolveData, SolveConfig, Var,
+    check_group_lists, lower_to_ilp_problem,
 };
 use collomatique_ilp::solvers::collo_cbc::ColloCbcSolver;
-use collomatique_ilp::solvers::{Solver, SolverModel};
+use collomatique_ilp::solvers::{CallbackSolverModel, ProgressIncumbentInfo, Solver, SolverModel};
 use collomatique_model_ir::IlpVar;
 use collomatique_state::{AppState, traits::Manager};
 use collomatique_state_colloscopes::colloscope_params::Parameters;
@@ -1374,22 +1376,52 @@ fn oracle_hogwarts_build_ir_and_consistency() {
         "hogwarts mixed checker ILP must have strictly fewer variables than full ILP"
     );
 
-    // Verify ConfiguredColloscopeEvaluator::from_ir matches legacy ::new on hogwarts mixed config.
+    // Verify ConfiguredColloscopeEvaluator::new matches the CoinCBC ILP checker oracle on hogwarts mixed config.
     let fixed = mixed_cfg.fixed_group_lists(params, &inner.colloscope);
-    let eval_ir = ConfiguredColloscopeEvaluator::from_ir(params, &ir_mixed, &fixed);
+    let fixed_ids: BTreeSet<GroupListId> = fixed.keys().copied().collect();
+    let eval = ConfiguredColloscopeEvaluator::new(params, &ir_mixed, &fixed);
+    assert_eq!(
+        eval.validate_compatible(params, &inner.colloscope, &fixed),
+        Ok(())
+    );
+    assert_eq!(
+        eval.compiled_evaluator().num_objectives(),
+        0,
+        "ConfiguredColloscopeEvaluator must compile without objectives"
+    );
+    assert!(
+        eval.compiled_evaluator()
+            .iter_constraints()
+            .any(|(_, _, desc)| matches!(desc, ConfiguredConstraintDesc::Fixed { .. })),
+        "hogwarts mixed compiled_evaluator() must retain Fixed pin constraints"
+    );
+
     let model_mixed = mixed_cfg
         .build_model(&inner, &mut |_| {})
         .expect("hogwarts mixed build_model should succeed");
-    let eval_legacy = ConfiguredColloscopeEvaluator::new(params, &model_mixed, &fixed);
+    let complete_cfg = build_complete_config(params, &inner.colloscope, &fixed_ids)
+        .expect("hogwarts colloscope compatible with params");
+    let solver = ColloCbcSolver::new();
+    let sol = model_mixed
+        .checker_solution_from_data_with(&complete_cfg, |pb| {
+            solver
+                .build_model(pb)
+                .solve_with_callback(|progress| progress.incumbent_info().is_none())
+                .config
+        })
+        .expect("hogwarts mixed ILP checker reconstruction should succeed");
+    let mut ilp_merged: MinimalBlame<ConfiguredConstraintDesc> = MinimalBlame::new();
+    for desc in sol.minimal_blame().iter() {
+        ilp_merged.push((*desc).clone());
+    }
+    for v in check_group_lists(params, &inner.colloscope) {
+        ilp_merged.push(ConfiguredConstraintDesc::Inner(ConstraintDesc::from(v)));
+    }
+    let ilp_blame: HashSet<_> = ilp_merged.iter().cloned().collect();
 
-    let blame_ir: HashSet<_> = eval_ir.check(&inner.colloscope).iter().cloned().collect();
-    let blame_legacy: HashSet<_> = eval_legacy
-        .check(&inner.colloscope)
-        .iter()
-        .cloned()
-        .collect();
+    let eval_blame: HashSet<_> = eval.check(&inner.colloscope).iter().cloned().collect();
     assert_eq!(
-        blame_ir, blame_legacy,
-        "hogwarts mixed evaluator from_ir must match legacy ::new"
+        eval_blame, ilp_blame,
+        "hogwarts mixed evaluator must match CoinCBC ILP checker oracle"
     );
 }

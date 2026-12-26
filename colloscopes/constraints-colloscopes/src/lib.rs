@@ -10,9 +10,7 @@ pub mod tools;
 mod types;
 pub mod vars;
 
-pub use builder::{
-    build_model, build_model_with_log, fixed_all_group_lists, fixed_group_lists_subset,
-};
+pub use builder::{fixed_all_group_lists, fixed_group_lists_subset};
 pub use config::{
     ConfiguredConstraintDesc, ConfiguredExtra, ConfiguredObjectiveTag, GroupListRecompute,
     GroupListSolveData, PeriodSolveData, SolveConfig,

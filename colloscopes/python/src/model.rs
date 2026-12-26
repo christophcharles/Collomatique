@@ -323,7 +323,7 @@ impl ColloscopeModel {
         let blame = py
             .detach(|| {
                 let evaluator = self.evaluator.get_or_init(|| {
-                    ConfiguredColloscopeEvaluator::from_ir(
+                    ConfiguredColloscopeEvaluator::new(
                         &self.params,
                         &self.ir,
                         &self.fixed_group_lists,
@@ -563,11 +563,7 @@ mod tests {
         );
 
         let evaluator = model.evaluator.get_or_init(|| {
-            ConfiguredColloscopeEvaluator::from_ir(
-                &model.params,
-                &model.ir,
-                &model.fixed_group_lists,
-            )
+            ConfiguredColloscopeEvaluator::new(&model.params, &model.ir, &model.fixed_group_lists)
         });
         evaluator
             .validate_compatible(&model.params, &inner.colloscope, &model.fixed_group_lists)
@@ -575,7 +571,7 @@ mod tests {
         assert!(evaluator.check(&inner.colloscope).is_empty());
         assert!(
             model.legacy_model.get().is_none(),
-            "from_ir blame must not trigger legacy lowering"
+            "ConfiguredColloscopeEvaluator::new blame must not trigger legacy lowering"
         );
 
         let full_pb = lower_to_ilp_problem(&model.ir).expect("full ILP lowers");

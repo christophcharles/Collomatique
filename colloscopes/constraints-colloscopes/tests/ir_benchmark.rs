@@ -10,6 +10,8 @@
 //! 2. Synthetic large class: 48 students, 5 subjects, 16 groups, 30 weeks, hard
 //!    all-windows `teacher_rotation` (`ExactlyPeriodic` $O(W^2)$ windows).
 
+mod common;
+
 use std::collections::{BTreeMap, BTreeSet};
 use std::num::NonZeroU32;
 use std::ops::RangeInclusive;
@@ -17,8 +19,9 @@ use std::path::PathBuf;
 use std::time::{Duration, Instant};
 
 use collomatique_constraints_colloscopes::{
-    BuildMode, ColloscopeEvaluator, build_ir, build_model, fixed_all_group_lists,
-    lower_to_ilp_problem, lower_to_modeler_model, specialize_for_fixed_group_lists,
+    BuildMode, ColloscopeEvaluator, ConfiguredColloscopeEvaluator, SolveConfig, build_ir,
+    fixed_all_group_lists, lower_to_ilp_problem, lower_to_modeler_model,
+    specialize_for_fixed_group_lists,
 };
 use collomatique_state::{AppState, traits::Manager};
 use collomatique_state_colloscopes::balancing::BalancingOptions;
@@ -31,9 +34,9 @@ use collomatique_state_colloscopes::students::Student;
 use collomatique_state_colloscopes::teachers::Teacher;
 use collomatique_state_colloscopes::weeks::WeekDesc;
 use collomatique_state_colloscopes::{
-    AssignmentOp, BalancingOp, Data, GroupListOp, NewId, NonEmptyRangeInclusive, Op, PeriodOp,
-    SlotOp, StudentOp, Subject, SubjectInterrogationParameters, SubjectOp, SubjectParameters,
-    SubjectPeriodicity, TeacherOp, WeekOp,
+    AssignmentOp, BalancingOp, Data, GroupListOp, InnerData, NewId, NonEmptyRangeInclusive, Op,
+    PeriodOp, SlotOp, StudentOp, Subject, SubjectInterrogationParameters, SubjectOp,
+    SubjectParameters, SubjectPeriodicity, TeacherOp, WeekOp,
 };
 use collomatique_storage::deserialize_data;
 use collomatique_time::{NonZeroMinutes, SlotStart, Weekday, WholeMinuteTime};
@@ -359,7 +362,7 @@ fn run_scenario(name: &str, params: &Parameters, colloscope: &Colloscope) {
     let dt_lower_ilp = t0.elapsed();
 
     let t0 = Instant::now();
-    let built_model = build_model(params, &fixed);
+    let built_model = common::build_legacy_model(params, &fixed);
     let dt_build_model = t0.elapsed();
 
     let modeler_mstats = modeler_model.stats();
@@ -398,7 +401,7 @@ fn run_scenario(name: &str, params: &Parameters, colloscope: &Colloscope) {
         ilp_problem.get_constraints().len(),
     );
     println!(
-        "[Metric 3] build_model() (end-to-end):  {} (problem vars={}, rows={}, base={}, user_rows={}, c_extras={}, o_extras={})",
+        "[Metric 3] build_legacy_model() (e2e):  {} (problem vars={}, rows={}, base={}, user_rows={}, c_extras={}, o_extras={})",
         fmt_ms(dt_build_model),
         built_model.problem().get_variables().len(),
         built_model.problem().get_constraints().len(),
@@ -406,6 +409,72 @@ fn run_scenario(name: &str, params: &Parameters, colloscope: &Colloscope) {
         built_mstats.user_constraint_count,
         built_mstats.constraint_extra_count,
         built_mstats.objective_extra_count,
+    );
+
+    // Metric 4: SolveConfig::default().sanitize(params).build_ir + full & checker
+    // lower_to_ilp_problem + ConfiguredColloscopeEvaluator::new + check
+    let inner = InnerData {
+        params: params.clone(),
+        colloscope: colloscope.clone(),
+        ..Default::default()
+    };
+    let config = SolveConfig::default().sanitize(params);
+    let cfg_fixed = config.fixed_group_lists(params, colloscope);
+
+    let t0 = Instant::now();
+    let cfg_ir = config
+        .build_ir(&inner, &mut |_| {})
+        .expect("SolveConfig::build_ir succeeds");
+    let dt_cfg_build_ir = t0.elapsed();
+    let cfg_stats = cfg_ir.stats();
+
+    let t0 = Instant::now();
+    let cfg_full_pb =
+        lower_to_ilp_problem(&cfg_ir).expect("configured full lower_to_ilp_problem succeeds");
+    let dt_cfg_full_ilp = t0.elapsed();
+
+    let t0 = Instant::now();
+    let cfg_checker_ir = cfg_ir.without_objectives();
+    let cfg_checker_pb = lower_to_ilp_problem(&cfg_checker_ir)
+        .expect("configured checker lower_to_ilp_problem succeeds");
+    let dt_cfg_checker_ilp = t0.elapsed();
+
+    let t0 = Instant::now();
+    let cfg_eval = ConfiguredColloscopeEvaluator::new(params, &cfg_ir, &cfg_fixed);
+    let dt_cfg_eval_new = t0.elapsed();
+
+    let t0 = Instant::now();
+    let cfg_blame = cfg_eval.check(colloscope);
+    let dt_cfg_eval_check = t0.elapsed();
+
+    println!(
+        "[Metric 4] SolveConfig::build_ir():     {} (base={}, extras={}, constraints={}, objectives={})",
+        fmt_ms(dt_cfg_build_ir),
+        cfg_stats.num_base_vars,
+        cfg_stats.num_extras,
+        cfg_stats.num_constraints,
+        cfg_stats.num_objectives,
+    );
+    println!(
+        "[Metric 4] cfg lower_to_ilp (full):     {} (problem vars={}, rows={})",
+        fmt_ms(dt_cfg_full_ilp),
+        cfg_full_pb.get_variables().len(),
+        cfg_full_pb.get_constraints().len(),
+    );
+    println!(
+        "[Metric 4] cfg lower_to_ilp (checker):  {} (problem vars={}, rows={})",
+        fmt_ms(dt_cfg_checker_ilp),
+        cfg_checker_pb.get_variables().len(),
+        cfg_checker_pb.get_constraints().len(),
+    );
+    println!(
+        "[Metric 4] ConfiguredEvaluator::new():  {}",
+        fmt_ms(dt_cfg_eval_new),
+    );
+    println!(
+        "[Metric 4] ConfiguredEvaluator::check():{} ({} violations)",
+        fmt_ms(dt_cfg_eval_check),
+        cfg_blame.len(),
     );
 }
 

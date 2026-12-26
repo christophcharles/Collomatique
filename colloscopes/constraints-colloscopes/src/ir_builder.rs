@@ -908,7 +908,7 @@ pub fn group_list_pins(
 ///
 /// [`StructuralConstraint::ForbiddenGroup`] is **not** a pure group-list constraint and is
 /// deliberately retained so that empty groups remain forbidden from interrogations.
-pub(crate) fn is_pure_group_list_constraint_for(
+fn is_pure_group_list_constraint_for(
     desc: &ConstraintDesc,
     fixed_group_lists: &BTreeMap<GroupListId, BTreeMap<StudentId, u32>>,
 ) -> bool {

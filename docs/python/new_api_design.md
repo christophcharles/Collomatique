@@ -1007,7 +1007,7 @@ violations = model.blame(colloscope)                     # §10.4
   checker=True)` strips objectives and objective-only extras via
   `without_objectives()` before lowering. Likewise, `blame(colloscope)`
   compiles `ConfiguredColloscopeEvaluator` lazily and directly from the IR
-  (`from_ir`) with no `ilp-modeler` involvement. Only `solve(...)` lazily
+  (`new`) with no `ilp-modeler` involvement. Only `solve(...)` lazily
   lowers the IR to the transitional legacy `ilp-modeler` model (cached in a
   `OnceLock` after `strategy` and `engine` validation).
 

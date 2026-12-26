@@ -15,6 +15,8 @@
 //!    optimal objective equality AND `ColloscopeEvaluator::check` / `eval_objective` /
 //!    `eval_objective_by_tag` parity!
 
+mod common;
+
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::num::NonZeroU32;
 use std::ops::RangeInclusive;
@@ -25,9 +27,8 @@ use collomatique_constraints_colloscopes::ids::GlobalWeek;
 use collomatique_constraints_colloscopes::{
     BuildMode, ColloscopeEvaluator, ConstraintDesc, GroupListViolation, MinimalBlame, ObjectiveTag,
     PreferenceConstraint, ProgressiveConstraint, QualityConstraint, StructuralConstraint, Var,
-    build_group_lists_ir, build_ir, build_model, check_group_list, check_group_lists,
-    fixed_all_group_lists, fixed_group_lists_subset, lower_to_ilp_problem,
-    specialize_for_fixed_group_lists,
+    build_group_lists_ir, build_ir, check_group_list, check_group_lists, fixed_all_group_lists,
+    fixed_group_lists_subset, lower_to_ilp_problem, specialize_for_fixed_group_lists,
 };
 use collomatique_ilp::ConfigData;
 use collomatique_ilp::solvers::collo_cbc::ColloCbcSolver;
@@ -256,7 +257,7 @@ fn ilp_check_blame_with_model(
 fn ilp_check_blame(params: &Parameters, colloscope: &Colloscope) -> HashSet<ConstraintDesc> {
     let fixed = fixed_all_group_lists(params, colloscope);
     let fixed_ids: BTreeSet<GroupListId> = fixed.keys().copied().collect();
-    let model = build_model(params, &fixed);
+    let model = common::build_legacy_model(params, &fixed);
     ilp_check_blame_with_model(&model, params, colloscope, &fixed_ids)
 }
 
@@ -411,7 +412,7 @@ fn assert_oracle4_solve_matches(
     let solver = ColloCbcSolver::new();
 
     // Path A: `build_model` (canonical IR -> specialize -> `lower_to_modeler_model`).
-    let modeler_model = build_model(params, fixed_group_lists);
+    let modeler_model = common::build_legacy_model(params, fixed_group_lists);
     let modeler_sol = modeler_model.solve(&solver);
 
     // Path B: direct `lower_to_ilp_problem` (canonical IR -> specialize -> pure `collomatique_ilp::Problem`).
@@ -514,7 +515,7 @@ fn oracle1_oracle2_oracle3_on_examples_and_all_fixtures() {
         // both (also verifying zero-rebuild ColloscopeEvalScratch reuse across edits!).
         let fixed = fixed_all_group_lists(params, &inner.colloscope);
         let fixed_ids: BTreeSet<GroupListId> = fixed.keys().copied().collect();
-        let ilp_model = build_model(params, &fixed);
+        let ilp_model = common::build_legacy_model(params, &fixed);
         let evaluator = ColloscopeEvaluator::new(params);
         let mut scratch = evaluator.new_scratch();
 

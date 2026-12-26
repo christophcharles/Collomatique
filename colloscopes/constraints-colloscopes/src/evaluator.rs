@@ -6,30 +6,27 @@
 //! check encodes the `Colloscope` directly into a reusable [`ColloscopeEvalScratch`]
 //! buffer and evaluates the compiled DAG in exact `i64` arithmetic.
 
-use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 
-use collomatique_ilp_modeler::ConstraintSource;
 use collomatique_model_ir::{
-    BaseVarId, BuildMode, CompiledEvaluator, ConstraintId, EvalScratch, MinimalBlame, VarKind,
+    BuildMode, CompiledEvaluator, ConstraintId, EvalScratch, MinimalBlame, VarKind,
 };
 use collomatique_state_colloscopes::colloscope_params::Parameters;
 use collomatique_state_colloscopes::colloscopes::Colloscope;
 use collomatique_state_colloscopes::ids::{GroupListId, SlotId, StudentId, WeekId};
-use ordered_float::OrderedFloat;
 
+use crate::ConfiguredIrModel;
 use crate::config::{ConfiguredConstraintDesc, ConfiguredObjectiveTag};
 use crate::convert::ConvertError;
 use crate::group_list_checker::GroupListViolation;
 use crate::ir_builder::{
     ObjectiveTag, build_group_lists_ir, build_ir, compute_concerned_students_by_group_list,
-    is_pure_group_list_constraint_for,
 };
 use crate::types::{
     ConstraintDesc, PreferenceConstraint, ProgressiveConstraint, QualityConstraint,
     StructuralConstraint,
 };
 use crate::vars::Var;
-use crate::{ConfiguredColloscopeModel, ConfiguredIrModel};
 
 /// Reusable scratch buffers for [`ColloscopeEvaluator`] evaluations.
 ///
@@ -885,23 +882,7 @@ impl ColloscopeEvaluator {
     }
 }
 
-#[derive(Debug, Clone)]
-enum ConfiguredEvalBackend {
-    Legacy {
-        evaluator: ColloscopeEvaluator,
-        active_constraint_ids: Vec<ConstraintId>,
-        fixed_pins: Vec<(BaseVarId, Var, OrderedFloat<f64>)>,
-    },
-    IrNative {
-        eval: CompiledEvaluator<Var, ConfiguredConstraintDesc, ConfiguredObjectiveTag>,
-        encoder: BaseVarEncoder,
-        gl_core: GroupListsCore,
-        fixed_group_list_ids: Vec<GroupListId>,
-    },
-}
-
-/// Programmatic constraint evaluator for a [`ConfiguredIrModel`] (or legacy
-/// [`ConfiguredColloscopeModel`]).
+/// Programmatic constraint evaluator for a [`ConfiguredIrModel`].
 ///
 /// Mirrors the exact active hard-constraint subset and fixed variable pins of
 /// the configured model, combined with all pure group-list constraints for
@@ -909,67 +890,17 @@ enum ConfiguredEvalBackend {
 /// invoking an ILP solver.
 #[derive(Debug, Clone)]
 pub struct ConfiguredColloscopeEvaluator {
-    backend: ConfiguredEvalBackend,
+    eval: CompiledEvaluator<Var, ConfiguredConstraintDesc, ConfiguredObjectiveTag>,
+    encoder: BaseVarEncoder,
+    gl_core: GroupListsCore,
+    fixed_group_list_ids: Vec<GroupListId>,
 }
 
 impl ConfiguredColloscopeEvaluator {
-    /// Compile a configured evaluator matching a legacy [`ConfiguredColloscopeModel`]
-    /// and `fixed_group_lists` on `params`.
-    pub fn new(
-        params: &Parameters,
-        model: &ConfiguredColloscopeModel,
-        fixed_group_lists: &BTreeMap<GroupListId, BTreeMap<StudentId, u32>>,
-    ) -> Self {
-        let evaluator = ColloscopeEvaluator::new(params);
-
-        let mut kept_descs: HashSet<&ConstraintDesc> = HashSet::new();
-        let mut seen_pins: HashSet<(Var, OrderedFloat<f64>)> = HashSet::new();
-        let mut fixed_pins: Vec<(BaseVarId, Var, OrderedFloat<f64>)> = Vec::new();
-
-        for (_constraint, source) in model.checker_problem().get_constraints() {
-            match source {
-                ConstraintSource::User(ConfiguredConstraintDesc::Inner(inner)) => {
-                    kept_descs.insert(inner);
-                }
-                ConstraintSource::User(ConfiguredConstraintDesc::Fixed { var, value }) => {
-                    if seen_pins.insert((var.clone(), *value)) {
-                        if let Some(base_id) = evaluator.full_evaluator().base_var_id(var) {
-                            fixed_pins.push((base_id, var.clone(), *value));
-                        } else {
-                            debug_assert!(
-                                false,
-                                "Fixed pin references variable absent from canonical evaluator: {var:?}"
-                            );
-                        }
-                    }
-                }
-                ConstraintSource::DefiningExtra { .. } => {}
-            }
-        }
-
-        let active_constraint_ids: Vec<ConstraintId> = evaluator
-            .full_evaluator()
-            .iter_constraints()
-            .filter_map(|(cid, _expr, desc)| {
-                (kept_descs.contains(desc)
-                    || is_pure_group_list_constraint_for(desc, fixed_group_lists))
-                .then_some(cid)
-            })
-            .collect();
-
-        Self {
-            backend: ConfiguredEvalBackend::Legacy {
-                evaluator,
-                active_constraint_ids,
-                fixed_pins,
-            },
-        }
-    }
-
     /// Compile a configured evaluator directly from a [`ConfiguredIrModel`] and
     /// `fixed_group_lists` on `params` without touching `ilp-modeler` or rebuilding
     /// the canonical IR.
-    pub fn from_ir(
+    pub fn new(
         params: &Parameters,
         ir: &ConfiguredIrModel,
         fixed_group_lists: &BTreeMap<GroupListId, BTreeMap<StudentId, u32>>,
@@ -981,25 +912,28 @@ impl ConfiguredColloscopeEvaluator {
         let fixed_group_list_ids: Vec<GroupListId> = fixed_group_lists.keys().copied().collect();
 
         Self {
-            backend: ConfiguredEvalBackend::IrNative {
-                eval,
-                encoder,
-                gl_core,
-                fixed_group_list_ids,
-            },
+            eval,
+            encoder,
+            gl_core,
+            fixed_group_list_ids,
         }
+    }
+
+    /// Access the underlying compiled evaluator for the configured checker IR.
+    #[inline]
+    pub fn compiled_evaluator(
+        &self,
+    ) -> &CompiledEvaluator<Var, ConfiguredConstraintDesc, ConfiguredObjectiveTag> {
+        &self.eval
     }
 
     /// Allocate a reusable [`ColloscopeEvalScratch`] sized for this evaluator.
     pub fn new_scratch(&self) -> ColloscopeEvalScratch {
-        match &self.backend {
-            ConfiguredEvalBackend::Legacy { evaluator, .. } => evaluator.new_scratch(),
-            ConfiguredEvalBackend::IrNative { eval, gl_core, .. } => ColloscopeEvalScratch {
-                full_base_values: vec![0; eval.num_base_vars()],
-                full_eval_scratch: eval.new_scratch(),
-                gl_base_values: vec![0; gl_core.eval.num_base_vars()],
-                gl_eval_scratch: gl_core.eval.new_scratch(),
-            },
+        ColloscopeEvalScratch {
+            full_base_values: vec![0; self.eval.num_base_vars()],
+            full_eval_scratch: self.eval.new_scratch(),
+            gl_base_values: vec![0; self.gl_core.eval.num_base_vars()],
+            gl_eval_scratch: self.gl_core.eval.new_scratch(),
         }
     }
 
@@ -1011,14 +945,8 @@ impl ConfiguredColloscopeEvaluator {
         colloscope: &Colloscope,
         fixed_group_lists: &BTreeMap<GroupListId, BTreeMap<StudentId, u32>>,
     ) -> Result<(), ConvertError> {
-        match &self.backend {
-            ConfiguredEvalBackend::Legacy { evaluator, .. } => {
-                evaluator.validate_compatible(params, colloscope, fixed_group_lists)
-            }
-            ConfiguredEvalBackend::IrNative { encoder, .. } => {
-                encoder.validate_compatible(params, colloscope, fixed_group_lists)
-            }
-        }
+        self.encoder
+            .validate_compatible(params, colloscope, fixed_group_lists)
     }
 
     /// Check all active configured constraints, group lists, and fixed pins on `colloscope`
@@ -1034,74 +962,33 @@ impl ConfiguredColloscopeEvaluator {
         colloscope: &Colloscope,
         scratch: &mut ColloscopeEvalScratch,
     ) -> MinimalBlame<ConfiguredConstraintDesc> {
-        match &self.backend {
-            ConfiguredEvalBackend::Legacy {
-                evaluator,
-                active_constraint_ids,
-                fixed_pins,
-            } => {
-                evaluator.encode_full(colloscope, &mut scratch.full_base_values);
-                let ir_blame = evaluator
-                    .full_eval
-                    .minimal_blame_subset(
-                        &scratch.full_base_values,
-                        active_constraint_ids,
-                        &mut scratch.full_eval_scratch,
-                    )
-                    .expect("encoded base values and active constraint IDs are valid");
+        self.encoder
+            .encode(colloscope, &mut scratch.full_base_values);
+        let ir_blame = self
+            .eval
+            .minimal_blame(&scratch.full_base_values, &mut scratch.full_eval_scratch)
+            .expect("encoded base values are always valid");
 
-                let mut blame = MinimalBlame::new();
-                for desc in ir_blame.iter() {
-                    blame.push(ConfiguredConstraintDesc::Inner((*desc).clone()));
-                }
-                evaluator
-                    .gl_core
-                    .collect_all_not_concerned_descs(colloscope, |desc| {
-                        blame.push(ConfiguredConstraintDesc::Inner(desc));
-                    });
-                for &(base_id, ref var, expected) in fixed_pins {
-                    let actual = scratch.full_base_values[base_id.index()] as f64;
-                    if (actual - expected.into_inner()).abs() > 0.5 {
-                        blame.push(ConfiguredConstraintDesc::Fixed {
-                            var: var.clone(),
-                            value: expected,
-                        });
-                    }
-                }
-                blame
-            }
-            ConfiguredEvalBackend::IrNative {
-                eval,
-                encoder,
-                gl_core,
-                fixed_group_list_ids,
-            } => {
-                encoder.encode(colloscope, &mut scratch.full_base_values);
-                let ir_blame = eval
-                    .minimal_blame(&scratch.full_base_values, &mut scratch.full_eval_scratch)
-                    .expect("encoded base values are always valid");
-
-                let mut blame = MinimalBlame::new();
-                for desc in ir_blame.iter() {
-                    blame.push((*desc).clone());
-                }
-                for &gl_id in fixed_group_list_ids {
-                    let gl_blame = gl_core.check_single_minimal_blame(
-                        colloscope,
-                        gl_id,
-                        &mut scratch.gl_base_values,
-                        &mut scratch.gl_eval_scratch,
-                    );
-                    for desc in gl_blame.iter() {
-                        blame.push(ConfiguredConstraintDesc::Inner((*desc).clone()));
-                    }
-                }
-                gl_core.collect_all_not_concerned_descs(colloscope, |desc| {
-                    blame.push(ConfiguredConstraintDesc::Inner(desc));
-                });
-                blame
+        let mut blame = MinimalBlame::new();
+        for desc in ir_blame.iter() {
+            blame.push((*desc).clone());
+        }
+        for &gl_id in &self.fixed_group_list_ids {
+            let gl_blame = self.gl_core.check_single_minimal_blame(
+                colloscope,
+                gl_id,
+                &mut scratch.gl_base_values,
+                &mut scratch.gl_eval_scratch,
+            );
+            for desc in gl_blame.iter() {
+                blame.push(ConfiguredConstraintDesc::Inner((*desc).clone()));
             }
         }
+        self.gl_core
+            .collect_all_not_concerned_descs(colloscope, |desc| {
+                blame.push(ConfiguredConstraintDesc::Inner(desc));
+            });
+        blame
     }
 }
 

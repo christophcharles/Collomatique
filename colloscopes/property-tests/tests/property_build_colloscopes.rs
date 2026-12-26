@@ -23,8 +23,9 @@ use collomatique_state_colloscopes::InnerData;
 use collomatique_state_colloscopes::colloscope_params::Parameters;
 
 use collomatique_constraints_colloscopes::{
-    GroupListRecompute, GroupListSolveData, PeriodSolveData, SolveConfig, build_incremental_epochs,
-    check_group_lists,
+    ConfiguredColloscopeEvaluator, GroupListRecompute, GroupListSolveData, PeriodSolveData,
+    SolveConfig, build_incremental_epochs, check_group_lists, lower_to_ilp_problem,
+    lower_to_modeler_model,
 };
 
 use harness::RunConfig;
@@ -101,9 +102,24 @@ fn build_and_check(rng: &mut ChaCha8Rng, inner: &InnerData) {
         config = config.sanitize(&inner.params);
     }
 
-    let model = config
-        .build_model(inner, &mut |_: &str| {})
-        .expect("configured model build must succeed on a valid state");
+    let ir = config
+        .build_ir(inner, &mut |_: &str| {})
+        .expect("configured IR build must succeed on a valid state");
+
+    let _full_pb =
+        lower_to_ilp_problem(&ir).expect("direct full ILP lowering must succeed on a valid state");
+    let _checker_pb = lower_to_ilp_problem(&ir.without_objectives())
+        .expect("direct checker ILP lowering must succeed on a valid state");
+
+    let fixed = config.fixed_group_lists(&inner.params, &inner.colloscope);
+    let evaluator = ConfiguredColloscopeEvaluator::new(&inner.params, &ir, &fixed);
+    evaluator
+        .validate_compatible(&inner.params, &inner.colloscope, &fixed)
+        .expect("valid state colloscope must be compatible with configured evaluator");
+    let _blame = evaluator.check(&inner.colloscope);
+
+    let model =
+        lower_to_modeler_model(&ir).expect("legacy modeler lowering must succeed on a valid state");
 
     // Cheap generic no-panic passes over the built model and group-list checker.
     let _epochs = build_incremental_epochs(&model);
