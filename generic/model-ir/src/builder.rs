@@ -196,6 +196,32 @@ where
         }
     }
 
+    /// Convert an existing [`IrModel`] back into an [`IrBuilder`] so additional
+    /// constraints, extras, and objective terms can be appended without rebuilding
+    /// the model from scratch.
+    ///
+    /// The returned builder is in [`BuildMode::Full`] and preserves all base-variable
+    /// IDs, existing extras (marked as already defined), constraints, objectives, and
+    /// arena payloads without cloning the arena.
+    ///
+    /// Note: `forced_extras` is initialized empty, so any extra that was previously
+    /// kept solely via [`IrBuilder::force_extra`] (with no constraint or objective
+    /// reference) will be pruned on the next [`IrBuilder::build`] unless re-forced.
+    pub fn from_model(model: IrModel<B, E, C, O>) -> Self {
+        Self {
+            mode: BuildMode::Full,
+            base_vars: model.base_vars,
+            base_var_index: model.base_var_index,
+            extras: model.extra_names,
+            extra_index: model.extra_index,
+            extra_defs: model.extra_defs.into_iter().map(Some).collect(),
+            forced_extras: Vec::new(),
+            constraints: model.constraints,
+            objectives: model.objectives,
+            arena: model.arena,
+        }
+    }
+
     #[inline]
     pub fn mode(&self) -> BuildMode {
         self.mode
@@ -606,16 +632,18 @@ where
 
         // Step 5: Single-pass interval bound propagation in i128 + boolean literal validation.
         let mut extra_bounds: Vec<Bounds> = Vec::with_capacity(new_extra_defs.len());
+        let base_var_kind = |id: BaseVarId| self.base_vars[id.index()].1;
 
         for (idx, &def) in new_extra_defs.iter().enumerate() {
-            let bounds = propagate_extra_bounds(
-                idx,
-                def,
-                &new_arena,
-                &self.base_vars,
-                &new_extra_names,
-                &extra_bounds,
-            )?;
+            let bounds = propagate_extra_bounds(def, &new_arena, base_var_kind, &extra_bounds)
+                .map_err(|err| match err {
+                    BoundPropError::NonBooleanLiteral(node) => BuildError::NonBooleanLiteral {
+                        node: node_to_ref(node, &self.base_vars, &new_extra_names),
+                    },
+                    BoundPropError::BoundOverflow => BuildError::BoundOverflow {
+                        extra: new_extra_names[idx].clone(),
+                    },
+                })?;
             extra_bounds.push(bounds);
         }
 
@@ -625,17 +653,21 @@ where
                     checked_lin_expr_bounds_i128(
                         pred.expr,
                         &new_arena,
-                        &self.base_vars,
+                        base_var_kind,
                         &extra_bounds,
                     )
                     .ok_or(BuildError::ArithmeticOverflow)?;
                 }
                 ConstraintExpr::Implies { cond, target } => {
-                    validate_bool_lit(cond, &self.base_vars, &new_extra_names, &extra_bounds)?;
+                    validate_bool_lit_bounds(cond, base_var_kind, &extra_bounds).map_err(
+                        |node| BuildError::NonBooleanLiteral {
+                            node: node_to_ref(node, &self.base_vars, &new_extra_names),
+                        },
+                    )?;
                     checked_lin_expr_bounds_i128(
                         target.expr,
                         &new_arena,
-                        &self.base_vars,
+                        base_var_kind,
                         &extra_bounds,
                     )
                     .ok_or(BuildError::ArithmeticOverflow)?;
@@ -645,7 +677,7 @@ where
         }
 
         for obj in &new_objectives {
-            checked_lin_expr_bounds_i128(obj.expr, &new_arena, &self.base_vars, &extra_bounds)
+            checked_lin_expr_bounds_i128(obj.expr, &new_arena, base_var_kind, &extra_bounds)
                 .ok_or(BuildError::ArithmeticOverflow)?;
         }
 
@@ -910,32 +942,45 @@ pub(crate) fn remap_extra_def(
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum BoundPropError {
+    NonBooleanLiteral(NodeId),
+    BoundOverflow,
+}
+
 #[inline]
-fn lookup_node_bounds<B>(
+fn node_to_ref<B: Clone, E: Clone>(
     node: NodeId,
     base_vars: &[(B, VarKind)],
+    extra_names: &[E],
+) -> NodeRef<B, E> {
+    match node {
+        NodeId::Base(id) => NodeRef::Base(base_vars[id.index()].0.clone()),
+        NodeId::Extra(id) => NodeRef::Extra(extra_names[id.index()].clone()),
+    }
+}
+
+#[inline]
+fn lookup_node_bounds(
+    node: NodeId,
+    base_var_kind: impl Fn(BaseVarId) -> VarKind,
     extra_bounds: &[Bounds],
 ) -> Bounds {
     match node {
-        NodeId::Base(id) => base_vars[id.index()].1.bounds(),
+        NodeId::Base(id) => base_var_kind(id).bounds(),
         NodeId::Extra(id) => extra_bounds[id.index()],
     }
 }
 
-fn validate_bool_lit<B: UsableData, E: UsableData, Err>(
+pub(crate) fn validate_bool_lit_bounds(
     lit: BoolLit,
-    base_vars: &[(B, VarKind)],
-    extra_names: &[E],
+    base_var_kind: impl Fn(BaseVarId) -> VarKind,
     extra_bounds: &[Bounds],
-) -> Result<(i64, i64), BuildError<B, E, Err>> {
+) -> Result<(i64, i64), NodeId> {
     let node = lit.node();
-    let b = lookup_node_bounds(node, base_vars, extra_bounds);
+    let b = lookup_node_bounds(node, base_var_kind, extra_bounds);
     if !b.is_bool_range() {
-        let node_ref = match node {
-            NodeId::Base(id) => NodeRef::Base(base_vars[id.index()].0.clone()),
-            NodeId::Extra(id) => NodeRef::Extra(extra_names[id.index()].clone()),
-        };
-        return Err(BuildError::NonBooleanLiteral { node: node_ref });
+        return Err(node);
     }
     if lit.is_negated() {
         Ok((1 - b.max, 1 - b.min))
@@ -944,16 +989,16 @@ fn validate_bool_lit<B: UsableData, E: UsableData, Err>(
     }
 }
 
-fn checked_lin_expr_bounds_i128<B>(
+pub(crate) fn checked_lin_expr_bounds_i128(
     expr: LinExprRef,
     arena: &IrArena,
-    base_vars: &[(B, VarKind)],
+    base_var_kind: impl Fn(BaseVarId) -> VarKind,
     extra_bounds: &[Bounds],
 ) -> Option<(i128, i128)> {
     let mut min: i128 = expr.constant as i128;
     let mut max: i128 = expr.constant as i128;
     for &(node, coeff) in arena.lin_terms(expr.terms) {
-        let b = lookup_node_bounds(node, base_vars, extra_bounds);
+        let b = lookup_node_bounds(node, &base_var_kind, extra_bounds);
         let c = coeff as i128;
         let lo = b.min as i128;
         let hi = b.max as i128;
@@ -968,21 +1013,15 @@ fn checked_lin_expr_bounds_i128<B>(
     Some((min, max))
 }
 
-fn propagate_extra_bounds<B: UsableData, E: UsableData, Err>(
-    extra_idx: usize,
+pub(crate) fn propagate_extra_bounds(
     def: ExtraDef,
     arena: &IrArena,
-    base_vars: &[(B, VarKind)],
-    extra_names: &[E],
+    base_var_kind: impl Fn(BaseVarId) -> VarKind,
     extra_bounds: &[Bounds],
-) -> Result<Bounds, BuildError<B, E, Err>> {
-    let bound_overflow = || BuildError::BoundOverflow {
-        extra: extra_names[extra_idx].clone(),
-    };
-
-    let to_bounds = |lo: i128, hi: i128| -> Result<Bounds, BuildError<B, E, Err>> {
-        let min = i64::try_from(lo).map_err(|_| bound_overflow())?;
-        let max = i64::try_from(hi).map_err(|_| bound_overflow())?;
+) -> Result<Bounds, BoundPropError> {
+    let to_bounds = |lo: i128, hi: i128| -> Result<Bounds, BoundPropError> {
+        let min = i64::try_from(lo).map_err(|_| BoundPropError::BoundOverflow)?;
+        let max = i64::try_from(hi).map_err(|_| BoundPropError::BoundOverflow)?;
         Ok(Bounds { min, max })
     };
 
@@ -995,7 +1034,8 @@ fn propagate_extra_bounds<B: UsableData, E: UsableData, Err>(
             let mut any_false = false;
             let mut all_true = true;
             for &lit in lits {
-                let (lo, hi) = validate_bool_lit(lit, base_vars, extra_names, extra_bounds)?;
+                let (lo, hi) = validate_bool_lit_bounds(lit, &base_var_kind, extra_bounds)
+                    .map_err(BoundPropError::NonBooleanLiteral)?;
                 if hi == 0 {
                     any_false = true;
                 }
@@ -1019,7 +1059,8 @@ fn propagate_extra_bounds<B: UsableData, E: UsableData, Err>(
             let mut any_true = false;
             let mut all_false = true;
             for &lit in lits {
-                let (lo, hi) = validate_bool_lit(lit, base_vars, extra_names, extra_bounds)?;
+                let (lo, hi) = validate_bool_lit_bounds(lit, &base_var_kind, extra_bounds)
+                    .map_err(BoundPropError::NonBooleanLiteral)?;
                 if lo == 1 {
                     any_true = true;
                 }
@@ -1043,8 +1084,10 @@ fn propagate_extra_bounds<B: UsableData, E: UsableData, Err>(
             let mut any_true = false;
             let mut all_false = true;
             for &(a, b) in pairs {
-                let (a_lo, a_hi) = validate_bool_lit(a, base_vars, extra_names, extra_bounds)?;
-                let (b_lo, b_hi) = validate_bool_lit(b, base_vars, extra_names, extra_bounds)?;
+                let (a_lo, a_hi) = validate_bool_lit_bounds(a, &base_var_kind, extra_bounds)
+                    .map_err(BoundPropError::NonBooleanLiteral)?;
+                let (b_lo, b_hi) = validate_bool_lit_bounds(b, &base_var_kind, extra_bounds)
+                    .map_err(BoundPropError::NonBooleanLiteral)?;
                 let pair_always_true = a_lo == 1 && b_lo == 1;
                 let pair_always_false = a_hi == 0 || b_hi == 0 || a == b.negated();
                 if pair_always_true {
@@ -1063,8 +1106,9 @@ fn propagate_extra_bounds<B: UsableData, E: UsableData, Err>(
             }
         }
         ExtraDef::Reify(pred) => {
-            let (lo, hi) = checked_lin_expr_bounds_i128(pred.expr, arena, base_vars, extra_bounds)
-                .ok_or_else(bound_overflow)?;
+            let (lo, hi) =
+                checked_lin_expr_bounds_i128(pred.expr, arena, &base_var_kind, extra_bounds)
+                    .ok_or(BoundPropError::BoundOverflow)?;
             let rhs = pred.rhs as i128;
             let bounds = match pred.op {
                 CmpOp::Leq => {
@@ -1102,11 +1146,12 @@ fn propagate_extra_bounds<B: UsableData, E: UsableData, Err>(
             let mut iter = exprs.iter();
             let first = *iter.next().expect("IntMin validated non-empty");
             let (mut min_lo, mut min_hi) =
-                checked_lin_expr_bounds_i128(first, arena, base_vars, extra_bounds)
-                    .ok_or_else(bound_overflow)?;
+                checked_lin_expr_bounds_i128(first, arena, &base_var_kind, extra_bounds)
+                    .ok_or(BoundPropError::BoundOverflow)?;
             for &expr in iter {
-                let (lo, hi) = checked_lin_expr_bounds_i128(expr, arena, base_vars, extra_bounds)
-                    .ok_or_else(bound_overflow)?;
+                let (lo, hi) =
+                    checked_lin_expr_bounds_i128(expr, arena, &base_var_kind, extra_bounds)
+                        .ok_or(BoundPropError::BoundOverflow)?;
                 min_lo = min_lo.min(lo);
                 min_hi = min_hi.min(hi);
             }
@@ -1117,35 +1162,36 @@ fn propagate_extra_bounds<B: UsableData, E: UsableData, Err>(
             let mut iter = exprs.iter();
             let first = *iter.next().expect("IntMax validated non-empty");
             let (mut max_lo, mut max_hi) =
-                checked_lin_expr_bounds_i128(first, arena, base_vars, extra_bounds)
-                    .ok_or_else(bound_overflow)?;
+                checked_lin_expr_bounds_i128(first, arena, &base_var_kind, extra_bounds)
+                    .ok_or(BoundPropError::BoundOverflow)?;
             for &expr in iter {
-                let (lo, hi) = checked_lin_expr_bounds_i128(expr, arena, base_vars, extra_bounds)
-                    .ok_or_else(bound_overflow)?;
+                let (lo, hi) =
+                    checked_lin_expr_bounds_i128(expr, arena, &base_var_kind, extra_bounds)
+                        .ok_or(BoundPropError::BoundOverflow)?;
                 max_lo = max_lo.max(lo);
                 max_hi = max_hi.max(hi);
             }
             to_bounds(max_lo, max_hi)
         }
         ExtraDef::MaxZero(expr) => {
-            let (lo, hi) = checked_lin_expr_bounds_i128(expr, arena, base_vars, extra_bounds)
-                .ok_or_else(bound_overflow)?;
+            let (lo, hi) = checked_lin_expr_bounds_i128(expr, arena, &base_var_kind, extra_bounds)
+                .ok_or(BoundPropError::BoundOverflow)?;
             to_bounds(lo.max(0), hi.max(0))
         }
         ExtraDef::Abs(expr) => {
-            let (lo, hi) = checked_lin_expr_bounds_i128(expr, arena, base_vars, extra_bounds)
-                .ok_or_else(bound_overflow)?;
+            let (lo, hi) = checked_lin_expr_bounds_i128(expr, arena, &base_var_kind, extra_bounds)
+                .ok_or(BoundPropError::BoundOverflow)?;
             let abs_lo = if lo >= 0 {
                 lo
             } else if hi <= 0 {
-                hi.checked_neg().ok_or_else(bound_overflow)?
+                hi.checked_neg().ok_or(BoundPropError::BoundOverflow)?
             } else {
                 0
             };
             let abs_hi = lo
                 .checked_abs()
-                .ok_or_else(bound_overflow)?
-                .max(hi.checked_abs().ok_or_else(bound_overflow)?);
+                .ok_or(BoundPropError::BoundOverflow)?
+                .max(hi.checked_abs().ok_or(BoundPropError::BoundOverflow)?);
             to_bounds(abs_lo, abs_hi)
         }
     }

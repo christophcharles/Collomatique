@@ -69,6 +69,14 @@ impl<B: Hash + Eq, E: Hash + Eq, C, O> IrModel<B, E, C, O> {
         self.base_var_index.get(name).copied()
     }
 
+    /// Iterate over all base variables as `(BaseVarId, &B, VarKind)`.
+    pub fn iter_base_vars(&self) -> impl ExactSizeIterator<Item = (BaseVarId, &B, VarKind)> {
+        self.base_vars
+            .iter()
+            .enumerate()
+            .map(|(idx, (name, kind))| (BaseVarId::new(idx as u32), name, *kind))
+    }
+
     // -----------------------------------------------------------------------
     // Extras (in topological order)
     // -----------------------------------------------------------------------

@@ -6,7 +6,6 @@ use std::collections::HashMap;
 use collomatique_ilp::UsableData;
 
 use crate::arena::IrArena;
-use crate::builder::{remap_bool_lit, remap_extra_def, remap_lin_expr, remap_lin_pred};
 use crate::errors::SpecializeError;
 use crate::model::IrModel;
 use crate::types::{
@@ -265,102 +264,15 @@ where
         // -------------------------------------------------------------------
         // Pass 3: Reverse topological liveness marking & compaction
         // -------------------------------------------------------------------
-        let mut live = vec![false; tent_extras.len()];
-
-        for (expr, _) in &tent_constraints {
-            match *expr {
-                ConstraintExpr::Linear(pred) => {
-                    mark_lin_expr_live(&tent_arena, pred.expr, &mut live);
-                }
-                ConstraintExpr::Implies { cond, target } => {
-                    if let NodeId::Extra(e) = cond.node() {
-                        live[e.index()] = true;
-                    }
-                    mark_lin_expr_live(&tent_arena, target.expr, &mut live);
-                }
-                ConstraintExpr::Infeasible => {}
-            }
-        }
-        for obj in &tent_objectives {
-            mark_lin_expr_live(&tent_arena, obj.expr, &mut live);
-        }
-
-        for idx in (0..tent_extras.len()).rev() {
-            if !live[idx] {
-                continue;
-            }
-            mark_extra_def_live(&tent_arena, tent_extras[idx].1, &mut live);
-        }
-
-        let mut final_remap: Vec<Option<ExtraId>> = vec![None; tent_extras.len()];
-        let mut num_live: u32 = 0;
-        for (idx, &is_live) in live.iter().enumerate() {
-            if is_live {
-                final_remap[idx] = Some(ExtraId::new(num_live));
-                num_live += 1;
-            }
-        }
-
-        let mut final_arena = IrArena::default();
-        let mut final_extra_names: Vec<E> = Vec::with_capacity(num_live as usize);
-        let mut final_extra_index: HashMap<E, ExtraId> = HashMap::with_capacity(num_live as usize);
-        let mut final_extra_defs: Vec<ExtraDef> = Vec::with_capacity(num_live as usize);
-        let mut final_extra_bounds: Vec<Bounds> = Vec::with_capacity(num_live as usize);
-
-        for (idx, (name, def, bounds)) in tent_extras.into_iter().enumerate() {
-            if let Some(new_id) = final_remap[idx] {
-                let mapped_def = remap_extra_def(def, &tent_arena, &mut final_arena, &final_remap);
-                final_extra_index.insert(name.clone(), new_id);
-                final_extra_names.push(name);
-                final_extra_defs.push(mapped_def);
-                final_extra_bounds.push(bounds);
-            }
-        }
-
-        let final_constraints: Vec<(ConstraintExpr, C)> = tent_constraints
-            .into_iter()
-            .map(|(expr, desc)| {
-                let mapped = match expr {
-                    ConstraintExpr::Linear(pred) => ConstraintExpr::Linear(remap_lin_pred(
-                        pred,
-                        &tent_arena,
-                        &mut final_arena,
-                        &final_remap,
-                    )),
-                    ConstraintExpr::Implies { cond, target } => ConstraintExpr::Implies {
-                        cond: remap_bool_lit(cond, &final_remap),
-                        target: remap_lin_pred(target, &tent_arena, &mut final_arena, &final_remap),
-                    },
-                    ConstraintExpr::Infeasible => ConstraintExpr::Infeasible,
-                };
-                (mapped, desc)
-            })
-            .collect();
-
-        let final_objectives: Vec<ObjectiveTerm<O>> = tent_objectives
-            .into_iter()
-            .map(|obj| ObjectiveTerm {
-                weight: obj.weight,
-                expr: remap_lin_expr(obj.expr, &tent_arena, &mut final_arena, &final_remap),
-                tag: obj.tag,
-            })
-            .collect();
-
-        if final_arena.has_overflow {
-            return Err(SpecializeError::ArithmeticOverflow);
-        }
-
-        Ok(IrModel {
-            base_vars: new_base_vars,
-            base_var_index: new_base_var_index,
-            extra_names: final_extra_names,
-            extra_index: final_extra_index,
-            extra_defs: final_extra_defs,
-            extra_bounds: final_extra_bounds,
-            constraints: final_constraints,
-            objectives: final_objectives,
-            arena: final_arena,
-        })
+        crate::transform::compact_live_extras(
+            new_base_vars,
+            new_base_var_index,
+            tent_extras,
+            tent_constraints,
+            tent_objectives,
+            &tent_arena,
+        )
+        .map_err(|()| SpecializeError::ArithmeticOverflow)
     }
 
     /// Specialize this model by pinning base variables identified by name.
@@ -1233,45 +1145,4 @@ fn simplify_lin_pred<B: UsableData, E>(
         op: pred.op,
         rhs,
     }))
-}
-
-fn mark_lin_expr_live(arena: &IrArena, expr: LinExprRef, live: &mut [bool]) {
-    for &(node, _) in arena.lin_terms(expr.terms) {
-        if let NodeId::Extra(e) = node {
-            live[e.index()] = true;
-        }
-    }
-}
-
-fn mark_extra_def_live(arena: &IrArena, def: ExtraDef, live: &mut [bool]) {
-    match def {
-        ExtraDef::BoolAnd(slice) | ExtraDef::BoolOr(slice) => {
-            for &lit in arena.bool_lits(slice) {
-                if let NodeId::Extra(e) = lit.node() {
-                    live[e.index()] = true;
-                }
-            }
-        }
-        ExtraDef::BoolDot(slice) => {
-            for &(a, b) in arena.bool_pairs(slice) {
-                if let NodeId::Extra(e) = a.node() {
-                    live[e.index()] = true;
-                }
-                if let NodeId::Extra(e) = b.node() {
-                    live[e.index()] = true;
-                }
-            }
-        }
-        ExtraDef::Reify(pred) => {
-            mark_lin_expr_live(arena, pred.expr, live);
-        }
-        ExtraDef::IntMin(slice) | ExtraDef::IntMax(slice) => {
-            for &expr in arena.lin_exprs(slice) {
-                mark_lin_expr_live(arena, expr, live);
-            }
-        }
-        ExtraDef::MaxZero(expr) | ExtraDef::Abs(expr) => {
-            mark_lin_expr_live(arena, expr, live);
-        }
-    }
 }

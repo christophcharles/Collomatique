@@ -4,10 +4,16 @@ version.workspace = true
 edition.workspace = true
 authors.workspace = true
 
+[features]
+default = []
+serde = ["dep:serde"]
+
 [dependencies]
 collomatique-ilp = { path = "../../generic/ilp", default-features = false }
 collomatique-ilp-modeler = { path = "../../generic/ilp-modeler", default-features = false }
+serde = { workspace = true, features = ["derive"], optional = true }
 thiserror.workspace = true
 
 [dev-dependencies]
 collomatique-ilp = { path = "../../generic/ilp" }
+serde_json.workspace = true

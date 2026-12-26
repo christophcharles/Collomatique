@@ -91,7 +91,7 @@ fn empty_model_metadata_and_eval() {
     assert!(scratch.extra_values().is_empty());
     assert_eq!(scratch.extra_value(ExtraId::new(0)), None);
 
-    assert_eq!(eval.eval_extras(&[], &mut scratch).unwrap(), &[]);
+    assert_eq!(eval.eval_extras(&[], &mut scratch).unwrap(), &[] as &[i64]);
     assert_eq!(eval.reconstruct_extras(&[]).unwrap(), Vec::<i64>::new());
     assert_eq!(eval.check(&[], &mut scratch).unwrap(), Vec::new());
     assert_eq!(
@@ -1078,7 +1078,10 @@ fn scratch_reuse_across_sizes_and_preservation_on_error() {
     assert_eq!(scratch.extra_value(ExtraId::new(1)), None);
 
     // Reuse on zero-extra evaluator -> len shrinks to 0!
-    assert_eq!(eval_zero.eval_extras(&[1], &mut scratch).unwrap(), &[]);
+    assert_eq!(
+        eval_zero.eval_extras(&[1], &mut scratch).unwrap(),
+        &[] as &[i64]
+    );
     assert!(scratch.extra_values().is_empty());
     assert_eq!(scratch.extra_value(ExtraId::new(0)), None);
 

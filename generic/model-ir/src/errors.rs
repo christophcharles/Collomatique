@@ -3,7 +3,7 @@
 use collomatique_ilp::UsableData;
 use thiserror::Error;
 
-use crate::types::{BaseVarId, Bounds, ConstraintId, NodeRef};
+use crate::types::{BaseVarId, Bounds, ConstraintId, ExtraId, NodeId, NodeRef};
 
 /// Error returned when declaring a base variable.
 #[derive(Debug, Clone, PartialEq, Eq, Error)]
@@ -19,9 +19,9 @@ pub enum BaseVarError<B: UsableData> {
 #[error("extra `{0:?}` defined more than once")]
 pub struct DuplicateExtra<E: UsableData>(pub E);
 
-/// Error returned when constructing an [`crate::ObjectiveWeight`] with denominator `0`.
+/// Error returned when constructing an invalid [`crate::ObjectiveWeight`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Error)]
-#[error("objective weight denominator must be non-zero")]
+#[error("invalid objective weight")]
 pub struct InvalidObjectiveWeight;
 
 /// Error returned by [`crate::IrBuilder::build`] or [`crate::IrBuilder::build_with_resolver`].
@@ -92,4 +92,56 @@ pub enum IlpLoweringError {
     ArithmeticOverflow,
     #[error("non-finite floating-point value in objective")]
     NonFiniteObjective,
+}
+
+/// Error returned by [`crate::IrModel::objectify`] or [`crate::IrModel::filter_and_objectify`].
+#[derive(Debug, Clone, PartialEq, Eq, Error)]
+pub enum ObjectifyError<E: UsableData> {
+    #[error("invalid objective weight (denominator 0 or negative) for constraint {constraint:?}")]
+    InvalidObjectiveWeight { constraint: ConstraintId },
+    #[error("duplicate extra name `{0:?}` produced during objectification")]
+    DuplicateExtra(E),
+    #[error("arithmetic overflow while objectifying constraint {constraint:?}")]
+    ArithmeticOverflow { constraint: ConstraintId },
+    #[error("propagated bounds overflow i64 for objectified penalty extra `{extra:?}`")]
+    BoundOverflow { extra: E },
+}
+
+/// Error returned by [`crate::IrModelDesc::to_model`] when deserialized IR data violates
+/// an [`crate::IrModel`] invariant.
+#[derive(Debug, Clone, PartialEq, Eq, Error)]
+pub enum DescError {
+    #[error("extra_defs length ({defs}) does not match extra_bounds length ({bounds})")]
+    ExtraBoundsLenMismatch { defs: usize, bounds: usize },
+    #[error("invalid bounds [{min}, {max}] for base variable {index}")]
+    InvalidBaseBounds { index: usize, min: i64, max: i64 },
+    #[error("arena slice out of bounds: {kind} offset={offset} len={len} exceeds {arena_len}")]
+    SliceOutOfBounds {
+        kind: &'static str,
+        offset: u32,
+        len: u32,
+        arena_len: usize,
+    },
+    #[error("invalid base variable id {id:?}")]
+    InvalidBaseVarId { id: BaseVarId },
+    #[error("invalid or non-topological extra id {id:?} (limit {limit})")]
+    InvalidExtraId { id: ExtraId, limit: usize },
+    #[error("non-canonical linear terms slice (unsorted, duplicate, or zero coefficient)")]
+    NonCanonicalLinTerms,
+    #[error("empty integer aggregate for extra {index}")]
+    EmptyIntAggregate { index: usize },
+    #[error("non-boolean node {node:?} used as boolean literal")]
+    NonBooleanLiteral { node: NodeId },
+    #[error(
+        "propagated bounds mismatch for extra {index}: declared {declared:?}, expected {expected:?}"
+    )]
+    ExtraBoundsMismatch {
+        index: usize,
+        declared: Bounds,
+        expected: Bounds,
+    },
+    #[error("objective term at index {index} has invalid weight (denominator 0)")]
+    InvalidObjectiveWeight { index: usize },
+    #[error("arithmetic or bound overflow while validating IR model description")]
+    ArithmeticOverflow,
 }

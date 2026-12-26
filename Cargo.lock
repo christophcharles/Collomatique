@@ -543,6 +543,8 @@ version = "0.1.0-alpha.5.99"
 dependencies = [
  "collomatique-ilp",
  "collomatique-ilp-modeler",
+ "serde",
+ "serde_json",
  "thiserror 1.0.69",
 ]
 

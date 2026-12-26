@@ -10,6 +10,7 @@ use crate::errors::InvalidObjectiveWeight;
 
 /// Dense identifier for a base variable.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 pub struct BaseVarId(u32);
 
 impl BaseVarId {
@@ -31,6 +32,7 @@ impl BaseVarId {
 
 /// Dense identifier for an extra (derived DAG) variable.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 pub struct ExtraId(u32);
 
 impl ExtraId {
@@ -52,6 +54,7 @@ impl ExtraId {
 
 /// Dense identifier for a constraint.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 pub struct ConstraintId(u32);
 
 impl ConstraintId {
@@ -73,6 +76,7 @@ impl ConstraintId {
 
 /// Reference to a node in the IR DAG: either a base variable or an extra.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 pub enum NodeId {
     Base(BaseVarId),
     Extra(ExtraId),
@@ -136,6 +140,16 @@ impl<T> SliceRef<T> {
     }
 
     #[inline]
+    pub(crate) const fn offset(self) -> u32 {
+        self.offset
+    }
+
+    #[inline]
+    pub(crate) const fn raw_len(self) -> u32 {
+        self.len
+    }
+
+    #[inline]
     pub const fn len(self) -> usize {
         self.len as usize
     }
@@ -194,11 +208,27 @@ impl<T> Hash for SliceRef<T> {
     }
 }
 
+#[cfg(feature = "serde")]
+impl<T> serde::Serialize for SliceRef<T> {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        (self.offset, self.len).serialize(serializer)
+    }
+}
+
+#[cfg(feature = "serde")]
+impl<'de, T> serde::Deserialize<'de> for SliceRef<T> {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        let (offset, len) = <(u32, u32)>::deserialize(deserializer)?;
+        Ok(Self::new(offset, len))
+    }
+}
+
 /// Compact handle to an integer affine expression: `sum_i coeff_i * node_i + constant`.
 ///
 /// The `terms` slice inside an [`crate::IrModel`] is always sorted by `NodeId`
 /// with coalesced, non-zero coefficients.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 pub struct LinExprRef {
     pub terms: SliceRef<(NodeId, i64)>,
     pub constant: i64,
@@ -236,6 +266,7 @@ impl Default for LinExprRef {
 
 /// Domain of a base variable.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 pub enum VarKind {
     Bool,
     Int { min: i64, max: i64 },
@@ -266,6 +297,7 @@ impl VarKind {
 
 /// Closed integer interval `[min, max]` propagated across the IR DAG.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 pub struct Bounds {
     pub min: i64,
     pub max: i64,
@@ -309,6 +341,7 @@ impl Bounds {
 
 /// Boolean literal referencing a node with boolean-range bounds.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 pub enum BoolLit {
     Pos(NodeId),
     Neg(NodeId),
@@ -338,6 +371,7 @@ impl BoolLit {
 
 /// Comparison operator in a linear predicate.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 pub enum CmpOp {
     Leq,
     Geq,
@@ -346,6 +380,7 @@ pub enum CmpOp {
 
 /// Linear integer predicate `expr <op> rhs`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 pub struct LinPred {
     pub expr: LinExprRef,
     pub op: CmpOp,
@@ -383,6 +418,7 @@ impl LinPred {
 
 /// Deterministic definition of an extra node in the IR DAG.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 pub enum ExtraDef {
     /// `z <=> AND_i l_i` (empty slice evaluates to `1`).
     BoolAnd(SliceRef<BoolLit>),
@@ -404,6 +440,7 @@ pub enum ExtraDef {
 
 /// Constraint expression in the IR.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 pub enum ConstraintExpr {
     Linear(LinPred),
     Implies { cond: BoolLit, target: LinPred },
@@ -412,6 +449,7 @@ pub enum ConstraintExpr {
 
 /// Exact rational weight `num / den` (`den > 0`) for an objective term.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 pub struct ObjectiveWeight {
     pub num: i64,
     pub den: u64,
@@ -458,6 +496,121 @@ impl ObjectiveWeight {
         self.num < 0
     }
 
+    /// Convert a finite `f64` into a reduced rational [`ObjectiveWeight`].
+    ///
+    /// Exact for integers with `|value| <= 2^53` and common decimals (`0.5`, `0.1`,
+    /// `12.34`, `1000.0`, ...). Uses bounded continued fractions (`den <= 10^15`,
+    /// relative error `<= 1e-15`) for arbitrary finite floats.
+    ///
+    /// Returns `Err(InvalidObjectiveWeight)` if `value` is non-finite (`NaN`, `±∞`),
+    /// if `|value|` exceeds `i64::MAX`, or if `0 < |value| < 1 / u64::MAX`.
+    pub fn from_f64(value: f64) -> Result<Self, InvalidObjectiveWeight> {
+        const MAX_DEN: u128 = 1_000_000_000_000_000;
+        const MAX_NUM: u128 = i64::MAX as u128;
+        const TOL_REL: f64 = 1e-15;
+
+        if !value.is_finite() {
+            return Err(InvalidObjectiveWeight);
+        }
+        if value == 0.0 {
+            return Ok(Self::ZERO);
+        }
+
+        let neg = value.is_sign_negative();
+        let abs = value.abs();
+
+        if abs >= (i64::MAX as f64) {
+            return Err(InvalidObjectiveWeight);
+        }
+
+        if abs.fract() == 0.0 {
+            let n = abs as i64;
+            return Ok(Self::integer(if neg { -n } else { n }));
+        }
+
+        if abs < 1.0 / (MAX_DEN as f64) {
+            let inv = 1.0 / abs;
+            if !inv.is_finite() || inv >= (u64::MAX as f64) {
+                return Err(InvalidObjectiveWeight);
+            }
+            let den = (inv.round() as u64).max(1);
+            let num = if neg { -1 } else { 1 };
+            return Ok(Self { num, den }.reduced());
+        }
+
+        let mut p_prev: u128 = 0;
+        let mut p_curr: u128 = 1;
+        let mut q_prev: u128 = 1;
+        let mut q_curr: u128 = 0;
+        let mut x = abs;
+
+        for _ in 0..64 {
+            let floor_x = x.floor();
+            if !floor_x.is_finite() || floor_x < 0.0 || floor_x >= (MAX_NUM as f64) {
+                break;
+            }
+            let a = floor_x as u128;
+
+            let p_next = a.checked_mul(p_curr).and_then(|v| v.checked_add(p_prev));
+            let q_next = a.checked_mul(q_curr).and_then(|v| v.checked_add(q_prev));
+
+            match (p_next, q_next) {
+                (Some(pn), Some(qn)) if pn <= MAX_NUM && qn <= MAX_DEN => {
+                    p_prev = p_curr;
+                    p_curr = pn;
+                    q_prev = q_curr;
+                    q_curr = qn;
+                }
+                _ => {
+                    // Try the largest admissible semiconvergent if it improves on p_curr / q_curr.
+                    let k_num = if p_curr > 0 && MAX_NUM >= p_prev {
+                        (MAX_NUM - p_prev) / p_curr
+                    } else {
+                        u128::MAX
+                    };
+                    let k_den = if q_curr > 0 && MAX_DEN >= q_prev {
+                        (MAX_DEN - q_prev) / q_curr
+                    } else {
+                        u128::MAX
+                    };
+                    let k = k_num.min(k_den);
+                    if k > 0 && k < a && q_curr > 0 {
+                        let cand_p = k * p_curr + p_prev;
+                        let cand_q = k * q_curr + q_prev;
+                        if cand_p <= MAX_NUM && cand_q <= MAX_DEN && cand_q > 0 {
+                            let cur_err = ((p_curr as f64) / (q_curr as f64) - abs).abs();
+                            let cand_err = ((cand_p as f64) / (cand_q as f64) - abs).abs();
+                            if cand_err < cur_err {
+                                p_curr = cand_p;
+                                q_curr = cand_q;
+                            }
+                        }
+                    }
+                    break;
+                }
+            }
+
+            if q_curr > 0 && ((p_curr as f64) / (q_curr as f64) - abs).abs() <= abs * TOL_REL {
+                break;
+            }
+
+            let rem = x - floor_x;
+            if rem <= 0.0 {
+                break;
+            }
+            x = 1.0 / rem;
+        }
+
+        if q_curr == 0 || p_curr == 0 || p_curr > MAX_NUM || q_curr > (u64::MAX as u128) {
+            return Err(InvalidObjectiveWeight);
+        }
+
+        let num_abs = p_curr as i64;
+        let num = if neg { -num_abs } else { num_abs };
+        let den = q_curr as u64;
+        Ok(Self { num, den }.reduced())
+    }
+
     /// Return the reduced fraction in lowest terms (`0 / d -> 0 / 1`).
     ///
     /// Safe for `num == i64::MIN` and arbitrary `den > 0`. If `den == 0`, returns `self`.
@@ -494,6 +647,7 @@ const fn gcd_u64(mut a: u64, mut b: u64) -> u64 {
 
 /// Tagged linear objective term `weight * expr` (minimized).
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 pub struct ObjectiveTerm<O = ()> {
     pub weight: ObjectiveWeight,
     pub expr: LinExprRef,
