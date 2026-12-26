@@ -4,6 +4,7 @@
 pub mod arena;
 pub mod builder;
 pub mod errors;
+pub mod eval;
 pub mod model;
 pub mod specialize;
 pub mod types;
@@ -14,8 +15,9 @@ pub use collomatique_ilp_modeler::{DescribeVar, MinimalBlame, ViolationImplicati
 pub use arena::LinExprBuilder;
 pub use builder::{ExtraCtx, IrBuilder};
 pub use errors::{
-    BaseVarError, BuildError, DuplicateExtra, InvalidObjectiveWeight, SpecializeError,
+    BaseVarError, BuildError, DuplicateExtra, EvalError, InvalidObjectiveWeight, SpecializeError,
 };
+pub use eval::{CompiledEvaluator, EvalScratch};
 pub use model::IrModel;
 pub use types::{
     BaseVarId, BoolLit, Bounds, BuildMode, CmpOp, ConstraintExpr, ConstraintId, ExtraDef, ExtraId,
@@ -23,5 +25,7 @@ pub use types::{
     VarKind,
 };
 
+#[cfg(test)]
+mod eval_tests;
 #[cfg(test)]
 mod tests;

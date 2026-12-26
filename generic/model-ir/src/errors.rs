@@ -1,9 +1,9 @@
-//! Error types for building and specializing IR models.
+//! Error types for building, specializing, and evaluating IR models.
 
 use collomatique_ilp::UsableData;
 use thiserror::Error;
 
-use crate::types::{BaseVarId, Bounds, NodeRef};
+use crate::types::{BaseVarId, Bounds, ConstraintId, NodeRef};
 
 /// Error returned when declaring a base variable.
 #[derive(Debug, Clone, PartialEq, Eq, Error)]
@@ -62,4 +62,23 @@ pub enum SpecializeError<B: UsableData> {
     ConflictingPin { var: B, first: i64, second: i64 },
     #[error("arithmetic overflow during specialization")]
     ArithmeticOverflow,
+}
+
+/// Error returned when evaluating a [`crate::CompiledEvaluator`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Error)]
+pub enum EvalError {
+    #[error("expected {expected} base variable values, got {got}")]
+    WrongBaseVarCount { expected: usize, got: usize },
+    #[error(
+        "value {value} is out of bounds [{}, {}] for base variable {var:?}",
+        bounds.min,
+        bounds.max
+    )]
+    ValueOutOfBounds {
+        var: BaseVarId,
+        value: i64,
+        bounds: Bounds,
+    },
+    #[error("invalid constraint id {0:?}")]
+    InvalidConstraintId(ConstraintId),
 }
