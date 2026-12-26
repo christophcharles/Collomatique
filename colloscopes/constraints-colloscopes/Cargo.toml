@@ -9,6 +9,7 @@ collomatique-state-colloscopes = { path = "../../colloscopes/state-colloscopes" 
 collomatique-ilp = { path = "../../generic/ilp" }
 collomatique-time = { path = "../../generic/time" }
 collomatique-ilp-modeler = { path = "../../generic/ilp-modeler" }
+collomatique-model-ir = { path = "../../generic/model-ir" }
 ordered-float.workspace = true
 thiserror.workspace = true
 

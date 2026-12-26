@@ -2,12 +2,14 @@ mod balancing;
 mod builder;
 pub mod config;
 pub mod convert;
+pub mod evaluator;
 mod extras;
 mod group_list_checker;
 mod groups;
 mod helpers;
 pub mod ids;
 mod incremental;
+pub mod ir_builder;
 mod misc;
 mod pairings;
 mod periodicity;
@@ -24,10 +26,17 @@ pub use config::{
     ConfiguredConstraintDesc, ConfiguredExtra, GroupListRecompute, GroupListSolveData,
     PeriodSolveData, SolveConfig,
 };
+pub use evaluator::{
+    ColloscopeEvalScratch, ColloscopeEvaluator, constraint_desc_to_group_list_violation,
+};
 pub use group_list_checker::{
     GroupListViolation, check_group_list, check_group_lists, merge_minimal_blame,
 };
 pub use incremental::build_incremental_epochs;
+pub use ir_builder::{
+    ColloscopeIrModel, ObjectiveTag, build_group_lists_ir, build_ir, group_list_pins,
+    specialize_for_fixed_group_lists,
+};
 pub use types::{
     ConstraintDesc, ExtraVarName, InfeasibleConstraint, PreferenceConstraint,
     ProgressiveConstraint, QualityConstraint, SEVERITY_LEVEL_COUNT, SeverityLevel,
@@ -37,6 +46,10 @@ pub use types::{
 pub use collomatique_ilp_modeler::{
     ConstraintSource, FeasibleSolution, InternalVar, MinimalBlame, Model, ModelStats, Solution,
     SolutionFromDataError, ViolationImplication,
+};
+pub use collomatique_model_ir::{
+    BuildMode, CompiledEvaluator, EvalScratch, IrModel, lower_to_ilp_problem,
+    lower_to_modeler_model, lower_to_modeler_model_with_log,
 };
 pub use vars::Var;
 

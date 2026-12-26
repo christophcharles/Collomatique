@@ -194,6 +194,16 @@ impl<B: Hash + Eq, E: Hash + Eq, C, O> IrModel<B, E, C, O> {
         &self.constraints[id.index()].1
     }
 
+    /// Iterate over all constraints as `(ConstraintId, ConstraintExpr, &C)`.
+    pub fn iter_constraints(
+        &self,
+    ) -> impl ExactSizeIterator<Item = (ConstraintId, ConstraintExpr, &C)> {
+        self.constraints
+            .iter()
+            .enumerate()
+            .map(|(idx, (expr, desc))| (ConstraintId::new(idx as u32), *expr, desc))
+    }
+
     // -----------------------------------------------------------------------
     // Objectives
     // -----------------------------------------------------------------------

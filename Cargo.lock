@@ -426,6 +426,7 @@ dependencies = [
  "chrono",
  "collomatique-ilp",
  "collomatique-ilp-modeler",
+ "collomatique-model-ir",
  "collomatique-state",
  "collomatique-state-colloscopes",
  "collomatique-storage",
@@ -574,6 +575,7 @@ version = "0.1.0-alpha.5.99"
 dependencies = [
  "collomatique-constraints-colloscopes",
  "collomatique-greedy-groups",
+ "collomatique-ilp",
  "collomatique-ops",
  "collomatique-state",
  "collomatique-state-colloscopes",

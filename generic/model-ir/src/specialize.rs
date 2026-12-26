@@ -58,6 +58,20 @@ where
         &self,
         pins: &[(BaseVarId, i64)],
     ) -> Result<IrModel<B, E, C, O>, SpecializeError<B>> {
+        self.specialize_filtered(pins, |_| true)
+    }
+
+    /// Specialize this model by pinning a set of base variables and retaining only
+    /// constraints for which `keep_constraint(desc)` returns `true`.
+    ///
+    /// Constraints rejected by `keep_constraint` are skipped before simplification,
+    /// so a dropped constraint whose pinned assignment violates it never produces an
+    /// `Infeasible` row and never keeps otherwise-dead extras alive.
+    pub fn specialize_filtered(
+        &self,
+        pins: &[(BaseVarId, i64)],
+        mut keep_constraint: impl FnMut(&C) -> bool,
+    ) -> Result<IrModel<B, E, C, O>, SpecializeError<B>> {
         // -------------------------------------------------------------------
         // Step 0: Validate pins and compact remaining base variables
         // -------------------------------------------------------------------
@@ -131,6 +145,9 @@ where
         let mut tent_constraints: Vec<(ConstraintExpr, C)> =
             Vec::with_capacity(self.constraints.len());
         for (expr, desc) in &self.constraints {
+            if !keep_constraint(desc) {
+                continue;
+            }
             match *expr {
                 ConstraintExpr::Infeasible => {
                     tent_constraints.push((ConstraintExpr::Infeasible, desc.clone()));

@@ -2081,3 +2081,60 @@ fn specialize_neg_alias_folds_distinct_int_min_and_booldot_absorption() {
         ]
     );
 }
+
+#[test]
+fn specialize_filtered_drops_violated_constraints_and_prunes_dead_extras() {
+    let mut b: IrBuilder<&str, &str, &str> = IrBuilder::new();
+    let p = b.declare_base_var("p", VarKind::Bool).unwrap();
+    let x = b.declare_base_var("x", VarKind::Bool).unwrap();
+    let y = b.declare_base_var("y", VarKind::Bool).unwrap();
+
+    // Extra referenced ONLY by a constraint we will drop.
+    let dead_def = b.extra_bool_or([BoolLit::Pos(x.into()), BoolLit::Pos(y.into())]);
+    let dead_extra = b.define_extra("only_in_dropped", dead_def).unwrap();
+
+    // Extra referenced by a constraint we will keep.
+    let live_def = b.extra_bool_and([BoolLit::Pos(x.into()), BoolLit::Pos(y.into())]);
+    let live_extra = b.define_extra("in_kept", live_def).unwrap();
+
+    // Constraint 1: p >= 1 — will be violated when p = 0, but we filter it out!
+    let e_p = b.var_expr(p);
+    b.add_linear_constraint(LinPred::geq(e_p, 1), "drop_violated_pin");
+
+    // Constraint 2: dead_extra >= 1 — dropped so dead_extra must be pruned!
+    let e_dead = b.var_expr(dead_extra);
+    b.add_linear_constraint(LinPred::geq(e_dead, 1), "drop_dead_extra");
+
+    // Constraint 3: Infeasible — dropped!
+    b.add_constraint(ConstraintExpr::Infeasible, "drop_infeasible");
+
+    // Constraint 4: kept non-trivial constraint using live_extra
+    let e_live = b.var_expr(live_extra);
+    b.add_linear_constraint(LinPred::geq(e_live, 1), "keep_live");
+
+    let model = b.build().unwrap();
+
+    // Unfiltered specialize with p = 0 produces Infeasible for "drop_violated_pin" and keeps both extras.
+    let unfilt = model.specialize(&[(p, 0)]).unwrap();
+    assert!(
+        unfilt
+            .constraints()
+            .iter()
+            .any(|(e, d)| *e == ConstraintExpr::Infeasible && *d == "drop_violated_pin")
+    );
+    assert_eq!(unfilt.num_extras(), 2);
+
+    // Filtered specialize drops all "drop_*" constraints BEFORE simplification.
+    let filt = model
+        .specialize_filtered(&[(p, 0)], |desc| !desc.starts_with("drop_"))
+        .unwrap();
+    assert_topo_and_sorted(&filt);
+    assert_eq!(filt.num_constraints(), 1);
+    assert_eq!(filt.constraint_desc(ConstraintId::new(0)), &"keep_live");
+    assert_ne!(
+        filt.constraint_expr(ConstraintId::new(0)),
+        ConstraintExpr::Infeasible
+    );
+    // Dead extra referenced only by the dropped constraint is pruned!
+    assert_eq!(filt.extra_names(), &["in_kept"]);
+}
