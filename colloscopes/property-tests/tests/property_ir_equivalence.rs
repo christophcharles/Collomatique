@@ -3,7 +3,7 @@
 //! Walks random valid documents using `collomatique-testgen-colloscopes` and at every
 //! probe point verifies:
 //! 1. **Oracle 1**: `ColloscopeEvaluator::check` == ILP checker (`build_model` +
-//!    `checker_solution_from_data_with` + `check_group_lists` + `merge_minimal_blame`).
+//!    `checker_solution_from_data_with` + `check_group_lists`).
 //! 2. **Oracle 2**: `ColloscopeEvaluator::check_group_list*` ==
 //!    `group_list_checker::check_group_list*` (both per-list and global, both raw
 //!    `GroupListViolation` sets and `MinimalBlame`).
@@ -21,7 +21,7 @@ use collomatique_constraints_colloscopes::{
     BuildMode, ColloscopeEvaluator, ConstraintDesc, GroupListViolation, MinimalBlame,
     StructuralConstraint, build_ir, build_model, check_group_list, check_group_lists,
     fixed_all_group_lists, fixed_group_lists_subset, lower_to_ilp_problem, lower_to_modeler_model,
-    merge_minimal_blame, specialize_for_fixed_group_lists,
+    specialize_for_fixed_group_lists,
 };
 use collomatique_ilp::solvers::collo_cbc::ColloCbcSolver;
 use collomatique_ilp::solvers::{CallbackSolverModel, ProgressIncumbentInfo, Solver};
@@ -70,11 +70,14 @@ fn check_state_equivalence(rng: &mut ChaCha8Rng, inner: &InnerData) {
         })
         .expect("ILP checker reconstruction must succeed");
     let gl_violations = check_group_lists(params, colloscope);
-    let ilp_blame: HashSet<ConstraintDesc> =
-        merge_minimal_blame(sol.minimal_blame(), gl_violations.clone())
-            .iter()
-            .cloned()
-            .collect();
+    let mut merged = MinimalBlame::new();
+    for desc in sol.minimal_blame().iter() {
+        merged.push((*desc).clone());
+    }
+    for violation in &gl_violations {
+        merged.push(ConstraintDesc::from(violation.clone()));
+    }
+    let ilp_blame: HashSet<ConstraintDesc> = merged.into_vec().into_iter().collect();
 
     assert_eq!(
         eval_blame,

@@ -58,12 +58,6 @@ pub enum ConfiguredConstraintDesc {
     Fixed { var: Var, value: OrderedFloat<f64> },
 }
 
-impl From<crate::group_list_checker::GroupListViolation> for ConfiguredConstraintDesc {
-    fn from(violation: crate::group_list_checker::GroupListViolation) -> Self {
-        ConfiguredConstraintDesc::Inner(ConstraintDesc::from(violation))
-    }
-}
-
 /// Blame support: an `Inner` violation dedups exactly as the base description it wraps
 /// does, so a configured model's minimal blame reads like the base model's.
 ///

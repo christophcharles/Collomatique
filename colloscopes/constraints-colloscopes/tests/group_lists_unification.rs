@@ -8,9 +8,9 @@
 //! 3. Exact equivalence between programmatic `check_group_lists` and the free-mode
 //!    ILP checker on every group-list violation kind and edge case (including a
 //!    zero-group list).
-//! 4. Unified `merge_minimal_blame`: intra-group implications and end-to-end
-//!    equivalence between fixed+checker and free-mode ILP blame on a complete
-//!    document.
+//! 4. Minimal blame deduplication: intra-group implications and end-to-end
+//!    equivalence between `ColloscopeEvaluator`, fixed+checker, and free-mode
+//!    ILP blame on a complete document.
 //! 5. `SolveConfig::sanitize` and `convert::build_colloscope`.
 
 use std::collections::{BTreeMap, BTreeSet, HashSet};
@@ -20,11 +20,11 @@ use std::ops::RangeInclusive;
 use collomatique_constraints_colloscopes::convert::{build_colloscope, build_complete_config};
 use collomatique_constraints_colloscopes::ids::{GlobalWeek, GroupNum};
 use collomatique_constraints_colloscopes::{
-    ColloscopeModel, ConfiguredExtra, ConstraintDesc, ConstraintSource, ExtraVarName,
-    GroupListRecompute, GroupListSolveData, GroupListViolation, InternalVar, MinimalBlame,
-    PreferenceConstraint, ProgressiveConstraint, QualityConstraint, SeverityLevel, SolveConfig,
-    StructuralConstraint, Var, build_model, check_group_list, check_group_lists,
-    fixed_all_group_lists, fixed_group_lists_subset, merge_minimal_blame,
+    ColloscopeEvaluator, ColloscopeModel, ConfiguredExtra, ConstraintDesc, ConstraintSource,
+    ExtraVarName, GroupListRecompute, GroupListSolveData, GroupListViolation, InternalVar,
+    MinimalBlame, PreferenceConstraint, ProgressiveConstraint, QualityConstraint, SeverityLevel,
+    SolveConfig, StructuralConstraint, Var, build_model, check_group_list, check_group_lists,
+    fixed_all_group_lists, fixed_group_lists_subset,
 };
 use collomatique_ilp::ConfigData;
 use collomatique_ilp::solvers::collo_cbc::ColloCbcSolver;
@@ -732,35 +732,34 @@ fn programmatic_checker_matches_free_ilp_across_all_violation_kinds_and_edge_cas
 }
 
 // ============================================================================
-// 4. Minimal blame deduplication via merge_minimal_blame & end-to-end equivalence
+// 4. Minimal blame deduplication & end-to-end equivalence
 // ============================================================================
 
 #[test]
-fn merge_minimal_blame_deduplicates_group_implications_and_matches_free_ilp_end_to_end() {
-    // (a) Direct unit check of intra-group implications through `merge_minimal_blame`:
+fn minimal_blame_deduplicates_group_implications_and_matches_free_ilp_end_to_end() {
+    // (a) Direct unit check of intra-group implications through `MinimalBlame`:
     // - StudentsPerGroupForSubjectMax(max=2) implies StudentsPerGroupMax(max=2) -> only ForSubjectMax survives.
     // - StudentsPerGroupMin(min=2) implies StudentsPerGroupForSubjectMin(min=2) -> only GroupMin survives.
     let fx_impl = build_base_fixture(2, 2, 2, 2, 2, 2, 3);
     let g0 = GroupNum::new(&fx_impl.inner.params, fx_impl.gl_main, 0).unwrap();
 
-    let empty_ilp: MinimalBlame<&ConstraintDesc> = MinimalBlame::new();
-    let merged_max = merge_minimal_blame(
-        empty_ilp,
-        vec![
-            GroupListViolation::StudentsPerGroupMax {
-                group_list: fx_impl.gl_main,
-                group: g0,
-                max_students: 2,
-            },
-            GroupListViolation::StudentsPerGroupForSubjectMax {
-                group_list: fx_impl.gl_main,
-                group: g0,
-                subject: fx_impl.maths,
-                period: fx_impl.period,
-                max_students: 2,
-            },
-        ],
-    );
+    let mut merged_max: MinimalBlame<ConstraintDesc> = MinimalBlame::new();
+    for v in [
+        GroupListViolation::StudentsPerGroupMax {
+            group_list: fx_impl.gl_main,
+            group: g0,
+            max_students: 2,
+        },
+        GroupListViolation::StudentsPerGroupForSubjectMax {
+            group_list: fx_impl.gl_main,
+            group: g0,
+            subject: fx_impl.maths,
+            period: fx_impl.period,
+            max_students: 2,
+        },
+    ] {
+        merged_max.push(ConstraintDesc::from(v));
+    }
     assert_eq!(
         merged_max.into_vec(),
         vec![ConstraintDesc::Level2(
@@ -774,24 +773,23 @@ fn merge_minimal_blame_deduplicates_group_implications_and_matches_free_ilp_end_
         )]
     );
 
-    let empty_ilp: MinimalBlame<&ConstraintDesc> = MinimalBlame::new();
-    let merged_min = merge_minimal_blame(
-        empty_ilp,
-        vec![
-            GroupListViolation::StudentsPerGroupMin {
-                group_list: fx_impl.gl_main,
-                group: g0,
-                min_students: 2,
-            },
-            GroupListViolation::StudentsPerGroupForSubjectMin {
-                group_list: fx_impl.gl_main,
-                group: g0,
-                subject: fx_impl.maths,
-                period: fx_impl.period,
-                min_students: 2,
-            },
-        ],
-    );
+    let mut merged_min: MinimalBlame<ConstraintDesc> = MinimalBlame::new();
+    for v in [
+        GroupListViolation::StudentsPerGroupMin {
+            group_list: fx_impl.gl_main,
+            group: g0,
+            min_students: 2,
+        },
+        GroupListViolation::StudentsPerGroupForSubjectMin {
+            group_list: fx_impl.gl_main,
+            group: g0,
+            subject: fx_impl.maths,
+            period: fx_impl.period,
+            min_students: 2,
+        },
+    ] {
+        merged_min.push(ConstraintDesc::from(v));
+    }
     assert_eq!(
         merged_min.into_vec(),
         vec![ConstraintDesc::Level3(
@@ -804,10 +802,11 @@ fn merge_minimal_blame_deduplicates_group_implications_and_matches_free_ilp_end_
     );
 
     // (b) End-to-end equivalence on a complete document with BOTH interrogation
-    // violations and group-list violations (overfull group 0 + underfull group 1
-    // + missing interrogation for group 1):
-    // Fixed-mode ILP + `check_group_lists` via `merge_minimal_blame` MUST yield
-    // the exact same `MinimalBlame<ConstraintDesc>` as Free-mode ILP alone!
+    // violations and group-list violations (overfull group 0 + missing
+    // interrogations for all enrolled students):
+    // Both `ColloscopeEvaluator::check` AND fixed-mode ILP + `check_group_lists`
+    // merged into `MinimalBlame<ConstraintDesc>` MUST yield the exact same
+    // `MinimalBlame<ConstraintDesc>` as Free-mode ILP alone!
     let mut fx = build_base_fixture(2, 2, 2, 2, 2, 2, 3);
     let [s0, s1, s2, _s3] = fx.students;
     // Place all 3 concerned students in group 0 (violates both GroupMax and MathsMax)
@@ -825,7 +824,14 @@ fn merge_minimal_blame_deduplicates_group_implications_and_matches_free_ilp_end_
         &BTreeSet::new(),
     );
 
-    // Fixed-mode ILP + programmatic checker merged via `merge_minimal_blame`
+    // Direct IR evaluator (`ColloscopeEvaluator::check`)
+    let eval_minimal: HashSet<ConstraintDesc> = ColloscopeEvaluator::new(&fx.inner.params)
+        .check(&fx.inner.colloscope)
+        .into_vec()
+        .into_iter()
+        .collect();
+
+    // Fixed-mode ILP + programmatic checker merged into `MinimalBlame`
     let fixed = fixed_all_group_lists(&fx.inner.params, &fx.inner.colloscope);
     let fixed_ids: BTreeSet<GroupListId> = fixed.keys().copied().collect();
     let fixed_model = build_model(&fx.inner.params, &fixed);
@@ -841,21 +847,26 @@ fn merge_minimal_blame_deduplicates_group_implications_and_matches_free_ilp_end_
         })
         .expect("fixed checker solution should succeed");
 
-    let merged_fixed: HashSet<ConstraintDesc> = merge_minimal_blame(
-        fixed_sol.minimal_blame(),
-        check_group_lists(&fx.inner.params, &fx.inner.colloscope),
-    )
-    .into_vec()
-    .into_iter()
-    .collect();
+    let mut merged = MinimalBlame::new();
+    for desc in fixed_sol.minimal_blame().iter() {
+        merged.push((*desc).clone());
+    }
+    for violation in check_group_lists(&fx.inner.params, &fx.inner.colloscope) {
+        merged.push(ConstraintDesc::from(violation));
+    }
+    let merged_fixed: HashSet<ConstraintDesc> = merged.into_vec().into_iter().collect();
 
     assert!(
         !free_minimal.is_empty(),
         "scenario must produce non-trivial violations"
     );
     assert_eq!(
+        eval_minimal, free_minimal,
+        "ColloscopeEvaluator::check must equal free ILP minimal_blame"
+    );
+    assert_eq!(
         merged_fixed, free_minimal,
-        "fixed ILP + check_group_lists merged via merge_minimal_blame must equal free ILP minimal_blame"
+        "fixed ILP + check_group_lists merged into MinimalBlame must equal free ILP minimal_blame"
     );
 }
 

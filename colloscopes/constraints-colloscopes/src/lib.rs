@@ -21,9 +21,7 @@ pub use evaluator::{
     ColloscopeEvalScratch, ColloscopeEvaluator, ConfiguredColloscopeEvaluator,
     constraint_desc_to_group_list_violation,
 };
-pub use group_list_checker::{
-    GroupListViolation, check_group_list, check_group_lists, merge_minimal_blame,
-};
+pub use group_list_checker::{GroupListViolation, check_group_list, check_group_lists};
 pub use incremental::build_incremental_epochs;
 pub use ir_builder::{
     ColloscopeIrModel, ObjectiveTag, build_group_lists_ir, build_ir, group_list_pins,
@@ -37,7 +35,7 @@ pub use types::{
 
 pub use collomatique_ilp_modeler::{
     ConstraintSource, FeasibleSolution, InternalVar, MinimalBlame, Model, ModelStats, Solution,
-    SolutionFromDataError, ViolationImplication,
+    ViolationImplication,
 };
 pub use collomatique_model_ir::{
     BuildMode, CompiledEvaluator, EvalScratch, IrModel, lower_to_ilp_problem,
@@ -53,6 +51,3 @@ pub type ColloscopeModel = Model<Var, ExtraVarName, ConstraintDesc>;
 ///
 /// [`SolveConfig::build_model`]: config::SolveConfig::build_model
 pub type ConfiguredColloscopeModel = Model<Var, ConfiguredExtra, ConfiguredConstraintDesc>;
-pub type ProblemConstraintSource = ConstraintSource<ExtraVarName, ConstraintDesc>;
-pub type ProblemInternalVar = InternalVar<Var, ExtraVarName>;
-pub type IlpInnerProblem = collomatique_ilp::Problem<ProblemInternalVar, ProblemConstraintSource>;

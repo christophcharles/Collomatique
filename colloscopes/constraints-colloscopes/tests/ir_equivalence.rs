@@ -1,7 +1,7 @@
 //! Differential equivalence oracles for `docs/plans/solver_revamp.md`:
 //!
 //! 1. **Oracle 1**: `ColloscopeEvaluator::check` vs ILP checker
-//!    (`build_model` + `checker_solution_from_data` + `check_group_lists` + `merge_minimal_blame`)
+//!    (`build_model` + `checker_solution_from_data` + `check_group_lists`)
 //!    on `examples/*`, all `tests/fixtures/*`, and synthetic fixtures covering every constraint family.
 //! 2. **Oracle 2**: `ColloscopeEvaluator::check_group_list*` (multi-list IR subset evaluation)
 //!    vs `group_list_checker::check_group_list*` (single-list / all-lists `build_group_lists_ir`)
@@ -26,7 +26,7 @@ use collomatique_constraints_colloscopes::{
     BuildMode, ColloscopeEvaluator, ConstraintDesc, GroupListViolation, MinimalBlame, ObjectiveTag,
     PreferenceConstraint, ProgressiveConstraint, QualityConstraint, StructuralConstraint, Var,
     build_group_lists_ir, build_ir, build_model, check_group_list, check_group_lists,
-    fixed_all_group_lists, fixed_group_lists_subset, lower_to_ilp_problem, merge_minimal_blame,
+    fixed_all_group_lists, fixed_group_lists_subset, lower_to_ilp_problem,
     specialize_for_fixed_group_lists,
 };
 use collomatique_ilp::ConfigData;
@@ -243,12 +243,14 @@ fn ilp_check_blame_with_model(
                 .config
         })
         .expect("ILP checker reconstruction should succeed");
-    let ilp_blame = sol.minimal_blame();
-    let gl_violations = check_group_lists(params, colloscope);
-    merge_minimal_blame(ilp_blame, gl_violations)
-        .iter()
-        .cloned()
-        .collect()
+    let mut merged = MinimalBlame::new();
+    for desc in sol.minimal_blame().iter() {
+        merged.push((*desc).clone());
+    }
+    for violation in check_group_lists(params, colloscope) {
+        merged.push(ConstraintDesc::from(violation));
+    }
+    merged.into_vec().into_iter().collect()
 }
 
 fn ilp_check_blame(params: &Parameters, colloscope: &Colloscope) -> HashSet<ConstraintDesc> {

@@ -1,6 +1,3 @@
-use std::hash::Hash;
-
-use collomatique_ilp_modeler::{MinimalBlame, ViolationImplication};
 use collomatique_state_colloscopes::colloscope_params::Parameters;
 use collomatique_state_colloscopes::colloscopes::Colloscope;
 use collomatique_state_colloscopes::ids::{GroupListId, PeriodId, StudentId, SubjectId};
@@ -186,23 +183,6 @@ pub fn check_group_lists(params: &Parameters, colloscope: &Colloscope) -> Vec<Gr
     let mut base_values = vec![0; core.eval.num_base_vars()];
     let mut scratch = core.eval.new_scratch();
     core.check_all_violations(colloscope, &mut base_values, &mut scratch)
-}
-
-pub fn merge_minimal_blame<C>(
-    ilp_blame: MinimalBlame<&C>,
-    group_list_violations: impl IntoIterator<Item = GroupListViolation>,
-) -> MinimalBlame<C>
-where
-    C: ViolationImplication + Hash + Eq + Clone + From<GroupListViolation>,
-{
-    let mut merged = MinimalBlame::new();
-    for desc in ilp_blame.iter() {
-        merged.push((*desc).clone());
-    }
-    for violation in group_list_violations {
-        merged.push(C::from(violation));
-    }
-    merged
 }
 
 #[cfg(test)]
