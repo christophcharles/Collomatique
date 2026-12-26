@@ -18,7 +18,8 @@ pub use config::{
     PeriodSolveData, SolveConfig,
 };
 pub use evaluator::{
-    ColloscopeEvalScratch, ColloscopeEvaluator, constraint_desc_to_group_list_violation,
+    ColloscopeEvalScratch, ColloscopeEvaluator, ConfiguredColloscopeEvaluator,
+    constraint_desc_to_group_list_violation,
 };
 pub use group_list_checker::{
     GroupListViolation, check_group_list, check_group_lists, merge_minimal_blame,

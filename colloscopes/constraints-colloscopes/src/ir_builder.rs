@@ -714,16 +714,11 @@ pub(crate) fn span_has_slot_week(
     !slice_pairs_in_range(sorted_pairs, first_week, last_week).is_empty()
 }
 
-/// Compute `concerned_students` and `group_nums` for all group lists (or only `only_group_list`).
-#[allow(clippy::type_complexity)]
-fn compute_group_list_tables(
+/// Compute the concerned student set $S(L)$ for all group lists (or only `only_group_list`).
+pub(crate) fn compute_concerned_students_by_group_list(
     params: &Parameters,
     only_group_list: Option<GroupListId>,
-) -> (
-    BTreeMap<GroupListId, Vec<StudentId>>,
-    BTreeMap<GroupListId, BTreeSet<StudentId>>,
-    BTreeMap<GroupListId, Vec<GroupNum>>,
-) {
+) -> BTreeMap<GroupListId, BTreeSet<StudentId>> {
     let mut concerned_sets: BTreeMap<GroupListId, BTreeSet<StudentId>> = BTreeMap::new();
     for ((period_id, subject_id), &gl_id) in params.group_lists.subjects_associations.iter() {
         if only_group_list.is_some_and(|only| only != gl_id) {
@@ -736,6 +731,20 @@ fn compute_group_list_tables(
                 .extend(students.iter().copied());
         }
     }
+    concerned_sets
+}
+
+/// Compute `concerned_students` and `group_nums` for all group lists (or only `only_group_list`).
+#[allow(clippy::type_complexity)]
+fn compute_group_list_tables(
+    params: &Parameters,
+    only_group_list: Option<GroupListId>,
+) -> (
+    BTreeMap<GroupListId, Vec<StudentId>>,
+    BTreeMap<GroupListId, BTreeSet<StudentId>>,
+    BTreeMap<GroupListId, Vec<GroupNum>>,
+) {
+    let concerned_sets = compute_concerned_students_by_group_list(params, only_group_list);
 
     let mut group_nums = BTreeMap::new();
     match only_group_list {
