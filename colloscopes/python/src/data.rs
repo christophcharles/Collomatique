@@ -2502,8 +2502,8 @@ impl Value for ColloscopeData {
 /// the keys are ids, and [Keys::Detached] is what refuses everything else.
 ///
 /// Nothing here judges whether the colloscope *fits* those parameters. That is
-/// `convert::build_complete_config`'s question, and asking it twice is how the
-/// two answers drift apart.
+/// `ConfiguredColloscopeEvaluator::validate_compatible`'s question, and asking
+/// it twice is how the two answers drift apart.
 pub(crate) fn detached_colloscope(obj: &Bound<'_, PyAny>) -> PyResult<ColloscopeContents> {
     let site = Site::whole(ColloscopeData::CLASS);
 

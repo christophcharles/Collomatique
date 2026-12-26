@@ -1,9 +1,9 @@
 import collomatique
 
 # `source` is the filled synthetic colloscope: a document written by the test,
-# with cells on several (slot, week) pairs and placements for one group list.
-# Everything below is refused before an engine is ever looked for, so this
-# script runs on a machine that has none.
+# with cells on several (slot, week) pairs, an inactive week, and placements
+# for one group list. `model.blame` runs in memory without an engine and refuses
+# incompatible colloscopes or ill-typed arguments at the boundary.
 doc = collomatique.load(source)
 model = doc.build_colloscope_model(collomatique.ColloscopeSolveConfig())
 
@@ -31,7 +31,7 @@ else:
 
 # A valid group number that disagrees with a fixed group list in the model:
 # the default ColloscopeSolveConfig fixes all group lists, so moving a placed
-# student to another valid group is refused before an engine is looked for.
+# student to another valid group is refused.
 mismatched = doc.colloscope.to_data()
 group_count = doc.group_lists[group_list].group_count
 mismatched.group_lists[group_list][student] = (
@@ -44,6 +44,20 @@ except ValueError as e:
     fixed_mismatch = str(e)
 else:
     raise AssertionError("a colloscope disagreeing with a fixed group list must be refused")
+
+# An interrogation placed on a week that runs no interrogations: the cell is
+# impossible for this model and must be refused.
+off_week = next(week for week in doc.weeks if not week.interrogations)
+first_slot, _ = next(iter(intact.interrogations))
+on_off_week = doc.colloscope.to_data()
+on_off_week.interrogations[(first_slot, off_week.id)] = {0}
+
+try:
+    model.blame(on_off_week)
+except ValueError as e:
+    impossible_cell = str(e)
+else:
+    raise AssertionError("an interrogation on a week without colles must be refused")
 
 # ------------------------------------------------------------ what a key may be
 
@@ -82,14 +96,28 @@ except TypeError:
 else:
     raise AssertionError("blame takes a colloscope")
 
-# `engine` and `on_log` are keyword-only, so a script that hands one over
-# positionally is handing over a colloscope.
+# `blame` runs in memory and takes only the colloscope: extra positional
+# arguments and the former `engine=` / `on_log=` keywords are all refused.
 try:
     model.blame(intact, None)
 except TypeError:
     pass
 else:
-    raise AssertionError("engine is keyword-only")
+    raise AssertionError("blame takes a single argument")
+
+try:
+    model.blame(intact, engine=None)
+except TypeError:
+    pass
+else:
+    raise AssertionError("blame does not accept engine=")
+
+try:
+    model.blame(intact, on_log=None)
+except TypeError:
+    pass
+else:
+    raise AssertionError("blame does not accept on_log=")
 
 # ---------------------------------------------------------------- and the rest
 

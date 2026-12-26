@@ -15,33 +15,30 @@
 //! changes the model nor invalidates it, so there is no staleness question to
 //! ask of it — it is not a handle.
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeMap;
 use std::path::PathBuf;
-use std::sync::mpsc::{self, RecvTimeoutError};
-use std::sync::{Arc, Mutex};
-use std::time::Duration;
+use std::sync::OnceLock;
 
 use pyo3::exceptions::PyValueError;
 use pyo3::prelude::*;
 
 use collomatique_constraints_colloscopes::{
-    ConfiguredColloscopeModel, ConfiguredConstraintDesc, SolutionFromDataError, check_group_lists,
-    convert, merge_minimal_blame,
+    ConfiguredColloscopeEvaluator, ConfiguredColloscopeModel, ConfiguredConstraintDesc,
 };
 use collomatique_state_colloscopes::colloscope_params::Parameters;
 use collomatique_state_colloscopes::colloscopes::Colloscope;
 use collomatique_state_colloscopes::ids::{GroupListId, StudentId};
-use collomatique_subprocesses::{IlpSolverConfig, SolverSubprocess};
 
 use crate::blame::{ConstraintViolation, SeverityLevel};
-use crate::errors::{ExportError, SolveError};
+use crate::errors::ExportError;
 
 /// What a colloscope the model's own parameters cannot read is refused with
 ///
-/// One sentence for the two moments it can be found out at — the conversion
-/// here, and the wider variable check inside the modeler — because they are
-/// one mistake seen from two distances: this colloscope and this model are
-/// not about the same document.
+/// Raised whenever `ConfiguredColloscopeEvaluator::validate_compatible`
+/// rejects the colloscope — unknown entities, an out-of-range group number,
+/// an impossible cell, or a disagreement with a pinned group list — because
+/// all of them are the same mistake: this colloscope and this model do not
+/// fit together.
 const INCOMPATIBLE: &str = "this colloscope is not compatible with the model: it names \
                             something the model's parameters do not hold, or places a \
                             student the model does not place";
@@ -80,6 +77,10 @@ pub struct ColloscopeModel {
     params: Parameters,
     /// Fixed group-list placements pinned when the model was built.
     fixed_group_lists: BTreeMap<GroupListId, BTreeMap<StudentId, u32>>,
+    /// Lazily compiled in-process IR evaluator for `blame()`: zero overhead
+    /// for scripts that only call `export_mps()` or `solve()`, and reused
+    /// across repeated `blame()` calls on the same model.
+    evaluator: OnceLock<ConfiguredColloscopeEvaluator>,
 }
 
 impl ColloscopeModel {
@@ -93,6 +94,7 @@ impl ColloscopeModel {
             model,
             params,
             fixed_group_lists,
+            evaluator: OnceLock::new(),
         }
     }
 
@@ -276,35 +278,29 @@ impl ColloscopeModel {
     /// the last thing a relaxation would give up, not something the colloscope
     /// is allowed to break.
     ///
-    /// **This blocks**, unlike `solve()`. Filling in what the colloscope does
-    /// not say — the helper variables every constraint is really written
-    /// against — takes a solver, so an engine runs in its own process here too;
-    /// it is a quick feasibility problem with nothing to optimize. Ctrl-C
-    /// interrupts the wait and kills that process. `engine=` and `on_log=` mean
-    /// what they mean for `solve()`, and `NoEngine` is raised the same way.
+    /// Verification runs in memory against the model's compiled constraint IR,
+    /// with no external solver engine and no subprocess. The first call on a
+    /// model compiles the evaluator and caches it for subsequent calls.
     ///
     /// A colloscope this model cannot read at all — a slot or a week that is
-    /// not in it, a group number past the list's last group, a student it does
-    /// not place — raises `ValueError`. An engine that cannot verify it raises
-    /// `SolveError`. Nothing is written to the document, which this model is
-    /// not attached to anyway.
-    #[pyo3(signature = (colloscope, *, engine=None, on_log=None))]
+    /// not in it, an impossible cell, a group number past the list's last
+    /// group, or a disagreement with a fixed group list — raises `ValueError`.
+    /// Nothing is written to the document, which this model is not attached to
+    /// anyway.
+    #[pyo3(signature = (colloscope))]
     fn blame(
         &self,
         py: Python<'_>,
         colloscope: &Bound<'_, PyAny>,
-        engine: Option<PathBuf>,
-        on_log: Option<Py<PyAny>>,
     ) -> PyResult<Vec<ConstraintViolation>> {
-        // The refusal order `solve` follows, most local first: what the script
-        // wrote down, then whether it fits this model at all, and only then the
-        // machine it would take to check it. So a script can be told its
-        // colloscope is the wrong one without an engine anywhere in sight.
+        // Read the colloscope at the Python boundary first (ids only), then
+        // validate and evaluate against the model's compiled IR evaluator.
         let contents = crate::data::detached_colloscope(colloscope)?;
 
         // Both setters are plain upserts — they validate nothing, and nothing
-        // here wants them to: `build_complete_config` below is the one skeptic,
-        // and it reads the colloscope against the parameters that will judge it.
+        // here wants them to: `ConfiguredColloscopeEvaluator::validate_compatible`
+        // below is the one skeptic, and it reads the colloscope against the
+        // parameters and pinned group lists that will judge it.
         let mut rebuilt = Colloscope::default();
         for ((slot, week), groups) in contents.interrogations {
             rebuilt.set_interrogation(slot, week, groups);
@@ -313,155 +309,24 @@ impl ColloscopeModel {
             rebuilt.set_group_list(group_list, placements);
         }
 
-        let fixed_ids: BTreeSet<GroupListId> = self.fixed_group_lists.keys().copied().collect();
-        let config_data = convert::build_complete_config(self.params(), &rebuilt, &fixed_ids)
+        // Released while compiling (on the first call) and evaluating the IR so
+        // other Python threads are not blocked.
+        let blame = py
+            .detach(|| {
+                let evaluator = self.evaluator.get_or_init(|| {
+                    ConfiguredColloscopeEvaluator::new(
+                        &self.params,
+                        &self.model,
+                        &self.fixed_group_lists,
+                    )
+                });
+                evaluator
+                    .validate_compatible(&self.params, &rebuilt, &self.fixed_group_lists)
+                    .map(|()| evaluator.check(&rebuilt))
+            })
             .map_err(|_| PyValueError::new_err(INCOMPATIBLE))?;
 
-        // Fixed group lists have no `StudentInGroup` variables in the ILP model,
-        // so `build_complete_config` skips them. Verify here that the supplied
-        // colloscope matches the pinned placements for every fixed group list.
-        let empty = BTreeMap::new();
-        for (&group_list_id, fixed_placements) in &self.fixed_group_lists {
-            let actual = rebuilt.group_list(group_list_id).unwrap_or(&empty);
-            if actual != fixed_placements {
-                return Err(PyValueError::new_err(INCOMPATIBLE));
-            }
-        }
-
-        let engine = crate::engine::resolve(engine)?;
-
-        // The first exception a callback raised, and what the interrupted wait
-        // leaves behind. Either one wins over whatever the run made of it:
-        // `wait()`'s rule, and `build_colloscope_model`'s before it.
-        let failure: Arc<Mutex<Option<PyErr>>> = Arc::new(Mutex::new(None));
-
-        let quiet = on_log.is_none();
-        let log_failure = Arc::clone(&failure);
-        let log_callback = move |line: &str| {
-            let Some(callback) = on_log.as_ref() else {
-                return;
-            };
-            if log_failure.lock().unwrap().is_some() {
-                return;
-            }
-
-            // A worker thread with no interpreter of its own, so each line
-            // takes it back for the length of one call and gives it up again.
-            Python::attach(|py| {
-                if let Err(error) = callback.call1(py, (line,)) {
-                    let mut slot = log_failure.lock().unwrap();
-                    if slot.is_none() {
-                        *slot = Some(error);
-                    }
-                }
-            });
-        };
-
-        let spawn_failure = Arc::clone(&failure);
-        let wait_failure = Arc::clone(&failure);
-
-        // Released for the whole verification: an engine is started, a problem
-        // is solved and an answer comes back, and none of it is the
-        // interpreter's business — which is also what lets the log callback
-        // above take the interpreter when it has a line.
-        let outcome = py.detach(|| {
-            self.inner()
-                .checker_solution_from_data_with(&config_data, |pb| {
-                    let (problem_desc, var_order) = pb.get_desc();
-                    let (tx, rx) = mpsc::channel();
-
-                    let subprocess = match SolverSubprocess::spawn(
-                        &engine,
-                        IlpSolverConfig {
-                            problem_desc,
-                            warm_start: None,
-                            // A feasibility problem with a trivial objective:
-                            // CBC finishes quickly, and Ctrl-C covers the
-                            // pathological case (the application's own
-                            // verification runs it with no limit either).
-                            time_limit: collomatique_time::TimeLimit::none(),
-                            incumbent_time_limit: collomatique_time::TimeLimit::none(),
-                            // A script that asked for no lines gets a quiet
-                            // engine rather than a log read and thrown away.
-                            disable_logging: quiet,
-                        },
-                        move |result| {
-                            // The receiver is right here and outlives this, but
-                            // a send that finds nobody is not worth a panic.
-                            let _ = tx.send(result);
-                        },
-                        // No progress: a reconstruction has an answer, not a
-                        // proportion. `SolverSubprocess` answers the
-                        // cooperative stop protocol on its own.
-                        |_| {},
-                        log_callback,
-                    ) {
-                        Ok(subprocess) => subprocess,
-                        Err(e) => {
-                            let mut slot = spawn_failure.lock().unwrap();
-                            if slot.is_none() {
-                                *slot = Some(SolveError::new_err(format!(
-                                    "the engine could not be started: {e}"
-                                )));
-                            }
-                            return None;
-                        }
-                    };
-
-                    let result = loop {
-                        match rx.recv_timeout(Duration::from_millis(100)) {
-                            Ok(result) => break result,
-                            // Woken every 100ms so Ctrl-C reaches the script.
-                            // Returning here drops the handle, and dropping it
-                            // kills the engine — the wait and the work end
-                            // together, which is what a blocking call owes.
-                            Err(RecvTimeoutError::Timeout) => {
-                                if let Err(error) = Python::attach(|py| py.check_signals()) {
-                                    let mut slot = wait_failure.lock().unwrap();
-                                    if slot.is_none() {
-                                        *slot = Some(error);
-                                    }
-                                    return None;
-                                }
-                            }
-                            // The engine died without answering; the outcome
-                            // says so as `NoSolutionFromSolver`.
-                            Err(RecvTimeoutError::Disconnected) => return None,
-                        }
-                    };
-                    // Killing is idempotent, and the child has nothing left to
-                    // say once its result is in hand.
-                    drop(subprocess);
-
-                    let solution = result.solution?;
-                    let data = collomatique_ilp::solution_to_config_data(&solution, &var_order);
-                    pb.build_config(data).ok()?.into_feasible()
-                })
-        });
-
-        // A callback that raised, or an interrupted wait: either is the answer,
-        // and the run's own outcome is not looked at.
-        if let Some(error) = failure.lock().unwrap().take() {
-            return Err(error);
-        }
-
-        let solution = outcome.map_err(|e| match e {
-            // The two deeper mismatches the conversion cannot see on its own —
-            // a student the model does not place, a row for a list it fills
-            // itself — surfacing as a variable set that does not match. One
-            // mistake, so one sentence.
-            SolutionFromDataError::MissingVariables
-            | SolutionFromDataError::BuildConfigError(_) => PyValueError::new_err(INCOMPATIBLE),
-            SolutionFromDataError::NoSolutionFromSolver => {
-                SolveError::new_err("the engine could not verify this colloscope")
-            }
-        })?;
-
-        let merged = merge_minimal_blame(
-            solution.minimal_blame(),
-            check_group_lists(self.params(), &rebuilt),
-        );
-        let mut violations: Vec<ConstraintViolation> = merged
+        let mut violations: Vec<ConstraintViolation> = blame
             .iter()
             .map(|desc| {
                 let message = match desc {

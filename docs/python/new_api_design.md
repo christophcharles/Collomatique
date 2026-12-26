@@ -1119,13 +1119,12 @@ for violation in model.blame(doc.colloscope.to_data()):
   `outcome.colloscope`. The model is detached (§10.2), so there is no document
   to resolve a handle against: the keys are **ids alone**, which is what
   `to_data()` hands back, and a handle is a `TypeError` saying so.
-- **It blocks**, unlike `solve()`. Filling in what a colloscope does not say —
-  the helper variables the constraints are really written against — takes a
-  solver, so an engine runs in its own process here too; it is a quick
-  feasibility problem with nothing to optimize, and there is no progress to
-  report, so a run handle would be an empty ceremony. `engine=` and `on_log=`
-  mean what they mean for `solve()`. Ctrl-C interrupts the wait and kills the
-  engine with it.
+- **It runs in memory, synchronously**, with no external solver engine and no
+  subprocess: `ConfiguredColloscopeEvaluator` is compiled lazily on the first
+  call and cached on the model, then evaluates the active constraints, pinned
+  variables and group-list rules directly against the compiled IR. There are no
+  `engine=` or `on_log=` parameters, no `NoEngine` or `SolveError`, and no run
+  handle.
 - **A violation is a severity and a sentence**, and nothing else:
   `ConstraintViolation` carries a `SeverityLevel` and the French text
   `ConstraintDesc::user_readable` writes, which is what `str()` gives. A
@@ -1146,13 +1145,14 @@ for violation in model.blame(doc.colloscope.to_data()):
   hard, so a `PREFERENCE` violation is a real violation — the tiers say what a
   relaxation would give up first, not what the colloscope is allowed to break.
   An empty list is a colloscope the model has nothing against.
-- **Refusal order, as `solve()`'s** (§5): the value is read, then judged against
-  the model's parameters, and only then is an engine looked for. A colloscope
-  this model cannot read — an unknown slot or week, a group number past the
-  list's last group, a student it does not place — is a `ValueError` raised
-  before any machine is asked for; an engine that cannot verify it is a
-  `SolveError`. Nothing is written to the document, which the model is not
-  attached to anyway.
+- **Refusal order** (§5): the value is read at the boundary first (ids alone,
+  `TypeError` otherwise), then validated by
+  `ConfiguredColloscopeEvaluator::validate_compatible` against the model's
+  parameters and pinned group lists. A colloscope this model cannot read — an
+  unknown slot or week, an impossible cell, a group number past the list's last
+  group, or a disagreement with a fixed group list — raises `ValueError`.
+  Nothing is written to the document, which the model is not attached to
+  anyway.
 
 ## 11. Rust-side prerequisites
 

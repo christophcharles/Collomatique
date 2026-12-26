@@ -16007,17 +16007,13 @@ fn a_model_exports_to_mps() {
     std::fs::remove_dir_all(&dir).expect("the temporary directory should be removable");
 }
 
-/// A colloscope the model cannot read is refused before an engine is looked for
+/// A colloscope the model cannot read is refused with `ValueError` or `TypeError`
 ///
-/// The happy path of `model.blame` needs an engine subprocess, which no test in
-/// this crate spawns; what this says is everything that happens before one is
-/// asked for — that the value crosses the boundary by id, that a colloscope of
-/// another shape is refused there rather than panicked over, and that the
-/// refusal is a `ValueError` naming the mismatch.
-///
-/// The refusal order is the point: the colloscope is read, then judged against
-/// the model's own parameters, and only then is a machine looked for. So this
-/// runs on a machine with no engine at all.
+/// `model.blame` evaluates in memory without an external engine; this test
+/// covers the refusal surface — that the value crosses the boundary by id,
+/// that an out-of-range group, fixed group-list mismatch, or impossible cell is
+/// refused with `ValueError` naming the mismatch, and that extra arguments or
+/// the removed `engine=` / `on_log=` keywords raise `TypeError`.
 ///
 /// The document is the filled synthetic colloscope of the read surface's
 /// commit ([colloscope_document]) — the example was never resolved, so it has
@@ -16033,9 +16029,8 @@ fn a_blame_refuses_a_colloscope_the_model_cannot_read() {
         Ok(())
     });
 
-    // One sentence for the one mistake, whichever of the distances it was
-    // found at: this colloscope and this model are not about the same document
-    // or disagree on a fixed group list.
+    // One sentence for the one mistake, whichever of the checks found it:
+    // this colloscope and this model do not fit together.
     let out_of_range = global::<String>(&globals, "out_of_range");
     assert!(
         out_of_range.contains("not compatible with the model"),
@@ -16045,6 +16040,11 @@ fn a_blame_refuses_a_colloscope_the_model_cannot_read() {
     assert!(
         fixed_mismatch.contains("not compatible with the model"),
         "the refusal should say what does not fit: {fixed_mismatch}"
+    );
+    let impossible_cell = global::<String>(&globals, "impossible_cell");
+    assert!(
+        impossible_cell.contains("not compatible with the model"),
+        "the refusal should say what does not fit: {impossible_cell}"
     );
 
     // The detached refusal says what a key may be, and where to get one.
@@ -16061,6 +16061,205 @@ fn a_blame_refuses_a_colloscope_the_model_cannot_read() {
         not_a_colloscope.contains("ColloscopeData") && not_a_colloscope.contains("interrogations"),
         "the refusal should name the class expected: {not_a_colloscope}"
     );
+
+    std::fs::remove_dir_all(&dir).expect("the temporary directory should be removable");
+}
+
+/// A small solvable two-period document with a valid solved colloscope, for
+/// exercising `model.blame` in-process across `ColloscopeSolveConfig` options.
+fn blame_happy_path_document(path: &Path) {
+    use collomatique_state_colloscopes::assignments::Assignments;
+    use collomatique_state_colloscopes::group_lists::{GroupList, GroupListParameters, GroupLists};
+    use collomatique_state_colloscopes::ids::Id as _;
+    use collomatique_state_colloscopes::periods::Periods;
+    use collomatique_state_colloscopes::slots::{Slot, Slots};
+    use collomatique_state_colloscopes::students::{Student, Students};
+    use collomatique_state_colloscopes::subjects::Subjects;
+    use collomatique_state_colloscopes::teachers::{Teacher, Teachers};
+    use collomatique_state_colloscopes::weeks::{WeekDesc, Weeks};
+    use collomatique_state_colloscopes::{
+        Data, GroupListId, InnerData, PeriodId, SlotId, StudentId, Subject, SubjectId,
+        SubjectInterrogationParameters, SubjectParameters, SubjectPeriodicity, TeacherId, WeekId,
+    };
+
+    let period = |n: u64| unsafe { PeriodId::new(n) };
+    let week = |n: u64| unsafe { WeekId::new(n) };
+    let subject = |n: u64| unsafe { SubjectId::new(n) };
+    let teacher = |n: u64| unsafe { TeacherId::new(n) };
+    let slot = |n: u64| unsafe { SlotId::new(n) };
+    let student = |n: u64| unsafe { StudentId::new(n) };
+    let group_list = |n: u64| unsafe { GroupListId::new(n) };
+
+    let (p0, p1) = (period(1), period(2));
+    let (w0, w1, w2, w3) = (week(81), week(82), week(83), week(84));
+    let maths = subject(11);
+    let t0 = teacher(21);
+    let slot0 = slot(71);
+    let (s0, s1, s_extra) = (student(31), student(32), student(33));
+    let gl0 = group_list(51);
+
+    let mut inner_data = InnerData::default();
+    inner_data.params.periods =
+        Periods::from_ordered_ids(None, vec![p0, p1]).expect("distinct periods");
+    inner_data.params.weeks = Weeks::from_period_rows(vec![
+        (
+            p0,
+            vec![(w0, WeekDesc::new(true)), (w1, WeekDesc::new(true))],
+        ),
+        (
+            p1,
+            vec![(w2, WeekDesc::new(true)), (w3, WeekDesc::new(true))],
+        ),
+    ])
+    .expect("distinct weeks");
+
+    inner_data.params.subjects = Subjects {
+        ordered_subject_list: vec![(
+            maths,
+            Subject {
+                parameters: SubjectParameters {
+                    name: "Maths".to_owned(),
+                    interrogation_parameters: Some(SubjectInterrogationParameters {
+                        students_per_group: nonzero_range((1, 1)),
+                        groups_per_interrogation: nonzero_range((1, 1)),
+                        duration: collomatique_time::NonZeroMinutes::new(60)
+                            .expect("an hour is non-zero"),
+                        take_duration_into_account: true,
+                        periodicity: SubjectPeriodicity::ExactlyPeriodic {
+                            periodicity_in_weeks: NonZeroU32::new(2).expect("two is non-zero"),
+                        },
+                    }),
+                },
+                excluded_periods: BTreeSet::new(),
+                week_pattern: None,
+            },
+        )]
+        .try_into()
+        .expect("distinct subjects"),
+    };
+
+    inner_data.params.teachers = Teachers {
+        teacher_map: [(
+            t0,
+            Teacher {
+                desc: person("Alice", "Euler", None, None),
+                subjects: BTreeSet::from([maths]),
+            },
+        )]
+        .into_iter()
+        .collect(),
+    };
+
+    let slot_start = collomatique_time::SlotStart {
+        weekday: collomatique_time::Weekday(chrono::Weekday::Mon),
+        start_time: collomatique_time::WholeMinuteTime::new(
+            chrono::NaiveTime::from_hms_opt(9, 0, 0).expect("a clock time"),
+        )
+        .expect("a whole minute"),
+    };
+    inner_data.params.slots = Slots::from_subject_rows(vec![(
+        maths,
+        vec![(
+            slot0,
+            Slot {
+                subject_id: maths,
+                teacher_id: t0,
+                start_time: slot_start,
+                extra_info: String::new(),
+                week_pattern: None,
+                cost: 0,
+            },
+        )],
+    )])
+    .expect("distinct slots");
+
+    inner_data.params.students = Students {
+        student_map: [
+            (
+                s0,
+                Student {
+                    desc: person("Bob", "Alpha", None, None),
+                    excluded_periods: BTreeSet::new(),
+                },
+            ),
+            (
+                s1,
+                Student {
+                    desc: person("Clara", "Beta", None, None),
+                    excluded_periods: BTreeSet::new(),
+                },
+            ),
+            (
+                s_extra,
+                Student {
+                    desc: person("Dorian", "Gamma", None, None),
+                    excluded_periods: BTreeSet::new(),
+                },
+            ),
+        ]
+        .into_iter()
+        .collect(),
+    };
+
+    inner_data.params.assignments = Assignments {
+        map: [
+            ((p0, maths), BTreeSet::from([s0, s1])),
+            ((p1, maths), BTreeSet::from([s0, s1])),
+        ]
+        .into_iter()
+        .collect(),
+    };
+
+    let groupes = GroupList::from_params(GroupListParameters {
+        name: "Groupes".to_owned(),
+        students_per_group: nonzero_range((1, 1)),
+        group_names: vec![None, None],
+    });
+    inner_data.params.group_lists = GroupLists {
+        group_list_map: [(gl0, groupes)].into_iter().collect(),
+        subjects_associations: [((p0, maths), gl0), ((p1, maths), gl0)]
+            .into_iter()
+            .collect(),
+    };
+
+    inner_data
+        .colloscope
+        .set_interrogation(slot0, w0, BTreeSet::from([0]));
+    inner_data
+        .colloscope
+        .set_interrogation(slot0, w1, BTreeSet::from([1]));
+    inner_data
+        .colloscope
+        .set_interrogation(slot0, w2, BTreeSet::from([0]));
+    inner_data
+        .colloscope
+        .set_interrogation(slot0, w3, BTreeSet::from([1]));
+    inner_data
+        .colloscope
+        .set_group_list(gl0, [(s0, 0), (s1, 1)].into_iter().collect());
+
+    let data = Data::from_inner_data(inner_data).expect("valid blame happy-path fixture");
+    let content = collomatique_storage::serialize_data(data.get_inner_data())
+        .expect("fixture ids fit the file format");
+    std::fs::write(path, content).expect("the fixture should be writable");
+}
+
+/// `model.blame` evaluates configured models in-process without any engine
+#[test]
+fn a_blame_evaluates_configured_models_in_process() {
+    let dir = workspace("blame-happy-path");
+    let source = dir.join("blame_happy_path.collomatique");
+    blame_happy_path_document(&source);
+
+    let globals = run(include_str!("scripts/blame_happy_path.py"), |globals| {
+        globals.set_item("source", &source)?;
+        Ok(())
+    });
+
+    assert!(global::<usize>(&globals, "empty_count") > 0);
+    assert!(global::<usize>(&globals, "fixed_only_count") > 0);
+    assert!(global::<usize>(&globals, "cross_hard_count") > 0);
+    assert_eq!(global::<usize>(&globals, "not_concerned_count"), 1);
 
     std::fs::remove_dir_all(&dir).expect("the temporary directory should be removable");
 }

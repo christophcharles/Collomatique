@@ -5,10 +5,10 @@
 //! solve produced. The second file is the first plus its `Colloscope` block and
 //! nothing else, so the two blames are one model asked about two colloscopes.
 //!
-//! This is the only place `model.blame` runs end to end. Its refusals are
-//! covered in `colloscopes/python/tests/module.rs` without an engine; what
-//! needs a real one is the answer itself, since filling in the variables a
-//! colloscope does not carry takes a solver.
+//! `model.blame` runs in memory against the compiled IR without spawning a
+//! solver subprocess (unit tests in `colloscopes/python/tests/module.rs` also
+//! exercise it in-process); this e2e test verifies the embedded Python runner
+//! on the real Hogwarts fixtures end to end.
 
 use std::path::PathBuf;
 use std::process::Command;

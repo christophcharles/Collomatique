@@ -35,11 +35,6 @@ collomatique-constraints-colloscopes = { path = "../../colloscopes/constraints-c
 # vocabulary it shares with the application's own dialog — the default
 # selection included, so a script and a click open on the same one.
 collomatique-greedy-groups = { path = "../../colloscopes/greedy-groups" }
-# `solution_to_config_data`, for `model.blame`: the engine answers a
-# reconstruction with a bare row of numbers, and that is what puts them back
-# on the variables they belong to. The application's own verification
-# (`gtk4`'s `launch_ilp_repr`) reads its subprocess's answer the same way.
-collomatique-ilp = { path = "../../generic/ilp" }
 # The MPS writer `model.export_mps` hands the built problem to — the same one
 # the application's own diagnostics export calls, so a script and a click write
 # the same file.
