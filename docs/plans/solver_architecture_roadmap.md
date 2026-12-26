@@ -1,13 +1,19 @@
-# Rapport d'architecture et feuille de route post-Plan 1 (`solver_revamp`)
+# Rapport d'architecture et feuille de route (`solver_revamp`)
 
-*Date : 26 décembre 2026 — État de référence : branche `solver_revamp` (commit `2f0ac611`, rebasée sur `dev` `6a7dac7d`).*
+*Date : 26 décembre 2026 — État de référence : branche `solver_revamp` (commit `4bbc5a54`, rebasée sur `dev` `6a7dac7d`).*
 
-Ce document dresse :
+### État d'avancement global
 
-1. **L'état des lieux exact** du code après l'achèvement du Plan 1 (`docs/plans/solver_revamp.md`) : où vit encore l'ancienne architecture ILP, ce qui est pérenne, ce qui est transitoire et ce qui est déjà caduc.
-2. **L'analyse détaillée de chaque pipeline actuel** (vérification GTK4, vérification Python, évaluation de score, résolution, export MPS) et de ses goulots d'étranglement.
-3. **Le bilan des points ouverts du Plan 1** et leur articulation avec la nouvelle vision (solveur heuristique/LNS/recuit simulé, piste **Pumpkin** pure Rust/WASM, ILP CoinCBC direct, CP-SAT, portfolio avec warm-start, unification future des groupes de colle dans l'IR, et visualisation miniature en temps réel).
-4. **L'architecture cible** et un **plan d'action découpé en phases et étapes autonomes** (Plans 2 à 5+), en privilégiant d'abord un **grand ménage pur** (Plan 2) puis une migration en parallèle de type **Strangler** pour le moteur de résolution.
+| Phase | Document détaillé | Statut |
+|---|---|---|
+| **Plan 1** — Socle `generic/model-ir`, `CompiledEvaluator`, `lower_to_ilp_problem`, `ir_builder`, `group_list_checker` | `docs/plans/solver_revamp.md` | ✅ Terminé |
+| **Plan 2** — Grand ménage & vérification instantanée en mémoire dans GTK4 (~2 ms) & Python | `docs/plans/plan2_instant_verification_cleanup.md` | ✅ Terminé |
+| **Plan 3** — `SolveConfig::build_ir`, `DependencyGraph`/`filter`/`objectify`/`IrModelDesc`, Export MPS direct, frontière `ConfiguredIrModel` | `docs/plans/plan3_solve_config_ir.md` | ✅ Terminé |
+| **Plan 4** — Solveur heuristique incrémental (par époques) + Miniature temps réel (nouveau bouton dédié) | *À rédiger* | ⏳ Prochaine étape |
+| **Plan 5** — Backend CoinCBC direct sur `IrModel` (+ warm-start) | *À rédiger* | 📋 Planifié |
+| **Plan 6** — Bascule complète & suppression de l'ancien moteur (`strategies`, `lower_to_modeler_model`) | *À rédiger* | 📋 Planifié |
+
+Ce document conserve l'analyse d'origine post-Plan 1 (sections 1 à 4, annotées de ce qui a été réglé aux Plans 2 et 3), puis présente l'architecture cible (section 5) et la feuille de route à jour (section 6).
 
 ---
 
@@ -35,17 +41,19 @@ En résumé, il en reste **un peu plus que la seule résolution**, parce que le 
 
 | Composant | Rôle actuel | État |
 |---|---|---|
-| `generic/model-ir` (noyau, arène CSR, DFS, bornes, `specialize`, `specialize_filtered`) | IR déclarative générique, source unique de vérité | **Pérenne** — à enrichir (`DependencyGraph`, `filter`, `objectify`, sérialisation `IrModelDesc`, évaluation incrémentale) |
-| `generic/model-ir/src/eval.rs` (`CompiledEvaluator`, `EvalScratch`) | Évaluateur exact en `i64` : contraintes, `MinimalBlame`, `reconstruct_extras`, `eval_objective`, `eval_objective_by_tag` | **Pérenne** — déjà fonctionnel et validé par oracles |
-| `generic/model-ir/src/ilp.rs` (`lower_to_ilp_problem`) + `polarity.rs` | Compilateur pur `IrModel → collomatique_ilp::Problem` avec analyse de polarité complète (0 binaire sur `MaxZero`/`Abs`/`IntMin`/`IntMax` monotones) | **Pérenne** — prêt mais pas encore branché sur le chemin de résolution de production |
-| `colloscopes/constraints-colloscopes/src/ir_builder.rs` + `ir_builder/*` | Traduction canonique `Parameters → ColloscopeIrModel` (toutes contraintes + `ObjectiveTag`) | **Pérenne** — source unique de vérité métier |
-| `colloscopes/constraints-colloscopes/src/evaluator.rs` (`ColloscopeEvaluator`, `GroupListsCore`) | Vérification complète + listes de groupes + calcul du score/tags sans reconstruction d'IR sur édition | **Pérenne** — prêt, mais pas encore branché dans GTK4 ni Python |
+| `generic/model-ir` (noyau, arène CSR, DFS, bornes, `specialize`, `DependencyGraph`, `filter`, `objectify`, `IrModelDesc`) | IR déclarative générique, source unique de vérité | **Pérenne** — complet (Plans 1 & 3 ✅) |
+| `generic/model-ir/src/eval.rs` (`CompiledEvaluator`, `EvalScratch`) | Évaluateur exact en `i64` : contraintes, `MinimalBlame`, `reconstruct_extras`, `eval_objective`, `eval_objective_by_tag` | **Pérenne** — en production dans GTK4 & Python (~2 ms sur Hogwarts) |
+| `generic/model-ir/src/ilp.rs` (`lower_to_ilp_problem`) + `polarity.rs` | Compilateur pur `IrModel → collomatique_ilp::Problem` avec analyse de polarité complète (0 binaire sur `MaxZero`/`Abs`/`IntMin`/`IntMax` monotones) | **Pérenne** — en production sur l'export MPS (Plan 3 ✅) ; prêt pour le backend CoinCBC direct (Plan 5) |
+| `colloscopes/constraints-colloscopes/src/ir_builder.rs` + `ir_builder/*` + `config.rs` (`SolveConfig::build_ir`) | Traduction canonique `Parameters → ColloscopeIrModel → ConfiguredIrModel` | **Pérenne** — source unique de vérité métier (Plans 1 & 3 ✅) |
+| `colloscopes/constraints-colloscopes/src/evaluator.rs` (`ColloscopeEvaluator`, `ConfiguredColloscopeEvaluator`, `GroupListsCore`) | Vérification complète + listes de groupes + calcul du score/tags sans reconstruction d'IR sur édition | **Pérenne** — en production dans GTK4 & Python (Plans 2 & 3 ✅) |
 | `colloscopes/constraints-colloscopes/src/group_list_checker.rs` | Façade historique de vérification des groupes (délègue à `GroupListsCore`) | **Pérenne / simplifiable** (déjà unifié sur l'IR) |
 | `generic/ilp` + `generic/collo-cbc` | Représentation matricielle ILP et binding CoinCBC | **Pérenne** (backend ILP de référence ; CoinCBC reste prioritaire devant HiGHS au vu des résultats terrain) |
 | `generic/mps` | Sérialisation d'un `collomatique_ilp::Problem` vers `.mps` | **Pérenne** (outil de diagnostic/benchmark externe) |
 | `colloscopes/greedy-groups` | Heuristique gloutonne autonome de remplissage des listes de groupes | **Existant à conserver en l'état** — l'objectif métier d'un « bon découpage » reste un sujet de réflexion ouvert ; à terme unifiable dans `IrModel` (voir §5.4) |
 
-### 2.2 Éléments caducs — à supprimer ou simplifier dès le Plan 2
+### 2.2 Éléments caducs — supprimés / nettoyés au Plan 2 ✅
+
+> **Statut** : tous les points de ce tableau ont été traités et validés au **Plan 2** (`docs/plans/plan2_instant_verification_cleanup.md`). L'export MPS est également passé sur `ConfiguredIrModel → lower_to_ilp_problem` au **Plan 3**.
 
 | Emplacement | Élément | Pourquoi il est caduc |
 |---|---|---|
@@ -56,17 +64,20 @@ En résumé, il en reste **un peu plus que la seule résolution**, parce que le 
 | `colloscopes/constraints-colloscopes/src/group_list_checker.rs` | `merge_minimal_blame` | N'existait que pour fusionner le blâme ILP (sans les listes de groupes fixées) avec le blâme séparé des groupes. `ColloscopeEvaluator::check` produit directement le `MinimalBlame` complet unifié. |
 | `colloscopes/gtk4/src/editor/advanced_tools/mps/checker_extension.rs` | À arbitrer : l'option `Vérification seule` (`checker=True`) de l'export MPS (et `checker=True` en Python) | **Nuance** : le nom « Vérification seule » vient de l'ancien `checker_problem`, mais exporter le problème de **faisabilité pure sans objectif** reste utile pour déboguer une infaisabilité avec un solveur externe (CBC, HiGHS, Gurobi…). À renommer éventuellement en « Faisabilité seule (sans objectif) » plutôt que de le supprimer aveuglément. |
 
-### 2.3 Éléments transitoires — à conserver temporairement (approche *Strangler*) puis supprimer aux Plans 3–5
+### 2.3 Éléments transitoires — approche *Strangler* (Plans 3 → 6)
 
-Plutôt que de migrer tout l'ancien `generic/strategies` (et ses 7 panneaux GTK4) sur l'IR *pour ensuite le remplacer*, on adopte une **stratégie Strangler** : au Plan 3, `SolveConfig` passe sur l'IR avec un unique adaptateur vers l'ancien moteur de résolution (qui reste intact) ; au Plan 4, le nouveau moteur natif IR est construit **en parallèle** ; au Plan 5, l'ancien bloc est retiré d'un seul coup.
+Plutôt que de migrer tout l'ancien `generic/strategies` (et ses 7 panneaux GTK4) sur l'IR *pour ensuite le remplacer*, on adopte une **stratégie Strangler** :
+- Au **Plan 3** (✅ terminé), `SolveConfig::build_ir` a posé la frontière unique `ConfiguredIrModel` devant l'ancien moteur de résolution (qui reste intact via un unique pont `SolveConfig::build_model` / `ColloscopeModel::legacy_model`).
+- Aux **Plans 4 et 5**, le nouveau moteur natif IR (heuristique + miniature, puis CoinCBC direct) est construit **en parallèle**, déclenché par un petit bouton dédié à côté de *Générer le colloscope*.
+- Au **Plan 6**, l'ancien bouton et tout le bloc `strategies` sont retirés d'un seul coup, et le nouveau bouton devient le bouton principal.
 
 | Emplacement | Élément | Rôle transitoire & moment de retrait |
 |---|---|---|
-| `colloscopes/constraints-colloscopes/src/builder.rs` & `config.rs` | `build_model`, `build_model_with_log`, double build `ilp-modeler` dans `SolveConfig::build_model` | Remplacé au **Plan 3** par `SolveConfig::build_ir` (un seul lowering transitoire vers `ilp-modeler::Model` à la frontière de l'ancien solveur ; export MPS direct via `lower_to_ilp_problem`). |
-| `generic/model-ir/src/ilp.rs` | `lower_to_modeler_model` / `lower_to_modeler_model_with_log` + dépendance `generic/model-ir → collomatique-ilp-modeler` | Point de couture conservé jusqu'au **Plan 5** uniquement pour alimenter l'ancien `Conductor`/`strategies` sans y toucher. |
-| `generic/strategies` | `ConductorStrategy`, ses 6 sous-stratégies ILP (`Incremental`, `NoObjective`, `FindClosest`, `Fuzzy`, etc.), `ModelDesc`, passes `reconstruction_problem` | Laissé **intact** pendant les Plans 2–4 pour servir de référence/fallback ; remplacé puis supprimé au **Plan 5** une fois le nouveau moteur IR validé. |
-| `generic/rpc`, `generic/subprocesses`, `generic/rpc-engine` | `InitMsg::RunStrategy` portant `ModelDesc`, `InitMsg::SolveIlp` | Le nouveau moteur IR introduira son propre message d'init (`IrModelDesc`) en parallèle au **Plan 4**, puis les anciens messages `ModelDesc` seront retirés au **Plan 5**. |
-| `generic/ilp-modeler` + `generic/ilp-modeler-derive` + `rooms/constraints-rooms` | Ancien modeleur ILP et projet annexe `rooms` | Retirés au **Plan 5** une fois `rooms/constraints-rooms` migré sur `generic/model-ir` (très léger : `Bool`, `Linear`, `Reify`, `Abs`, `MaxZero`/`IntMax`). |
+| `colloscopes/constraints-colloscopes/src/builder.rs` & `config.rs` | `build_model`, `build_model_with_log`, double build `ilp-modeler` dans `SolveConfig::build_model` | ✅ **Fait au Plan 3** (`SolveConfig::build_ir` + export MPS direct via `lower_to_ilp_problem` ; il ne reste que le pont unique `SolveConfig::build_model`). |
+| `generic/model-ir/src/ilp.rs` | `lower_to_modeler_model` / `lower_to_modeler_model_with_log` + dépendance `generic/model-ir → collomatique-ilp-modeler` | Point de couture conservé jusqu'au **Plan 6** uniquement pour alimenter l'ancien `Conductor`/`strategies` sans y toucher. |
+| `generic/strategies` | `ConductorStrategy`, ses 6 sous-stratégies ILP (`Incremental`, `NoObjective`, `FindClosest`, `Fuzzy`, etc.), `ModelDesc`, passes `reconstruction_problem` | Laissé **intact** pendant les Plans 4–5 pour servir de référence/fallback ; remplacé puis supprimé au **Plan 6** une fois le nouveau moteur IR validé. |
+| `generic/rpc`, `generic/subprocesses`, `generic/rpc-engine` | `InitMsg::RunStrategy` portant `ModelDesc`, `InitMsg::SolveIlp` | Le nouveau moteur IR introduira son propre canal (`IrModelDesc` + snapshots visuels) en parallèle au **Plan 4**, puis les anciens messages `ModelDesc` seront retirés au **Plan 6**. |
+| `generic/ilp-modeler` + `generic/ilp-modeler-derive` + `rooms/*` | Ancien modeleur ILP et projet annexe `rooms/` | **Hors périmètre** : `rooms/` est un code de référence/prototype gelé sur lequel on ne passe pas de temps. Collomatique n'en dépendra plus du tout au **Plan 6** ; le retrait éventuel d'`ilp-modeler` du workspace est relégué en piste annexe. |
 
 ---
 
@@ -187,23 +198,23 @@ doc.build_colloscope_model(config)   [double build ilp-modeler, ~3 s]
 - Le filtrage et l'objectification (`SolveConfig`, `Incremental`) opèrent sur des équations ILP déjà aplaties (big-M + helpers), au lieu de travailler sur le DAG sémantique de l'IR.
 - Les passes de `reconstruction_problem` lancent CoinCBC pour une tâche purement déterministe que `CompiledEvaluator` exécute en ~2 ms.
 
-**Pipeline cible (Plans 3 → 5, via transition *Strangler*) :**
+**Pipeline cible (Plans 4 → 6, via transition *Strangler*) :**
 
 ```
 Parameters + Colloscope + SolveConfig
-  └─▶ build_ir(Full) + SolveConfig::build_ir(...)             [~35-50 ms total, 100 % en IR !]
-        ├─ [Transitoire Plans 3-4] ──▶ lower_to_modeler_model (1 seul build) ──▶ ancien Conductor intact
-        ├─ [Export MPS dès Plan 3] ──▶ lower_to_ilp_problem (polarité complète) ──▶ .mps
-        └─ [Nouveau moteur IR, Plan 4+] ──▶ IrModelDesc (binaire compact)
-              └─▶ Nouveau Portfolio Natif IR (construit en parallèle)
-                    ├─ Worker 1 : Moteur Heuristique / LNS / Recuit (Rust pur sur IR, et/ou Pumpkin LCG)
-                    │     ├─ émet des snapshots visuels (10-20 Hz) → miniature colloscope temps réel
-                    │     └─ émet les incumbents valides → warm-start pour Workers 2 & 3
-                    ├─ Worker 2 : Backend ILP direct (`lower_to_ilp_problem` → CoinCBC)
-                    │     ├─ warm-starté dès qu'un incumbent arrive (zéro `ilp-modeler`)
-                    │     └─ fournit incumbents + borne duale (preuve d'optimalité)
-                    └─ Worker 3 (optionnel / évalué sur benchmarks) : CP-SAT (OR-Tools) ou Pumpkin
-                          └─ warm-starté par hints + fournit incumbents + borne duale
+  └─▶ SolveConfig::build_ir(...)                              [~115 ms sur Hogwarts, 100 % en IR — ✅ Plan 3]
+        ├─ [Transitoire Plans 3-5] ──▶ lower_to_modeler_model (1 seul build) ──▶ ancien Conductor intact
+        ├─ [Export MPS ✅ Plan 3]  ──▶ lower_to_ilp_problem (polarité complète) ──▶ .mps
+        └─ [Nouveau moteur IR, Plans 4-5] ──▶ IrModelDesc (construit en parallèle)
+              ├─ Plan 4 : Moteur Heuristique incrémental (par époques, Rust pur sur IR)
+              │     ├─ émet des snapshots visuels (10-20 Hz) → miniature colloscope temps réel
+              │     └─ émet les solutions valides trouvées
+              ├─ Plan 5 : Backend ILP direct (`lower_to_ilp_problem` → CoinCBC)
+              │     ├─ warm-starté dès qu'un incumbent arrive (zéro `ilp-modeler`)
+              │     └─ fournit incumbents + borne duale (preuve d'optimalité)
+              └─ Pistes annexes (plus tard, hors chemin critique) :
+                    ├─ Amélioration locale (LNS / Recuit simulé + dirty-DAG si besoin mesuré)
+                    └─ Backends CP/ILP additionnels : Pumpkin (Rust/WASM), CP-SAT, HiGHS
 ```
 
 ---
@@ -212,13 +223,13 @@ Parameters + Colloscope + SolveConfig
 
 | Point ouvert du Plan 1 (`docs/plans/solver_revamp.md`) | État actuel | Interaction avec la nouvelle vision |
 |---|---|---|
-| **Plan 2 : GTK4 & Python sur `ColloscopeEvaluator`** | Non démarré (hors périmètre Plan 1) | **Priorité immédiate.** Débloque la réactivité instantanée dans l'éditeur et supprime toute la plomberie ILP de vérification. |
-| **Option A (`SolveConfig::build_ir`) + `DependencyGraph` / `filter` / `objectify` dans `model-ir`** | Différé au Plan 3 (§5.3) | **Pivot du Plan 3.** Supprime le double build `ilp-modeler`, passe l'export MPS sur `lower_to_ilp_problem`, et pose le contrat unique `IrModel` en entrée du futur moteur de résolution (tout en gardant l'ancien `Conductor` intact via un seul adaptateur). |
-| **Soupapes de sécurité §4** (`dirty-DAG` incrémental si `check > 15 ms` ; `WindowedBound` si `build_ir > 50 ms`) | Benchmarks Plan 1 : Hogwarts = 30 ms build / 2,15 ms check (OK) ; grosse classe 48 élèves / 30 sem. `AllWindows` = 745 ms build / 32,2 ms check (au-dessus des seuils) | **Double bénéfice majeur** : le *dirty-DAG* incrémental (et les compteurs incrémentaux sur `LinPred`) ne sert pas qu'au cas extrême de l'UI — il devient le **moteur même** de la recherche locale / recuit simulé / heuristique sur l'IR ! Quant à `WindowedBound`, il reste optionnel sauf si `AllWindows` sur 30+ semaines est courant. |
+| **Plan 2 : GTK4 & Python sur `ColloscopeEvaluator`** | ✅ **Terminé** | Vérification instantanée en mémoire (~2 ms sur Hogwarts) en place ; plomberie ILP de vérification supprimée. |
+| **Option A (`SolveConfig::build_ir`) + `DependencyGraph` / `filter` / `objectify` dans `model-ir`** | ✅ **Terminé (Plan 3)** | `ConfiguredIrModel` en place ; export MPS direct via `lower_to_ilp_problem` ; ancien `Conductor` isolé derrière un unique pont. |
+| **Soupapes de sécurité §4** (`dirty-DAG` incrémental ; `WindowedBound`) | Non nécessaire à l'usage actuel (Hogwarts = ~2 ms check) | **Relégué en piste annexe.** L'évaluation UI est déjà instantanée ; un `IncrementalEvaluator` (*dirty-DAG*) ne sera envisagé que si une future recherche locale / recuit simulé en a besoin. |
 | **Ouverture `better_balancing`** (`IntMin`/`IntMax`, poids de créneaux entiers, déviations bidirectionnelles) | Primitives déjà prêtes dans `model-ir`, `eval.rs` et `ilp.rs` | Tant que le solveur heuristique s'appuie sur les primitives de `model-ir` (et non sur du code métier recodé en dur), `better_balancing` et la future **refonte de la périodicité** fonctionneront automatiquement sans réécrire le solveur ! |
 | **Poids personnalisés (`todo_soft_constraint_weights.md`)** | `ObjectiveTag` et `ObjectiveWeight { num, den }` déjà en place | Permet de repondérer les critères sans reconstruire l'IR et d'afficher le détail du score par famille dans l'UI (vérification ET fenêtre solveur). |
-| **Retraite d'`ilp-modeler` et migration de `rooms/constraints-rooms`** | Non démarré | Déplacée au **Plan 5**, en même temps que le retrait en bloc de l'ancien `strategies`/`Conductor` une fois le nouveau moteur IR validé. |
-| **Petits polishs Step 5b** | Dédupliquer la boucle `concerned_by_gl` (`evaluator.rs` / `ir_builder.rs`) ; `debug_assert!` dans `GroupListsCore::new` | À inclure sans frais dans le Plan 2. |
+| **Retraite d'`ilp-modeler` et sort de `rooms/`** | `rooms/` hors périmètre (code de référence gelé) | Au **Plan 6**, Collomatique et `generic/model-ir` n'auront plus aucune dépendance envers `ilp-modeler`. On ne touche pas à `rooms/` pour l'instant (piste annexe). |
+| **Petits polishs Step 5b** | ✅ **Terminé (Plan 2)** | `concerned_by_gl` factorisé et `debug_assert!` ajouté dans `GroupListsCore::new`. |
 
 ---
 
@@ -230,16 +241,15 @@ Au lieu que la couche application construise une matrice ILP (`ilp-modeler::Mode
 
 Chaque moteur de résolution consomme cet `IrModel` selon ses forces :
 
-- **Vérificateur** → `CompiledEvaluator` (déjà fait).
-- **Export MPS** → `lower_to_ilp_problem` → `collomatique_mps::generate_mps`.
-- **Solveur ILP (CoinCBC)** → `lower_to_ilp_problem` (polarité complète, zéro `ilp-modeler`).
-- **Solveur CP / LCG pur Rust (Pumpkin)** → `lower_to_pumpkin` (100 % Rust, compatible WASM, `Brancher` personnalisable).
-- **Solveur CP-SAT (OR-Tools, optionnel)** → `lower_to_cpsat` (primitives booléennes, `OnlyEnforceIf`, `AddMin/Max/AbsEquality`, scaling entier borné).
-- **Solveur Heuristique + Métaheuristique (glouton / constructif / LNS / Recuit simulé)** → directement sur `IrModel` + évaluateur incrémental (100 % Rust, compatible WASM).
+- **Vérificateur** → `CompiledEvaluator` (✅ déjà fait et instantané en production ~2 ms).
+- **Export MPS** → `lower_to_ilp_problem` → `collomatique_mps::generate_mps` (✅ déjà fait).
+- **Solveur Heuristique incrémental par époques** (Plan 4) → directement sur `IrModel` (100 % Rust, compatible WASM), observé en direct via la miniature temps réel.
+- **Solveur ILP direct — CoinCBC** (Plan 5) → `lower_to_ilp_problem` (polarité complète, zéro `ilp-modeler`).
+- **Pistes annexes / futures (hors chemin critique)** : amélioration locale (LNS / recuit simulé, avec évaluateur incrémental *dirty-DAG* uniquement si le profilage le justifie), **Pumpkin** (CP/LCG pur Rust / WASM), **CP-SAT** (OR-Tools), **HiGHS**.
 
-### 5.2 Analyse technique de la méthode heuristique (« DLX modifié » + semaine par semaine + recuit simulé / LNS)
+### 5.2 Analyse technique de la méthode heuristique (recherche incrémentale par époques)
 
-L'intuition proposée — *un DLX modifié où l'on choisit quelle branche non déterministe explorer en premier par heuristique, semaine par semaine, suivi de recuit simulé / amélioration locale* — est **très pertinente**, et correspond à une famille d'algorithmes bien connue en programmation par contraintes (CSP) et en *timetabling* (emplois du temps).
+L'intuition proposée — *un DLX modifié où l'on choisit quelle branche non déterministe explorer en premier par heuristique, semaine par semaine* — est **très pertinente**, et correspond à une famille d'algorithmes bien connue en programmation par contraintes (CSP) et en *timetabling* (emplois du temps).
 
 #### Pourquoi pas du DLX « pur », et qu'est-ce qui y ressemble exactement ?
 
@@ -251,9 +261,9 @@ L'intuition proposée — *un DLX modifié où l'on choisit quelle branche non d
   - implications (`Implies`), `AvoidTwiceInARow`,
   - et surtout des **objectifs soft** (le problème n'est pas que de la faisabilité, il faut minimiser un score).
 
-L'équivalent exact de cette idée pour des contraintes générales (exprimées en `IrModel`) combine **trois briques éprouvées** :
+L'équivalent direct de cette idée sur `IrModel` pour le **Plan 4** repose sur **deux briques cœur** :
 
-1. **Un propagateur de contraintes incrémental générique sur l'IR (mini-CP / FD avec undo trail)** :
+1. **Un propagateur de contraintes incrémental léger sur l'IR (mini-CP / FD avec undo trail)** :
    - Chaque variable de base a un domaine `{0, 1}` (ou `[min, max]`) qui peut être fixé (`Assigned(v)`) ou libre (`Unassigned`).
    - Chaque contrainte linéaire $\sum a_i x_i \le b$ maintient en $O(1)$ par affectation sa borne basse courante (`min_activity`) et sa borne haute courante (`max_activity`) :
      - si `min_activity > b` → **conflit immédiat** (backtrack instantané, exactement comme une colonne vide dans DLX !) ;
@@ -267,33 +277,29 @@ L'équivalent exact de cette idée pour des contraintes générales (exprimées 
      - **Choix de la prochaine décision (Variable ordering, façon DLX)** : **MRV / Fail-First** (ex. le créneau ou le groupe le plus contraint, pondéré par `dom/wdeg` : les contraintes qui ont causé des conflits récemment montent en priorité).
      - **Choix de la branche à explorer en premier (Value ordering)** : tri des candidats par **coût marginal estimé** (delta d'objectif soft sur la semaine courante : éviter de répéter un colleur, équilibrer les rotations, éviter les incompatibilités soft, minimiser le coût des créneaux).
      - **Backtracking intelligent** : **LDS (*Limited Discrepancy Search*)** ou redémarrages géométriques (*Luby restarts*) avec petit bruit aléatoire. Si la semaine $k$ s'avère bloquée par un choix malheureux de la semaine $k-1$, on peut défaire la semaine $k-1$ (fenêtre glissante de retour arrière) au lieu de rester bloqué indéfiniment.
-   - **Alternative très sérieuse à un propagateur maison — Pumpkin (`ConSol-Lab/Pumpkin`, TU Delft)** : plutôt que de réécrire entièrement un propagateur CP + CDCL à la main, **Pumpkin** (solveur CP/LCG en **100 % Rust pur**, licence MIT/Apache-2.0, compatible **WebAssembly**) expose un trait `Brancher` personnalisable ! On peut ainsi lui brancher un ordonnancement par semaines/heuristique et en extraire des snapshots temps réel, tout en profitant gratuitement d'un propagateur éprouvé, de l'apprentissage de clauses de conflits (CDCL), et d'un sous-solveur de réparation ultra-rapide pour le LNS.
-   - **Propriété clé** : on obtient une première solution 100 % valide en **une fraction de seconde à quelques secondes**, sans jamais lancer CoinCBC !
+   - **Propriété clé** : on obtient une première solution 100 % valide rapidement, sans lancer CoinCBC, et la **miniature temps réel** (§5.5) permet d'observer directement où la recherche progresse ou bloque.
 
-3. **Amélioration locale rapide : LNS (*Large Neighborhood Search*) + Recuit Simulé (*Simulated Annealing*)** :
-   - Une fois une solution initiale trouvée (ou même pendant une phase qui tolère temporairement des violations dures lourdement pénalisées, type *Min-Conflicts / Tabu* si la faisabilité est très serrée) :
-     - **Mouvements élémentaires (Recuit simulé / Tabu)** : déplacer une colle d'un groupe vers un autre créneau, échanger deux groupes entre deux créneaux de la même semaine, permuter deux semaines pour un groupe. Avec l'évaluateur incrémental (*dirty-DAG*), chaque mouvement s'évalue en **quelques microsecondes** → des dizaines à centaines de milliers de mouvements/seconde !
-     - **LNS (*Ruin & Recreate*)** : geler 85–95 % du colloscope, libérer aléatoirement 1–2 semaines ou 1–2 matières (ou les zones qui concentrent le plus gros score de pénalité grâce aux `ObjectiveTag` !), et ré-optimiser ce petit sous-problème en quelques millisecondes (par le mini-backtracker ou un micro-appel ILP/CP-SAT). En *timetabling*, **LNS guidé par les pénalités** est souvent l'algorithme le plus efficace au monde pour descendre très vite près de l'optimum.
+#### Extensions ultérieures possibles (hors Plan 4 — à n'envisager qu'après retour terrain)
 
-> **Point de vigilance anti-divergence** : parce que le propagateur incrémental et l'évaluateur delta lisent directement les structures de `IrModel`, il n'y a **aucune règle métier dupliquée** dans le solveur heuristique. Toute nouvelle contrainte ajoutée dans `ir_builder` (`better_balancing`, nouvelle périodicité, nouvelle règle d'appariement) est immédiatement comprise et respectée !
+- **Amélioration locale (LNS *Ruin & Recreate* / Recuit Simulé) + évaluateur incrémental (*dirty-DAG*)** :
+  - L'UI n'a **aucun** besoin d'un évaluateur incrémental (`CompiledEvaluator` à ~2 ms est déjà instantané).
+  - Un `IncrementalEvaluator` (*dirty-DAG* recalculant un delta-score en quelques microsecondes au lieu de 2 ms) ne deviendra pertinent que **si** l'on ajoute plus tard du recuit simulé / recherche locale effectuant des dizaines de milliers de petits mouvements par seconde (ou si le profilage du moteur heuristique en montre le besoin).
+  - De même, le LNS (libérer 1–2 semaines ou matières pénalisées et ré-optimiser) pourra venir en prolongement une fois la recherche par époques validée visuellement.
 
-### 5.3 ILP (CoinCBC), Pumpkin (CP pur Rust) & CP-SAT : le portfolio cible et l'horizon Web/WASM
+> **Point de vigilance anti-divergence** : parce que le moteur heuristique lit directement les structures de `IrModel`, il n'y a **aucune règle métier dupliquée**. Toute nouvelle contrainte ajoutée dans `ir_builder` (`better_balancing`, nouvelle périodicité, nouvelle règle d'appariement) est immédiatement comprise et respectée !
 
-Une fois le solveur heuristique opérationnel, le rôle des solveurs exacts change radicalement : ils n'ont plus besoin de « ruser » pendant 5 minutes pour trouver une première solution faisable (raison d'être historique de `NoObjective`, `NoObjectiveStarter`, `Fuzzy`, `FindClosest` et `Incremental` ILP).
+### 5.3 CoinCBC direct (Plan 5) & pistes de solveurs annexes (Pumpkin, CP-SAT, HiGHS)
 
-Le **portfolio cible** devient simple, lisible et complémentaire :
+Une fois le moteur heuristique incrémental validé et observé grâce à la miniature, le **Plan 5** branche **CoinCBC directement sur `lower_to_ilp_problem`** (zéro `ilp-modeler`, polarité complète, warm-start à partir des solutions heuristiques, plus aucune passe CBC de reconstruction d'extras). Le rôle de CoinCBC devient alors beaucoup plus simple : il n'a plus besoin des 6 stratégies historiques (`NoObjective`, `Fuzzy`, `FindClosest`, `Incremental` ILP…) pour trouver une première solution, et se concentre sur l'optimisation globale et la preuve d'optimalité / d'infaisabilité.
 
-| Moteur | Force principale | Limites & rôle dans le portfolio |
+| Moteur | Horizon | Force principale & rôle |
 |---|---|---|
-| **1. Heuristique + LNS / Recuit simulé** (Rust pur sur `IrModel`, potentiellement couplé à **Pumpkin** pour la réparation LNS / recherche guidée) | Vitesse fulgurante (1re solution rapide, descente rapide), **zéro C++ / 100 % compatible WASM**, visualisation live riche | Trouve la 1re solution et améliore rapidement l'incumbent ; **alimente en warm-start / hints** les solveurs exacts |
-| **2. ILP direct — CoinCBC** (`lower_to_ilp_problem` → `collo-cbc`) | Très fort sur les objectifs linéaires additifs, bonnes heuristiques primales intégrées, et **bornes duales** (prouve l'optimalité) | Backend ILP de référence ; part du warm-start heuristique, cherche l'optimum global et fait monter la borne inférieure |
-| **3. CP / LCG — Pumpkin (Rust pur) et/ou CP-SAT (OR-Tools)** | Excellent sur les problèmes combinatoires booléens/entiers, prouve aussi l'infaisabilité/optimalité | **Pumpkin** : 100 % Rust, WASM natif, `Brancher` custom, mais API `0.5.x`, domaines `i32` (scaling d'objectif à soigner) et pas de relaxation LP ni de portfolio multithread intégré. **OR-Tools CP-SAT** : très puissant (LP interne + LNS parallèle + `AddHint`), mais packaging C++ lourd et hors WASM. À arbitrer sur benchmarks réels. |
+| **1. Heuristique incrémentale par époques** (Rust pur sur `IrModel`) | **Plan 4** (cœur) | 1re solution rapide, 100 % Rust / compatible WASM, visualisation live dans la miniature ; alimente CoinCBC en warm-start |
+| **2. ILP direct — CoinCBC** (`lower_to_ilp_problem` → `collo-cbc`) | **Plan 5** (cœur) | Backend exact de référence (meilleures heuristiques primales que HiGHS sur les problèmes Collomatique) ; bornes duales et preuve d'optimalité / d'infaisabilité |
+| **3. Pumpkin** (CP/LCG pur Rust, `ConSol-Lab/Pumpkin`) | **Annexe (plus tard)** | 100 % Rust, WASM natif, `Brancher` custom ; intéressant à explorer plus tard pour un portage Web/WASM ou comme réparateur CP, mais hors périmètre immédiat (API `0.5.x`, domaines `i32`, pas de relaxation LP) |
+| **4. CP-SAT** (OR-Tools) & **HiGHS** | **Annexe (optionnel)** | **CP-SAT** : très puissant mais packaging C++ lourd et hors WASM. **HiGHS** : systématiquement plus lent que CoinCBC sur les essais terrain ; basse priorité (à reconsidérer uniquement avec warm-start ou pour un besoin Emscripten/WASM) |
 
-*Note terrain sur HiGHS vs CoinCBC* : malgré sa bonne réputation générale, les tests réels effectués sur des problèmes Collomatique montrent que **HiGHS est systématiquement plus lent que CoinCBC** (les heuristiques primales de CoinCBC concluent beaucoup plus vite là où le branch-and-cut de HiGHS peine à trouver une solution). **HiGHS n'est donc pas prioritaire** : CoinCBC reste le backend ILP par défaut. HiGHS ne sera éventuellement réévalué que beaucoup plus tard, soit *avec warm-start* (là où la faiblesse primale compte moins), soit pour un besoin spécifique de compilation **Web / Emscripten**.
-
-*Horizon Web / WebAssembly* : le duo **moteur heuristique / LNS en Rust pur + Pumpkin en Rust pur** sur `generic/model-ir` présente un avantage stratégique majeur : zéro dépendance C/C++, compilation directe vers `wasm32` dans un Web Worker, donnant dans un futur portage navigateur la vérification instantanée, la résolution rapide et la visualisation miniature en direct.
-
-*Note sur la preuve d'infaisabilité et d'optimalité* : un solveur heuristique/recuit ne peut jamais prouver qu'une solution est `OPTIMAL` ni qu'un problème est `INFEASIBLE`. Garder au moins un solveur exact (CoinCBC et/ou CP-LCG/CP-SAT) dans le portfolio est donc indispensable pour ces deux garanties.
+*Note sur la preuve d'infaisabilité et d'optimalité* : un solveur heuristique ne peut pas prouver qu'une solution est `OPTIMAL` ni qu'un problème est `INFEASIBLE` (au sens global). Garder CoinCBC dans le moteur cible (Plan 5) reste donc indispensable pour ces deux garanties.
 
 ### 5.4 Groupes de colle : un chantier de réflexion métier ouvert, mais unifiable dans `IrModel`
 
@@ -338,88 +344,82 @@ Chaque phase ci-dessous forme un **plan autonome**, livrable et mergé propremen
 
 ---
 
-### Plan 2 — Grand ménage & vérification instantanée dans GTK4 & Python (Priorité immédiate)
+### Plan 2 — Grand ménage & vérification instantanée dans GTK4 & Python — ✅ Terminé
 
-**Objectif** : nettoyer le code existant en retirant l'ILP partout où il n'a plus lieu d'être, **sans ajouter de nouvelles fonctionnalités** — et récolter immédiatement la vérification quasi instantanée dans GTK4 et Python.
+*Plan détaillé : `docs/plans/plan2_instant_verification_cleanup.md`.*
 
-- **Étape 2.1 — Petits polishs dans `constraints-colloscopes`** :
-  - Factoriser la boucle `concerned_by_gl` dupliquée entre `evaluator.rs` et `ir_builder.rs` + `debug_assert!` dans `GroupListsCore::new`.
-- **Étape 2.2 — Migration de la vérification temps réel dans GTK4 (et suppression du code mort)** :
-  - Dans `colloscopes/gtk4/src/editor/colloscope.rs` :
-    - Supprimer `IlpProblem`, `IlpRepr`, `ReprControl`, `ComputationArtifact`, `InflightComputation`, le debounce 500 ms et `SolverSubprocess`.
-    - Remplacer par un cache `(Parameters, Arc<ColloscopeEvaluator>)` + `ColloscopeEvalScratch` (`BuildMode::CheckerOnly`).
-    - Édition du colloscope ou des groupes → ré-évaluation immédiate (~2 ms) sans reconstruire l'IR.
-    - Édition de `Parameters` → reconstruction légère de `ColloscopeEvaluator` off-thread (~30 ms sur Hogwarts) avec génération séquentielle (ou debounce très court).
-  - Dans `blame_dialog.rs` :
-    - Supprimer les états obsolètes (`Debouncing`, `RecomputingWarnings`) ainsi que le bouton terminal / log CBC 10 000 lignes.
-  - Dans `editor.rs` et `advanced_tools.rs` :
-    - Supprimer `ColloscopeOutput::UpdateIlpProblem` et `IlpProblemInfo` (remplacer si souhaité par 2 compteurs IR légers issus du `ColloscopeEvaluator`, ou retirer les lignes ILP).
-    - Débloquer le bouton **Exporter le problème ILP (MPS)** pour qu'il ne dépende plus d'un build ILP de fond.
-- **Étape 2.3 — Migration de la vérification Python (`ColloscopeModel::blame`)** :
-  - Remplacer le `SolverSubprocess` dans `colloscopes/python/src/model.rs::blame` par une évaluation en mémoire via `ColloscopeEvaluator` (plus vérification directe des `Fixed` pins de `SolveConfig`, en 0 sous-processus).
-  - Mettre à jour les tests Python (`colloscopes/python/tests/module.rs`).
-- **Étape 2.4 — Suppression du code devenu mort** :
-  - Retirer `merge_minimal_blame` (et vérifier si `GroupListViolation` peut être simplifié ou gardé tel quel pour `config_dialog.rs`).
-  - Validation complète `cargo test --workspace`.
+- Vérification temps réel dans GTK4 basculée sur `ColloscopeEvaluator` en mémoire (~2 ms sur Hogwarts), suppression du debounce 500 ms, de `SolverSubprocess` dans `colloscope.rs`, du log CBC dans `blame_dialog.rs`, et de `IlpProblemInfo` dans `advanced_tools.rs`.
+- Vérification Python (`ColloscopeModel::blame`) basculée en mémoire sans sous-processus.
+- Suppression de `merge_minimal_blame` et factorisation de `concerned_by_gl`.
 
 ---
 
-### Plan 3 — `SolveConfig::build_ir`, Export MPS direct & frontière propre vers l'ancien solveur
+### Plan 3 — `SolveConfig::build_ir`, Export MPS direct & frontière propre vers l'ancien solveur — ✅ Terminé
 
-**Objectif** : monter le filtrage et l'objectification au niveau de `generic/model-ir` pour supprimer le double build `ilp-modeler`, passer l'export MPS sur `lower_to_ilp_problem`, et placer une frontière unique (`ConfiguredIrModel`) devant l'ancien `Conductor`/`strategies` **sans réécrire celui-ci** (approche *Strangler*).
+*Plan détaillé : `docs/plans/plan3_solve_config_ir.md`.*
 
-- **Étape 3.1 — Transformations manquantes & sérialisation dans `generic/model-ir`** :
-  - Implémenter `DependencyGraph` (empreinte des variables de base pour chaque extra et chaque contrainte, calculée en une passe topologique).
-  - Implémenter `IrModel::filter` (filtrage de contraintes / objectifs avec élagage des extras morts).
-  - Implémenter l'objectification au niveau IR (transformation de contraintes `Linear` en pénalités `MaxZero`/`Abs` + termes d'objectif).
-  - Implémenter `IrModelDesc` (sérialisation compacte de `IrModel`, prête pour le Plan 4).
-- **Étape 3.2 — `SolveConfig::build_ir` (Option A) & Export MPS direct** :
-  - Réécrire `SolveConfig` dans `colloscopes/constraints-colloscopes/src/config.rs` pour produire directement un `ConfiguredIrModel` (`build_ir` → `specialize_for_fixed_group_lists` → `filter` + `specialize(pins)` + anchors L1 + objectification cross-period).
-  - Brancher l'export MPS (GTK4 `advanced_tools/mps.rs` et Python `export_mps`) sur `SolveConfig::build_ir` → `lower_to_ilp_problem` (polarité complète, zéro `ilp-modeler`).
-  - Garder un unique pont `SolveConfig::build_model` = `build_ir` → `lower_to_modeler_model` (un seul build `ilp-modeler` au lieu de deux !) pour alimenter l'ancien `Conductor`/`strategies` sans toucher à `generic/strategies`, `run_solver.rs`, ni aux 7 panneaux de stratégies.
-  - Supprimer les anciens `build_model` / `build_model_with_log` de `builder.rs` devenus redondants.
+- Ajout de `DependencyGraph`, `filter`, `objectify`, `filter_and_objectify`, `ObjectiveWeight::from_f64` et `IrModelDesc` (avec feature `serde` optionnelle) dans `generic/model-ir`.
+- Implémentation de `SolveConfig::build_ir` produisant `ConfiguredIrModel` (~117 ms sur Hogwarts) et de `ConfiguredColloscopeEvaluator` 100 % natif IR (~2,5 ms par check).
+- Export MPS (GTK4 et Python) branché directement sur `ConfiguredIrModel → lower_to_ilp_problem` (polarité complète, zéro `ilp-modeler`).
+- Suppression de `builder::build_model` / `build_model_with_log` ; conservation du seul pont transitoire `SolveConfig::build_model` / `ColloscopeModel::legacy_model` alimentant l'ancien `Conductor` intact.
 
 ---
 
-### Plan 4 — Nouveau moteur de résolution natif IR (construit en parallèle) & Miniature temps réel
+### Plan 4 — Solveur heuristique incrémental (par époques) & Miniature temps réel
 
-**Objectif** : construire le nouveau moteur de résolution directement sur `IrModel` **à côté** de l'ancien `Conductor`, sans hériter de la dette de `generic/strategies`, pour pouvoir benchmarker et valider sur les vrais documents avant de basculer.
+**Objectif** : construire et expérimenter un premier moteur de résolution heuristique incrémental directement sur `IrModel` **en parallèle** de l'ancien solveur, accompagné dès le départ d'une **miniature temps réel** (et d'infos de debug) pour observer son exploration sur des documents réels et juger de la pertinence de la piste avant d'aller plus loin.
 
-- **Étape 4.1 — Évaluateur incrémental dans `generic/model-ir` & prototype **Pumpkin**** :
-  - Ajouter `CompiledEvaluator::evaluate_all` et l'évaluation incrémentale (`IncrementalEvaluator` : graphe inversé, compteurs de sommes linéaires, *dirty propagation*, delta-score en $O(\text{deg})$) avec tests différentiels stricts contre `CompiledEvaluator`.
-  - Prototyper et benchmarker `IrModel → Pumpkin` (`ConSol-Lab/Pumpkin`, pure Rust / WASM) sur `examples/hogwarts.collomatique` et la grosse classe (faisabilité pure, brancher par époques, réparation LNS de 1–2 semaines, scaling `i32` des `ObjectiveWeight`).
-- **Étape 4.2 — Nouveau moteur heuristique + LNS / Recuit simulé + ILP CoinCBC direct** :
-  - Construire le nouveau moteur natif IR (nouvelle crate dédiée consommant `IrModelDesc`) combinant :
-    1. **Recherche constructive + amélioration locale (LNS / Recuit simulé)** (s'appuyant sur l'évaluateur incrémental et, selon résultats de l'Étape 4.1, soit un propagateur mini-CP/undo-trail maison, soit un `Brancher` / réparateur Pumpkin) — 100 % Rust pur, compatible WASM.
-    2. **Worker ILP CoinCBC direct** via `lower_to_ilp_problem` (zéro `ilp-modeler`, polarité complète, warm-starté en continu par les incumbents heuristiques, sans passes CBC de reconstruction d'extras).
+- **Étape 4.1 — Noyau du moteur heuristique incrémental sur `IrModel`** :
+  - Créer la nouvelle crate dédiée consommant `IrModel` / `IrModelDesc` (100 % Rust pur, zéro dépendance à `generic/strategies` ou `ilp-modeler`).
+  - Implémenter la recherche constructive par époques (semaine par semaine) avec propagation légère + undo trail, choix heuristique des branches (variables + valeurs guidées par l'objectif de l'époque) et backtracking / retours arrière entre époques.
+  - Valider l'exactitude des solutions produites contre `ConfiguredColloscopeEvaluator` et tester en CLI / tests d'intégration sur `examples/hogwarts.collomatique` et les exemples du dépôt.
+- **Étape 4.2 — Câblage GTK4 (petit bouton dédié) & Miniature temps réel** :
+  - Ajouter un **petit bouton dédié à côté de « Générer le colloscope »** dans l'interface GTK4, ouvrant le panneau de configuration et d'exécution du nouveau solveur (sans toucher au bouton ni aux panneaux de l'ancien solveur).
+  - Transporter des snapshots visuels compacts throttlés (10–20 Hz : valeurs de base + époque courante, violations, score, nœuds explorés / backtracks) depuis le worker vers GTK4.
+  - Implémenter le widget `colloscope_minimap` (`gtk::DrawingArea` / `gtk::Snapshot`) + un bandeau léger de debug dans la fenêtre du nouveau solveur, avec bascule « Exploration en direct » / « Meilleure solution » et possibilité d'appliquer la solution trouvée au document.
+
+---
+
+### Plan 5 — Backend CoinCBC direct sur `IrModel` & Warm-start
+
+**Objectif** : une fois la piste heuristique observée et validée via la miniature, ajouter le backend exact CoinCBC natif IR dans le nouveau solveur, sans plus jamais passer par `ilp-modeler`.
+
+- **Étape 5.1 — Worker CoinCBC direct via `lower_to_ilp_problem`** :
+  - Brancher CoinCBC directement sur `ConfiguredIrModel → lower_to_ilp_problem` (polarité complète, zéro `ilp-modeler`, aucune passe CBC de reconstruction d'extras puisque `CompiledEvaluator` évalue le score en ~2 ms).
+  - Alimenter la miniature et la fenêtre du nouveau solveur avec les incumbents et la borne duale de CoinCBC.
+- **Étape 5.2 — Couplage Heuristique → CoinCBC (warm-start) & comparatif** :
+  - Transmettre les incumbents trouvés par le moteur heuristique en *warm-start* à CoinCBC (et permettre de choisir dans le panneau : Heuristique seule, CoinCBC seul, ou les deux ensemble).
   - Comparer systématiquement le nouveau moteur à l'ancien `Conductor` sur les documents réels (temps à la 1re solution, qualité du score à 2 s / 10 s / 60 s, preuve d'optimalité).
-- **Étape 4.3 — Streaming de snapshots & Miniature temps réel dans GTK4** :
-  - Ajouter un canal de snapshots visuels throttlés (10–20 Hz, valeurs de base compactes + métadonnées de phase/semaine/conflits/score) dans le nouveau protocole RPC.
-  - Implémenter le widget `colloscope_minimap` (`gtk::DrawingArea` / `Snapshot`) dans la fenêtre de résolution, avec bascule « Exploration en direct » / « Meilleure solution ».
 
 ---
 
-### Plan 5 — Bascule complète, CP-SAT (optionnel) & suppression de l'ancien système
+### Plan 6 — Bascule complète & suppression de l'ancien moteur de résolution
 
-**Objectif** : remplacer définitivement l'ancien moteur de résolution, nettoyer tout l'héritage `ilp-modeler`, et évaluer les backends exacts additionnels.
+**Objectif** : remplacer définitivement l'ancien solveur dans Collomatique et nettoyer toute la dette transitoire.
 
-- **Étape 5.1 — Bascule de GTK4 & Python sur le nouveau moteur IR** :
-  - Remplacer les anciens panneaux des 6 stratégies ILP et le `ConductorStrategy` historique par la nouvelle interface de portfolio simple (Heuristique + LNS // CoinCBC // CP optionnel).
-  - Supprimer d'un bloc l'ancien `generic/strategies`, les anciens messages `ModelDesc` de `rpc`/`subprocesses`/`rpc-engine`, et `lower_to_modeler_model`.
-- **Étape 5.2 — Migration de `rooms/constraints-rooms` & suppression d'`ilp-modeler`** :
-  - Traduire les ~10 petits builders de `rooms/constraints-rooms` vers `generic/model-ir` (et faire bénéficier `rooms --check` de `CompiledEvaluator`).
-  - Supprimer les crates `generic/ilp-modeler` et `generic/ilp-modeler-derive` du workspace.
-- **Étape 5.3 — Backends exacts additionnels (selon besoin et benchmarks)** :
-  - **CP-SAT (OR-Tools)** : si les benchmarks montrent qu'un solveur CP-SAT avec LP interne et LNS parallèle apporte un gain décisif face à Pumpkin + CoinCBC, trancher le packaging C++ multiplateforme et implémenter `lower_to_cpsat(&IrModel)` avec `AddHint`.
-  - **HiGHS** (basse priorité) : uniquement si réévalué positivement *avec warm-start* ou pour un besoin spécifique de compilation Emscripten/WASM.
+- **Étape 6.1 — Bascule GTK4 & Python** :
+  - Dans GTK4 : retirer l'ancien bouton *Générer le colloscope* et les anciens panneaux des 6 stratégies ILP ; promouvoir le bouton du nouveau solveur en bouton principal.
+  - Dans Python (`colloscopes/python`) : basculer `ColloscopeModel::solve` sur le nouveau moteur IR et retirer `legacy_model`.
+- **Étape 6.2 — Suppression de l'ancien moteur dans Collomatique** :
+  - Supprimer d'un bloc `generic/strategies`, les anciens messages `ModelDesc` de `generic/rpc` / `generic/subprocesses` / `generic/rpc-engine`, `SolveConfig::build_model`, et `lower_to_modeler_model` (ainsi que la dépendance `generic/model-ir → collomatique-ilp-modeler`).
+  - À l'issue du Plan 6, aucun composant de `colloscopes/*` ni `generic/model-ir` ne dépend plus de `generic/ilp-modeler`.
 
 ---
 
-### Chantiers métier orthogonaux (débloqués par l'IR, planifiables librement)
+### Pistes annexes & chantiers futurs (hors chemin critique)
 
-Ces évolutions s'intègrent directement dans `ir_builder` et profitent automatiquement de l'évaluateur instantané et de tous les solveurs :
+Ces sujets sont volontairement **sortis de la feuille de route principale** afin de garder des plans courts et ciblés. Ils pourront être explorés indépendamment si le besoin s'en fait sentir :
 
-- **Qualité des groupes de colle (chantier de réflexion métier + unification dans `IrModel`)** : formaliser un objectif pertinent de découpage en groupes (voir §5.4) et l'intégrer dans `IrModel`, unifiant ainsi génération autonome de groupes (`greedy-groups`), initialisation du solveur heuristique et optimisation globale.
-- **Unification de l'équilibrage (`better_balancing`)** : implémentation de `docs/plans/balancing_unification_design.md` (primitives `IntMin`/`IntMax` déjà prêtes dans `model-ir`).
-- **Refonte de la périodicité** : nouvelles contraintes de fenêtres/espacements dans `ir_builder/periodicity.rs`.
-- **Personnalisation des poids des contraintes soft (`todo_soft_constraint_weights.md`)** : exploitation directe des `ObjectiveTag` déjà en place.
+- **Amélioration locale (LNS / Recuit simulé) & évaluateur incrémental (*dirty-DAG*)** :
+  - L'évaluation UI est déjà instantanée (~2 ms avec `CompiledEvaluator`) ; un évaluateur incrémental (*dirty-DAG*) n'a d'intérêt que si l'on décide ultérieurement d'ajouter une recherche locale / recuit simulé à très haute fréquence (ou si le profilage du solveur heuristique révèle un goulot).
+- **Backends de résolution annexes (CP / ILP alternatifs)** :
+  - **Pumpkin** (`ConSol-Lab/Pumpkin`, CP/LCG pur Rust, compatible WASM) : piste intéressante plus tard pour un éventuel portage Web/WASM ou un solveur CP sans C++.
+  - **CP-SAT** (OR-Tools) : puissant mais packaging C++ lourd et hors WASM ; uniquement si un besoin concret se présente face à Heuristique + CoinCBC.
+  - **HiGHS** : basse priorité au vu des résultats terrain (plus lent que CoinCBC sans warm-start) ; à reconsidérer uniquement avec warm-start ou pour un besoin Emscripten/WASM.
+- **Sort de `rooms/` et retrait éventuel de `generic/ilp-modeler` du workspace** :
+  - `rooms/` est un code prototype/référence gelé sur lequel on ne passe pas de temps pour l'instant. On ne touchera à `rooms/constraints-rooms` (pour supprimer les crates `generic/ilp-modeler` et `generic/ilp-modeler-derive` du workspace) que si/quand ce sera utile.
+- **Chantiers métier orthogonaux (débloqués par l'IR, planifiables librement)** :
+  - **Qualité des groupes de colle** (chantier de réflexion métier + unification dans `IrModel`, voir §5.4).
+  - **Unification de l'équilibrage (`better_balancing`)** : `docs/plans/balancing_unification_design.md`.
+  - **Refonte de la périodicité** : nouvelles contraintes dans `ir_builder/periodicity.rs`.
+  - **Personnalisation des poids des contraintes soft** (`todo_soft_constraint_weights.md`), via `ObjectiveTag`.
