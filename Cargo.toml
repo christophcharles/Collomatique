@@ -4,7 +4,7 @@ resolver = "2"
 # `colloscopes/` is the application, `rooms/` is the unfinished side project.
 members = [
     "generic/collo-cbc", "generic/ilp", "generic/ilp-modeler",
-    "generic/ilp-modeler-derive", "generic/model-ir", "generic/mps", "generic/rpc",
+    "generic/ilp-modeler-derive", "generic/ir-solver", "generic/model-ir", "generic/mps", "generic/rpc",
     "generic/rpc-engine", "generic/sheets", "generic/state",
     "generic/state-derive", "generic/strategies", "generic/subprocesses",
     "generic/time",
@@ -60,6 +60,8 @@ sha2 = "0.10"
 [profile.dev.package.collomatique-ilp]
 opt-level = 2
 [profile.dev.package.collomatique-ilp-modeler]
+opt-level = 2
+[profile.dev.package.collomatique-ir-solver]
 opt-level = 2
 [profile.dev.package.collomatique-model-ir]
 opt-level = 2

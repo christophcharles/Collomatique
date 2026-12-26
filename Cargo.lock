@@ -538,6 +538,16 @@ dependencies = [
 ]
 
 [[package]]
+name = "collomatique-ir-solver"
+version = "0.1.0-alpha.5.99"
+dependencies = [
+ "collomatique-model-ir",
+ "serde",
+ "serde_json",
+ "thiserror 1.0.69",
+]
+
+[[package]]
 name = "collomatique-model-ir"
 version = "0.1.0-alpha.5.99"
 dependencies = [
