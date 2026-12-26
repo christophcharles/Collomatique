@@ -1,0 +1,10 @@
+[package]
+name = "collomatique-model-ir"
+version.workspace = true
+edition.workspace = true
+authors.workspace = true
+
+[dependencies]
+collomatique-ilp = { path = "../../generic/ilp", default-features = false }
+collomatique-ilp-modeler = { path = "../../generic/ilp-modeler", default-features = false }
+thiserror.workspace = true

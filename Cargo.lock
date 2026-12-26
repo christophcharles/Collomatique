@@ -537,6 +537,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "collomatique-model-ir"
+version = "0.1.0-alpha.5.99"
+dependencies = [
+ "collomatique-ilp",
+ "collomatique-ilp-modeler",
+ "thiserror 1.0.69",
+]
+
+[[package]]
 name = "collomatique-mps"
 version = "0.1.0-alpha.5.99"
 dependencies = [
