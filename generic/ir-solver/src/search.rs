@@ -1,0 +1,1051 @@
+//! Iterative epoch-based heuristic search engine (`MRV` + `dom/wdeg`, inter-epoch
+//! rollback, Luby restarts, anytime diversification, exact `CompiledEvaluator`
+//! verification, and throttled `VisualSnapshot` streaming).
+
+use std::collections::VecDeque;
+use std::hash::Hash;
+
+use collomatique_model_ir::{BaseVarId, CompiledEvaluator, IrModel};
+
+use crate::clock::MonotonicClock;
+use crate::compile::{CompiledProblem, PropBoolLit, PropExtraDef, PropNodeId};
+use crate::objective::{ObjEvalScratch, ObjectiveIndex, demand_pressure};
+use crate::propagator::{ConflictSource, Propagator};
+use crate::rng::Prng;
+use crate::trail::BoundTrail;
+use crate::types::{
+    BaseVarVisualState, CancelToken, EpochPlan, HeuristicConfig, IncumbentSolution, IrSolverEvent,
+    SolveError, SolveOutcome, SolveStatus, SolverStats, VisualSnapshot,
+};
+
+const MAX_CONFLICT_VARS: usize = 32;
+const MAX_CONFLICT_BFS_POPS: usize = 256;
+const WEIGHT_HALVE_THRESHOLD: f64 = 1e6;
+const OBJECTIVE_IMPROVEMENT_EPS: f64 = 1e-9;
+
+/// Public facade for the incremental epoch-based IR heuristic solver.
+pub struct HeuristicSolver;
+
+impl HeuristicSolver {
+    /// Solve `model` using `plan` and `config`, streaming throttled [`VisualSnapshot`]s,
+    /// verified [`IncumbentSolution`]s, and the terminal [`IrSolverEvent::Finished`] event
+    /// to `on_event`.
+    pub fn solve_with_events<B, E, C, O, F>(
+        model: &IrModel<B, E, C, O>,
+        plan: &EpochPlan,
+        config: &HeuristicConfig,
+        cancel: &CancelToken,
+        on_event: F,
+    ) -> Result<SolveOutcome, SolveError>
+    where
+        B: Hash + Eq + Clone,
+        E: Hash + Eq,
+        C: Clone,
+        O: Clone,
+        F: FnMut(IrSolverEvent),
+    {
+        config.validate()?;
+        let compiled = CompiledProblem::compile(model, plan)?;
+        let obj_index = ObjectiveIndex::build(model, &compiled);
+        let evaluator = CompiledEvaluator::from_model(model);
+        let mut engine = SearchEngine::new(model, &compiled, &obj_index, &evaluator, config);
+        engine.run(cancel, on_event)
+    }
+
+    /// Convenience wrapper around [`Self::solve_with_events`] that ignores intermediate events.
+    pub fn solve<B, E, C, O>(
+        model: &IrModel<B, E, C, O>,
+        plan: &EpochPlan,
+        config: &HeuristicConfig,
+        cancel: &CancelToken,
+    ) -> Result<SolveOutcome, SolveError>
+    where
+        B: Hash + Eq + Clone,
+        E: Hash + Eq,
+        C: Clone,
+        O: Clone,
+    {
+        Self::solve_with_events(model, plan, config, cancel, |_| {})
+    }
+}
+
+/// 1-indexed Luby restart sequence: `1, 1, 2, 1, 1, 2, 4, 1, 1, 2, 1, 1, 2, 4, 8, ...`
+///
+/// Computed iteratively (zero recursion, overflow-safe).
+pub fn luby(mut i: u64) -> u64 {
+    if i == 0 {
+        return 1;
+    }
+    loop {
+        let mut k: u32 = 1;
+        let mut size: u128 = 1;
+        while size < i as u128 {
+            k += 1;
+            size = (1u128 << k) - 1;
+        }
+        if size == i as u128 {
+            return 1u64.checked_shl(k - 1).unwrap_or(u64::MAX);
+        }
+        let prev_size = (1u128 << (k - 1)) - 1;
+        i = (i as u128 - prev_size) as u64;
+    }
+}
+
+/// Single branching decision applied after opening a new decision level.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum BranchAction {
+    Assign(i64),
+    TightenUb(i64),
+    TightenLb(i64),
+}
+
+/// Explicit DFS choice frame (zero Rust call-stack recursion).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct ChoiceFrame {
+    epoch_idx: usize,
+    level_before: usize,
+    node: PropNodeId,
+    alt_branch: BranchAction,
+}
+
+struct SearchEngine<'a, B: Hash + Eq, E: Hash + Eq, C, O> {
+    model: &'a IrModel<B, E, C, O>,
+    compiled: &'a CompiledProblem,
+    obj_index: &'a ObjectiveIndex,
+    evaluator: &'a CompiledEvaluator<B, C, O>,
+    config: &'a HeuristicConfig,
+    prop: Propagator,
+    obj_scratch: ObjEvalScratch,
+    eval_scratch: collomatique_model_ir::EvalScratch,
+    rng: Prng,
+    clock: MonotonicClock,
+    stats: SolverStats,
+    root_fixed_mask: Vec<bool>,
+    first_unfixed: Vec<usize>,
+    constraint_weights: Vec<f64>,
+    extra_weights: Vec<f64>,
+    var_conflict_weights: Vec<f64>,
+    consecutive_epoch_failures: Vec<u32>,
+    local_noise_boost: Vec<f64>,
+    phase_flip: Vec<bool>,
+    choice_stack: Vec<ChoiceFrame>,
+    last_conflict_vars: Vec<BaseVarId>,
+    bfs_queue: VecDeque<PropNodeId>,
+    bfs_seen_gen: Vec<u32>,
+    bfs_gen: u32,
+    best_solution: Option<IncumbentSolution>,
+    current_epoch: usize,
+    search_incomplete: bool,
+    bt_since_restart: u64,
+    epoch_bt: u64,
+    anytime_noise_boost: f64,
+    last_snapshot_ms: u64,
+}
+
+impl<'a, B, E, C, O> SearchEngine<'a, B, E, C, O>
+where
+    B: Hash + Eq + Clone,
+    E: Hash + Eq,
+    C: Clone,
+    O: Clone,
+{
+    fn new(
+        model: &'a IrModel<B, E, C, O>,
+        compiled: &'a CompiledProblem,
+        obj_index: &'a ObjectiveIndex,
+        evaluator: &'a CompiledEvaluator<B, C, O>,
+        config: &'a HeuristicConfig,
+    ) -> Self {
+        let num_base = compiled.num_base_vars;
+        let num_prop = compiled.num_prop_nodes;
+        let num_epochs = compiled.epochs.len();
+        let num_c = compiled.num_constraints();
+        let num_e = compiled.num_prop_extras();
+
+        let stats = SolverStats {
+            original_constraints: compiled.original_constraints,
+            presolved_constraints: num_c,
+            ..Default::default()
+        };
+
+        Self {
+            model,
+            compiled,
+            obj_index,
+            evaluator,
+            config,
+            prop: Propagator::new(compiled),
+            obj_scratch: ObjEvalScratch::new(model.num_extras()),
+            eval_scratch: evaluator.new_scratch(),
+            rng: Prng::from_seed(config.seed),
+            clock: MonotonicClock::start(),
+            stats,
+            root_fixed_mask: vec![false; num_base],
+            first_unfixed: vec![0; num_epochs],
+            constraint_weights: vec![1.0; num_c],
+            extra_weights: vec![1.0; num_e],
+            var_conflict_weights: vec![0.0; num_base],
+            consecutive_epoch_failures: vec![0; num_epochs],
+            local_noise_boost: vec![0.0; num_epochs],
+            phase_flip: vec![false; num_base],
+            choice_stack: Vec::with_capacity(num_base.min(1024)),
+            last_conflict_vars: Vec::with_capacity(MAX_CONFLICT_VARS),
+            bfs_queue: VecDeque::with_capacity(64),
+            bfs_seen_gen: vec![0; num_prop],
+            bfs_gen: 0,
+            best_solution: None,
+            current_epoch: 0,
+            search_incomplete: false,
+            bt_since_restart: 0,
+            epoch_bt: 0,
+            anytime_noise_boost: 0.0,
+            last_snapshot_ms: 0,
+        }
+    }
+
+    fn run<F: FnMut(IrSolverEvent)>(
+        &mut self,
+        cancel: &CancelToken,
+        mut on_event: F,
+    ) -> Result<SolveOutcome, SolveError> {
+        // 1. Root propagation at level 0.
+        if let Err(conflict) = self.prop.propagate_root(self.compiled) {
+            self.capture_conflict_vars(conflict);
+            return Ok(self.finish(SolveStatus::Infeasible, &mut on_event));
+        }
+
+        // Capture root-fixed mask for visual snapshots.
+        for i in 0..self.compiled.num_base_vars {
+            self.root_fixed_mask[i] = self.prop.state.lb[i] == self.prop.state.ub[i];
+        }
+
+        // Emit initial VisualSnapshot immediately after root propagation.
+        self.emit_snapshot(&mut on_event);
+
+        // Immediate cancellation / zero-time-limit check after initial snapshot.
+        if cancel.is_cancelled() || self.clock.is_expired(self.config.time_limit_ms) {
+            return Ok(self.finish(SolveStatus::Stopped, &mut on_event));
+        }
+
+        // 2. Iterative epoch-based DFS loop (zero recursion).
+        let num_epochs = self.compiled.epochs.len();
+        let mut entering_epoch = true;
+        let mut pending_alt: Option<(PropNodeId, BranchAction)> = None;
+        let mut ops: u64 = 0;
+
+        let terminal_status = loop {
+            ops = ops.wrapping_add(1);
+            if (ops & 0xFF) == 0 {
+                self.clock.tick();
+                if cancel.is_cancelled()
+                    || self.clock.is_expired(self.config.time_limit_ms)
+                    || self.config.max_nodes.is_some_and(|m| self.stats.nodes >= m)
+                {
+                    break SolveStatus::Stopped;
+                }
+                let elapsed = self.clock.elapsed_ms();
+                if elapsed.saturating_sub(self.last_snapshot_ms) >= self.config.snapshot_interval_ms
+                {
+                    self.emit_snapshot(&mut on_event);
+                }
+            }
+
+            // 2a. Execute a queued alternative branch from a popped ChoiceFrame.
+            if let Some((node, alt_action)) = pending_alt.take() {
+                if self.config.max_nodes.is_some_and(|m| self.stats.nodes >= m) {
+                    break SolveStatus::Stopped;
+                }
+                self.stats.nodes += 1;
+                // CRITICAL: always open a fresh decision level for alt_branch so it
+                // never leaks into frame.level_before (or level 0).
+                self.prop.push_level();
+                if let Err(conflict) =
+                    apply_branch_action(&mut self.prop, self.compiled, node, alt_action)
+                    && let Some(status) =
+                        self.handle_conflict(conflict, &mut entering_epoch, &mut pending_alt)
+                {
+                    break status;
+                }
+                continue;
+            }
+
+            // 2b. Complete assignment reached across all epochs.
+            if self.current_epoch == num_epochs {
+                let num_base = self.compiled.num_base_vars;
+                let base_values: Vec<i64> = self.prop.state.lb[..num_base].to_vec();
+                debug_assert!(
+                    (0..num_base).all(|i| self.prop.state.lb[i] == self.prop.state.ub[i]),
+                    "complete assignment reached with unfixed base variable"
+                );
+
+                let feasible = self
+                    .evaluator
+                    .is_feasible(&base_values, &mut self.eval_scratch)?;
+                debug_assert!(
+                    feasible,
+                    "propagator produced an infeasible complete assignment!"
+                );
+                if !feasible {
+                    // Defensive release fallback: treat as conflict if ever reached.
+                    if num_epochs > 0 {
+                        self.current_epoch = num_epochs - 1;
+                        entering_epoch = false;
+                    }
+                    let conflict = if num_base > 0 {
+                        ConflictSource::Decision(PropNodeId::new(0))
+                    } else {
+                        ConflictSource::RootInfeasible
+                    };
+                    if let Some(status) =
+                        self.handle_conflict(conflict, &mut entering_epoch, &mut pending_alt)
+                    {
+                        break status;
+                    }
+                    continue;
+                }
+
+                let obj = self
+                    .evaluator
+                    .eval_objective(&base_values, &mut self.eval_scratch)?;
+                self.stats.solutions_found += 1;
+                self.stats.current_objective = Some(obj);
+                self.sync_stats();
+
+                let is_strictly_better = self
+                    .best_solution
+                    .as_ref()
+                    .is_none_or(|best| obj < best.objective - OBJECTIVE_IMPROVEMENT_EPS);
+                if is_strictly_better {
+                    self.stats.best_objective = Some(obj);
+                    let incumbent = IncumbentSolution {
+                        base_values,
+                        objective: obj,
+                        stats: self.stats.clone(),
+                    };
+                    self.best_solution = Some(incumbent.clone());
+                    on_event(IrSolverEvent::Incumbent(incumbent));
+                    self.emit_snapshot(&mut on_event);
+                }
+
+                if self.config.stop_on_first_solution {
+                    break SolveStatus::FirstSolutionFound;
+                }
+
+                // If no untried choices remain and the search has been exact so far
+                // (e.g. 0 free vars, root-fixed, or unique solution on final branch),
+                // we have exhausted the entire search tree.
+                if self.choice_stack.is_empty() && !self.search_incomplete {
+                    break SolveStatus::Exhausted;
+                }
+
+                // Anytime mode: check stop conditions before launching a diversified restart.
+                if cancel.is_cancelled()
+                    || self.clock.is_expired(self.config.time_limit_ms)
+                    || self.config.max_nodes.is_some_and(|m| self.stats.nodes >= m)
+                    || self
+                        .config
+                        .max_restarts
+                        .is_some_and(|m| self.stats.restarts >= m)
+                {
+                    break SolveStatus::Stopped;
+                }
+
+                self.search_incomplete = true;
+                self.anytime_noise_boost = (self.anytime_noise_boost + 0.08).min(1.5);
+                self.global_restart(&mut entering_epoch, &mut pending_alt);
+                continue;
+            }
+
+            // 2c. Enter current epoch (mark decision level start & telemetry).
+            if entering_epoch {
+                self.prop.state.mark_epoch_start(self.current_epoch);
+                self.stats.max_epoch_reached = self.stats.max_epoch_reached.max(self.current_epoch);
+                self.epoch_bt = 0;
+                entering_epoch = false;
+            }
+
+            // 2d. Select next unfixed variable in current epoch (MRV + dom/wdeg).
+            let Some(node) = self.select_variable(self.current_epoch) else {
+                // All variables in current_epoch are fixed: advance cleanly to next epoch.
+                self.consecutive_epoch_failures[self.current_epoch] = 0;
+                self.local_noise_boost[self.current_epoch] = 0.0;
+                self.current_epoch += 1;
+                entering_epoch = true;
+                continue;
+            };
+
+            if self.config.max_nodes.is_some_and(|m| self.stats.nodes >= m) {
+                break SolveStatus::Stopped;
+            }
+
+            let (first_branch, alt_branch) = self.choose_branches(node);
+            let level_before = self.prop.current_level();
+            self.choice_stack.push(ChoiceFrame {
+                epoch_idx: self.current_epoch,
+                level_before,
+                node,
+                alt_branch,
+            });
+            self.stats.nodes += 1;
+            self.prop.push_level();
+            if let Err(conflict) =
+                apply_branch_action(&mut self.prop, self.compiled, node, first_branch)
+                && let Some(status) =
+                    self.handle_conflict(conflict, &mut entering_epoch, &mut pending_alt)
+            {
+                break status;
+            }
+        };
+
+        Ok(self.finish(terminal_status, &mut on_event))
+    }
+
+    fn handle_conflict(
+        &mut self,
+        conflict: ConflictSource,
+        entering_epoch: &mut bool,
+        pending_alt: &mut Option<(PropNodeId, BranchAction)>,
+    ) -> Option<SolveStatus> {
+        self.stats.backtracks += 1;
+        self.bt_since_restart += 1;
+        self.epoch_bt += 1;
+
+        self.bump_conflict_weights(conflict);
+        self.capture_conflict_vars(conflict);
+
+        // 1. Check Luby global restart threshold.
+        let luby_threshold = luby(self.stats.restarts + 1).saturating_mul(self.config.luby_unit);
+        if self.bt_since_restart >= luby_threshold {
+            if self
+                .config
+                .max_restarts
+                .is_some_and(|m| self.stats.restarts >= m)
+            {
+                return Some(SolveStatus::Stopped);
+            }
+            self.search_incomplete = true;
+            self.global_restart(entering_epoch, pending_alt);
+            return None;
+        }
+
+        // 2. Local backtrack within current_epoch if within epoch_backtrack_budget.
+        if self.epoch_bt < self.config.epoch_backtrack_budget
+            && let Some(&top) = self.choice_stack.last()
+            && top.epoch_idx == self.current_epoch
+        {
+            let frame = self.choice_stack.pop().expect("checked last");
+            self.undo_to_level_rewinding(frame.level_before);
+            *pending_alt = Some((frame.node, frame.alt_branch));
+            return None;
+        }
+
+        // 3. Epoch failure (local budget exceeded OR all choices in current_epoch exhausted).
+        if self.epoch_bt >= self.config.epoch_backtrack_budget {
+            self.search_incomplete = true;
+        }
+
+        // Discard any remaining choice frames belonging to current_epoch (or later).
+        while self
+            .choice_stack
+            .last()
+            .is_some_and(|f| f.epoch_idx >= self.current_epoch)
+        {
+            self.choice_stack.pop();
+        }
+
+        if self.current_epoch == 0 {
+            self.undo_to_level_rewinding(0);
+            if !self.search_incomplete {
+                return Some(if self.stats.solutions_found > 0 {
+                    SolveStatus::Exhausted
+                } else {
+                    SolveStatus::Infeasible
+                });
+            }
+            if self
+                .config
+                .max_restarts
+                .is_some_and(|m| self.stats.restarts >= m)
+            {
+                return Some(SolveStatus::Stopped);
+            }
+            self.global_restart(entering_epoch, pending_alt);
+            return None;
+        }
+
+        // Inter-epoch rollback for current_epoch > 0.
+        self.stats.inter_epoch_rollbacks += 1;
+        let fails = self.consecutive_epoch_failures[self.current_epoch].saturating_add(1);
+        self.consecutive_epoch_failures[self.current_epoch] = fails;
+
+        let depth_exp = fails.min(4) - 1;
+        let rollback_depth = (1usize << depth_exp).min(self.current_epoch);
+
+        if rollback_depth == 1 {
+            // Exact chronological backtrack: pop the most recent ChoiceFrame from any
+            // earlier epoch (even < current_epoch - 1 if intermediate epochs had 0 decisions)
+            // without setting `search_incomplete`.
+            if let Some(frame) = self.choice_stack.pop() {
+                self.undo_to_level_rewinding(frame.level_before);
+                self.current_epoch = frame.epoch_idx;
+                self.epoch_bt = 0;
+                *entering_epoch = false;
+                *pending_alt = Some((frame.node, frame.alt_branch));
+                return None;
+            }
+            // No earlier epoch has any untried alternative left.
+            self.undo_to_level_rewinding(0);
+            if !self.search_incomplete {
+                return Some(if self.stats.solutions_found > 0 {
+                    SolveStatus::Exhausted
+                } else {
+                    SolveStatus::Infeasible
+                });
+            }
+            if self
+                .config
+                .max_restarts
+                .is_some_and(|m| self.stats.restarts >= m)
+            {
+                return Some(SolveStatus::Stopped);
+            }
+            self.global_restart(entering_epoch, pending_alt);
+            return None;
+        }
+
+        // Non-chronological multi-epoch rollback (rollback_depth > 1).
+        let target_e = self.current_epoch - rollback_depth;
+        self.search_incomplete = true;
+        let mut last_target_node: Option<PropNodeId> = None;
+        while self
+            .choice_stack
+            .last()
+            .is_some_and(|f| f.epoch_idx >= target_e)
+        {
+            if let Some(frame) = self.choice_stack.pop()
+                && frame.epoch_idx == target_e
+                && last_target_node.is_none()
+            {
+                last_target_node = Some(frame.node);
+            }
+        }
+        let target_level = self.prop.state.epoch_start_level(target_e);
+        debug_assert!(
+            self.prop.current_level() >= target_level,
+            "current_level {} < epoch_start_level({}) {}",
+            self.prop.current_level(),
+            target_e,
+            target_level
+        );
+        self.undo_to_level_rewinding(target_level);
+
+        // Local diversification so target_e explores a genuinely different branch.
+        let _ = self.rng.next_u64();
+        self.local_noise_boost[target_e] = (self.local_noise_boost[target_e] + 0.15).min(2.0);
+        for &b in &self.last_conflict_vars {
+            self.phase_flip[b.index()] = true;
+        }
+        if let Some(node) = last_target_node
+            && node.index() < self.compiled.num_base_vars
+        {
+            self.phase_flip[node.index()] = true;
+        }
+
+        self.current_epoch = target_e;
+        self.epoch_bt = 0;
+        *entering_epoch = true;
+        *pending_alt = None;
+        None
+    }
+
+    fn global_restart(
+        &mut self,
+        entering_epoch: &mut bool,
+        pending_alt: &mut Option<(PropNodeId, BranchAction)>,
+    ) {
+        self.stats.restarts += 1;
+        self.choice_stack.clear();
+        self.undo_to_level_rewinding(0);
+        self.bt_since_restart = 0;
+        self.epoch_bt = 0;
+        self.consecutive_epoch_failures.fill(0);
+        self.local_noise_boost.fill(0.0);
+        self.phase_flip.fill(false);
+        let _ = self.rng.next_u64();
+        self.current_epoch = 0;
+        *entering_epoch = true;
+        *pending_alt = None;
+    }
+
+    #[inline]
+    fn undo_to_level_rewinding(&mut self, target_level: usize) {
+        let compiled = self.compiled;
+        let first_unfixed = &mut self.first_unfixed;
+        self.prop
+            .undo_to_level_with(compiled, target_level, |node| {
+                let idx = node.index();
+                if idx < compiled.num_base_vars
+                    && let Some((ep, pos)) = compiled.pos_in_epoch[idx]
+                    && pos < first_unfixed[ep]
+                {
+                    first_unfixed[ep] = pos;
+                }
+            });
+    }
+
+    /// MRV + `dom/wdeg` variable selection inside `epoch`.
+    fn select_variable(&mut self, epoch: usize) -> Option<PropNodeId> {
+        let vars = &self.compiled.epochs[epoch].vars;
+        let mut cursor = self.first_unfixed[epoch];
+        while cursor < vars.len() && self.prop.state.is_fixed(vars[cursor]) {
+            cursor += 1;
+        }
+        self.first_unfixed[epoch] = cursor;
+        if cursor >= vars.len() {
+            return None;
+        }
+
+        let jitter_scale = if self.stats.restarts > 0 || self.local_noise_boost[epoch] > 0.0 {
+            (0.01 * (self.stats.restarts.min(10) as f64) + 0.05 * self.local_noise_boost[epoch])
+                .min(0.2)
+        } else {
+            0.0
+        };
+
+        let mut best_node = None;
+        let mut best_score = f64::INFINITY;
+
+        for &node in &vars[cursor..] {
+            let idx = node.index();
+            let lo = self.prop.state.lb[idx];
+            let hi = self.prop.state.ub[idx];
+            if lo == hi {
+                continue;
+            }
+            let dom_size = ((hi as i128) - (lo as i128) + 1) as f64;
+            let wdeg = self.compute_wdeg(node);
+            let mut score = dom_size / (wdeg + 1e-6);
+            if jitter_scale > 0.0 {
+                score *= 1.0 + jitter_scale * (self.rng.next_f64_unit() - 0.5);
+            }
+            if score < best_score {
+                best_score = score;
+                best_node = Some(node);
+            }
+        }
+
+        best_node
+    }
+
+    fn compute_wdeg(&self, node: PropNodeId) -> f64 {
+        let mut wdeg = self.var_conflict_weights[node.index()];
+        let state = &self.prop.state;
+
+        for &(c, _) in self.compiled.node_constraints(node) {
+            let cc = self.compiled.constraints[c.index()];
+            if let Some(cond) = cc.cond
+                && prop_lit_ub(state, cond) == 0
+            {
+                continue;
+            }
+            if state.max_act[c.index()] <= cc.rhs {
+                continue;
+            }
+            let w = self.constraint_weights[c.index()];
+            wdeg += w;
+            if cc.rhs.saturating_sub(state.min_act[c.index()]) <= 1 {
+                wdeg += 2.0 * w;
+            }
+        }
+
+        // 1-hop active extras and their incident active constraints.
+        for &e in self.compiled.node_fwd_extras(node) {
+            let z = self.compiled.extra_node(e);
+            if state.is_fixed(z) {
+                continue;
+            }
+            wdeg += 0.5 * self.extra_weights[e.index()];
+            for &(c, _) in self.compiled.node_constraints(z) {
+                let cc = self.compiled.constraints[c.index()];
+                if let Some(cond) = cc.cond
+                    && prop_lit_ub(state, cond) == 0
+                {
+                    continue;
+                }
+                if state.max_act[c.index()] <= cc.rhs {
+                    continue;
+                }
+                let w = self.constraint_weights[c.index()];
+                wdeg += 0.5 * w;
+                if cc.rhs.saturating_sub(state.min_act[c.index()]) <= 1 {
+                    wdeg += w;
+                }
+            }
+        }
+
+        wdeg
+    }
+
+    /// Value / bisection ordering combining marginal objective score, inter-epoch
+    /// demand pressure, scaled noise, and one-shot conflict phase flip.
+    fn choose_branches(&mut self, node: PropNodeId) -> (BranchAction, BranchAction) {
+        let idx = node.index();
+        let lo = self.prop.state.lb[idx];
+        let hi = self.prop.state.ub[idx];
+        debug_assert!(lo < hi);
+
+        let span = (hi as i128) - (lo as i128);
+        let obj_scale = self.obj_index.obj_scale;
+        let demand = demand_pressure(self.compiled, &self.prop.state, node);
+        let demand_bonus = demand * (2.0 * obj_scale);
+
+        let restarts_capped = self.stats.restarts.min(20) as f64;
+        let restart_noise = if self.stats.restarts > 0 {
+            0.02 * restarts_capped
+        } else {
+            0.0
+        };
+        let noise_factor = self.config.initial_noise * (1.0 + 0.35 * restarts_capped)
+            + restart_noise
+            + self.local_noise_boost[self.current_epoch]
+            + self.anytime_noise_boost;
+        let noise_amp = obj_scale * noise_factor;
+
+        let flipped = self.phase_flip[idx];
+        self.phase_flip[idx] = false;
+
+        if span == 1 {
+            let obj_lo = self.obj_scratch.eval_var_atoms(
+                self.model,
+                self.compiled,
+                &self.prop.state,
+                self.obj_index,
+                node,
+                lo,
+            );
+            let obj_hi = self.obj_scratch.eval_var_atoms(
+                self.model,
+                self.compiled,
+                &self.prop.state,
+                self.obj_index,
+                node,
+                hi,
+            );
+            let score_lo = obj_lo + self.rng.next_f64_unit() * noise_amp;
+            let score_hi = obj_hi - demand_bonus + self.rng.next_f64_unit() * noise_amp;
+
+            let mut prefer_hi = score_hi < score_lo;
+            if flipped {
+                prefer_hi = !prefer_hi;
+            }
+            if prefer_hi {
+                (BranchAction::Assign(hi), BranchAction::Assign(lo))
+            } else {
+                (BranchAction::Assign(lo), BranchAction::Assign(hi))
+            }
+        } else {
+            // Overflow-safe integer bisection into [lo, mid] and [mid + 1, hi].
+            let mid = ((lo as i128) + span / 2) as i64;
+            let rep_lo = ((lo as i128) + ((mid as i128) - (lo as i128)) / 2) as i64;
+            let rep_hi = ((mid as i128 + 1) + ((hi as i128) - (mid as i128 + 1)) / 2) as i64;
+
+            let obj_lo = self.obj_scratch.eval_var_atoms(
+                self.model,
+                self.compiled,
+                &self.prop.state,
+                self.obj_index,
+                node,
+                rep_lo,
+            );
+            let obj_hi = self.obj_scratch.eval_var_atoms(
+                self.model,
+                self.compiled,
+                &self.prop.state,
+                self.obj_index,
+                node,
+                rep_hi,
+            );
+            let score_lo = obj_lo + self.rng.next_f64_unit() * noise_amp;
+            let score_hi = obj_hi - demand_bonus + self.rng.next_f64_unit() * noise_amp;
+
+            let mut prefer_hi = score_hi < score_lo;
+            if flipped {
+                prefer_hi = !prefer_hi;
+            }
+            if prefer_hi {
+                (
+                    BranchAction::TightenLb(mid + 1),
+                    BranchAction::TightenUb(mid),
+                )
+            } else {
+                (
+                    BranchAction::TightenUb(mid),
+                    BranchAction::TightenLb(mid + 1),
+                )
+            }
+        }
+    }
+
+    fn bump_conflict_weights(&mut self, conflict: ConflictSource) {
+        let mut need_halve = false;
+        match conflict {
+            ConflictSource::Constraint(c) => {
+                let w = &mut self.constraint_weights[c.index()];
+                *w += 1.0;
+                if *w > WEIGHT_HALVE_THRESHOLD {
+                    need_halve = true;
+                }
+            }
+            ConflictSource::Extra(e) => {
+                let w = &mut self.extra_weights[e.index()];
+                *w += 1.0;
+                if *w > WEIGHT_HALVE_THRESHOLD {
+                    need_halve = true;
+                }
+                let z = self.compiled.extra_node(e);
+                for &(c, _) in self.compiled.node_constraints(z) {
+                    let cw = &mut self.constraint_weights[c.index()];
+                    *cw += 0.5;
+                    if *cw > WEIGHT_HALVE_THRESHOLD {
+                        need_halve = true;
+                    }
+                }
+            }
+            ConflictSource::Decision(node) => {
+                if node.index() < self.compiled.num_base_vars {
+                    let w = &mut self.var_conflict_weights[node.index()];
+                    *w += 1.0;
+                    if *w > WEIGHT_HALVE_THRESHOLD {
+                        need_halve = true;
+                    }
+                }
+            }
+            ConflictSource::RootInfeasible => {}
+        }
+
+        if need_halve {
+            for w in &mut self.constraint_weights {
+                *w *= 0.5;
+            }
+            for w in &mut self.extra_weights {
+                *w *= 0.5;
+            }
+            for w in &mut self.var_conflict_weights {
+                *w *= 0.5;
+            }
+        }
+    }
+
+    /// Capture up to `MAX_CONFLICT_VARS` (32) base variables touched by `conflict`
+    /// using a bounded zero-allocation BFS through propagated extras.
+    fn capture_conflict_vars(&mut self, conflict: ConflictSource) {
+        self.last_conflict_vars.clear();
+        self.bfs_queue.clear();
+
+        if self.bfs_gen == u32::MAX {
+            self.bfs_seen_gen.fill(0);
+            self.bfs_gen = 1;
+        } else {
+            self.bfs_gen += 1;
+        }
+        let stamp = self.bfs_gen;
+
+        match conflict {
+            ConflictSource::RootInfeasible => return,
+            ConflictSource::Constraint(c) => {
+                let cc = self.compiled.constraints[c.index()];
+                if let Some(cond) = cc.cond {
+                    self.push_bfs_node(cond.node, stamp);
+                }
+                for &(node, _) in self.compiled.constraint_terms(c) {
+                    self.push_bfs_node(node, stamp);
+                }
+            }
+            ConflictSource::Extra(e) => {
+                self.push_bfs_node(self.compiled.extra_node(e), stamp);
+            }
+            ConflictSource::Decision(node) => {
+                self.push_bfs_node(node, stamp);
+            }
+        }
+
+        let mut pops = 0usize;
+        while let Some(node) = self.bfs_queue.pop_front() {
+            if self.last_conflict_vars.len() >= MAX_CONFLICT_VARS || pops >= MAX_CONFLICT_BFS_POPS {
+                break;
+            }
+            pops += 1;
+
+            if node.index() < self.compiled.num_base_vars {
+                self.last_conflict_vars
+                    .push(self.compiled.base_ids[node.index()]);
+            } else if let Some(e) = self.compiled.node_as_extra(node) {
+                match self.compiled.extra_defs[e.index()] {
+                    PropExtraDef::BoolAnd { start, len } | PropExtraDef::BoolOr { start, len } => {
+                        for &lit in self.compiled.extra_lits(start, len) {
+                            self.push_bfs_node(lit.node, stamp);
+                        }
+                    }
+                    PropExtraDef::BoolDot { start, len } => {
+                        for &(a, b) in self.compiled.extra_pairs(start, len) {
+                            self.push_bfs_node(a.node, stamp);
+                            self.push_bfs_node(b.node, stamp);
+                        }
+                    }
+                    PropExtraDef::Reify(pred) => {
+                        for &(nd, _) in self.compiled.extra_lin_terms(pred.expr) {
+                            self.push_bfs_node(nd, stamp);
+                        }
+                    }
+                    PropExtraDef::MaxZero(expr) | PropExtraDef::Abs(expr) => {
+                        for &(nd, _) in self.compiled.extra_lin_terms(expr) {
+                            self.push_bfs_node(nd, stamp);
+                        }
+                    }
+                    PropExtraDef::IntMin { start, len } | PropExtraDef::IntMax { start, len } => {
+                        for &expr in self.compiled.extra_lin_exprs(start, len) {
+                            for &(nd, _) in self.compiled.extra_lin_terms(expr) {
+                                self.push_bfs_node(nd, stamp);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    #[inline]
+    fn push_bfs_node(&mut self, node: PropNodeId, stamp: u32) {
+        let idx = node.index();
+        if self.bfs_seen_gen[idx] != stamp {
+            self.bfs_seen_gen[idx] = stamp;
+            self.bfs_queue.push_back(node);
+        }
+    }
+
+    #[inline]
+    fn sync_stats(&mut self) {
+        self.stats.propagations = self.prop.propagations;
+        self.stats.elapsed_ms = self.clock.elapsed_ms();
+    }
+
+    fn build_snapshot(&mut self) -> VisualSnapshot {
+        self.sync_stats();
+        let num_base = self.compiled.num_base_vars;
+        let mut base_states = Vec::with_capacity(num_base);
+        for i in 0..num_base {
+            let lo = self.prop.state.lb[i];
+            let hi = self.prop.state.ub[i];
+            let st = if lo < hi {
+                BaseVarVisualState::Unassigned
+            } else if self.root_fixed_mask[i] {
+                if lo > 0 {
+                    BaseVarVisualState::FixedRootPositive
+                } else {
+                    BaseVarVisualState::FixedRootZero
+                }
+            } else if lo > 0 {
+                BaseVarVisualState::Positive
+            } else {
+                BaseVarVisualState::Zero
+            };
+            base_states.push(st);
+        }
+
+        let num_epochs = self.compiled.epochs.len();
+        let (shown_epoch, visual_week, epoch_label) = if num_epochs == 0 {
+            (0, None, String::new())
+        } else {
+            let ep = self.current_epoch.min(num_epochs - 1);
+            (
+                ep,
+                self.compiled.epochs[ep].visual_week,
+                self.compiled.epochs[ep].label.clone(),
+            )
+        };
+
+        VisualSnapshot {
+            base_states,
+            current_epoch: shown_epoch,
+            num_epochs,
+            current_visual_week: visual_week,
+            current_epoch_label: epoch_label,
+            conflict_vars: self.last_conflict_vars.clone(),
+            stats: self.stats.clone(),
+        }
+    }
+
+    fn emit_snapshot<F: FnMut(IrSolverEvent)>(&mut self, on_event: &mut F) {
+        let snap = self.build_snapshot();
+        self.last_snapshot_ms = snap.stats.elapsed_ms;
+        on_event(IrSolverEvent::Snapshot(snap));
+    }
+
+    fn finish<F: FnMut(IrSolverEvent)>(
+        &mut self,
+        status: SolveStatus,
+        on_event: &mut F,
+    ) -> SolveOutcome {
+        debug_assert!(
+            !self.search_incomplete
+                || !matches!(status, SolveStatus::Infeasible | SolveStatus::Exhausted),
+            "soundness violation: returned {status:?} after incomplete search"
+        );
+        self.emit_snapshot(on_event);
+        let outcome = SolveOutcome {
+            status,
+            best_solution: self.best_solution.clone(),
+            stats: self.stats.clone(),
+        };
+        on_event(IrSolverEvent::Finished(outcome.clone()));
+        outcome
+    }
+}
+
+#[inline]
+fn apply_branch_action(
+    prop: &mut Propagator,
+    compiled: &CompiledProblem,
+    node: PropNodeId,
+    action: BranchAction,
+) -> Result<(), ConflictSource> {
+    match action {
+        BranchAction::Assign(v) => prop.assign_and_propagate(compiled, node, v),
+        BranchAction::TightenUb(ub) => prop.tighten_ub_and_propagate(compiled, node, ub),
+        BranchAction::TightenLb(lb) => prop.tighten_lb_and_propagate(compiled, node, lb),
+    }
+}
+
+#[inline]
+fn prop_lit_ub(state: &BoundTrail, lit: PropBoolLit) -> i64 {
+    let idx = lit.node.index();
+    if !lit.negated {
+        state.ub[idx]
+    } else {
+        1 - state.lb[idx]
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn luby_sequence_matches_canonical_values() {
+        let expected = [
+            1, 1, 2, 1, 1, 2, 4, 1, 1, 2, 1, 1, 2, 4, 8, 1, 1, 2, 1, 1, 2, 4, 1, 1, 2, 1, 1, 2, 4,
+            8, 16,
+        ];
+        for (idx, &exp) in expected.iter().enumerate() {
+            assert_eq!(luby((idx + 1) as u64), exp, "mismatch at i={}", idx + 1);
+        }
+        assert_eq!(luby(0), 1);
+    }
+
+    #[test]
+    fn luby_handles_large_indices_without_overflow() {
+        assert_eq!(luby((1u64 << 20) - 1), 1u64 << 19);
+        assert_eq!(luby(1u64 << 20), 1);
+        assert_eq!(luby((1u64 << 30) - 1), 1u64 << 29);
+    }
+}

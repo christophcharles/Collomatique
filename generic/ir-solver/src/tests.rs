@@ -1,0 +1,1624 @@
+//! Comprehensive synthetic and edge-case test suite for [`crate::HeuristicSolver`].
+
+use collomatique_model_ir::{
+    BaseVarId, BoolLit, CompiledEvaluator, ConstraintExpr, ExtraDef, IrBuilder, IrModel, LinPred,
+    NodeId, ObjectiveWeight, VarKind,
+};
+
+use crate::{
+    BaseVarVisualState, CancelToken, Epoch, EpochPlan, HeuristicConfig, HeuristicSolver,
+    IrSolverEvent, SolveError, SolveStatus,
+};
+
+fn verify_solution_exact<B, E, C, O>(model: &IrModel<B, E, C, O>, values: &[i64], reported_obj: f64)
+where
+    B: std::hash::Hash + Eq + Clone,
+    E: std::hash::Hash + Eq,
+    C: Clone,
+    O: Clone,
+{
+    let eval = CompiledEvaluator::from_model(model);
+    let mut scratch = eval.new_scratch();
+    let violations = eval.check(values, &mut scratch).unwrap();
+    assert!(
+        violations.is_empty(),
+        "solution violated {} hard constraints: {:?}",
+        violations.len(),
+        violations
+    );
+    let exact_obj = eval.eval_objective(values, &mut scratch).unwrap();
+    assert!(
+        (exact_obj - reported_obj).abs() < 1e-6,
+        "objective mismatch: reported {reported_obj}, exact {exact_obj}"
+    );
+}
+
+fn verify_event_stream_invariants<B, E, C, O>(
+    model: &IrModel<B, E, C, O>,
+    events: &[IrSolverEvent],
+    outcome: &crate::SolveOutcome,
+) where
+    B: std::hash::Hash + Eq + Clone,
+    E: std::hash::Hash + Eq,
+    C: Clone,
+    O: Clone,
+{
+    assert!(
+        events.len() >= 2,
+        "expected at least final Snapshot + Finished, got {}",
+        events.len()
+    );
+    assert!(
+        matches!(events[events.len() - 2], IrSolverEvent::Snapshot(_)),
+        "second-to-last event must be Snapshot, got {:?}",
+        events[events.len() - 2]
+    );
+    assert_eq!(
+        events.last(),
+        Some(&IrSolverEvent::Finished(outcome.clone())),
+        "last event must match returned SolveOutcome"
+    );
+
+    let mut prev_obj: Option<f64> = None;
+    for ev in events {
+        if let IrSolverEvent::Incumbent(inc) = ev {
+            verify_solution_exact(model, &inc.base_values, inc.objective);
+            if let Some(prev) = prev_obj {
+                assert!(
+                    inc.objective < prev - 1e-9,
+                    "incumbents must strictly improve: prev {prev}, next {}",
+                    inc.objective
+                );
+            }
+            prev_obj = Some(inc.objective);
+        }
+    }
+    if let Some(best) = &outcome.best_solution {
+        verify_solution_exact(model, &best.base_values, best.objective);
+        assert_eq!(prev_obj, Some(best.objective));
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 1. 8-Queens
+// ---------------------------------------------------------------------------
+
+#[test]
+fn eight_queens_solved_and_verified() {
+    const N: usize = 8;
+    let mut b: IrBuilder<(usize, usize), &str, String> = IrBuilder::new();
+    let mut q = [[None; N]; N];
+    for (r, row) in q.iter_mut().enumerate() {
+        for (c, cell) in row.iter_mut().enumerate() {
+            *cell = Some(b.declare_base_var((r, c), VarKind::Bool).unwrap());
+        }
+    }
+    let q = |r: usize, c: usize| q[r][c].unwrap();
+
+    // Exactly 1 queen per row and per column.
+    for r in 0..N {
+        let terms: Vec<_> = (0..N).map(|c| (NodeId::Base(q(r, c)), 1)).collect();
+        let e = b.lin_expr(terms, 0);
+        b.add_constraint(
+            ConstraintExpr::Linear(LinPred::eq(e, 1)),
+            format!("row_{r}"),
+        );
+    }
+    for c in 0..N {
+        let terms: Vec<_> = (0..N).map(|r| (NodeId::Base(q(r, c)), 1)).collect();
+        let e = b.lin_expr(terms, 0);
+        b.add_constraint(
+            ConstraintExpr::Linear(LinPred::eq(e, 1)),
+            format!("col_{c}"),
+        );
+    }
+    // At most 1 queen per diagonal.
+    for d in -(N as isize - 1)..=(N as isize - 1) {
+        let mut terms = Vec::new();
+        for r in 0..N {
+            let c = r as isize - d;
+            if (0..N as isize).contains(&c) {
+                terms.push((NodeId::Base(q(r, c as usize)), 1));
+            }
+        }
+        if terms.len() >= 2 {
+            let e = b.lin_expr(terms, 0);
+            b.add_constraint(
+                ConstraintExpr::Linear(LinPred::leq(e, 1)),
+                format!("diag1_{d}"),
+            );
+        }
+    }
+    for s in 0..=(2 * N - 2) {
+        let mut terms = Vec::new();
+        for r in 0..N {
+            if s >= r && s - r < N {
+                terms.push((NodeId::Base(q(r, s - r)), 1));
+            }
+        }
+        if terms.len() >= 2 {
+            let e = b.lin_expr(terms, 0);
+            b.add_constraint(
+                ConstraintExpr::Linear(LinPred::leq(e, 1)),
+                format!("diag2_{s}"),
+            );
+        }
+    }
+
+    let model = b.build().unwrap();
+    let plan = EpochPlan {
+        epochs: (0..N)
+            .map(|r| Epoch {
+                label: format!("Row {r}"),
+                vars: (0..N).map(|c| q(r, c)).collect(),
+                visual_week: Some(r),
+            })
+            .collect(),
+    };
+    let config = HeuristicConfig {
+        stop_on_first_solution: true,
+        ..Default::default()
+    };
+
+    let mut events = Vec::new();
+    let outcome =
+        HeuristicSolver::solve_with_events(&model, &plan, &config, &CancelToken::new(), |ev| {
+            events.push(ev)
+        })
+        .unwrap();
+
+    assert_eq!(outcome.status, SolveStatus::FirstSolutionFound);
+    let sol = outcome.best_solution.as_ref().expect("8-queens is sat");
+    verify_event_stream_invariants(&model, &events, &outcome);
+    let total_queens: i64 = sol.base_values.iter().sum();
+    assert_eq!(total_queens, N as i64);
+}
+
+// ---------------------------------------------------------------------------
+// 2. 3-Coloring (SAT and UNSAT)
+// ---------------------------------------------------------------------------
+
+fn build_graph_coloring_model(
+    num_nodes: usize,
+    edges: &[(usize, usize)],
+    num_colors: usize,
+) -> (IrModel<(usize, usize), &str, String>, EpochPlan) {
+    let mut b: IrBuilder<(usize, usize), &str, String> = IrBuilder::new();
+    let mut v = vec![Vec::with_capacity(num_colors); num_nodes];
+    for (u, row) in v.iter_mut().enumerate() {
+        for c in 0..num_colors {
+            row.push(b.declare_base_var((u, c), VarKind::Bool).unwrap());
+        }
+    }
+
+    // Each vertex gets exactly one color.
+    for (u, row) in v.iter().enumerate() {
+        let terms: Vec<_> = row.iter().map(|&id| (NodeId::Base(id), 1)).collect();
+        let e = b.lin_expr(terms, 0);
+        b.add_constraint(ConstraintExpr::Linear(LinPred::eq(e, 1)), format!("v_{u}"));
+    }
+    // Adjacent vertices cannot share a color.
+    for &(u, w) in edges {
+        for (c, (&vu, &vw)) in v[u].iter().zip(v[w].iter()).enumerate() {
+            let e = b.lin_expr([(NodeId::Base(vu), 1), (NodeId::Base(vw), 1)], 0);
+            b.add_constraint(
+                ConstraintExpr::Linear(LinPred::leq(e, 1)),
+                format!("e_{u}_{w}_{c}"),
+            );
+        }
+    }
+
+    let model = b.build().unwrap();
+    let plan = EpochPlan::single(&model);
+    (model, plan)
+}
+
+#[test]
+fn three_coloring_petersen_sat_and_k4_unsat() {
+    // Petersen graph (10 vertices, chromatic number 3) -> SAT.
+    let petersen_edges = [
+        (0, 1),
+        (1, 2),
+        (2, 3),
+        (3, 4),
+        (4, 0),
+        (5, 7),
+        (7, 9),
+        (9, 6),
+        (6, 8),
+        (8, 5),
+        (0, 5),
+        (1, 6),
+        (2, 7),
+        (3, 8),
+        (4, 9),
+    ];
+    let (sat_model, sat_plan) = build_graph_coloring_model(10, &petersen_edges, 3);
+    let cfg = HeuristicConfig {
+        stop_on_first_solution: true,
+        ..Default::default()
+    };
+    let sat_out = HeuristicSolver::solve(&sat_model, &sat_plan, &cfg, &CancelToken::new()).unwrap();
+    assert_eq!(sat_out.status, SolveStatus::FirstSolutionFound);
+    let sol = sat_out.best_solution.as_ref().unwrap();
+    verify_solution_exact(&sat_model, &sol.base_values, sol.objective);
+
+    // K4 (4-clique, chromatic number 4) with 3 colors -> UNSAT.
+    let k4_edges = [(0, 1), (0, 2), (0, 3), (1, 2), (1, 3), (2, 3)];
+    let (unsat_model, unsat_plan) = build_graph_coloring_model(4, &k4_edges, 3);
+    let unsat_out =
+        HeuristicSolver::solve(&unsat_model, &unsat_plan, &cfg, &CancelToken::new()).unwrap();
+    assert_eq!(unsat_out.status, SolveStatus::Infeasible);
+    assert!(unsat_out.best_solution.is_none());
+}
+
+// ---------------------------------------------------------------------------
+// 3. Weighted Knapsack (optimization + anytime improvement)
+// ---------------------------------------------------------------------------
+
+#[test]
+fn weighted_knapsack_optimizes_objective() {
+    let weights = [6i64, 5, 4, 3, 2, 7, 5, 4];
+    let profits = [11i64, 9, 8, 5, 4, 15, 10, 7];
+    let capacity = 15i64;
+
+    let mut b: IrBuilder<usize, &str, &str, &str> = IrBuilder::new();
+    let vars: Vec<_> = (0..weights.len())
+        .map(|i| b.declare_base_var(i, VarKind::Bool).unwrap())
+        .collect();
+
+    let cap_terms: Vec<_> = vars
+        .iter()
+        .zip(weights.iter())
+        .map(|(&v, &w)| (NodeId::Base(v), w))
+        .collect();
+    let cap_expr = b.lin_expr(cap_terms, 0);
+    b.add_constraint(
+        ConstraintExpr::Linear(LinPred::leq(cap_expr, capacity)),
+        "cap",
+    );
+
+    // Minimize negative profit.
+    for (&v, &p) in vars.iter().zip(profits.iter()) {
+        let e = b.lin_expr([(NodeId::Base(v), 1)], 0);
+        b.add_objective_tagged(ObjectiveWeight::integer(-p), e, "profit");
+    }
+
+    let model = b.build().unwrap();
+    let plan = EpochPlan::single(&model);
+
+    // Compute exact brute-force optimum for reference.
+    let mut best_exact = 0i64;
+    for mask in 0..(1usize << weights.len()) {
+        let mut w = 0i64;
+        let mut p = 0i64;
+        for i in 0..weights.len() {
+            if (mask & (1 << i)) != 0 {
+                w += weights[i];
+                p += profits[i];
+            }
+        }
+        if w <= capacity {
+            best_exact = best_exact.max(p);
+        }
+    }
+
+    let cfg = HeuristicConfig {
+        stop_on_first_solution: false,
+        max_restarts: Some(15),
+        initial_noise: 0.15,
+        ..Default::default()
+    };
+    let mut events = Vec::new();
+    let outcome =
+        HeuristicSolver::solve_with_events(&model, &plan, &cfg, &CancelToken::new(), |ev| {
+            events.push(ev)
+        })
+        .unwrap();
+    verify_event_stream_invariants(&model, &events, &outcome);
+    let sol = outcome.best_solution.as_ref().unwrap();
+    // Should reach at least 90% of optimal profit (and usually 100%).
+    assert!(
+        -sol.objective >= (best_exact as f64) * 0.9,
+        "knapsack profit {} too far from exact optimum {best_exact}",
+        -sol.objective
+    );
+}
+
+// ---------------------------------------------------------------------------
+// 4. 2-Epoch & 3-Epoch Adversarial Rollback Traps
+// ---------------------------------------------------------------------------
+
+#[test]
+fn two_epoch_adversarial_rollback_trap_recovers_feasible_solution() {
+    // Epoch 0: x in {0, 1}. Objective strongly prefers x = 0 (+100 * x).
+    // Epoch 1: 3 pigeons y_0, y_1, y_2 into 2 holes + 1 extra hole unlocked ONLY when x = 1:
+    //   each pigeon i: sum_h y_{i,h} == 1
+    //   hole 0, 1: sum_i y_{i,h} <= 1
+    //   hole 2:    sum_i y_{i,2} <= x   (so x = 0 makes Epoch 1 a 3-pigeons-in-2-holes trap!)
+    // Root propagation cannot deduce x = 1 because 3 individual constraints are each locally satisfiable.
+    let mut b: IrBuilder<String, &str, String, &str> = IrBuilder::new();
+    let x = b.declare_base_var("x".into(), VarKind::Bool).unwrap();
+    let e_obj = b.lin_expr([(NodeId::Base(x), 1)], 0);
+    b.add_objective_tagged(ObjectiveWeight::integer(100), e_obj, "prefer_x_0");
+
+    let mut y = [[None; 3]; 3];
+    for (p, row) in y.iter_mut().enumerate() {
+        for (h, cell) in row.iter_mut().enumerate() {
+            *cell = Some(
+                b.declare_base_var(format!("y_{p}_{h}"), VarKind::Bool)
+                    .unwrap(),
+            );
+        }
+    }
+    let y = |p: usize, h: usize| y[p][h].unwrap();
+
+    for p in 0..3 {
+        let e = b.lin_expr(
+            [
+                (NodeId::Base(y(p, 0)), 1),
+                (NodeId::Base(y(p, 1)), 1),
+                (NodeId::Base(y(p, 2)), 1),
+            ],
+            0,
+        );
+        b.add_constraint(ConstraintExpr::Linear(LinPred::eq(e, 1)), format!("p_{p}"));
+    }
+    for h in 0..2 {
+        let e = b.lin_expr(
+            [
+                (NodeId::Base(y(0, h)), 1),
+                (NodeId::Base(y(1, h)), 1),
+                (NodeId::Base(y(2, h)), 1),
+            ],
+            0,
+        );
+        b.add_constraint(ConstraintExpr::Linear(LinPred::leq(e, 1)), format!("h_{h}"));
+    }
+    // sum_p y_{p, 2} - x <= 0
+    let e_h2 = b.lin_expr(
+        [
+            (NodeId::Base(y(0, 2)), 1),
+            (NodeId::Base(y(1, 2)), 1),
+            (NodeId::Base(y(2, 2)), 1),
+            (NodeId::Base(x), -1),
+        ],
+        0,
+    );
+    b.add_constraint(ConstraintExpr::Linear(LinPred::leq(e_h2, 0)), "h_2".into());
+
+    let model = b.build().unwrap();
+    let plan = EpochPlan {
+        epochs: vec![
+            Epoch {
+                label: "E0".into(),
+                vars: vec![x],
+                visual_week: Some(0),
+            },
+            Epoch {
+                label: "E1".into(),
+                vars: (0..3).flat_map(|p| (0..3).map(move |h| y(p, h))).collect(),
+                visual_week: Some(1),
+            },
+        ],
+    };
+
+    let cfg = HeuristicConfig {
+        stop_on_first_solution: true,
+        initial_noise: 0.0,
+        ..Default::default()
+    };
+    let outcome = HeuristicSolver::solve(&model, &plan, &cfg, &CancelToken::new()).unwrap();
+    assert_eq!(outcome.status, SolveStatus::FirstSolutionFound);
+    assert!(
+        outcome.stats.inter_epoch_rollbacks >= 1,
+        "expected rollback from E1 to E0, stats: {:?}",
+        outcome.stats
+    );
+    let sol = outcome.best_solution.as_ref().unwrap();
+    assert_eq!(sol.base_values[x.index()], 1);
+    verify_solution_exact(&model, &sol.base_values, sol.objective);
+}
+
+#[test]
+fn three_epoch_adversarial_rollback_trap_escalates_past_middle_epoch() {
+    // Epoch 0: a in {0, 1}, objective strongly prefers a = 0 (+1000 * a).
+    // Epoch 1: 6 unconstrained free bools d_0..d_5 (64 combinations — far too many for
+    //          naive single-epoch chronological rollback alone to enumerate if budget is tiny).
+    // Epoch 2: 3 pigeons into (2 + a) holes -> infeasible whenever a = 0!
+    // Escalating rollback_depth (1 -> 2) jumps past Epoch 1 back to Epoch 0 and finds a = 1.
+    let mut b: IrBuilder<String, &str, String, &str> = IrBuilder::new();
+    let a = b.declare_base_var("a".into(), VarKind::Bool).unwrap();
+    let ea = b.lin_expr([(NodeId::Base(a), 1)], 0);
+    b.add_objective_tagged(ObjectiveWeight::integer(1000), ea, "prefer_a_0");
+
+    let dummies: Vec<_> = (0..6)
+        .map(|i| b.declare_base_var(format!("d_{i}"), VarKind::Bool).unwrap())
+        .collect();
+
+    let mut y = [[None; 3]; 3];
+    for (p, row) in y.iter_mut().enumerate() {
+        for (h, cell) in row.iter_mut().enumerate() {
+            *cell = Some(
+                b.declare_base_var(format!("y_{p}_{h}"), VarKind::Bool)
+                    .unwrap(),
+            );
+        }
+    }
+    let y = |p: usize, h: usize| y[p][h].unwrap();
+
+    for p in 0..3 {
+        let e = b.lin_expr(
+            [
+                (NodeId::Base(y(p, 0)), 1),
+                (NodeId::Base(y(p, 1)), 1),
+                (NodeId::Base(y(p, 2)), 1),
+            ],
+            0,
+        );
+        b.add_constraint(ConstraintExpr::Linear(LinPred::eq(e, 1)), format!("p_{p}"));
+    }
+    for h in 0..2 {
+        let e = b.lin_expr(
+            [
+                (NodeId::Base(y(0, h)), 1),
+                (NodeId::Base(y(1, h)), 1),
+                (NodeId::Base(y(2, h)), 1),
+            ],
+            0,
+        );
+        b.add_constraint(ConstraintExpr::Linear(LinPred::leq(e, 1)), format!("h_{h}"));
+    }
+    // !a => sum_p y_{p, 2} <= 0 (so a = 0 disables hole 2 without giving demand_pressure to a).
+    let e_h2 = b.lin_expr(
+        [
+            (NodeId::Base(y(0, 2)), 1),
+            (NodeId::Base(y(1, 2)), 1),
+            (NodeId::Base(y(2, 2)), 1),
+        ],
+        0,
+    );
+    b.add_constraint(
+        ConstraintExpr::Implies {
+            cond: BoolLit::Neg(NodeId::Base(a)),
+            target: LinPred::leq(e_h2, 0),
+        },
+        "h_2_disabled_if_not_a".into(),
+    );
+    // Hole 2 also has capacity <= 1 when enabled.
+    b.add_constraint(
+        ConstraintExpr::Linear(LinPred::leq(e_h2, 1)),
+        "h_2_cap".into(),
+    );
+
+    let model = b.build().unwrap();
+    let plan = EpochPlan {
+        epochs: vec![
+            Epoch {
+                label: "E0".into(),
+                vars: vec![a],
+                visual_week: Some(0),
+            },
+            Epoch {
+                label: "E1".into(),
+                vars: dummies,
+                visual_week: Some(1),
+            },
+            Epoch {
+                label: "E2".into(),
+                vars: (0..3).flat_map(|p| (0..3).map(move |h| y(p, h))).collect(),
+                visual_week: Some(2),
+            },
+        ],
+    };
+
+    let cfg = HeuristicConfig {
+        stop_on_first_solution: true,
+        epoch_backtrack_budget: 16,
+        luby_unit: 128,
+        initial_noise: 0.05,
+        ..Default::default()
+    };
+    let outcome = HeuristicSolver::solve(&model, &plan, &cfg, &CancelToken::new()).unwrap();
+    assert_eq!(outcome.status, SolveStatus::FirstSolutionFound);
+    assert!(outcome.stats.inter_epoch_rollbacks >= 2);
+    let sol = outcome.best_solution.as_ref().unwrap();
+    assert_eq!(sol.base_values[a.index()], 1);
+    verify_solution_exact(&model, &sol.base_values, sol.objective);
+}
+
+// ---------------------------------------------------------------------------
+// 5. Multi-Epoch Pigeonhole UNSAT & Incomplete Search Soundness Guard
+// ---------------------------------------------------------------------------
+
+fn build_multi_epoch_pigeonhole(
+    pigeons: usize,
+    holes: usize,
+) -> (IrModel<(usize, usize), &'static str, String>, EpochPlan) {
+    let mut b: IrBuilder<(usize, usize), &str, String> = IrBuilder::new();
+    let mut vars = vec![Vec::with_capacity(holes); pigeons];
+    for (p, row) in vars.iter_mut().enumerate() {
+        for h in 0..holes {
+            row.push(b.declare_base_var((p, h), VarKind::Bool).unwrap());
+        }
+    }
+    for (p, row) in vars.iter().enumerate() {
+        let terms: Vec<_> = row.iter().map(|&v| (NodeId::Base(v), 1)).collect();
+        let e = b.lin_expr(terms, 0);
+        b.add_constraint(ConstraintExpr::Linear(LinPred::eq(e, 1)), format!("p_{p}"));
+    }
+    for h in 0..holes {
+        let terms: Vec<_> = vars.iter().map(|row| (NodeId::Base(row[h]), 1)).collect();
+        let e = b.lin_expr(terms, 0);
+        b.add_constraint(ConstraintExpr::Linear(LinPred::leq(e, 1)), format!("h_{h}"));
+    }
+
+    let model = b.build().unwrap();
+    let plan = EpochPlan {
+        epochs: (0..pigeons)
+            .map(|p| Epoch {
+                label: format!("Pigeon {p}"),
+                vars: vars[p].clone(),
+                visual_week: Some(p),
+            })
+            .collect(),
+    };
+    (model, plan)
+}
+
+#[test]
+fn multi_epoch_pigeonhole_proves_infeasible_when_complete_and_stopped_when_incomplete() {
+    // 4 pigeons in 3 holes across 4 epochs.
+    let (model, plan) = build_multi_epoch_pigeonhole(4, 3);
+
+    // With large budgets so no incomplete cutoff or multi-epoch jump happens: exact Infeasible.
+    // Wait: on 4 pigeons in 3 holes, consecutive_epoch_failures[3] would escalate to rollback_depth=2
+    // after 2 failures of epoch 3; so test exact completeness on 3 pigeons in 2 holes (3 epochs,
+    // epoch 2 fails at most twice; wait: on 2 epochs or with single epoch it never does depth > 1).
+    let (small_model, small_plan) = build_multi_epoch_pigeonhole(3, 2);
+    let exact_single_cfg = HeuristicConfig {
+        epoch_backtrack_budget: 10_000,
+        luby_unit: 10_000,
+        ..Default::default()
+    };
+    let single_out = HeuristicSolver::solve(
+        &small_model,
+        &EpochPlan::single(&small_model),
+        &exact_single_cfg,
+        &CancelToken::new(),
+    )
+    .unwrap();
+    assert_eq!(single_out.status, SolveStatus::Infeasible);
+    assert!(single_out.best_solution.is_none());
+
+    // Multi-epoch 3 pigeons in 2 holes: epoch 0 has 2 choices, epoch 1 has 1 forced choice
+    // (0 decisions!), epoch 2 fails chronologically -> pops epoch 0's alt branch -> fails ->
+    // wait: on 2nd failure of epoch 2, rollback_depth becomes 2 (incomplete). So let's test
+    // BOTH:
+    // (a) 2-epoch 3-pigeons-in-2-holes (rollback_depth clamped to min(e)=1 -> ALWAYS exact Infeasible!)
+    let two_ep_plan = EpochPlan {
+        epochs: vec![
+            Epoch {
+                label: "P0_P1".into(),
+                vars: [
+                    small_plan.epochs[0].vars.clone(),
+                    small_plan.epochs[1].vars.clone(),
+                ]
+                .concat(),
+                visual_week: Some(0),
+            },
+            small_plan.epochs[2].clone(),
+        ],
+    };
+    let two_ep_out = HeuristicSolver::solve(
+        &small_model,
+        &two_ep_plan,
+        &exact_single_cfg,
+        &CancelToken::new(),
+    )
+    .unwrap();
+    assert_eq!(two_ep_out.status, SolveStatus::Infeasible);
+
+    // (b) Soundness guard: tiny budget / max_restarts on 4-pigeons-in-3-holes MUST return Stopped,
+    //     NEVER a false Infeasible after incomplete cuts!
+    let incomplete_cfg = HeuristicConfig {
+        epoch_backtrack_budget: 1,
+        luby_unit: 4,
+        max_restarts: Some(2),
+        ..Default::default()
+    };
+    let inc_out =
+        HeuristicSolver::solve(&model, &plan, &incomplete_cfg, &CancelToken::new()).unwrap();
+    assert_eq!(inc_out.status, SolveStatus::Stopped);
+    assert!(inc_out.best_solution.is_none());
+}
+
+// ---------------------------------------------------------------------------
+// 6. Free-Group BoolDot + Periodicity Demand Pressure
+// ---------------------------------------------------------------------------
+
+#[test]
+fn free_group_bool_dot_periodicity_solved_via_demand_pressure() {
+    // 4 students, 2 groups (each student in exactly 1 group, each group size 2),
+    // 4 weeks, 2 slots per week.
+    // StudentAtInterrogation(s, slot, w) = BoolDot([(StudentInGroup(s, g), GroupInInterrogation(g, slot, w))])
+    // Periodicity: each student must attend >= 1 interrogation in weeks 0..2 and >= 1 in weeks 2..4.
+    // Slot capacity: <= 1 group per (slot, w).
+    // Objective: +100 per GroupInInterrogation (strongly biases toward 0 without demand pressure!).
+    const S: usize = 4;
+    const G: usize = 2;
+    const W: usize = 4;
+    const SLOTS: usize = 2;
+
+    let mut b: IrBuilder<String, String, String, &str> = IrBuilder::new();
+    let mut sig = vec![vec![None; G]; S];
+    for (s, row) in sig.iter_mut().enumerate() {
+        for (g, cell) in row.iter_mut().enumerate() {
+            *cell = Some(
+                b.declare_base_var(format!("sig_{s}_{g}"), VarKind::Bool)
+                    .unwrap(),
+            );
+        }
+    }
+    let sig = |s: usize, g: usize| sig[s][g].unwrap();
+
+    let mut gii = vec![vec![vec![None; W]; SLOTS]; G];
+    for (g, g_arr) in gii.iter_mut().enumerate() {
+        for (sl, sl_arr) in g_arr.iter_mut().enumerate() {
+            for (w, cell) in sl_arr.iter_mut().enumerate() {
+                let v = b
+                    .declare_base_var(format!("gii_{g}_{sl}_{w}"), VarKind::Bool)
+                    .unwrap();
+                let e = b.lin_expr([(NodeId::Base(v), 1)], 0);
+                b.add_objective_tagged(ObjectiveWeight::integer(100), e, "cost");
+                *cell = Some(v);
+            }
+        }
+    }
+    let gii = |g: usize, sl: usize, w: usize| gii[g][sl][w].unwrap();
+
+    // Each student in exactly 1 group; each group has 2 students.
+    for s in 0..S {
+        let terms: Vec<_> = (0..G).map(|g| (NodeId::Base(sig(s, g)), 1)).collect();
+        let e = b.lin_expr(terms, 0);
+        b.add_constraint(ConstraintExpr::Linear(LinPred::eq(e, 1)), format!("s_{s}"));
+    }
+    for g in 0..G {
+        let terms: Vec<_> = (0..S).map(|s| (NodeId::Base(sig(s, g)), 1)).collect();
+        let e = b.lin_expr(terms, 0);
+        b.add_constraint(ConstraintExpr::Linear(LinPred::eq(e, 2)), format!("g_{g}"));
+    }
+
+    // Slot capacity <= 1 group.
+    for w in 0..W {
+        for sl in 0..SLOTS {
+            let terms: Vec<_> = (0..G).map(|g| (NodeId::Base(gii(g, sl, w)), 1)).collect();
+            let e = b.lin_expr(terms, 0);
+            b.add_constraint(
+                ConstraintExpr::Linear(LinPred::leq(e, 1)),
+                format!("cap_{sl}_{w}"),
+            );
+        }
+    }
+
+    // StudentAtInterrogation via BoolDot + periodicity >= 1 per 2-week block.
+    for s in 0..S {
+        let mut sai = vec![vec![None; W]; SLOTS];
+        for (sl, row) in sai.iter_mut().enumerate() {
+            for (w, cell) in row.iter_mut().enumerate() {
+                let pairs: Vec<_> = (0..G)
+                    .map(|g| {
+                        (
+                            BoolLit::Pos(NodeId::Base(sig(s, g))),
+                            BoolLit::Pos(NodeId::Base(gii(g, sl, w))),
+                        )
+                    })
+                    .collect();
+                let def = b.extra_bool_dot(pairs);
+                *cell = Some(b.define_extra(format!("sai_{s}_{sl}_{w}"), def).unwrap());
+            }
+        }
+        for block in 0..2 {
+            let mut terms = Vec::new();
+            for w in (block * 2)..(block * 2 + 2) {
+                for row in &sai {
+                    terms.push((NodeId::Extra(row[w].unwrap()), 1));
+                }
+            }
+            let e = b.lin_expr(terms, 0);
+            b.add_constraint(
+                ConstraintExpr::Linear(LinPred::geq(e, 1)),
+                format!("per_{s}_{block}"),
+            );
+        }
+    }
+
+    let model = b.build().unwrap();
+    let mut epochs = vec![Epoch {
+        label: "Groupes".into(),
+        vars: (0..S)
+            .flat_map(|s| (0..G).map(move |g| sig(s, g)))
+            .collect(),
+        visual_week: None,
+    }];
+    for w in 0..W {
+        epochs.push(Epoch {
+            label: format!("Semaine {}", w + 1),
+            vars: (0..G)
+                .flat_map(|g| (0..SLOTS).map(move |sl| gii(g, sl, w)))
+                .collect(),
+            visual_week: Some(w),
+        });
+    }
+    let plan = EpochPlan { epochs };
+    let cfg = HeuristicConfig {
+        stop_on_first_solution: true,
+        ..Default::default()
+    };
+
+    let outcome = HeuristicSolver::solve(&model, &plan, &cfg, &CancelToken::new()).unwrap();
+    assert_eq!(outcome.status, SolveStatus::FirstSolutionFound);
+    let sol = outcome.best_solution.as_ref().unwrap();
+    verify_solution_exact(&model, &sol.base_values, sol.objective);
+    // Minimum cost is 4 interrogations (2 groups * 2 blocks) * 100 = 400.
+    assert!(
+        sol.objective <= 600.0,
+        "expected low-cost solution guided by demand + objective, got {}",
+        sol.objective
+    );
+}
+
+// ---------------------------------------------------------------------------
+// 7. Deep ~25-layer IsLastTeacherSeen Chain (Iterative DAG Evaluation)
+// ---------------------------------------------------------------------------
+
+#[test]
+fn deep_25_layer_is_last_teacher_seen_chain_avoids_consecutive_repeats() {
+    // 1 group, 2 teachers (t=0, t=1), 25 weeks.
+    // Every week the group attends exactly 1 teacher (x_{w,0} + x_{w,1} == 1),
+    // with some weeks inactive? Keep all 25 weeks active (or alternating), and build
+    // the exact Collomatique IsLastTeacherSeen recurrence:
+    //   has_any_w = BoolOr([x_{w,0}, x_{w,1}])
+    //   last_seen_{0, t} = x_{0, t}
+    //   keep_{w, t} = BoolAnd([last_seen_{w-1, t}, !has_any_w])
+    //   last_seen_{w, t} = BoolOr([x_{w, t}, keep_{w, t}])
+    //   repeat_{w, t} = BoolAnd([x_{w, t}, last_seen_{w-1, t}])
+    // Objective: minimize 100 * sum_{w>=1, t} repeat_{w, t}.
+    // Depth of DAG is ~50 layers (2 extras per week * 25 weeks)!
+    const WEEKS: usize = 25;
+    let mut b: IrBuilder<String, String, String, &str> = IrBuilder::new();
+    let mut x = [[None; 2]; WEEKS];
+    for (w, row) in x.iter_mut().enumerate() {
+        for (t, cell) in row.iter_mut().enumerate() {
+            *cell = Some(
+                b.declare_base_var(format!("x_{w}_{t}"), VarKind::Bool)
+                    .unwrap(),
+            );
+        }
+    }
+    let x = |w: usize, t: usize| x[w][t].unwrap();
+
+    // Every week pick exactly 1 teacher (on odd weeks every week active, or every week active).
+    for w in 0..WEEKS {
+        let e = b.lin_expr([(NodeId::Base(x(w, 0)), 1), (NodeId::Base(x(w, 1)), 1)], 0);
+        b.add_constraint(ConstraintExpr::Linear(LinPred::eq(e, 1)), format!("w_{w}"));
+    }
+
+    let mut last_seen = [NodeId::Base(x(0, 0)), NodeId::Base(x(0, 1))];
+    for w in 1..WEEKS {
+        let def_has_any = b.extra_bool_or([
+            BoolLit::Pos(NodeId::Base(x(w, 0))),
+            BoolLit::Pos(NodeId::Base(x(w, 1))),
+        ]);
+        let has_any = b.define_extra(format!("has_any_{w}"), def_has_any).unwrap();
+        let mut next_last = [NodeId::Base(x(w, 0)), NodeId::Base(x(w, 1))];
+        for t in 0..2 {
+            let def_rep = b.extra_bool_and([
+                BoolLit::Pos(NodeId::Base(x(w, t))),
+                BoolLit::Pos(last_seen[t]),
+            ]);
+            let repeat = b.define_extra(format!("rep_{w}_{t}"), def_rep).unwrap();
+            let e_rep = b.lin_expr([(NodeId::Extra(repeat), 1)], 0);
+            b.add_objective_tagged(ObjectiveWeight::integer(100), e_rep, "repeat");
+
+            let def_keep = b.extra_bool_and([
+                BoolLit::Pos(last_seen[t]),
+                BoolLit::Neg(NodeId::Extra(has_any)),
+            ]);
+            let keep = b.define_extra(format!("keep_{w}_{t}"), def_keep).unwrap();
+            let def_ls = b.extra_bool_or([
+                BoolLit::Pos(NodeId::Base(x(w, t))),
+                BoolLit::Pos(NodeId::Extra(keep)),
+            ]);
+            let ls = b.define_extra(format!("ls_{w}_{t}"), def_ls).unwrap();
+            next_last[t] = NodeId::Extra(ls);
+        }
+        last_seen = next_last;
+    }
+
+    let model = b.build().unwrap();
+    let plan = EpochPlan {
+        epochs: (0..WEEKS)
+            .map(|w| Epoch {
+                label: format!("W{w}"),
+                vars: vec![x(w, 0), x(w, 1)],
+                visual_week: Some(w),
+            })
+            .collect(),
+    };
+    let cfg = HeuristicConfig {
+        stop_on_first_solution: true,
+        initial_noise: 0.0,
+        ..Default::default()
+    };
+
+    let outcome = HeuristicSolver::solve(&model, &plan, &cfg, &CancelToken::new()).unwrap();
+    assert_eq!(outcome.status, SolveStatus::FirstSolutionFound);
+    let sol = outcome.best_solution.as_ref().unwrap();
+    verify_solution_exact(&model, &sol.base_values, sol.objective);
+    // With full-depth iterative DAG scoring and zero noise, solver alternates teachers cleanly for 0 penalty!
+    assert!(
+        sol.objective.abs() < 1e-9,
+        "expected 0 consecutive-teacher penalty, got {}",
+        sol.objective
+    );
+}
+
+// ---------------------------------------------------------------------------
+// 8. Mini-Colloscope Multi-Epoch Model (Plan 4 §4.2 spec)
+// ---------------------------------------------------------------------------
+
+#[test]
+fn mini_colloscope_multi_epoch_valid_and_anytime_improves() {
+    // 6 groups, 2 subjects, 6 weeks, 2 slots (teachers) per subject per week.
+    // Hard constraints:
+    // - ExactlyPeriodic(2): each group has exactly 1 interrogation per 2-week block in each subject.
+    // - OneInterrogationAtOnce: at most 1 interrogation per group per subject per week (and slot 0
+    //   of subj 0 conflicts with slot 0 of subj 1 on same week).
+    // - GroupCountPerInterrogationMin/Max: each slot takes 0..=2 groups (max 2).
+    // - AvoidTwiceInARow (hard): for consecutive 2-week blocks (block b and b+1), a group cannot
+    //   see the same teacher (slot t) in both blocks of the same subject.
+    // Soft objective:
+    // - TeacherRotation soft Abs: for each group, subject, teacher, penalize |count - 1.5| =>
+    //   penalize |2*count - 3| (since each group has 3 interrogations over 6 weeks across 2 teachers,
+    //   ideal split is 1 and 2, giving |2*1 - 3| + |2*2 - 3| = 2; unbalanced 0 and 3 gives 6).
+    // - Small slot preference cost (+1 on slot 1) so initial greedy differs from optimal balanced.
+    const GROUPS: usize = 6;
+    const SUBJS: usize = 2;
+    const WEEKS: usize = 6;
+    const SLOTS: usize = 2;
+
+    let mut b: IrBuilder<String, String, String, &str> = IrBuilder::new();
+    let mut x = vec![vec![vec![vec![None; WEEKS]; SLOTS]; SUBJS]; GROUPS];
+    for (g, g_arr) in x.iter_mut().enumerate() {
+        for (s, s_arr) in g_arr.iter_mut().enumerate() {
+            for (t, t_arr) in s_arr.iter_mut().enumerate() {
+                for (w, cell) in t_arr.iter_mut().enumerate() {
+                    let v = b
+                        .declare_base_var(format!("g{g}_s{s}_t{t}_w{w}"), VarKind::Bool)
+                        .unwrap();
+                    if t == 1 {
+                        let e = b.lin_expr([(NodeId::Base(v), 1)], 0);
+                        b.add_objective_tagged(ObjectiveWeight::integer(1), e, "slot_cost");
+                    }
+                    *cell = Some(v);
+                }
+            }
+        }
+    }
+    let x = |g: usize, s: usize, t: usize, w: usize| x[g][s][t][w].unwrap();
+
+    // 1. ExactlyPeriodic(2): exactly 1 interrogation per 2-week block per (g, s).
+    for g in 0..GROUPS {
+        for s in 0..SUBJS {
+            for blk in 0..(WEEKS / 2) {
+                let mut terms = Vec::new();
+                for w in (blk * 2)..(blk * 2 + 2) {
+                    for t in 0..SLOTS {
+                        terms.push((NodeId::Base(x(g, s, t, w)), 1));
+                    }
+                }
+                let e = b.lin_expr(terms, 0);
+                b.add_constraint(
+                    ConstraintExpr::Linear(LinPred::eq(e, 1)),
+                    format!("per_g{g}_s{s}_b{blk}"),
+                );
+            }
+        }
+    }
+
+    // 2. OneInterrogationAtOnce: slot 0 of subj 0 and slot 0 of subj 1 overlap in same week.
+    for g in 0..GROUPS {
+        for w in 0..WEEKS {
+            let e = b.lin_expr(
+                [
+                    (NodeId::Base(x(g, 0, 0, w)), 1),
+                    (NodeId::Base(x(g, 1, 0, w)), 1),
+                ],
+                0,
+            );
+            b.add_constraint(
+                ConstraintExpr::Linear(LinPred::leq(e, 1)),
+                format!("once_g{g}_w{w}"),
+            );
+        }
+    }
+
+    // 3. GroupCountPerInterrogation Max = 2 (and Min = 1 on even weeks to tighten).
+    for s in 0..SUBJS {
+        for t in 0..SLOTS {
+            for w in 0..WEEKS {
+                let terms: Vec<_> = (0..GROUPS)
+                    .map(|g| (NodeId::Base(x(g, s, t, w)), 1))
+                    .collect();
+                let e = b.lin_expr(terms, 0);
+                b.add_constraint(
+                    ConstraintExpr::Linear(LinPred::leq(e, 2)),
+                    format!("max_s{s}_t{t}_w{w}"),
+                );
+                if w % 2 == 0 {
+                    b.add_constraint(
+                        ConstraintExpr::Linear(LinPred::geq(e, 1)),
+                        format!("min_s{s}_t{t}_w{w}"),
+                    );
+                }
+            }
+        }
+    }
+
+    // 4. AvoidTwiceInARow (hard) across consecutive 2-week blocks.
+    for g in 0..GROUPS {
+        for s in 0..SUBJS {
+            for t in 0..SLOTS {
+                for blk in 0..(WEEKS / 2 - 1) {
+                    let terms = vec![
+                        (NodeId::Base(x(g, s, t, blk * 2)), 1),
+                        (NodeId::Base(x(g, s, t, blk * 2 + 1)), 1),
+                        (NodeId::Base(x(g, s, t, (blk + 1) * 2)), 1),
+                        (NodeId::Base(x(g, s, t, (blk + 1) * 2 + 1)), 1),
+                    ];
+                    let e = b.lin_expr(terms, 0);
+                    b.add_constraint(
+                        ConstraintExpr::Linear(LinPred::leq(e, 1)),
+                        format!("notwice_g{g}_s{s}_t{t}_b{blk}"),
+                    );
+                }
+            }
+        }
+    }
+
+    // 5. TeacherRotation soft Abs: |2 * count(g, s, t) - 3|.
+    for g in 0..GROUPS {
+        for s in 0..SUBJS {
+            for t in 0..SLOTS {
+                let terms: Vec<_> = (0..WEEKS)
+                    .map(|w| (NodeId::Base(x(g, s, t, w)), 2))
+                    .collect();
+                let diff = b.lin_expr(terms, -3);
+                let dev = b
+                    .define_extra(format!("rot_g{g}_s{s}_t{t}"), ExtraDef::Abs(diff))
+                    .unwrap();
+                let e_dev = b.lin_expr([(NodeId::Extra(dev), 1)], 0);
+                b.add_objective_tagged(ObjectiveWeight::integer(50), e_dev, "rotation");
+            }
+        }
+    }
+
+    let model = b.build().unwrap();
+    let plan = EpochPlan {
+        epochs: (0..WEEKS)
+            .map(|w| {
+                let mut vars = Vec::new();
+                for g in 0..GROUPS {
+                    for s in 0..SUBJS {
+                        for t in 0..SLOTS {
+                            vars.push(x(g, s, t, w));
+                        }
+                    }
+                }
+                Epoch {
+                    label: format!("Semaine {}", w + 1),
+                    vars,
+                    visual_week: Some(w),
+                }
+            })
+            .collect(),
+    };
+
+    let cfg = HeuristicConfig {
+        stop_on_first_solution: false,
+        max_restarts: Some(12),
+        initial_noise: 0.1,
+        ..Default::default()
+    };
+
+    let mut events = Vec::new();
+    let outcome =
+        HeuristicSolver::solve_with_events(&model, &plan, &cfg, &CancelToken::new(), |ev| {
+            events.push(ev)
+        })
+        .unwrap();
+
+    verify_event_stream_invariants(&model, &events, &outcome);
+    assert!(outcome.best_solution.is_some());
+    assert!(outcome.stats.solutions_found >= 1);
+    assert_eq!(outcome.stats.max_epoch_reached, WEEKS - 1);
+}
+
+// ---------------------------------------------------------------------------
+// 9. Int Bisection Model (IntMin / IntMax / Abs / MaxZero / Reify)
+// ---------------------------------------------------------------------------
+
+#[test]
+fn bounded_int_bisection_with_all_int_extras() {
+    let mut b: IrBuilder<&str, &str, &str, &str> = IrBuilder::new();
+    let x = b
+        .declare_base_var("x", VarKind::Int { min: -2, max: 5 })
+        .unwrap();
+    let y = b
+        .declare_base_var("y", VarKind::Int { min: -2, max: 5 })
+        .unwrap();
+    let z = b
+        .declare_base_var("z", VarKind::Int { min: -2, max: 5 })
+        .unwrap();
+
+    let lx = b.lin_expr([(NodeId::Base(x), 1)], 0);
+    let ly = b.lin_expr([(NodeId::Base(y), 1)], 0);
+    let lz = b.lin_expr([(NodeId::Base(z), 1)], 0);
+
+    let def_min = b.extra_int_min([lx, ly]);
+    let e_min = b.define_extra("min_xy", def_min).unwrap();
+    let def_max = b.extra_int_max([ly, lz]);
+    let e_max = b.define_extra("max_yz", def_max).unwrap();
+    let diff = b.lin_expr([(NodeId::Base(x), 1), (NodeId::Base(z), -1)], 0);
+    let e_abs = b.define_extra("abs_xz", ExtraDef::Abs(diff)).unwrap();
+    let excess = b.lin_expr([(NodeId::Base(x), 1), (NodeId::Base(y), 1)], -3);
+    let e_mz = b.define_extra("mz", ExtraDef::MaxZero(excess)).unwrap();
+    let sum_xyz = b.lin_expr(
+        [
+            (NodeId::Base(x), 1),
+            (NodeId::Base(y), 1),
+            (NodeId::Base(z), 1),
+        ],
+        0,
+    );
+    let e_reify = b
+        .define_extra("sum_eq_6", ExtraDef::Reify(LinPred::eq(sum_xyz, 6)))
+        .unwrap();
+
+    // Constraints:
+    // min(x, y) >= 1
+    let c1 = b.lin_expr([(NodeId::Extra(e_min), 1)], 0);
+    b.add_constraint(ConstraintExpr::Linear(LinPred::geq(c1, 1)), "min_ge_1");
+    // max(y, z) <= 4
+    let c2 = b.lin_expr([(NodeId::Extra(e_max), 1)], 0);
+    b.add_constraint(ConstraintExpr::Linear(LinPred::leq(c2, 4)), "max_le_4");
+    // |x - z| >= 2
+    let c3 = b.lin_expr([(NodeId::Extra(e_abs), 1)], 0);
+    b.add_constraint(ConstraintExpr::Linear(LinPred::geq(c3, 2)), "abs_ge_2");
+    // sum_xyz == 6 (via Reify == 1)
+    let c4 = b.lin_expr([(NodeId::Extra(e_reify), 1)], 0);
+    b.add_constraint(ConstraintExpr::Linear(LinPred::eq(c4, 1)), "reify_true");
+    // Objective: minimize MaxZero(x + y - 3)
+    let obj = b.lin_expr([(NodeId::Extra(e_mz), 1)], 0);
+    b.add_objective_tagged(ObjectiveWeight::integer(10), obj, "mz_cost");
+
+    let model = b.build().unwrap();
+    let plan = EpochPlan::single(&model);
+    let cfg = HeuristicConfig {
+        stop_on_first_solution: false,
+        max_restarts: Some(10),
+        ..Default::default()
+    };
+
+    let mut events = Vec::new();
+    let outcome =
+        HeuristicSolver::solve_with_events(&model, &plan, &cfg, &CancelToken::new(), |ev| {
+            events.push(ev)
+        })
+        .unwrap();
+    verify_event_stream_invariants(&model, &events, &outcome);
+    let sol = outcome.best_solution.as_ref().expect("int model is sat");
+    let vx = sol.base_values[x.index()];
+    let vy = sol.base_values[y.index()];
+    let vz = sol.base_values[z.index()];
+    assert_eq!(vx + vy + vz, 6);
+    assert!(vx.min(vy) >= 1);
+    assert!(vy.max(vz) <= 4);
+    assert!((vx - vz).abs() >= 2);
+
+    // Also test an infeasible Int model with bisection.
+    let mut b2: IrBuilder<&str, &str, &str> = IrBuilder::new();
+    let a = b2
+        .declare_base_var("a", VarKind::Int { min: 0, max: 4 })
+        .unwrap();
+    let c = b2
+        .declare_base_var("c", VarKind::Int { min: 0, max: 4 })
+        .unwrap();
+    // 2*a + 2*c == 3 (even == odd -> infeasible over integers, only discovered via bisection!)
+    let e_odd = b2.lin_expr([(NodeId::Base(a), 2), (NodeId::Base(c), 2)], 0);
+    b2.add_constraint(ConstraintExpr::Linear(LinPred::eq(e_odd, 3)), "parity");
+    let m2 = b2.build().unwrap();
+    let out2 = HeuristicSolver::solve(
+        &m2,
+        &EpochPlan::single(&m2),
+        &HeuristicConfig {
+            epoch_backtrack_budget: 1000,
+            luby_unit: 1000,
+            ..Default::default()
+        },
+        &CancelToken::new(),
+    )
+    .unwrap();
+    assert_eq!(out2.status, SolveStatus::Infeasible);
+    assert!(out2.best_solution.is_none());
+}
+
+// ---------------------------------------------------------------------------
+// 10. Edge Cases: 0-var, Root-Fixed, Unique-Solution, Infeasible, Errors
+// ---------------------------------------------------------------------------
+
+#[test]
+fn zero_var_and_root_fixed_and_unique_solution_exhausted() {
+    // (a) 0-var feasible model.
+    let b0: IrBuilder<&str, &str, &str> = IrBuilder::new();
+    let m0 = b0.build().unwrap();
+    let mut ev0 = Vec::new();
+    let out0 = HeuristicSolver::solve_with_events(
+        &m0,
+        &EpochPlan::default(),
+        &HeuristicConfig::default(),
+        &CancelToken::new(),
+        |ev| ev0.push(ev),
+    )
+    .unwrap();
+    assert_eq!(out0.status, SolveStatus::Exhausted);
+    assert_eq!(
+        out0.best_solution.as_ref().unwrap().base_values,
+        Vec::<i64>::new()
+    );
+    verify_event_stream_invariants(&m0, &ev0, &out0);
+
+    // (b) 0-var explicitly infeasible model.
+    let mut b0_inf: IrBuilder<&str, &str, &str> = IrBuilder::new();
+    b0_inf.add_constraint(ConstraintExpr::Infeasible, "boom");
+    let m0_inf = b0_inf.build().unwrap();
+    let mut ev0_inf = Vec::new();
+    let out0_inf = HeuristicSolver::solve_with_events(
+        &m0_inf,
+        &EpochPlan::default(),
+        &HeuristicConfig::default(),
+        &CancelToken::new(),
+        |ev| ev0_inf.push(ev),
+    )
+    .unwrap();
+    assert_eq!(out0_inf.status, SolveStatus::Infeasible);
+    assert!(out0_inf.best_solution.is_none());
+    verify_event_stream_invariants(&m0_inf, &ev0_inf, &out0_inf);
+
+    // (c) Root-fixed model: checks FixedRootZero / FixedRootPositive and 0 nodes.
+    let mut b_rf: IrBuilder<&str, &str, &str> = IrBuilder::new();
+    let v0 = b_rf.declare_base_var("v0", VarKind::Bool).unwrap();
+    let v1 = b_rf.declare_base_var("v1", VarKind::Bool).unwrap();
+    let e0 = b_rf.lin_expr([(NodeId::Base(v0), 1)], 0);
+    let e1 = b_rf.lin_expr([(NodeId::Base(v1), 1)], 0);
+    b_rf.add_constraint(ConstraintExpr::Linear(LinPred::eq(e0, 0)), "pin0");
+    b_rf.add_constraint(ConstraintExpr::Linear(LinPred::eq(e1, 1)), "pin1");
+    let m_rf = b_rf.build().unwrap();
+    let mut ev_rf = Vec::new();
+    let out_rf = HeuristicSolver::solve_with_events(
+        &m_rf,
+        &EpochPlan::single(&m_rf),
+        &HeuristicConfig::default(),
+        &CancelToken::new(),
+        |ev| ev_rf.push(ev),
+    )
+    .unwrap();
+    assert_eq!(out_rf.status, SolveStatus::Exhausted);
+    assert_eq!(out_rf.stats.nodes, 0);
+    assert_eq!(
+        out_rf.best_solution.as_ref().unwrap().base_values,
+        vec![0, 1]
+    );
+    let first_snap = ev_rf
+        .iter()
+        .find_map(|ev| match ev {
+            IrSolverEvent::Snapshot(s) => Some(s),
+            _ => None,
+        })
+        .expect("initial snapshot emitted");
+    assert_eq!(
+        first_snap.base_states,
+        vec![
+            BaseVarVisualState::FixedRootZero,
+            BaseVarVisualState::FixedRootPositive
+        ]
+    );
+    verify_event_stream_invariants(&m_rf, &ev_rf, &out_rf);
+
+    // (d) Unique solution not fixed at root, found on alt_branch -> Exhausted.
+    let mut b_uniq: IrBuilder<&str, &str, &str, &str> = IrBuilder::new();
+    let u0 = b_uniq.declare_base_var("u0", VarKind::Bool).unwrap();
+    let u1 = b_uniq.declare_base_var("u1", VarKind::Bool).unwrap();
+    let u2 = b_uniq.declare_base_var("u2", VarKind::Bool).unwrap();
+    // Objective prefers u0 = 0 (and u0 has zero demand_pressure since it only appears as Implies cond):
+    //   !u0 => u1 + u2 >= 2
+    //   u1 + u2 <= 1
+    //   u1 == u2
+    // Root propagation leaves u0 free (0..=1) because !u0 is not fixed yet, and u1 = u2 = 0 is
+    // NOT deduced by root bounds alone (Wait: u1 == u2 and u1 + u2 <= 1 still has u1=0..=1, u2=0..=1
+    // at root because 1 + 0 <= 1 has slack 1! So u0, u1, u2 are all free at root!).
+    // Branching tries u0 = 0 first -> activates u1 + u2 >= 2 -> conflicts with u1 + u2 <= 1 ->
+    // pops ChoiceFrame(alt: u0 = 1) -> tries u0 = 1 -> only (1, 0, 0) satisfies u1 == u2 & u1 + u2 <= 1!
+    // Wait: if u1 and u2 are still free when u0 = 1, we'd push a ChoiceFrame for u1 unless u0 = 1
+    // fixes them. Make u0 = 1 force u1 = 0 and u2 = 0 via `u0 => u1 + u2 <= 0`:
+    //   !u0 => u1 + u2 >= 2, u1 + u2 <= 1, u0 => u1 + u2 <= 0.
+    // At root: u0 in [0,1], u1 in [0,1], u2 in [0,1] (all unfixed!).
+    // u0 = 0 -> u1 + u2 >= 2 & u1 + u2 <= 1 -> conflict!
+    // alt u0 = 1 -> u1 + u2 <= 0 -> propagates u1 = 0, u2 = 0 -> choice_stack empty -> Exhausted!
+    let eu0 = b_uniq.lin_expr([(NodeId::Base(u0), 1)], 0);
+    b_uniq.add_objective_tagged(ObjectiveWeight::integer(10), eu0, "bias_u0_0");
+    let sum12 = b_uniq.lin_expr([(NodeId::Base(u1), 1), (NodeId::Base(u2), 1)], 0);
+    b_uniq.add_constraint(
+        ConstraintExpr::Implies {
+            cond: BoolLit::Neg(NodeId::Base(u0)),
+            target: LinPred::geq(sum12, 2),
+        },
+        "trap_if_u0_0",
+    );
+    b_uniq.add_constraint(ConstraintExpr::Linear(LinPred::leq(sum12, 1)), "cap12");
+    b_uniq.add_constraint(
+        ConstraintExpr::Implies {
+            cond: BoolLit::Pos(NodeId::Base(u0)),
+            target: LinPred::leq(sum12, 0),
+        },
+        "fix_if_u0_1",
+    );
+    let m_uniq = b_uniq.build().unwrap();
+    let plan_uniq = EpochPlan {
+        epochs: vec![
+            Epoch {
+                label: "E0".into(),
+                vars: vec![u0],
+                visual_week: None,
+            },
+            Epoch {
+                label: "E1".into(),
+                vars: vec![u1, u2],
+                visual_week: None,
+            },
+        ],
+    };
+    let out_uniq = HeuristicSolver::solve(
+        &m_uniq,
+        &plan_uniq,
+        &HeuristicConfig {
+            stop_on_first_solution: false,
+            initial_noise: 0.0,
+            ..Default::default()
+        },
+        &CancelToken::new(),
+    )
+    .unwrap();
+    assert_eq!(out_uniq.status, SolveStatus::Exhausted);
+    assert!(
+        out_uniq.stats.nodes >= 2 && out_uniq.stats.backtracks >= 1,
+        "expected non-root-fixed backtracking to unique solution, stats: {:?}",
+        out_uniq.stats
+    );
+    assert_eq!(
+        out_uniq.best_solution.as_ref().unwrap().base_values,
+        vec![1, 0, 0]
+    );
+
+    // (e) Arithmetic root conflict (x + y >= 3 for two Bools -> min_act > rhs at root).
+    let mut b_rc: IrBuilder<&str, &str, &str> = IrBuilder::new();
+    let r0 = b_rc.declare_base_var("r0", VarKind::Bool).unwrap();
+    let r1 = b_rc.declare_base_var("r1", VarKind::Bool).unwrap();
+    let e_rc = b_rc.lin_expr([(NodeId::Base(r0), 1), (NodeId::Base(r1), 1)], 0);
+    b_rc.add_constraint(ConstraintExpr::Linear(LinPred::geq(e_rc, 3)), "impossible");
+    let m_rc = b_rc.build().unwrap();
+    let mut ev_rc = Vec::new();
+    let out_rc = HeuristicSolver::solve_with_events(
+        &m_rc,
+        &EpochPlan::single(&m_rc),
+        &HeuristicConfig::default(),
+        &CancelToken::new(),
+        |ev| ev_rc.push(ev),
+    )
+    .unwrap();
+    assert_eq!(out_rc.status, SolveStatus::Infeasible);
+    assert_eq!(out_rc.stats.nodes, 0);
+    assert!(out_rc.best_solution.is_none());
+    verify_event_stream_invariants(&m_rc, &ev_rc, &out_rc);
+}
+
+#[test]
+fn rollback_depth_one_skips_zero_decision_middle_epoch_and_stays_exact() {
+    // Epoch 0: a in {0, 1}, objective prefers a = 0.
+    // Epoch 1: m in {0, 1}, forced equal to a (m == a) -> 0 decisions in Epoch 1!
+    // Epoch 2: 3 pigeons into 3 holes, with hole 2 disabled when m == 0 (!m => sum y_{p,2} <= 0),
+    //          and uniquely pinned when m == 1 (m => y_{0,0} >= 1, y_{1,1} >= 1, y_{2,2} >= 1).
+    // When a = 0: m = 0 (0 decisions in E1), E2 fails after backtracking, rollback_depth == 1
+    // skips 0-decision E1 and pops E0's frame (a = 1) WITHOUT setting search_incomplete,
+    // which fixes m = 1 and pins E2 uniquely -> exact SolveStatus::Exhausted!
+    let mut b: IrBuilder<String, &str, String, &str> = IrBuilder::new();
+    let a = b.declare_base_var("a".into(), VarKind::Bool).unwrap();
+    let m = b.declare_base_var("m".into(), VarKind::Bool).unwrap();
+
+    let ea = b.lin_expr([(NodeId::Base(a), 1)], 0);
+    b.add_objective_tagged(ObjectiveWeight::integer(50), ea, "prefer_a_0");
+
+    let eq_ma = b.lin_expr([(NodeId::Base(m), 1), (NodeId::Base(a), -1)], 0);
+    b.add_constraint(
+        ConstraintExpr::Linear(LinPred::eq(eq_ma, 0)),
+        "m_eq_a".into(),
+    );
+
+    let mut y = [[None; 3]; 3];
+    for (p, row) in y.iter_mut().enumerate() {
+        for (h, cell) in row.iter_mut().enumerate() {
+            *cell = Some(
+                b.declare_base_var(format!("y_{p}_{h}"), VarKind::Bool)
+                    .unwrap(),
+            );
+        }
+    }
+    let y = |p: usize, h: usize| y[p][h].unwrap();
+
+    for p in 0..3 {
+        let e = b.lin_expr(
+            [
+                (NodeId::Base(y(p, 0)), 1),
+                (NodeId::Base(y(p, 1)), 1),
+                (NodeId::Base(y(p, 2)), 1),
+            ],
+            0,
+        );
+        b.add_constraint(ConstraintExpr::Linear(LinPred::eq(e, 1)), format!("p_{p}"));
+    }
+    for h in 0..3 {
+        let e = b.lin_expr(
+            [
+                (NodeId::Base(y(0, h)), 1),
+                (NodeId::Base(y(1, h)), 1),
+                (NodeId::Base(y(2, h)), 1),
+            ],
+            0,
+        );
+        b.add_constraint(ConstraintExpr::Linear(LinPred::leq(e, 1)), format!("h_{h}"));
+    }
+    let e_h2 = b.lin_expr(
+        [
+            (NodeId::Base(y(0, 2)), 1),
+            (NodeId::Base(y(1, 2)), 1),
+            (NodeId::Base(y(2, 2)), 1),
+        ],
+        0,
+    );
+    b.add_constraint(
+        ConstraintExpr::Implies {
+            cond: BoolLit::Neg(NodeId::Base(m)),
+            target: LinPred::leq(e_h2, 0),
+        },
+        "disable_h2_if_not_m".into(),
+    );
+    for p in 0..3 {
+        let ep = b.lin_expr([(NodeId::Base(y(p, p)), 1)], 0);
+        b.add_constraint(
+            ConstraintExpr::Implies {
+                cond: BoolLit::Pos(NodeId::Base(m)),
+                target: LinPred::geq(ep, 1),
+            },
+            format!("pin_diag_{p}"),
+        );
+    }
+
+    let model = b.build().unwrap();
+    let plan = EpochPlan {
+        epochs: vec![
+            Epoch {
+                label: "E0".into(),
+                vars: vec![a],
+                visual_week: Some(0),
+            },
+            Epoch {
+                label: "E1_forced".into(),
+                vars: vec![m],
+                visual_week: Some(1),
+            },
+            Epoch {
+                label: "E2".into(),
+                vars: (0..3).flat_map(|p| (0..3).map(move |h| y(p, h))).collect(),
+                visual_week: Some(2),
+            },
+        ],
+    };
+
+    let outcome = HeuristicSolver::solve(
+        &model,
+        &plan,
+        &HeuristicConfig {
+            stop_on_first_solution: false,
+            initial_noise: 0.0,
+            ..Default::default()
+        },
+        &CancelToken::new(),
+    )
+    .unwrap();
+    // Exact completeness preserved across the 0-decision intermediate epoch!
+    assert_eq!(outcome.status, SolveStatus::Exhausted);
+    assert!(
+        outcome.stats.inter_epoch_rollbacks >= 1,
+        "expected rollback from E2 skipping 0-decision E1 back to E0, stats: {:?}",
+        outcome.stats
+    );
+    let sol = outcome.best_solution.as_ref().unwrap();
+    assert_eq!(sol.base_values[a.index()], 1);
+    assert_eq!(sol.base_values[m.index()], 1);
+    verify_solution_exact(&model, &sol.base_values, sol.objective);
+}
+
+#[test]
+fn invalid_config_and_invalid_epoch_var_return_errors() {
+    let mut b: IrBuilder<&str, &str, &str> = IrBuilder::new();
+    let x0 = b.declare_base_var("x0", VarKind::Bool).unwrap();
+    let m1 = b.build().unwrap();
+
+    // Invalid config.
+    let bad_cfg = HeuristicConfig {
+        epoch_backtrack_budget: 0,
+        ..Default::default()
+    };
+    assert!(matches!(
+        HeuristicSolver::solve(&m1, &EpochPlan::single(&m1), &bad_cfg, &CancelToken::new()),
+        Err(SolveError::InvalidConfig(_))
+    ));
+
+    // Out-of-range BaseVarId from a larger model.
+    let mut b2: IrBuilder<&str, &str, &str> = IrBuilder::new();
+    b2.declare_base_var("a", VarKind::Bool).unwrap();
+    let foreign_var: BaseVarId = b2.declare_base_var("b", VarKind::Bool).unwrap();
+    let _m2 = b2.build().unwrap();
+    let bad_plan = EpochPlan {
+        epochs: vec![Epoch {
+            label: "bad".into(),
+            vars: vec![x0, foreign_var],
+            visual_week: None,
+        }],
+    };
+    assert!(matches!(
+        HeuristicSolver::solve(
+            &m1,
+            &bad_plan,
+            &HeuristicConfig::default(),
+            &CancelToken::new()
+        ),
+        Err(SolveError::InvalidEpochVar { epoch: 0, .. })
+    ));
+}
+
+// ---------------------------------------------------------------------------
+// 11. Determinism, Cancellation, Limits, and Snapshot Throttling
+// ---------------------------------------------------------------------------
+
+#[test]
+fn determinism_identical_seed_and_max_nodes_match_bit_for_bit() {
+    let (model, plan) = build_multi_epoch_pigeonhole(5, 4);
+    let cfg = HeuristicConfig {
+        seed: 0x1234_5678_9ABC_DEF0,
+        max_nodes: Some(500),
+        epoch_backtrack_budget: 16,
+        luby_unit: 32,
+        ..Default::default()
+    };
+    let out1 = HeuristicSolver::solve(&model, &plan, &cfg, &CancelToken::new()).unwrap();
+    let out2 = HeuristicSolver::solve(&model, &plan, &cfg, &CancelToken::new()).unwrap();
+
+    assert_eq!(out1.status, out2.status);
+    assert_eq!(out1.best_solution, out2.best_solution);
+    assert_eq!(out1.stats.nodes, out2.stats.nodes);
+    assert_eq!(out1.stats.backtracks, out2.stats.backtracks);
+    assert_eq!(out1.stats.propagations, out2.stats.propagations);
+    assert_eq!(out1.stats.restarts, out2.stats.restarts);
+    assert_eq!(
+        out1.stats.inter_epoch_rollbacks,
+        out2.stats.inter_epoch_rollbacks
+    );
+}
+
+#[test]
+fn cooperative_cancel_on_first_snapshot_stops_cleanly() {
+    let (model, plan) = build_multi_epoch_pigeonhole(6, 5);
+    let cancel = CancelToken::new();
+    let cancel_cb = cancel.clone();
+    let mut events = Vec::new();
+    let outcome = HeuristicSolver::solve_with_events(
+        &model,
+        &plan,
+        &HeuristicConfig::default(),
+        &cancel,
+        |ev| {
+            if matches!(ev, IrSolverEvent::Snapshot(_)) {
+                cancel_cb.cancel();
+            }
+            events.push(ev);
+        },
+    )
+    .unwrap();
+
+    assert_eq!(outcome.status, SolveStatus::Stopped);
+    assert_eq!(outcome.stats.nodes, 0);
+    verify_event_stream_invariants(&model, &events, &outcome);
+}
+
+#[test]
+fn max_nodes_max_restarts_time_limit_and_snapshot_throttling() {
+    let (model, plan) = build_multi_epoch_pigeonhole(6, 5);
+
+    // 1. max_nodes + throttling check: run 4000 nodes with 500ms snapshot interval.
+    let cfg = HeuristicConfig {
+        max_nodes: Some(4_000),
+        snapshot_interval_ms: 500,
+        epoch_backtrack_budget: 32,
+        luby_unit: 64,
+        ..Default::default()
+    };
+    let mut events = Vec::new();
+    let out = HeuristicSolver::solve_with_events(&model, &plan, &cfg, &CancelToken::new(), |ev| {
+        events.push(ev)
+    })
+    .unwrap();
+    assert_eq!(out.status, SolveStatus::Stopped);
+    assert!(out.stats.nodes <= 4_000);
+    assert!(out.stats.nodes >= 1_000);
+    let snapshot_count = events
+        .iter()
+        .filter(|e| matches!(e, IrSolverEvent::Snapshot(_)))
+        .count();
+    // Initial snapshot + final snapshot (+ at most a couple if machine is slow), nowhere near 4000/256.
+    assert!(
+        (2..=10).contains(&snapshot_count),
+        "throttling failed: emitted {snapshot_count} snapshots for {} nodes",
+        out.stats.nodes
+    );
+    verify_event_stream_invariants(&model, &events, &out);
+
+    // 2. max_restarts limit (including boundary max_restarts: Some(0)).
+    let cfg_r0 = HeuristicConfig {
+        max_restarts: Some(0),
+        epoch_backtrack_budget: 8,
+        luby_unit: 8,
+        ..Default::default()
+    };
+    let out_r0 = HeuristicSolver::solve(&model, &plan, &cfg_r0, &CancelToken::new()).unwrap();
+    assert_eq!(out_r0.status, SolveStatus::Stopped);
+    assert_eq!(out_r0.stats.restarts, 0);
+
+    let cfg_r = HeuristicConfig {
+        max_restarts: Some(3),
+        epoch_backtrack_budget: 8,
+        luby_unit: 8,
+        ..Default::default()
+    };
+    let out_r = HeuristicSolver::solve(&model, &plan, &cfg_r, &CancelToken::new()).unwrap();
+    assert_eq!(out_r.status, SolveStatus::Stopped);
+    assert_eq!(out_r.stats.restarts, 3);
+
+    // 3. max_nodes: Some(0) boundary stops immediately with 0 nodes.
+    let cfg_n0 = HeuristicConfig {
+        max_nodes: Some(0),
+        ..Default::default()
+    };
+    let out_n0 = HeuristicSolver::solve(&model, &plan, &cfg_n0, &CancelToken::new()).unwrap();
+    assert_eq!(out_n0.status, SolveStatus::Stopped);
+    assert_eq!(out_n0.stats.nodes, 0);
+
+    // 4. time_limit_ms: Some(0) stops immediately.
+    let cfg_t = HeuristicConfig {
+        time_limit_ms: Some(0),
+        ..Default::default()
+    };
+    let out_t = HeuristicSolver::solve(&model, &plan, &cfg_t, &CancelToken::new()).unwrap();
+    assert_eq!(out_t.status, SolveStatus::Stopped);
+}

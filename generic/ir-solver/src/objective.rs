@@ -1,0 +1,943 @@
+//! Marginal per-epoch objective scoring and inter-epoch demand pressure.
+//!
+//! Operates 100% generically on [`collomatique_model_ir::IrModel`] and
+//! [`crate::compile::CompiledProblem`] without hardcoding any domain rules.
+
+use std::collections::HashMap;
+use std::hash::Hash;
+
+use collomatique_model_ir::{
+    BoolLit, CmpOp, DependencyGraph, ExtraDef, ExtraId, IrModel, LinExprRef, NodeId,
+};
+
+use crate::compile::{CompiledProblem, ConstraintIdx, PropBoolLit, PropExtraDef, PropNodeId};
+use crate::trail::BoundTrail;
+
+/// Single coalesced objective atom referencing an IR node with its effective weight
+/// and the latest epoch touched by its transitive base-variable footprint.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct ObjectiveAtom {
+    pub node: NodeId,
+    pub eff_weight: f64,
+    pub max_epoch: usize,
+}
+
+/// Epoch-filtered CSR index mapping each base variable to the objective atoms
+/// whose transitive footprint completes at or before that variable's epoch.
+#[derive(Debug, Clone)]
+pub struct ObjectiveIndex {
+    pub atoms: Vec<ObjectiveAtom>,
+    pub var_atoms_offsets: Vec<u32>,
+    pub var_atoms: Vec<u32>,
+    /// Characteristic magnitude of non-zero objective atom weights (floored at `1.0`).
+    pub obj_scale: f64,
+}
+
+impl ObjectiveIndex {
+    /// Decompose `model.objectives()` into coalesced per-node atoms, index them
+    /// in CSR per base variable filtered by `atom.max_epoch <= var_epoch[b]`,
+    /// and compute an automatic normalization scale `obj_scale`.
+    pub fn build<B: Hash + Eq, E: Hash + Eq, C, O>(
+        model: &IrModel<B, E, C, O>,
+        compiled: &CompiledProblem,
+    ) -> Self {
+        let num_base_vars = compiled.num_base_vars;
+        let dep_graph = DependencyGraph::build(model);
+
+        // 1. Decompose objective linear expressions and coalesce duplicate NodeIds
+        //    in deterministic insertion order.
+        let mut node_to_idx: HashMap<NodeId, usize> = HashMap::new();
+        let mut raw_atoms: Vec<(NodeId, f64)> = Vec::new();
+
+        for term in model.objectives() {
+            if term.weight.is_zero() {
+                continue;
+            }
+            let w = term.weight.to_f64();
+            if !w.is_finite() || w == 0.0 {
+                continue;
+            }
+            for &(node, coeff) in model.lin_terms(term.expr.terms) {
+                if coeff == 0 {
+                    continue;
+                }
+                if dep_graph.node_footprint(node).is_empty() {
+                    continue;
+                }
+                let eff = w * (coeff as f64);
+                if let Some(&idx) = node_to_idx.get(&node) {
+                    raw_atoms[idx].1 += eff;
+                } else {
+                    let idx = raw_atoms.len();
+                    node_to_idx.insert(node, idx);
+                    raw_atoms.push((node, eff));
+                }
+            }
+        }
+
+        // 2. Drop near-zero / non-finite weights and compute max_epoch per atom.
+        let mut atoms: Vec<ObjectiveAtom> = Vec::with_capacity(raw_atoms.len());
+        for (node, eff_weight) in raw_atoms {
+            if !eff_weight.is_finite() || eff_weight.abs() <= 1e-12 {
+                continue;
+            }
+            let footprint = dep_graph.node_footprint(node);
+            let mut max_epoch = 0usize;
+            for &b in footprint {
+                max_epoch = max_epoch.max(compiled.var_epoch[b.index()]);
+            }
+            atoms.push(ObjectiveAtom {
+                node,
+                eff_weight,
+                max_epoch,
+            });
+        }
+
+        // 3. Build var_atoms CSR filtered by `atom.max_epoch <= compiled.var_epoch[b]`.
+        let mut counts = vec![0u32; num_base_vars];
+        for atom in &atoms {
+            for &b in dep_graph.node_footprint(atom.node) {
+                let b_idx = b.index();
+                if atom.max_epoch <= compiled.var_epoch[b_idx] {
+                    counts[b_idx] = counts[b_idx]
+                        .checked_add(1)
+                        .expect("var_atoms count exceeds u32::MAX");
+                }
+            }
+        }
+
+        let mut var_atoms_offsets = Vec::with_capacity(num_base_vars + 1);
+        let mut offset = 0u32;
+        for &count in &counts {
+            var_atoms_offsets.push(offset);
+            offset = offset
+                .checked_add(count)
+                .expect("var_atoms buffer exceeds u32::MAX");
+        }
+        var_atoms_offsets.push(offset);
+
+        let mut var_atoms = vec![0u32; offset as usize];
+        let mut cursor = var_atoms_offsets[..num_base_vars].to_vec();
+        for (atom_idx, atom) in atoms.iter().enumerate() {
+            let atom_u32 = u32::try_from(atom_idx).expect("objective atoms exceed u32::MAX");
+            for &b in dep_graph.node_footprint(atom.node) {
+                let b_idx = b.index();
+                if atom.max_epoch <= compiled.var_epoch[b_idx] {
+                    let pos = cursor[b_idx] as usize;
+                    var_atoms[pos] = atom_u32;
+                    cursor[b_idx] += 1;
+                }
+            }
+        }
+
+        // 4. Compute automatic objective scale: median for < 10 weights, p90 for >= 10, floored at 1.0.
+        let obj_scale = compute_obj_scale(&atoms);
+
+        Self {
+            atoms,
+            var_atoms_offsets,
+            var_atoms,
+            obj_scale,
+        }
+    }
+
+    /// Indices into [`Self::atoms`] relevant when branching on base variable `node`.
+    #[inline]
+    pub fn var_atoms(&self, node: PropNodeId) -> &[u32] {
+        let i = node.index();
+        let start = self.var_atoms_offsets[i] as usize;
+        let end = self.var_atoms_offsets[i + 1] as usize;
+        &self.var_atoms[start..end]
+    }
+}
+
+fn compute_obj_scale(atoms: &[ObjectiveAtom]) -> f64 {
+    let mut abs_weights: Vec<f64> = atoms
+        .iter()
+        .map(|a| a.eff_weight.abs())
+        .filter(|w| w.is_finite() && *w > 0.0)
+        .collect();
+    if abs_weights.is_empty() {
+        return 1.0;
+    }
+    abs_weights.sort_by(f64::total_cmp);
+    let n = abs_weights.len();
+    let raw = if n < 10 {
+        if n % 2 == 1 {
+            abs_weights[n / 2]
+        } else {
+            0.5 * (abs_weights[n / 2 - 1] + abs_weights[n / 2])
+        }
+    } else {
+        // Nearest-rank 90th percentile (0-indexed).
+        let idx = ((n * 90).div_ceil(100)).saturating_sub(1).min(n - 1);
+        abs_weights[idx]
+    };
+    raw.max(1.0)
+}
+
+/// Reusable generation-stamped **iterative post-order** DAG memo evaluator
+/// for marginal objective probes across arbitrary DAG depth (zero recursion).
+#[derive(Debug, Clone)]
+pub struct ObjEvalScratch {
+    memo_gen: Vec<u32>,
+    memo_val: Vec<i64>,
+    current_gen: u32,
+    stack: Vec<(ExtraId, bool)>,
+}
+
+impl ObjEvalScratch {
+    /// Allocate scratch buffers sized for `num_extras`.
+    pub fn new(num_extras: usize) -> Self {
+        Self {
+            memo_gen: vec![0; num_extras],
+            memo_val: vec![0; num_extras],
+            current_gen: 0,
+            stack: Vec::with_capacity(64),
+        }
+    }
+
+    /// Advance the memoization generation, resetting stamps on `u32::MAX` wraparound.
+    #[inline]
+    fn next_generation(&mut self) -> u32 {
+        if self.current_gen == u32::MAX {
+            self.memo_gen.fill(0);
+            self.current_gen = 1;
+        } else {
+            self.current_gen += 1;
+        }
+        self.current_gen
+    }
+
+    /// Evaluate the sum of epoch-indexed objective atoms for base variable `probe_var`
+    /// under candidate assignment `probe_var = probe_val`.
+    pub fn eval_var_atoms<B: Hash + Eq, E: Hash + Eq, C, O>(
+        &mut self,
+        model: &IrModel<B, E, C, O>,
+        compiled: &CompiledProblem,
+        state: &BoundTrail,
+        obj_index: &ObjectiveIndex,
+        probe_var: PropNodeId,
+        probe_val: i64,
+    ) -> f64 {
+        let atom_indices = obj_index.var_atoms(probe_var);
+        if atom_indices.is_empty() {
+            return 0.0;
+        }
+        let stamp = self.next_generation();
+        let mut total = 0.0f64;
+        for &atom_idx in atom_indices {
+            let atom = obj_index.atoms[atom_idx as usize];
+            let val = self.eval_node_with_gen(
+                model, compiled, state, probe_var, probe_val, atom.node, stamp,
+            );
+            total += atom.eff_weight * (val as f64);
+        }
+        total
+    }
+
+    /// Evaluate an arbitrary IR `node` at full DAG depth under `probe_var = probe_val`,
+    /// using a fresh memoization generation.
+    pub fn eval_node<B: Hash + Eq, E: Hash + Eq, C, O>(
+        &mut self,
+        model: &IrModel<B, E, C, O>,
+        compiled: &CompiledProblem,
+        state: &BoundTrail,
+        probe_var: PropNodeId,
+        probe_val: i64,
+        node: NodeId,
+    ) -> i64 {
+        let stamp = self.next_generation();
+        self.eval_node_with_gen(model, compiled, state, probe_var, probe_val, node, stamp)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn eval_node_with_gen<B: Hash + Eq, E: Hash + Eq, C, O>(
+        &mut self,
+        model: &IrModel<B, E, C, O>,
+        compiled: &CompiledProblem,
+        state: &BoundTrail,
+        probe_var: PropNodeId,
+        probe_val: i64,
+        root: NodeId,
+        stamp: u32,
+    ) -> i64 {
+        match root {
+            NodeId::Base(b) => base_node_val(state, probe_var, probe_val, b.index()),
+            NodeId::Extra(root_extra) => {
+                if let Some(fixed) = fixed_prop_extra(compiled, state, root_extra) {
+                    return fixed;
+                }
+                if self.memo_gen[root_extra.index()] == stamp {
+                    return self.memo_val[root_extra.index()];
+                }
+
+                // Iterative post-order DFS over the acyclic extra DAG (zero recursion).
+                self.stack.clear();
+                self.stack.push((root_extra, false));
+
+                while let Some((extra_id, expanded)) = self.stack.pop() {
+                    let e_idx = extra_id.index();
+                    if self.memo_gen[e_idx] == stamp {
+                        continue;
+                    }
+                    if let Some(fixed) = fixed_prop_extra(compiled, state, extra_id) {
+                        self.memo_val[e_idx] = fixed;
+                        self.memo_gen[e_idx] = stamp;
+                        continue;
+                    }
+
+                    if !expanded {
+                        self.stack.push((extra_id, true));
+                        match model.extra_def(extra_id) {
+                            ExtraDef::BoolAnd(slice) | ExtraDef::BoolOr(slice) => {
+                                for &lit in model.bool_lits(slice) {
+                                    self.push_child_if_needed(compiled, state, lit.node(), stamp);
+                                }
+                            }
+                            ExtraDef::BoolDot(slice) => {
+                                for &(a, b) in model.bool_pairs(slice) {
+                                    self.push_child_if_needed(compiled, state, a.node(), stamp);
+                                    self.push_child_if_needed(compiled, state, b.node(), stamp);
+                                }
+                            }
+                            ExtraDef::Reify(pred) => {
+                                for &(n, _) in model.lin_terms(pred.expr.terms) {
+                                    self.push_child_if_needed(compiled, state, n, stamp);
+                                }
+                            }
+                            ExtraDef::IntMin(slice) | ExtraDef::IntMax(slice) => {
+                                for &expr in model.lin_exprs(slice) {
+                                    for &(n, _) in model.lin_terms(expr.terms) {
+                                        self.push_child_if_needed(compiled, state, n, stamp);
+                                    }
+                                }
+                            }
+                            ExtraDef::MaxZero(expr) | ExtraDef::Abs(expr) => {
+                                for &(n, _) in model.lin_terms(expr.terms) {
+                                    self.push_child_if_needed(compiled, state, n, stamp);
+                                }
+                            }
+                        }
+                    } else {
+                        let val = self
+                            .eval_extra_now(model, compiled, state, probe_var, probe_val, extra_id);
+                        self.memo_val[e_idx] = val;
+                        self.memo_gen[e_idx] = stamp;
+                    }
+                }
+
+                self.memo_val[root_extra.index()]
+            }
+        }
+    }
+
+    #[inline]
+    fn push_child_if_needed(
+        &mut self,
+        compiled: &CompiledProblem,
+        state: &BoundTrail,
+        node: NodeId,
+        stamp: u32,
+    ) {
+        if let NodeId::Extra(child) = node {
+            let idx = child.index();
+            if self.memo_gen[idx] != stamp && fixed_prop_extra(compiled, state, child).is_none() {
+                self.stack.push((child, false));
+            }
+        }
+    }
+
+    #[inline]
+    fn read_node_val(
+        &self,
+        compiled: &CompiledProblem,
+        state: &BoundTrail,
+        probe_var: PropNodeId,
+        probe_val: i64,
+        node: NodeId,
+    ) -> i64 {
+        match node {
+            NodeId::Base(b) => base_node_val(state, probe_var, probe_val, b.index()),
+            NodeId::Extra(e) => {
+                if let Some(fixed) = fixed_prop_extra(compiled, state, e) {
+                    fixed
+                } else {
+                    self.memo_val[e.index()]
+                }
+            }
+        }
+    }
+
+    #[inline]
+    fn eval_lit(
+        &self,
+        compiled: &CompiledProblem,
+        state: &BoundTrail,
+        probe_var: PropNodeId,
+        probe_val: i64,
+        lit: BoolLit,
+    ) -> bool {
+        let v = self.read_node_val(compiled, state, probe_var, probe_val, lit.node());
+        match lit {
+            BoolLit::Pos(_) => v != 0,
+            BoolLit::Neg(_) => v == 0,
+        }
+    }
+
+    #[inline]
+    fn eval_lin_expr<B: Hash + Eq, E: Hash + Eq, C, O>(
+        &self,
+        model: &IrModel<B, E, C, O>,
+        compiled: &CompiledProblem,
+        state: &BoundTrail,
+        probe_var: PropNodeId,
+        probe_val: i64,
+        expr: LinExprRef,
+    ) -> i128 {
+        let mut acc = expr.constant as i128;
+        for &(node, coeff) in model.lin_terms(expr.terms) {
+            let v = self.read_node_val(compiled, state, probe_var, probe_val, node);
+            acc = acc.saturating_add((coeff as i128).saturating_mul(v as i128));
+        }
+        acc
+    }
+
+    fn eval_extra_now<B: Hash + Eq, E: Hash + Eq, C, O>(
+        &self,
+        model: &IrModel<B, E, C, O>,
+        compiled: &CompiledProblem,
+        state: &BoundTrail,
+        probe_var: PropNodeId,
+        probe_val: i64,
+        extra_id: ExtraId,
+    ) -> i64 {
+        match model.extra_def(extra_id) {
+            ExtraDef::BoolAnd(slice) => i64::from(
+                model
+                    .bool_lits(slice)
+                    .iter()
+                    .all(|&lit| self.eval_lit(compiled, state, probe_var, probe_val, lit)),
+            ),
+            ExtraDef::BoolOr(slice) => i64::from(
+                model
+                    .bool_lits(slice)
+                    .iter()
+                    .any(|&lit| self.eval_lit(compiled, state, probe_var, probe_val, lit)),
+            ),
+            ExtraDef::BoolDot(slice) => i64::from(model.bool_pairs(slice).iter().any(|&(a, b)| {
+                self.eval_lit(compiled, state, probe_var, probe_val, a)
+                    && self.eval_lit(compiled, state, probe_var, probe_val, b)
+            })),
+            ExtraDef::Reify(pred) => {
+                let lhs =
+                    self.eval_lin_expr(model, compiled, state, probe_var, probe_val, pred.expr);
+                let rhs = pred.rhs as i128;
+                let satisfied = match pred.op {
+                    CmpOp::Leq => lhs <= rhs,
+                    CmpOp::Geq => lhs >= rhs,
+                    CmpOp::Eq => lhs == rhs,
+                };
+                i64::from(satisfied)
+            }
+            ExtraDef::IntMin(slice) => {
+                let mut iter = model.lin_exprs(slice).iter();
+                let first = *iter.next().expect("IntMin must be non-empty");
+                let mut best =
+                    self.eval_lin_expr(model, compiled, state, probe_var, probe_val, first);
+                for &expr in iter {
+                    let v = self.eval_lin_expr(model, compiled, state, probe_var, probe_val, expr);
+                    if v < best {
+                        best = v;
+                    }
+                }
+                clamp_i128_to_i64(best)
+            }
+            ExtraDef::IntMax(slice) => {
+                let mut iter = model.lin_exprs(slice).iter();
+                let first = *iter.next().expect("IntMax must be non-empty");
+                let mut best =
+                    self.eval_lin_expr(model, compiled, state, probe_var, probe_val, first);
+                for &expr in iter {
+                    let v = self.eval_lin_expr(model, compiled, state, probe_var, probe_val, expr);
+                    if v > best {
+                        best = v;
+                    }
+                }
+                clamp_i128_to_i64(best)
+            }
+            ExtraDef::MaxZero(expr) => {
+                let v = self
+                    .eval_lin_expr(model, compiled, state, probe_var, probe_val, expr)
+                    .max(0);
+                clamp_i128_to_i64(v)
+            }
+            ExtraDef::Abs(expr) => {
+                let v = self
+                    .eval_lin_expr(model, compiled, state, probe_var, probe_val, expr)
+                    .saturating_abs();
+                clamp_i128_to_i64(v)
+            }
+        }
+    }
+}
+
+#[inline]
+fn clamp_i128_to_i64(v: i128) -> i64 {
+    v.clamp(i64::MIN as i128, i64::MAX as i128) as i64
+}
+
+#[inline]
+fn fixed_prop_extra(compiled: &CompiledProblem, state: &BoundTrail, extra: ExtraId) -> Option<i64> {
+    let prop_node = compiled.extra_to_prop[extra.index()]?;
+    let idx = prop_node.index();
+    let lo = state.lb[idx];
+    let hi = state.ub[idx];
+    if lo == hi { Some(lo) } else { None }
+}
+
+/// Neutral baseline value for a base variable during a marginal probe:
+/// - `probe_val` for the probed variable itself,
+/// - its fixed value if `lb == ub`,
+/// - `0` for an unfixed boolean `[0, 1]`,
+/// - overflow-safe midpoint `(lb + (ub - lb) / 2)` for an unfixed integer.
+#[inline]
+fn base_node_val(
+    state: &BoundTrail,
+    probe_var: PropNodeId,
+    probe_val: i64,
+    base_idx: usize,
+) -> i64 {
+    if base_idx == probe_var.index() {
+        return probe_val;
+    }
+    let lo = state.lb[base_idx];
+    let hi = state.ub[base_idx];
+    if lo == hi {
+        lo
+    } else if lo == 0 && hi == 1 {
+        0
+    } else {
+        ((lo as i128) + ((hi as i128) - (lo as i128)) / 2) as i64
+    }
+}
+
+/// Compute inter-epoch feasibility demand pressure favoring higher values of `node`.
+///
+/// Sums urgency `(|a| / (slack + 1)).min(1e6)` over active (`cond == 1` if `Implies`,
+/// `max_act > rhs`) canonical inequalities `sum a_i x_i <= rhs` with negative coefficient
+/// `a < 0` (originating from lower-bound constraints `sum c_i x_i >= R`):
+/// - directly incident to `node` via `compiled.node_constraints(node)`, AND
+/// - at 1 hop via monotone forward extras `compiled.node_fwd_extras(node)` (`BoolOr`,
+///   `BoolAnd`, and `BoolDot` with coupling `1.0` if an alive pair has a partner fixed to `1`,
+///   else `0.5` if an alive pair has an unfixed partner).
+pub fn demand_pressure(compiled: &CompiledProblem, state: &BoundTrail, node: PropNodeId) -> f64 {
+    let mut total = 0.0f64;
+
+    // 1. Direct negative-coefficient constraints on `node`.
+    for &(c, coeff) in compiled.node_constraints(node) {
+        if coeff < 0 {
+            total += constraint_demand_urgency(compiled, state, c, coeff);
+        }
+    }
+
+    // 2. 1-hop monotone forward extras consuming `node` positively.
+    let pos_lit = PropBoolLit::pos(node);
+    for &e in compiled.node_fwd_extras(node) {
+        let z = compiled.extra_node(e);
+        // Skip extras already fixed to 1 (satisfied) or 0 (cannot become 1).
+        if state.lb[z.index()] >= 1 || state.ub[z.index()] <= 0 {
+            continue;
+        }
+        let coupling = match compiled.extra_defs[e.index()] {
+            PropExtraDef::BoolOr { start, len } | PropExtraDef::BoolAnd { start, len } => {
+                if compiled.extra_lits(start, len).contains(&pos_lit) {
+                    1.0
+                } else {
+                    0.0
+                }
+            }
+            PropExtraDef::BoolDot { start, len } => {
+                let mut best = 0.0f64;
+                for &(a, b) in compiled.extra_pairs(start, len) {
+                    if a == pos_lit && b == pos_lit {
+                        best = 1.0;
+                        break;
+                    } else if a == pos_lit {
+                        let (b_lo, b_hi) = prop_lit_bounds(state, b);
+                        if b_lo == 1 {
+                            best = 1.0;
+                            break;
+                        } else if b_hi == 1 {
+                            best = best.max(0.5);
+                        }
+                    } else if b == pos_lit {
+                        let (a_lo, a_hi) = prop_lit_bounds(state, a);
+                        if a_lo == 1 {
+                            best = 1.0;
+                            break;
+                        } else if a_hi == 1 {
+                            best = best.max(0.5);
+                        }
+                    }
+                }
+                best
+            }
+            PropExtraDef::Reify(_)
+            | PropExtraDef::IntMin { .. }
+            | PropExtraDef::IntMax { .. }
+            | PropExtraDef::MaxZero(_)
+            | PropExtraDef::Abs(_) => 0.0,
+        };
+
+        if coupling > 0.0 {
+            let mut extra_urg = 0.0f64;
+            for &(c, coeff) in compiled.node_constraints(z) {
+                if coeff < 0 {
+                    extra_urg += constraint_demand_urgency(compiled, state, c, coeff);
+                }
+            }
+            total += coupling * extra_urg;
+        }
+    }
+
+    total
+}
+
+#[inline]
+fn prop_lit_bounds(state: &BoundTrail, lit: PropBoolLit) -> (i64, i64) {
+    let idx = lit.node.index();
+    let lo = state.lb[idx];
+    let hi = state.ub[idx];
+    if !lit.negated {
+        (lo, hi)
+    } else {
+        (1 - hi, 1 - lo)
+    }
+}
+
+#[inline]
+fn constraint_demand_urgency(
+    compiled: &CompiledProblem,
+    state: &BoundTrail,
+    c: ConstraintIdx,
+    coeff: i128,
+) -> f64 {
+    debug_assert!(coeff < 0);
+    let cc = compiled.constraints[c.index()];
+    if let Some(cond) = cc.cond {
+        let (cond_lo, _) = prop_lit_bounds(state, cond);
+        if cond_lo != 1 {
+            return 0.0;
+        }
+    }
+    if state.max_act[c.index()] <= cc.rhs {
+        return 0.0;
+    }
+    let slack = cc.rhs.saturating_sub(state.min_act[c.index()]).max(0);
+    let abs_a = (-coeff) as f64;
+    let denom = (slack as f64) + 1.0;
+    (abs_a / denom).min(1e6)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::propagator::Propagator;
+    use crate::types::{Epoch, EpochPlan};
+    use collomatique_model_ir::{
+        BoolLit, ConstraintExpr, IrBuilder, LinExprRef, LinPred, NodeId, ObjectiveWeight, VarKind,
+    };
+
+    #[test]
+    fn objective_index_coalesces_filters_by_epoch_and_scales() {
+        let mut b: IrBuilder<&str, &str, &str, &str> = IrBuilder::new();
+        let x0 = b.declare_base_var("x0", VarKind::Bool).unwrap();
+        let x1 = b.declare_base_var("x1", VarKind::Bool).unwrap();
+        let x2 = b.declare_base_var("x2", VarKind::Bool).unwrap();
+
+        // Constant extra (empty footprint) should be skipped.
+        let def_empty = b.extra_bool_or([]);
+        let empty_or = b.define_extra("empty_or", def_empty).unwrap();
+        let e_const = b.lin_expr([(NodeId::Extra(empty_or), 1)], 5);
+        b.add_objective_tagged(ObjectiveWeight::integer(50), e_const, "const");
+
+        // Zero weight should be skipped.
+        let e_x0 = b.lin_expr([(NodeId::Base(x0), 1)], 0);
+        b.add_objective_tagged(ObjectiveWeight::ZERO, e_x0, "zero");
+
+        // Coalesce x0 across two objectives: +10 and -3 => +7.
+        b.add_objective_tagged(ObjectiveWeight::integer(10), e_x0, "w1");
+        b.add_objective_tagged(ObjectiveWeight::integer(-3), e_x0, "w2");
+
+        // Cancelling objective on x2 (+5 and -5 => 0, dropped).
+        let e_x2 = b.lin_expr([(NodeId::Base(x2), 1)], 0);
+        b.add_objective_tagged(ObjectiveWeight::integer(5), e_x2, "cancel1");
+        b.add_objective_tagged(ObjectiveWeight::integer(-5), e_x2, "cancel2");
+
+        // Cross-epoch extra depending on x0 (epoch 0) and x1 (epoch 1) => max_epoch = 1.
+        let def_both = b.extra_bool_and([
+            BoolLit::Pos(NodeId::Base(x0)),
+            BoolLit::Pos(NodeId::Base(x1)),
+        ]);
+        let both = b.define_extra("both", def_both).unwrap();
+        let e_both = b.lin_expr([(NodeId::Extra(both), 1)], 0);
+        b.add_objective_tagged(ObjectiveWeight::integer(100), e_both, "cross");
+
+        let model = b.build().unwrap();
+        let both = model.extra_id(&"both").unwrap();
+        let plan = EpochPlan {
+            epochs: vec![
+                Epoch {
+                    label: "e0".to_string(),
+                    vars: vec![x0],
+                    visual_week: Some(0),
+                },
+                Epoch {
+                    label: "e1".to_string(),
+                    vars: vec![x1, x2],
+                    visual_week: Some(1),
+                },
+            ],
+        };
+        let compiled = CompiledProblem::compile(&model, &plan).unwrap();
+        let index = ObjectiveIndex::build(&model, &compiled);
+
+        assert_eq!(index.atoms.len(), 2);
+        assert_eq!(index.atoms[0].node, NodeId::Base(x0));
+        assert!((index.atoms[0].eff_weight - 7.0).abs() < 1e-12);
+        assert_eq!(index.atoms[0].max_epoch, 0);
+
+        assert_eq!(index.atoms[1].node, NodeId::Extra(both));
+        assert!((index.atoms[1].eff_weight - 100.0).abs() < 1e-12);
+        assert_eq!(index.atoms[1].max_epoch, 1);
+
+        // x0 is in epoch 0: sees atom 0 (max_epoch 0) ONLY, not atom 1 (max_epoch 1).
+        assert_eq!(index.var_atoms(PropNodeId::new(x0.as_u32())), &[0]);
+        // x1 is in epoch 1: sees atom 1 (max_epoch 1).
+        assert_eq!(index.var_atoms(PropNodeId::new(x1.as_u32())), &[1]);
+        // x2 has no surviving atoms.
+        assert!(index.var_atoms(PropNodeId::new(x2.as_u32())).is_empty());
+
+        // Median of [7.0, 100.0] = 53.5.
+        assert!((index.obj_scale - 53.5).abs() < 1e-12);
+    }
+
+    #[test]
+    fn obj_scale_p90_and_floor() {
+        let mut b: IrBuilder<usize, &str, &str, &str> = IrBuilder::new();
+        let vars: Vec<_> = (0..10)
+            .map(|i| b.declare_base_var(i, VarKind::Bool).unwrap())
+            .collect();
+        // 8 small weights (1.0) and 2 large weights (100.0) -> p90 (index 8) = 100.0.
+        for (i, &v) in vars.iter().enumerate() {
+            let e = b.lin_expr([(NodeId::Base(v), 1)], 0);
+            let w = if i < 8 { 1 } else { 100 };
+            b.add_objective_tagged(ObjectiveWeight::integer(w), e, "t");
+        }
+        let model = b.build().unwrap();
+        let compiled = CompiledProblem::compile(&model, &EpochPlan::single(&model)).unwrap();
+        let index = ObjectiveIndex::build(&model, &compiled);
+        assert!((index.obj_scale - 100.0).abs() < 1e-12);
+
+        // Empty objective model -> floored at 1.0.
+        let mut b2: IrBuilder<&str, &str, &str> = IrBuilder::new();
+        b2.declare_base_var("a", VarKind::Bool).unwrap();
+        let m2 = b2.build().unwrap();
+        let c2 = CompiledProblem::compile(&m2, &EpochPlan::single(&m2)).unwrap();
+        let idx2 = ObjectiveIndex::build(&m2, &c2);
+        assert!((idx2.obj_scale - 1.0).abs() < 1e-12);
+    }
+
+    #[test]
+    fn iterative_dag_eval_handles_all_8_extras_and_deep_chain() {
+        let mut b: IrBuilder<String, String, &str, &str> = IrBuilder::new();
+        let x = b
+            .declare_base_var("x".into(), VarKind::Int { min: -4, max: 6 })
+            .unwrap();
+        let y = b
+            .declare_base_var("y".into(), VarKind::Int { min: -2, max: 4 })
+            .unwrap();
+        let p = b.declare_base_var("p".into(), VarKind::Bool).unwrap();
+        let q = b.declare_base_var("q".into(), VarKind::Bool).unwrap();
+
+        let def_and =
+            b.extra_bool_and([BoolLit::Pos(NodeId::Base(p)), BoolLit::Neg(NodeId::Base(q))]);
+        let e_and = b.define_extra("and".into(), def_and).unwrap();
+        let def_or =
+            b.extra_bool_or([BoolLit::Pos(NodeId::Base(p)), BoolLit::Pos(NodeId::Base(q))]);
+        let e_or = b.define_extra("or".into(), def_or).unwrap();
+        let def_dot = b.extra_bool_dot([(
+            BoolLit::Pos(NodeId::Base(p)),
+            BoolLit::Pos(NodeId::Extra(e_or)),
+        )]);
+        let e_dot = b.define_extra("dot".into(), def_dot).unwrap();
+        let lx_plus_y = b.lin_expr([(NodeId::Base(x), 1), (NodeId::Base(y), 1)], 0);
+        let e_reify = b
+            .define_extra("reify".into(), ExtraDef::Reify(LinPred::geq(lx_plus_y, 3)))
+            .unwrap();
+        let l1 = b.lin_expr([(NodeId::Base(x), 1)], 0);
+        let l2 = b.lin_expr([(NodeId::Base(y), 2)], -1);
+        let def_min = b.extra_int_min([l1, l2]);
+        let e_min = b.define_extra("min".into(), def_min).unwrap();
+        let def_max = b.extra_int_max([l1, l2]);
+        let e_max = b.define_extra("max".into(), def_max).unwrap();
+        let l_diff = b.lin_expr([(NodeId::Base(x), 1), (NodeId::Base(y), -1)], -2);
+        let e_mz = b
+            .define_extra("mz".into(), ExtraDef::MaxZero(l_diff))
+            .unwrap();
+        let e_abs = b.define_extra("abs".into(), ExtraDef::Abs(l_diff)).unwrap();
+
+        for id in [e_and, e_or, e_dot, e_reify, e_min, e_max, e_mz, e_abs] {
+            b.force_extra(id);
+        }
+
+        // Build a 40-layer deep chain to verify full-depth iterative evaluation without recursion.
+        let mut prev = NodeId::Base(p);
+        let mut last_chain_id = None;
+        for layer in 0..40 {
+            let def_c = b.extra_bool_or([BoolLit::Pos(prev)]);
+            let next = b.define_extra(format!("chain_{layer}"), def_c).unwrap();
+            prev = NodeId::Extra(next);
+            last_chain_id = Some(next);
+        }
+        b.force_extra(last_chain_id.unwrap());
+
+        let model = b.build().unwrap();
+        let e_and = model.extra_id(&"and".into()).unwrap();
+        let e_or = model.extra_id(&"or".into()).unwrap();
+        let e_dot = model.extra_id(&"dot".into()).unwrap();
+        let e_reify = model.extra_id(&"reify".into()).unwrap();
+        let e_min = model.extra_id(&"min".into()).unwrap();
+        let e_max = model.extra_id(&"max".into()).unwrap();
+        let e_mz = model.extra_id(&"mz".into()).unwrap();
+        let e_abs = model.extra_id(&"abs".into()).unwrap();
+        let prev = NodeId::Extra(model.extra_id(&"chain_39".into()).unwrap());
+        let compiled = CompiledProblem::compile(&model, &EpochPlan::single(&model)).unwrap();
+        let state = BoundTrail::new(&compiled);
+        let mut scratch = ObjEvalScratch::new(model.num_extras());
+
+        // Baseline for unfixed y in [-2, 4] is midpoint 1; for unfixed q is 0.
+        let np = PropNodeId::new(p.as_u32());
+        let nx = PropNodeId::new(x.as_u32());
+
+        assert_eq!(
+            scratch.eval_node(&model, &compiled, &state, np, 1, NodeId::Extra(e_and)),
+            1
+        );
+        assert_eq!(
+            scratch.eval_node(&model, &compiled, &state, np, 0, NodeId::Extra(e_or)),
+            0
+        );
+        assert_eq!(
+            scratch.eval_node(&model, &compiled, &state, np, 1, NodeId::Extra(e_dot)),
+            1
+        );
+        assert_eq!(scratch.eval_node(&model, &compiled, &state, np, 1, prev), 1);
+        assert_eq!(scratch.eval_node(&model, &compiled, &state, np, 0, prev), 0);
+
+        // Probe x = 4 with y baseline = 1 => x + y = 5 >= 3 (reify = 1),
+        // l1 = 4, l2 = 2*1 - 1 = 1 => min = 1, max = 4, l_diff = 4 - 1 - 2 = 1 => mz = 1, abs = 1.
+        assert_eq!(
+            scratch.eval_node(&model, &compiled, &state, nx, 4, NodeId::Extra(e_reify)),
+            1
+        );
+        assert_eq!(
+            scratch.eval_node(&model, &compiled, &state, nx, 4, NodeId::Extra(e_min)),
+            1
+        );
+        assert_eq!(
+            scratch.eval_node(&model, &compiled, &state, nx, 4, NodeId::Extra(e_max)),
+            4
+        );
+        assert_eq!(
+            scratch.eval_node(&model, &compiled, &state, nx, 4, NodeId::Extra(e_mz)),
+            1
+        );
+        assert_eq!(
+            scratch.eval_node(&model, &compiled, &state, nx, 4, NodeId::Extra(e_abs)),
+            1
+        );
+
+        // Probe x = -3 with y baseline = 1 => l_diff = -3 - 1 - 2 = -6 => mz = 0, abs = 6.
+        assert_eq!(
+            scratch.eval_node(&model, &compiled, &state, nx, -3, NodeId::Extra(e_mz)),
+            0
+        );
+        assert_eq!(
+            scratch.eval_node(&model, &compiled, &state, nx, -3, NodeId::Extra(e_abs)),
+            6
+        );
+    }
+
+    #[test]
+    fn demand_pressure_covers_direct_implies_and_1hop_bool_dot() {
+        let mut b: IrBuilder<&str, &str, &str> = IrBuilder::new();
+        let sig = b.declare_base_var("sig", VarKind::Bool).unwrap();
+        let gii0 = b.declare_base_var("gii0", VarKind::Bool).unwrap();
+        let gii1 = b.declare_base_var("gii1", VarKind::Bool).unwrap();
+        let cond = b.declare_base_var("cond", VarKind::Bool).unwrap();
+
+        // StudentAtInterrogation_0 = BoolDot([(sig, gii0)])
+        let def0 = b.extra_bool_dot([(
+            BoolLit::Pos(NodeId::Base(sig)),
+            BoolLit::Pos(NodeId::Base(gii0)),
+        )]);
+        let sai0 = b.define_extra("sai0", def0).unwrap();
+        let def1 = b.extra_bool_dot([(
+            BoolLit::Pos(NodeId::Base(sig)),
+            BoolLit::Pos(NodeId::Base(gii1)),
+        )]);
+        let sai1 = b.define_extra("sai1", def1).unwrap();
+
+        // Periodicity lower bound: sai0 + sai1 >= 1
+        let e_per = b.lin_expr([(NodeId::Extra(sai0), 1), (NodeId::Extra(sai1), 1)], 0);
+        b.add_constraint(ConstraintExpr::Linear(LinPred::geq(e_per, 1)), "per");
+
+        // Conditional lower bound: cond => gii0 + gii1 >= 1
+        let e_imp = b.lin_expr([(NodeId::Base(gii0), 1), (NodeId::Base(gii1), 1)], 0);
+        b.add_constraint(
+            ConstraintExpr::Implies {
+                cond: BoolLit::Pos(NodeId::Base(cond)),
+                target: LinPred::geq(e_imp, 1),
+            },
+            "imp",
+        );
+        // Dummy constant expr usage check
+        let _ = LinExprRef::ZERO;
+
+        let model = b.build().unwrap();
+        let compiled = CompiledProblem::compile(&model, &EpochPlan::single(&model)).unwrap();
+        let mut prop = Propagator::new(&compiled);
+        prop.propagate_root(&compiled).unwrap();
+
+        let n_sig = PropNodeId::new(sig.as_u32());
+        let n_gii0 = PropNodeId::new(gii0.as_u32());
+        let n_cond = PropNodeId::new(cond.as_u32());
+
+        // Initially sig and gii0 are unfixed, cond is unfixed (inactive).
+        // For gii0: 1-hop BoolDot with unfixed partner sig gives coupling 0.5.
+        // Periodicity constraint: -sai0 - sai1 <= -1 -> min_act = -2, rhs = -1 => slack = 1 => urgency = 1 / 2 = 0.5.
+        // Total for gii0 = 0.5 * 0.5 = 0.25.
+        let p_before = demand_pressure(&compiled, &prop.state, n_gii0);
+        assert!((p_before - 0.25).abs() < 1e-12, "got {p_before}");
+
+        // Fix sig = 1 -> partner is now fixed to 1 -> coupling becomes 1.0 => urgency = 0.5.
+        prop.push_level();
+        prop.assign_and_propagate(&compiled, n_sig, 1).unwrap();
+        let p_sig1 = demand_pressure(&compiled, &prop.state, n_gii0);
+        assert!((p_sig1 - 0.5).abs() < 1e-12, "got {p_sig1}");
+
+        // Also fix cond = 1 -> direct Implies constraint becomes active (slack = 1 => +0.5 => total 1.0).
+        prop.push_level();
+        prop.assign_and_propagate(&compiled, n_cond, 1).unwrap();
+        let p_cond1 = demand_pressure(&compiled, &prop.state, n_gii0);
+        assert!((p_cond1 - 1.0).abs() < 1e-12, "got {p_cond1}");
+
+        // Fix gii0 = 1 -> both constraints become entailed (max_act <= rhs) => pressure drops to 0.
+        prop.push_level();
+        prop.assign_and_propagate(&compiled, n_gii0, 1).unwrap();
+        let p_entailed = demand_pressure(&compiled, &prop.state, n_gii0);
+        assert!(p_entailed.abs() < 1e-12, "got {p_entailed}");
+    }
+}
