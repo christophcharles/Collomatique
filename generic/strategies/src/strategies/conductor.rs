@@ -1336,7 +1336,7 @@ impl Strategy for ConductorStrategy {
                 // the single-threaded await point guarantee `workers.next()` yields `Some` here).
                 // Drain any coalesced wakes and re-run the loop top, which tops up idle slots with
                 // fuzzy exploration around the fresh incumbent.
-                while let Ok(Some(())) = wake_rx.try_next() {}
+                while wake_rx.try_recv().is_ok() {}
                 continue;
             };
             let worker_result = match end {
@@ -1620,7 +1620,7 @@ mod tests {
             },
         );
         assert!(improved);
-        assert!(matches!(wake_rx.try_next(), Ok(Some(()))));
+        assert!(wake_rx.try_recv().is_ok());
 
         // A dominated update (worse objective) does not improve the incumbent: no wake.
         let improved = fold_and_maybe_wake(
@@ -1635,8 +1635,8 @@ mod tests {
             },
         );
         assert!(!improved);
-        // Empty channel -> `try_next` reports the disconnected-but-empty `Err` case.
-        assert!(wake_rx.try_next().is_err());
+        // Empty channel -> `try_recv` reports an error (empty).
+        assert!(wake_rx.try_recv().is_err());
 
         // A better incumbent wakes again.
         let improved = fold_and_maybe_wake(
@@ -1651,7 +1651,7 @@ mod tests {
             },
         );
         assert!(improved);
-        assert!(matches!(wake_rx.try_next(), Ok(Some(()))));
+        assert!(wake_rx.try_recv().is_ok());
     }
 
     #[test]
@@ -1661,11 +1661,11 @@ mod tests {
             wake_tx.unbounded_send(()).unwrap();
         }
         let mut drained = 0;
-        while let Ok(Some(())) = wake_rx.try_next() {
+        while wake_rx.try_recv().is_ok() {
             drained += 1;
         }
         assert_eq!(drained, 3);
-        assert!(wake_rx.try_next().is_err());
+        assert!(wake_rx.try_recv().is_err());
     }
 
     #[test]
