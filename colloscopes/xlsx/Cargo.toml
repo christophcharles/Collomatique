@@ -7,11 +7,11 @@ authors.workspace = true
 [dependencies]
 collomatique-state-colloscopes = { path = "../../colloscopes/state-colloscopes" }
 chrono.workspace = true
-rust_xlsxwriter = "0.93"
+rust_xlsxwriter = "0.107"
 
 [dev-dependencies]
 collomatique-state = { path = "../../generic/state" }
 collomatique-time = { path = "../../generic/time" }
 non-empty-string.workspace = true
 quick-xml = "0.41"
-zip = { version = "7.2", default-features = false, features = ["deflate"] }
+zip = { version = "9", default-features = false, features = ["deflate"] }
