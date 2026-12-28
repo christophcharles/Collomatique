@@ -27,8 +27,8 @@ pub use errors::{
 };
 pub use eval::{CompiledEvaluator, EvalScratch};
 pub use ilp::{
-    IlpConstraintSource, IlpVar, lower_to_ilp_problem, lower_to_modeler_model,
-    lower_to_modeler_model_with_log,
+    IlpColumnMap, IlpConstraintSource, IlpVar, lower_to_ilp_problem,
+    lower_to_ilp_problem_with_desc, lower_to_modeler_model, lower_to_modeler_model_with_log,
 };
 pub use model::IrModel;
 pub use polarity::{Polarity, analyze_polarities, constraint_reachable_extras};
