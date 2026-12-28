@@ -3083,4 +3083,552 @@ mod tests {
         assert!(!engine.epoch_culprit_vars.contains(&vu2));
         assert!(!engine.epoch_culprit_vars.contains(&vu3));
     }
+
+    #[test]
+    fn lns_repair_restores_bound_trail_bit_exact_to_level_zero() {
+        use crate::types::Epoch;
+        use collomatique_model_ir::{
+            BoolLit, ConstraintExpr, ExtraDef, IrBuilder, LinPred, NodeId, ObjectiveWeight, VarKind,
+        };
+
+        fn propagate_root_and_mark_fixed<B, E, C, O>(
+            engine: &mut SearchEngine<'_, B, E, C, O>,
+            compiled: &CompiledProblem,
+        ) where
+            B: Hash + Eq,
+            E: Hash + Eq,
+        {
+            engine.prop.propagate_root(compiled).unwrap();
+            for i in 0..compiled.num_base_vars {
+                engine.root_fixed_mask[i] = engine.prop.state.lb[i] == engine.prop.state.ub[i];
+            }
+        }
+
+        #[derive(Debug, PartialEq, Eq)]
+        struct TrailSnapshot {
+            lb: Vec<i64>,
+            ub: Vec<i64>,
+            lb_level: Vec<u32>,
+            ub_level: Vec<u32>,
+            lb_reason: Vec<ConflictSource>,
+            ub_reason: Vec<ConflictSource>,
+            min_act: Vec<i128>,
+            max_act: Vec<i128>,
+            lb_act: Vec<i128>,
+        }
+
+        fn capture_snapshot<B, E, C, O>(engine: &SearchEngine<'_, B, E, C, O>) -> TrailSnapshot
+        where
+            B: Hash + Eq,
+            E: Hash + Eq,
+        {
+            TrailSnapshot {
+                lb: engine.prop.state.lb.clone(),
+                ub: engine.prop.state.ub.clone(),
+                lb_level: engine.prop.state.lb_level.clone(),
+                ub_level: engine.prop.state.ub_level.clone(),
+                lb_reason: engine.prop.state.lb_reason.clone(),
+                ub_reason: engine.prop.state.ub_reason.clone(),
+                min_act: engine.prop.state.min_act.clone(),
+                max_act: engine.prop.state.max_act.clone(),
+                lb_act: engine.prop.state.lb_act.clone(),
+            }
+        }
+
+        fn assert_restored_bit_exact<B, E, C, O>(
+            engine: &SearchEngine<'_, B, E, C, O>,
+            expected: &TrailSnapshot,
+            context: &str,
+        ) where
+            B: Hash + Eq,
+            E: Hash + Eq,
+        {
+            assert_eq!(engine.prop.current_level(), 0, "{context}: current_level");
+            assert!(
+                engine.prop.state.trail.is_empty(),
+                "{context}: trail non-empty"
+            );
+            assert!(
+                engine.prop.state.level_marks.is_empty(),
+                "{context}: level_marks non-empty"
+            );
+            assert!(
+                engine.prop.state.level_epoch.is_empty(),
+                "{context}: level_epoch non-empty"
+            );
+            assert!(engine.prop.queues_empty(), "{context}: queues not empty");
+            assert_eq!(engine.base_level, 0, "{context}: base_level != 0");
+            assert!(
+                engine.choice_stack.is_empty(),
+                "{context}: choice_stack non-empty"
+            );
+            assert!(
+                engine.prop.state.epoch_level_start.iter().all(|&l| l == 0),
+                "{context}: epoch_level_start not all zero: {:?}",
+                engine.prop.state.epoch_level_start
+            );
+            assert_eq!(engine.prop.state.lb, expected.lb, "{context}: lb");
+            assert_eq!(engine.prop.state.ub, expected.ub, "{context}: ub");
+            assert_eq!(
+                engine.prop.state.lb_level, expected.lb_level,
+                "{context}: lb_level"
+            );
+            assert_eq!(
+                engine.prop.state.ub_level, expected.ub_level,
+                "{context}: ub_level"
+            );
+            assert_eq!(
+                engine.prop.state.lb_reason, expected.lb_reason,
+                "{context}: lb_reason"
+            );
+            assert_eq!(
+                engine.prop.state.ub_reason, expected.ub_reason,
+                "{context}: ub_reason"
+            );
+            assert_eq!(
+                engine.prop.state.min_act, expected.min_act,
+                "{context}: min_act"
+            );
+            assert_eq!(
+                engine.prop.state.max_act, expected.max_act,
+                "{context}: max_act"
+            );
+            assert_eq!(
+                engine.prop.state.lb_act, expected.lb_act,
+                "{context}: lb_act"
+            );
+        }
+
+        // Model A: 3 epochs of 3x3 exact matching + 1 root-fixed var + cross-epoch BoolAnd
+        // penalty, exercising ImprovedBest, NoImprovement, callback Stopped, max_nodes Stopped,
+        // and multi-iteration run_lns_round.
+        const G: usize = 3;
+        const S: usize = 3;
+        const W: usize = 3;
+
+        let mut b: IrBuilder<String, String, String, String> = IrBuilder::new();
+        let rf = b
+            .declare_base_var("root_fixed".into(), VarKind::Bool)
+            .unwrap();
+        let e_rf = b.lin_expr([(NodeId::Base(rf), 1)], 0);
+        b.add_constraint(
+            ConstraintExpr::Linear(LinPred::eq(e_rf, 1)),
+            "fix_rf".into(),
+        );
+
+        let mut x = vec![vec![vec![None; W]; S]; G];
+        let mut epoch_vars = vec![Vec::new(); W];
+        epoch_vars[0].push(rf);
+        for (g, g_arr) in x.iter_mut().enumerate() {
+            for (s, s_arr) in g_arr.iter_mut().enumerate() {
+                for (w, cell) in s_arr.iter_mut().enumerate() {
+                    let v = b
+                        .declare_base_var(format!("x_{g}_{s}_{w}"), VarKind::Bool)
+                        .unwrap();
+                    *cell = Some(v);
+                    epoch_vars[w].push(v);
+                }
+            }
+        }
+        let xv = |g: usize, s: usize, w: usize| x[g][s][w].unwrap();
+
+        // Exact matching per week: each group gets 1 slot, each slot gets <= 1 group.
+        for w in 0..W {
+            for g in 0..G {
+                let terms: Vec<_> = (0..S).map(|s| (NodeId::Base(xv(g, s, w)), 1)).collect();
+                let e = b.lin_expr(terms, 0);
+                b.add_constraint(
+                    ConstraintExpr::Linear(LinPred::eq(e, 1)),
+                    format!("dem_{g}_{w}"),
+                );
+            }
+            for s in 0..S {
+                let terms: Vec<_> = (0..G).map(|g| (NodeId::Base(xv(g, s, w)), 1)).collect();
+                let e = b.lin_expr(terms, 0);
+                b.add_constraint(
+                    ConstraintExpr::Linear(LinPred::leq(e, 1)),
+                    format!("cap_{s}_{w}"),
+                );
+            }
+        }
+
+        // Objective: prefer diagonal s == g in every week (cost 0 on diagonal, +10 off-diagonal),
+        // plus a cross-epoch BoolAnd repeat penalty (+30) between consecutive weeks on same (g, s).
+        for w in 0..W {
+            for g in 0..G {
+                for s in 0..S {
+                    if s != g {
+                        let e = b.lin_expr([(NodeId::Base(xv(g, s, w)), 1)], 0);
+                        b.add_objective_tagged(
+                            ObjectiveWeight::integer(10),
+                            e,
+                            format!("offdiag_{g}_{s}_{w}"),
+                        );
+                    }
+                }
+            }
+        }
+        for w in 0..(W - 1) {
+            for g in 0..G {
+                for s in 0..S {
+                    let lits = b.bool_lits([
+                        BoolLit::Pos(NodeId::Base(xv(g, s, w))),
+                        BoolLit::Pos(NodeId::Base(xv(g, s, w + 1))),
+                    ]);
+                    let ex = b
+                        .define_extra(format!("rep_{g}_{s}_{w}"), ExtraDef::BoolAnd(lits))
+                        .unwrap();
+                    let e = b.lin_expr([(NodeId::Extra(ex), 1)], 0);
+                    b.add_objective_tagged(
+                        ObjectiveWeight::integer(30),
+                        e,
+                        format!("pen_rep_{g}_{s}_{w}"),
+                    );
+                }
+            }
+        }
+
+        let model = b.build().unwrap();
+        let plan = EpochPlan {
+            epochs: epoch_vars
+                .into_iter()
+                .enumerate()
+                .map(|(w, vars)| Epoch {
+                    label: format!("E{w}"),
+                    vars,
+                    visual_week: Some(w),
+                })
+                .collect(),
+        };
+        let compiled = CompiledProblem::compile(&model, &plan).unwrap();
+        let obj_index = ObjectiveIndex::build(&model, &compiled);
+        let evaluator = CompiledEvaluator::from_model(&model);
+        let mut eval_scratch = evaluator.new_scratch();
+
+        // Build a suboptimal feasible incumbent: shifted permutation s = (g + 1) % 3 in all weeks
+        // (off-diagonal in every week AND consecutive repeats in every adjacent pair -> high cost).
+        let mut subopt_vals = vec![0i64; compiled.num_base_vars];
+        subopt_vals[rf.index()] = 1;
+        for w in 0..W {
+            for g in 0..G {
+                subopt_vals[xv(g, (g + 1) % S, w).index()] = 1;
+            }
+        }
+        assert!(
+            evaluator
+                .is_feasible(&subopt_vals, &mut eval_scratch)
+                .unwrap()
+        );
+        let subopt_obj = evaluator
+            .eval_objective(&subopt_vals, &mut eval_scratch)
+            .unwrap();
+
+        // Build a locally optimal epoch-0 assignment when epochs 1 & 2 are pinned to shifted (g+1)%3:
+        // epoch 0 diagonal s == g has offdiag=0 and rep(w=0,1)=0 (globally minimum cost on E0 = 0!).
+        let mut e0_opt_vals = subopt_vals.clone();
+        for g in 0..G {
+            for s in 0..S {
+                e0_opt_vals[xv(g, s, 0).index()] = i64::from(s == g);
+            }
+        }
+        assert!(
+            evaluator
+                .is_feasible(&e0_opt_vals, &mut eval_scratch)
+                .unwrap()
+        );
+        let e0_opt_obj = evaluator
+            .eval_objective(&e0_opt_vals, &mut eval_scratch)
+            .unwrap();
+        assert!(e0_opt_obj < subopt_obj);
+
+        let base_cfg = HeuristicConfig {
+            seed: 0xABCD_1234,
+            initial_noise: 0.0,
+            snapshot_interval_ms: 0,
+            ..Default::default()
+        };
+        let mut engine = SearchEngine::new(&model, &compiled, &obj_index, &evaluator, &base_cfg);
+        propagate_root_and_mark_fixed(&mut engine, &compiled);
+        assert!(engine.root_fixed_mask[rf.index()]);
+        assert_eq!(engine.root_fixed_mask.iter().filter(|&&f| f).count(), 1);
+        let root_snap = capture_snapshot(&engine);
+        assert_restored_bit_exact(&engine, &root_snap, "post-propagate_root");
+
+        // --- Outcome 1: ImprovedBest ---
+        engine.phase = SolverPhase::Lns;
+        engine.best_solution = Some(IncumbentSolution {
+            base_values: subopt_vals.clone(),
+            objective: subopt_obj,
+            stats: engine.stats.clone(),
+        });
+        engine.stats.best_objective = Some(subopt_obj);
+        let mut lns = LnsState::new(
+            &compiled,
+            &obj_index,
+            &engine.root_fixed_mask,
+            &subopt_vals,
+            subopt_obj,
+        );
+        lns.free_mask.fill(false);
+        for &node in &compiled.epochs[0].vars {
+            if !engine.root_fixed_mask[node.index()] {
+                lns.free_mask[node.index()] = true;
+            }
+        }
+        engine.stats.lns_iterations += 1;
+        let out_improved = engine
+            .run_single_lns_repair(&mut lns, &CancelToken::new(), &mut |_| {})
+            .unwrap();
+        assert_eq!(out_improved, RepairOutcome::ImprovedBest);
+        assert_restored_bit_exact(&engine, &root_snap, "after ImprovedBest");
+
+        // --- Outcome 2a: NoImprovement (0-DOF forced by pinning) ---
+        lns.free_mask.fill(false);
+        lns.free_mask[xv(0, 0, 0).index()] = true;
+        engine.stats.lns_iterations += 1;
+        let out_forced = engine
+            .run_single_lns_repair(&mut lns, &CancelToken::new(), &mut |_| {})
+            .unwrap();
+        assert_eq!(
+            out_forced,
+            RepairOutcome::NoImprovement {
+                locally_exhausted: true
+            }
+        );
+        assert_restored_bit_exact(&engine, &root_snap, "after NoImprovement (0-DOF)");
+
+        // --- Outcome 2b: NoImprovement (DFS explores non-trivial already-optimal epoch) ---
+        // Working & best are `e0_opt_vals`; freeing only epoch 0 has unique optimum == working_values
+        // (cost 0 on E0 vs >= 20 for any other matching in E0).
+        lns.reseed(&e0_opt_vals, e0_opt_obj);
+        engine.best_solution = Some(IncumbentSolution {
+            base_values: e0_opt_vals.clone(),
+            objective: e0_opt_obj,
+            stats: engine.stats.clone(),
+        });
+        engine.stats.best_objective = Some(e0_opt_obj);
+        lns.free_mask.fill(false);
+        for &node in &compiled.epochs[0].vars {
+            if !engine.root_fixed_mask[node.index()] {
+                lns.free_mask[node.index()] = true;
+            }
+        }
+        let nodes_before_no_impr = engine.stats.nodes;
+        engine.stats.lns_iterations += 1;
+        let out_no_impr = engine
+            .run_single_lns_repair(&mut lns, &CancelToken::new(), &mut |_| {})
+            .unwrap();
+        assert!(
+            matches!(out_no_impr, RepairOutcome::NoImprovement { .. }),
+            "expected NoImprovement on unique optimal E0, got {out_no_impr:?}"
+        );
+        assert!(engine.stats.nodes > nodes_before_no_impr);
+        assert_restored_bit_exact(&engine, &root_snap, "after NoImprovement (DFS)");
+
+        // --- Outcome 3a: Stopped via callback CancelToken mid-repair ---
+        lns.reseed(&subopt_vals, subopt_obj);
+        engine.best_solution = Some(IncumbentSolution {
+            base_values: subopt_vals.clone(),
+            objective: subopt_obj,
+            stats: engine.stats.clone(),
+        });
+        engine.stats.best_objective = Some(subopt_obj);
+        lns.free_mask.fill(false);
+        for ep in 0..2 {
+            for &node in &compiled.epochs[ep].vars {
+                if !engine.root_fixed_mask[node.index()] {
+                    lns.free_mask[node.index()] = true;
+                }
+            }
+        }
+        let cancel_cb_tok = CancelToken::new();
+        let cancel_cb = cancel_cb_tok.clone();
+        engine.stats.lns_iterations += 1;
+        let out_cancel = engine
+            .run_single_lns_repair(&mut lns, &cancel_cb_tok, &mut |ev| {
+                if matches!(ev, IrSolverEvent::Incumbent(_) | IrSolverEvent::Snapshot(_)) {
+                    cancel_cb.cancel();
+                }
+            })
+            .unwrap();
+        assert_eq!(out_cancel, RepairOutcome::Stopped);
+        assert!(cancel_cb_tok.is_cancelled());
+        assert_restored_bit_exact(&engine, &root_snap, "after Stopped (callback CancelToken)");
+
+        // --- Outcome 3b: Stopped mid-branching via max_nodes: Some(2) ---
+        let max_nodes_cfg = HeuristicConfig {
+            seed: 0xABCD_1234,
+            initial_noise: 0.0,
+            max_nodes: Some(2),
+            ..Default::default()
+        };
+        let mut engine_mn =
+            SearchEngine::new(&model, &compiled, &obj_index, &evaluator, &max_nodes_cfg);
+        propagate_root_and_mark_fixed(&mut engine_mn, &compiled);
+        assert!(engine_mn.root_fixed_mask[rf.index()]);
+        let root_snap_mn = capture_snapshot(&engine_mn);
+        engine_mn.phase = SolverPhase::Lns;
+        engine_mn.best_solution = Some(IncumbentSolution {
+            base_values: subopt_vals.clone(),
+            objective: subopt_obj,
+            stats: engine_mn.stats.clone(),
+        });
+        engine_mn.stats.best_objective = Some(subopt_obj);
+        let mut lns_mn = LnsState::new(
+            &compiled,
+            &obj_index,
+            &engine_mn.root_fixed_mask,
+            &subopt_vals,
+            subopt_obj,
+        );
+        lns_mn.free_mask.fill(true);
+        for (i, &rf_flag) in engine_mn.root_fixed_mask.iter().enumerate() {
+            if rf_flag {
+                lns_mn.free_mask[i] = false;
+            }
+        }
+        engine_mn.stats.lns_iterations += 1;
+        let out_max_nodes = engine_mn
+            .run_single_lns_repair(&mut lns_mn, &CancelToken::new(), &mut |_| {})
+            .unwrap();
+        assert_eq!(out_max_nodes, RepairOutcome::Stopped);
+        assert_eq!(engine_mn.stats.nodes, 2);
+        assert_restored_bit_exact(&engine_mn, &root_snap_mn, "after Stopped (max_nodes=2)");
+
+        // --- Outcome 4: BudgetExhausted via lns_repair_backtrack_budget: 1 ---
+        // Trap model:
+        //   E0: trap in {0, 1}, objective -100 * trap (greedy picks trap = 1 first).
+        //   E1: p0, p1, p2 in {0, 1} with p0+p1 >= 1, p1+p2 >= 1, p0+p2 >= 1,
+        //       and `trap => p0 + p1 + p2 <= 1`.
+        // Root propagation leaves all 4 variables unfixed. Deciding trap=1 then p0=1 forces
+        // p1=0, p2=0 -> conflicts on p1+p2 >= 1 -> hits repair_bt == 1 == bt_budget before
+        // any solution is found -> deterministic RepairOutcome::BudgetExhausted!
+        let mut bt: IrBuilder<&str, &str, &str, &str> = IrBuilder::new();
+        let trap = bt.declare_base_var("trap", VarKind::Bool).unwrap();
+        let p0 = bt.declare_base_var("p0", VarKind::Bool).unwrap();
+        let p1 = bt.declare_base_var("p1", VarKind::Bool).unwrap();
+        let p2 = bt.declare_base_var("p2", VarKind::Bool).unwrap();
+
+        let e_obj = bt.lin_expr([(NodeId::Base(trap), 1)], 0);
+        bt.add_objective_tagged(ObjectiveWeight::integer(-100), e_obj, "prefer_trap_1");
+
+        let e01 = bt.lin_expr([(NodeId::Base(p0), 1), (NodeId::Base(p1), 1)], 0);
+        let e12 = bt.lin_expr([(NodeId::Base(p1), 1), (NodeId::Base(p2), 1)], 0);
+        let e02 = bt.lin_expr([(NodeId::Base(p0), 1), (NodeId::Base(p2), 1)], 0);
+        bt.add_constraint(ConstraintExpr::Linear(LinPred::geq(e01, 1)), "c01");
+        bt.add_constraint(ConstraintExpr::Linear(LinPred::geq(e12, 1)), "c12");
+        bt.add_constraint(ConstraintExpr::Linear(LinPred::geq(e02, 1)), "c02");
+
+        let e012 = bt.lin_expr(
+            [
+                (NodeId::Base(p0), 1),
+                (NodeId::Base(p1), 1),
+                (NodeId::Base(p2), 1),
+            ],
+            0,
+        );
+        bt.add_constraint(
+            ConstraintExpr::Implies {
+                cond: BoolLit::Pos(NodeId::Base(trap)),
+                target: LinPred::leq(e012, 1),
+            },
+            "trap_cap",
+        );
+
+        let bt_model = bt.build().unwrap();
+        let bt_plan = EpochPlan {
+            epochs: vec![
+                Epoch {
+                    label: "TrapE0".into(),
+                    vars: vec![trap],
+                    visual_week: Some(0),
+                },
+                Epoch {
+                    label: "TrapE1".into(),
+                    vars: vec![p0, p1, p2],
+                    visual_week: Some(1),
+                },
+            ],
+        };
+        let bt_compiled = CompiledProblem::compile(&bt_model, &bt_plan).unwrap();
+        let bt_obj_index = ObjectiveIndex::build(&bt_model, &bt_compiled);
+        let bt_eval = CompiledEvaluator::from_model(&bt_model);
+        let mut bt_scratch = bt_eval.new_scratch();
+        let bt_init_vals = vec![0, 1, 1, 0];
+        assert!(bt_eval.is_feasible(&bt_init_vals, &mut bt_scratch).unwrap());
+        let bt_init_obj = bt_eval
+            .eval_objective(&bt_init_vals, &mut bt_scratch)
+            .unwrap();
+
+        let bt_cfg = HeuristicConfig {
+            seed: 0x5555,
+            initial_noise: 0.0,
+            lns_repair_backtrack_budget: 1,
+            ..Default::default()
+        };
+        let mut bt_engine =
+            SearchEngine::new(&bt_model, &bt_compiled, &bt_obj_index, &bt_eval, &bt_cfg);
+        propagate_root_and_mark_fixed(&mut bt_engine, &bt_compiled);
+        assert!(bt_engine.root_fixed_mask.iter().all(|&f| !f));
+        let bt_root_snap = capture_snapshot(&bt_engine);
+        bt_engine.phase = SolverPhase::Lns;
+        bt_engine.best_solution = Some(IncumbentSolution {
+            base_values: bt_init_vals.clone(),
+            objective: bt_init_obj,
+            stats: bt_engine.stats.clone(),
+        });
+        bt_engine.stats.best_objective = Some(bt_init_obj);
+        let mut bt_lns = LnsState::new(
+            &bt_compiled,
+            &bt_obj_index,
+            &bt_engine.root_fixed_mask,
+            &bt_init_vals,
+            bt_init_obj,
+        );
+        bt_lns.free_mask.fill(true);
+        bt_engine.stats.lns_iterations += 1;
+        let out_budget = bt_engine
+            .run_single_lns_repair(&mut bt_lns, &CancelToken::new(), &mut |_| {})
+            .unwrap();
+        assert_eq!(out_budget, RepairOutcome::BudgetExhausted);
+        assert_restored_bit_exact(&bt_engine, &bt_root_snap, "after BudgetExhausted");
+
+        // --- Multi-iteration `run_lns_round` check on Model A ---
+        let round_cfg = HeuristicConfig {
+            seed: 0xDEAD_BEEF,
+            max_restarts: Some(1),
+            snapshot_interval_ms: 0,
+            ..Default::default()
+        };
+        let mut round_engine =
+            SearchEngine::new(&model, &compiled, &obj_index, &evaluator, &round_cfg);
+        propagate_root_and_mark_fixed(&mut round_engine, &compiled);
+        assert!(round_engine.root_fixed_mask[rf.index()]);
+        let round_root_snap = capture_snapshot(&round_engine);
+        round_engine.search_incomplete = true;
+        round_engine.best_solution = Some(IncumbentSolution {
+            base_values: subopt_vals.clone(),
+            objective: subopt_obj,
+            stats: round_engine.stats.clone(),
+        });
+        round_engine.stats.best_objective = Some(subopt_obj);
+        round_engine.enter_or_reseed_lns(&subopt_vals, subopt_obj);
+        let round_res = round_engine
+            .run_lns_round(&CancelToken::new(), &mut |_| {})
+            .unwrap();
+        assert!(
+            round_res.is_none(),
+            "expected bounded LNS round to finish cleanly"
+        );
+        assert!(
+            round_engine.stats.lns_iterations >= 10,
+            "expected multi-iteration LNS round, got {} iters",
+            round_engine.stats.lns_iterations
+        );
+        assert!(
+            round_engine.stats.lns_improvements >= 1,
+            "expected LNS round to improve suboptimal incumbent"
+        );
+        assert_restored_bit_exact(&round_engine, &round_root_snap, "after run_lns_round");
+    }
 }

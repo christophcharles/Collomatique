@@ -7,7 +7,7 @@ use collomatique_model_ir::{
 
 use crate::{
     BaseVarVisualState, CancelToken, Epoch, EpochPlan, HeuristicConfig, HeuristicSolver,
-    IrSolverEvent, SolveError, SolveStatus,
+    IrSolverEvent, SolveError, SolveStatus, SolverPhase,
 };
 
 fn verify_solution_exact<B, E, C, O>(model: &IrModel<B, E, C, O>, values: &[i64], reported_obj: f64)
@@ -60,7 +60,34 @@ fn verify_event_stream_invariants<B, E, C, O>(
     );
 
     let mut prev_obj: Option<f64> = None;
+    let mut prev_lns_iters: u64 = 0;
+    let mut prev_lns_impr: u64 = 0;
     for ev in events {
+        let stats = match ev {
+            IrSolverEvent::Snapshot(snap) => &snap.stats,
+            IrSolverEvent::Incumbent(inc) => &inc.stats,
+            IrSolverEvent::Finished(out) => &out.stats,
+        };
+        assert!(
+            stats.lns_improvements <= stats.lns_iterations,
+            "lns_improvements ({}) must not exceed lns_iterations ({}) on event {:?}",
+            stats.lns_improvements,
+            stats.lns_iterations,
+            ev
+        );
+        assert!(
+            stats.lns_iterations >= prev_lns_iters,
+            "lns_iterations regressed from {prev_lns_iters} to {}",
+            stats.lns_iterations
+        );
+        assert!(
+            stats.lns_improvements >= prev_lns_impr,
+            "lns_improvements regressed from {prev_lns_impr} to {}",
+            stats.lns_improvements
+        );
+        prev_lns_iters = stats.lns_iterations;
+        prev_lns_impr = stats.lns_improvements;
+
         if let IrSolverEvent::Incumbent(inc) = ev {
             verify_solution_exact(model, &inc.base_values, inc.objective);
             if let Some(prev) = prev_obj {
@@ -2737,4 +2764,787 @@ fn hard_shifted_midyear_pause_week_parity_shift_15w() {
         let total: i64 = sol.base_values.iter().sum();
         assert_eq!(total, (G * S * B) as i64);
     }
+}
+
+// ---------------------------------------------------------------------------
+// 15. LNS Safety, Reversibility & Synthetic Benchmarks (Plan 4c.4)
+// ---------------------------------------------------------------------------
+
+/// Build a tight 0%-slack multi-epoch bi-weekly schedule benchmark with deceptive
+/// local slot costs, inter-block repeat penalties (`+40`), odd-week incompatibilities
+/// (`+60`), and next-week couplings (`+50`).
+fn build_tight_multi_epoch_lns_model() -> (IrModel<String, String, String, String>, EpochPlan) {
+    const G: usize = 8;
+    const S: usize = 4;
+    const W: usize = 12;
+    const B: usize = W / 2;
+
+    let mut b: IrBuilder<String, String, String, String> = IrBuilder::new();
+    let mut vars = vec![vec![vec![None; W]; S]; G];
+    let mut epoch_vars = vec![Vec::new(); W];
+
+    for (g, g_arr) in vars.iter_mut().enumerate() {
+        for (s, s_arr) in g_arr.iter_mut().enumerate() {
+            for (w, cell) in s_arr.iter_mut().enumerate() {
+                let v = b
+                    .declare_base_var(format!("x_{g}_{s}_{w}"), VarKind::Bool)
+                    .unwrap();
+                *cell = Some(v);
+                epoch_vars[w].push(v);
+            }
+        }
+    }
+    let x = |g: usize, s: usize, w: usize| vars[g][s][w].unwrap();
+
+    // 1. ExactlyPeriodic(2) demand: 8 groups for 8 slot-week places per bi-weekly block (0% slack).
+    for g in 0..G {
+        for blk in 0..B {
+            let w0 = 2 * blk;
+            let w1 = w0 + 1;
+            let mut terms = Vec::with_capacity(2 * S);
+            for s in 0..S {
+                terms.push((NodeId::Base(x(g, s, w0)), 1));
+                terms.push((NodeId::Base(x(g, s, w1)), 1));
+            }
+            let e = b.lin_expr(terms, 0);
+            b.add_constraint(
+                ConstraintExpr::Linear(LinPred::eq(e, 1)),
+                format!("dem_{g}_{blk}"),
+            );
+        }
+    }
+
+    // 2. Slot capacity <= 1 per (s, w).
+    for w in 0..W {
+        for s in 0..S {
+            let terms: Vec<_> = (0..G).map(|g| (NodeId::Base(x(g, s, w)), 1)).collect();
+            let e = b.lin_expr(terms, 0);
+            b.add_constraint(
+                ConstraintExpr::Linear(LinPred::leq(e, 1)),
+                format!("cap_{s}_{w}"),
+            );
+        }
+    }
+
+    // 3. Deceptive local slot costs favoring slots 0, 1 (and even groups) in even weeks.
+    for w in 0..W {
+        let is_even_w = w % 2 == 0;
+        for g in 0..G {
+            for s in 0..S {
+                let base_cost = if is_even_w {
+                    if s < 2 { 1 } else { 3 }
+                } else if s < 2 {
+                    3
+                } else {
+                    1
+                };
+                let group_bias = if is_even_w && g % 2 == 1 { 2 } else { 0 };
+                let e = b.lin_expr([(NodeId::Base(x(g, s, w)), 1)], 0);
+                b.add_objective_tagged(
+                    ObjectiveWeight::integer(base_cost + group_bias),
+                    e,
+                    format!("local_{g}_{s}_{w}"),
+                );
+            }
+        }
+    }
+
+    // 4. Inter-block AvoidTwiceInARow (+40): same (g, s) in consecutive blocks blk and blk + 1.
+    let mut blk_used = vec![vec![Vec::new(); S]; G];
+    for (g, g_blk) in blk_used.iter_mut().enumerate() {
+        for (s, s_blk) in g_blk.iter_mut().enumerate() {
+            for blk in 0..B {
+                let lits = b.bool_lits([
+                    BoolLit::Pos(NodeId::Base(x(g, s, 2 * blk))),
+                    BoolLit::Pos(NodeId::Base(x(g, s, 2 * blk + 1))),
+                ]);
+                let ex = b
+                    .define_extra(format!("blk_used_{g}_{s}_{blk}"), ExtraDef::BoolOr(lits))
+                    .unwrap();
+                s_blk.push(ex);
+            }
+        }
+    }
+    for (g, g_blk) in blk_used.iter().enumerate() {
+        for (s, s_blk) in g_blk.iter().enumerate() {
+            for blk in 0..(B - 1) {
+                let lits = b.bool_lits([
+                    BoolLit::Pos(NodeId::Extra(s_blk[blk])),
+                    BoolLit::Pos(NodeId::Extra(s_blk[blk + 1])),
+                ]);
+                let rep = b
+                    .define_extra(format!("rep_{g}_{s}_{blk}"), ExtraDef::BoolAnd(lits))
+                    .unwrap();
+                let e = b.lin_expr([(NodeId::Extra(rep), 1)], 0);
+                b.add_objective_tagged(
+                    ObjectiveWeight::integer(40),
+                    e,
+                    format!("avoid_twice_{g}_{s}_{blk}"),
+                );
+            }
+        }
+    }
+
+    // 5. Incompatibility (g, s_bad) (+60) concentrated on odd weeks so deceptive even-week
+    //    choices trap remaining groups into incompatibilities in the following odd week.
+    for blk in 0..B {
+        let w_odd = 2 * blk + 1;
+        for g in 0..G {
+            let s_bad1 = (g + blk) % S;
+            let e1 = b.lin_expr([(NodeId::Base(x(g, s_bad1, w_odd)), 1)], 0);
+            b.add_objective_tagged(
+                ObjectiveWeight::integer(60),
+                e1,
+                format!("incompat1_{g}_{blk}"),
+            );
+            if g % 2 == 1 {
+                let s_bad2 = (g + blk + 1) % S;
+                let e2 = b.lin_expr([(NodeId::Base(x(g, s_bad2, w_odd)), 1)], 0);
+                b.add_objective_tagged(
+                    ObjectiveWeight::integer(60),
+                    e2,
+                    format!("incompat2_{g}_{blk}"),
+                );
+            }
+        }
+    }
+
+    // 6. Next-week coupling (+50): closes at w + 1 so myopic constructive search at week w
+    //    cannot see it, whereas LNS repair sees it via `eval_var_all_atoms`.
+    for w in 0..(W - 1) {
+        for g in 0..G {
+            let g_next = (g + 1) % G;
+            for s in 0..S {
+                if (g + s + w) % 2 == 0 {
+                    let lits = b.bool_lits([
+                        BoolLit::Pos(NodeId::Base(x(g, s, w))),
+                        BoolLit::Pos(NodeId::Base(x(g_next, s, w + 1))),
+                    ]);
+                    let cpl = b
+                        .define_extra(format!("cpl_{g}_{s}_{w}"), ExtraDef::BoolAnd(lits))
+                        .unwrap();
+                    let e = b.lin_expr([(NodeId::Extra(cpl), 1)], 0);
+                    b.add_objective_tagged(
+                        ObjectiveWeight::integer(50),
+                        e,
+                        format!("next_week_cpl_{g}_{s}_{w}"),
+                    );
+                }
+            }
+        }
+    }
+
+    let model = b.build().unwrap();
+    let plan = EpochPlan {
+        epochs: epoch_vars
+            .into_iter()
+            .enumerate()
+            .map(|(w, vars)| Epoch {
+                label: format!("W{w}"),
+                vars,
+                visual_week: Some(w),
+            })
+            .collect(),
+    };
+    (model, plan)
+}
+
+#[test]
+fn lns_bypassed_on_first_solution_exact_exhausted_zero_restarts_and_no_objective() {
+    let assert_no_lns = |events: &[IrSolverEvent], out: &crate::SolveOutcome, case: &str| {
+        assert_eq!(out.stats.lns_iterations, 0, "{case}: lns_iterations != 0");
+        assert_eq!(
+            out.stats.lns_improvements, 0,
+            "{case}: lns_improvements != 0"
+        );
+        let lns_snaps = events
+            .iter()
+            .filter(|ev| {
+                matches!(
+                    ev,
+                    IrSolverEvent::Snapshot(s) if s.phase == SolverPhase::Lns
+                )
+            })
+            .count();
+        assert_eq!(
+            lns_snaps, 0,
+            "{case}: unexpected SolverPhase::Lns snapshots ({lns_snaps})"
+        );
+    };
+
+    let (sched_model, sched_plan) = build_tight_multi_epoch_lns_model();
+
+    // Case 1: stop_on_first_solution: true (with non-empty objective and lns_enabled: true).
+    let mut ev1 = Vec::new();
+    let cfg1 = HeuristicConfig {
+        seed: 0x1111,
+        stop_on_first_solution: true,
+        lns_enabled: true,
+        snapshot_interval_ms: 0,
+        ..Default::default()
+    };
+    let out1 = HeuristicSolver::solve_with_events(
+        &sched_model,
+        &sched_plan,
+        &cfg1,
+        &CancelToken::new(),
+        |ev| ev1.push(ev),
+    )
+    .unwrap();
+    assert_eq!(out1.status, SolveStatus::FirstSolutionFound);
+    assert!(out1.best_solution.is_some());
+    verify_event_stream_invariants(&sched_model, &ev1, &out1);
+    assert_no_lns(&ev1, &out1, "stop_on_first_solution");
+
+    // Case 2: Exact SolveStatus::Exhausted on unique solution with objective in anytime mode.
+    let mut b_uniq: IrBuilder<&str, &str, &str, &str> = IrBuilder::new();
+    let u0 = b_uniq.declare_base_var("u0", VarKind::Bool).unwrap();
+    let u1 = b_uniq.declare_base_var("u1", VarKind::Bool).unwrap();
+    let u2 = b_uniq.declare_base_var("u2", VarKind::Bool).unwrap();
+    let eu0 = b_uniq.lin_expr([(NodeId::Base(u0), 1)], 0);
+    b_uniq.add_objective_tagged(ObjectiveWeight::integer(10), eu0, "prefer_u0_0");
+    let sum12 = b_uniq.lin_expr([(NodeId::Base(u1), 1), (NodeId::Base(u2), 1)], 0);
+    b_uniq.add_constraint(
+        ConstraintExpr::Implies {
+            cond: BoolLit::Neg(NodeId::Base(u0)),
+            target: LinPred::geq(sum12, 2),
+        },
+        "trap_if_u0_0",
+    );
+    b_uniq.add_constraint(ConstraintExpr::Linear(LinPred::leq(sum12, 1)), "cap12");
+    b_uniq.add_constraint(
+        ConstraintExpr::Implies {
+            cond: BoolLit::Pos(NodeId::Base(u0)),
+            target: LinPred::leq(sum12, 0),
+        },
+        "fix_if_u0_1",
+    );
+    let uniq_model = b_uniq.build().unwrap();
+    let uniq_plan = EpochPlan {
+        epochs: vec![
+            Epoch {
+                label: "E0".into(),
+                vars: vec![u0],
+                visual_week: Some(0),
+            },
+            Epoch {
+                label: "E1".into(),
+                vars: vec![u1, u2],
+                visual_week: Some(1),
+            },
+        ],
+    };
+    let mut ev2 = Vec::new();
+    let cfg2 = HeuristicConfig {
+        seed: 0x2222,
+        stop_on_first_solution: false,
+        lns_enabled: true,
+        initial_noise: 0.0,
+        snapshot_interval_ms: 0,
+        ..Default::default()
+    };
+    let out2 = HeuristicSolver::solve_with_events(
+        &uniq_model,
+        &uniq_plan,
+        &cfg2,
+        &CancelToken::new(),
+        |ev| ev2.push(ev),
+    )
+    .unwrap();
+    assert_eq!(out2.status, SolveStatus::Exhausted);
+    assert_eq!(
+        out2.best_solution.as_ref().unwrap().base_values,
+        vec![1, 0, 0]
+    );
+    verify_event_stream_invariants(&uniq_model, &ev2, &out2);
+    assert_no_lns(&ev2, &out2, "exact_exhausted");
+
+    // Case 3: max_restarts: Some(0) in anytime mode with objective.
+    let mut ev3 = Vec::new();
+    let cfg3 = HeuristicConfig {
+        seed: 0x3333,
+        stop_on_first_solution: false,
+        lns_enabled: true,
+        max_restarts: Some(0),
+        snapshot_interval_ms: 0,
+        ..Default::default()
+    };
+    let out3 = HeuristicSolver::solve_with_events(
+        &sched_model,
+        &sched_plan,
+        &cfg3,
+        &CancelToken::new(),
+        |ev| ev3.push(ev),
+    )
+    .unwrap();
+    assert_eq!(out3.status, SolveStatus::Stopped);
+    assert_eq!(out3.stats.restarts, 0);
+    assert!(out3.best_solution.is_some());
+    verify_event_stream_invariants(&sched_model, &ev3, &out3);
+    assert_no_lns(&ev3, &out3, "max_restarts_zero");
+
+    // Case 4: Pure feasibility (0-objective) multi-epoch model in anytime mode.
+    let mut b_feas: IrBuilder<(usize, usize, usize), &str, String> = IrBuilder::new();
+    let mut fvars = vec![vec![vec![None; 3]; 4]; 4];
+    let mut fepochs = vec![Vec::new(); 3];
+    for (g, g_arr) in fvars.iter_mut().enumerate() {
+        for (s, s_arr) in g_arr.iter_mut().enumerate() {
+            for (w, cell) in s_arr.iter_mut().enumerate() {
+                let v = b_feas.declare_base_var((g, s, w), VarKind::Bool).unwrap();
+                *cell = Some(v);
+                fepochs[w].push(v);
+            }
+        }
+    }
+    let fv = |g: usize, s: usize, w: usize| fvars[g][s][w].unwrap();
+    for w in 0..3 {
+        for g in 0..4 {
+            let terms: Vec<_> = (0..4).map(|s| (NodeId::Base(fv(g, s, w)), 1)).collect();
+            let e = b_feas.lin_expr(terms, 0);
+            b_feas.add_constraint(
+                ConstraintExpr::Linear(LinPred::eq(e, 1)),
+                format!("fdem_{g}_{w}"),
+            );
+        }
+        for s in 0..4 {
+            let terms: Vec<_> = (0..4).map(|g| (NodeId::Base(fv(g, s, w)), 1)).collect();
+            let e = b_feas.lin_expr(terms, 0);
+            b_feas.add_constraint(
+                ConstraintExpr::Linear(LinPred::leq(e, 1)),
+                format!("fcap_{s}_{w}"),
+            );
+        }
+    }
+    let feas_model = b_feas.build().unwrap();
+    let feas_plan = EpochPlan {
+        epochs: fepochs
+            .into_iter()
+            .enumerate()
+            .map(|(w, vars)| Epoch {
+                label: format!("F{w}"),
+                vars,
+                visual_week: Some(w),
+            })
+            .collect(),
+    };
+    let mut ev4 = Vec::new();
+    let cfg4 = HeuristicConfig {
+        seed: 0x4444,
+        stop_on_first_solution: false,
+        lns_enabled: true,
+        max_restarts: Some(3),
+        max_nodes: Some(500),
+        snapshot_interval_ms: 0,
+        ..Default::default()
+    };
+    let out4 = HeuristicSolver::solve_with_events(
+        &feas_model,
+        &feas_plan,
+        &cfg4,
+        &CancelToken::new(),
+        |ev| ev4.push(ev),
+    )
+    .unwrap();
+    assert_eq!(out4.status, SolveStatus::Stopped);
+    assert!(out4.best_solution.is_some());
+    assert!(
+        out4.stats.restarts >= 1,
+        "expected anytime restart loop to run on 0-objective model, got stats: {:?}",
+        out4.stats
+    );
+    verify_event_stream_invariants(&feas_model, &ev4, &out4);
+    assert_no_lns(&ev4, &out4, "pure_feasibility_no_objective");
+}
+
+#[test]
+fn lns_preserves_soundness_and_stream_invariants_under_cancel_and_node_limits() {
+    let (model, plan) = build_tight_multi_epoch_lns_model();
+    let seed = 0x5A5A_1234;
+
+    // (a) Callback-driven CancelToken triggered upon observing a SolverPhase::Lns snapshot.
+    let cancel = CancelToken::new();
+    let cancel_cb = cancel.clone();
+    let mut events_cancel = Vec::new();
+    let cfg_cancel = HeuristicConfig {
+        seed,
+        stop_on_first_solution: false,
+        lns_enabled: true,
+        snapshot_interval_ms: 0,
+        time_limit_ms: Some(5_000),
+        ..Default::default()
+    };
+    let out_cancel =
+        HeuristicSolver::solve_with_events(&model, &plan, &cfg_cancel, &cancel, |ev| {
+            if let IrSolverEvent::Snapshot(snap) = &ev
+                && snap.phase == SolverPhase::Lns
+                && snap.stats.lns_iterations >= 1
+            {
+                cancel_cb.cancel();
+            }
+            events_cancel.push(ev);
+        })
+        .unwrap();
+    assert!(
+        cancel.is_cancelled(),
+        "expected callback to observe LNS snapshot and cancel"
+    );
+    assert_eq!(out_cancel.status, SolveStatus::Stopped);
+    assert_ne!(out_cancel.status, SolveStatus::Exhausted);
+    assert_ne!(out_cancel.status, SolveStatus::Infeasible);
+    assert!(out_cancel.best_solution.is_some());
+    assert!(out_cancel.stats.lns_iterations >= 1);
+    let lns_snaps_cancel = events_cancel
+        .iter()
+        .filter(|ev| {
+            matches!(
+                ev,
+                IrSolverEvent::Snapshot(s) if s.phase == SolverPhase::Lns
+            )
+        })
+        .count();
+    assert!(
+        lns_snaps_cancel >= 1,
+        "expected >= 1 SolverPhase::Lns snapshot during cancel run"
+    );
+    verify_event_stream_invariants(&model, &events_cancel, &out_cancel);
+
+    // (b) Strict max_nodes cutoff mid-LNS (`first_nodes + 300`).
+    let first_out = HeuristicSolver::solve(
+        &model,
+        &plan,
+        &HeuristicConfig {
+            seed,
+            stop_on_first_solution: true,
+            ..Default::default()
+        },
+        &CancelToken::new(),
+    )
+    .unwrap();
+    assert_eq!(first_out.status, SolveStatus::FirstSolutionFound);
+    let node_cap = first_out.stats.nodes + 300;
+
+    let mut events_nodes = Vec::new();
+    let cfg_nodes = HeuristicConfig {
+        seed,
+        stop_on_first_solution: false,
+        lns_enabled: true,
+        max_nodes: Some(node_cap),
+        time_limit_ms: Some(10_000),
+        snapshot_interval_ms: 0,
+        ..Default::default()
+    };
+    let out_nodes =
+        HeuristicSolver::solve_with_events(&model, &plan, &cfg_nodes, &CancelToken::new(), |ev| {
+            events_nodes.push(ev)
+        })
+        .unwrap();
+    assert_eq!(out_nodes.status, SolveStatus::Stopped);
+    assert_ne!(out_nodes.status, SolveStatus::Exhausted);
+    assert_ne!(out_nodes.status, SolveStatus::Infeasible);
+    assert!(out_nodes.best_solution.is_some());
+    assert!(
+        out_nodes.stats.lns_iterations > 0,
+        "expected LNS to execute before max_nodes cutoff"
+    );
+    let lns_snaps_nodes = events_nodes
+        .iter()
+        .filter(|ev| {
+            matches!(
+                ev,
+                IrSolverEvent::Snapshot(s) if s.phase == SolverPhase::Lns
+            )
+        })
+        .count();
+    assert!(
+        lns_snaps_nodes >= 1,
+        "expected >= 1 SolverPhase::Lns snapshot during max_nodes run"
+    );
+    for ev in &events_nodes {
+        let nodes = match ev {
+            IrSolverEvent::Snapshot(s) => s.stats.nodes,
+            IrSolverEvent::Incumbent(i) => i.stats.nodes,
+            IrSolverEvent::Finished(o) => o.stats.nodes,
+        };
+        assert!(
+            nodes <= node_cap,
+            "stats.nodes ({nodes}) exceeded max_nodes ({node_cap}) on event {ev:?}"
+        );
+    }
+    verify_event_stream_invariants(&model, &events_nodes, &out_nodes);
+}
+
+#[test]
+fn lns_strictly_improves_tight_multi_epoch_schedule_over_pure_restarts() {
+    let (model, plan) = build_tight_multi_epoch_lns_model();
+    let seed = 0x4C4E_5301;
+    let node_budget = 60_000;
+
+    let mut ev_no_lns = Vec::new();
+    let cfg_no_lns = HeuristicConfig {
+        seed,
+        stop_on_first_solution: false,
+        lns_enabled: false,
+        max_nodes: Some(node_budget),
+        time_limit_ms: None,
+        ..Default::default()
+    };
+    let out_no_lns =
+        HeuristicSolver::solve_with_events(&model, &plan, &cfg_no_lns, &CancelToken::new(), |ev| {
+            ev_no_lns.push(ev)
+        })
+        .unwrap();
+    verify_event_stream_invariants(&model, &ev_no_lns, &out_no_lns);
+    assert_eq!(out_no_lns.stats.lns_iterations, 0);
+    assert_eq!(out_no_lns.stats.lns_improvements, 0);
+
+    let mut ev_lns = Vec::new();
+    let cfg_lns = HeuristicConfig {
+        seed,
+        stop_on_first_solution: false,
+        lns_enabled: true,
+        max_nodes: Some(node_budget),
+        time_limit_ms: None,
+        ..Default::default()
+    };
+    let out_lns =
+        HeuristicSolver::solve_with_events(&model, &plan, &cfg_lns, &CancelToken::new(), |ev| {
+            ev_lns.push(ev)
+        })
+        .unwrap();
+    verify_event_stream_invariants(&model, &ev_lns, &out_lns);
+
+    let sol_no_lns = out_no_lns
+        .best_solution
+        .as_ref()
+        .expect("pure restarts sol");
+    let sol_lns = out_lns.best_solution.as_ref().expect("lns sol");
+    let first_obj = ev_lns
+        .iter()
+        .find_map(|ev| match ev {
+            IrSolverEvent::Incumbent(i) => Some(i.objective),
+            _ => None,
+        })
+        .expect("first incumbent");
+
+    println!(
+        "[bench_tight_multi_epoch] first={:.1} no_lns={:.1} ({}ms, nodes={}, rst={}) lns={:.1} ({}ms, nodes={}, lns_impr={}/{}, rst={})",
+        first_obj,
+        sol_no_lns.objective,
+        out_no_lns.stats.elapsed_ms,
+        out_no_lns.stats.nodes,
+        out_no_lns.stats.restarts,
+        sol_lns.objective,
+        out_lns.stats.elapsed_ms,
+        out_lns.stats.nodes,
+        out_lns.stats.lns_improvements,
+        out_lns.stats.lns_iterations,
+        out_lns.stats.restarts,
+    );
+
+    assert!(
+        out_lns.stats.lns_iterations > 0,
+        "expected lns_iterations > 0"
+    );
+    assert!(
+        out_lns.stats.lns_improvements > 0,
+        "expected lns_improvements > 0"
+    );
+    assert!(
+        sol_lns.objective < sol_no_lns.objective - 1e-6,
+        "expected LNS ({:.3}) to strictly beat pure restarts ({:.3})",
+        sol_lns.objective,
+        sol_no_lns.objective
+    );
+}
+
+#[test]
+fn lns_distant_epoch_pair_optimizes_annual_rotation_balance() {
+    // 6 groups, 3 teachers/slots, 12 weeks, 1/week + cap 2/slot = 0% slack.
+    // Annual rotation excess: sum_{g, t} MaxZero(count(g, t) - 4) with weight +100.
+    // Deceptive local slot cost biases weeks 0..5 toward t=0 and weeks 6..11 toward t=1.
+    const G: usize = 6;
+    const T: usize = 3;
+    const W: usize = 12;
+
+    let mut b: IrBuilder<String, String, String, String> = IrBuilder::new();
+    let mut vars = vec![vec![vec![None; W]; T]; G];
+    let mut epoch_vars = vec![Vec::new(); W];
+
+    for (g, g_arr) in vars.iter_mut().enumerate() {
+        for (t, t_arr) in g_arr.iter_mut().enumerate() {
+            for (w, cell) in t_arr.iter_mut().enumerate() {
+                let v = b
+                    .declare_base_var(format!("r_{g}_{t}_{w}"), VarKind::Bool)
+                    .unwrap();
+                *cell = Some(v);
+                epoch_vars[w].push(v);
+            }
+        }
+    }
+    let x = |g: usize, t: usize, w: usize| vars[g][t][w].unwrap();
+
+    // 1. Each group has exactly 1 teacher per week.
+    for w in 0..W {
+        for g in 0..G {
+            let terms: Vec<_> = (0..T).map(|t| (NodeId::Base(x(g, t, w)), 1)).collect();
+            let e = b.lin_expr(terms, 0);
+            b.add_constraint(
+                ConstraintExpr::Linear(LinPred::eq(e, 1)),
+                format!("dem_{g}_{w}"),
+            );
+        }
+    }
+
+    // 2. Each teacher takes at most 2 groups per week (3 * 2 = 6 == G -> 0% slack).
+    for w in 0..W {
+        for t in 0..T {
+            let terms: Vec<_> = (0..G).map(|g| (NodeId::Base(x(g, t, w)), 1)).collect();
+            let e = b.lin_expr(terms, 0);
+            b.add_constraint(
+                ConstraintExpr::Linear(LinPred::leq(e, 2)),
+                format!("cap_{t}_{w}"),
+            );
+        }
+    }
+
+    // 3. Annual rotation balance objective: MaxZero(count(g, t) - 4) * 100.
+    for g in 0..G {
+        for t in 0..T {
+            let terms: Vec<_> = (0..W).map(|w| (NodeId::Base(x(g, t, w)), 1)).collect();
+            let diff = b.lin_expr(terms, -4);
+            let ex = b
+                .define_extra(format!("excess_{g}_{t}"), ExtraDef::MaxZero(diff))
+                .unwrap();
+            let e = b.lin_expr([(NodeId::Extra(ex), 1)], 0);
+            b.add_objective_tagged(ObjectiveWeight::integer(100), e, format!("rot_{g}_{t}"));
+        }
+    }
+
+    // 4. Deceptive local slot cost biasing weeks 0..5 toward t=0 and weeks 6..11 toward t=1.
+    for w in 0..W {
+        for g in 0..G {
+            for t in 0..T {
+                let local_cost = if w < 6 {
+                    match t {
+                        0 => 0,
+                        1 => 2,
+                        _ => 4,
+                    }
+                } else {
+                    match t {
+                        1 => 0,
+                        2 => 2,
+                        _ => 4,
+                    }
+                };
+                if local_cost > 0 {
+                    let e = b.lin_expr([(NodeId::Base(x(g, t, w)), 1)], 0);
+                    b.add_objective_tagged(
+                        ObjectiveWeight::integer(local_cost),
+                        e,
+                        format!("bias_{g}_{t}_{w}"),
+                    );
+                }
+            }
+        }
+    }
+
+    let model = b.build().unwrap();
+    let plan = EpochPlan {
+        epochs: epoch_vars
+            .into_iter()
+            .enumerate()
+            .map(|(w, vars)| Epoch {
+                label: format!("W{w}"),
+                vars,
+                visual_week: Some(w),
+            })
+            .collect(),
+    };
+
+    let seed = 0x4C4E_5302;
+    let node_budget = 50_000;
+
+    let mut ev_no_lns = Vec::new();
+    let cfg_no_lns = HeuristicConfig {
+        seed,
+        stop_on_first_solution: false,
+        lns_enabled: false,
+        max_nodes: Some(node_budget),
+        time_limit_ms: None,
+        ..Default::default()
+    };
+    let out_no_lns =
+        HeuristicSolver::solve_with_events(&model, &plan, &cfg_no_lns, &CancelToken::new(), |ev| {
+            ev_no_lns.push(ev)
+        })
+        .unwrap();
+    verify_event_stream_invariants(&model, &ev_no_lns, &out_no_lns);
+    assert_eq!(out_no_lns.stats.lns_iterations, 0);
+    assert_eq!(out_no_lns.stats.lns_improvements, 0);
+
+    let mut ev_lns = Vec::new();
+    let cfg_lns = HeuristicConfig {
+        seed,
+        stop_on_first_solution: false,
+        lns_enabled: true,
+        max_nodes: Some(node_budget),
+        time_limit_ms: None,
+        ..Default::default()
+    };
+    let out_lns =
+        HeuristicSolver::solve_with_events(&model, &plan, &cfg_lns, &CancelToken::new(), |ev| {
+            ev_lns.push(ev)
+        })
+        .unwrap();
+    verify_event_stream_invariants(&model, &ev_lns, &out_lns);
+
+    let sol_no_lns = out_no_lns
+        .best_solution
+        .as_ref()
+        .expect("pure restarts sol");
+    let sol_lns = out_lns.best_solution.as_ref().expect("lns sol");
+    let first_obj = ev_lns
+        .iter()
+        .find_map(|ev| match ev {
+            IrSolverEvent::Incumbent(i) => Some(i.objective),
+            _ => None,
+        })
+        .expect("first incumbent");
+
+    println!(
+        "[bench_annual_rotation_balance] first={:.1} no_lns={:.1} ({}ms, nodes={}, rst={}) lns={:.1} ({}ms, nodes={}, lns_impr={}/{}, rst={})",
+        first_obj,
+        sol_no_lns.objective,
+        out_no_lns.stats.elapsed_ms,
+        out_no_lns.stats.nodes,
+        out_no_lns.stats.restarts,
+        sol_lns.objective,
+        out_lns.stats.elapsed_ms,
+        out_lns.stats.nodes,
+        out_lns.stats.lns_improvements,
+        out_lns.stats.lns_iterations,
+        out_lns.stats.restarts,
+    );
+
+    assert!(
+        out_lns.stats.lns_iterations > 0,
+        "expected lns_iterations > 0"
+    );
+    assert!(
+        out_lns.stats.lns_improvements > 0,
+        "expected lns_improvements > 0"
+    );
+    assert!(
+        sol_lns.objective < first_obj - 500.0,
+        "expected LNS ({:.1}) to reduce objective by > 500 from 1st solution ({:.1})",
+        sol_lns.objective,
+        first_obj
+    );
+    assert!(
+        sol_lns.objective < sol_no_lns.objective - 1e-6,
+        "expected LNS ({:.3}) to strictly beat pure restarts ({:.3})",
+        sol_lns.objective,
+        sol_no_lns.objective
+    );
 }
