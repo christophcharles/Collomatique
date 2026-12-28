@@ -190,7 +190,7 @@ pub struct HeuristicConfig {
     pub luby_unit: u64,
     /// Minimum interval between emitted `VisualSnapshot`s (default: 66 ms ≈ 15 Hz).
     pub snapshot_interval_ms: u64,
-    /// Initial random tie-break noise magnitude on value scoring (increases on restarts).
+    /// Initial random tie-break noise magnitude on value scoring (drives a bounded cyclic schedule on restarts).
     pub initial_noise: f64,
 }
 

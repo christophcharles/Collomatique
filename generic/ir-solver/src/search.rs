@@ -8,7 +8,7 @@ use std::hash::Hash;
 use collomatique_model_ir::{BaseVarId, CompiledEvaluator, IrModel};
 
 use crate::clock::MonotonicClock;
-use crate::compile::{CompiledProblem, PropBoolLit, PropExtraDef, PropNodeId};
+use crate::compile::{CompiledProblem, ConstraintIdx, PropBoolLit, PropExtraDef, PropNodeId};
 use crate::objective::{ObjEvalScratch, ObjectiveIndex, demand_pressure};
 use crate::propagator::{ConflictSource, Propagator};
 use crate::rng::Prng;
@@ -22,6 +22,22 @@ const MAX_CONFLICT_VARS: usize = 32;
 const MAX_CONFLICT_BFS_POPS: usize = 256;
 const WEIGHT_HALVE_THRESHOLD: f64 = 1e6;
 const OBJECTIVE_IMPROVEMENT_EPS: f64 = 1e-9;
+
+const WDEG_RESTART_DECAY: f64 = 0.85;
+const WDEG_SOFT_RESET_PERIOD: u64 = 16;
+const WDEG_SOFT_RESET_KEEP: f64 = 0.25;
+const FUTURE_CONFLICT_DAMPING: f64 = 0.15;
+const FUTURE_EXCESS_THRESHOLD: f64 = 0.25;
+
+const NOISE_CYCLE_MULT: [f64; 4] = [0.5, 1.5, 3.0, 6.0];
+const ANYTIME_NOISE_CYCLE: [f64; 4] = [0.08, 0.18, 0.30, 0.45];
+const JITTER_CYCLE: [f64; 4] = [0.02, 0.05, 0.10, 0.16];
+const MAX_BASE_RESTART_NOISE: f64 = 0.35;
+const MAX_SEARCH_NOISE_FACTOR: f64 = 0.45;
+const MAX_ANYTIME_NOISE_FACTOR: f64 = 0.60;
+const MAX_LOCAL_NOISE_BOOST: f64 = 0.45;
+const LOCAL_NOISE_STEP: f64 = 0.10;
+const MAX_LUBY_DEPTH_MULT: u64 = 4;
 
 /// Public facade for the incremental epoch-based IR heuristic solver.
 pub struct HeuristicSolver;
@@ -135,10 +151,10 @@ struct SearchEngine<'a, B: Hash + Eq, E: Hash + Eq, C, O> {
     bfs_gen: u32,
     best_solution: Option<IncumbentSolution>,
     current_epoch: usize,
+    max_epoch_this_run: usize,
     search_incomplete: bool,
     bt_since_restart: u64,
     epoch_bt: u64,
-    anytime_noise_boost: f64,
     last_snapshot_ms: u64,
 }
 
@@ -195,10 +211,10 @@ where
             bfs_gen: 0,
             best_solution: None,
             current_epoch: 0,
+            max_epoch_this_run: 0,
             search_incomplete: false,
             bt_since_restart: 0,
             epoch_bt: 0,
-            anytime_noise_boost: 0.0,
             last_snapshot_ms: 0,
         }
     }
@@ -351,7 +367,6 @@ where
                 }
 
                 self.search_incomplete = true;
-                self.anytime_noise_boost = (self.anytime_noise_boost + 0.08).min(1.5);
                 self.global_restart(&mut entering_epoch, &mut pending_alt);
                 continue;
             }
@@ -360,6 +375,7 @@ where
             if entering_epoch {
                 self.prop.state.mark_epoch_start(self.current_epoch);
                 self.stats.max_epoch_reached = self.stats.max_epoch_reached.max(self.current_epoch);
+                self.max_epoch_this_run = self.max_epoch_this_run.max(self.current_epoch);
                 self.epoch_bt = 0;
                 entering_epoch = false;
             }
@@ -413,8 +429,11 @@ where
         self.bump_conflict_weights(conflict);
         self.capture_conflict_vars(conflict);
 
-        // 1. Check Luby global restart threshold.
-        let luby_threshold = luby(self.stats.restarts + 1).saturating_mul(self.config.luby_unit);
+        // 1. Check depth-aware Luby global restart threshold.
+        let depth_mult = luby_depth_multiplier(self.max_epoch_this_run, self.compiled.epochs.len());
+        let luby_threshold = luby(self.stats.restarts + 1)
+            .saturating_mul(self.config.luby_unit)
+            .saturating_mul(depth_mult);
         if self.bt_since_restart >= luby_threshold {
             if self
                 .config
@@ -541,7 +560,8 @@ where
 
         // Local diversification so target_e explores a genuinely different branch.
         let _ = self.rng.next_u64();
-        self.local_noise_boost[target_e] = (self.local_noise_boost[target_e] + 0.15).min(2.0);
+        self.local_noise_boost[target_e] =
+            (self.local_noise_boost[target_e] + LOCAL_NOISE_STEP).min(MAX_LOCAL_NOISE_BOOST);
         for &b in &self.last_conflict_vars {
             self.phase_flip[b.index()] = true;
         }
@@ -564,10 +584,17 @@ where
         pending_alt: &mut Option<(PropNodeId, BranchAction)>,
     ) {
         self.stats.restarts += 1;
+        let keep = if self.stats.restarts.is_multiple_of(WDEG_SOFT_RESET_PERIOD) {
+            WDEG_SOFT_RESET_KEEP
+        } else {
+            WDEG_RESTART_DECAY
+        };
+        self.decay_conflict_weights(keep);
         self.choice_stack.clear();
         self.undo_to_level_rewinding(0);
         self.bt_since_restart = 0;
         self.epoch_bt = 0;
+        self.max_epoch_this_run = 0;
         self.consecutive_epoch_failures.fill(0);
         self.local_noise_boost.fill(0.0);
         self.phase_flip.fill(false);
@@ -575,6 +602,25 @@ where
         self.current_epoch = 0;
         *entering_epoch = true;
         *pending_alt = None;
+    }
+
+    fn decay_conflict_weights(&mut self, keep_factor: f64) {
+        for w in &mut self.constraint_weights {
+            if *w > 1.0 {
+                *w = 1.0 + (*w - 1.0) * keep_factor;
+            }
+        }
+        for w in &mut self.extra_weights {
+            if *w > 1.0 {
+                *w = 1.0 + (*w - 1.0) * keep_factor;
+            }
+        }
+        for w in &mut self.var_conflict_weights {
+            *w *= keep_factor;
+            if *w < 1e-6 {
+                *w = 0.0;
+            }
+        }
     }
 
     #[inline]
@@ -605,9 +651,11 @@ where
             return None;
         }
 
-        let jitter_scale = if self.stats.restarts > 0 || self.local_noise_boost[epoch] > 0.0 {
-            (0.01 * (self.stats.restarts.min(10) as f64) + 0.05 * self.local_noise_boost[epoch])
-                .min(0.2)
+        let jitter_scale = if self.stats.restarts > 0 {
+            let phase = ((self.stats.restarts - 1) % 4) as usize;
+            (JITTER_CYCLE[phase] + 0.08 * self.local_noise_boost[epoch]).min(0.20)
+        } else if self.local_noise_boost[epoch] > 0.0 {
+            (0.08 * self.local_noise_boost[epoch]).min(0.15)
         } else {
             0.0
         };
@@ -637,42 +685,62 @@ where
         best_node
     }
 
+    #[inline]
+    fn constraint_wdeg_contribution(&self, c: ConstraintIdx, node_epoch: usize, scale: f64) -> f64 {
+        let state = &self.prop.state;
+        let cc = self.compiled.constraints[c.index()];
+        let cond_active = match cc.cond {
+            Some(cond) => {
+                let (lo, hi) = prop_lit_bounds(state, cond);
+                if hi == 0 {
+                    return 0.0;
+                }
+                lo == 1
+            }
+            None => true,
+        };
+        if state.max_act[c.index()] <= cc.rhs {
+            return 0.0;
+        }
+        let w = self.constraint_weights[c.index()];
+        let slack = cc.rhs.saturating_sub(state.min_act[c.index()]);
+        let has_lb_deficit = cond_active && state.lb_act[c.index()] > cc.rhs;
+        let c_max_ep = self.compiled.constraint_max_epoch[c.index()];
+
+        if c_max_ep <= node_epoch {
+            scale
+                * (w + if slack <= 1 {
+                    2.0 * w
+                } else if has_lb_deficit {
+                    w
+                } else {
+                    0.0
+                })
+        } else {
+            let horizon = (c_max_ep - node_epoch) as f64;
+            if has_lb_deficit {
+                let decay = 1.0 / (1.0 + 0.25 * horizon);
+                scale * decay * (w + if slack <= 1 { 2.0 * w } else { w })
+            } else if cond_active && slack <= 1 {
+                scale * w
+            } else {
+                let excess = (w - 1.0).max(0.0);
+                if excess < FUTURE_EXCESS_THRESHOLD {
+                    0.0
+                } else {
+                    scale * (FUTURE_CONFLICT_DAMPING * excess / horizon)
+                }
+            }
+        }
+    }
+
     fn compute_wdeg(&self, node: PropNodeId) -> f64 {
         let mut wdeg = self.var_conflict_weights[node.index()];
         let state = &self.prop.state;
         let node_epoch = self.compiled.node_max_epoch[node.index()];
 
         for &(c, _) in self.compiled.node_constraints(node) {
-            let cc = self.compiled.constraints[c.index()];
-            let cond_active = match cc.cond {
-                Some(cond) => {
-                    let (lo, hi) = prop_lit_bounds(state, cond);
-                    if hi == 0 {
-                        continue;
-                    }
-                    lo == 1
-                }
-                None => true,
-            };
-            if state.max_act[c.index()] <= cc.rhs {
-                continue;
-            }
-            let w = self.constraint_weights[c.index()];
-            let has_lb_deficit = cond_active && state.lb_act[c.index()] > cc.rhs;
-            // Skip untouched future-epoch constraints that are already satisfied at lb
-            // (e.g. cross-epoch coupling inequalities whose future positive vars are still 0).
-            if self.compiled.constraint_max_epoch[c.index()] > node_epoch
-                && !has_lb_deficit
-                && w <= 1.0
-            {
-                continue;
-            }
-            wdeg += w;
-            if cc.rhs.saturating_sub(state.min_act[c.index()]) <= 1 {
-                wdeg += 2.0 * w;
-            } else if has_lb_deficit {
-                wdeg += w;
-            }
+            wdeg += self.constraint_wdeg_contribution(c, node_epoch, 1.0);
         }
 
         // 1-hop active extras (completing at or before `node`'s epoch) and their incident
@@ -703,38 +771,43 @@ where
             }
             wdeg += 0.5 * self.extra_weights[e.index()];
             for &(c, _) in self.compiled.node_constraints(z) {
-                let cc = self.compiled.constraints[c.index()];
-                let cond_active = match cc.cond {
-                    Some(cond) => {
-                        let (lo, hi) = prop_lit_bounds(state, cond);
-                        if hi == 0 {
-                            continue;
-                        }
-                        lo == 1
-                    }
-                    None => true,
-                };
-                if state.max_act[c.index()] <= cc.rhs {
-                    continue;
-                }
-                let w = self.constraint_weights[c.index()];
-                let has_lb_deficit = cond_active && state.lb_act[c.index()] > cc.rhs;
-                if self.compiled.constraint_max_epoch[c.index()] > node_epoch
-                    && !has_lb_deficit
-                    && w <= 1.0
-                {
-                    continue;
-                }
-                wdeg += 0.5 * w;
-                if cc.rhs.saturating_sub(state.min_act[c.index()]) <= 1 {
-                    wdeg += w;
-                } else if has_lb_deficit {
-                    wdeg += 0.5 * w;
-                }
+                wdeg += self.constraint_wdeg_contribution(c, node_epoch, 0.5);
             }
         }
 
         wdeg
+    }
+
+    #[inline]
+    fn effective_noise_amp(&self, demand: f64, demand_bonus: f64) -> f64 {
+        let obj_scale = self.obj_index.obj_scale;
+        let base_noise = if self.stats.restarts == 0 {
+            self.config.initial_noise
+        } else {
+            let phase = ((self.stats.restarts - 1) % 4) as usize;
+            let seed_base = self.config.initial_noise.max(0.02);
+            (seed_base * NOISE_CYCLE_MULT[phase]).min(MAX_BASE_RESTART_NOISE)
+        };
+        let local_boost = self.local_noise_boost[self.current_epoch].min(MAX_LOCAL_NOISE_BOOST);
+        let cap = if self.stats.solutions_found > 0 {
+            MAX_ANYTIME_NOISE_FACTOR
+        } else {
+            MAX_SEARCH_NOISE_FACTOR
+        };
+        let anytime_boost = if self.stats.solutions_found > 0 {
+            let sol_phase =
+                (self.stats.restarts.wrapping_add(self.stats.solutions_found) % 4) as usize;
+            ANYTIME_NOISE_CYCLE[sol_phase]
+        } else {
+            0.0
+        };
+        let noise_factor = (base_noise + local_boost + anytime_boost).min(cap);
+        let raw_amp = obj_scale * noise_factor;
+        if demand >= 0.5 {
+            raw_amp.min(0.30 * demand_bonus)
+        } else {
+            raw_amp
+        }
     }
 
     /// Value / bisection ordering combining marginal objective score, inter-epoch
@@ -749,18 +822,7 @@ where
         let obj_scale = self.obj_index.obj_scale;
         let demand = demand_pressure(self.compiled, &self.prop.state, node);
         let demand_bonus = demand * (2.0 * obj_scale);
-
-        let restarts_capped = self.stats.restarts.min(20) as f64;
-        let restart_noise = if self.stats.restarts > 0 {
-            0.02 * restarts_capped
-        } else {
-            0.0
-        };
-        let noise_factor = self.config.initial_noise * (1.0 + 0.35 * restarts_capped)
-            + restart_noise
-            + self.local_noise_boost[self.current_epoch]
-            + self.anytime_noise_boost;
-        let noise_amp = obj_scale * noise_factor;
+        let noise_amp = self.effective_noise_amp(demand, demand_bonus);
 
         let flipped = self.phase_flip[idx];
         self.phase_flip[idx] = false;
@@ -876,10 +938,10 @@ where
 
         if need_halve {
             for w in &mut self.constraint_weights {
-                *w *= 0.5;
+                *w = 1.0 + (*w - 1.0) * 0.5;
             }
             for w in &mut self.extra_weights {
-                *w *= 0.5;
+                *w = 1.0 + (*w - 1.0) * 0.5;
             }
             for w in &mut self.var_conflict_weights {
                 *w *= 0.5;
@@ -1054,6 +1116,18 @@ where
 }
 
 #[inline]
+fn luby_depth_multiplier(max_epoch_this_run: usize, num_epochs: usize) -> u64 {
+    if num_epochs <= 1 {
+        1
+    } else {
+        let denom = (num_epochs - 1) as u64;
+        let scaled =
+            1u64 + (max_epoch_this_run as u64).saturating_mul(MAX_LUBY_DEPTH_MULT - 1) / denom;
+        scaled.min(MAX_LUBY_DEPTH_MULT)
+    }
+}
+
+#[inline]
 fn apply_branch_action(
     prop: &mut Propagator,
     compiled: &CompiledProblem,
@@ -1100,5 +1174,292 @@ mod tests {
         assert_eq!(luby((1u64 << 20) - 1), 1u64 << 19);
         assert_eq!(luby(1u64 << 20), 1);
         assert_eq!(luby((1u64 << 30) - 1), 1u64 << 29);
+    }
+
+    #[test]
+    fn wdeg_aging_decays_weights_on_restart_and_preserves_unit_floor() {
+        use collomatique_model_ir::{
+            BoolLit, ConstraintExpr, ExtraDef, IrBuilder, LinPred, NodeId, VarKind,
+        };
+
+        let mut b: IrBuilder<&str, &str, &str> = IrBuilder::new();
+        let x0 = b.declare_base_var("x0", VarKind::Bool).unwrap();
+        let x1 = b.declare_base_var("x1", VarKind::Bool).unwrap();
+        let x2 = b.declare_base_var("x2", VarKind::Bool).unwrap();
+        let lits = b.bool_lits([
+            BoolLit::Pos(NodeId::Base(x0)),
+            BoolLit::Pos(NodeId::Base(x1)),
+        ]);
+        let or_extra = b.define_extra("or01", ExtraDef::BoolOr(lits)).unwrap();
+
+        let e0 = b.lin_expr(vec![(NodeId::Base(x0), 1), (NodeId::Base(x1), 1)], 0);
+        b.add_constraint(ConstraintExpr::Linear(LinPred::geq(e0, 1)), "c0");
+        let e1 = b.lin_expr(
+            vec![
+                (NodeId::Base(x1), 1),
+                (NodeId::Base(x2), 1),
+                (NodeId::Extra(or_extra), 1),
+            ],
+            0,
+        );
+        b.add_constraint(ConstraintExpr::Linear(LinPred::leq(e1, 2)), "c1");
+
+        let model = b.build().unwrap();
+        let plan = EpochPlan::single(&model);
+        let config = HeuristicConfig::default();
+        let compiled = CompiledProblem::compile(&model, &plan).unwrap();
+        let obj_index = ObjectiveIndex::build(&model, &compiled);
+        let evaluator = CompiledEvaluator::from_model(&model);
+        let mut engine = SearchEngine::new(&model, &compiled, &obj_index, &evaluator, &config);
+
+        assert!(engine.constraint_weights.len() >= 2);
+        assert!(!engine.extra_weights.is_empty());
+        assert!(engine.var_conflict_weights.len() >= 2);
+
+        // Regular restart (restarts == 1): geometric decay by WDEG_RESTART_DECAY (0.85).
+        engine.constraint_weights[0] = 11.0;
+        engine.constraint_weights[1] = 1.0;
+        engine.extra_weights[0] = 5.0;
+        engine.var_conflict_weights[0] = 8.0;
+        engine.max_epoch_this_run = 3;
+
+        let mut entering_epoch = false;
+        let mut pending_alt = None;
+        engine.global_restart(&mut entering_epoch, &mut pending_alt);
+
+        assert_eq!(engine.stats.restarts, 1);
+        assert_eq!(engine.max_epoch_this_run, 0);
+        assert!((engine.constraint_weights[0] - (1.0 + 10.0 * WDEG_RESTART_DECAY)).abs() < 1e-12);
+        assert!((engine.constraint_weights[1] - 1.0).abs() < 1e-12);
+        assert!((engine.extra_weights[0] - (1.0 + 4.0 * WDEG_RESTART_DECAY)).abs() < 1e-12);
+        assert!((engine.var_conflict_weights[0] - (8.0 * WDEG_RESTART_DECAY)).abs() < 1e-12);
+
+        // Soft reset on restart == WDEG_SOFT_RESET_PERIOD (16): decay by WDEG_SOFT_RESET_KEEP (0.25).
+        engine.stats.restarts = WDEG_SOFT_RESET_PERIOD - 1;
+        engine.constraint_weights[0] = 21.0;
+        engine.constraint_weights[1] = 1.0;
+        engine.extra_weights[0] = 9.0;
+        engine.var_conflict_weights[0] = 12.0;
+        engine.var_conflict_weights[1] = 1e-7;
+
+        engine.global_restart(&mut entering_epoch, &mut pending_alt);
+
+        assert_eq!(engine.stats.restarts, WDEG_SOFT_RESET_PERIOD);
+        assert!((engine.constraint_weights[0] - (1.0 + 20.0 * WDEG_SOFT_RESET_KEEP)).abs() < 1e-12);
+        assert!((engine.constraint_weights[1] - 1.0).abs() < 1e-12);
+        assert!((engine.extra_weights[0] - (1.0 + 8.0 * WDEG_SOFT_RESET_KEEP)).abs() < 1e-12);
+        assert!((engine.var_conflict_weights[0] - (12.0 * WDEG_SOFT_RESET_KEEP)).abs() < 1e-12);
+        assert_eq!(engine.var_conflict_weights[1], 0.0);
+
+        // Threshold halving in bump_conflict_weights preserves the >= 1.0 floor.
+        engine.constraint_weights[0] = WEIGHT_HALVE_THRESHOLD;
+        engine.constraint_weights[1] = 1.0;
+        engine.extra_weights[0] = 1.0;
+        engine.bump_conflict_weights(ConflictSource::Constraint(ConstraintIdx::new(0)));
+
+        assert!((engine.constraint_weights[0] - (1.0 + WEIGHT_HALVE_THRESHOLD * 0.5)).abs() < 1e-9);
+        assert!((engine.constraint_weights[1] - 1.0).abs() < 1e-12);
+        assert!((engine.extra_weights[0] - 1.0).abs() < 1e-12);
+    }
+
+    #[test]
+    fn future_constraint_conflicts_do_not_hijack_early_epoch_wdeg() {
+        use crate::types::Epoch;
+        use collomatique_model_ir::{ConstraintExpr, IrBuilder, LinPred, NodeId, VarKind};
+
+        const NUM_EPOCHS: usize = 20;
+        let mut b: IrBuilder<String, &str, &str> = IrBuilder::new();
+        let local_a = b.declare_base_var("local_a".into(), VarKind::Bool).unwrap();
+        let local_b = b.declare_base_var("local_b".into(), VarKind::Bool).unwrap();
+        let mut global_vars = Vec::with_capacity(NUM_EPOCHS);
+        for ep in 0..NUM_EPOCHS {
+            global_vars.push(
+                b.declare_base_var(format!("g_{ep}"), VarKind::Bool)
+                    .unwrap(),
+            );
+        }
+
+        // Local epoch-0 demand constraint: local_a + local_b >= 1 (slack == 1, weight 1.0).
+        let local_expr = b.lin_expr(
+            vec![(NodeId::Base(local_a), 1), (NodeId::Base(local_b), 1)],
+            0,
+        );
+        b.add_constraint(ConstraintExpr::Linear(LinPred::geq(local_expr, 1)), "local");
+
+        // Global quota spanning epochs 0..19: sum g_e <= 10 (non-tight at epoch 0, slack == 10).
+        let global_terms: Vec<_> = global_vars.iter().map(|&v| (NodeId::Base(v), 1)).collect();
+        let global_expr = b.lin_expr(global_terms, 0);
+        b.add_constraint(
+            ConstraintExpr::Linear(LinPred::leq(global_expr, 10)),
+            "global",
+        );
+
+        let mut epochs = Vec::with_capacity(NUM_EPOCHS);
+        epochs.push(Epoch {
+            label: "E0".into(),
+            vars: vec![local_a, local_b, global_vars[0]],
+            visual_week: Some(0),
+        });
+        for (ep, &gv) in global_vars.iter().enumerate().skip(1) {
+            epochs.push(Epoch {
+                label: format!("E{ep}"),
+                vars: vec![gv],
+                visual_week: Some(ep),
+            });
+        }
+
+        let model = b.build().unwrap();
+        let plan = EpochPlan { epochs };
+        let config = HeuristicConfig::default();
+        let compiled = CompiledProblem::compile(&model, &plan).unwrap();
+        let obj_index = ObjectiveIndex::build(&model, &compiled);
+        let evaluator = CompiledEvaluator::from_model(&model);
+        let mut engine = SearchEngine::new(&model, &compiled, &obj_index, &evaluator, &config);
+        engine.prop.propagate_root(&compiled).unwrap();
+
+        let global_c = (0..compiled.num_constraints())
+            .map(|i| ConstraintIdx::new(i as u32))
+            .find(|c| compiled.constraint_max_epoch[c.index()] == NUM_EPOCHS - 1)
+            .expect("global constraint closing at epoch 19");
+
+        let local_node = PropNodeId::new(local_a.index() as u32);
+        let global_node = PropNodeId::new(global_vars[0].index() as u32);
+
+        // Untouched future non-tight constraint contributes 0.0 at epoch 0.
+        assert_eq!(engine.compute_wdeg(global_node), 0.0);
+
+        // Simulate 50 conflicts on the global constraint (w == 51.0, excess == 50.0).
+        for _ in 0..50 {
+            engine.bump_conflict_weights(ConflictSource::Constraint(global_c));
+        }
+
+        let local_wdeg = engine.compute_wdeg(local_node);
+        let global_wdeg = engine.compute_wdeg(global_node);
+        let expected_global = FUTURE_CONFLICT_DAMPING * 50.0 / (NUM_EPOCHS - 1) as f64;
+
+        assert!((local_wdeg - 3.0).abs() < 1e-12);
+        assert!((global_wdeg - expected_global).abs() < 1e-12);
+        assert!(
+            local_wdeg > global_wdeg,
+            "local slack-1 constraint ({local_wdeg}) must outrank dampened future constraint ({global_wdeg})"
+        );
+    }
+
+    #[test]
+    fn cyclic_noise_is_bounded_and_never_overrides_critical_demand() {
+        use collomatique_model_ir::{IrBuilder, NodeId, ObjectiveWeight, VarKind};
+
+        let mut b: IrBuilder<&str, &str, &str, &str> = IrBuilder::new();
+        let x0 = b.declare_base_var("x0", VarKind::Bool).unwrap();
+        let x1 = b.declare_base_var("x1", VarKind::Bool).unwrap();
+        let obj_e = b.lin_expr(vec![(NodeId::Base(x0), 1), (NodeId::Base(x1), 2)], 0);
+        b.add_objective_tagged(ObjectiveWeight::integer(10), obj_e, "obj");
+
+        let model = b.build().unwrap();
+        let plan = EpochPlan::single(&model);
+        let compiled = CompiledProblem::compile(&model, &plan).unwrap();
+        let obj_index = ObjectiveIndex::build(&model, &compiled);
+        let evaluator = CompiledEvaluator::from_model(&model);
+        let obj_scale = obj_index.obj_scale;
+        assert!(obj_scale > 0.0);
+
+        // Zero initial_noise at restart 0 stays strictly deterministic (0.0).
+        let zero_cfg = HeuristicConfig {
+            initial_noise: 0.0,
+            ..Default::default()
+        };
+        let zero_engine = SearchEngine::new(&model, &compiled, &obj_index, &evaluator, &zero_cfg);
+        assert_eq!(zero_engine.effective_noise_amp(0.0, 0.0), 0.0);
+
+        let config = HeuristicConfig::default();
+        let mut engine = SearchEngine::new(&model, &compiled, &obj_index, &evaluator, &config);
+
+        let mut cycle_amps = Vec::new();
+        for r in 0..=25u64 {
+            engine.stats.restarts = r;
+
+            // Search mode (solutions_found == 0), clean local boost.
+            engine.stats.solutions_found = 0;
+            engine.local_noise_boost[0] = 0.0;
+            let amp_clean = engine.effective_noise_amp(0.0, 0.0);
+            assert!(
+                amp_clean <= MAX_SEARCH_NOISE_FACTOR * obj_scale + 1e-12,
+                "restart {r}: search noise {amp_clean} exceeded cap"
+            );
+            if r >= 1 {
+                cycle_amps.push(amp_clean);
+            }
+
+            // Search mode with saturated local_noise_boost.
+            engine.local_noise_boost[0] = 10.0;
+            let amp_boosted = engine.effective_noise_amp(0.0, 0.0);
+            assert!(
+                amp_boosted <= MAX_SEARCH_NOISE_FACTOR * obj_scale + 1e-12,
+                "restart {r}: boosted search noise {amp_boosted} exceeded cap"
+            );
+
+            // Anytime mode (solutions_found > 0) with saturated local_noise_boost.
+            engine.stats.solutions_found = 2;
+            let amp_anytime = engine.effective_noise_amp(0.0, 0.0);
+            assert!(
+                amp_anytime <= MAX_ANYTIME_NOISE_FACTOR * obj_scale + 1e-12,
+                "restart {r}: anytime noise {amp_anytime} exceeded cap"
+            );
+
+            // Critical demand protection (slack == 1 => demand >= 0.5, slack == 0 => demand >= 1.0).
+            for demand in [0.5, 1.0, 1.5] {
+                let demand_bonus = demand * (2.0 * obj_scale);
+                for sols in [0u64, 2u64] {
+                    engine.stats.solutions_found = sols;
+                    let amp = engine.effective_noise_amp(demand, demand_bonus);
+                    assert!(
+                        amp <= 0.30 * demand_bonus + 1e-12,
+                        "restart {r}, sols {sols}, demand {demand}: noise {amp} > 30% of demand_bonus ({demand_bonus})"
+                    );
+                }
+            }
+        }
+
+        // Verify 4-restart periodicity in search mode with zero local boost.
+        for i in 0..cycle_amps.len() - 4 {
+            assert!(
+                (cycle_amps[i] - cycle_amps[i + 4]).abs() < 1e-12,
+                "expected 4-restart cycle at index {i}: {} vs {}",
+                cycle_amps[i],
+                cycle_amps[i + 4]
+            );
+        }
+    }
+
+    #[test]
+    fn depth_aware_luby_scales_with_epoch_progress() {
+        assert_eq!(luby_depth_multiplier(0, 0), 1);
+        assert_eq!(luby_depth_multiplier(0, 1), 1);
+        assert_eq!(luby_depth_multiplier(5, 1), 1);
+
+        assert_eq!(luby_depth_multiplier(0, 2), 1);
+        assert_eq!(luby_depth_multiplier(1, 2), MAX_LUBY_DEPTH_MULT);
+
+        let num_epochs = 24usize;
+        let mut prev = luby_depth_multiplier(0, num_epochs);
+        assert_eq!(prev, 1);
+        for ep in 1..num_epochs {
+            let cur = luby_depth_multiplier(ep, num_epochs);
+            assert!(
+                cur >= prev,
+                "depth multiplier must be monotonically non-decreasing: ep {ep} had {cur} < {prev}"
+            );
+            assert!(cur <= MAX_LUBY_DEPTH_MULT);
+            prev = cur;
+        }
+        assert_eq!(luby_depth_multiplier(18, num_epochs), 3);
+        assert_eq!(
+            luby_depth_multiplier(num_epochs - 1, num_epochs),
+            MAX_LUBY_DEPTH_MULT
+        );
+        assert_eq!(
+            luby_depth_multiplier(num_epochs + 10, num_epochs),
+            MAX_LUBY_DEPTH_MULT
+        );
     }
 }
