@@ -18,7 +18,7 @@ use crate::rng::Prng;
 use crate::trail::{BoundSide, BoundTrail};
 use crate::types::{
     BaseVarVisualState, CancelToken, EpochPlan, HeuristicConfig, IncumbentSolution, IrSolverEvent,
-    SolveError, SolveOutcome, SolveStatus, SolverStats, VisualSnapshot,
+    SolveError, SolveOutcome, SolveStatus, SolverPhase, SolverStats, VisualSnapshot,
 };
 
 const MAX_CONFLICT_VARS: usize = 32;
@@ -172,6 +172,7 @@ struct SearchEngine<'a, B: Hash + Eq, E: Hash + Eq, C, O> {
     best_solution: Option<IncumbentSolution>,
     current_epoch: usize,
     max_epoch_this_run: usize,
+    phase: SolverPhase,
     search_incomplete: bool,
     bt_since_restart: u64,
     epoch_bt: u64,
@@ -241,6 +242,7 @@ where
             best_solution: None,
             current_epoch: 0,
             max_epoch_this_run: 0,
+            phase: SolverPhase::Constructive,
             search_incomplete: false,
             bt_since_restart: 0,
             epoch_bt: 0,
@@ -1590,6 +1592,7 @@ where
             current_visual_week: visual_week,
             current_epoch_label: epoch_label,
             conflict_vars: self.last_conflict_vars.clone(),
+            phase: self.phase,
             stats: self.stats.clone(),
         }
     }

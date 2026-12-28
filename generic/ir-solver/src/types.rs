@@ -95,6 +95,17 @@ pub enum BaseVarVisualState {
     FixedRootPositive = 4,
 }
 
+/// High-level search phase reported in [`VisualSnapshot`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+pub enum SolverPhase {
+    /// Constructive epoch-by-epoch search (finding initial solution or diversified escape).
+    #[default]
+    Constructive,
+    /// Post-incumbent Large Neighborhood Search (Ruin & Recreate) polishing the incumbent.
+    Lns,
+}
+
 /// Live search and presolve telemetry emitted in snapshots, incumbents, and outcomes.
 #[derive(Debug, Clone, Default, PartialEq)]
 #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
@@ -113,6 +124,10 @@ pub struct SolverStats {
     pub max_epoch_reached: usize,
     pub presolved_constraints: usize,
     pub original_constraints: usize,
+    #[cfg_attr(feature = "serde", serde(default))]
+    pub lns_iterations: u64,
+    #[cfg_attr(feature = "serde", serde(default))]
+    pub lns_improvements: u64,
 }
 
 /// Throttled real-time search snapshot for minimap rendering and debug display.
@@ -126,6 +141,8 @@ pub struct VisualSnapshot {
     pub current_epoch_label: String,
     /// Base variables touched by the most recent conflict (capped at 32).
     pub conflict_vars: Vec<BaseVarId>,
+    #[cfg_attr(feature = "serde", serde(default))]
+    pub phase: SolverPhase,
     pub stats: SolverStats,
 }
 
@@ -170,6 +187,19 @@ pub enum IrSolverEvent {
     Finished(SolveOutcome),
 }
 
+const DEFAULT_LNS_ENABLED: bool = true;
+const DEFAULT_LNS_REPAIR_BACKTRACK_BUDGET: u64 = 256;
+
+#[cfg(feature = "serde")]
+fn default_lns_enabled() -> bool {
+    DEFAULT_LNS_ENABLED
+}
+
+#[cfg(feature = "serde")]
+fn default_lns_repair_backtrack_budget() -> u64 {
+    DEFAULT_LNS_REPAIR_BACKTRACK_BUDGET
+}
+
 /// Configuration knobs for the epoch-based heuristic IR solver.
 #[derive(Debug, Clone, PartialEq)]
 #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
@@ -192,6 +222,16 @@ pub struct HeuristicConfig {
     pub snapshot_interval_ms: u64,
     /// Initial random tie-break noise magnitude on value scoring (drives a bounded cyclic schedule on restarts).
     pub initial_noise: f64,
+    /// Enable post-incumbent Large Neighborhood Search (Ruin & Recreate) in anytime mode.
+    /// Ignored when `stop_on_first_solution == true`.
+    #[cfg_attr(feature = "serde", serde(default = "default_lns_enabled"))]
+    pub lns_enabled: bool,
+    /// Base backtrack budget per LNS repair attempt (must be >= 1).
+    #[cfg_attr(
+        feature = "serde",
+        serde(default = "default_lns_repair_backtrack_budget")
+    )]
+    pub lns_repair_backtrack_budget: u64,
 }
 
 impl Default for HeuristicConfig {
@@ -206,6 +246,8 @@ impl Default for HeuristicConfig {
             luby_unit: 512,
             snapshot_interval_ms: 66,
             initial_noise: 0.05,
+            lns_enabled: DEFAULT_LNS_ENABLED,
+            lns_repair_backtrack_budget: DEFAULT_LNS_REPAIR_BACKTRACK_BUDGET,
         }
     }
 }
@@ -224,6 +266,11 @@ impl HeuristicConfig {
         if !self.initial_noise.is_finite() || self.initial_noise < 0.0 {
             return Err(SolveError::InvalidConfig(
                 "initial_noise must be finite and >= 0.0",
+            ));
+        }
+        if self.lns_repair_backtrack_budget == 0 {
+            return Err(SolveError::InvalidConfig(
+                "lns_repair_backtrack_budget must be >= 1",
             ));
         }
         Ok(())
@@ -247,6 +294,8 @@ mod tests {
         assert_eq!(cfg.luby_unit, 512);
         assert_eq!(cfg.snapshot_interval_ms, 66);
         assert!((cfg.initial_noise - 0.05).abs() < 1e-12);
+        assert!(cfg.lns_enabled);
+        assert_eq!(cfg.lns_repair_backtrack_budget, 256);
         assert!(cfg.validate().is_ok());
     }
 
@@ -264,6 +313,17 @@ mod tests {
         };
         assert!(matches!(cfg.validate(), Err(SolveError::InvalidConfig(_))));
 
+        cfg = HeuristicConfig {
+            lns_repair_backtrack_budget: 0,
+            ..Default::default()
+        };
+        assert!(matches!(
+            cfg.validate(),
+            Err(SolveError::InvalidConfig(
+                "lns_repair_backtrack_budget must be >= 1"
+            ))
+        ));
+
         for bad_noise in [-0.01, f64::NAN, f64::INFINITY, f64::NEG_INFINITY] {
             cfg = HeuristicConfig {
                 initial_noise: bad_noise,
@@ -272,10 +332,12 @@ mod tests {
             assert!(matches!(cfg.validate(), Err(SolveError::InvalidConfig(_))));
         }
 
-        // Zero noise and zero snapshot_interval_ms are valid.
+        // Zero noise, zero snapshot_interval_ms, and disabled LNS with budget >= 1 are valid.
         cfg = HeuristicConfig {
             initial_noise: 0.0,
             snapshot_interval_ms: 0,
+            lns_enabled: false,
+            lns_repair_backtrack_budget: 1,
             ..Default::default()
         };
         assert!(cfg.validate().is_ok());
@@ -325,6 +387,8 @@ mod tests {
             time_limit_ms: Some(5_000),
             max_nodes: Some(100_000),
             max_restarts: Some(10),
+            lns_enabled: false,
+            lns_repair_backtrack_budget: 128,
             ..Default::default()
         };
         let cfg_json = serde_json::to_string(&cfg).unwrap();
@@ -345,6 +409,8 @@ mod tests {
             max_epoch_reached: 3,
             presolved_constraints: 10,
             original_constraints: 25,
+            lns_iterations: 18,
+            lns_improvements: 4,
         };
         let snap = IrSolverEvent::Snapshot(VisualSnapshot {
             base_states: vec![
@@ -356,6 +422,7 @@ mod tests {
             current_visual_week: Some(2),
             current_epoch_label: "Semaine 2".to_string(),
             conflict_vars: vec![x0, x1],
+            phase: SolverPhase::Lns,
             stats: stats.clone(),
         });
         let snap_json = serde_json::to_string(&snap).unwrap();
@@ -380,5 +447,63 @@ mod tests {
         let fin_back: IrSolverEvent =
             serde_json::from_str(&serde_json::to_string(&fin).unwrap()).unwrap();
         assert_eq!(fin, fin_back);
+    }
+
+    #[cfg(feature = "serde")]
+    #[test]
+    fn serde_backward_compat_deserializes_legacy_payload_without_lns_fields() {
+        let legacy_cfg_json = r#"{
+            "seed": 12345,
+            "stop_on_first_solution": false,
+            "time_limit_ms": 5000,
+            "max_nodes": null,
+            "max_restarts": 4,
+            "epoch_backtrack_budget": 128,
+            "luby_unit": 512,
+            "snapshot_interval_ms": 66,
+            "initial_noise": 0.05
+        }"#;
+        let cfg: HeuristicConfig = serde_json::from_str(legacy_cfg_json).unwrap();
+        assert_eq!(cfg.seed, 12345);
+        assert!(cfg.lns_enabled);
+        assert_eq!(cfg.lns_repair_backtrack_budget, 256);
+        assert!(cfg.validate().is_ok());
+
+        let legacy_stats_json = r#"{
+            "nodes": 100,
+            "backtracks": 12,
+            "propagations": 450,
+            "restarts": 1,
+            "inter_epoch_rollbacks": 3,
+            "solutions_found": 2,
+            "elapsed_ms": 250,
+            "current_objective": 15.0,
+            "best_objective": 10.0,
+            "best_bound": null,
+            "max_epoch_reached": 5,
+            "presolved_constraints": 20,
+            "original_constraints": 50
+        }"#;
+        let stats: SolverStats = serde_json::from_str(legacy_stats_json).unwrap();
+        assert_eq!(stats.nodes, 100);
+        assert_eq!(stats.lns_iterations, 0);
+        assert_eq!(stats.lns_improvements, 0);
+
+        let legacy_snap_json = format!(
+            r#"{{
+                "base_states": ["Unassigned", "Positive"],
+                "current_epoch": 2,
+                "num_epochs": 10,
+                "current_visual_week": 2,
+                "current_epoch_label": "Semaine 3",
+                "conflict_vars": [],
+                "stats": {legacy_stats_json}
+            }}"#
+        );
+        let snap: VisualSnapshot = serde_json::from_str(&legacy_snap_json).unwrap();
+        assert_eq!(snap.phase, SolverPhase::Constructive);
+        assert_eq!(snap.stats.lns_iterations, 0);
+        assert_eq!(snap.stats.lns_improvements, 0);
+        assert_eq!(snap.current_epoch_label, "Semaine 3");
     }
 }

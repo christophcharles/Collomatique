@@ -1180,7 +1180,7 @@ mod tests {
     use std::path::PathBuf;
 
     use collomatique_constraints_colloscopes::SolveConfig;
-    use collomatique_ir_solver::SolverStats;
+    use collomatique_ir_solver::{SolverPhase, SolverStats};
     use collomatique_state_colloscopes::InnerData;
     use collomatique_storage::deserialize_data;
 
@@ -1237,6 +1237,7 @@ mod tests {
             current_visual_week: Some(3),
             current_epoch_label: String::new(),
             conflict_vars: Vec::new(),
+            phase: SolverPhase::Constructive,
             stats: SolverStats::default(),
         };
         let snap_frame = MinimapFrame::from_snapshot(&layout, &snap);
@@ -1430,6 +1431,7 @@ mod tests {
             current_visual_week: Some(layout.num_cols + 42), // out of range -> clamped to last col
             current_epoch_label: "Semaine".to_string(),
             conflict_vars: vec![conflict_var],
+            phase: SolverPhase::Constructive,
             stats: SolverStats::default(),
         };
 
@@ -1599,6 +1601,7 @@ mod tests {
             current_visual_week: Some(ac),
             current_epoch_label: "Semaine 1".to_string(),
             conflict_vars: vec![var_id],
+            phase: SolverPhase::Constructive,
             stats: SolverStats::default(),
         };
         let frame = MinimapFrame::from_snapshot(&layout, &snap);

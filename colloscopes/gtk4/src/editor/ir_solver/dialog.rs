@@ -13,8 +13,8 @@ use collomatique_constraints_colloscopes::{
     SolveConfig, decode_ir_solution, solve_configured_ir_with_events,
 };
 use collomatique_ir_solver::{
-    CancelToken, IncumbentSolution, IrSolverEvent, SolveOutcome, SolveStatus, SolverStats,
-    VisualSnapshot,
+    CancelToken, IncumbentSolution, IrSolverEvent, SolveOutcome, SolveStatus, SolverPhase,
+    SolverStats, VisualSnapshot,
 };
 use collomatique_model_ir::IrStats;
 use collomatique_state_colloscopes::InnerData;
@@ -286,6 +286,100 @@ pub(crate) fn format_presolve_ratio(presolved: usize, original: usize) -> String
     )
 }
 
+fn format_header_subtitle(
+    phase: &DialogPhase,
+    stop_mode: IrSolveStopMode,
+    solver_phase: Option<SolverPhase>,
+    elapsed: Duration,
+) -> String {
+    let elapsed = format_elapsed(elapsed);
+    let status = match phase {
+        DialogPhase::Idle => "Prêt",
+        DialogPhase::BuildingIr => "Construction du modèle IR…",
+        DialogPhase::Running => {
+            if solver_phase == Some(SolverPhase::Lns) {
+                "Amélioration locale (LNS)"
+            } else {
+                match stop_mode {
+                    IrSolveStopMode::Continuous => "Optimisation en cours",
+                    IrSolveStopMode::FirstSolution => "Recherche d'une solution…",
+                }
+            }
+        }
+        DialogPhase::Finished(SolveStatus::FirstSolutionFound) => "Première solution trouvée",
+        DialogPhase::Finished(SolveStatus::Stopped) => "Arrêté",
+        DialogPhase::Finished(SolveStatus::Exhausted) => "Exploration exhaustive",
+        DialogPhase::Finished(SolveStatus::Infeasible) => "Modèle infaisable",
+        DialogPhase::Failed(_) => "Erreur",
+    };
+    format!("{status} · {elapsed}")
+}
+
+fn format_debug_line_primary(
+    latest_snapshot: Option<&VisualSnapshot>,
+    latest_stats: &SolverStats,
+    best_objective: Option<f64>,
+    elapsed: Duration,
+) -> String {
+    let epoch_str = match latest_snapshot {
+        Some(snap) if snap.num_epochs > 0 => {
+            let phase_prefix = match snap.phase {
+                SolverPhase::Constructive => "",
+                SolverPhase::Lns => "LNS · ",
+            };
+            format!(
+                "{phase_prefix}{} ({}/{})",
+                snap.current_epoch_label,
+                (snap.current_epoch + 1).min(snap.num_epochs),
+                snap.num_epochs
+            )
+        }
+        _ => "-".to_string(),
+    };
+    let elapsed = format_elapsed(elapsed);
+    let cur_obj = format_objective(latest_stats.current_objective);
+    let best_obj = format_objective(best_objective.or(latest_stats.best_objective));
+    format!(
+        "Époque : {epoch_str}  ·  Temps : {elapsed}  ·  Objectif : {cur_obj}  ·  Meilleur : {best_obj}"
+    )
+}
+
+fn format_debug_line_secondary(
+    stats: &SolverStats,
+    ir_stats: Option<IrStats>,
+    elapsed: Duration,
+) -> String {
+    let elapsed_ms = if stats.elapsed_ms > 0 {
+        stats.elapsed_ms
+    } else {
+        elapsed.as_millis() as u64
+    };
+    let nodes = format_count(stats.nodes);
+    let rate = format_rate(stats.nodes, elapsed_ms);
+    let backtracks = format_count(stats.backtracks);
+    let rollbacks = format_count(stats.inter_epoch_rollbacks);
+    let restarts = format_count(stats.restarts);
+    let solutions = format_count(stats.solutions_found);
+    let constraints = if stats.original_constraints > 0 {
+        format_presolve_ratio(stats.presolved_constraints, stats.original_constraints)
+    } else if let Some(ir) = ir_stats {
+        format!("{} (IR)", format_count(ir.num_constraints as u64))
+    } else {
+        "-".to_string()
+    };
+    let mut line = format!(
+        "Nœuds : {nodes} ({rate})  ·  Backtracks : {backtracks}  ·  Rollbacks : {rollbacks}  ·  Restarts : {restarts}  ·  Solutions : {solutions}  ·  Contraintes : {constraints}"
+    );
+    if stats.lns_iterations > 0 {
+        line.push_str(&format!(
+            "  ·  LNS : {} / {}",
+            format_count(stats.lns_improvements),
+            format_count(stats.lns_iterations)
+        ));
+    }
+    line
+}
+
 /// Non-modal real-time IR heuristic solver window.
 pub struct Dialog {
     hidden: bool,
@@ -378,21 +472,12 @@ impl Dialog {
     }
 
     fn header_subtitle(&self) -> String {
-        let elapsed = format_elapsed(self.elapsed_duration());
-        let status = match &self.phase {
-            DialogPhase::Idle => "Prêt",
-            DialogPhase::BuildingIr => "Construction du modèle IR…",
-            DialogPhase::Running => match self.stop_mode {
-                IrSolveStopMode::Continuous => "Optimisation en cours",
-                IrSolveStopMode::FirstSolution => "Recherche d'une solution…",
-            },
-            DialogPhase::Finished(SolveStatus::FirstSolutionFound) => "Première solution trouvée",
-            DialogPhase::Finished(SolveStatus::Stopped) => "Arrêté",
-            DialogPhase::Finished(SolveStatus::Exhausted) => "Exploration exhaustive",
-            DialogPhase::Finished(SolveStatus::Infeasible) => "Modèle infaisable",
-            DialogPhase::Failed(_) => "Erreur",
-        };
-        format!("{status} · {elapsed}")
+        format_header_subtitle(
+            &self.phase,
+            self.stop_mode,
+            self.latest_snapshot.as_ref().map(|s| s.phase),
+            self.elapsed_duration(),
+        )
     }
 
     fn score_summary(&self) -> String {
@@ -420,51 +505,16 @@ impl Dialog {
     }
 
     fn debug_line_primary(&self) -> String {
-        let epoch_str = match &self.latest_snapshot {
-            Some(snap) if snap.num_epochs > 0 => format!(
-                "{} ({}/{})",
-                snap.current_epoch_label,
-                (snap.current_epoch + 1).min(snap.num_epochs),
-                snap.num_epochs
-            ),
-            _ => "-".to_string(),
-        };
-        let elapsed = format_elapsed(self.elapsed_duration());
-        let cur_obj = format_objective(self.latest_stats.current_objective);
-        let best_obj = format_objective(
-            self.best_solution
-                .as_ref()
-                .map(|s| s.objective)
-                .or(self.latest_stats.best_objective),
-        );
-        format!(
-            "Époque : {epoch_str}  ·  Temps : {elapsed}  ·  Objectif : {cur_obj}  ·  Meilleur : {best_obj}"
+        format_debug_line_primary(
+            self.latest_snapshot.as_ref(),
+            &self.latest_stats,
+            self.best_solution.as_ref().map(|s| s.objective),
+            self.elapsed_duration(),
         )
     }
 
     fn debug_line_secondary(&self) -> String {
-        let s = &self.latest_stats;
-        let elapsed_ms = if s.elapsed_ms > 0 {
-            s.elapsed_ms
-        } else {
-            self.elapsed_duration().as_millis() as u64
-        };
-        let nodes = format_count(s.nodes);
-        let rate = format_rate(s.nodes, elapsed_ms);
-        let backtracks = format_count(s.backtracks);
-        let rollbacks = format_count(s.inter_epoch_rollbacks);
-        let restarts = format_count(s.restarts);
-        let solutions = format_count(s.solutions_found);
-        let constraints = if s.original_constraints > 0 {
-            format_presolve_ratio(s.presolved_constraints, s.original_constraints)
-        } else if let Some(ir) = self.ir_stats {
-            format!("{} (IR)", format_count(ir.num_constraints as u64))
-        } else {
-            "-".to_string()
-        };
-        format!(
-            "Nœuds : {nodes} ({rate})  ·  Backtracks : {backtracks}  ·  Rollbacks : {rollbacks}  ·  Restarts : {restarts}  ·  Solutions : {solutions}  ·  Contraintes : {constraints}"
-        )
+        format_debug_line_secondary(&self.latest_stats, self.ir_stats, self.elapsed_duration())
     }
 
     fn refresh_minimap(&self) {
@@ -1208,6 +1258,95 @@ mod tests {
     }
 
     #[test]
+    fn lns_telemetry_formatting_shows_phase_and_counters() {
+        let elapsed = Duration::from_secs(5);
+
+        // Header subtitle reflects LNS only while running in SolverPhase::Lns.
+        assert_eq!(
+            format_header_subtitle(
+                &DialogPhase::Running,
+                IrSolveStopMode::Continuous,
+                Some(SolverPhase::Constructive),
+                elapsed,
+            ),
+            "Optimisation en cours · 00:00:05"
+        );
+        assert_eq!(
+            format_header_subtitle(
+                &DialogPhase::Running,
+                IrSolveStopMode::FirstSolution,
+                Some(SolverPhase::Constructive),
+                elapsed,
+            ),
+            "Recherche d'une solution… · 00:00:05"
+        );
+        assert_eq!(
+            format_header_subtitle(
+                &DialogPhase::Running,
+                IrSolveStopMode::Continuous,
+                Some(SolverPhase::Lns),
+                elapsed,
+            ),
+            "Amélioration locale (LNS) · 00:00:05"
+        );
+        assert_eq!(
+            format_header_subtitle(
+                &DialogPhase::Finished(SolveStatus::Stopped),
+                IrSolveStopMode::Continuous,
+                Some(SolverPhase::Lns),
+                elapsed,
+            ),
+            "Arrêté · 00:00:05"
+        );
+
+        let stats_no_lns = SolverStats {
+            nodes: 500,
+            elapsed_ms: 1_000,
+            current_objective: Some(120.0),
+            best_objective: Some(100.0),
+            ..Default::default()
+        };
+        let snap_constructive = VisualSnapshot {
+            base_states: Vec::new(),
+            current_epoch: 3,
+            num_epochs: 30,
+            current_visual_week: Some(3),
+            current_epoch_label: "Semaine 4".to_string(),
+            conflict_vars: Vec::new(),
+            phase: SolverPhase::Constructive,
+            stats: stats_no_lns.clone(),
+        };
+        let primary_constructive = format_debug_line_primary(
+            Some(&snap_constructive),
+            &stats_no_lns,
+            Some(100.0),
+            elapsed,
+        );
+        assert!(primary_constructive.starts_with("Époque : Semaine 4 (4/30)  ·  "));
+        assert!(!primary_constructive.contains("LNS · "));
+
+        let mut snap_lns = snap_constructive;
+        snap_lns.phase = SolverPhase::Lns;
+        let primary_lns =
+            format_debug_line_primary(Some(&snap_lns), &stats_no_lns, Some(100.0), elapsed);
+        assert!(primary_lns.starts_with("Époque : LNS · Semaine 4 (4/30)  ·  "));
+
+        let secondary_no_lns = format_debug_line_secondary(&stats_no_lns, None, elapsed);
+        assert!(!secondary_no_lns.contains("LNS :"));
+
+        let stats_with_lns = SolverStats {
+            lns_iterations: 1_250,
+            lns_improvements: 14,
+            ..stats_no_lns
+        };
+        let secondary_with_lns = format_debug_line_secondary(&stats_with_lns, None, elapsed);
+        assert!(
+            secondary_with_lns.ends_with("  ·  LNS : 14 / 1\u{202f}250"),
+            "unexpected secondary line: {secondary_with_lns}"
+        );
+    }
+
+    #[test]
     fn select_minimap_frame_handles_live_best_root_fixed_and_fast_finish() {
         let inner = load_hogwarts();
         let config = SolveConfig::default().sanitize(&inner.params);
@@ -1254,6 +1393,7 @@ mod tests {
             current_visual_week: Some(c2),
             current_epoch_label: "Semaine test".to_string(),
             conflict_vars: vec![vars2[0]],
+            phase: SolverPhase::Constructive,
             stats: SolverStats::default(),
         };
         let mask = extract_root_fixed_mask(&snapshot);

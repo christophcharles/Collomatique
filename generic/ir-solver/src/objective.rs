@@ -15,35 +15,66 @@ use crate::compile::{
 };
 use crate::trail::BoundTrail;
 
-/// Single coalesced objective atom referencing an IR node with its effective weight
-/// and the latest epoch touched by its transitive base-variable footprint.
+/// Single coalesced objective atom referencing an IR node with its effective weight,
+/// epoch span, and static best-case achievable contribution.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct ObjectiveAtom {
     pub node: NodeId,
     pub eff_weight: f64,
+    pub min_epoch: usize,
     pub max_epoch: usize,
+    /// Static minimum achievable contribution `eff_weight * bound` derived from
+    /// presolved bounds / `model.node_bounds(node)`, used to compute non-negative
+    /// reducible regret `(eff_weight * val - best_contrib).max(0.0)` regardless of sign/offset.
+    pub best_contrib: f64,
 }
 
-/// Epoch-filtered CSR index mapping each base variable to the objective atoms
-/// whose transitive footprint completes at or before that variable's epoch.
+/// CSR index mapping base variables and objective atoms for both constructive
+/// epoch-filtered probing and unfiltered LNS repair / hotspot scoring.
 #[derive(Debug, Clone)]
 pub struct ObjectiveIndex {
     pub atoms: Vec<ObjectiveAtom>,
     pub var_atoms_offsets: Vec<u32>,
     pub var_atoms: Vec<u32>,
+    /// Unfiltered CSR mapping each base variable to ALL objective atoms whose transitive
+    /// footprint includes it (used during LNS repair when future epochs are already pinned).
+    pub all_var_atoms_offsets: Vec<u32>,
+    pub all_var_atoms: Vec<u32>,
+    /// Per-atom CSR of base variables (`PropNodeId`) in the atom's transitive footprint.
+    pub atom_vars_offsets: Vec<u32>,
+    pub atom_vars: Vec<PropNodeId>,
+    /// Per-atom CSR of sorted, deduplicated epoch indices touched by the atom's footprint.
+    pub atom_epochs_offsets: Vec<u32>,
+    pub atom_epochs: Vec<u32>,
     /// Characteristic magnitude of non-zero objective atom weights (floored at `1.0`).
     pub obj_scale: f64,
 }
 
 impl ObjectiveIndex {
     /// Decompose `model.objectives()` into coalesced per-node atoms, index them
-    /// in CSR per base variable filtered by `atom.max_epoch <= var_epoch[b]`,
-    /// and compute an automatic normalization scale `obj_scale`.
+    /// in CSR per base variable (both filtered by `atom.max_epoch <= var_epoch[b]`
+    /// and unfiltered) and per atom (`atom_vars`, `atom_epochs`), and compute an
+    /// automatic normalization scale `obj_scale`.
     pub fn build<B: Hash + Eq, E: Hash + Eq, C, O>(
         model: &IrModel<B, E, C, O>,
         compiled: &CompiledProblem,
     ) -> Self {
         let num_base_vars = compiled.num_base_vars;
+        if model.objectives().is_empty() {
+            return Self {
+                atoms: Vec::new(),
+                var_atoms_offsets: vec![0; num_base_vars + 1],
+                var_atoms: Vec::new(),
+                all_var_atoms_offsets: vec![0; num_base_vars + 1],
+                all_var_atoms: Vec::new(),
+                atom_vars_offsets: vec![0],
+                atom_vars: Vec::new(),
+                atom_epochs_offsets: vec![0],
+                atom_epochs: Vec::new(),
+                obj_scale: 1.0,
+            };
+        }
+
         let dep_graph = DependencyGraph::build(model);
 
         // 1. Decompose objective linear expressions and coalesce duplicate NodeIds
@@ -77,29 +108,83 @@ impl ObjectiveIndex {
             }
         }
 
-        // 2. Drop near-zero / non-finite weights and compute max_epoch per atom.
+        // 2. Drop near-zero / non-finite weights and compute min/max epoch,
+        //    static `best_contrib`, `atom_vars`, and sorted deduplicated `atom_epochs`.
         let mut atoms: Vec<ObjectiveAtom> = Vec::with_capacity(raw_atoms.len());
+        let mut atom_vars_offsets: Vec<u32> = Vec::with_capacity(raw_atoms.len() + 1);
+        let mut atom_vars: Vec<PropNodeId> = Vec::new();
+        let mut atom_epochs_offsets: Vec<u32> = Vec::with_capacity(raw_atoms.len() + 1);
+        let mut atom_epochs: Vec<u32> = Vec::new();
+        let mut ep_scratch: Vec<u32> = Vec::new();
+
         for (node, eff_weight) in raw_atoms {
             if !eff_weight.is_finite() || eff_weight.abs() <= 1e-12 {
                 continue;
             }
             let footprint = dep_graph.node_footprint(node);
+            debug_assert!(!footprint.is_empty());
+
+            let vars_start =
+                u32::try_from(atom_vars.len()).expect("atom_vars buffer exceeds u32::MAX");
+            atom_vars_offsets.push(vars_start);
+            let epochs_start =
+                u32::try_from(atom_epochs.len()).expect("atom_epochs buffer exceeds u32::MAX");
+            atom_epochs_offsets.push(epochs_start);
+
+            let mut min_epoch = usize::MAX;
             let mut max_epoch = 0usize;
+            ep_scratch.clear();
             for &b in footprint {
-                max_epoch = max_epoch.max(compiled.var_epoch[b.index()]);
+                let b_idx = b.index();
+                atom_vars.push(PropNodeId::new(b.as_u32()));
+                let ep = compiled.var_epoch[b_idx];
+                min_epoch = min_epoch.min(ep);
+                max_epoch = max_epoch.max(ep);
+                ep_scratch.push(u32::try_from(ep).expect("epoch index exceeds u32::MAX"));
             }
+            ep_scratch.sort_unstable();
+            ep_scratch.dedup();
+            atom_epochs.extend_from_slice(&ep_scratch);
+
+            let (lo, hi) = match node {
+                NodeId::Base(b) => (compiled.init_lb[b.index()], compiled.init_ub[b.index()]),
+                NodeId::Extra(e) => match compiled.extra_to_prop[e.index()] {
+                    Some(pn) => (compiled.init_lb[pn.index()], compiled.init_ub[pn.index()]),
+                    None => {
+                        let bounds = model.node_bounds(node);
+                        (bounds.min, bounds.max)
+                    }
+                },
+            };
+            let best_val = if eff_weight >= 0.0 { lo } else { hi };
+            let raw_best = eff_weight * (best_val as f64);
+            let best_contrib = if raw_best.is_finite() { raw_best } else { 0.0 };
+
             atoms.push(ObjectiveAtom {
                 node,
                 eff_weight,
+                min_epoch,
                 max_epoch,
+                best_contrib,
             });
         }
+        atom_vars_offsets
+            .push(u32::try_from(atom_vars.len()).expect("atom_vars buffer exceeds u32::MAX"));
+        atom_epochs_offsets
+            .push(u32::try_from(atom_epochs.len()).expect("atom_epochs buffer exceeds u32::MAX"));
 
-        // 3. Build var_atoms CSR filtered by `atom.max_epoch <= compiled.var_epoch[b]`.
+        // 3. Build both `var_atoms` (filtered by `atom.max_epoch <= compiled.var_epoch[b]`)
+        //    and `all_var_atoms` (unfiltered) CSRs in a single pass.
         let mut counts = vec![0u32; num_base_vars];
-        for atom in &atoms {
-            for &b in dep_graph.node_footprint(atom.node) {
-                let b_idx = b.index();
+        let mut all_counts = vec![0u32; num_base_vars];
+        for (atom_idx, atom) in atoms.iter().enumerate() {
+            let v_start = atom_vars_offsets[atom_idx] as usize;
+            let v_end = atom_vars_offsets[atom_idx + 1] as usize;
+            for &v in &atom_vars[v_start..v_end] {
+                let b_idx = v.index();
+                all_counts[b_idx] = all_counts[b_idx]
+                    .checked_add(1)
+                    .expect("all_var_atoms count exceeds u32::MAX");
                 if atom.max_epoch <= compiled.var_epoch[b_idx] {
                     counts[b_idx] = counts[b_idx]
                         .checked_add(1)
@@ -118,12 +203,31 @@ impl ObjectiveIndex {
         }
         var_atoms_offsets.push(offset);
 
+        let mut all_var_atoms_offsets = Vec::with_capacity(num_base_vars + 1);
+        let mut all_offset = 0u32;
+        for &count in &all_counts {
+            all_var_atoms_offsets.push(all_offset);
+            all_offset = all_offset
+                .checked_add(count)
+                .expect("all_var_atoms buffer exceeds u32::MAX");
+        }
+        all_var_atoms_offsets.push(all_offset);
+
         let mut var_atoms = vec![0u32; offset as usize];
         let mut cursor = var_atoms_offsets[..num_base_vars].to_vec();
+        let mut all_var_atoms = vec![0u32; all_offset as usize];
+        let mut all_cursor = all_var_atoms_offsets[..num_base_vars].to_vec();
+
         for (atom_idx, atom) in atoms.iter().enumerate() {
             let atom_u32 = u32::try_from(atom_idx).expect("objective atoms exceed u32::MAX");
-            for &b in dep_graph.node_footprint(atom.node) {
-                let b_idx = b.index();
+            let v_start = atom_vars_offsets[atom_idx] as usize;
+            let v_end = atom_vars_offsets[atom_idx + 1] as usize;
+            for &v in &atom_vars[v_start..v_end] {
+                let b_idx = v.index();
+                let all_pos = all_cursor[b_idx] as usize;
+                all_var_atoms[all_pos] = atom_u32;
+                all_cursor[b_idx] += 1;
+
                 if atom.max_epoch <= compiled.var_epoch[b_idx] {
                     let pos = cursor[b_idx] as usize;
                     var_atoms[pos] = atom_u32;
@@ -139,6 +243,12 @@ impl ObjectiveIndex {
             atoms,
             var_atoms_offsets,
             var_atoms,
+            all_var_atoms_offsets,
+            all_var_atoms,
+            atom_vars_offsets,
+            atom_vars,
+            atom_epochs_offsets,
+            atom_epochs,
             obj_scale,
         }
     }
@@ -150,6 +260,32 @@ impl ObjectiveIndex {
         let start = self.var_atoms_offsets[i] as usize;
         let end = self.var_atoms_offsets[i + 1] as usize;
         &self.var_atoms[start..end]
+    }
+
+    /// Indices into [`Self::atoms`] for ALL objective atoms whose transitive footprint
+    /// includes base variable `node` (without epoch filtering).
+    #[inline]
+    pub fn all_var_atoms(&self, node: PropNodeId) -> &[u32] {
+        let i = node.index();
+        let start = self.all_var_atoms_offsets[i] as usize;
+        let end = self.all_var_atoms_offsets[i + 1] as usize;
+        &self.all_var_atoms[start..end]
+    }
+
+    /// Base variables (`PropNodeId`) in the transitive footprint of `atoms[atom_idx]`.
+    #[inline]
+    pub fn atom_vars(&self, atom_idx: usize) -> &[PropNodeId] {
+        let start = self.atom_vars_offsets[atom_idx] as usize;
+        let end = self.atom_vars_offsets[atom_idx + 1] as usize;
+        &self.atom_vars[start..end]
+    }
+
+    /// Sorted, deduplicated epoch indices touched by the transitive footprint of `atoms[atom_idx]`.
+    #[inline]
+    pub fn atom_epochs(&self, atom_idx: usize) -> &[u32] {
+        let start = self.atom_epochs_offsets[atom_idx] as usize;
+        let end = self.atom_epochs_offsets[atom_idx + 1] as usize;
+        &self.atom_epochs[start..end]
     }
 }
 
@@ -211,18 +347,17 @@ impl ObjEvalScratch {
         self.current_gen
     }
 
-    /// Evaluate the sum of epoch-indexed objective atoms for base variable `probe_var`
-    /// under candidate assignment `probe_var = probe_val`.
-    pub fn eval_var_atoms<B: Hash + Eq, E: Hash + Eq, C, O>(
+    #[allow(clippy::too_many_arguments)]
+    fn eval_atom_slice<B: Hash + Eq, E: Hash + Eq, C, O>(
         &mut self,
         model: &IrModel<B, E, C, O>,
         compiled: &CompiledProblem,
         state: &BoundTrail,
         obj_index: &ObjectiveIndex,
+        atom_indices: &[u32],
         probe_var: PropNodeId,
         probe_val: i64,
     ) -> f64 {
-        let atom_indices = obj_index.var_atoms(probe_var);
         if atom_indices.is_empty() {
             return 0.0;
         }
@@ -236,6 +371,50 @@ impl ObjEvalScratch {
             total += atom.eff_weight * (val as f64);
         }
         total
+    }
+
+    /// Evaluate the sum of epoch-indexed objective atoms for base variable `probe_var`
+    /// under candidate assignment `probe_var = probe_val`.
+    pub fn eval_var_atoms<B: Hash + Eq, E: Hash + Eq, C, O>(
+        &mut self,
+        model: &IrModel<B, E, C, O>,
+        compiled: &CompiledProblem,
+        state: &BoundTrail,
+        obj_index: &ObjectiveIndex,
+        probe_var: PropNodeId,
+        probe_val: i64,
+    ) -> f64 {
+        self.eval_atom_slice(
+            model,
+            compiled,
+            state,
+            obj_index,
+            obj_index.var_atoms(probe_var),
+            probe_var,
+            probe_val,
+        )
+    }
+
+    /// Evaluate the sum of ALL objective atoms touching `probe_var` (including atoms
+    /// closing in later epochs, whose pinned variables already have singleton bounds).
+    pub fn eval_var_all_atoms<B: Hash + Eq, E: Hash + Eq, C, O>(
+        &mut self,
+        model: &IrModel<B, E, C, O>,
+        compiled: &CompiledProblem,
+        state: &BoundTrail,
+        obj_index: &ObjectiveIndex,
+        probe_var: PropNodeId,
+        probe_val: i64,
+    ) -> f64 {
+        self.eval_atom_slice(
+            model,
+            compiled,
+            state,
+            obj_index,
+            obj_index.all_var_atoms(probe_var),
+            probe_var,
+            probe_val,
+        )
     }
 
     /// Evaluate an arbitrary IR `node` at full DAG depth under `probe_var = probe_val`,
@@ -837,13 +1016,255 @@ mod tests {
         let index = ObjectiveIndex::build(&model, &compiled);
         assert!((index.obj_scale - 100.0).abs() < 1e-12);
 
-        // Empty objective model -> floored at 1.0.
+        // Empty objective model -> fast path with 0-byte data buffers and scale floored at 1.0.
         let mut b2: IrBuilder<&str, &str, &str> = IrBuilder::new();
-        b2.declare_base_var("a", VarKind::Bool).unwrap();
+        let a = b2.declare_base_var("a", VarKind::Bool).unwrap();
         let m2 = b2.build().unwrap();
         let c2 = CompiledProblem::compile(&m2, &EpochPlan::single(&m2)).unwrap();
         let idx2 = ObjectiveIndex::build(&m2, &c2);
         assert!((idx2.obj_scale - 1.0).abs() < 1e-12);
+        assert!(idx2.atoms.is_empty());
+        assert!(idx2.var_atoms.is_empty());
+        assert!(idx2.all_var_atoms.is_empty());
+        assert!(idx2.atom_vars.is_empty());
+        assert!(idx2.atom_epochs.is_empty());
+        assert_eq!(idx2.atom_vars_offsets, vec![0]);
+        assert_eq!(idx2.atom_epochs_offsets, vec![0]);
+        assert!(idx2.var_atoms(PropNodeId::new(a.as_u32())).is_empty());
+        assert!(idx2.all_var_atoms(PropNodeId::new(a.as_u32())).is_empty());
+    }
+
+    #[test]
+    fn objective_index_builds_atom_vars_epochs_all_var_atoms_and_best_contrib() {
+        let mut b: IrBuilder<&str, &str, &str, &str> = IrBuilder::new();
+        let p_bool = b.declare_base_var("p_bool", VarKind::Bool).unwrap();
+        let n_bool = b.declare_base_var("n_bool", VarKind::Bool).unwrap();
+        let s_int = b
+            .declare_base_var("s_int", VarKind::Int { min: -3, max: 5 })
+            .unwrap();
+        let tightened_int = b
+            .declare_base_var("tightened_int", VarKind::Int { min: -3, max: 5 })
+            .unwrap();
+        let late_bool = b.declare_base_var("late_bool", VarKind::Bool).unwrap();
+
+        // Unary constraint tightening tightened_int >= 1 (absorbed into compiled.init_lb).
+        let e_ti = b.lin_expr([(NodeId::Base(tightened_int), 1)], 0);
+        b.add_constraint(ConstraintExpr::Linear(LinPred::geq(e_ti, 1)), "ti_lb");
+
+        // Atom 0: positive weight on bool [0, 1] => best_contrib = 0.0 (mono-epoch 0).
+        let e_pb = b.lin_expr([(NodeId::Base(p_bool), 1)], 0);
+        b.add_objective_tagged(ObjectiveWeight::integer(7), e_pb, "pos_bool");
+
+        // Atom 1: negative weight (knapsack-style profit) on bool [0, 1] => best_contrib = -12.0 (mono-epoch 0).
+        let e_nb = b.lin_expr([(NodeId::Base(n_bool), 1)], 0);
+        b.add_objective_tagged(ObjectiveWeight::integer(-12), e_nb, "neg_bool");
+
+        // Atom 2: negative weight on signed Int [-3, 5] => best_val = 5 => best_contrib = -20.0 (mono-epoch 1).
+        let e_si = b.lin_expr([(NodeId::Base(s_int), 1)], 0);
+        b.add_objective_tagged(ObjectiveWeight::integer(-4), e_si, "neg_int");
+
+        // Atom 3: positive weight on presolve-tightened Int [1, 5] => best_val = 1 => best_contrib = +4.0 (mono-epoch 1).
+        b.add_objective_tagged(ObjectiveWeight::integer(4), e_ti, "pos_tightened_int");
+
+        // Atom 4: pure-objective (unpropagated) multi-epoch extra touching p_bool, n_bool (both epoch 0)
+        // and late_bool (epoch 2) => min_epoch = 0, max_epoch = 2, atom_epochs = [0, 2].
+        let def_cross = b.extra_bool_or([
+            BoolLit::Pos(NodeId::Base(p_bool)),
+            BoolLit::Pos(NodeId::Base(n_bool)),
+            BoolLit::Pos(NodeId::Base(late_bool)),
+        ]);
+        let cross_extra = b.define_extra("cross_extra", def_cross).unwrap();
+        let e_cross = b.lin_expr([(NodeId::Extra(cross_extra), 1)], 0);
+        b.add_objective_tagged(ObjectiveWeight::integer(-9), e_cross, "cross_unprop");
+
+        // Atom 5: propagated extra (used in a constraint AND objective) spanning epochs 0 and 2.
+        let def_prop = b.extra_bool_and([
+            BoolLit::Pos(NodeId::Base(p_bool)),
+            BoolLit::Pos(NodeId::Base(late_bool)),
+        ]);
+        let prop_extra = b.define_extra("prop_extra", def_prop).unwrap();
+        let e_prop = b.lin_expr([(NodeId::Extra(prop_extra), 1)], 0);
+        b.add_constraint(
+            ConstraintExpr::Linear(LinPred::leq(e_prop, 1)),
+            "keep_prop_extra",
+        );
+        b.add_objective_tagged(ObjectiveWeight::integer(25), e_prop, "cross_prop");
+
+        let model = b.build().unwrap();
+        let cross_extra = model.extra_id(&"cross_extra").unwrap();
+        let prop_extra = model.extra_id(&"prop_extra").unwrap();
+        let plan = EpochPlan {
+            epochs: vec![
+                Epoch {
+                    label: "e0".to_string(),
+                    vars: vec![p_bool, n_bool],
+                    visual_week: Some(0),
+                },
+                Epoch {
+                    label: "e1".to_string(),
+                    vars: vec![s_int, tightened_int],
+                    visual_week: Some(1),
+                },
+                Epoch {
+                    label: "e2".to_string(),
+                    vars: vec![late_bool],
+                    visual_week: Some(2),
+                },
+            ],
+        };
+        let compiled = CompiledProblem::compile(&model, &plan).unwrap();
+        assert!(compiled.extra_to_prop[cross_extra.index()].is_none());
+        assert!(compiled.extra_to_prop[prop_extra.index()].is_some());
+
+        let index = ObjectiveIndex::build(&model, &compiled);
+        assert_eq!(index.atoms.len(), 6);
+
+        // Atom 0: +7 * p_bool ([0, 1]) -> best_contrib = 0.0
+        assert_eq!(index.atoms[0].min_epoch, 0);
+        assert_eq!(index.atoms[0].max_epoch, 0);
+        assert!((index.atoms[0].best_contrib - 0.0).abs() < 1e-12);
+        assert_eq!(index.atom_vars(0), &[PropNodeId::new(p_bool.as_u32())]);
+        assert_eq!(index.atom_epochs(0), &[0]);
+
+        // Atom 1: -12 * n_bool ([0, 1]) -> best_contrib = -12.0
+        assert_eq!(index.atoms[1].min_epoch, 0);
+        assert_eq!(index.atoms[1].max_epoch, 0);
+        assert!((index.atoms[1].best_contrib - (-12.0)).abs() < 1e-12);
+        assert_eq!(index.atom_vars(1), &[PropNodeId::new(n_bool.as_u32())]);
+        assert_eq!(index.atom_epochs(1), &[0]);
+
+        // Atom 2: -4 * s_int ([-3, 5]) -> best_contrib = -20.0
+        assert_eq!(index.atoms[2].min_epoch, 1);
+        assert_eq!(index.atoms[2].max_epoch, 1);
+        assert!((index.atoms[2].best_contrib - (-20.0)).abs() < 1e-12);
+        assert_eq!(index.atom_vars(2), &[PropNodeId::new(s_int.as_u32())]);
+        assert_eq!(index.atom_epochs(2), &[1]);
+
+        // Atom 3: +4 * tightened_int (presolved [1, 5]) -> best_contrib = 4.0
+        assert_eq!(index.atoms[3].min_epoch, 1);
+        assert_eq!(index.atoms[3].max_epoch, 1);
+        assert!((index.atoms[3].best_contrib - 4.0).abs() < 1e-12);
+        assert_eq!(
+            index.atom_vars(3),
+            &[PropNodeId::new(tightened_int.as_u32())]
+        );
+        assert_eq!(index.atom_epochs(3), &[1]);
+
+        // Atom 4: -9 * cross_extra ([0, 1] via model.node_bounds) -> best_contrib = -9.0
+        assert_eq!(index.atoms[4].node, NodeId::Extra(cross_extra));
+        assert_eq!(index.atoms[4].min_epoch, 0);
+        assert_eq!(index.atoms[4].max_epoch, 2);
+        assert!((index.atoms[4].best_contrib - (-9.0)).abs() < 1e-12);
+        assert_eq!(
+            index.atom_vars(4),
+            &[
+                PropNodeId::new(p_bool.as_u32()),
+                PropNodeId::new(n_bool.as_u32()),
+                PropNodeId::new(late_bool.as_u32()),
+            ]
+        );
+        assert_eq!(index.atom_epochs(4), &[0, 2]);
+
+        // Atom 5: +25 * prop_extra ([0, 1] via compiled.init_lb) -> best_contrib = 0.0
+        assert_eq!(index.atoms[5].node, NodeId::Extra(prop_extra));
+        assert_eq!(index.atoms[5].min_epoch, 0);
+        assert_eq!(index.atoms[5].max_epoch, 2);
+        assert!((index.atoms[5].best_contrib - 0.0).abs() < 1e-12);
+        assert_eq!(
+            index.atom_vars(5),
+            &[
+                PropNodeId::new(p_bool.as_u32()),
+                PropNodeId::new(late_bool.as_u32()),
+            ]
+        );
+        assert_eq!(index.atom_epochs(5), &[0, 2]);
+
+        // Epoch-filtered `var_atoms` vs unfiltered `all_var_atoms`:
+        let np = PropNodeId::new(p_bool.as_u32());
+        let nn = PropNodeId::new(n_bool.as_u32());
+        let nl = PropNodeId::new(late_bool.as_u32());
+        assert_eq!(index.var_atoms(np), &[0]);
+        assert_eq!(index.all_var_atoms(np), &[0, 4, 5]);
+        assert_eq!(index.var_atoms(nn), &[1]);
+        assert_eq!(index.all_var_atoms(nn), &[1, 4]);
+        assert_eq!(index.var_atoms(nl), &[4, 5]);
+        assert_eq!(index.all_var_atoms(nl), &[4, 5]);
+    }
+
+    #[test]
+    fn eval_var_all_atoms_sees_pinned_future_epoch_penalties() {
+        let mut b: IrBuilder<&str, &str, &str, &str> = IrBuilder::new();
+        let x0 = b.declare_base_var("x0", VarKind::Bool).unwrap();
+        let x1 = b.declare_base_var("x1", VarKind::Bool).unwrap();
+        let x2 = b.declare_base_var("x2", VarKind::Bool).unwrap();
+
+        // Local epoch-0 penalty: +3 * x0.
+        let e_local = b.lin_expr([(NodeId::Base(x0), 1)], 0);
+        b.add_objective_tagged(ObjectiveWeight::integer(3), e_local, "local_e0");
+
+        // Cross-epoch penalty closing in epoch 2: +50 * (x0 AND x2).
+        let def_both = b.extra_bool_and([
+            BoolLit::Pos(NodeId::Base(x0)),
+            BoolLit::Pos(NodeId::Base(x2)),
+        ]);
+        let both = b.define_extra("both", def_both).unwrap();
+        let e_both = b.lin_expr([(NodeId::Extra(both), 1)], 0);
+        b.add_objective_tagged(ObjectiveWeight::integer(50), e_both, "cross_e0_e2");
+
+        let model = b.build().unwrap();
+        let plan = EpochPlan {
+            epochs: vec![
+                Epoch {
+                    label: "e0".to_string(),
+                    vars: vec![x0],
+                    visual_week: Some(0),
+                },
+                Epoch {
+                    label: "e1".to_string(),
+                    vars: vec![x1],
+                    visual_week: Some(1),
+                },
+                Epoch {
+                    label: "e2".to_string(),
+                    vars: vec![x2],
+                    visual_week: Some(2),
+                },
+            ],
+        };
+        let compiled = CompiledProblem::compile(&model, &plan).unwrap();
+        let obj_index = ObjectiveIndex::build(&model, &compiled);
+        let mut prop = Propagator::new(&compiled);
+        prop.propagate_root(&compiled).unwrap();
+        let mut scratch = ObjEvalScratch::new(model.num_extras());
+
+        let n_x0 = PropNodeId::new(x0.as_u32());
+        let n_x2 = PropNodeId::new(x2.as_u32());
+
+        // Pin future epoch-2 variable x2 = 1 at level 1 (as during LNS repair).
+        prop.push_level();
+        prop.assign_and_propagate(&compiled, n_x2, 1).unwrap();
+
+        // Constructive `eval_var_atoms` ignores the epoch-2 penalty when probing x0.
+        let filtered_1 =
+            scratch.eval_var_atoms(&model, &compiled, &prop.state, &obj_index, n_x0, 1);
+        let filtered_0 =
+            scratch.eval_var_atoms(&model, &compiled, &prop.state, &obj_index, n_x0, 0);
+        assert!((filtered_1 - 3.0).abs() < 1e-12, "got {filtered_1}");
+        assert!(filtered_0.abs() < 1e-12, "got {filtered_0}");
+
+        // LNS `eval_var_all_atoms` sees the exact future-epoch penalty (+3 + +50 = 53.0).
+        let all_1 = scratch.eval_var_all_atoms(&model, &compiled, &prop.state, &obj_index, n_x0, 1);
+        let all_0 = scratch.eval_var_all_atoms(&model, &compiled, &prop.state, &obj_index, n_x0, 0);
+        assert!((all_1 - 53.0).abs() < 1e-12, "got {all_1}");
+        assert!(all_0.abs() < 1e-12, "got {all_0}");
+
+        // Rewind and pin x2 = 0: future-epoch penalty drops to 0, leaving only +3.0.
+        prop.undo_to_level(&compiled, 0);
+        prop.push_level();
+        prop.assign_and_propagate(&compiled, n_x2, 0).unwrap();
+        let all_1_x2_0 =
+            scratch.eval_var_all_atoms(&model, &compiled, &prop.state, &obj_index, n_x0, 1);
+        assert!((all_1_x2_0 - 3.0).abs() < 1e-12, "got {all_1_x2_0}");
     }
 
     #[test]

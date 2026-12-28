@@ -18,5 +18,5 @@ mod tests;
 pub use search::HeuristicSolver;
 pub use types::{
     BaseVarVisualState, CancelToken, Epoch, EpochPlan, HeuristicConfig, IncumbentSolution,
-    IrSolverEvent, SolveError, SolveOutcome, SolveStatus, SolverStats, VisualSnapshot,
+    IrSolverEvent, SolveError, SolveOutcome, SolveStatus, SolverPhase, SolverStats, VisualSnapshot,
 };
