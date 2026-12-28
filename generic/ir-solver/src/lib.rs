@@ -5,6 +5,7 @@
 
 pub mod clock;
 pub mod compile;
+pub mod lns;
 pub mod objective;
 pub mod propagator;
 pub mod rng;
