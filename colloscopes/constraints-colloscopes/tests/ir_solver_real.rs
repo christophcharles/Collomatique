@@ -20,7 +20,8 @@ use std::time::{Duration, Instant};
 use collomatique_constraints_colloscopes::{
     BuildMode, ColloscopeEvaluator, ConfiguredColloscopeEvaluator, GroupListRecompute,
     PeriodSolveData, SolveConfig, Var, build_ir_epoch_plan, decode_ir_solution,
-    solve_configured_ir, solve_configured_ir_with_events,
+    solve_configured_ir, solve_configured_ir_portfolio, solve_configured_ir_portfolio_with_events,
+    solve_configured_ir_with_events,
 };
 use collomatique_ir_solver::{
     CancelToken, HeuristicConfig, IncumbentSolution, IrSolverEvent, SolveOutcome, SolveStatus,
@@ -828,6 +829,151 @@ fn hogwarts_lns_improves_objective_and_preserves_validity() {
     let last = incumbents.last().unwrap();
     assert_eq!(best.base_values, last.base_values);
     assert!((best.objective - last.objective).abs() < 1e-9);
+}
+
+#[test]
+fn ir_solver_portfolio_hogwarts_fixed_and_free_valid_and_monotone() {
+    let inner = load_hogwarts();
+    let params = &inner.params;
+
+    let fixed_cfg = SolveConfig::default().sanitize(params);
+    let mut free_anchored_cfg = SolveConfig::default().sanitize(params);
+    for gd in free_anchored_cfg.group_lists.values_mut() {
+        gd.recompute = Some(GroupListRecompute {
+            previous_values_as_objective: true,
+        });
+    }
+
+    for (label, solve_cfg) in [
+        ("hogwarts_fixed", fixed_cfg),
+        ("hogwarts_free_anchored", free_anchored_cfg),
+    ] {
+        let fixed_groups = solve_cfg.fixed_group_lists(params, &inner.colloscope);
+        let ir = solve_cfg
+            .build_ir(&inner, &mut |_| {})
+            .unwrap_or_else(|e| panic!("{label}: build_ir failed: {e:?}"));
+
+        let heuristic_cfg = HeuristicConfig {
+            stop_on_first_solution: false,
+            lns_enabled: true,
+            threads: Some(4),
+            time_limit_ms: Some(10_000),
+            max_restarts: Some(1),
+            snapshot_interval_ms: 20,
+            ..Default::default()
+        };
+        let cancel = CancelToken::new();
+
+        let mut snapshots = 0usize;
+        let mut incumbents: Vec<IncumbentSolution> = Vec::new();
+        let mut finished_count = 0usize;
+
+        let outcome =
+            solve_configured_ir_portfolio_with_events(params, &ir, &heuristic_cfg, &cancel, |ev| {
+                match ev {
+                    IrSolverEvent::Snapshot(snap) => {
+                        assert_eq!(
+                            snap.base_states.len(),
+                            ir.num_base_vars(),
+                            "{label}: snapshot base_states length mismatch"
+                        );
+                        assert!(
+                            snap.stats.lns_improvements <= snap.stats.lns_iterations,
+                            "{label}: snapshot lns_improvements ({}) > lns_iterations ({})",
+                            snap.stats.lns_improvements,
+                            snap.stats.lns_iterations
+                        );
+                        snapshots += 1;
+                    }
+                    IrSolverEvent::Incumbent(inc) => {
+                        assert!(
+                            inc.stats.lns_improvements <= inc.stats.lns_iterations,
+                            "{label}: incumbent lns_improvements ({}) > lns_iterations ({})",
+                            inc.stats.lns_improvements,
+                            inc.stats.lns_iterations
+                        );
+                        incumbents.push(inc);
+                    }
+                    IrSolverEvent::Finished(fin) => {
+                        assert!(
+                            fin.stats.lns_improvements <= fin.stats.lns_iterations,
+                            "{label}: finished lns_improvements ({}) > lns_iterations ({})",
+                            fin.stats.lns_improvements,
+                            fin.stats.lns_iterations
+                        );
+                        finished_count += 1;
+                    }
+                }
+            })
+            .unwrap_or_else(|e| panic!("{label}: portfolio solve failed: {e:?}"));
+
+        assert_eq!(
+            finished_count, 1,
+            "{label}: Finished event must be emitted once"
+        );
+        assert!(
+            snapshots >= 1,
+            "{label}: at least one snapshot must be emitted"
+        );
+        assert!(
+            !incumbents.is_empty(),
+            "{label}: portfolio run must emit at least one valid incumbent"
+        );
+        assert!(
+            outcome.stats.lns_improvements <= outcome.stats.lns_iterations,
+            "{label}: outcome lns_improvements ({}) > lns_iterations ({})",
+            outcome.stats.lns_improvements,
+            outcome.stats.lns_iterations
+        );
+
+        let cfg_eval = ConfiguredColloscopeEvaluator::new(params, &ir, &fixed_groups);
+        let ir_eval = ir.compile_evaluator();
+        let mut scratch = ir_eval.new_scratch();
+
+        let mut prev_obj: Option<f64> = None;
+        for (idx, inc) in incumbents.iter().enumerate() {
+            if let Some(prev) = prev_obj {
+                assert!(
+                    inc.objective < prev - 1e-9,
+                    "{label}: incumbent #{idx} objective must strictly decrease: {} >= {}",
+                    inc.objective,
+                    prev
+                );
+            }
+            prev_obj = Some(inc.objective);
+
+            let collo = decode_ir_solution(params, &ir, &fixed_groups, &inc.base_values)
+                .unwrap_or_else(|| panic!("{label}: incumbent #{idx} must decode cleanly"));
+            cfg_eval
+                .validate_compatible(params, &collo, &fixed_groups)
+                .unwrap_or_else(|e| panic!("{label}: incumbent #{idx} incompatible: {e:?}"));
+            let blame = cfg_eval.check(&collo);
+            assert!(
+                blame.is_empty(),
+                "{label}: incumbent #{idx} has {} hard violations: {:?}",
+                blame.len(),
+                blame.iter().take(5).collect::<Vec<_>>()
+            );
+
+            let ir_obj = ir_eval
+                .eval_objective(&inc.base_values, &mut scratch)
+                .expect("eval_objective succeeds");
+            assert!(
+                (inc.objective - ir_obj).abs() < 1e-6,
+                "{label}: incumbent #{idx} objective {} != CompiledEvaluator objective {}",
+                inc.objective,
+                ir_obj
+            );
+        }
+
+        let best = outcome
+            .best_solution
+            .as_ref()
+            .unwrap_or_else(|| panic!("{label}: outcome must contain best_solution"));
+        let last = incumbents.last().unwrap();
+        assert_eq!(best.base_values, last.base_values);
+        assert!((best.objective - last.objective).abs() < 1e-9);
+    }
 }
 
 /// Minimal fixtures like `single_teacher_single_slot` and `consecutive_teachers_recursive`
@@ -2118,4 +2264,284 @@ fn bench_hogwarts_and_synthetic_48s_release() {
         tight_cfg,
         10_000,
     );
+}
+
+struct Plan4dFirstRun {
+    outcome: SolveOutcome,
+    elapsed: Duration,
+    violations: Option<usize>,
+}
+
+struct Plan4dAnytimeRun {
+    outcome: SolveOutcome,
+    obj_first: Option<f64>,
+    obj_1s: Option<f64>,
+    obj_3s: Option<f64>,
+    violations: Option<usize>,
+}
+
+fn run_plan4d_first(
+    label: &str,
+    params: &Parameters,
+    ir: &collomatique_constraints_colloscopes::ConfiguredIrModel,
+    fixed_groups: &BTreeMap<GroupListId, BTreeMap<StudentId, u32>>,
+    threads: usize,
+    time_limit_ms: u64,
+) -> Plan4dFirstRun {
+    let cfg = HeuristicConfig {
+        stop_on_first_solution: true,
+        lns_enabled: true,
+        threads: Some(threads),
+        time_limit_ms: Some(time_limit_ms),
+        ..Default::default()
+    };
+    let cancel = CancelToken::new();
+    let t0 = Instant::now();
+    let outcome = solve_configured_ir_portfolio(params, ir, &cfg, &cancel)
+        .unwrap_or_else(|e| panic!("{label} ({threads}t first): solve failed: {e:?}"));
+    let elapsed = t0.elapsed();
+
+    assert_eq!(
+        outcome.stats.lns_iterations, 0,
+        "{label} ({threads}t first): stop_on_first_solution must execute 0 LNS iterations"
+    );
+    assert_eq!(
+        outcome.stats.lns_improvements, 0,
+        "{label} ({threads}t first): stop_on_first_solution must report 0 LNS improvements"
+    );
+
+    let violations = outcome.best_solution.as_ref().map(|sol| {
+        let collo = decode_ir_solution(params, ir, fixed_groups, &sol.base_values)
+            .unwrap_or_else(|| panic!("{label} ({threads}t first): decoded solution invalid"));
+        let eval = ConfiguredColloscopeEvaluator::new(params, ir, fixed_groups);
+        let v = eval.check(&collo).len();
+        assert_eq!(
+            v, 0,
+            "{label} ({threads}t first): expected 0 hard violations, got {v}"
+        );
+        v
+    });
+
+    Plan4dFirstRun {
+        outcome,
+        elapsed,
+        violations,
+    }
+}
+
+fn run_plan4d_anytime(
+    label: &str,
+    params: &Parameters,
+    ir: &collomatique_constraints_colloscopes::ConfiguredIrModel,
+    fixed_groups: &BTreeMap<GroupListId, BTreeMap<StudentId, u32>>,
+    threads: usize,
+    time_limit_ms: u64,
+) -> Plan4dAnytimeRun {
+    let cfg = HeuristicConfig {
+        stop_on_first_solution: false,
+        lns_enabled: true,
+        threads: Some(threads),
+        time_limit_ms: Some(time_limit_ms),
+        ..Default::default()
+    };
+    let cancel = CancelToken::new();
+    let mut obj_first: Option<f64> = None;
+    let mut obj_1s: Option<f64> = None;
+    let mut obj_3s: Option<f64> = None;
+    let mut prev_obj: Option<f64> = None;
+
+    let outcome =
+        solve_configured_ir_portfolio_with_events(params, ir, &cfg, &cancel, |ev| match ev {
+            IrSolverEvent::Snapshot(snap) => {
+                assert!(
+                    snap.stats.lns_improvements <= snap.stats.lns_iterations,
+                    "{label} ({threads}t): snapshot lns_improvements ({}) > lns_iterations ({})",
+                    snap.stats.lns_improvements,
+                    snap.stats.lns_iterations
+                );
+            }
+            IrSolverEvent::Incumbent(inc) => {
+                assert!(
+                    inc.stats.lns_improvements <= inc.stats.lns_iterations,
+                    "{label} ({threads}t): incumbent lns_improvements ({}) > lns_iterations ({})",
+                    inc.stats.lns_improvements,
+                    inc.stats.lns_iterations
+                );
+                if let Some(prev) = prev_obj {
+                    assert!(
+                        inc.objective < prev - 1e-9,
+                        "{label} ({threads}t): incumbents must strictly decrease: {} >= {}",
+                        inc.objective,
+                        prev
+                    );
+                }
+                prev_obj = Some(inc.objective);
+                if obj_first.is_none() {
+                    obj_first = Some(inc.objective);
+                }
+                if inc.stats.elapsed_ms <= 1_000 {
+                    obj_1s = Some(inc.objective);
+                }
+                if inc.stats.elapsed_ms <= time_limit_ms {
+                    obj_3s = Some(inc.objective);
+                }
+            }
+            IrSolverEvent::Finished(fin) => {
+                assert!(
+                    fin.stats.lns_improvements <= fin.stats.lns_iterations,
+                    "{label} ({threads}t): finished lns_improvements ({}) > lns_iterations ({})",
+                    fin.stats.lns_improvements,
+                    fin.stats.lns_iterations
+                );
+            }
+        })
+        .unwrap_or_else(|e| panic!("{label} ({threads}t anytime): solve failed: {e:?}"));
+
+    assert!(
+        outcome.stats.lns_improvements <= outcome.stats.lns_iterations,
+        "{label} ({threads}t anytime): outcome lns_improvements ({}) > lns_iterations ({})",
+        outcome.stats.lns_improvements,
+        outcome.stats.lns_iterations
+    );
+
+    if obj_3s.is_none() {
+        obj_3s = outcome.stats.best_objective;
+    }
+
+    let violations = outcome.best_solution.as_ref().map(|sol| {
+        let collo = decode_ir_solution(params, ir, fixed_groups, &sol.base_values)
+            .unwrap_or_else(|| panic!("{label} ({threads}t anytime): decoded solution invalid"));
+        let eval = ConfiguredColloscopeEvaluator::new(params, ir, fixed_groups);
+        let v = eval.check(&collo).len();
+        assert_eq!(
+            v, 0,
+            "{label} ({threads}t anytime): expected 0 hard violations, got {v}"
+        );
+        v
+    });
+
+    Plan4dAnytimeRun {
+        outcome,
+        obj_first,
+        obj_1s,
+        obj_3s,
+        violations,
+    }
+}
+
+fn bench_plan4d_scenario(label: &str, inner: &InnerData, solve_cfg: SolveConfig) {
+    let params = &inner.params;
+    let fixed_groups = solve_cfg.fixed_group_lists(params, &inner.colloscope);
+
+    let t0 = Instant::now();
+    let ir = solve_cfg
+        .build_ir(inner, &mut |_| {})
+        .expect("build_ir succeeds");
+    let dt_build_ir = t0.elapsed();
+    let ir_stats = ir.stats();
+    let plan = build_ir_epoch_plan(params, &ir);
+
+    let first_1t = run_plan4d_first(label, params, &ir, &fixed_groups, 1, 10_000);
+    let first_4t = run_plan4d_first(label, params, &ir, &fixed_groups, 4, 10_000);
+
+    let any_1t = run_plan4d_anytime(label, params, &ir, &fixed_groups, 1, 3_000);
+    let any_4t = run_plan4d_anytime(label, params, &ir, &fixed_groups, 4, 3_000);
+
+    let speedup = if first_4t.elapsed.as_secs_f64() > 0.0 {
+        format!(
+            "{:.2}x",
+            first_1t.elapsed.as_secs_f64() / first_4t.elapsed.as_secs_f64()
+        )
+    } else {
+        "n/a".to_string()
+    };
+
+    let fmt_v = |v: Option<usize>| match v {
+        Some(n) => format!("violations={n}"),
+        None => "NO_SOLUTION".to_string(),
+    };
+
+    println!("\n================================================================");
+    println!("PLAN 4d BENCHMARK (1t ILS vs 4t Portfolio): {label}");
+    println!("================================================================");
+    println!(
+        "  IR build:     {} (base={}, extras={}, constraints={}, objectives={}, epochs={})",
+        fmt_ms(dt_build_ir),
+        ir_stats.num_base_vars,
+        ir_stats.num_extras,
+        ir_stats.num_constraints,
+        ir_stats.num_objectives,
+        plan.epochs.len(),
+    );
+    println!(
+        "  1st (1t ILS): status={:?} time={} obj={} nodes={} restarts={} {}",
+        first_1t.outcome.status,
+        fmt_ms(first_1t.elapsed),
+        fmt_opt_obj(first_1t.outcome.stats.best_objective),
+        first_1t.outcome.stats.nodes,
+        first_1t.outcome.stats.restarts,
+        fmt_v(first_1t.violations),
+    );
+    println!(
+        "  1st (4t Prt): status={:?} time={} obj={} nodes={} restarts={} {} | speedup={}",
+        first_4t.outcome.status,
+        fmt_ms(first_4t.elapsed),
+        fmt_opt_obj(first_4t.outcome.stats.best_objective),
+        first_4t.outcome.stats.nodes,
+        first_4t.outcome.stats.restarts,
+        fmt_v(first_4t.violations),
+        speedup,
+    );
+    println!(
+        "  3s  (1t ILS): 1st={} | 1s={} | 3s={} | lns={}/{} restarts={} nodes={} {}",
+        fmt_opt_obj(any_1t.obj_first),
+        fmt_opt_obj(any_1t.obj_1s),
+        fmt_opt_obj(any_1t.obj_3s),
+        any_1t.outcome.stats.lns_improvements,
+        any_1t.outcome.stats.lns_iterations,
+        any_1t.outcome.stats.restarts,
+        any_1t.outcome.stats.nodes,
+        fmt_v(any_1t.violations),
+    );
+    println!(
+        "  3s  (4t Prt): 1st={} | 1s={} | 3s={} | delta_3s={} | lns={}/{} restarts={} nodes={} {}",
+        fmt_opt_obj(any_4t.obj_first),
+        fmt_opt_obj(any_4t.obj_1s),
+        fmt_opt_obj(any_4t.obj_3s),
+        fmt_delta_3s(any_1t.obj_3s, any_4t.obj_3s),
+        any_4t.outcome.stats.lns_improvements,
+        any_4t.outcome.stats.lns_iterations,
+        any_4t.outcome.stats.restarts,
+        any_4t.outcome.stats.nodes,
+        fmt_v(any_4t.violations),
+    );
+}
+
+#[test]
+#[ignore]
+fn bench_plan4d_ils_1t_vs_portfolio_4t() {
+    let hogwarts = load_hogwarts();
+
+    // 1. hogwarts_fixed
+    let fixed_cfg = SolveConfig::default().sanitize(&hogwarts.params);
+    bench_plan4d_scenario("hogwarts_fixed", &hogwarts, fixed_cfg);
+
+    // 2. hogwarts_free (softly anchored / unspecialized BoolDot)
+    let mut free_anchored_cfg = SolveConfig::default().sanitize(&hogwarts.params);
+    for gd in free_anchored_cfg.group_lists.values_mut() {
+        gd.recompute = Some(GroupListRecompute {
+            previous_values_as_objective: true,
+        });
+    }
+    bench_plan4d_scenario("hogwarts_free", &hogwarts, free_anchored_cfg);
+
+    // 3. synthetic_48s
+    let synthetic = build_large_synthetic_class();
+    let synth_cfg = SolveConfig::default().sanitize(&synthetic.params);
+    bench_plan4d_scenario("synthetic_48s", &synthetic, synth_cfg);
+
+    // 4. tight_coupled_synthetic_33s
+    let tight_synthetic = build_tight_coupled_synthetic_class();
+    let tight_cfg = SolveConfig::default().sanitize(&tight_synthetic.params);
+    bench_plan4d_scenario("tight_coupled_synthetic_33s", &tight_synthetic, tight_cfg);
 }

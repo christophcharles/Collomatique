@@ -3608,3 +3608,474 @@ fn lns_snapshots_never_show_erased_level_zero_grid() {
         "expected at least one LNS snapshot showing the pinned grid with a localized destroyed hole"
     );
 }
+
+// ---------------------------------------------------------------------------
+// 16. Plan 4d — ILS ElitePool + Large Ruin & Multi-Seed Portfolio Public API Contracts
+// ---------------------------------------------------------------------------
+
+#[test]
+fn elite_pool_preserves_diversity_and_large_ruin_escapes_local_minimum() {
+    use crate::lns::{ELITE_POOL_CAPACITY, ElitePool, LNS_LARGE_RUIN_STAGNANT_ITERS};
+
+    // Part A: ElitePool diversity, near-clone replacement, sorted capacity eviction.
+    let mut pool = ElitePool::new(60, 60);
+    assert_eq!(pool.min_hamming(), 2);
+    let root_fixed = vec![false; 60];
+
+    let baseline = vec![0i64; 60];
+    assert!(pool.try_insert(&baseline, 100.0, &root_fixed));
+    assert_eq!(pool.len(), 1);
+
+    // Near-clone (free Hamming distance 1 < min_hamming == 2): rejected at 100.0, replaces in place at 90.0.
+    let mut near_clone = baseline.clone();
+    near_clone[0] = 1;
+    assert!(!pool.try_insert(&near_clone, 100.0, &root_fixed));
+    assert_eq!(pool.len(), 1);
+    assert!(pool.try_insert(&near_clone, 90.0, &root_fixed));
+    assert_eq!(pool.len(), 1);
+    assert!((pool.best().unwrap().objective - 90.0).abs() < 1e-12);
+    assert_eq!(pool.best().unwrap().values, near_clone);
+
+    // Insert 4 disjoint 4-variable-block entries -> reaches ELITE_POOL_CAPACITY (5), sorted ascending.
+    let disjoint_objs = [80.0, 60.0, 40.0, 20.0];
+    for (idx, &obj) in disjoint_objs.iter().enumerate() {
+        let mut vals = vec![0i64; 60];
+        let start = (idx + 1) * 4;
+        for v in &mut vals[start..(start + 4)] {
+            *v = 1;
+        }
+        assert!(
+            pool.try_insert(&vals, obj, &root_fixed),
+            "expected disjoint entry #{idx} (obj={obj}) to be accepted"
+        );
+    }
+    assert_eq!(pool.len(), ELITE_POOL_CAPACITY);
+    let objs_after_5: Vec<f64> = pool.entries().iter().map(|e| e.objective).collect();
+    assert_eq!(objs_after_5, vec![20.0, 40.0, 60.0, 80.0, 90.0]);
+
+    // Insert 6th disjoint entry at 50.0 -> evicts worst (90.0), maintains sorted order.
+    let mut sixth = vec![0i64; 60];
+    for v in &mut sixth[24..28] {
+        *v = 1;
+    }
+    assert!(pool.try_insert(&sixth, 50.0, &root_fixed));
+    assert_eq!(pool.len(), ELITE_POOL_CAPACITY);
+    let objs_after_6: Vec<f64> = pool.entries().iter().map(|e| e.objective).collect();
+    assert_eq!(objs_after_6, vec![20.0, 40.0, 50.0, 60.0, 80.0]);
+
+    // Verify pairwise free Hamming distance >= min_hamming across all elite entries.
+    let entries = pool.entries();
+    for i in 0..entries.len() {
+        for j in (i + 1)..entries.len() {
+            let hamming = entries[i]
+                .values
+                .iter()
+                .zip(entries[j].values.iter())
+                .zip(root_fixed.iter())
+                .filter(|&((&a, &b), &fixed)| !fixed && a != b)
+                .count();
+            assert!(
+                hamming >= pool.min_hamming(),
+                "elite pair ({i}, {j}) violated diversity: free Hamming {hamming} < {}",
+                pool.min_hamming()
+            );
+        }
+    }
+
+    // Part B: 12-epoch Ising Double-Well trap (0 hard constraints).
+    // Local EpochWindow maxes out at 4 epochs (< 5-spin ferromagnetic block 7..=11),
+    // so only Level-2 Large Ruin can simultaneously flip spins 7..=11 from 0 to 1.
+    const W: usize = 12;
+    let mut b: IrBuilder<usize, String, String, String> = IrBuilder::new();
+    let vars: Vec<BaseVarId> = (0..W)
+        .map(|w| b.declare_base_var(w, VarKind::Bool).unwrap())
+        .collect();
+
+    for (w, &v) in vars.iter().enumerate().take(7) {
+        let e = b.lin_expr([(NodeId::Base(v), 1)], 0);
+        b.add_objective_tagged(ObjectiveWeight::integer(2), e, format!("cold_{w}"));
+    }
+
+    let e7 = b.lin_expr([(NodeId::Base(vars[7]), 1)], 0);
+    b.add_objective_tagged(ObjectiveWeight::integer(50), e7, "well_bias_7".into());
+
+    for w in 7..11 {
+        let lits_pn = b.bool_lits([
+            BoolLit::Pos(NodeId::Base(vars[w])),
+            BoolLit::Neg(NodeId::Base(vars[w + 1])),
+        ]);
+        let pn = b
+            .define_extra(format!("ferro_pn_{w}"), ExtraDef::BoolAnd(lits_pn))
+            .unwrap();
+        let e_pn = b.lin_expr([(NodeId::Extra(pn), 1)], 0);
+        b.add_objective_tagged(ObjectiveWeight::integer(600), e_pn, format!("bar_pn_{w}"));
+
+        let lits_np = b.bool_lits([
+            BoolLit::Neg(NodeId::Base(vars[w])),
+            BoolLit::Pos(NodeId::Base(vars[w + 1])),
+        ]);
+        let np = b
+            .define_extra(format!("ferro_np_{w}"), ExtraDef::BoolAnd(lits_np))
+            .unwrap();
+        let e_np = b.lin_expr([(NodeId::Extra(np), 1)], 0);
+        b.add_objective_tagged(ObjectiveWeight::integer(600), e_np, format!("bar_np_{w}"));
+    }
+
+    let end_lits = b.bool_lits([
+        BoolLit::Neg(NodeId::Base(vars[7])),
+        BoolLit::Neg(NodeId::Base(vars[11])),
+    ]);
+    let end_pen = b
+        .define_extra("endpoint_basin".into(), ExtraDef::BoolAnd(end_lits))
+        .unwrap();
+    let e_end = b.lin_expr([(NodeId::Extra(end_pen), 1)], 0);
+    b.add_objective_tagged(ObjectiveWeight::integer(200), e_end, "basin_pen".into());
+
+    let model = b.build().unwrap();
+    let plan = EpochPlan {
+        epochs: vars
+            .iter()
+            .enumerate()
+            .map(|(w, &v)| Epoch {
+                label: format!("E{w}"),
+                vars: vec![v],
+                visual_week: Some(w),
+            })
+            .collect(),
+    };
+
+    let cfg = HeuristicConfig {
+        seed: 10,
+        stop_on_first_solution: false,
+        initial_noise: 0.0,
+        lns_enabled: true,
+        max_restarts: Some(1),
+        snapshot_interval_ms: 0,
+        ..Default::default()
+    };
+
+    let mut events = Vec::new();
+    let outcome =
+        HeuristicSolver::solve_with_events(&model, &plan, &cfg, &CancelToken::new(), |ev| {
+            events.push(ev);
+        })
+        .unwrap();
+
+    verify_event_stream_invariants(&model, &events, &outcome);
+
+    let incumbents: Vec<_> = events
+        .iter()
+        .filter_map(|ev| match ev {
+            IrSolverEvent::Incumbent(inc) => Some(inc),
+            _ => None,
+        })
+        .collect();
+    assert!(
+        incumbents.len() >= 2,
+        "expected initial local-minimum incumbent + Large Ruin escape incumbent, got {} (status={:?}, stats={:?}, best={:?})",
+        incumbents.len(),
+        outcome.status,
+        outcome.stats,
+        outcome.best_solution,
+    );
+
+    let first = incumbents[0];
+    assert!(
+        (first.objective - 200.0).abs() < 1e-9,
+        "expected first incumbent trapped at 200.0, got {}",
+        first.objective
+    );
+    assert_eq!(first.stats.lns_iterations, 0);
+    assert_eq!(first.stats.restarts, 0);
+
+    let escaping = incumbents
+        .iter()
+        .find(|inc| inc.objective <= 55.0)
+        .expect("expected Large Ruin to escape the Ising Double-Well to objective <= 55.0");
+    assert_eq!(
+        escaping.stats.restarts, 0,
+        "escape must happen inside LNS round 0 (before constructive restart)"
+    );
+    assert!(
+        escaping.stats.lns_iterations > LNS_LARGE_RUIN_STAGNANT_ITERS,
+        "expected escape after > {} local stagnant LNS iterations, got {}",
+        LNS_LARGE_RUIN_STAGNANT_ITERS,
+        escaping.stats.lns_iterations
+    );
+    assert!(
+        escaping.stats.lns_improvements >= 1,
+        "expected lns_improvements >= 1 on escaping incumbent"
+    );
+
+    let best = outcome
+        .best_solution
+        .as_ref()
+        .expect("outcome must contain global optimum");
+    assert!(
+        (best.objective - 50.0).abs() < 1e-9,
+        "expected final best objective == 50.0, got {}",
+        best.objective
+    );
+    assert_eq!(
+        &best.base_values[7..12],
+        &[1, 1, 1, 1, 1],
+        "expected all 5 spins in 7..12 flipped to 1, got {:?}",
+        &best.base_values[7..12]
+    );
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn portfolio_stops_all_workers_on_first_solution_and_maintains_monotone_incumbents() {
+    let (model, plan) = build_tight_multi_epoch_lns_model();
+    let num_base = model.num_base_vars();
+
+    // Case A: stop_on_first_solution: true, threads: Some(4).
+    let cfg_first = HeuristicConfig {
+        seed: 0x4D04_1001,
+        stop_on_first_solution: true,
+        lns_enabled: true,
+        threads: Some(4),
+        time_limit_ms: Some(5_000),
+        snapshot_interval_ms: 0,
+        ..Default::default()
+    };
+    let mut events_first = Vec::new();
+    let out_first = HeuristicSolver::solve_portfolio_with_events(
+        &model,
+        &plan,
+        &cfg_first,
+        &CancelToken::new(),
+        |ev| events_first.push(ev),
+    )
+    .unwrap();
+
+    assert_eq!(out_first.status, SolveStatus::FirstSolutionFound);
+    verify_event_stream_invariants(&model, &events_first, &out_first);
+
+    let incumbents_first: Vec<_> = events_first
+        .iter()
+        .filter_map(|ev| match ev {
+            IrSolverEvent::Incumbent(inc) => Some(inc),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(
+        incumbents_first.len(),
+        1,
+        "stop_on_first_solution must emit strictly 1 Incumbent, got {}",
+        incumbents_first.len()
+    );
+    assert_eq!(out_first.stats.lns_iterations, 0);
+    assert_eq!(out_first.stats.lns_improvements, 0);
+    let lns_snaps_first = events_first
+        .iter()
+        .filter(|ev| matches!(ev, IrSolverEvent::Snapshot(s) if s.phase == SolverPhase::Lns))
+        .count();
+    assert_eq!(
+        lns_snaps_first, 0,
+        "stop_on_first_solution must emit 0 SolverPhase::Lns snapshots"
+    );
+    assert_eq!(
+        out_first.best_solution.as_ref(),
+        Some(incumbents_first[0]),
+        "best_solution must match the single emitted Incumbent"
+    );
+
+    // Case B: anytime portfolio with 4 workers and bounded restarts.
+    let cfg_anytime = HeuristicConfig {
+        seed: 0x4D04_1002,
+        stop_on_first_solution: false,
+        lns_enabled: true,
+        threads: Some(4),
+        max_restarts: Some(2),
+        time_limit_ms: Some(5_000),
+        snapshot_interval_ms: 0,
+        ..Default::default()
+    };
+    let mut events_anytime = Vec::new();
+    let out_anytime = HeuristicSolver::solve_portfolio_with_events(
+        &model,
+        &plan,
+        &cfg_anytime,
+        &CancelToken::new(),
+        |ev| events_anytime.push(ev),
+    )
+    .unwrap();
+
+    assert_eq!(out_anytime.status, SolveStatus::Stopped);
+    verify_event_stream_invariants(&model, &events_anytime, &out_anytime);
+
+    let incumbents_anytime: Vec<_> = events_anytime
+        .iter()
+        .filter_map(|ev| match ev {
+            IrSolverEvent::Incumbent(inc) => Some(inc),
+            _ => None,
+        })
+        .collect();
+    assert!(
+        incumbents_anytime.len() >= 2,
+        "expected >= 2 incumbents in anytime portfolio run, got {}",
+        incumbents_anytime.len()
+    );
+    let first_obj = incumbents_anytime.first().unwrap().objective;
+    let last_obj = incumbents_anytime.last().unwrap().objective;
+    assert!(
+        last_obj < first_obj - 1e-6,
+        "expected last incumbent ({last_obj}) strictly better than first ({first_obj})"
+    );
+    assert!(out_anytime.stats.lns_iterations > 0);
+    assert!(out_anytime.stats.lns_improvements > 0);
+    assert!(
+        out_anytime.stats.solutions_found >= incumbents_anytime.len() as u64,
+        "solutions_found ({}) < emitted incumbents ({})",
+        out_anytime.stats.solutions_found,
+        incumbents_anytime.len()
+    );
+    assert!(out_anytime.stats.nodes > 0);
+
+    let lns_snaps_anytime: Vec<_> = events_anytime
+        .iter()
+        .filter_map(|ev| match ev {
+            IrSolverEvent::Snapshot(s) if s.phase == SolverPhase::Lns => Some(s),
+            _ => None,
+        })
+        .collect();
+    assert!(
+        !lns_snaps_anytime.is_empty(),
+        "expected >= 1 SolverPhase::Lns snapshot during anytime portfolio run"
+    );
+    for (idx, snap) in lns_snaps_anytime.iter().enumerate() {
+        assert_eq!(snap.base_states.len(), num_base);
+        let assigned = snap
+            .base_states
+            .iter()
+            .filter(|&&st| st != BaseVarVisualState::Unassigned)
+            .count();
+        assert!(
+            assigned > num_base / 2,
+            "portfolio LNS snapshot #{idx} showed erased grid ({assigned}/{num_base} assigned)"
+        );
+    }
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn portfolio_cancel_and_exact_infeasible_soundness() {
+    // Case A: external CancelToken cancelled inside on_event upon first Incumbent.
+    let (tight_model, tight_plan) = build_tight_multi_epoch_lns_model();
+    let cancel = CancelToken::new();
+    let cancel_cb = cancel.clone();
+    let cfg_cancel = HeuristicConfig {
+        seed: 0x4D04_2001,
+        stop_on_first_solution: false,
+        lns_enabled: true,
+        threads: Some(4),
+        time_limit_ms: Some(5_000),
+        snapshot_interval_ms: 0,
+        ..Default::default()
+    };
+    let mut events_cancel = Vec::new();
+    let out_cancel = HeuristicSolver::solve_portfolio_with_events(
+        &tight_model,
+        &tight_plan,
+        &cfg_cancel,
+        &cancel,
+        |ev| {
+            if matches!(ev, IrSolverEvent::Incumbent(_)) {
+                cancel_cb.cancel();
+            }
+            events_cancel.push(ev);
+        },
+    )
+    .unwrap();
+    assert!(cancel.is_cancelled());
+    assert_eq!(out_cancel.status, SolveStatus::Stopped);
+    assert!(out_cancel.best_solution.is_some());
+    verify_event_stream_invariants(&tight_model, &events_cancel, &out_cancel);
+
+    // Case B: 3-pigeons-in-2-holes with 2-epoch plan ([P0+P1, P2]) -> exact Infeasible.
+    let (small_model, small_plan) = build_multi_epoch_pigeonhole(3, 2);
+    let two_ep_plan = EpochPlan {
+        epochs: vec![
+            Epoch {
+                label: "P0_P1".into(),
+                vars: [
+                    small_plan.epochs[0].vars.clone(),
+                    small_plan.epochs[1].vars.clone(),
+                ]
+                .concat(),
+                visual_week: Some(0),
+            },
+            small_plan.epochs[2].clone(),
+        ],
+    };
+    let cfg_infeas = HeuristicConfig {
+        seed: 0x4D04_2002,
+        threads: Some(4),
+        epoch_backtrack_budget: 10_000,
+        luby_unit: 10_000,
+        ..Default::default()
+    };
+    let mut events_infeas = Vec::new();
+    let out_infeas = HeuristicSolver::solve_portfolio_with_events(
+        &small_model,
+        &two_ep_plan,
+        &cfg_infeas,
+        &CancelToken::new(),
+        |ev| events_infeas.push(ev),
+    )
+    .unwrap();
+    assert_eq!(out_infeas.status, SolveStatus::Infeasible);
+    assert!(out_infeas.best_solution.is_none());
+    verify_event_stream_invariants(&small_model, &events_infeas, &out_infeas);
+
+    // Case C: 4-pigeons-in-3-holes (4 epochs) with tight incomplete cut -> Stopped, never false Infeasible.
+    let (big_model, big_plan) = build_multi_epoch_pigeonhole(4, 3);
+    let cfg_incomplete = HeuristicConfig {
+        seed: 0x4D04_2003,
+        threads: Some(4),
+        epoch_backtrack_budget: 1,
+        luby_unit: 4,
+        max_restarts: Some(2),
+        ..Default::default()
+    };
+    let mut events_incomplete = Vec::new();
+    let out_incomplete = HeuristicSolver::solve_portfolio_with_events(
+        &big_model,
+        &big_plan,
+        &cfg_incomplete,
+        &CancelToken::new(),
+        |ev| events_incomplete.push(ev),
+    )
+    .unwrap();
+    assert_eq!(out_incomplete.status, SolveStatus::Stopped);
+    assert_ne!(out_incomplete.status, SolveStatus::Infeasible);
+    assert!(out_incomplete.best_solution.is_none());
+    verify_event_stream_invariants(&big_model, &events_incomplete, &out_incomplete);
+
+    // Case D: threads: Some(0) -> Err(SolveError::InvalidConfig(_)).
+    let cfg_zero_threads = HeuristicConfig {
+        threads: Some(0),
+        ..Default::default()
+    };
+    assert!(matches!(
+        HeuristicSolver::solve_portfolio(
+            &small_model,
+            &two_ep_plan,
+            &cfg_zero_threads,
+            &CancelToken::new(),
+        ),
+        Err(SolveError::InvalidConfig(_))
+    ));
+    assert!(matches!(
+        HeuristicSolver::solve_portfolio_with_events(
+            &small_model,
+            &two_ep_plan,
+            &cfg_zero_threads,
+            &CancelToken::new(),
+            |_| {},
+        ),
+        Err(SolveError::InvalidConfig(_))
+    ));
+}
