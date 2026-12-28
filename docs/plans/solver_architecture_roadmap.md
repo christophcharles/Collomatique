@@ -1,6 +1,6 @@
 # Rapport d'architecture et feuille de route (`solver_revamp`)
 
-*Date : 28 décembre 2026 — État de référence : branche `new_solver` (commit `eb6df2b6`, post-Plan 5).*
+*Date : 28 décembre 2026 — État de référence : branche `new_solver` (commit `95343234`, post-Plan 5 + lowering ILP différé).*
 
 ### État d'avancement global
 
@@ -14,7 +14,9 @@
 | **Plan 4c** — Optimisation *anytime* par LNS (*Ruin & Recreate*) post-incumbent dans `generic/ir-solver` | `docs/plans/plan4c_ir_solver_lns.md` | ✅ Terminé |
 | **Plan 4d** — ILS (*Large Ruin* + Pool Élite) & Portefeuille multi-graines coopératif | `docs/plans/plan4d_ir_solver_ils_portfolio.md` | ✅ Terminé |
 | **Plan 5** — Backend CoinCBC direct en sous-processus & résolution coopérative bidirectionnelle (`SharedEliteHub`, injection à chaud `CbcHeuristic`) | `docs/plans/plan5_direct_cbc_cooperative.md` | ✅ Terminé |
-| **Plan 6** — Bascule complète & suppression de l'ancien moteur (`strategies`, `lower_to_modeler_model`) | *À rédiger* | ⏳ Prochaine étape |
+| **Plan 6** — Refonte du tableau de bord GTK4 & télémétrie multi-moteurs (courbe score/borne, miniatures par fil, console CoinCBC, détail par famille) | *À rédiger* | ⏳ Prochaine étape |
+| **Plan 7** — Bascule complète & suppression de l'ancien moteur (`strategies`, `lower_to_modeler_model`) | *À rédiger* | 📋 Planifié |
+| **Plan 8** — Archive multi-critères passive (Front de Pareto / Profils par `ObjectiveTag`) | *À rédiger* | 📋 Planifié |
 
 Ce document conserve l'analyse d'origine post-Plan 1 (sections 1 à 4, annotées de ce qui a été réglé aux Plans 2 et 3), puis présente l'architecture cible (section 5) et la feuille de route à jour (section 6).
 
@@ -69,20 +71,21 @@ En résumé, il en reste **un peu plus que la seule résolution**, parce que le 
 | `colloscopes/constraints-colloscopes/src/group_list_checker.rs` | `merge_minimal_blame` | N'existait que pour fusionner le blâme ILP (sans les listes de groupes fixées) avec le blâme séparé des groupes. `ColloscopeEvaluator::check` produit directement le `MinimalBlame` complet unifié. |
 | `colloscopes/gtk4/src/editor/advanced_tools/mps/checker_extension.rs` | À arbitrer : l'option `Vérification seule` (`checker=True`) de l'export MPS (et `checker=True` en Python) | **Nuance** : le nom « Vérification seule » vient de l'ancien `checker_problem`, mais exporter le problème de **faisabilité pure sans objectif** reste utile pour déboguer une infaisabilité avec un solveur externe (CBC, HiGHS, Gurobi…). À renommer éventuellement en « Faisabilité seule (sans objectif) » plutôt que de le supprimer aveuglément. |
 
-### 2.3 Éléments transitoires — approche *Strangler* (Plans 3 → 6)
+### 2.3 Éléments transitoires — approche *Strangler* (Plans 3 → 7)
 
 Plutôt que de migrer tout l'ancien `generic/strategies` (et ses 7 panneaux GTK4) sur l'IR *pour ensuite le remplacer*, on adopte une **stratégie Strangler** :
 - Au **Plan 3** (✅ terminé), `SolveConfig::build_ir` a posé la frontière unique `ConfiguredIrModel` devant l'ancien moteur de résolution (qui reste intact via un unique pont `SolveConfig::build_model` / `ColloscopeModel::legacy_model`).
-- Aux **Plans 4 et 5**, le nouveau moteur natif IR (heuristique + miniature, puis CoinCBC direct) est construit **en parallèle**, déclenché par un petit bouton dédié à côté de *Générer le colloscope*.
-- Au **Plan 6**, l'ancien bouton et tout le bloc `strategies` sont retirés d'un seul coup, et le nouveau bouton devient le bouton principal.
+- Aux **Plans 4 et 5** (✅ terminés), le nouveau moteur natif IR (heuristique + miniature, puis CoinCBC direct coopératif) a été construit **en parallèle**, déclenché par un petit bouton dédié à côté de *Générer le colloscope*.
+- Au **Plan 6**, l'interface du nouveau solveur est refondue en un vrai tableau de bord multi-moteurs (courbe de convergence, miniatures par fil, console CoinCBC, décomposition du score) pour égaler et dépasser l'ancienne UI avant bascule.
+- Au **Plan 7**, l'ancien bouton et tout le bloc `strategies` sont retirés d'un seul coup, et le nouveau bouton devient le bouton principal.
 
 | Emplacement | Élément | Rôle transitoire & moment de retrait |
 |---|---|---|
 | `colloscopes/constraints-colloscopes/src/builder.rs` & `config.rs` | `build_model`, `build_model_with_log`, double build `ilp-modeler` dans `SolveConfig::build_model` | ✅ **Fait au Plan 3** (`SolveConfig::build_ir` + export MPS direct via `lower_to_ilp_problem` ; il ne reste que le pont unique `SolveConfig::build_model`). |
-| `generic/model-ir/src/ilp.rs` | `lower_to_modeler_model` / `lower_to_modeler_model_with_log` + dépendance `generic/model-ir → collomatique-ilp-modeler` | Point de couture conservé jusqu'au **Plan 6** uniquement pour alimenter l'ancien `Conductor`/`strategies` sans y toucher. |
-| `generic/strategies` | `ConductorStrategy`, ses 6 sous-stratégies ILP (`Incremental`, `NoObjective`, `FindClosest`, `Fuzzy`, etc.), `ModelDesc`, passes `reconstruction_problem` | Laissé **intact** pendant les Plans 4–5 pour servir de référence/fallback ; remplacé puis supprimé au **Plan 6** une fois le nouveau moteur IR validé. |
-| `generic/rpc`, `generic/subprocesses`, `generic/rpc-engine` | `InitMsg::RunStrategy` portant `ModelDesc`, `InitMsg::SolveIlp` | `ir-solver` tourne *in-process* (Plans 4–4d) ; le **Plan 5** étend `InitMsg::SolveIlp` (`SolverControlWithIncumbent`, `incumbent_is_fresh`, `SolverControl`) pour la coopération CoinCBC en sous-processus, et les anciens messages `RunStrategy` / `ModelDesc` seront retirés au **Plan 6**. |
-| `generic/ilp-modeler` + `generic/ilp-modeler-derive` + `rooms/*` | Ancien modeleur ILP et projet annexe `rooms/` | **Hors périmètre** : `rooms/` est un code de référence/prototype gelé sur lequel on ne passe pas de temps. Collomatique n'en dépendra plus du tout au **Plan 6** ; le retrait éventuel d'`ilp-modeler` du workspace est relégué en piste annexe. |
+| `generic/model-ir/src/ilp.rs` | `lower_to_modeler_model` / `lower_to_modeler_model_with_log` + dépendance `generic/model-ir → collomatique-ilp-modeler` | Point de couture conservé jusqu'au **Plan 7** uniquement pour alimenter l'ancien `Conductor`/`strategies` sans y toucher. |
+| `generic/strategies` | `ConductorStrategy`, ses 6 sous-stratégies ILP (`Incremental`, `NoObjective`, `FindClosest`, `Fuzzy`, etc.), `ModelDesc`, passes `reconstruction_problem` | Laissé **intact** pendant les Plans 4–6 pour servir de référence/fallback ; remplacé puis supprimé au **Plan 7** une fois la nouvelle UI validée. |
+| `generic/rpc`, `generic/subprocesses`, `generic/rpc-engine` | `InitMsg::RunStrategy` portant `ModelDesc`, `InitMsg::SolveIlp` | `ir-solver` tourne *in-process* (Plans 4–4d) ; le **Plan 5** étend `InitMsg::SolveIlp` (`SolverControlWithIncumbent`, `incumbent_is_fresh`, `SolverControl`) pour la coopération CoinCBC en sous-processus, et les anciens messages `RunStrategy` / `ModelDesc` seront retirés au **Plan 7**. |
+| `generic/ilp-modeler` + `generic/ilp-modeler-derive` + `rooms/*` | Ancien modeleur ILP et projet annexe `rooms/` | **Hors périmètre** : `rooms/` est un code de référence/prototype gelé sur lequel on ne passe pas de temps. Collomatique n'en dépendra plus du tout au **Plan 7** ; le retrait éventuel d'`ilp-modeler` du workspace est relégué en piste annexe. |
 
 ---
 
@@ -203,12 +206,12 @@ doc.build_colloscope_model(config)   [double build ilp-modeler, ~3 s]
 - Le filtrage et l'objectification (`SolveConfig`, `Incremental`) opèrent sur des équations ILP déjà aplaties (big-M + helpers), au lieu de travailler sur le DAG sémantique de l'IR.
 - Les passes de `reconstruction_problem` lancent CoinCBC pour une tâche purement déterministe que `CompiledEvaluator` exécute en ~2 ms.
 
-**Pipeline cible (Plans 4 → 6, via transition *Strangler*) :**
+**Pipeline cible (Plans 4 → 7, via transition *Strangler*) :**
 
 ```
 Parameters + Colloscope + SolveConfig
   └─▶ SolveConfig::build_ir(...)                              [~115 ms sur Hogwarts, 100 % en IR — ✅ Plan 3]
-        ├─ [Transitoire Plans 3-5] ──▶ lower_to_modeler_model (1 seul build) ──▶ ancien Conductor intact
+        ├─ [Transitoire Plans 3-6] ──▶ lower_to_modeler_model (1 seul build) ──▶ ancien Conductor intact
         ├─ [Export MPS ✅ Plan 3]  ──▶ lower_to_ilp_problem (polarité complète) ──▶ .mps
         └─ [Nouveau moteur IR, Plans 4–5] ──▶ IrModel / ConfiguredIrModel (construit en parallèle)
               ├─ Plans 4, 4b, 4c & 4d ✅ : Moteur Heuristique incrémental + LNS/ILS + Portefeuille coopératif (`generic/ir-solver`, 100 % Rust/WASM)
@@ -234,7 +237,7 @@ Parameters + Colloscope + SolveConfig
 | **Soupapes de sécurité §4** (`dirty-DAG` incrémental ; `WindowedBound`) | Non nécessaire à l'usage actuel (Hogwarts = ~2 ms check) | **Relégué en piste annexe.** L'évaluation UI est déjà instantanée ; un `IncrementalEvaluator` (*dirty-DAG*) ne sera envisagé que si une future recherche locale / recuit simulé en a besoin. |
 | **Ouverture `better_balancing`** (`IntMin`/`IntMax`, poids de créneaux entiers, déviations bidirectionnelles) | Primitives déjà prêtes dans `model-ir`, `eval.rs` et `ilp.rs` | Tant que le solveur heuristique s'appuie sur les primitives de `model-ir` (et non sur du code métier recodé en dur), `better_balancing` et la future **refonte de la périodicité** fonctionneront automatiquement sans réécrire le solveur ! |
 | **Poids personnalisés (`todo_soft_constraint_weights.md`)** | `ObjectiveTag` et `ObjectiveWeight { num, den }` déjà en place | Permet de repondérer les critères sans reconstruire l'IR et d'afficher le détail du score par famille dans l'UI (vérification ET fenêtre solveur). |
-| **Retraite d'`ilp-modeler` et sort de `rooms/`** | `rooms/` hors périmètre (code de référence gelé) | Au **Plan 6**, Collomatique et `generic/model-ir` n'auront plus aucune dépendance envers `ilp-modeler`. On ne touche pas à `rooms/` pour l'instant (piste annexe). |
+| **Retraite d'`ilp-modeler` et sort de `rooms/`** | `rooms/` hors périmètre (code de référence gelé) | Au **Plan 7**, Collomatique et `generic/model-ir` n'auront plus aucune dépendance envers `ilp-modeler`. On ne touche pas à `rooms/` pour l'instant (piste annexe). |
 | **Petits polishs Step 5b** | ✅ **Terminé (Plan 2)** | `concerned_by_gl` factorisé et `debug_assert!` ajouté dans `GroupListsCore::new`. |
 
 ---
@@ -430,16 +433,47 @@ Chaque phase ci-dessous forme un **plan autonome**, livrable et mergé propremen
 
 ---
 
-### Plan 6 — Bascule complète & suppression de l'ancien moteur de résolution — ⏳ Prochaine étape
+### Plan 6 — Refonte du tableau de bord GTK4 & télémétrie multi-moteurs — ⏳ Prochaine étape
 
-**Objectif** : remplacer définitivement l'ancien solveur dans Collomatique et nettoyer toute la dette transitoire.
+**Objectif** : adapter la fenêtre du solveur (`ir_solver::Dialog`) à la résolution multi-moteurs (plusieurs threads heuristiques/LNS + sous-processus CoinCBC), rendre l'avancement ILP et la convergence parfaitement lisibles, et préparer la porte d'entrée vers l'archive multi-critères (Plan 8).
 
-- **Étape 6.1 — Bascule GTK4 & Python** :
+- **Télémétrie multi-fils & flux CoinCBC (`generic/ir-solver`, `generic/ir-coop`)** :
+  - Identifier les snapshots et statistiques par fil heuristique (`worker_id`) dans `generic/ir-solver` (tout en restant 100 % pur Rust / WASM) pour observer chaque worker individuellement sans surcoût.
+  - Exposer dans `generic/ir-coop` le cycle de vie explicite de CoinCBC (`WaitingWarmStart`, `LoweringIlp`, `Running`, `Done`), ses métriques de coopération (warm-start, injections à chaud, solutions reçues, borne duale, nœuds) et le **flux de logs console CoinCBC** (jusqu'ici jeté via `cbc_disable_logging: true` et `|_| {}`).
+- **Tableau de bord principal épuré (`colloscopes/gtk4/src/editor/ir_solver/`)** :
+  - **Grande miniature permanente** de la solution sélectionnée (par défaut la meilleure solution trouvée) + **décomposition du score par famille (`ConfiguredObjectiveTag`)** calculée sur nouvel incumbent (~2 ms).
+  - **Courbe temporelle du score** depuis `t = 0` (widget vectoriel léger sur `gtk::DrawingArea` / `gtk::Snapshot`), montrant le temps jusqu'à la 1re solution, l'évolution en escalier du meilleur score et la superposition de la **borne inférieure (duale)** dès que CoinCBC la publie, avec **échelle Y automatique** et bascule **Échelle globale** (depuis `t = 0`) / **Échelle locale** (ajustée aux valeurs récentes affichées).
+  - **Statistiques synthétiques permanentes** (temps écoulé, meilleur score, borne & écart, temps de 1re solution, solutions explorées / améliorations) — sans surcharger la vue principale avec les compteurs internes (`Nœuds`, `Backtracks`, `Rollbacks`, `Restarts`).
+  - **Bandeau vivant de miniatures cliquables** sur la vue principale : une petite miniature dynamique par fil heuristique/LNS + une petite carte/mini-console en direct pour CoinCBC ; cliquer sur une carte ouvre la vue détaillée du fil.
+- **Vues détaillées par fil (onglets / navigation)** :
+  - Un onglet par fil heuristique : grande minimap en direct + statistiques techniques détaillées.
+  - Un onglet CoinCBC : état, métriques ILP / coopération et **console CoinCBC complète scrollable** (tampon borné). **Aucun bouton « console » de bascule** (ni pour cacher des stats debug, ni ailleurs) : la console est directement intégrée à l'onglet CoinCBC et résumée dans sa carte miniature.
+- **Ouverture Plan 8** : structurer l'état du `Dialog` autour d'une « solution sélectionnée » (dans une liste de candidates, initialement réduite à la meilleure) afin que l'archive multi-critères s'y branche sans refonte.
+
+---
+
+### Plan 7 — Bascule complète & suppression de l'ancien moteur de résolution — 📋 Planifié
+
+**Objectif** : remplacer définitivement l'ancien solveur dans Collomatique et nettoyer toute la dette transitoire, une fois la nouvelle UI (Plan 6) validée sur des cas réels.
+
+- **Étape 7.1 — Bascule GTK4 & Python** :
   - Dans GTK4 : retirer l'ancien bouton *Générer le colloscope* et les anciens panneaux des 6 stratégies ILP ; promouvoir le bouton du nouveau solveur en bouton principal.
   - Dans Python (`colloscopes/python`) : basculer `ColloscopeModel::solve` sur le nouveau moteur IR et retirer `legacy_model`.
-- **Étape 6.2 — Suppression de l'ancien moteur dans Collomatique** :
+- **Étape 7.2 — Suppression de l'ancien moteur dans Collomatique** :
   - Supprimer d'un bloc `generic/strategies`, les anciens messages `ModelDesc` de `generic/rpc` / `generic/subprocesses` / `generic/rpc-engine`, `SolveConfig::build_model`, et `lower_to_modeler_model` (ainsi que la dépendance `generic/model-ir → collomatique-ilp-modeler`).
-  - À l'issue du Plan 6, aucun composant de `colloscopes/*` ni `generic/model-ir` ne dépend plus de `generic/ilp-modeler`.
+  - À l'issue du Plan 7, aucun composant de `colloscopes/*` ni `generic/model-ir` ne dépend plus de `generic/ilp-modeler`.
+
+---
+
+### Plan 8 — Archive multi-critères passive (Front de Pareto / Profils par `ObjectiveTag`) — 📋 Planifié
+
+**Objectif** : tirer parti des milliers de solutions valides explorées pendant la recherche pour proposer à l'utilisateur non pas uniquement la meilleure solution sur un score scalaire unique, mais un petit éventail de compromis pertinents (ex. solution très proche du colloscope existant vs solution moins proche mais mieux équilibrée).
+
+- **Niveau 1 — Capture passive (périmètre du Plan 8)** :
+  - Évaluation vectorielle par axes métier regroupant les `ConfiguredObjectiveTag` (`L1Anchor` / `CrossPeriod`, rotations & équilibrage, confort / incompatibilités, appariements).
+  - Maintien d'une petite archive bornée de solutions **non-dominées (front de Pareto)** et de champions par axe (ex. « Meilleure globale », « Plus proche de l'actuel », « Meilleures rotations », compromis intermédiaires) capturées au fil des candidats valides déjà produits par le portefeuille heuristique et CoinCBC, sans modifier l'algorithme de recherche ni alourdir la boucle chaude.
+  - Sélecteur / comparateur léger dans le tableau de bord permettant de prévisualiser chaque solution de l'archive dans la grande miniature, comparer sa décomposition par famille, et importer celle choisie.
+- *(Ouverture ultérieure, hors Plan 8 : diversification active des poids par tag entre workers du portefeuille pour peupler un front de Pareto encore plus large ; articulation directe avec le chantier `todo_soft_constraint_weights.md`.)*
 
 ---
 
