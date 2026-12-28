@@ -17,7 +17,7 @@
 //!   strictly with `gtk::Snapshot::append_color` + `graphene::Rect` (zero Cairo, zero
 //!   Pango) for sub-millisecond frames at ~15 Hz.
 
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::collections::HashMap;
 use std::sync::Arc;
 
@@ -536,17 +536,71 @@ impl MinimapFrame {
 // Adaptive geometry, hit-testing & French tooltip formatting
 // ---------------------------------------------------------------------------
 
-const MINIMAP_PADDING: f32 = 6.0;
-const MINIMAP_TOP_ACCENT_H: f32 = 3.0;
-const MINIMAP_TOP_ACCENT_GAP: f32 = 2.0;
-const MINIMAP_BAND_W: f32 = 6.0;
-const MINIMAP_BAND_GAP: f32 = 4.0;
-const MINIMAP_SUBJECT_GAP: f32 = 3.0;
-const MINIMAP_PERIOD_GAP: f32 = 4.0;
+/// Visual density preset for [`ColloscopeMinimap`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum MinimapDensity {
+    /// Full-size minimap with interactive cell tooltips (dashboard & worker detail tabs).
+    #[default]
+    Standard,
+    /// Compact thumbnail minimap for the live engine-activity card strip (no tooltips).
+    #[allow(dead_code)] // Used by dashboard worker cards in Step 6.5.
+    Compact,
+}
+
+#[derive(Debug, Clone, Copy)]
+struct MinimapMetrics {
+    padding: f32,
+    top_accent_h: f32,
+    top_accent_gap: f32,
+    band_w: f32,
+    band_gap: f32,
+    subject_gap: f32,
+    period_gap: f32,
+    min_width: i32,
+    nat_width: i32,
+    min_height: i32,
+    nat_height: i32,
+}
+
+impl MinimapDensity {
+    const fn metrics(self) -> MinimapMetrics {
+        match self {
+            Self::Standard => MinimapMetrics {
+                padding: 6.0,
+                top_accent_h: 3.0,
+                top_accent_gap: 2.0,
+                band_w: 6.0,
+                band_gap: 4.0,
+                subject_gap: 3.0,
+                period_gap: 4.0,
+                min_width: 260,
+                nat_width: 520,
+                min_height: 160,
+                nat_height: 260,
+            },
+            Self::Compact => MinimapMetrics {
+                padding: 2.0,
+                top_accent_h: 2.0,
+                top_accent_gap: 1.0,
+                band_w: 3.0,
+                band_gap: 2.0,
+                subject_gap: 1.5,
+                period_gap: 2.0,
+                min_width: 110,
+                nat_width: 170,
+                min_height: 52,
+                nat_height: 72,
+            },
+        }
+    }
+}
 
 /// Precomputed pixel coordinates of the minimap inside a `(width, height)` allocation.
 #[derive(Debug, Clone)]
 pub struct MinimapGeometry {
+    pub padding: f32,
+    pub band_w: f32,
+    pub top_accent_h: f32,
     pub grid_x: f32,
     pub grid_y: f32,
     pub grid_w: f32,
@@ -562,17 +616,34 @@ pub struct MinimapGeometry {
 }
 
 impl MinimapGeometry {
-    /// Compute pixel geometry for `layout` inside `(width, height)`.
+    /// Compute pixel geometry for `layout` inside `(width, height)` using
+    /// [`MinimapDensity::Standard`].
+    ///
     /// Returns `None` if `layout` is empty or the allocation is too small to draw cells.
+    #[allow(dead_code)] // Standard-density convenience alias kept for callers & tests.
     pub fn compute(width: f32, height: f32, layout: &MinimapLayout) -> Option<Self> {
+        Self::compute_with_density(width, height, layout, MinimapDensity::Standard)
+    }
+
+    /// Compute pixel geometry for `layout` inside `(width, height)` using the given
+    /// [`MinimapDensity`].
+    ///
+    /// Returns `None` if `layout` is empty or the allocation is too small to draw cells.
+    pub fn compute_with_density(
+        width: f32,
+        height: f32,
+        layout: &MinimapLayout,
+        density: MinimapDensity,
+    ) -> Option<Self> {
         if !width.is_finite() || !height.is_finite() || layout.is_empty() {
             return None;
         }
 
-        let grid_x = MINIMAP_PADDING + MINIMAP_BAND_W + MINIMAP_BAND_GAP;
-        let grid_y = MINIMAP_PADDING + MINIMAP_TOP_ACCENT_H + MINIMAP_TOP_ACCENT_GAP;
-        let avail_w = width - grid_x - MINIMAP_PADDING;
-        let avail_h = height - grid_y - MINIMAP_PADDING;
+        let m = density.metrics();
+        let grid_x = m.padding + m.band_w + m.band_gap;
+        let grid_y = m.padding + m.top_accent_h + m.top_accent_gap;
+        let avail_w = width - grid_x - m.padding;
+        let avail_h = height - grid_y - m.padding;
         if avail_w <= 0.0 || avail_h <= 0.0 {
             return None;
         }
@@ -583,12 +654,13 @@ impl MinimapGeometry {
         let period_gap = if num_period_gaps == 0 {
             0.0
         } else {
-            MINIMAP_PERIOD_GAP.min((avail_w * 0.25) / num_period_gaps as f32)
+            m.period_gap.min((avail_w * 0.25) / num_period_gaps as f32)
         };
         let subject_gap = if num_subject_gaps == 0 {
             0.0
         } else {
-            MINIMAP_SUBJECT_GAP.min((avail_h * 0.25) / num_subject_gaps as f32)
+            m.subject_gap
+                .min((avail_h * 0.25) / num_subject_gaps as f32)
         };
 
         let cells_total_w = avail_w - period_gap * num_period_gaps as f32;
@@ -633,6 +705,9 @@ impl MinimapGeometry {
         let grid_h = (row_y[layout.num_rows - 1] + cell_h - grid_y).max(0.0);
 
         Some(Self {
+            padding: m.padding,
+            band_w: m.band_w,
+            top_accent_h: m.top_accent_h,
             grid_x,
             grid_y,
             grid_w,
@@ -673,7 +748,9 @@ impl MinimapGeometry {
     }
 }
 
-/// Hit-test pixel coordinate `(x, y)` inside an allocation `(width, height)`.
+/// Hit-test pixel coordinate `(x, y)` inside an allocation `(width, height)`
+/// using [`MinimapDensity::Standard`].
+#[allow(dead_code)] // Standard-density convenience alias kept for callers & tests.
 pub fn hit_test(
     width: f32,
     height: f32,
@@ -681,7 +758,20 @@ pub fn hit_test(
     y: f32,
     layout: &MinimapLayout,
 ) -> Option<(usize, usize)> {
-    let geom = MinimapGeometry::compute(width, height, layout)?;
+    hit_test_with_density(width, height, x, y, layout, MinimapDensity::Standard)
+}
+
+/// Hit-test pixel coordinate `(x, y)` inside an allocation `(width, height)`
+/// using the given [`MinimapDensity`].
+pub fn hit_test_with_density(
+    width: f32,
+    height: f32,
+    x: f32,
+    y: f32,
+    layout: &MinimapLayout,
+    density: MinimapDensity,
+) -> Option<(usize, usize)> {
+    let geom = MinimapGeometry::compute_with_density(width, height, layout, density)?;
     geom.hit_test_point(x, y)
 }
 
@@ -900,6 +990,7 @@ mod imp {
     pub struct ColloscopeMinimap {
         pub(super) layout: RefCell<Option<Arc<MinimapLayout>>>,
         pub(super) frame: RefCell<Option<MinimapFrame>>,
+        pub(super) density: Cell<MinimapDensity>,
         pub(super) style_handlers: RefCell<Vec<glib::SignalHandlerId>>,
     }
 
@@ -953,9 +1044,10 @@ mod imp {
 
     impl WidgetImpl for ColloscopeMinimap {
         fn measure(&self, orientation: gtk::Orientation, _for_size: i32) -> (i32, i32, i32, i32) {
+            let m = self.density.get().metrics();
             match orientation {
-                gtk::Orientation::Horizontal => (280, 560, -1, -1),
-                gtk::Orientation::Vertical => (160, 280, -1, -1),
+                gtk::Orientation::Horizontal => (m.min_width, m.nat_width, -1, -1),
+                gtk::Orientation::Vertical => (m.min_height, m.nat_height, -1, -1),
                 _ => (0, 0, -1, -1),
             }
         }
@@ -984,6 +1076,33 @@ impl ColloscopeMinimap {
         glib::Object::new()
     }
 
+    /// Create a compact [`ColloscopeMinimap`] tailored for dashboard worker cards
+    /// (tighter spacing, smaller minimum size, interactive tooltips disabled).
+    #[allow(dead_code)] // Wired into dashboard worker cards in Step 6.5.
+    pub fn new_compact() -> Self {
+        let widget = Self::new();
+        widget.set_density(MinimapDensity::Compact);
+        widget
+    }
+
+    /// Switch the visual density preset, updating tooltip behavior, size request, and rendering.
+    #[allow(dead_code)] // Wired into dashboard worker cards in Step 6.5.
+    pub fn set_density(&self, density: MinimapDensity) {
+        let imp = self.imp();
+        if imp.density.get() != density {
+            imp.density.set(density);
+            self.set_has_tooltip(density == MinimapDensity::Standard);
+            self.queue_resize();
+            self.queue_draw();
+        }
+    }
+
+    /// Return the active [`MinimapDensity`] preset.
+    #[allow(dead_code)] // Wired into dashboard worker cards in Step 6.5.
+    pub fn density(&self) -> MinimapDensity {
+        self.imp().density.get()
+    }
+
     /// Install a new precomputed [`MinimapLayout`] and reset the frame to empty.
     pub fn set_layout(&self, layout: Arc<MinimapLayout>) {
         let initial_frame = MinimapFrame::empty(&layout);
@@ -1009,13 +1128,19 @@ impl ColloscopeMinimap {
 
     fn handle_query_tooltip(&self, x: f64, y: f64, tooltip: &gtk::Tooltip) -> bool {
         let imp = self.imp();
+        let density = imp.density.get();
+        if density == MinimapDensity::Compact {
+            return false;
+        }
         let layout_borrow = imp.layout.borrow();
         let Some(layout) = layout_borrow.as_deref() else {
             return false;
         };
         let width = self.width() as f32;
         let height = self.height() as f32;
-        let Some((row, col)) = hit_test(width, height, x as f32, y as f32, layout) else {
+        let Some((row, col)) =
+            hit_test_with_density(width, height, x as f32, y as f32, layout, density)
+        else {
             return false;
         };
         let frame_borrow = imp.frame.borrow();
@@ -1044,7 +1169,9 @@ impl ColloscopeMinimap {
         let Some(layout) = layout_borrow.as_deref() else {
             return;
         };
-        let Some(geom) = MinimapGeometry::compute(width, height, layout) else {
+        let density = imp.density.get();
+        let Some(geom) = MinimapGeometry::compute_with_density(width, height, layout, density)
+        else {
             return;
         };
 
@@ -1059,7 +1186,7 @@ impl ColloscopeMinimap {
             let color = scheme.subject_band_color(band.color_index);
             snapshot.append_color(
                 &color,
-                &graphene::Rect::new(MINIMAP_PADDING, y0, MINIMAP_BAND_W, band_h),
+                &graphene::Rect::new(geom.padding, y0, geom.band_w, band_h),
             );
         }
 
@@ -1082,7 +1209,7 @@ impl ColloscopeMinimap {
             );
             snapshot.append_color(
                 &scheme.highlight_bar,
-                &graphene::Rect::new(col_left, MINIMAP_PADDING, geom.cell_w, MINIMAP_TOP_ACCENT_H),
+                &graphene::Rect::new(col_left, geom.padding, geom.cell_w, geom.top_accent_h),
             );
         }
 
@@ -1560,11 +1687,11 @@ mod tests {
         // Outside padding / left subject band / top accent bar / negative / NaN.
         assert_eq!(hit_test(w, h, 0.0, 0.0, &layout), None);
         assert_eq!(
-            hit_test(w, h, MINIMAP_PADDING + 1.0, geom.row_y[0], &layout),
+            hit_test(w, h, geom.padding + 1.0, geom.row_y[0], &layout),
             None
         );
         assert_eq!(
-            hit_test(w, h, geom.col_x[0], MINIMAP_PADDING + 1.0, &layout),
+            hit_test(w, h, geom.col_x[0], geom.padding + 1.0, &layout),
             None
         );
         assert_eq!(hit_test(w, h, w - 1.0, geom.row_y[0], &layout), None);
@@ -1687,5 +1814,92 @@ mod tests {
         // Light and dark surfaces differ markedly.
         assert!(light.surface.red() > 0.8);
         assert!(dark.surface.red() < 0.25);
+    }
+
+    #[test]
+    fn compact_density_geometry_and_hit_test_on_small_cards() {
+        let (_inner, _ir, layout) = build_hogwarts_layout();
+
+        for (w, h) in [(110.0_f32, 52.0_f32), (120.0, 56.0), (150.0, 68.0)] {
+            let compact =
+                MinimapGeometry::compute_with_density(w, h, &layout, MinimapDensity::Compact)
+                    .unwrap_or_else(|| panic!("compact geometry should compute on {w}x{h}"));
+            let standard =
+                MinimapGeometry::compute_with_density(w, h, &layout, MinimapDensity::Standard)
+                    .unwrap_or_else(|| panic!("standard geometry should compute on {w}x{h}"));
+
+            assert_eq!(compact.padding, 2.0);
+            assert_eq!(compact.band_w, 3.0);
+            assert_eq!(compact.top_accent_h, 2.0);
+            assert_eq!(standard.padding, 6.0);
+            assert_eq!(standard.band_w, 6.0);
+            assert_eq!(standard.top_accent_h, 3.0);
+
+            assert!(compact.cell_w > 0.0, "cell_w must be > 0 on {w}x{h}");
+            assert!(compact.cell_h > 0.0, "cell_h must be > 0 on {w}x{h}");
+            assert!(compact.col_step > 0.0);
+            assert!(compact.row_step > 0.0);
+
+            // Compact density allocates noticeably more grid area than standard on small cards.
+            assert!(compact.grid_w > standard.grid_w);
+            assert!(compact.grid_h > standard.grid_h);
+            assert!(compact.grid_x + compact.grid_w <= w + 1e-4);
+            assert!(compact.grid_y + compact.grid_h <= h + 1e-4);
+            assert!(compact.grid_w / w > 0.85);
+
+            // Hit-testing corners succeeds and margin probes return None.
+            let lr = layout.num_rows - 1;
+            let lc = layout.num_cols - 1;
+            assert_eq!(
+                hit_test_with_density(
+                    w,
+                    h,
+                    compact.col_x[0] + compact.cell_w * 0.5,
+                    compact.row_y[0] + compact.cell_h * 0.5,
+                    &layout,
+                    MinimapDensity::Compact,
+                ),
+                Some((0, 0))
+            );
+            assert_eq!(
+                hit_test_with_density(
+                    w,
+                    h,
+                    compact.col_x[lc] + compact.cell_w * 0.5,
+                    compact.row_y[lr] + compact.cell_h * 0.5,
+                    &layout,
+                    MinimapDensity::Compact,
+                ),
+                Some((lr, lc))
+            );
+            assert_eq!(
+                hit_test_with_density(
+                    w,
+                    h,
+                    compact.padding + 0.5,
+                    compact.row_y[0],
+                    &layout,
+                    MinimapDensity::Compact,
+                ),
+                None
+            );
+            assert_eq!(
+                hit_test_with_density(
+                    w,
+                    h,
+                    compact.col_x[0],
+                    compact.padding + 0.5,
+                    &layout,
+                    MinimapDensity::Compact,
+                ),
+                None
+            );
+        }
+
+        // Degenerate tiny allocations still return None cleanly.
+        assert!(
+            MinimapGeometry::compute_with_density(8.0, 8.0, &layout, MinimapDensity::Compact)
+                .is_none()
+        );
     }
 }

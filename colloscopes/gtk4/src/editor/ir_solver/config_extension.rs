@@ -97,7 +97,9 @@ impl IrSolveOptions {
     ///
     /// Always satisfies [`CooperativeConfig::validate`]: `heuristic.threads` is left as
     /// `None` so concurrency allocation is driven exclusively by `total_threads` and
-    /// `engine_mode`.
+    /// `engine_mode`, and `cbc_disable_logging` is set to `false` so the GTK4 dashboard
+    /// streams live CoinCBC console output (while [`CooperativeConfig::default`] stays
+    /// silent for library callers and headless tests).
     pub fn to_cooperative_config(self, fallback_seed: u64) -> CooperativeConfig {
         let mut heuristic = self.to_heuristic_config(fallback_seed);
         heuristic.threads = None;
@@ -105,6 +107,7 @@ impl IrSolveOptions {
             engine_mode: self.engine_mode,
             total_threads: self.threads.map(|n| n.max(1)),
             heuristic,
+            cbc_disable_logging: false,
             ..CooperativeConfig::default()
         }
     }
@@ -694,6 +697,8 @@ mod tests {
 
     #[test]
     fn to_cooperative_config_covers_all_modes_and_validates() {
+        assert!(CooperativeConfig::default().cbc_disable_logging);
+
         for mode in [
             EngineMode::HybridCooperative,
             EngineMode::HeuristicOnly,
@@ -725,6 +730,7 @@ mod tests {
                 assert!(!cfg.heuristic.stop_on_first_solution);
                 assert_eq!(cfg.heuristic.time_limit_ms, Some(30_000));
                 assert_eq!(cfg.heuristic.epoch_backtrack_budget, 256);
+                assert!(!cfg.cbc_disable_logging);
 
                 let first = IrSolveOptions {
                     engine_mode: mode,
@@ -746,6 +752,7 @@ mod tests {
                     first_cfg.heuristic.epoch_backtrack_budget,
                     MIN_EPOCH_BACKTRACK_BUDGET
                 );
+                assert!(!first_cfg.cbc_disable_logging);
             }
         }
     }
