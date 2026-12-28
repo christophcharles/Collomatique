@@ -1,0 +1,958 @@
+//! Bidirectional CoinCBC subprocess coordinator for [`collomatique_ir_solver::CooperativeHub`].
+//!
+//! Runs as the external backend inside [`collomatique_ir_solver::run_cooperative_portfolio`],
+//! bridging an [`IrModel`] and a [`SolverSubprocess`] via [`IlpColumnMap`] and
+//! [`CompiledEvaluator`] with:
+//!
+//! - Phase A: warm-start wait window on `CooperativeHub::wait_for_first_incumbent`
+//!   (skipped in `CbcOnly`, and exits immediately without spawning CBC if `FirstSolution`
+//!   already cancelled the solve).
+//! - Phase B: residual wall-clock [`TimeLimit`] computation and initial MIP start reconstruction.
+//! - Phase C: synchronous same-round-trip progress relay (`CbcEvent::Progress` + `ack` channel)
+//!   that validates CBC incumbents with [`CompiledEvaluator`], updates dual bounds, performs
+//!   strictly-improving live incumbent injection with anti-echo, and relays cancellation/timeouts.
+//! - Phase D: final incumbent validation, final dual bound/node update, exact proof reporting
+//!   (`Optimal` / `Infeasible`), and resilient error handling.
+
+use std::hash::Hash;
+use std::num::NonZeroU32;
+use std::sync::mpsc;
+use std::time::{Duration, Instant};
+
+use collomatique_ilp::ProblemDesc;
+use collomatique_ir_solver::{CancelToken, CooperativeHub, ExactProof};
+use collomatique_model_ir::{CompiledEvaluator, EvalScratch, IlpColumnMap, IrModel};
+use collomatique_subprocesses::{
+    EngineExe, IlpProgress, IlpResult, IlpSolverConfig, IlpStatus, SolverControl, SolverSubprocess,
+};
+use collomatique_time::TimeLimit;
+
+use crate::config::{CooperativeConfig, EngineMode};
+use crate::error::CooperativeSolveError;
+
+/// Strict improvement epsilon matching `collomatique-ir-solver`.
+pub(crate) const OBJECTIVE_IMPROVEMENT_EPS: f64 = 1e-9;
+
+/// Polling slice while awaiting subprocess events so external cancellation and
+/// millisecond-precision time limits are enforced promptly.
+const POLL_INTERVAL: Duration = Duration::from_millis(50);
+
+/// Maximum grace period to wait for a clean `IlpResult` after requesting stop before
+/// dropping [`SolverSubprocess`] to terminate the child process.
+const GRACEFUL_STOP_TIMEOUT: Duration = Duration::from_secs(2);
+
+/// Compute the residual [`TimeLimit`] (in whole seconds, rounded up) for CoinCBC given
+/// an optional total wall-clock `time_limit_ms` and already `elapsed_ms`.
+///
+/// - `time_limit_ms == None` → `Some(TimeLimit::none())` (unlimited).
+/// - `remaining == 0` → `None` (budget exhausted; caller must not spawn CoinCBC).
+/// - `remaining >= 1` → `Some(TimeLimit::seconds(ceil(remaining / 1000)))` saturated at `u32::MAX`.
+pub(crate) fn compute_residual_time_limit(
+    time_limit_ms: Option<u64>,
+    elapsed_ms: u64,
+) -> Option<TimeLimit> {
+    let Some(limit_ms) = time_limit_ms else {
+        return Some(TimeLimit::none());
+    };
+    let remaining_ms = limit_ms.saturating_sub(elapsed_ms);
+    if remaining_ms == 0 {
+        return None;
+    }
+    let ceil_secs = remaining_ms.div_ceil(1_000);
+    let clamped = u32::try_from(ceil_secs).unwrap_or(u32::MAX);
+    let nz = NonZeroU32::new(clamped).expect("remaining_ms >= 1 implies ceil_secs >= 1");
+    Some(TimeLimit::seconds(nz))
+}
+
+/// Anti-echo synchronization state between [`CooperativeHub`] and a CoinCBC subprocess.
+///
+/// Tracks the last observed hub revision (`last_sent_rev`) and the best objective value
+/// known to CoinCBC (`last_cbc_known_obj`, updated both when CBC reports a verified
+/// incumbent and when we send a warm-start or live injection to CBC).
+#[derive(Debug, Default, Clone, Copy, PartialEq)]
+pub(crate) struct CbcSyncState {
+    pub(crate) last_sent_rev: u64,
+    pub(crate) last_cbc_known_obj: Option<f64>,
+}
+
+impl CbcSyncState {
+    #[inline]
+    pub(crate) fn new() -> Self {
+        Self::default()
+    }
+
+    /// Record an objective value now known to CoinCBC (monotonically keeping the best/lowest).
+    pub(crate) fn record_cbc_obj(&mut self, obj: f64) {
+        if !obj.is_finite() {
+            return;
+        }
+        self.last_cbc_known_obj = Some(match self.last_cbc_known_obj {
+            Some(prev) => prev.min(obj),
+            None => obj,
+        });
+    }
+
+    /// Return `true` iff `candidate_obj` is finite and strictly improves upon CoinCBC's
+    /// best known objective by more than [`OBJECTIVE_IMPROVEMENT_EPS`].
+    #[inline]
+    pub(crate) fn is_strictly_better_than_cbc(&self, candidate_obj: f64) -> bool {
+        if !candidate_obj.is_finite() {
+            return false;
+        }
+        match self.last_cbc_known_obj {
+            Some(known) => candidate_obj < known - OBJECTIVE_IMPROVEMENT_EPS,
+            None => true,
+        }
+    }
+}
+
+/// Validate a raw CoinCBC ILP solution vector using [`IlpColumnMap`] and [`CompiledEvaluator`]
+/// (zero blind trust in solver floats), record its exact objective in `sync`, and submit it
+/// to [`CooperativeHub`].
+///
+/// Returns `true` iff the candidate was extracted, verified feasible with a finite exact
+/// objective, and submitted to `hub` (even if `hub` already held an equal or better
+/// incumbent). Returns `false` if the candidate was malformed, non-integral, out-of-bounds,
+/// infeasible, or non-finite.
+pub(crate) fn try_accept_cbc_solution<B, E, C, O>(
+    model: &IrModel<B, E, C, O>,
+    evaluator: &CompiledEvaluator<B, C, O>,
+    ilp_map: &IlpColumnMap,
+    hub: &CooperativeHub<'_>,
+    sync: &mut CbcSyncState,
+    ilp_solution: &[f64],
+    scratch: &mut EvalScratch,
+) -> bool
+where
+    B: Hash + Eq,
+    E: Hash + Eq,
+{
+    let Some(base_values) = ilp_map.extract_base_values(model, ilp_solution) else {
+        return false;
+    };
+    let Ok(true) = evaluator.is_feasible(&base_values, scratch) else {
+        return false;
+    };
+    let Ok(exact_obj) = evaluator.eval_objective(&base_values, scratch) else {
+        return false;
+    };
+    if !exact_obj.is_finite() {
+        return false;
+    }
+    sync.record_cbc_obj(exact_obj);
+    let _ = hub.submit_external_incumbent(&base_values, exact_obj);
+    true
+}
+
+/// Check (lock-free first) whether [`CooperativeHub`] holds a global incumbent strictly
+/// better than what CoinCBC already knows; if so, reconstruct its full ILP column vector
+/// for live injection and update `sync` to prevent echo loops.
+pub(crate) fn select_hub_incumbent_for_injection<B, E, C, O>(
+    model: &IrModel<B, E, C, O>,
+    evaluator: &CompiledEvaluator<B, C, O>,
+    ilp_map: &IlpColumnMap,
+    hub: &CooperativeHub<'_>,
+    sync: &mut CbcSyncState,
+    scratch: &mut EvalScratch,
+) -> Option<Vec<f64>>
+where
+    B: Hash + Eq,
+    E: Hash + Eq,
+{
+    let cur_rev = hub.best_revision();
+    if cur_rev == 0 || cur_rev == sync.last_sent_rev {
+        return None;
+    }
+    let (rev, base_values, best_obj) = hub.snapshot_best()?;
+    sync.last_sent_rev = rev;
+    if !sync.is_strictly_better_than_cbc(best_obj) {
+        return None;
+    }
+    let reconstructed = ilp_map
+        .reconstruct_ilp_values(model, evaluator, &base_values, scratch)
+        .ok()?;
+    if !reconstructed.iter().all(|v| v.is_finite()) {
+        return None;
+    }
+    sync.record_cbc_obj(best_obj);
+    Some(reconstructed)
+}
+
+/// Handle a runtime failure from the CoinCBC subprocess according to [`EngineMode`].
+///
+/// - [`EngineMode::CbcOnly`]: fatal → returns `Err(CooperativeSolveError::SubprocessFailed(_))`.
+/// - [`EngineMode::HybridCooperative`] (or `HeuristicOnly`): logs a warning to `stderr` and
+///   returns `Ok(())` so heuristic workers can complete the solve gracefully.
+pub(crate) fn handle_subprocess_failure(
+    mode: EngineMode,
+    reason: impl Into<String>,
+) -> Result<(), CooperativeSolveError> {
+    let reason = reason.into();
+    match mode {
+        EngineMode::CbcOnly => Err(CooperativeSolveError::SubprocessFailed(reason)),
+        EngineMode::HybridCooperative | EngineMode::HeuristicOnly => {
+            eprintln!(
+                "Warning: CoinCBC subprocess failed in cooperative mode (heuristic workers continue): {reason}"
+            );
+            Ok(())
+        }
+    }
+}
+
+/// Phase D — Validate and apply the terminal [`IlpResult`] from CoinCBC to `hub`.
+///
+/// Soundness invariant: [`ExactProof::Optimal`] is reported ONLY when `result.solution` is
+/// `Some` AND independently passes [`try_accept_cbc_solution`] (`extract_base_values` +
+/// `CompiledEvaluator::is_feasible` + finite `eval_objective`). This prevents a malformed,
+/// infeasible, or missing CBC terminal solution from falsely certifying an unrelated
+/// suboptimal heuristic incumbent already present in `hub` as globally optimal.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn apply_final_cbc_result<B, E, C, O>(
+    model: &IrModel<B, E, C, O>,
+    evaluator: &CompiledEvaluator<B, C, O>,
+    ilp_map: &IlpColumnMap,
+    hub: &CooperativeHub<'_>,
+    sync: &mut CbcSyncState,
+    scratch: &mut EvalScratch,
+    mode: EngineMode,
+    stop_expected: bool,
+    final_result: Option<IlpResult>,
+) -> Result<(), CooperativeSolveError>
+where
+    B: Hash + Eq,
+    E: Hash + Eq,
+{
+    let Some(result) = final_result else {
+        if stop_expected {
+            return Ok(());
+        }
+        return handle_subprocess_failure(
+            mode,
+            "CoinCBC subprocess disconnected before returning a result",
+        );
+    };
+
+    let final_solution_verified = result.solution.as_deref().is_some_and(|sol| {
+        try_accept_cbc_solution(model, evaluator, ilp_map, hub, sync, sol, scratch)
+    });
+
+    match result.best_bound {
+        Some(bound) => hub.update_dual_bound(bound, result.node_count),
+        None if result.node_count > 0 => hub.update_dual_bound(f64::NAN, result.node_count),
+        None => {}
+    }
+
+    match result.status {
+        IlpStatus::Optimal => {
+            if final_solution_verified {
+                hub.report_exact_proof(ExactProof::Optimal);
+            }
+            Ok(())
+        }
+        IlpStatus::Infeasible => {
+            hub.report_exact_proof(ExactProof::Infeasible);
+            Ok(())
+        }
+        IlpStatus::Stopped(_) => Ok(()),
+        IlpStatus::Error => {
+            if stop_expected {
+                Ok(())
+            } else {
+                handle_subprocess_failure(
+                    mode,
+                    "CoinCBC subprocess terminated with IlpStatus::Error",
+                )
+            }
+        }
+    }
+}
+
+/// Internal event relayed from the `'static` [`SolverSubprocess`] callbacks to the
+/// scoped coordinator thread.
+enum CbcEvent {
+    Progress {
+        progress: IlpProgress,
+        control: SolverControl,
+        ack: mpsc::SyncSender<()>,
+    },
+    Result(IlpResult),
+}
+
+/// Run the 4-phase CoinCBC subprocess coordinator inside `run_cooperative_portfolio`.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn run_cbc_coordinator<B, E, C, O>(
+    model: &IrModel<B, E, C, O>,
+    evaluator: &CompiledEvaluator<B, C, O>,
+    problem_desc: ProblemDesc,
+    ilp_map: &IlpColumnMap,
+    engine: &EngineExe,
+    config: &CooperativeConfig,
+    hub: &CooperativeHub<'_>,
+    cancel: &CancelToken,
+) -> Result<(), CooperativeSolveError>
+where
+    B: Hash + Eq,
+    E: Hash + Eq,
+{
+    let time_limit_ms = config.heuristic.time_limit_ms;
+
+    // -----------------------------------------------------------------------
+    // Phase A — Warm-start grace window (HybridCooperative only)
+    // -----------------------------------------------------------------------
+    if config.engine_mode == EngineMode::HybridCooperative && config.cbc_warm_start_wait_ms > 0 {
+        let wait_ms = match time_limit_ms {
+            Some(limit_ms) => {
+                let remaining = limit_ms.saturating_sub(hub.elapsed_ms());
+                if remaining == 0 {
+                    return Ok(());
+                }
+                config.cbc_warm_start_wait_ms.min(remaining)
+            }
+            None => config.cbc_warm_start_wait_ms,
+        };
+        let _ = hub.wait_for_first_incumbent(Duration::from_millis(wait_ms), cancel);
+    }
+
+    // Re-check cancellation right after Phase A: if `stop_on_first_solution` already
+    // succeeded or the caller cancelled, exit immediately without spawning CoinCBC.
+    if hub.is_cancelled(cancel) {
+        return Ok(());
+    }
+
+    // -----------------------------------------------------------------------
+    // Phase B — Residual time limit & optional initial MIP start
+    // -----------------------------------------------------------------------
+    let Some(residual_time_limit) = compute_residual_time_limit(time_limit_ms, hub.elapsed_ms())
+    else {
+        return Ok(());
+    };
+
+    let mut sync = CbcSyncState::new();
+    let mut scratch = evaluator.new_scratch();
+
+    let warm_start = if let Some((rev, base_values, obj)) = hub.snapshot_best() {
+        sync.last_sent_rev = rev;
+        match ilp_map.reconstruct_ilp_values(model, evaluator, &base_values, &mut scratch) {
+            Ok(vec) if vec.iter().all(|v| v.is_finite()) => {
+                sync.record_cbc_obj(obj);
+                Some(vec)
+            }
+            _ => None,
+        }
+    } else {
+        None
+    };
+
+    if hub.is_cancelled(cancel) {
+        return Ok(());
+    }
+
+    // -----------------------------------------------------------------------
+    // Phase C — Subprocess spawn & bidirectional cooperative event loop
+    // -----------------------------------------------------------------------
+    let ilp_cfg = IlpSolverConfig {
+        problem_desc,
+        warm_start,
+        time_limit: residual_time_limit,
+        incumbent_time_limit: TimeLimit::none(),
+        disable_logging: config.cbc_disable_logging,
+    };
+
+    let (event_tx, event_rx) = mpsc::channel::<CbcEvent>();
+    let progress_tx = event_tx.clone();
+    let result_tx = event_tx;
+
+    let subprocess = SolverSubprocess::spawn_with_control(
+        engine,
+        ilp_cfg,
+        move |result| {
+            let _ = result_tx.send(CbcEvent::Result(result));
+        },
+        move |progress, control| {
+            let (ack_tx, ack_rx) = mpsc::sync_channel::<()>(1);
+            if progress_tx
+                .send(CbcEvent::Progress {
+                    progress: progress.clone(),
+                    control: control.clone(),
+                    ack: ack_tx,
+                })
+                .is_ok()
+            {
+                // Synchronous same-round-trip handshake: wait until the coordinator
+                // inspects `progress` and optionally queues an incumbent or stop on
+                // `control`. If the coordinator drops `event_rx` early, `ack_tx` drops
+                // immediately and `ack_rx.recv()` unblocks with `Err`.
+                let _ = ack_rx.recv();
+            }
+        },
+        |_| {},
+    )?;
+
+    // CRITICAL DROP-ORDER INVARIANT:
+    // Rebind `event_rx` strictly AFTER `subprocess` so Rust's reverse-declaration drop
+    // order guarantees `event_rx` (and any queued `ack: SyncSender<()>`) is ALWAYS dropped
+    // before `subprocess` — even on early return or unwinding panic — making callback/drop
+    // deadlocks impossible.
+    let event_rx = event_rx;
+
+    let mut final_result: Option<IlpResult> = None;
+    let mut stop_requested_at: Option<Instant> = None;
+
+    loop {
+        let time_expired = time_limit_ms.is_some_and(|lim| hub.elapsed_ms() >= lim);
+        if hub.is_cancelled(cancel) || time_expired {
+            subprocess.stop();
+            let started = *stop_requested_at.get_or_insert_with(Instant::now);
+            if started.elapsed() >= GRACEFUL_STOP_TIMEOUT {
+                break;
+            }
+        }
+
+        match event_rx.recv_timeout(POLL_INTERVAL) {
+            Ok(CbcEvent::Progress {
+                progress,
+                control,
+                ack,
+            }) => {
+                hub.update_dual_bound(progress.best_bound, progress.node_count);
+
+                if progress.incumbent_is_fresh
+                    && let Some(sol) = progress.incumbent_solution.as_deref()
+                {
+                    try_accept_cbc_solution(
+                        model,
+                        evaluator,
+                        ilp_map,
+                        hub,
+                        &mut sync,
+                        sol,
+                        &mut scratch,
+                    );
+                }
+
+                // Re-check cancellation and millisecond-accurate time limit AFTER
+                // accepting any fresh CBC incumbent (e.g. `stop_on_first_solution` may
+                // have just triggered `internal_cancel`) and BEFORE live injection.
+                let time_expired = time_limit_ms.is_some_and(|lim| hub.elapsed_ms() >= lim);
+                if hub.is_cancelled(cancel) || time_expired {
+                    control.stop();
+                    stop_requested_at.get_or_insert_with(Instant::now);
+                } else if config.cbc_live_injection
+                    && let Some(incumbent) = select_hub_incumbent_for_injection(
+                        model,
+                        evaluator,
+                        ilp_map,
+                        hub,
+                        &mut sync,
+                        &mut scratch,
+                    )
+                {
+                    control.inject_incumbent(incumbent);
+                }
+
+                let _ = ack.send(());
+            }
+            Ok(CbcEvent::Result(result)) => {
+                final_result = Some(result);
+                break;
+            }
+            Err(mpsc::RecvTimeoutError::Timeout) => {}
+            Err(mpsc::RecvTimeoutError::Disconnected) => {
+                break;
+            }
+        }
+    }
+
+    // Explicit zero-deadlock teardown order: close/drain `event_rx` BEFORE dropping `subprocess`.
+    drop(event_rx);
+    drop(subprocess);
+
+    // -----------------------------------------------------------------------
+    // Phase D — Final result processing & exact termination proofs
+    // -----------------------------------------------------------------------
+    let stop_expected = stop_requested_at.is_some()
+        || hub.is_cancelled(cancel)
+        || time_limit_ms.is_some_and(|lim| hub.elapsed_ms() >= lim);
+
+    apply_final_cbc_result(
+        model,
+        evaluator,
+        ilp_map,
+        hub,
+        &mut sync,
+        &mut scratch,
+        config.engine_mode,
+        stop_expected,
+        final_result,
+    )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use collomatique_ir_solver::{
+        EpochPlan, HeuristicConfig, IrSolverEvent, SolveStatus, run_cooperative_portfolio,
+    };
+    use collomatique_model_ir::{
+        ExtraDef, IrBuilder, LinPred, ObjectiveWeight, VarKind, lower_to_ilp_problem_with_desc,
+    };
+
+    #[test]
+    fn compute_residual_time_limit_edge_cases() {
+        assert_eq!(
+            compute_residual_time_limit(None, 0),
+            Some(TimeLimit::none())
+        );
+        assert_eq!(
+            compute_residual_time_limit(None, 123_456),
+            Some(TimeLimit::none())
+        );
+
+        assert_eq!(compute_residual_time_limit(Some(0), 0), None);
+        assert_eq!(compute_residual_time_limit(Some(500), 500), None);
+        assert_eq!(compute_residual_time_limit(Some(500), 900), None);
+
+        assert_eq!(
+            compute_residual_time_limit(Some(1), 0),
+            Some(TimeLimit::seconds(NonZeroU32::new(1).unwrap()))
+        );
+        assert_eq!(
+            compute_residual_time_limit(Some(1_000), 0),
+            Some(TimeLimit::seconds(NonZeroU32::new(1).unwrap()))
+        );
+        assert_eq!(
+            compute_residual_time_limit(Some(1_001), 0),
+            Some(TimeLimit::seconds(NonZeroU32::new(2).unwrap()))
+        );
+        assert_eq!(
+            compute_residual_time_limit(Some(5_000), 1_500),
+            Some(TimeLimit::seconds(NonZeroU32::new(4).unwrap()))
+        );
+        assert_eq!(
+            compute_residual_time_limit(Some(u64::MAX), 0),
+            Some(TimeLimit::seconds(NonZeroU32::new(u32::MAX).unwrap()))
+        );
+    }
+
+    #[test]
+    fn cbc_sync_state_enforces_strict_improvement_and_anti_echo() {
+        let mut sync = CbcSyncState::new();
+        assert_eq!(sync.last_sent_rev, 0);
+        assert_eq!(sync.last_cbc_known_obj, None);
+
+        // Before CBC knows any incumbent, any finite objective is strictly better.
+        assert!(sync.is_strictly_better_than_cbc(100.0));
+        assert!(!sync.is_strictly_better_than_cbc(f64::NAN));
+        assert!(!sync.is_strictly_better_than_cbc(f64::INFINITY));
+
+        sync.record_cbc_obj(10.0);
+        assert_eq!(sync.last_cbc_known_obj, Some(10.0));
+
+        // Non-finite records are ignored.
+        sync.record_cbc_obj(f64::NAN);
+        sync.record_cbc_obj(f64::NEG_INFINITY);
+        assert_eq!(sync.last_cbc_known_obj, Some(10.0));
+
+        // Worse records do not relax `last_cbc_known_obj`.
+        sync.record_cbc_obj(12.0);
+        assert_eq!(sync.last_cbc_known_obj, Some(10.0));
+
+        // Equal or within epsilon is NOT strictly better (anti-echo).
+        assert!(!sync.is_strictly_better_than_cbc(10.0));
+        assert!(!sync.is_strictly_better_than_cbc(10.0 - 0.5 * OBJECTIVE_IMPROVEMENT_EPS));
+        assert!(!sync.is_strictly_better_than_cbc(11.0));
+
+        // Strictly below `10.0 - eps` IS accepted.
+        assert!(sync.is_strictly_better_than_cbc(10.0 - 10.0 * OBJECTIVE_IMPROVEMENT_EPS));
+        assert!(sync.is_strictly_better_than_cbc(9.0));
+
+        sync.record_cbc_obj(9.0);
+        assert_eq!(sync.last_cbc_known_obj, Some(9.0));
+        assert!(!sync.is_strictly_better_than_cbc(9.0));
+        assert!(sync.is_strictly_better_than_cbc(8.5));
+    }
+
+    #[test]
+    fn handle_subprocess_failure_depends_on_engine_mode() {
+        let err = handle_subprocess_failure(EngineMode::CbcOnly, "boom")
+            .expect_err("CbcOnly must propagate subprocess failure");
+        assert!(
+            matches!(err, CooperativeSolveError::SubprocessFailed(ref msg) if msg == "boom"),
+            "unexpected error: {err:?}"
+        );
+
+        assert!(
+            handle_subprocess_failure(EngineMode::HybridCooperative, "transient crash").is_ok()
+        );
+        assert!(handle_subprocess_failure(EngineMode::HeuristicOnly, "unused").is_ok());
+    }
+
+    /// Build a small model with 3 binary variables and a `MaxZero` extra so we can test
+    /// validation, exact objective evaluation, ILP reconstruction, and anti-echo.
+    fn build_validation_model() -> IrModel<String, String, String, ()> {
+        let mut b = IrBuilder::<String, String, String, ()>::new();
+        let x0 = b.declare_base_var("x0".into(), VarKind::Bool).unwrap();
+        let x1 = b.declare_base_var("x1".into(), VarKind::Bool).unwrap();
+        let x2 = b.declare_base_var("x2".into(), VarKind::Bool).unwrap();
+
+        // Constraint: x0 + x1 + x2 >= 1
+        let sum = b.lin_expr([(x0.into(), 1), (x1.into(), 1), (x2.into(), 1)], 0);
+        b.add_linear_constraint(LinPred::geq(sum, 1), "at_least_one".into());
+
+        // Extra: excess = max(0, x0 + x1 - 1)
+        let excess_arg = b.lin_expr([(x0.into(), 1), (x1.into(), 1)], -1);
+        let excess = b
+            .define_extra("excess".into(), ExtraDef::MaxZero(excess_arg))
+            .unwrap();
+
+        // Objective: 5 + 3*x0 + 2*x1 + 1*x2 + 10*excess
+        let obj = b.lin_expr(
+            [
+                (x0.into(), 3),
+                (x1.into(), 2),
+                (x2.into(), 1),
+                (excess.into(), 10),
+            ],
+            5,
+        );
+        b.add_objective(ObjectiveWeight::ONE, obj);
+
+        b.build().expect("valid model")
+    }
+
+    #[test]
+    fn accept_cbc_solution_validates_and_live_injection_prevents_echo() {
+        let model = build_validation_model();
+        let plan = EpochPlan::single(&model);
+        let (_desc, ilp_map) = lower_to_ilp_problem_with_desc(&model).expect("ILP lowering");
+        let num_cols = ilp_map.num_cols();
+
+        let mut events = Vec::new();
+        let outcome = run_cooperative_portfolio(
+            &model,
+            &plan,
+            &HeuristicConfig::default(),
+            0,
+            &CancelToken::new(),
+            |ev| events.push(ev),
+            |hub, evaluator| -> Result<(), ()> {
+                let mut sync = CbcSyncState::new();
+                let mut scratch = evaluator.new_scratch();
+
+                // 1. Reject wrong-length ILP vector.
+                assert!(!try_accept_cbc_solution(
+                    &model,
+                    evaluator,
+                    &ilp_map,
+                    hub,
+                    &mut sync,
+                    &vec![0.0; num_cols + 1],
+                    &mut scratch,
+                ));
+
+                // 2. Reject fractional base variable (0.5).
+                let mut bad_frac = vec![0.0; num_cols];
+                bad_frac[ilp_map.base_cols()[0]] = 0.5;
+                bad_frac[ilp_map.base_cols()[1]] = 1.0;
+                assert!(!try_accept_cbc_solution(
+                    &model,
+                    evaluator,
+                    &ilp_map,
+                    hub,
+                    &mut sync,
+                    &bad_frac,
+                    &mut scratch,
+                ));
+
+                // 3. Reject out-of-bounds base variable (2.0 for Bool).
+                let mut bad_oob = vec![0.0; num_cols];
+                bad_oob[ilp_map.base_cols()[0]] = 2.0;
+                assert!(!try_accept_cbc_solution(
+                    &model,
+                    evaluator,
+                    &ilp_map,
+                    hub,
+                    &mut sync,
+                    &bad_oob,
+                    &mut scratch,
+                ));
+
+                // 4. Reject infeasible assignment [0, 0, 0] (violates x0+x1+x2 >= 1).
+                let bad_infeas = vec![0.0; num_cols];
+                assert!(!try_accept_cbc_solution(
+                    &model,
+                    evaluator,
+                    &ilp_map,
+                    hub,
+                    &mut sync,
+                    &bad_infeas,
+                    &mut scratch,
+                ));
+                assert_eq!(sync.last_cbc_known_obj, None);
+                assert_eq!(hub.best_revision(), 0);
+
+                // 5. Accept feasible CBC assignment [1, 0, 0] -> obj = 5 + 3 = 8.0.
+                let mut cbc_sol_1 = vec![0.0; num_cols];
+                cbc_sol_1[ilp_map.base_cols()[0]] = 1.0 - 1e-6; // within integrality tol
+                assert!(try_accept_cbc_solution(
+                    &model,
+                    evaluator,
+                    &ilp_map,
+                    hub,
+                    &mut sync,
+                    &cbc_sol_1,
+                    &mut scratch,
+                ));
+                assert_eq!(sync.last_cbc_known_obj, Some(8.0));
+
+                // Anti-echo: hub now has rev=1 with obj=8.0, which came from CBC itself.
+                // `select_hub_incumbent_for_injection` MUST NOT echo it back to CBC, and
+                // must advance `last_sent_rev` so subsequent checks skip the mutex.
+                assert!(
+                    select_hub_incumbent_for_injection(
+                        &model,
+                        evaluator,
+                        &ilp_map,
+                        hub,
+                        &mut sync,
+                        &mut scratch,
+                    )
+                    .is_none()
+                );
+                assert_eq!(sync.last_sent_rev, hub.best_revision());
+
+                // 6. Simulate a heuristic finding a strictly better incumbent [0, 1, 0] -> obj = 7.0.
+                assert!(hub.submit_external_incumbent(&[0, 1, 0], 7.0));
+                let injected = select_hub_incumbent_for_injection(
+                    &model,
+                    evaluator,
+                    &ilp_map,
+                    hub,
+                    &mut sync,
+                    &mut scratch,
+                )
+                .expect("strictly better hub incumbent must be selected for injection");
+                assert_eq!(injected.len(), num_cols);
+                assert_eq!(
+                    ilp_map.extract_base_values(&model, &injected),
+                    Some(vec![0, 1, 0])
+                );
+                assert_eq!(sync.last_cbc_known_obj, Some(7.0));
+                assert_eq!(sync.last_sent_rev, hub.best_revision());
+
+                // Calling again without a newer hub incumbent returns None (no duplicate injection).
+                assert!(
+                    select_hub_incumbent_for_injection(
+                        &model,
+                        evaluator,
+                        &ilp_map,
+                        hub,
+                        &mut sync,
+                        &mut scratch,
+                    )
+                    .is_none()
+                );
+
+                // 7. Even better incumbent [0, 0, 1] -> obj = 6.0 (optimal).
+                assert!(hub.submit_external_incumbent(&[0, 0, 1], 6.0));
+                let injected2 = select_hub_incumbent_for_injection(
+                    &model,
+                    evaluator,
+                    &ilp_map,
+                    hub,
+                    &mut sync,
+                    &mut scratch,
+                )
+                .expect("improved incumbent must be injected");
+                assert_eq!(
+                    ilp_map.extract_base_values(&model, &injected2),
+                    Some(vec![0, 0, 1])
+                );
+                assert_eq!(sync.last_cbc_known_obj, Some(6.0));
+
+                // 8. If CBC echoes obj=6.0 back, candidate is verified feasible (returns true)
+                //    but hub revision does not advance and no duplicate incumbent is emitted.
+                let rev_before_echo = hub.best_revision();
+                assert!(try_accept_cbc_solution(
+                    &model,
+                    evaluator,
+                    &ilp_map,
+                    hub,
+                    &mut sync,
+                    &injected2,
+                    &mut scratch,
+                ));
+                assert_eq!(hub.best_revision(), rev_before_echo);
+
+                Ok(())
+            },
+        )
+        .expect("portfolio run succeeded");
+
+        let best = outcome.best_solution.expect("expected incumbent");
+        assert_eq!(best.base_values, vec![0, 0, 1]);
+        assert!((best.objective - 6.0).abs() < 1e-9);
+
+        let inc_objs: Vec<f64> = events
+            .iter()
+            .filter_map(|ev| match ev {
+                IrSolverEvent::Incumbent(inc) => Some(inc.objective),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(inc_objs, vec![8.0, 7.0, 6.0]);
+    }
+
+    #[test]
+    fn phase_d_optimal_with_infeasible_or_missing_solution_refuses_exact_proof() {
+        let model = build_validation_model();
+        let plan = EpochPlan::single(&model);
+        let (_desc, ilp_map) = lower_to_ilp_problem_with_desc(&model).expect("ILP lowering");
+        let num_cols = ilp_map.num_cols();
+
+        // Subcase 1: hub holds suboptimal heuristic incumbent [1, 0, 0] (obj = 8.0),
+        // Phase D receives IlpStatus::Optimal with `solution: None`.
+        let outcome_none = run_cooperative_portfolio(
+            &model,
+            &plan,
+            &HeuristicConfig::default(),
+            0,
+            &CancelToken::new(),
+            |_| {},
+            |hub, evaluator| -> Result<(), CooperativeSolveError> {
+                assert!(hub.submit_external_incumbent(&[1, 0, 0], 8.0));
+                let mut sync = CbcSyncState::new();
+                let mut scratch = evaluator.new_scratch();
+                apply_final_cbc_result(
+                    &model,
+                    evaluator,
+                    &ilp_map,
+                    hub,
+                    &mut sync,
+                    &mut scratch,
+                    EngineMode::HybridCooperative,
+                    false,
+                    Some(IlpResult {
+                        status: IlpStatus::Optimal,
+                        obj_value: Some(6.0),
+                        best_bound: Some(6.0),
+                        node_count: 4,
+                        solution: None,
+                    }),
+                )
+            },
+        )
+        .expect("Phase D must succeed without panicking");
+
+        assert_eq!(
+            outcome_none.status,
+            SolveStatus::Stopped,
+            "missing terminal CBC solution must NOT certify an existing heuristic incumbent as Optimal"
+        );
+        let best_none = outcome_none
+            .best_solution
+            .expect("heuristic incumbent preserved");
+        assert_eq!(best_none.base_values, vec![1, 0, 0]);
+        assert!((best_none.objective - 8.0).abs() < 1e-9);
+
+        // Subcase 2: hub holds suboptimal heuristic incumbent [1, 0, 0] (obj = 8.0),
+        // Phase D receives IlpStatus::Optimal with an infeasible solution ([0, 0, 0]).
+        let outcome_infeas = run_cooperative_portfolio(
+            &model,
+            &plan,
+            &HeuristicConfig::default(),
+            0,
+            &CancelToken::new(),
+            |_| {},
+            |hub, evaluator| -> Result<(), CooperativeSolveError> {
+                assert!(hub.submit_external_incumbent(&[1, 0, 0], 8.0));
+                let mut sync = CbcSyncState::new();
+                let mut scratch = evaluator.new_scratch();
+                apply_final_cbc_result(
+                    &model,
+                    evaluator,
+                    &ilp_map,
+                    hub,
+                    &mut sync,
+                    &mut scratch,
+                    EngineMode::HybridCooperative,
+                    false,
+                    Some(IlpResult {
+                        status: IlpStatus::Optimal,
+                        obj_value: Some(5.0),
+                        best_bound: Some(5.0),
+                        node_count: 7,
+                        solution: Some(vec![0.0; num_cols]), // violates x0+x1+x2 >= 1
+                    }),
+                )
+            },
+        )
+        .expect("Phase D must succeed without panicking");
+
+        assert_eq!(
+            outcome_infeas.status,
+            SolveStatus::Stopped,
+            "infeasible terminal CBC solution must NOT certify an existing heuristic incumbent as Optimal"
+        );
+        let best_infeas = outcome_infeas
+            .best_solution
+            .expect("heuristic incumbent preserved");
+        assert_eq!(best_infeas.base_values, vec![1, 0, 0]);
+        assert!((best_infeas.objective - 8.0).abs() < 1e-9);
+    }
+
+    #[test]
+    fn phase_d_optimal_with_verified_tied_solution_records_exact_proof() {
+        let model = build_validation_model();
+        let plan = EpochPlan::single(&model);
+        let (_desc, ilp_map) = lower_to_ilp_problem_with_desc(&model).expect("ILP lowering");
+
+        let outcome = run_cooperative_portfolio(
+            &model,
+            &plan,
+            &HeuristicConfig::default(),
+            0,
+            &CancelToken::new(),
+            |_| {},
+            |hub, evaluator| -> Result<(), CooperativeSolveError> {
+                // Hub already holds the optimal incumbent [0, 0, 1] (obj = 6.0) from heuristic.
+                assert!(hub.submit_external_incumbent(&[0, 0, 1], 6.0));
+                let mut sync = CbcSyncState::new();
+                let mut scratch = evaluator.new_scratch();
+                let tied_ilp_sol = ilp_map
+                    .reconstruct_ilp_values(&model, evaluator, &[0, 0, 1], &mut scratch)
+                    .expect("reconstruct optimal ILP vector");
+
+                apply_final_cbc_result(
+                    &model,
+                    evaluator,
+                    &ilp_map,
+                    hub,
+                    &mut sync,
+                    &mut scratch,
+                    EngineMode::HybridCooperative,
+                    false,
+                    Some(IlpResult {
+                        status: IlpStatus::Optimal,
+                        obj_value: Some(6.0),
+                        best_bound: Some(6.0),
+                        node_count: 3,
+                        solution: Some(tied_ilp_sol),
+                    }),
+                )
+            },
+        )
+        .expect("Phase D must succeed");
+
+        assert_eq!(
+            outcome.status,
+            SolveStatus::Optimal,
+            "verified tied terminal CBC solution must record ExactProof::Optimal"
+        );
+        let best = outcome.best_solution.expect("optimal incumbent present");
+        assert_eq!(best.base_values, vec![0, 0, 1]);
+        assert!((best.objective - 6.0).abs() < 1e-9);
+        assert_eq!(outcome.stats.best_bound, Some(6.0));
+        assert_eq!(outcome.stats.exact_nodes, 3);
+    }
+}

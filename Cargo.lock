@@ -541,6 +541,22 @@ dependencies = [
 ]
 
 [[package]]
+name = "collomatique-ir-coop"
+version = "0.1.0-alpha.5.99"
+dependencies = [
+ "collomatique-ilp",
+ "collomatique-ir-solver",
+ "collomatique-model-ir",
+ "collomatique-rpc",
+ "collomatique-rpc-engine",
+ "collomatique-subprocesses",
+ "collomatique-time",
+ "serde",
+ "serde_json",
+ "thiserror 1.0.69",
+]
+
+[[package]]
 name = "collomatique-ir-solver"
 version = "0.1.0-alpha.5.99"
 dependencies = [
