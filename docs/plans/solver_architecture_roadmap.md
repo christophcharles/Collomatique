@@ -1,6 +1,6 @@
 # Rapport d'architecture et feuille de route (`solver_revamp`)
 
-*Date : 26 décembre 2026 — État de référence : branche `solver_revamp` (commit `4bbc5a54`, rebasée sur `dev` `6a7dac7d`).*
+*Date : 28 décembre 2026 — État de référence : branche `new_solver` (commit `8188fd35`, post-Plans 4 & 4b).*
 
 ### État d'avancement global
 
@@ -9,8 +9,10 @@
 | **Plan 1** — Socle `generic/model-ir`, `CompiledEvaluator`, `lower_to_ilp_problem`, `ir_builder`, `group_list_checker` | `docs/plans/solver_revamp.md` | ✅ Terminé |
 | **Plan 2** — Grand ménage & vérification instantanée en mémoire dans GTK4 (~2 ms) & Python | `docs/plans/plan2_instant_verification_cleanup.md` | ✅ Terminé |
 | **Plan 3** — `SolveConfig::build_ir`, `DependencyGraph`/`filter`/`objectify`/`IrModelDesc`, Export MPS direct, frontière `ConfiguredIrModel` | `docs/plans/plan3_solve_config_ir.md` | ✅ Terminé |
-| **Plan 4** — Solveur heuristique incrémental (par époques) + Miniature temps réel (nouveau bouton dédié) | *À rédiger* | ⏳ Prochaine étape |
-| **Plan 5** — Backend CoinCBC direct sur `IrModel` (+ warm-start) | *À rédiger* | 📋 Planifié |
+| **Plan 4** — Solveur heuristique incrémental (`generic/ir-solver`, par époques) + Miniature temps réel GTK4 (bouton dédié) | `docs/plans/plan4_heuristic_solver_minimap.md` | ✅ Terminé |
+| **Plan 4b** — Renforcement heuristique & presolve générique (`wdeg` aging, MRV demandes, LCV, coupes agrégées, CBJ) | `docs/plans/plan4b_ir_solver_heuristics.md` | ✅ Terminé |
+| **Plan 4c** — Optimisation *anytime* par LNS (*Ruin & Recreate*) post-incumbent dans `generic/ir-solver` | `docs/plans/plan4c_ir_solver_lns.md` | ⏳ Prochaine étape |
+| **Plan 5** — Backend CoinCBC direct sur `IrModel` (+ warm-start depuis `ir-solver` poli par LNS) | *À rédiger* | 📋 Planifié |
 | **Plan 6** — Bascule complète & suppression de l'ancien moteur (`strategies`, `lower_to_modeler_model`) | *À rédiger* | 📋 Planifié |
 
 Ce document conserve l'analyse d'origine post-Plan 1 (sections 1 à 4, annotées de ce qui a été réglé aux Plans 2 et 3), puis présente l'architecture cible (section 5) et la feuille de route à jour (section 6).
@@ -46,6 +48,8 @@ En résumé, il en reste **un peu plus que la seule résolution**, parce que le 
 | `generic/model-ir/src/ilp.rs` (`lower_to_ilp_problem`) + `polarity.rs` | Compilateur pur `IrModel → collomatique_ilp::Problem` avec analyse de polarité complète (0 binaire sur `MaxZero`/`Abs`/`IntMin`/`IntMax` monotones) | **Pérenne** — en production sur l'export MPS (Plan 3 ✅) ; prêt pour le backend CoinCBC direct (Plan 5) |
 | `colloscopes/constraints-colloscopes/src/ir_builder.rs` + `ir_builder/*` + `config.rs` (`SolveConfig::build_ir`) | Traduction canonique `Parameters → ColloscopeIrModel → ConfiguredIrModel` | **Pérenne** — source unique de vérité métier (Plans 1 & 3 ✅) |
 | `colloscopes/constraints-colloscopes/src/evaluator.rs` (`ColloscopeEvaluator`, `ConfiguredColloscopeEvaluator`, `GroupListsCore`) | Vérification complète + listes de groupes + calcul du score/tags sans reconstruction d'IR sur édition | **Pérenne** — en production dans GTK4 & Python (Plans 2 & 3 ✅) |
+| `generic/ir-solver` (`collomatique-ir-solver`) + `colloscopes/constraints-colloscopes/src/ir_solve.rs` | Solveur heuristique incrémental par époques 100 % Rust/WASM sur `IrModel` (propagateur bidirectionnel, `BoundTrail`, MRV demandes, LCV, coupes agrégées, CBJ) | **Pérenne** — livré et renforcé (Plans 4 & 4b ✅) ; optimisation *anytime* LNS au **Plan 4c** |
+| `colloscopes/gtk4/src/editor/ir_solver/*` (`ColloscopeMinimap`, `Dialog`, `ConfigExtension`) | Fenêtre non-modale et miniature temps réel GPU (~15 Hz, < 1 ms/frame) du nouveau solveur IR | **Pérenne** — en place en parallèle de l'ancien solveur (Plan 4 ✅) |
 | `colloscopes/constraints-colloscopes/src/group_list_checker.rs` | Façade historique de vérification des groupes (délègue à `GroupListsCore`) | **Pérenne / simplifiable** (déjà unifié sur l'IR) |
 | `generic/ilp` + `generic/collo-cbc` | Représentation matricielle ILP et binding CoinCBC | **Pérenne** (backend ILP de référence ; CoinCBC reste prioritaire devant HiGHS au vu des résultats terrain) |
 | `generic/mps` | Sérialisation d'un `collomatique_ilp::Problem` vers `.mps` | **Pérenne** (outil de diagnostic/benchmark externe) |
@@ -205,15 +209,17 @@ Parameters + Colloscope + SolveConfig
   └─▶ SolveConfig::build_ir(...)                              [~115 ms sur Hogwarts, 100 % en IR — ✅ Plan 3]
         ├─ [Transitoire Plans 3-5] ──▶ lower_to_modeler_model (1 seul build) ──▶ ancien Conductor intact
         ├─ [Export MPS ✅ Plan 3]  ──▶ lower_to_ilp_problem (polarité complète) ──▶ .mps
-        └─ [Nouveau moteur IR, Plans 4-5] ──▶ IrModelDesc (construit en parallèle)
-              ├─ Plan 4 : Moteur Heuristique incrémental (par époques, Rust pur sur IR)
-              │     ├─ émet des snapshots visuels (10-20 Hz) → miniature colloscope temps réel
-              │     └─ émet les solutions valides trouvées
-              ├─ Plan 5 : Backend ILP direct (`lower_to_ilp_problem` → CoinCBC)
-              │     ├─ warm-starté dès qu'un incumbent arrive (zéro `ilp-modeler`)
-              │     └─ fournit incumbents + borne duale (preuve d'optimalité)
+        └─ [Nouveau moteur IR, Plans 4–5] ──▶ IrModel / ConfiguredIrModel (construit en parallèle)
+              ├─ Plans 4 & 4b ✅ : Moteur Heuristique incrémental (`generic/ir-solver`, Rust pur sur IR)
+              │     ├─ émet des snapshots visuels (10–20 Hz) → miniature colloscope temps réel GTK4
+              │     └─ presolve coupes agrégées, MRV demandes, LCV, CBJ inter-époques
+              ├─ Plan 4c ⏳ : Optimisation *anytime* par LNS (*Ruin & Recreate*) post-incumbent dans `ir-solver`
+              │     └─ détruit/répare les points chauds d'objectif (fenêtres d'époques, clusters couplés, paires distantes)
+              ├─ Plan 5 📋 : Backend ILP direct (`lower_to_ilp_problem` → CoinCBC)
+              │     ├─ warm-starté par les incumbents `ir-solver` déjà polis par LNS (zéro `ilp-modeler`)
+              │     └─ fournit incumbents + borne duale (preuve d'optimalité / d'infaisabilité)
               └─ Pistes annexes (plus tard, hors chemin critique) :
-                    ├─ Amélioration locale (LNS / Recuit simulé + dirty-DAG si besoin mesuré)
+                    ├─ Évaluateur incrémental *dirty-DAG* / Recuit simulé haute fréquence (si besoin mesuré)
                     └─ Backends CP/ILP additionnels : Pumpkin (Rust/WASM), CP-SAT, HiGHS
 ```
 
@@ -243,9 +249,9 @@ Chaque moteur de résolution consomme cet `IrModel` selon ses forces :
 
 - **Vérificateur** → `CompiledEvaluator` (✅ déjà fait et instantané en production ~2 ms).
 - **Export MPS** → `lower_to_ilp_problem` → `collomatique_mps::generate_mps` (✅ déjà fait).
-- **Solveur Heuristique incrémental par époques** (Plan 4) → directement sur `IrModel` (100 % Rust, compatible WASM), observé en direct via la miniature temps réel.
-- **Solveur ILP direct — CoinCBC** (Plan 5) → `lower_to_ilp_problem` (polarité complète, zéro `ilp-modeler`).
-- **Pistes annexes / futures (hors chemin critique)** : amélioration locale (LNS / recuit simulé, avec évaluateur incrémental *dirty-DAG* uniquement si le profilage le justifie), **Pumpkin** (CP/LCG pur Rust / WASM), **CP-SAT** (OR-Tools), **HiGHS**.
+- **Solveur Heuristique incrémental par époques + LNS** (Plans 4 ✅, 4b ✅, 4c ⏳) → directement sur `IrModel` (100 % Rust, compatible WASM), observé en direct via la miniature temps réel, puis poli en *anytime* par LNS (*Ruin & Recreate*).
+- **Solveur ILP direct — CoinCBC** (Plan 5 📋) → `lower_to_ilp_problem` (polarité complète, zéro `ilp-modeler`, warm-start depuis `ir-solver` + LNS).
+- **Pistes annexes / futures (hors chemin critique)** : évaluateur incrémental (*dirty-DAG*) / recuit simulé à très haute fréquence (uniquement si le profilage le justifie), **Pumpkin** (CP/LCG pur Rust / WASM), **CP-SAT** (OR-Tools), **HiGHS**.
 
 ### 5.2 Analyse technique de la méthode heuristique (recherche incrémentale par époques)
 
@@ -279,23 +285,24 @@ L'équivalent direct de cette idée sur `IrModel` pour le **Plan 4** repose sur 
      - **Backtracking intelligent** : **LDS (*Limited Discrepancy Search*)** ou redémarrages géométriques (*Luby restarts*) avec petit bruit aléatoire. Si la semaine $k$ s'avère bloquée par un choix malheureux de la semaine $k-1$, on peut défaire la semaine $k-1$ (fenêtre glissante de retour arrière) au lieu de rester bloqué indéfiniment.
    - **Propriété clé** : on obtient une première solution 100 % valide rapidement, sans lancer CoinCBC, et la **miniature temps réel** (§5.5) permet d'observer directement où la recherche progresse ou bloque.
 
-#### Extensions ultérieures possibles (hors Plan 4 — à n'envisager qu'après retour terrain)
+#### Prolongement *anytime* (Plan 4c) & pistes ultérieures
 
-- **Amélioration locale (LNS *Ruin & Recreate* / Recuit Simulé) + évaluateur incrémental (*dirty-DAG*)** :
+- **Optimisation *anytime* par LNS (*Ruin & Recreate*) post-incumbent — promue au Plan 4c (`docs/plans/plan4c_ir_solver_lns.md`)** :
+  - Une fois la recherche constructive validée et renforcée aux Plans 4 & 4b, le mode *anytime* bénéficie directement d'une boucle LNS générique réutilisant `Propagator` + `BoundTrail` : scoring exact des points chauds d'objectif, destruction par fenêtres d'époques, clusters couplés 1–2 sauts et paires d'époques distantes, réparation bornée avec visibilité sur les époques futures épinglées, et échappements constructifs périodiques.
+- **Évaluateur incrémental (*dirty-DAG*) & recuit simulé haute fréquence (piste annexe)** :
   - L'UI n'a **aucun** besoin d'un évaluateur incrémental (`CompiledEvaluator` à ~2 ms est déjà instantané).
-  - Un `IncrementalEvaluator` (*dirty-DAG* recalculant un delta-score en quelques microsecondes au lieu de 2 ms) ne deviendra pertinent que **si** l'on ajoute plus tard du recuit simulé / recherche locale effectuant des dizaines de milliers de petits mouvements par seconde (ou si le profilage du moteur heuristique en montre le besoin).
-  - De même, le LNS (libérer 1–2 semaines ou matières pénalisées et ré-optimiser) pourra venir en prolongement une fois la recherche par époques validée visuellement.
+  - Un `IncrementalEvaluator` (*dirty-DAG* recalculant un delta-score en quelques microsecondes au lieu de ~2 ms) ne deviendra pertinent que **si** le profilage du LNS montre que l'évaluation des candidats devient un goulot, ou si l'on ajoute plus tard du recuit simulé effectuant des dizaines de milliers de petits mouvements par seconde.
 
 > **Point de vigilance anti-divergence** : parce que le moteur heuristique lit directement les structures de `IrModel`, il n'y a **aucune règle métier dupliquée**. Toute nouvelle contrainte ajoutée dans `ir_builder` (`better_balancing`, nouvelle périodicité, nouvelle règle d'appariement) est immédiatement comprise et respectée !
 
 ### 5.3 CoinCBC direct (Plan 5) & pistes de solveurs annexes (Pumpkin, CP-SAT, HiGHS)
 
-Une fois le moteur heuristique incrémental validé et observé grâce à la miniature, le **Plan 5** branche **CoinCBC directement sur `lower_to_ilp_problem`** (zéro `ilp-modeler`, polarité complète, warm-start à partir des solutions heuristiques, plus aucune passe CBC de reconstruction d'extras). Le rôle de CoinCBC devient alors beaucoup plus simple : il n'a plus besoin des 6 stratégies historiques (`NoObjective`, `Fuzzy`, `FindClosest`, `Incremental` ILP…) pour trouver une première solution, et se concentre sur l'optimisation globale et la preuve d'optimalité / d'infaisabilité.
+Une fois le moteur heuristique incrémental validé, renforcé et doté du polissage *anytime* LNS (Plans 4, 4b et 4c), le **Plan 5** branche **CoinCBC directement sur `lower_to_ilp_problem`** (zéro `ilp-modeler`, polarité complète, warm-start à partir des incumbents `ir-solver` polis par LNS, plus aucune passe CBC de reconstruction d'extras). Le rôle de CoinCBC devient alors beaucoup plus simple : il n'a plus besoin des 6 stratégies historiques (`NoObjective`, `Fuzzy`, `FindClosest`, `Incremental` ILP…) pour trouver une première solution, et se concentre sur l'optimisation globale et la preuve d'optimalité / d'infaisabilité.
 
 | Moteur | Horizon | Force principale & rôle |
 |---|---|---|
-| **1. Heuristique incrémentale par époques** (Rust pur sur `IrModel`) | **Plan 4** (cœur) | 1re solution rapide, 100 % Rust / compatible WASM, visualisation live dans la miniature ; alimente CoinCBC en warm-start |
-| **2. ILP direct — CoinCBC** (`lower_to_ilp_problem` → `collo-cbc`) | **Plan 5** (cœur) | Backend exact de référence (meilleures heuristiques primales que HiGHS sur les problèmes Collomatique) ; bornes duales et preuve d'optimalité / d'infaisabilité |
+| **1. Heuristique incrémentale par époques + LNS** (Rust pur sur `IrModel`) | **Plans 4 ✅, 4b ✅, 4c ⏳** (cœur) | 1re solution rapide + polissage *anytime* par LNS (*Ruin & Recreate*), 100 % Rust / compatible WASM, visualisation live dans la miniature ; alimente CoinCBC en warm-start de haute qualité |
+| **2. ILP direct — CoinCBC** (`lower_to_ilp_problem` → `collo-cbc`) | **Plan 5 📋** (cœur) | Backend exact de référence (meilleures heuristiques primales que HiGHS sur les problèmes Collomatique) ; bornes duales et preuve d'optimalité / d'infaisabilité |
 | **3. Pumpkin** (CP/LCG pur Rust, `ConSol-Lab/Pumpkin`) | **Annexe (plus tard)** | 100 % Rust, WASM natif, `Brancher` custom ; intéressant à explorer plus tard pour un portage Web/WASM ou comme réparateur CP, mais hors périmètre immédiat (API `0.5.x`, domaines `i32`, pas de relaxation LP) |
 | **4. CP-SAT** (OR-Tools) & **HiGHS** | **Annexe (optionnel)** | **CP-SAT** : très puissant mais packaging C++ lourd et hors WASM. **HiGHS** : systématiquement plus lent que CoinCBC sur les essais terrain ; basse priorité (à reconsidérer uniquement avec warm-start ou pour un besoin Emscripten/WASM) |
 
@@ -365,35 +372,55 @@ Chaque phase ci-dessous forme un **plan autonome**, livrable et mergé propremen
 
 ---
 
-### Plan 4 — Solveur heuristique incrémental (par époques) & Miniature temps réel
+### Plan 4 — Solveur heuristique incrémental (par époques) & Miniature temps réel — ✅ Terminé
 
-**Objectif** : construire et expérimenter un premier moteur de résolution heuristique incrémental directement sur `IrModel` **en parallèle** de l'ancien solveur, accompagné dès le départ d'une **miniature temps réel** (et d'infos de debug) pour observer son exploration sur des documents réels et juger de la pertinence de la piste avant d'aller plus loin.
+*Plan détaillé : `docs/plans/plan4_heuristic_solver_minimap.md`.*
 
-- **Étape 4.1 — Noyau du moteur heuristique incrémental sur `IrModel`** :
-  - Créer la nouvelle crate dédiée consommant `IrModel` / `IrModelDesc` (100 % Rust pur, zéro dépendance à `generic/strategies` ou `ilp-modeler`).
-  - Implémenter la recherche constructive par époques (semaine par semaine) avec propagation légère + undo trail, choix heuristique des branches (variables + valeurs guidées par l'objectif de l'époque) et backtracking / retours arrière entre époques.
-  - Valider l'exactitude des solutions produites contre `ConfiguredColloscopeEvaluator` et tester en CLI / tests d'intégration sur `examples/hogwarts.collomatique` et les exemples du dépôt.
-- **Étape 4.2 — Câblage GTK4 (petit bouton dédié) & Miniature temps réel** :
-  - Ajouter un **petit bouton dédié à côté de « Générer le colloscope »** dans l'interface GTK4, ouvrant le panneau de configuration et d'exécution du nouveau solveur (sans toucher au bouton ni aux panneaux de l'ancien solveur).
-  - Transporter des snapshots visuels compacts throttlés (10–20 Hz : valeurs de base + époque courante, violations, score, nœuds explorés / backtracks) depuis le worker vers GTK4.
-  - Implémenter le widget `colloscope_minimap` (`gtk::DrawingArea` / `gtk::Snapshot`) + un bandeau léger de debug dans la fenêtre du nouveau solveur, avec bascule « Exploration en direct » / « Meilleure solution » et possibilité d'appliquer la solution trouvée au document.
+- Création de `generic/ir-solver` (`collomatique-ir-solver`, 100 % Rust pur / WASM, zéro dépendance ILP) avec compilation CSR + presolve/déduplication, propagateur bidirectionnel sur les 8 `ExtraDef` et les 3 `ConstraintExpr`, `BoundTrail` réversible, scoring objectif marginal, recherche par époques avec rollbacks et restarts Luby, et vérification exacte `CompiledEvaluator`.
+- Pont `colloscopes/constraints-colloscopes/src/ir_solve.rs` (`build_ir_epoch_plan`, `decode_ir_solution`, `solve_configured_ir_with_events`) et tests d'intégration sur `examples/hogwarts.collomatique`, `tests/fixtures/*` et benchmarks synthétiques.
+- Câblage GTK4 en parallèle (petit bouton dédié, modale de configuration transactionnelle, fenêtre non-modale `ir_solver::Dialog` + miniature GPU `ColloscopeMinimap` à ~15 Hz, bascule « Exploration en direct » / « Meilleure solution » et importation dans le document).
 
 ---
 
-### Plan 5 — Backend CoinCBC direct sur `IrModel` & Warm-start
+### Plan 4b — Renforcement heuristique & presolve générique dans `generic/ir-solver` — ✅ Terminé
 
-**Objectif** : une fois la piste heuristique observée et validée via la miniature, ajouter le backend exact CoinCBC natif IR dans le nouveau solveur, sans plus jamais passer par `ilp-modeler`.
+*Plan détaillé : `docs/plans/plan4b_ir_solver_heuristics.md`.*
+
+- Stabilisation de la recherche : vieillissement géométrique `wdeg` + soft reset périodique, atténuation continue par horizon des contraintes futures, bruit cyclique borné protégeant les demandes critiques, et budget Luby adapté à la profondeur d'époque.
+- Duo canonique CSP : index CSR `epoch_demand_constraints` + **Demand-Constraint MRV** (« type DLX ») + **LCV** (`scarcity_penalty` sur capacités locales et quotas globaux).
+- Presolve générique de **coupes agrégées de capacité inter-époques** (*Surrogate Capacity Cuts*) prouvées saines (avec oracle exhaustif force brute) et détection immédiate `root_infeasible`.
+- Suivi causal léger (`lb_level`/`ub_level`, `lb_reason`/`ub_reason`) sur `BoundTrail` (24 octets inchangé) et **Conflict-Directed Backjumping (CBJ)** inter-époques avec garde stricte `search_incomplete = true`.
+- Banc de tests synthétiques difficiles (`generic/ir-solver/src/tests.rs`) et scénario couplé serré (`tight_coupled_synthetic_class` dans `ir_solver_real.rs`).
+
+---
+
+### Plan 4c — Optimisation *anytime* par LNS (*Ruin & Recreate*) post-incumbent — ⏳ Prochaine étape
+
+*Plan détaillé : `docs/plans/plan4c_ir_solver_lns.md`.*
+
+**Objectif** : remplacer les redémarrages aléatoires destructifs post-incumbent par une boucle **ALNS (*Adaptive Large Neighborhood Search*)** 100 % générique et zéro allocation dans `generic/ir-solver`, pour faire baisser rapidement le score en mode *anytime* (et produire un warm-start de haute qualité pour le Plan 5).
+
+- **Contrats & index objectif complet (4c.1)** : ajout de `SolverPhase` (`Constructive` / `Lns`), compteurs `lns_iterations`/`lns_improvements`, enrichissement CSR d'`ObjectiveIndex` (`all_var_atoms`, `atom_vars`, `atom_epochs`, `best_contrib`) + `eval_var_all_atoms`, et affichage léger de phase/compteurs dans `ir_solver::Dialog`.
+- **Scoring de points chauds & portefeuille de destruction (4c.2)** : regret exact par atome/époque/inter-époque/variable, et 3 opérateurs génériques (`EpochWindow`, `HotspotCluster` à couplage 1–2 sauts pour découvrir des chaînes d'éjection à 0 % de marge, `DistantEpochPair` pour les rotations longue portée) pilotés par ALNS.
+- **Réparation réversible & boucle *anytime* (4c.3)** : épinglage en lot au niveau dédié `LNS_PIN_LEVEL = 1`, réparation multi-solutions bornée réutilisant `Propagator`/`BoundTrail`/`SearchEngine` avec visibilité complète sur les époques futures épinglées, acceptation sur plateaux (`working_values` vs `best_solution`), échappements constructifs périodiques et restauration bit-exacte niveau 0.
+- **Validation & comparatif *anytime* (4c.4–4c.5)** : tests de sûreté/réversibilité, benchmarks synthétiques `IrBuilder` (`lns_enabled: true` vs `false`), et mesures `1st / 1s / 3s` sur `examples/hogwarts.collomatique`, `synthetic_48s` et `tight_coupled_synthetic_33s`.
+
+---
+
+### Plan 5 — Backend CoinCBC direct sur `IrModel` & Warm-start — 📋 Planifié
+
+**Objectif** : une fois le moteur heuristique + LNS validé, ajouter le backend exact CoinCBC natif IR dans le nouveau solveur, sans plus jamais passer par `ilp-modeler`.
 
 - **Étape 5.1 — Worker CoinCBC direct via `lower_to_ilp_problem`** :
   - Brancher CoinCBC directement sur `ConfiguredIrModel → lower_to_ilp_problem` (polarité complète, zéro `ilp-modeler`, aucune passe CBC de reconstruction d'extras puisque `CompiledEvaluator` évalue le score en ~2 ms).
   - Alimenter la miniature et la fenêtre du nouveau solveur avec les incumbents et la borne duale de CoinCBC.
-- **Étape 5.2 — Couplage Heuristique → CoinCBC (warm-start) & comparatif** :
-  - Transmettre les incumbents trouvés par le moteur heuristique en *warm-start* à CoinCBC (et permettre de choisir dans le panneau : Heuristique seule, CoinCBC seul, ou les deux ensemble).
+- **Étape 5.2 — Couplage Heuristique/LNS → CoinCBC (warm-start) & comparatif** :
+  - Transmettre les incumbents trouvés par `ir-solver` et polis par LNS (Plan 4c) en *warm-start* à CoinCBC (et permettre de choisir dans le panneau : Heuristique + LNS seule, CoinCBC seul, ou les deux ensemble).
   - Comparer systématiquement le nouveau moteur à l'ancien `Conductor` sur les documents réels (temps à la 1re solution, qualité du score à 2 s / 10 s / 60 s, preuve d'optimalité).
 
 ---
 
-### Plan 6 — Bascule complète & suppression de l'ancien moteur de résolution
+### Plan 6 — Bascule complète & suppression de l'ancien moteur de résolution — 📋 Planifié
 
 **Objectif** : remplacer définitivement l'ancien solveur dans Collomatique et nettoyer toute la dette transitoire.
 
@@ -410,8 +437,9 @@ Chaque phase ci-dessous forme un **plan autonome**, livrable et mergé propremen
 
 Ces sujets sont volontairement **sortis de la feuille de route principale** afin de garder des plans courts et ciblés. Ils pourront être explorés indépendamment si le besoin s'en fait sentir :
 
-- **Amélioration locale (LNS / Recuit simulé) & évaluateur incrémental (*dirty-DAG*)** :
-  - L'évaluation UI est déjà instantanée (~2 ms avec `CompiledEvaluator`) ; un évaluateur incrémental (*dirty-DAG*) n'a d'intérêt que si l'on décide ultérieurement d'ajouter une recherche locale / recuit simulé à très haute fréquence (ou si le profilage du solveur heuristique révèle un goulot).
+- **Évaluateur incrémental (*dirty-DAG*) & recuit simulé à très haute fréquence** :
+  - Le LNS post-incumbent est désormais intégré à la feuille de route principale (**Plan 4c**).
+  - L'évaluation UI est déjà instantanée (~2 ms avec `CompiledEvaluator`) ; un évaluateur incrémental (*dirty-DAG*) ne sera envisagé ultérieurement que si le profilage du LNS révèle que `CompiledEvaluator::eval_extras` limite le débit, ou si l'on ajoute un recuit simulé à très haute fréquence.
 - **Backends de résolution annexes (CP / ILP alternatifs)** :
   - **Pumpkin** (`ConSol-Lab/Pumpkin`, CP/LCG pur Rust, compatible WASM) : piste intéressante plus tard pour un éventuel portage Web/WASM ou un solveur CP sans C++.
   - **CP-SAT** (OR-Tools) : puissant mais packaging C++ lourd et hors WASM ; uniquement si un besoin concret se présente face à Heuristique + CoinCBC.
