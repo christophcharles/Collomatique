@@ -16,7 +16,7 @@ use collomatique_ir_solver::{
     CancelToken, CooperativeError, EpochPlan, HeuristicSolver, IrSolverEvent, SolveOutcome,
     run_cooperative_portfolio,
 };
-use collomatique_model_ir::{IrModel, lower_to_ilp_problem_with_desc};
+use collomatique_model_ir::IrModel;
 
 pub use collomatique_subprocesses::EngineExe;
 pub use config::{
@@ -34,9 +34,11 @@ pub use error::CooperativeSolveError;
 /// - [`EngineMode::HeuristicOnly`]: fast path delegating directly to
 ///   [`HeuristicSolver::solve_portfolio_with_events`] with zero ILP lowering and zero
 ///   subprocess spawning (and single-threaded direct execution when resolved workers == 1).
-/// - [`EngineMode::HybridCooperative`] / [`EngineMode::CbcOnly`]: lowers `model` once via
-///   [`lower_to_ilp_problem_with_desc`] and runs [`run_cooperative_portfolio`] alongside the
-///   bidirectional CoinCBC subprocess coordinator.
+/// - [`EngineMode::HybridCooperative`] / [`EngineMode::CbcOnly`]: runs
+///   [`run_cooperative_portfolio`] alongside the bidirectional CoinCBC subprocess coordinator,
+///   deferring ILP lowering ([`collomatique_model_ir::lower_to_ilp_problem_with_desc`]) into
+///   the coordinator thread after the warm-start wait window so heuristic workers start at
+///   `t = 0` and fast `FirstSolution` runs pay zero ILP lowering overhead.
 pub fn solve_ir_cooperative_with_events<B, E, C, O, F>(
     model: &IrModel<B, E, C, O>,
     plan: &EpochPlan,
@@ -67,8 +69,6 @@ where
         .map_err(CooperativeSolveError::Solve);
     }
 
-    let (problem_desc, ilp_map) = lower_to_ilp_problem_with_desc(model)?;
-
     let res = run_cooperative_portfolio(
         model,
         plan,
@@ -77,16 +77,7 @@ where
         cancel,
         on_event,
         move |hub, evaluator| {
-            cbc_worker::run_cbc_coordinator(
-                model,
-                evaluator,
-                problem_desc,
-                &ilp_map,
-                engine,
-                config,
-                hub,
-                cancel,
-            )
+            cbc_worker::run_cbc_coordinator(model, evaluator, engine, config, hub, cancel)
         },
     );
 
@@ -259,5 +250,20 @@ mod tests {
                 "unexpected error for {mode:?}: {err:?}"
             );
         }
+
+        // Fast `FirstSolution` in `HybridCooperative` skips deferred ILP lowering completely
+        // once a heuristic worker solves the model within the warm-start window.
+        let mut first_sol_cfg = CooperativeConfig {
+            engine_mode: EngineMode::HybridCooperative,
+            total_threads: Some(2),
+            cbc_warm_start_wait_ms: 5_000,
+            ..Default::default()
+        };
+        first_sol_cfg.heuristic.stop_on_first_solution = true;
+        let outcome =
+            solve_ir_cooperative(&model, &plan, &engine, &first_sol_cfg, &CancelToken::new())
+                .expect("fast FirstSolution must finish before deferred ILP lowering runs");
+        assert_eq!(outcome.status, SolveStatus::FirstSolutionFound);
+        assert!(outcome.best_solution.is_some());
     }
 }

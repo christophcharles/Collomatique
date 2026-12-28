@@ -5,9 +5,11 @@
 //! [`CompiledEvaluator`] with:
 //!
 //! - Phase A: warm-start wait window on `CooperativeHub::wait_for_first_incumbent`
-//!   (skipped in `CbcOnly`, and exits immediately without spawning CBC if `FirstSolution`
-//!   already cancelled the solve).
-//! - Phase B: residual wall-clock [`TimeLimit`] computation and initial MIP start reconstruction.
+//!   (skipped in `CbcOnly`, and exits immediately without lowering ILP or spawning CBC if
+//!   `FirstSolution` already cancelled the solve).
+//! - Phase B: deferred ILP lowering via [`lower_to_ilp_problem_with_desc`], residual wall-clock
+//!   [`TimeLimit`] computation, and initial MIP start reconstruction (picking up the freshest
+//!   LNS-polished incumbent right after lowering completes).
 //! - Phase C: synchronous same-round-trip progress relay (`CbcEvent::Progress` + `ack` channel)
 //!   that validates CBC incumbents with [`CompiledEvaluator`], updates dual bounds, performs
 //!   strictly-improving live incumbent injection with anti-echo, and relays cancellation/timeouts.
@@ -19,9 +21,10 @@ use std::num::NonZeroU32;
 use std::sync::mpsc;
 use std::time::{Duration, Instant};
 
-use collomatique_ilp::ProblemDesc;
 use collomatique_ir_solver::{CancelToken, CooperativeHub, ExactProof};
-use collomatique_model_ir::{CompiledEvaluator, EvalScratch, IlpColumnMap, IrModel};
+use collomatique_model_ir::{
+    CompiledEvaluator, EvalScratch, IlpColumnMap, IrModel, lower_to_ilp_problem_with_desc,
+};
 use collomatique_subprocesses::{
     EngineExe, IlpProgress, IlpResult, IlpSolverConfig, IlpStatus, SolverControl, SolverSubprocess,
 };
@@ -283,8 +286,6 @@ enum CbcEvent {
 pub(crate) fn run_cbc_coordinator<B, E, C, O>(
     model: &IrModel<B, E, C, O>,
     evaluator: &CompiledEvaluator<B, C, O>,
-    problem_desc: ProblemDesc,
-    ilp_map: &IlpColumnMap,
     engine: &EngineExe,
     config: &CooperativeConfig,
     hub: &CooperativeHub<'_>,
@@ -313,15 +314,27 @@ where
         let _ = hub.wait_for_first_incumbent(Duration::from_millis(wait_ms), cancel);
     }
 
-    // Re-check cancellation right after Phase A: if `stop_on_first_solution` already
-    // succeeded or the caller cancelled, exit immediately without spawning CoinCBC.
-    if hub.is_cancelled(cancel) {
+    // Re-check cancellation and time budget right after Phase A: if `stop_on_first_solution`
+    // already succeeded or the caller cancelled, exit immediately without lowering ILP or
+    // spawning CoinCBC.
+    if hub.is_cancelled(cancel)
+        || compute_residual_time_limit(time_limit_ms, hub.elapsed_ms()).is_none()
+    {
         return Ok(());
     }
 
     // -----------------------------------------------------------------------
-    // Phase B — Residual time limit & optional initial MIP start
+    // Phase B — Deferred ILP lowering, residual time limit & initial MIP start
     // -----------------------------------------------------------------------
+    // Lowering runs inside the coordinator thread so heuristic workers start at `t = 0`
+    // and keep polishing while `ProblemDesc` is built; `hub.snapshot_best()` below then
+    // captures the freshest LNS-improved incumbent as CBC's initial MIP start.
+    let (problem_desc, ilp_map) = lower_to_ilp_problem_with_desc(model)?;
+
+    if hub.is_cancelled(cancel) {
+        return Ok(());
+    }
+
     let Some(residual_time_limit) = compute_residual_time_limit(time_limit_ms, hub.elapsed_ms())
     else {
         return Ok(());
@@ -422,7 +435,7 @@ where
                     try_accept_cbc_solution(
                         model,
                         evaluator,
-                        ilp_map,
+                        &ilp_map,
                         hub,
                         &mut sync,
                         sol,
@@ -441,7 +454,7 @@ where
                     && let Some(incumbent) = select_hub_incumbent_for_injection(
                         model,
                         evaluator,
-                        ilp_map,
+                        &ilp_map,
                         hub,
                         &mut sync,
                         &mut scratch,
@@ -477,7 +490,7 @@ where
     apply_final_cbc_result(
         model,
         evaluator,
-        ilp_map,
+        &ilp_map,
         hub,
         &mut sync,
         &mut scratch,
