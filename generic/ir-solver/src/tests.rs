@@ -2181,3 +2181,560 @@ fn cbj_preserves_soundness_never_returns_false_infeasible() {
         assert!(out.best_solution.is_none());
     }
 }
+
+// ---------------------------------------------------------------------------
+// 14. Hard Synthetic Multi-Epoch Benchmarks (Plan 4b.5)
+// ---------------------------------------------------------------------------
+
+const MULTI_SEEDS: [u64; 3] = [
+    0xC011_07A7_1C0E_0001,
+    0xA1B2_C3D4_E5F6_0002,
+    0x9E37_79B9_7F4A_7C15,
+];
+
+#[test]
+fn hard_tight_block_capacity_11g_4s_6slots_12w() {
+    // 11 groups, 4 streams, 6 slots/stream/week, 12 weeks (= 6 bi-weekly blocks).
+    // Tight block capacity: 11 demands for 12 slot-weeks per (stream, block) => surrogate cuts
+    // require >= 5 placements in each half-block. Coupled with inter-stream overlap mutexes,
+    // daily limit <= 1 across 4 days, hard no-consecutive-block repeat, and an adversarial
+    // positive objective biasing naively toward 0 and breaking slot symmetry.
+    const G: usize = 11;
+    const S: usize = 4;
+    const T: usize = 6;
+    const W: usize = 12;
+    const B: usize = W / 2;
+    const SLOT_DAYS: [usize; T] = [0, 1, 2, 3, 0, 1];
+    const NUM_DAYS: usize = 4;
+
+    let mut b: IrBuilder<(usize, usize, usize, usize), &str, String, &str> = IrBuilder::new();
+    let mut vars = vec![vec![vec![vec![None; W]; T]; S]; G];
+    let mut epoch_vars: Vec<Vec<BaseVarId>> =
+        (0..W).map(|_| Vec::with_capacity(G * S * T)).collect();
+
+    for (g, g_arr) in vars.iter_mut().enumerate() {
+        for (s, s_arr) in g_arr.iter_mut().enumerate() {
+            for (t, t_arr) in s_arr.iter_mut().enumerate() {
+                let weight = if t < 3 { 115 } else { 100 };
+                for (w, cell) in t_arr.iter_mut().enumerate() {
+                    let v = b.declare_base_var((g, s, t, w), VarKind::Bool).unwrap();
+                    *cell = Some(v);
+                    epoch_vars[w].push(v);
+                    let e_obj = b.lin_expr([(NodeId::Base(v), 1)], 0);
+                    b.add_objective_tagged(ObjectiveWeight::integer(weight), e_obj, "bias");
+                }
+            }
+        }
+    }
+    let x = |g: usize, s: usize, t: usize, w: usize| vars[g][s][t][w].unwrap();
+
+    // 1. Bi-weekly demand == 1 per (g, s, block).
+    for g in 0..G {
+        for s in 0..S {
+            for blk in 0..B {
+                let w0 = 2 * blk;
+                let w1 = w0 + 1;
+                let mut terms = Vec::with_capacity(2 * T);
+                for t in 0..T {
+                    terms.push((NodeId::Base(x(g, s, t, w0)), 1));
+                    terms.push((NodeId::Base(x(g, s, t, w1)), 1));
+                }
+                let e = b.lin_expr(terms, 0);
+                b.add_constraint(
+                    ConstraintExpr::Linear(LinPred::eq(e, 1)),
+                    format!("dem_{g}_{s}_{blk}"),
+                );
+            }
+        }
+    }
+
+    // 2. Slot capacity <= 1 per (s, t, w).
+    for s in 0..S {
+        for t in 0..T {
+            for w in 0..W {
+                let terms: Vec<_> = (0..G).map(|g| (NodeId::Base(x(g, s, t, w)), 1)).collect();
+                let e = b.lin_expr(terms, 0);
+                b.add_constraint(
+                    ConstraintExpr::Linear(LinPred::leq(e, 1)),
+                    format!("cap_{s}_{t}_{w}"),
+                );
+            }
+        }
+    }
+
+    // 3. Inter-stream overlap mutex: x(g, s, t, w) + x(g, (s + 1) % S, t, w) <= 1.
+    for g in 0..G {
+        for s in 0..S {
+            let s_next = (s + 1) % S;
+            for t in 0..T {
+                for w in 0..W {
+                    let e = b.lin_expr(
+                        [
+                            (NodeId::Base(x(g, s, t, w)), 1),
+                            (NodeId::Base(x(g, s_next, t, w)), 1),
+                        ],
+                        0,
+                    );
+                    b.add_constraint(
+                        ConstraintExpr::Linear(LinPred::leq(e, 1)),
+                        format!("ov_{g}_{s}_{t}_{w}"),
+                    );
+                }
+            }
+        }
+    }
+
+    // 4. Daily limit <= 1 per (g, d, w).
+    for g in 0..G {
+        for d in 0..NUM_DAYS {
+            for w in 0..W {
+                let mut terms = Vec::new();
+                for s in 0..S {
+                    for (t, &day) in SLOT_DAYS.iter().enumerate() {
+                        if day == d {
+                            terms.push((NodeId::Base(x(g, s, t, w)), 1));
+                        }
+                    }
+                }
+                let e = b.lin_expr(terms, 0);
+                b.add_constraint(
+                    ConstraintExpr::Linear(LinPred::leq(e, 1)),
+                    format!("day_{g}_{d}_{w}"),
+                );
+            }
+        }
+    }
+
+    // 5. Hard no-consecutive-block repeat <= 1 per (g, s, t, blk in 0..B-1).
+    for g in 0..G {
+        for s in 0..S {
+            for t in 0..T {
+                for blk in 0..(B - 1) {
+                    let w0 = 2 * blk;
+                    let e = b.lin_expr(
+                        [
+                            (NodeId::Base(x(g, s, t, w0)), 1),
+                            (NodeId::Base(x(g, s, t, w0 + 1)), 1),
+                            (NodeId::Base(x(g, s, t, w0 + 2)), 1),
+                            (NodeId::Base(x(g, s, t, w0 + 3)), 1),
+                        ],
+                        0,
+                    );
+                    b.add_constraint(
+                        ConstraintExpr::Linear(LinPred::leq(e, 1)),
+                        format!("norep_{g}_{s}_{t}_{blk}"),
+                    );
+                }
+            }
+        }
+    }
+
+    let model = b.build().unwrap();
+    let plan = EpochPlan {
+        epochs: epoch_vars
+            .into_iter()
+            .enumerate()
+            .map(|(w, vars)| Epoch {
+                label: format!("E{w}"),
+                vars,
+                visual_week: Some(w),
+            })
+            .collect(),
+    };
+
+    let compiled = crate::compile::CompiledProblem::compile(&model, &plan).unwrap();
+    assert!(!compiled.root_infeasible, "instance must be feasible");
+    assert!(
+        compiled.surrogate_cuts_added >= 24,
+        "expected >= 24 surrogate capacity cuts, got {}",
+        compiled.surrogate_cuts_added
+    );
+
+    for &seed in &MULTI_SEEDS {
+        let cfg = HeuristicConfig {
+            seed,
+            stop_on_first_solution: true,
+            time_limit_ms: Some(5_000),
+            ..Default::default()
+        };
+        let out = HeuristicSolver::solve(&model, &plan, &cfg, &CancelToken::new()).unwrap();
+        println!(
+            "[hard_tight_block_capacity_11g_4s_6slots_12w seed={seed:#x}] status={:?} cuts={} elapsed={}ms nodes={} bt={} rb={} rst={} obj={:?}",
+            out.status,
+            compiled.surrogate_cuts_added,
+            out.stats.elapsed_ms,
+            out.stats.nodes,
+            out.stats.backtracks,
+            out.stats.inter_epoch_rollbacks,
+            out.stats.restarts,
+            out.stats.best_objective,
+        );
+        assert_eq!(
+            out.status,
+            SolveStatus::FirstSolutionFound,
+            "seed {seed:#x} failed to find first solution: {:?}",
+            out.stats
+        );
+        let sol = out.best_solution.as_ref().expect("solution present");
+        verify_solution_exact(&model, &sol.base_values, sol.objective);
+        let total: i64 = sol.base_values.iter().sum();
+        assert_eq!(total, (G * S * B) as i64);
+    }
+}
+
+#[test]
+fn hard_daily_bottleneck_and_annual_teacher_quotas_20w() {
+    // 10 groups, 3 streams, 5 resources/slots per stream, 20 weeks (= 10 bi-weekly blocks).
+    // Day 0 holds 2 of 5 slots per stream (weekday bottleneck <= 1 per (g, day, w)),
+    // paired with zero-slack annual resource quotas (sum_w x(g, s, t, w) <= 2 for 10 blocks / 5 slots)
+    // and hard no-consecutive-block repeat.
+    const G: usize = 10;
+    const S: usize = 3;
+    const T: usize = 5;
+    const W: usize = 20;
+    const B: usize = W / 2;
+    const SLOT_DAYS: [usize; T] = [0, 0, 1, 2, 3];
+    const NUM_DAYS: usize = 4;
+
+    let mut b: IrBuilder<(usize, usize, usize, usize), &str, String> = IrBuilder::new();
+    let mut vars = vec![vec![vec![vec![None; W]; T]; S]; G];
+    let mut epoch_vars: Vec<Vec<BaseVarId>> =
+        (0..W).map(|_| Vec::with_capacity(G * S * T)).collect();
+
+    for (g, g_arr) in vars.iter_mut().enumerate() {
+        for (s, s_arr) in g_arr.iter_mut().enumerate() {
+            for (t, t_arr) in s_arr.iter_mut().enumerate() {
+                for (w, cell) in t_arr.iter_mut().enumerate() {
+                    let v = b.declare_base_var((g, s, t, w), VarKind::Bool).unwrap();
+                    *cell = Some(v);
+                    epoch_vars[w].push(v);
+                }
+            }
+        }
+    }
+    let x = |g: usize, s: usize, t: usize, w: usize| vars[g][s][t][w].unwrap();
+
+    // 1. Bi-weekly demand == 1 per (g, s, block).
+    for g in 0..G {
+        for s in 0..S {
+            for blk in 0..B {
+                let w0 = 2 * blk;
+                let w1 = w0 + 1;
+                let mut terms = Vec::with_capacity(2 * T);
+                for t in 0..T {
+                    terms.push((NodeId::Base(x(g, s, t, w0)), 1));
+                    terms.push((NodeId::Base(x(g, s, t, w1)), 1));
+                }
+                let e = b.lin_expr(terms, 0);
+                b.add_constraint(
+                    ConstraintExpr::Linear(LinPred::eq(e, 1)),
+                    format!("dem_{g}_{s}_{blk}"),
+                );
+            }
+        }
+    }
+
+    // 2. Slot capacity <= 1 per (s, t, w).
+    for s in 0..S {
+        for t in 0..T {
+            for w in 0..W {
+                let terms: Vec<_> = (0..G).map(|g| (NodeId::Base(x(g, s, t, w)), 1)).collect();
+                let e = b.lin_expr(terms, 0);
+                b.add_constraint(
+                    ConstraintExpr::Linear(LinPred::leq(e, 1)),
+                    format!("cap_{s}_{t}_{w}"),
+                );
+            }
+        }
+    }
+
+    // 3. Weekday bottleneck <= 1 per (g, d, w).
+    for g in 0..G {
+        for d in 0..NUM_DAYS {
+            for w in 0..W {
+                let mut terms = Vec::new();
+                for s in 0..S {
+                    for (t, &day) in SLOT_DAYS.iter().enumerate() {
+                        if day == d {
+                            terms.push((NodeId::Base(x(g, s, t, w)), 1));
+                        }
+                    }
+                }
+                let e = b.lin_expr(terms, 0);
+                b.add_constraint(
+                    ConstraintExpr::Linear(LinPred::leq(e, 1)),
+                    format!("day_{g}_{d}_{w}"),
+                );
+            }
+        }
+    }
+
+    // 4. Zero-slack annual resource quotas: sum_{w=0..20} x(g, s, t, w) <= 2 per (g, s, t).
+    for g in 0..G {
+        for s in 0..S {
+            for t in 0..T {
+                let terms: Vec<_> = (0..W).map(|w| (NodeId::Base(x(g, s, t, w)), 1)).collect();
+                let e = b.lin_expr(terms, 0);
+                b.add_constraint(
+                    ConstraintExpr::Linear(LinPred::leq(e, 2)),
+                    format!("quota_{g}_{s}_{t}"),
+                );
+            }
+        }
+    }
+
+    // 5. Hard no-consecutive-block repeat <= 1 per (g, s, t, blk in 0..B-1).
+    for g in 0..G {
+        for s in 0..S {
+            for t in 0..T {
+                for blk in 0..(B - 1) {
+                    let w0 = 2 * blk;
+                    let e = b.lin_expr(
+                        [
+                            (NodeId::Base(x(g, s, t, w0)), 1),
+                            (NodeId::Base(x(g, s, t, w0 + 1)), 1),
+                            (NodeId::Base(x(g, s, t, w0 + 2)), 1),
+                            (NodeId::Base(x(g, s, t, w0 + 3)), 1),
+                        ],
+                        0,
+                    );
+                    b.add_constraint(
+                        ConstraintExpr::Linear(LinPred::leq(e, 1)),
+                        format!("norep_{g}_{s}_{t}_{blk}"),
+                    );
+                }
+            }
+        }
+    }
+
+    let model = b.build().unwrap();
+    let plan = EpochPlan {
+        epochs: epoch_vars
+            .into_iter()
+            .enumerate()
+            .map(|(w, vars)| Epoch {
+                label: format!("E{w}"),
+                vars,
+                visual_week: Some(w),
+            })
+            .collect(),
+    };
+
+    let compiled = crate::compile::CompiledProblem::compile(&model, &plan).unwrap();
+    assert!(!compiled.root_infeasible, "instance must be feasible");
+    assert!(
+        compiled.surrogate_cuts_added >= 30,
+        "expected >= 30 surrogate capacity cuts, got {}",
+        compiled.surrogate_cuts_added
+    );
+
+    for &seed in &MULTI_SEEDS {
+        let cfg = HeuristicConfig {
+            seed,
+            stop_on_first_solution: true,
+            time_limit_ms: Some(5_000),
+            ..Default::default()
+        };
+        let out = HeuristicSolver::solve(&model, &plan, &cfg, &CancelToken::new()).unwrap();
+        println!(
+            "[hard_daily_bottleneck_and_annual_teacher_quotas_20w seed={seed:#x}] status={:?} cuts={} elapsed={}ms nodes={} bt={} rb={} rst={}",
+            out.status,
+            compiled.surrogate_cuts_added,
+            out.stats.elapsed_ms,
+            out.stats.nodes,
+            out.stats.backtracks,
+            out.stats.inter_epoch_rollbacks,
+            out.stats.restarts,
+        );
+        assert_eq!(
+            out.status,
+            SolveStatus::FirstSolutionFound,
+            "seed {seed:#x} failed to find first solution: {:?}",
+            out.stats
+        );
+        let sol = out.best_solution.as_ref().expect("solution present");
+        verify_solution_exact(&model, &sol.base_values, sol.objective);
+        let total: i64 = sol.base_values.iter().sum();
+        assert_eq!(total, (G * S * B) as i64);
+    }
+}
+
+#[test]
+fn hard_shifted_midyear_pause_week_parity_shift_15w() {
+    // 12 groups, 3 streams, 6 slots/stream/week, 15 weeks, 7 zero-slack blocks per stream.
+    // Stream 1 pauses on week 7, bridging block 3 across (6, 8) and shifting parity on weeks 9..14.
+    const G: usize = 12;
+    const S: usize = 3;
+    const T: usize = 6;
+    const W: usize = 15;
+    const B: usize = 7;
+
+    let stream_blocks: [[(usize, usize); B]; S] = [
+        [(0, 1), (2, 3), (4, 5), (6, 7), (8, 9), (10, 11), (12, 13)],
+        [(0, 1), (2, 3), (4, 5), (6, 8), (9, 10), (11, 12), (13, 14)],
+        [(0, 1), (2, 3), (4, 5), (6, 7), (8, 9), (10, 11), (12, 13)],
+    ];
+
+    let mut active = [[false; W]; S];
+    for s in 0..S {
+        for &(w0, w1) in &stream_blocks[s] {
+            active[s][w0] = true;
+            active[s][w1] = true;
+        }
+    }
+
+    let mut b: IrBuilder<(usize, usize, usize, usize), &str, String> = IrBuilder::new();
+    let mut vars = vec![vec![vec![vec![None; W]; T]; S]; G];
+    let mut epoch_vars = vec![Vec::new(); W];
+
+    for (g, g_arr) in vars.iter_mut().enumerate() {
+        for (s, s_arr) in g_arr.iter_mut().enumerate() {
+            for (t, t_arr) in s_arr.iter_mut().enumerate() {
+                for (w, cell) in t_arr.iter_mut().enumerate() {
+                    if active[s][w] {
+                        let v = b.declare_base_var((g, s, t, w), VarKind::Bool).unwrap();
+                        *cell = Some(v);
+                        epoch_vars[w].push(v);
+                    }
+                }
+            }
+        }
+    }
+    let x = |g: usize, s: usize, t: usize, w: usize| vars[g][s][t][w].unwrap();
+
+    // 1. Zero-slack block demand == 1 per (s, g, block).
+    for (s, blocks) in stream_blocks.iter().enumerate() {
+        for g in 0..G {
+            for (blk, &(w0, w1)) in blocks.iter().enumerate() {
+                let mut terms = Vec::with_capacity(2 * T);
+                for t in 0..T {
+                    terms.push((NodeId::Base(x(g, s, t, w0)), 1));
+                    terms.push((NodeId::Base(x(g, s, t, w1)), 1));
+                }
+                let e = b.lin_expr(terms, 0);
+                b.add_constraint(
+                    ConstraintExpr::Linear(LinPred::eq(e, 1)),
+                    format!("dem_{s}_{g}_{blk}"),
+                );
+            }
+        }
+    }
+
+    // 2. Slot capacity <= 1 per active (s, t, w).
+    for (s, s_active) in active.iter().enumerate() {
+        for (w, &is_active) in s_active.iter().enumerate() {
+            if !is_active {
+                continue;
+            }
+            for t in 0..T {
+                let terms: Vec<_> = (0..G).map(|g| (NodeId::Base(x(g, s, t, w)), 1)).collect();
+                let e = b.lin_expr(terms, 0);
+                b.add_constraint(
+                    ConstraintExpr::Linear(LinPred::leq(e, 1)),
+                    format!("cap_{s}_{t}_{w}"),
+                );
+            }
+        }
+    }
+
+    // 3. Inter-stream overlap mutex x(g, s, t, w) + x(g, (s + 1) % S, t, w) <= 1 when both active.
+    for (s, s_active) in active.iter().enumerate() {
+        let s_next = (s + 1) % S;
+        for (w, (&a0, &a1)) in s_active.iter().zip(active[s_next].iter()).enumerate() {
+            if !(a0 && a1) {
+                continue;
+            }
+            for g in 0..G {
+                for t in 0..T {
+                    let e = b.lin_expr(
+                        [
+                            (NodeId::Base(x(g, s, t, w)), 1),
+                            (NodeId::Base(x(g, s_next, t, w)), 1),
+                        ],
+                        0,
+                    );
+                    b.add_constraint(
+                        ConstraintExpr::Linear(LinPred::leq(e, 1)),
+                        format!("ov_{s}_{g}_{t}_{w}"),
+                    );
+                }
+            }
+        }
+    }
+
+    // 4. Hard no-consecutive-block repeat <= 1 per (s, g, t, blk in 0..B-1).
+    for (s, blocks) in stream_blocks.iter().enumerate() {
+        for g in 0..G {
+            for t in 0..T {
+                for blk in 0..(B - 1) {
+                    let (w0, w1) = blocks[blk];
+                    let (w2, w3) = blocks[blk + 1];
+                    let e = b.lin_expr(
+                        [
+                            (NodeId::Base(x(g, s, t, w0)), 1),
+                            (NodeId::Base(x(g, s, t, w1)), 1),
+                            (NodeId::Base(x(g, s, t, w2)), 1),
+                            (NodeId::Base(x(g, s, t, w3)), 1),
+                        ],
+                        0,
+                    );
+                    b.add_constraint(
+                        ConstraintExpr::Linear(LinPred::leq(e, 1)),
+                        format!("norep_{s}_{g}_{t}_{blk}"),
+                    );
+                }
+            }
+        }
+    }
+
+    let model = b.build().unwrap();
+    let plan = EpochPlan {
+        epochs: epoch_vars
+            .into_iter()
+            .enumerate()
+            .map(|(w, vars)| Epoch {
+                label: format!("E{w}"),
+                vars,
+                visual_week: Some(w),
+            })
+            .collect(),
+    };
+
+    let compiled = crate::compile::CompiledProblem::compile(&model, &plan).unwrap();
+    assert!(!compiled.root_infeasible, "instance must be feasible");
+    assert!(
+        compiled.surrogate_cuts_added >= 21,
+        "expected >= 21 surrogate capacity cuts, got {}",
+        compiled.surrogate_cuts_added
+    );
+
+    for &seed in &MULTI_SEEDS {
+        let cfg = HeuristicConfig {
+            seed,
+            stop_on_first_solution: true,
+            time_limit_ms: Some(5_000),
+            ..Default::default()
+        };
+        let out = HeuristicSolver::solve(&model, &plan, &cfg, &CancelToken::new()).unwrap();
+        println!(
+            "[hard_shifted_midyear_pause_week_parity_shift_15w seed={seed:#x}] status={:?} cuts={} elapsed={}ms nodes={} bt={} rb={} rst={}",
+            out.status,
+            compiled.surrogate_cuts_added,
+            out.stats.elapsed_ms,
+            out.stats.nodes,
+            out.stats.backtracks,
+            out.stats.inter_epoch_rollbacks,
+            out.stats.restarts,
+        );
+        assert_eq!(
+            out.status,
+            SolveStatus::FirstSolutionFound,
+            "seed {seed:#x} failed to find first solution: {:?}",
+            out.stats
+        );
+        let sol = out.best_solution.as_ref().expect("solution present");
+        verify_solution_exact(&model, &sol.base_values, sol.objective);
+        let total: i64 = sol.base_values.iter().sum();
+        assert_eq!(total, (G * S * B) as i64);
+    }
+}

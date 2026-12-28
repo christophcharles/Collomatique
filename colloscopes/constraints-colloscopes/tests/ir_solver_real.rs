@@ -6,7 +6,7 @@
 //! cargo test -p collomatique-constraints-colloscopes --test ir_solver_real -- --nocapture
 //! ```
 //!
-//! Run the ignored release benchmark (Hogwarts fixed & free groups + synthetic 48s class):
+//! Run the ignored release benchmark (Hogwarts fixed & free groups + synthetic 48s & tight 33s classes):
 //! ```bash
 //! cargo test --release -p collomatique-constraints-colloscopes --test ir_solver_real -- --ignored --nocapture
 //! ```
@@ -29,18 +29,22 @@ use collomatique_state_colloscopes::colloscope_params::Parameters;
 use collomatique_state_colloscopes::colloscopes::Colloscope;
 use collomatique_state_colloscopes::group_lists::{GroupList, GroupListParameters};
 use collomatique_state_colloscopes::ids::{GroupListId, Id, StudentId, WeekId};
+use collomatique_state_colloscopes::incompats::Incompatibility;
+use collomatique_state_colloscopes::settings::Limits;
 use collomatique_state_colloscopes::slots::Slot;
 use collomatique_state_colloscopes::soft_param::SoftParam;
 use collomatique_state_colloscopes::students::Student;
 use collomatique_state_colloscopes::teachers::Teacher;
+use collomatique_state_colloscopes::week_patterns::WeekPattern;
 use collomatique_state_colloscopes::weeks::WeekDesc;
 use collomatique_state_colloscopes::{
-    AssignmentOp, BalancingOp, Data, GroupListOp, InnerData, NewId, NonEmptyRangeInclusive, Op,
-    PeriodOp, SlotOp, StudentOp, Subject, SubjectInterrogationParameters, SubjectOp,
-    SubjectParameters, SubjectPeriodicity, TeacherOp, WeekOp,
+    AssignmentOp, BalancingOp, Data, GroupListOp, IncompatLevel, IncompatOp, InnerData, NewId,
+    NonEmptyRangeInclusive, Op, PeriodOp, SettingsOp, SlotOp, StudentOp, Subject,
+    SubjectInterrogationParameters, SubjectOp, SubjectParameters, SubjectPeriodicity, TeacherOp,
+    WeekOp, WeekPatternOp,
 };
 use collomatique_storage::deserialize_data;
-use collomatique_time::{NonZeroMinutes, SlotStart, Weekday, WholeMinuteTime};
+use collomatique_time::{NonZeroMinutes, SlotStart, SlotWithDuration, Weekday, WholeMinuteTime};
 
 macro_rules! apply_new {
     ($app:expr, $op:expr, $variant:path, $msg:expr) => {{
@@ -1208,6 +1212,417 @@ fn build_large_synthetic_class() -> InnerData {
     }
 }
 
+fn build_tight_coupled_synthetic_class() -> InnerData {
+    let mut app: AppState<Data, String> = AppState::new(Data::new());
+
+    // 2 periods x 10 active weeks = 20 weeks.
+    let mut periods = Vec::with_capacity(2);
+    let mut all_weeks = Vec::with_capacity(20);
+    let mut prev_p = None;
+    for _ in 0..2 {
+        let p = match prev_p {
+            None => apply_new!(
+                app,
+                Op::Period(PeriodOp::AddFront),
+                NewId::PeriodId,
+                "period"
+            ),
+            Some(prev) => apply_new!(
+                app,
+                Op::Period(PeriodOp::AddAfter(prev)),
+                NewId::PeriodId,
+                "period"
+            ),
+        };
+        periods.push(p);
+        prev_p = Some(p);
+
+        let mut prev_w = None;
+        for _ in 0..10 {
+            let w = match prev_w {
+                None => apply_new!(
+                    app,
+                    Op::Week(WeekOp::AddFront(p, WeekDesc::new(true))),
+                    NewId::WeekId,
+                    "week"
+                ),
+                Some(prev) => apply_new!(
+                    app,
+                    Op::Week(WeekOp::AddAfter(prev, WeekDesc::new(true))),
+                    NewId::WeekId,
+                    "week"
+                ),
+            };
+            all_weeks.push(w);
+            prev_w = Some(w);
+        }
+    }
+
+    // Mid-year shifted pause week pattern excluding week index 9 (attached to Subject 1 only).
+    let pause_pattern = apply_new!(
+        app,
+        Op::WeekPattern(WeekPatternOp::Add(WeekPattern {
+            name: "Pause mi-annee".into(),
+            excluded_weeks: BTreeSet::from([all_weeks[9]]),
+        })),
+        NewId::WeekPatternId,
+        "pause week pattern"
+    );
+
+    // 33 students -> 11 fixed groups of 3.
+    let mut students = Vec::with_capacity(33);
+    for _ in 0..33 {
+        let s = apply_new!(
+            app,
+            Op::Student(StudentOp::Add(Student::default())),
+            NewId::StudentId,
+            "student"
+        );
+        students.push(s);
+    }
+    let all_students: BTreeSet<_> = students.iter().copied().collect();
+
+    let gl = apply_new!(
+        app,
+        Op::GroupList(GroupListOp::Add(GroupList::from_params(
+            GroupListParameters {
+                name: "Classe".into(),
+                students_per_group: ner(nz(3)..=nz(3)),
+                group_names: vec![None; 11],
+            },
+        ))),
+        NewId::GroupListId,
+        "group list"
+    );
+
+    // 4 interrogated subjects: ExactlyPeriodic(2), 3 teachers x 2 slots concentrated on 4 days,
+    // hard avoid_twice_in_a_row + hard annual teacher rotation.
+    let four_days = [
+        chrono::Weekday::Mon,
+        chrono::Weekday::Tue,
+        chrono::Weekday::Wed,
+        chrono::Weekday::Thu,
+    ];
+    let slot_schedule: [(usize, usize, u32); 6] = [
+        (0, 0, 17),
+        (0, 2, 17),
+        (1, 1, 17),
+        (1, 3, 17),
+        (2, 0, 18),
+        (2, 1, 18),
+    ];
+
+    let mut prev_subj = None;
+    for s_idx in 0..4 {
+        let subj = apply_new!(
+            app,
+            Op::Subject(SubjectOp::AddAfter(
+                prev_subj,
+                Subject {
+                    parameters: SubjectParameters {
+                        name: format!("Subject{s_idx}"),
+                        interrogation_parameters: Some(SubjectInterrogationParameters {
+                            students_per_group: ner(nz(3)..=nz(3)),
+                            groups_per_interrogation: ner(nz(1)..=nz(1)),
+                            duration: NonZeroMinutes::new(60).unwrap(),
+                            take_duration_into_account: true,
+                            periodicity: SubjectPeriodicity::ExactlyPeriodic {
+                                periodicity_in_weeks: nz(2),
+                            },
+                        }),
+                    },
+                    excluded_periods: BTreeSet::new(),
+                    week_pattern: if s_idx == 1 {
+                        Some(pause_pattern)
+                    } else {
+                        None
+                    },
+                },
+            )),
+            NewId::SubjectId,
+            "subject"
+        );
+        prev_subj = Some(subj);
+
+        apply_ok!(
+            app,
+            Op::Balancing(BalancingOp::SetSubject(
+                subj,
+                Some(BalancingOptions {
+                    avoid_twice_in_a_row: Some(hard(())),
+                    year_teacher_rotation: true,
+                    period_teacher_rotation: false,
+                    teacher_rotation: Some(hard(())),
+                    slot_rotation: None,
+                }),
+            )),
+            "balancing"
+        );
+
+        let mut teachers = Vec::with_capacity(3);
+        for _ in 0..3 {
+            let t = apply_new!(
+                app,
+                Op::Teacher(TeacherOp::Add(Teacher {
+                    desc: Default::default(),
+                    subjects: BTreeSet::from([subj]),
+                })),
+                NewId::TeacherId,
+                "teacher"
+            );
+            teachers.push(t);
+        }
+
+        let mut prev_slot = None;
+        for &(t_idx, day_offset, hour) in &slot_schedule {
+            let day = four_days[(day_offset + s_idx) % four_days.len()];
+            let sl = apply_new!(
+                app,
+                Op::Slot(SlotOp::AddAfter(
+                    prev_slot,
+                    Slot {
+                        subject_id: subj,
+                        teacher_id: teachers[t_idx],
+                        start_time: SlotStart {
+                            weekday: Weekday(day),
+                            start_time: WholeMinuteTime::new(
+                                chrono::NaiveTime::from_hms_opt(hour, 0, 0).unwrap(),
+                            )
+                            .unwrap(),
+                        },
+                        extra_info: String::new(),
+                        week_pattern: None,
+                        cost: 0,
+                    },
+                )),
+                NewId::SlotId,
+                "slot"
+            );
+            prev_slot = Some(sl);
+        }
+
+        for &p in &periods {
+            apply_ok!(
+                app,
+                Op::Assignment(AssignmentOp::SetRow(p, subj, all_students.clone())),
+                "assign subject"
+            );
+            apply_ok!(
+                app,
+                Op::GroupList(GroupListOp::AssignToSubject(p, subj, Some(gl))),
+                "assoc group list"
+            );
+        }
+    }
+
+    // Global daily limit: <= 1 interrogation per day per student.
+    apply_ok!(
+        app,
+        Op::Settings(SettingsOp::SetGlobal(Limits {
+            interrogations_per_week_min: None,
+            interrogations_per_week_max: None,
+            max_interrogations_per_day: Some(hard(nz(1))),
+        })),
+        "global daily limit"
+    );
+
+    // 3 non-interrogated option subjects assigned to Groups 0, 1, 2 with hard saturated incompats.
+    let option_specs: [(&str, usize, chrono::Weekday, u32); 3] = [
+        ("OptionA", 0, chrono::Weekday::Mon, 17),
+        ("OptionB", 1, chrono::Weekday::Tue, 17),
+        ("OptionC", 2, chrono::Weekday::Mon, 18),
+    ];
+    for (opt_name, group_idx, day, hour) in option_specs {
+        let opt_subj = apply_new!(
+            app,
+            Op::Subject(SubjectOp::AddAfter(
+                prev_subj,
+                Subject {
+                    parameters: SubjectParameters {
+                        name: opt_name.into(),
+                        interrogation_parameters: None,
+                    },
+                    excluded_periods: BTreeSet::new(),
+                    week_pattern: None,
+                },
+            )),
+            NewId::SubjectId,
+            "option subject"
+        );
+        prev_subj = Some(opt_subj);
+
+        let group_students: BTreeSet<_> = students[(group_idx * 3)..((group_idx + 1) * 3)]
+            .iter()
+            .copied()
+            .collect();
+        for &p in &periods {
+            apply_ok!(
+                app,
+                Op::Assignment(AssignmentOp::SetRow(p, opt_subj, group_students.clone())),
+                "assign option subject"
+            );
+        }
+
+        let incompat_window = SlotWithDuration::new(
+            SlotStart {
+                weekday: Weekday(day),
+                start_time: WholeMinuteTime::new(
+                    chrono::NaiveTime::from_hms_opt(hour, 0, 0).unwrap(),
+                )
+                .unwrap(),
+            },
+            NonZeroMinutes::new(60).unwrap(),
+        )
+        .unwrap();
+        apply_ok!(
+            app,
+            Op::Incompat(IncompatOp::Add(Incompatibility {
+                subject_id: opt_subj,
+                name: format!("Incompat {opt_name}"),
+                slots: vec![incompat_window],
+                minimum_free_slots: nz(1),
+                week_pattern_id: None,
+                level: IncompatLevel::Hard,
+            })),
+            "add hard incompat"
+        );
+    }
+
+    let params = app.get_data().get_inner_data().params.clone();
+    let mut colloscope = Colloscope::default();
+    let placements: BTreeMap<_, _> = students
+        .iter()
+        .enumerate()
+        .map(|(i, &st)| (st, (i / 3) as u32))
+        .collect();
+    colloscope.set_group_list(gl, placements);
+
+    InnerData {
+        params,
+        colloscope,
+        ..Default::default()
+    }
+}
+
+#[test]
+fn tight_coupled_synthetic_class_finds_valid_solution() {
+    let inner = build_tight_coupled_synthetic_class();
+    let params = &inner.params;
+
+    let solve_cfg = SolveConfig::default().sanitize(params);
+    let fixed_groups = solve_cfg.fixed_group_lists(params, &inner.colloscope);
+    let ir = solve_cfg
+        .build_ir(&inner, &mut |_| {})
+        .expect("build_ir succeeds on tight coupled synthetic class");
+
+    let heuristic_cfg = HeuristicConfig {
+        stop_on_first_solution: true,
+        time_limit_ms: Some(15_000),
+        ..Default::default()
+    };
+    let cancel = CancelToken::new();
+
+    let t0 = Instant::now();
+    let outcome = solve_configured_ir(params, &ir, &heuristic_cfg, &cancel)
+        .expect("solve_configured_ir succeeds");
+    let elapsed = t0.elapsed();
+
+    println!(
+        "[tight_coupled_synthetic_class] status={:?} elapsed={:.1}ms nodes={} backtracks={} props={} rollbacks={} restarts={} presolved={}/{} obj={:?}",
+        outcome.status,
+        elapsed.as_secs_f64() * 1000.0,
+        outcome.stats.nodes,
+        outcome.stats.backtracks,
+        outcome.stats.propagations,
+        outcome.stats.inter_epoch_rollbacks,
+        outcome.stats.restarts,
+        outcome.stats.presolved_constraints,
+        outcome.stats.original_constraints,
+        outcome.stats.best_objective,
+    );
+
+    assert_eq!(outcome.status, SolveStatus::FirstSolutionFound);
+    let sol = outcome
+        .best_solution
+        .as_ref()
+        .expect("tight coupled synthetic class must find a valid solution");
+
+    // 1. CompiledEvaluator exact feasibility & objective verification.
+    let ir_eval = ir.compile_evaluator();
+    let mut scratch = ir_eval.new_scratch();
+    assert!(
+        ir_eval
+            .is_feasible(&sol.base_values, &mut scratch)
+            .expect("is_feasible succeeds"),
+        "solution must be feasible according to CompiledEvaluator"
+    );
+    let ir_obj = ir_eval
+        .eval_objective(&sol.base_values, &mut scratch)
+        .expect("eval_objective succeeds");
+    assert!(
+        (sol.objective - ir_obj).abs() < 1e-6,
+        "solution objective {} != CompiledEvaluator objective {}",
+        sol.objective,
+        ir_obj
+    );
+
+    // 2. Decode into Colloscope.
+    let colloscope = decode_ir_solution(params, &ir, &fixed_groups, &sol.base_values)
+        .expect("decoded tight coupled solution must be structurally valid");
+
+    // 3. ConfiguredColloscopeEvaluator compatibility & 0 hard violations.
+    let cfg_eval = ConfiguredColloscopeEvaluator::new(params, &ir, &fixed_groups);
+    cfg_eval
+        .validate_compatible(params, &colloscope, &fixed_groups)
+        .expect("decoded colloscope is compatible with params and fixed group lists");
+    let cfg_blame = cfg_eval.check(&colloscope);
+    assert!(
+        cfg_blame.is_empty(),
+        "expected 0 hard violations on ConfiguredColloscopeEvaluator, got {}: {:?}",
+        cfg_blame.len(),
+        cfg_blame.iter().take(5).collect::<Vec<_>>()
+    );
+
+    // 4. Full ColloscopeEvaluator: 0 hard violations & exact objective match.
+    let full_eval = ColloscopeEvaluator::new_with_mode(params, BuildMode::Full);
+    let full_blame = full_eval.check(&colloscope);
+    assert!(
+        full_blame.is_empty(),
+        "expected 0 hard violations on ColloscopeEvaluator, got {}: {:?}",
+        full_blame.len(),
+        full_blame.iter().take(5).collect::<Vec<_>>()
+    );
+    let full_obj = full_eval.eval_objective(&colloscope);
+    assert!(
+        (sol.objective - full_obj).abs() < 1e-6,
+        "solution objective {} != ColloscopeEvaluator objective {}",
+        sol.objective,
+        full_obj
+    );
+
+    // 5. Verify Subject 1 has 0 interrogations on week index 9 (excluded by pause WeekPattern).
+    let pause_week_id = params.walk_weeks().nth(9).expect("week index 9 exists").1;
+    let subj1_id = params
+        .subjects
+        .ordered_subject_list
+        .iter()
+        .find(|(_, s)| s.parameters.name == "Subject1")
+        .map(|(id, _)| id)
+        .expect("Subject1 exists");
+    let mut subj1_slot_count = 0usize;
+    for (slot_id, slot) in params.slots.all_slots() {
+        if slot.subject_id == subj1_id {
+            subj1_slot_count += 1;
+            let assigned = colloscope.interrogation(*slot_id, pause_week_id);
+            assert!(
+                assigned.is_none_or(|gs| gs.is_empty()),
+                "Subject1 slot {slot_id:?} must have 0 interrogations on paused week 9, got {assigned:?}"
+            );
+        }
+    }
+    assert_eq!(subj1_slot_count, 6, "Subject1 must have 6 slots");
+}
+
 fn fmt_ms(d: Duration) -> String {
     format!("{:.2} ms", d.as_secs_f64() * 1000.0)
 }
@@ -1372,6 +1787,16 @@ fn bench_hogwarts_and_synthetic_48s_release() {
         "synthetic_48s_5subj_16g_30w_hard_all_windows (fixed groups)",
         &synthetic,
         synth_cfg,
+        10_000,
+    );
+
+    // 4. Tight coupled synthetic 33-student class (fixed group lists)
+    let tight_synthetic = build_tight_coupled_synthetic_class();
+    let tight_cfg = SolveConfig::default().sanitize(&tight_synthetic.params);
+    bench_scenario(
+        "tight_coupled_synthetic_33s_4subj_11g_20w (fixed groups)",
+        &tight_synthetic,
+        tight_cfg,
         10_000,
     );
 }
