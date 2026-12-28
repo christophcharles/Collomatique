@@ -4,12 +4,13 @@
 
 use std::collections::VecDeque;
 use std::hash::Hash;
+use std::ops::ControlFlow;
 
 use collomatique_model_ir::{BaseVarId, CompiledEvaluator, IrModel};
 
 use crate::clock::MonotonicClock;
 use crate::compile::{CompiledProblem, ConstraintIdx, PropBoolLit, PropExtraDef, PropNodeId};
-use crate::objective::{ObjEvalScratch, ObjectiveIndex, demand_pressure};
+use crate::objective::{ObjEvalScratch, ObjectiveIndex, demand_pressure, scarcity_penalty};
 use crate::propagator::{ConflictSource, Propagator};
 use crate::rng::Prng;
 use crate::trail::BoundTrail;
@@ -38,6 +39,13 @@ const MAX_ANYTIME_NOISE_FACTOR: f64 = 0.60;
 const MAX_LOCAL_NOISE_BOOST: f64 = 0.45;
 const LOCAL_NOISE_STEP: f64 = 0.10;
 const MAX_LUBY_DEPTH_MULT: u64 = 4;
+
+const MRV_DEMAND_WEIGHT: f64 = 1.25;
+const MRV_SCARCITY_WEIGHT: f64 = 0.80;
+const MRV_NOISE_SCALE: f64 = 0.5;
+const FALLBACK_SCARCITY_WEIGHT: f64 = 0.25;
+const FALLBACK_SCARCITY_DEMAND_CAP_RATIO: f64 = 0.5;
+const FALLBACK_SCARCITY_MAX_OBJ_RATIO: f64 = 0.40;
 
 /// Public facade for the incremental epoch-based IR heuristic solver.
 pub struct HeuristicSolver;
@@ -380,8 +388,10 @@ where
                 entering_epoch = false;
             }
 
-            // 2d. Select next unfixed variable in current epoch (MRV + dom/wdeg).
-            let Some(node) = self.select_variable(self.current_epoch) else {
+            // 2d. Select next branching decision in current epoch
+            //     (Pass 1: Demand-Constraint MRV + LCV; Pass 2: dom/wdeg + LCV fallback).
+            let Some((node, first_branch, alt_branch)) = self.select_branch(self.current_epoch)
+            else {
                 // All variables in current_epoch are fixed: advance cleanly to next epoch.
                 self.consecutive_epoch_failures[self.current_epoch] = 0;
                 self.local_noise_boost[self.current_epoch] = 0.0;
@@ -394,7 +404,6 @@ where
                 break SolveStatus::Stopped;
             }
 
-            let (first_branch, alt_branch) = self.choose_branches(node);
             let level_before = self.prop.current_level();
             self.choice_stack.push(ChoiceFrame {
                 epoch_idx: self.current_epoch,
@@ -639,8 +648,36 @@ where
             });
     }
 
-    /// MRV + `dom/wdeg` variable selection inside `epoch`.
-    fn select_variable(&mut self, epoch: usize) -> Option<PropNodeId> {
+    #[inline]
+    fn next_bfs_stamp(&mut self) -> u32 {
+        if self.bfs_gen == u32::MAX {
+            self.bfs_seen_gen.fill(0);
+            self.bfs_gen = 1;
+        } else {
+            self.bfs_gen += 1;
+        }
+        self.bfs_gen
+    }
+
+    #[inline]
+    fn epoch_jitter_scale(&self, epoch: usize) -> f64 {
+        if self.stats.restarts > 0 {
+            let phase = ((self.stats.restarts - 1) % 4) as usize;
+            (JITTER_CYCLE[phase] + 0.08 * self.local_noise_boost[epoch]).min(0.20)
+        } else if self.local_noise_boost[epoch] > 0.0 {
+            (0.08 * self.local_noise_boost[epoch]).min(0.15)
+        } else {
+            0.0
+        }
+    }
+
+    /// Unified branching selection inside `epoch`:
+    /// 1. Advance `first_unfixed[epoch]`; return `None` if all variables are fixed.
+    /// 2. Pass 1: Demand-Constraint MRV ("DLX-like") on the tightest active closing demand
+    ///    constraint, scoring its reachable free candidates with marginal objective,
+    ///    demand pressure, LCV `scarcity_penalty`, and bounded noise.
+    /// 3. Pass 2: Fallback `dom/wdeg` + LCV-enriched `choose_branches`.
+    fn select_branch(&mut self, epoch: usize) -> Option<(PropNodeId, BranchAction, BranchAction)> {
         let vars = &self.compiled.epochs[epoch].vars;
         let mut cursor = self.first_unfixed[epoch];
         while cursor < vars.len() && self.prop.state.is_fixed(vars[cursor]) {
@@ -651,14 +688,135 @@ where
             return None;
         }
 
-        let jitter_scale = if self.stats.restarts > 0 {
-            let phase = ((self.stats.restarts - 1) % 4) as usize;
-            (JITTER_CYCLE[phase] + 0.08 * self.local_noise_boost[epoch]).min(0.20)
-        } else if self.local_noise_boost[epoch] > 0.0 {
-            (0.08 * self.local_noise_boost[epoch]).min(0.15)
+        if let Some(branch) = self.select_demand_mrv_branch(epoch) {
+            return Some(branch);
+        }
+
+        let node = self.select_variable_wdeg(epoch, cursor)?;
+        let (first_branch, alt_branch) = self.choose_branches(node);
+        Some((node, first_branch, alt_branch))
+    }
+
+    /// Pass 1: Demand-Constraint MRV ("DLX-like") variable + value selection.
+    fn select_demand_mrv_branch(
+        &mut self,
+        epoch: usize,
+    ) -> Option<(PropNodeId, BranchAction, BranchAction)> {
+        let demand_constraints = self.compiled.epoch_demand_constraints(epoch);
+        if demand_constraints.is_empty() {
+            return None;
+        }
+
+        let jitter_scale = self.epoch_jitter_scale(epoch);
+        let mut best_c: Option<ConstraintIdx> = None;
+        let mut best_c_score = f64::INFINITY;
+
+        for &c in demand_constraints {
+            let cc = self.compiled.constraints[c.index()];
+            if let Some(cond) = cc.cond
+                && prop_lit_bounds(&self.prop.state, cond).0 != 1
+            {
+                continue;
+            }
+            if self.prop.state.max_act[c.index()] <= cc.rhs {
+                continue;
+            }
+            let slack = cc
+                .rhs
+                .saturating_sub(self.prop.state.min_act[c.index()])
+                .max(0);
+            let w = self.constraint_weights[c.index()];
+            let mut c_score = ((slack as f64) + 1.0) / (w + 1e-6);
+            if jitter_scale > 0.0 {
+                c_score *= 1.0 + jitter_scale * (self.rng.next_f64_unit() - 0.5);
+            }
+            if c_score >= best_c_score {
+                continue;
+            }
+            if has_free_demand_candidate(self.compiled, &self.prop.state, c, epoch) {
+                best_c_score = c_score;
+                best_c = Some(c);
+            }
+        }
+
+        let best_c = best_c?;
+        let stamp = self.next_bfs_stamp();
+        let mrv_candidate_noise = MRV_NOISE_SCALE * self.effective_noise_amp(0.0, 0.0);
+
+        let model = self.model;
+        let compiled = self.compiled;
+        let state = &self.prop.state;
+        let obj_index = self.obj_index;
+        let obj_scratch = &mut self.obj_scratch;
+        let rng = &mut self.rng;
+        let bfs_seen_gen = &mut self.bfs_seen_gen;
+
+        let mut best_v: Option<PropNodeId> = None;
+        let mut best_v_score = f64::INFINITY;
+        for_each_demand_candidate(
+            compiled,
+            state,
+            best_c,
+            epoch,
+            bfs_seen_gen,
+            stamp,
+            |cand| {
+                let score = eval_mrv_candidate_score(
+                    model,
+                    compiled,
+                    state,
+                    obj_index,
+                    obj_scratch,
+                    rng,
+                    cand,
+                    mrv_candidate_noise,
+                );
+                if score < best_v_score {
+                    best_v_score = score;
+                    best_v = Some(cand);
+                }
+            },
+        );
+
+        let best_v = best_v?;
+        let idx = best_v.index();
+        let lo = self.prop.state.lb[idx];
+        let hi = self.prop.state.ub[idx];
+        debug_assert!(lo < hi);
+
+        let flipped = self.phase_flip[idx];
+        self.phase_flip[idx] = false;
+        let prefer_hi = !flipped;
+
+        let span = (hi as i128) - (lo as i128);
+        let (first_branch, alt_branch) = if span == 1 {
+            if prefer_hi {
+                (BranchAction::Assign(hi), BranchAction::Assign(lo))
+            } else {
+                (BranchAction::Assign(lo), BranchAction::Assign(hi))
+            }
         } else {
-            0.0
+            let mid = ((lo as i128) + span / 2) as i64;
+            if prefer_hi {
+                (
+                    BranchAction::TightenLb(mid + 1),
+                    BranchAction::TightenUb(mid),
+                )
+            } else {
+                (
+                    BranchAction::TightenUb(mid),
+                    BranchAction::TightenLb(mid + 1),
+                )
+            }
         };
+
+        Some((best_v, first_branch, alt_branch))
+    }
+
+    /// Pass 2 fallback: MRV + `dom/wdeg` variable selection inside `epoch`.
+    fn select_variable_wdeg(&mut self, epoch: usize, cursor: usize) -> Option<PropNodeId> {
+        let vars = &self.compiled.epochs[epoch].vars;
+        let jitter_scale = self.epoch_jitter_scale(epoch);
 
         let mut best_node = None;
         let mut best_score = f64::INFINITY;
@@ -811,7 +969,7 @@ where
     }
 
     /// Value / bisection ordering combining marginal objective score, inter-epoch
-    /// demand pressure, scaled noise, and one-shot conflict phase flip.
+    /// demand pressure, LCV `scarcity_penalty`, scaled noise, and one-shot conflict phase flip.
     fn choose_branches(&mut self, node: PropNodeId) -> (BranchAction, BranchAction) {
         let idx = node.index();
         let lo = self.prop.state.lb[idx];
@@ -822,6 +980,13 @@ where
         let obj_scale = self.obj_index.obj_scale;
         let demand = demand_pressure(self.compiled, &self.prop.state, node);
         let demand_bonus = demand * (2.0 * obj_scale);
+        let scarcity = scarcity_penalty(self.compiled, &self.prop.state, node);
+        let raw_scarcity_cost = scarcity * (FALLBACK_SCARCITY_WEIGHT * obj_scale);
+        let scarcity_cost = if demand > 0.0 {
+            raw_scarcity_cost.min(FALLBACK_SCARCITY_DEMAND_CAP_RATIO * demand_bonus)
+        } else {
+            raw_scarcity_cost.min(FALLBACK_SCARCITY_MAX_OBJ_RATIO * obj_scale)
+        };
         let noise_amp = self.effective_noise_amp(demand, demand_bonus);
 
         let flipped = self.phase_flip[idx];
@@ -845,7 +1010,8 @@ where
                 hi,
             );
             let score_lo = obj_lo + self.rng.next_f64_unit() * noise_amp;
-            let score_hi = obj_hi - demand_bonus + self.rng.next_f64_unit() * noise_amp;
+            let score_hi =
+                obj_hi - demand_bonus + scarcity_cost + self.rng.next_f64_unit() * noise_amp;
 
             let mut prefer_hi = score_hi < score_lo;
             if flipped {
@@ -879,7 +1045,8 @@ where
                 rep_hi,
             );
             let score_lo = obj_lo + self.rng.next_f64_unit() * noise_amp;
-            let score_hi = obj_hi - demand_bonus + self.rng.next_f64_unit() * noise_amp;
+            let score_hi =
+                obj_hi - demand_bonus + scarcity_cost + self.rng.next_f64_unit() * noise_amp;
 
             let mut prefer_hi = score_hi < score_lo;
             if flipped {
@@ -954,14 +1121,7 @@ where
     fn capture_conflict_vars(&mut self, conflict: ConflictSource) {
         self.last_conflict_vars.clear();
         self.bfs_queue.clear();
-
-        if self.bfs_gen == u32::MAX {
-            self.bfs_seen_gen.fill(0);
-            self.bfs_gen = 1;
-        } else {
-            self.bfs_gen += 1;
-        }
-        let stamp = self.bfs_gen;
+        let stamp = self.next_bfs_stamp();
 
         match conflict {
             ConflictSource::RootInfeasible => return,
@@ -1151,6 +1311,140 @@ fn prop_lit_bounds(state: &BoundTrail, lit: PropBoolLit) -> (i64, i64) {
     } else {
         (1 - hi, 1 - lo)
     }
+}
+
+#[inline]
+fn is_free_base_in_epoch(
+    compiled: &CompiledProblem,
+    state: &BoundTrail,
+    node: PropNodeId,
+    epoch: usize,
+) -> bool {
+    let idx = node.index();
+    idx < compiled.num_base_vars && compiled.var_epoch[idx] == epoch && !state.is_fixed(node)
+}
+
+fn visit_demand_candidates<R>(
+    compiled: &CompiledProblem,
+    state: &BoundTrail,
+    c: ConstraintIdx,
+    epoch: usize,
+    mut on_candidate: impl FnMut(PropNodeId) -> ControlFlow<R>,
+) -> ControlFlow<R> {
+    for &(node, _) in compiled.constraint_terms(c) {
+        let n_idx = node.index();
+        if n_idx < compiled.num_base_vars {
+            if compiled.var_epoch[n_idx] == epoch && !state.is_fixed(node) {
+                on_candidate(node)?;
+            }
+        } else if compiled.node_max_epoch[n_idx] == epoch && !state.is_fixed(node) {
+            let e_idx = n_idx - compiled.num_base_vars;
+            match compiled.extra_defs[e_idx] {
+                PropExtraDef::BoolOr { start, len } | PropExtraDef::BoolAnd { start, len } => {
+                    for &lit in compiled.extra_lits(start, len) {
+                        if !lit.negated && is_free_base_in_epoch(compiled, state, lit.node, epoch) {
+                            on_candidate(lit.node)?;
+                        }
+                    }
+                }
+                PropExtraDef::BoolDot { start, len } => {
+                    for &(a, b) in compiled.extra_pairs(start, len) {
+                        if !a.negated
+                            && prop_lit_bounds(state, b).1 == 1
+                            && is_free_base_in_epoch(compiled, state, a.node, epoch)
+                        {
+                            on_candidate(a.node)?;
+                        }
+                        if !b.negated
+                            && prop_lit_bounds(state, a).1 == 1
+                            && is_free_base_in_epoch(compiled, state, b.node, epoch)
+                        {
+                            on_candidate(b.node)?;
+                        }
+                    }
+                }
+                PropExtraDef::Reify(_)
+                | PropExtraDef::IntMin { .. }
+                | PropExtraDef::IntMax { .. }
+                | PropExtraDef::MaxZero(_)
+                | PropExtraDef::Abs(_) => {}
+            }
+        }
+    }
+    ControlFlow::Continue(())
+}
+
+#[inline]
+fn has_free_demand_candidate(
+    compiled: &CompiledProblem,
+    state: &BoundTrail,
+    c: ConstraintIdx,
+    epoch: usize,
+) -> bool {
+    visit_demand_candidates(compiled, state, c, epoch, |_| ControlFlow::Break(())).is_break()
+}
+
+fn for_each_demand_candidate(
+    compiled: &CompiledProblem,
+    state: &BoundTrail,
+    c: ConstraintIdx,
+    epoch: usize,
+    bfs_seen_gen: &mut [u32],
+    stamp: u32,
+    mut f: impl FnMut(PropNodeId),
+) {
+    let _ = visit_demand_candidates(compiled, state, c, epoch, |cand| {
+        let idx = cand.index();
+        if bfs_seen_gen[idx] != stamp {
+            bfs_seen_gen[idx] = stamp;
+            f(cand);
+        }
+        ControlFlow::<()>::Continue(())
+    });
+}
+
+#[allow(clippy::too_many_arguments)]
+fn eval_mrv_candidate_score<B: Hash + Eq, E: Hash + Eq, C, O>(
+    model: &IrModel<B, E, C, O>,
+    compiled: &CompiledProblem,
+    state: &BoundTrail,
+    obj_index: &ObjectiveIndex,
+    obj_scratch: &mut ObjEvalScratch,
+    rng: &mut Prng,
+    node: PropNodeId,
+    mrv_candidate_noise: f64,
+) -> f64 {
+    let idx = node.index();
+    let lo = state.lb[idx];
+    let hi = state.ub[idx];
+    debug_assert!(lo < hi);
+
+    let span = (hi as i128) - (lo as i128);
+    let (rep_lo, rep_hi) = if span == 1 {
+        (lo, hi)
+    } else {
+        let mid = ((lo as i128) + span / 2) as i64;
+        let rep_lo = ((lo as i128) + ((mid as i128) - (lo as i128)) / 2) as i64;
+        let rep_hi = ((mid as i128 + 1) + ((hi as i128) - (mid as i128 + 1)) / 2) as i64;
+        (rep_lo, rep_hi)
+    };
+
+    let obj_lo = obj_scratch.eval_var_atoms(model, compiled, state, obj_index, node, rep_lo);
+    let obj_hi = obj_scratch.eval_var_atoms(model, compiled, state, obj_index, node, rep_hi);
+    let delta_obj = obj_hi - obj_lo;
+
+    let obj_scale = obj_index.obj_scale;
+    let demand = demand_pressure(compiled, state, node);
+    let scarcity = scarcity_penalty(compiled, state, node);
+    let noise = if mrv_candidate_noise > 0.0 {
+        rng.next_f64_unit() * mrv_candidate_noise
+    } else {
+        0.0
+    };
+
+    delta_obj - demand * (MRV_DEMAND_WEIGHT * obj_scale)
+        + scarcity * (MRV_SCARCITY_WEIGHT * obj_scale)
+        + noise
 }
 
 #[cfg(test)]
@@ -1460,6 +1754,233 @@ mod tests {
         assert_eq!(
             luby_depth_multiplier(num_epochs + 10, num_epochs),
             MAX_LUBY_DEPTH_MULT
+        );
+    }
+
+    #[test]
+    fn demand_mrv_selects_tightest_slack_and_lowest_scarcity_candidate_and_respects_phase_flip() {
+        use crate::types::Epoch;
+        use collomatique_model_ir::{ConstraintExpr, IrBuilder, LinPred, NodeId, VarKind};
+
+        let mut b: IrBuilder<String, &str, String> = IrBuilder::new();
+        // Loose demand constraint in epoch 0: sum_{i=0..7} l_i >= 1 (slack = 6).
+        let loose: Vec<_> = (0..7)
+            .map(|i| b.declare_base_var(format!("l_{i}"), VarKind::Bool).unwrap())
+            .collect();
+        let e_loose = b.lin_expr(
+            loose
+                .iter()
+                .map(|&v| (NodeId::Base(v), 1))
+                .collect::<Vec<_>>(),
+            0,
+        );
+        b.add_constraint(
+            ConstraintExpr::Linear(LinPred::geq(e_loose, 1)),
+            "loose_dem".into(),
+        );
+
+        // Tight demand constraint in epoch 0: t0 + t1 >= 1 (slack = 1).
+        let t0 = b.declare_base_var("t0".into(), VarKind::Bool).unwrap();
+        let t1 = b.declare_base_var("t1".into(), VarKind::Bool).unwrap();
+        let e_tight = b.lin_expr([(NodeId::Base(t0), 1), (NodeId::Base(t1), 1)], 0);
+        b.add_constraint(
+            ConstraintExpr::Linear(LinPred::geq(e_tight, 1)),
+            "tight_dem".into(),
+        );
+
+        // Make t0 scarce via a 5-epoch global quota <= 1 while t1 is unconstrained.
+        let mut q_vars = vec![t0];
+        for w in 1..5 {
+            q_vars.push(b.declare_base_var(format!("q_{w}"), VarKind::Bool).unwrap());
+        }
+        let e_quota = b.lin_expr(
+            q_vars
+                .iter()
+                .map(|&v| (NodeId::Base(v), 1))
+                .collect::<Vec<_>>(),
+            0,
+        );
+        b.add_constraint(
+            ConstraintExpr::Linear(LinPred::leq(e_quota, 1)),
+            "t0_quota".into(),
+        );
+
+        let model = b.build().unwrap();
+        let mut ep0_vars = loose;
+        ep0_vars.push(t0);
+        ep0_vars.push(t1);
+        let mut epochs = vec![Epoch {
+            label: "E0".into(),
+            vars: ep0_vars,
+            visual_week: Some(0),
+        }];
+        for (w, &qv) in q_vars.iter().enumerate().skip(1) {
+            epochs.push(Epoch {
+                label: format!("E{w}"),
+                vars: vec![qv],
+                visual_week: Some(w),
+            });
+        }
+
+        let config = HeuristicConfig {
+            initial_noise: 0.0,
+            ..Default::default()
+        };
+        let compiled = CompiledProblem::compile(&model, &EpochPlan { epochs }).unwrap();
+        let obj_index = ObjectiveIndex::build(&model, &compiled);
+        let evaluator = CompiledEvaluator::from_model(&model);
+        let mut engine = SearchEngine::new(&model, &compiled, &obj_index, &evaluator, &config);
+        engine.prop.propagate_root(&compiled).unwrap();
+
+        let n_t1 = PropNodeId::new(t1.as_u32());
+        let first = engine.select_branch(0);
+        assert_eq!(
+            first,
+            Some((n_t1, BranchAction::Assign(1), BranchAction::Assign(0))),
+            "expected MRV to pick tightest demand and lowest-scarcity candidate t1"
+        );
+
+        // One-shot phase_flip reverses the branch pair and resets the flag.
+        engine.phase_flip[n_t1.index()] = true;
+        let flipped = engine.select_branch(0);
+        assert_eq!(
+            flipped,
+            Some((n_t1, BranchAction::Assign(0), BranchAction::Assign(1)))
+        );
+        assert!(!engine.phase_flip[n_t1.index()]);
+
+        // Verify integer bisection (span > 1) and phase_flip under Demand-Constraint MRV.
+        let mut bi: IrBuilder<&str, &str, &str> = IrBuilder::new();
+        let iv0 = bi
+            .declare_base_var("iv0", VarKind::Int { min: 0, max: 10 })
+            .unwrap();
+        let iv1 = bi
+            .declare_base_var("iv1", VarKind::Int { min: 0, max: 10 })
+            .unwrap();
+        let e_int = bi.lin_expr([(NodeId::Base(iv0), 1), (NodeId::Base(iv1), 1)], 0);
+        bi.add_constraint(ConstraintExpr::Linear(LinPred::geq(e_int, 5)), "int_dem");
+        let int_model = bi.build().unwrap();
+        let int_compiled =
+            CompiledProblem::compile(&int_model, &EpochPlan::single(&int_model)).unwrap();
+        let int_obj = ObjectiveIndex::build(&int_model, &int_compiled);
+        let int_eval = CompiledEvaluator::from_model(&int_model);
+        let mut int_engine =
+            SearchEngine::new(&int_model, &int_compiled, &int_obj, &int_eval, &config);
+        int_engine.prop.propagate_root(&int_compiled).unwrap();
+
+        let (iv_node, b1, b2) = int_engine.select_branch(0).expect("int branch");
+        assert_eq!(
+            (b1, b2),
+            (BranchAction::TightenLb(6), BranchAction::TightenUb(5))
+        );
+        int_engine.phase_flip[iv_node.index()] = true;
+        let (iv_node2, fb1, fb2) = int_engine.select_branch(0).expect("flipped int branch");
+        assert_eq!(iv_node2, iv_node);
+        assert_eq!(
+            (fb1, fb2),
+            (BranchAction::TightenUb(5), BranchAction::TightenLb(6))
+        );
+        assert!(!int_engine.phase_flip[iv_node.index()]);
+    }
+
+    #[test]
+    fn demand_mrv_1hop_bool_dot_collects_only_alive_positive_candidates() {
+        use crate::types::Epoch;
+        use collomatique_model_ir::{
+            BoolLit, ConstraintExpr, IrBuilder, LinPred, NodeId, ObjectiveWeight, VarKind,
+        };
+
+        let mut b: IrBuilder<&str, &str, &str, &str> = IrBuilder::new();
+        // Epoch 0 partners.
+        let p_dead = b.declare_base_var("p_dead", VarKind::Bool).unwrap();
+        let p_alive = b.declare_base_var("p_alive", VarKind::Bool).unwrap();
+        // Epoch 1 candidate variables.
+        let x_dead = b.declare_base_var("x_dead", VarKind::Bool).unwrap();
+        let x_neg = b.declare_base_var("x_neg", VarKind::Bool).unwrap();
+        let x_alive = b.declare_base_var("x_alive", VarKind::Bool).unwrap();
+
+        // Give x_dead and x_neg huge negative objective so if either were wrongly collected,
+        // it would strictly outscore x_alive (which has positive objective +10).
+        let e_od = b.lin_expr([(NodeId::Base(x_dead), 1)], 0);
+        b.add_objective_tagged(ObjectiveWeight::integer(-1000), e_od, "prefer_dead");
+        let e_on = b.lin_expr([(NodeId::Base(x_neg), 1)], 0);
+        b.add_objective_tagged(ObjectiveWeight::integer(-1000), e_on, "prefer_neg");
+        let e_oa = b.lin_expr([(NodeId::Base(x_alive), 1)], 0);
+        b.add_objective_tagged(ObjectiveWeight::integer(10), e_oa, "penalize_alive");
+
+        // BoolDot extras closing in epoch 1:
+        // d0 contains a dead pair (p_dead, x_dead), a negated literal (p_alive, !x_neg),
+        // and the alive positive pair (p_alive, x_alive).
+        // d1 also references (p_alive, x_alive) to exercise bfs_seen_gen deduplication.
+        let d0_def = b.extra_bool_dot([
+            (
+                BoolLit::Pos(NodeId::Base(p_dead)),
+                BoolLit::Pos(NodeId::Base(x_dead)),
+            ),
+            (
+                BoolLit::Pos(NodeId::Base(p_alive)),
+                BoolLit::Neg(NodeId::Base(x_neg)),
+            ),
+            (
+                BoolLit::Pos(NodeId::Base(p_alive)),
+                BoolLit::Pos(NodeId::Base(x_alive)),
+            ),
+        ]);
+        let d0 = b.define_extra("d0", d0_def).unwrap();
+        let d1_def = b.extra_bool_dot([(
+            BoolLit::Pos(NodeId::Base(p_alive)),
+            BoolLit::Pos(NodeId::Base(x_alive)),
+        )]);
+        let d1 = b.define_extra("d1", d1_def).unwrap();
+
+        let e_dem = b.lin_expr([(NodeId::Extra(d0), 1), (NodeId::Extra(d1), 1)], 0);
+        b.add_constraint(ConstraintExpr::Linear(LinPred::geq(e_dem, 1)), "dot_dem");
+
+        let model = b.build().unwrap();
+        let plan = EpochPlan {
+            epochs: vec![
+                Epoch {
+                    label: "E0".into(),
+                    vars: vec![p_dead, p_alive],
+                    visual_week: Some(0),
+                },
+                Epoch {
+                    label: "E1".into(),
+                    vars: vec![x_dead, x_neg, x_alive],
+                    visual_week: Some(1),
+                },
+            ],
+        };
+        let config = HeuristicConfig {
+            initial_noise: 0.0,
+            ..Default::default()
+        };
+        let compiled = CompiledProblem::compile(&model, &plan).unwrap();
+        let obj_index = ObjectiveIndex::build(&model, &compiled);
+        let evaluator = CompiledEvaluator::from_model(&model);
+        let mut engine = SearchEngine::new(&model, &compiled, &obj_index, &evaluator, &config);
+        engine.prop.propagate_root(&compiled).unwrap();
+
+        // Fix epoch 0 partners: p_dead = 0, p_alive = 1.
+        engine.prop.push_level();
+        engine
+            .prop
+            .assign_and_propagate(&compiled, PropNodeId::new(p_dead.as_u32()), 0)
+            .unwrap();
+        engine
+            .prop
+            .assign_and_propagate(&compiled, PropNodeId::new(p_alive.as_u32()), 1)
+            .unwrap();
+
+        let chosen = engine.select_branch(1);
+        assert_eq!(
+            chosen,
+            Some((
+                PropNodeId::new(x_alive.as_u32()),
+                BranchAction::Assign(1),
+                BranchAction::Assign(0),
+            )),
+            "1-hop BoolDot MRV must skip dead-partner and negated candidates and pick x_alive"
         );
     }
 }

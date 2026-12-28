@@ -188,6 +188,11 @@ pub struct CompiledProblem {
     pub node_max_epoch: Vec<usize>,
     /// Latest epoch among all nodes referenced by each compiled constraint (condition + terms).
     pub constraint_max_epoch: Vec<usize>,
+    /// Per-epoch CSR of pure lower-bound constraints (`all coeff < 0`, `terms_len >= 2`)
+    /// closing at epoch `ep` (`constraint_max_epoch[c] == ep`) and reaching at least one
+    /// base variable in `ep` directly or via a 1-hop positive monotone extra.
+    pub epoch_demand_constraints_offsets: Vec<u32>,
+    pub epoch_demand_constraints: Vec<ConstraintIdx>,
 }
 
 impl CompiledProblem {
@@ -593,6 +598,96 @@ impl CompiledProblem {
             constraint_max_epoch.push(max_ep);
         }
 
+        // Build per-epoch CSR of pure lower-bound closing constraints (`all coeff < 0`,
+        // `terms_len >= 2`) reaching at least one base variable in `ep` directly or via
+        // a 1-hop positive monotone extra (`BoolOr`, `BoolAnd`, `BoolDot`).
+        let num_epochs = epochs.len();
+        let mut demand_counts = vec![0u32; num_epochs];
+        let mut eligible_demands: Vec<(usize, ConstraintIdx)> = Vec::new();
+        if num_epochs > 0 {
+            for (idx, cc) in constraints.iter().enumerate() {
+                if cc.terms_len < 2 {
+                    continue;
+                }
+                let ep = constraint_max_epoch[idx];
+                if ep >= num_epochs {
+                    continue;
+                }
+                let start = cc.terms_start as usize;
+                let end = start + cc.terms_len as usize;
+                let terms = &c_terms[start..end];
+                if !terms.iter().all(|&(_, coeff)| coeff < 0) {
+                    continue;
+                }
+                let reaches_ep_base = terms.iter().any(|&(node, _)| {
+                    let n_idx = node.index();
+                    if n_idx < num_base_vars {
+                        var_epoch[n_idx] == ep
+                    } else if node_max_epoch[n_idx] == ep {
+                        let e_idx = n_idx - num_base_vars;
+                        match extra_defs[e_idx] {
+                            PropExtraDef::BoolOr { start, len }
+                            | PropExtraDef::BoolAnd { start, len } => {
+                                let s = start as usize;
+                                e_lits[s..s + len as usize].iter().any(|&lit| {
+                                    !lit.negated
+                                        && lit.node.index() < num_base_vars
+                                        && var_epoch[lit.node.index()] == ep
+                                })
+                            }
+                            PropExtraDef::BoolDot { start, len } => {
+                                let s = start as usize;
+                                e_pairs[s..s + len as usize].iter().any(|&(a, b)| {
+                                    (!a.negated
+                                        && a.node.index() < num_base_vars
+                                        && var_epoch[a.node.index()] == ep)
+                                        || (!b.negated
+                                            && b.node.index() < num_base_vars
+                                            && var_epoch[b.node.index()] == ep)
+                                })
+                            }
+                            PropExtraDef::Reify(_)
+                            | PropExtraDef::IntMin { .. }
+                            | PropExtraDef::IntMax { .. }
+                            | PropExtraDef::MaxZero(_)
+                            | PropExtraDef::Abs(_) => false,
+                        }
+                    } else {
+                        false
+                    }
+                });
+                if reaches_ep_base {
+                    demand_counts[ep] = demand_counts[ep]
+                        .checked_add(1)
+                        .expect("epoch_demand_constraints exceeds u32::MAX");
+                    eligible_demands.push((
+                        ep,
+                        ConstraintIdx::new(
+                            u32::try_from(idx).expect("constraints exceed u32::MAX"),
+                        ),
+                    ));
+                }
+            }
+        }
+
+        let mut epoch_demand_constraints_offsets = Vec::with_capacity(num_epochs + 1);
+        let mut demand_offset = 0u32;
+        for &count in &demand_counts {
+            epoch_demand_constraints_offsets.push(demand_offset);
+            demand_offset = demand_offset
+                .checked_add(count)
+                .expect("epoch_demand_constraints exceeds u32::MAX");
+        }
+        epoch_demand_constraints_offsets.push(demand_offset);
+
+        let mut epoch_demand_constraints = vec![ConstraintIdx::new(0); demand_offset as usize];
+        let mut demand_cursor = epoch_demand_constraints_offsets[..num_epochs].to_vec();
+        for (ep, c_idx) in eligible_demands {
+            let pos = demand_cursor[ep] as usize;
+            epoch_demand_constraints[pos] = c_idx;
+            demand_cursor[ep] += 1;
+        }
+
         Ok(Self {
             num_base_vars,
             num_prop_nodes,
@@ -619,6 +714,8 @@ impl CompiledProblem {
             node_fwd_extras,
             node_max_epoch,
             constraint_max_epoch,
+            epoch_demand_constraints_offsets,
+            epoch_demand_constraints,
         })
     }
 
@@ -661,6 +758,13 @@ impl CompiledProblem {
         let cc = self.constraints[c.index()];
         let start = cc.terms_start as usize;
         &self.c_terms[start..start + cc.terms_len as usize]
+    }
+
+    #[inline]
+    pub fn epoch_demand_constraints(&self, epoch: usize) -> &[ConstraintIdx] {
+        let start = self.epoch_demand_constraints_offsets[epoch] as usize;
+        let end = self.epoch_demand_constraints_offsets[epoch + 1] as usize;
+        &self.epoch_demand_constraints[start..end]
     }
 
     #[inline]
@@ -1170,5 +1274,149 @@ mod tests {
         assert_eq!(x_entries.len(), 2);
         assert!(x_entries.contains(&(ConstraintIdx::new(0), 0)));
         assert!(x_entries.contains(&(ConstraintIdx::new(0), 1)));
+    }
+
+    #[test]
+    fn epoch_demand_constraints_indexes_pure_negative_closing_constraints_only() {
+        let mut b: IrBuilder<&str, &str, &str> = IrBuilder::new();
+        let x0 = b.declare_base_var("x0", VarKind::Bool).unwrap();
+        let x1 = b.declare_base_var("x1", VarKind::Bool).unwrap();
+        let x2 = b.declare_base_var("x2", VarKind::Bool).unwrap();
+        let y0 = b.declare_base_var("y0", VarKind::Bool).unwrap();
+        let y1 = b.declare_base_var("y1", VarKind::Bool).unwrap();
+        let cond0 = b.declare_base_var("cond0", VarKind::Bool).unwrap();
+
+        // 1. Pure >= closing in epoch 0 -> indexed in epoch 0.
+        let e_geq0 = b.lin_expr([(NodeId::Base(x0), 1), (NodeId::Base(x1), 1)], 0);
+        b.add_constraint(ConstraintExpr::Linear(LinPred::geq(e_geq0, 1)), "geq_ep0");
+
+        // 2. Equality == closing in epoch 0 -> splits into <= (excluded) and >= (indexed in ep 0).
+        let e_eq0 = b.lin_expr([(NodeId::Base(x1), 1), (NodeId::Base(x2), 1)], 0);
+        b.add_constraint(ConstraintExpr::Linear(LinPred::eq(e_eq0, 1)), "eq_ep0");
+
+        // 3. Pure <= closing in epoch 0 -> excluded.
+        let e_leq0 = b.lin_expr([(NodeId::Base(x0), 1), (NodeId::Base(x2), 1)], 0);
+        b.add_constraint(ConstraintExpr::Linear(LinPred::leq(e_leq0, 1)), "leq_ep0");
+
+        // 4. Mixed-sign constraint -> excluded.
+        let e_mix = b.lin_expr([(NodeId::Base(x0), 1), (NodeId::Base(x1), -1)], 0);
+        b.add_constraint(ConstraintExpr::Linear(LinPred::leq(e_mix, 0)), "mix_ep0");
+
+        // 5. Cross-epoch >= closing in epoch 1 -> indexed in epoch 1 only.
+        let e_cross = b.lin_expr([(NodeId::Base(x0), 1), (NodeId::Base(y0), 1)], 0);
+        b.add_constraint(ConstraintExpr::Linear(LinPred::geq(e_cross, 1)), "cross");
+
+        // 6. 1-hop BoolDot closing in epoch 1 -> indexed in epoch 1.
+        let dot0_def = b.extra_bool_dot([(
+            BoolLit::Pos(NodeId::Base(x0)),
+            BoolLit::Pos(NodeId::Base(y0)),
+        )]);
+        let dot0 = b.define_extra("dot0", dot0_def).unwrap();
+        let dot1_def = b.extra_bool_dot([(
+            BoolLit::Pos(NodeId::Base(x1)),
+            BoolLit::Pos(NodeId::Base(y1)),
+        )]);
+        let dot1 = b.define_extra("dot1", dot1_def).unwrap();
+        let e_dot = b.lin_expr([(NodeId::Extra(dot0), 1), (NodeId::Extra(dot1), 1)], 0);
+        b.add_constraint(ConstraintExpr::Linear(LinPred::geq(e_dot, 1)), "dot_ep1");
+
+        // 7. 1-hop BoolOr with ONLY negated epoch-1 literals -> excluded.
+        let neg_or_def = b.extra_bool_or([
+            BoolLit::Neg(NodeId::Base(y0)),
+            BoolLit::Neg(NodeId::Base(y1)),
+        ]);
+        let neg_or = b.define_extra("neg_or", neg_or_def).unwrap();
+        let e_neg_or = b.lin_expr([(NodeId::Extra(neg_or), 1), (NodeId::Base(x0), 1)], 0);
+        b.add_constraint(
+            ConstraintExpr::Linear(LinPred::geq(e_neg_or, 1)),
+            "neg_or_ep1",
+        );
+
+        // 8. 1-hop Reify closing in epoch 1 -> excluded.
+        let ry0 = b.lin_expr([(NodeId::Base(y0), 1)], 0);
+        let reify0 = b
+            .define_extra("reify0", ExtraDef::Reify(LinPred::geq(ry0, 1)))
+            .unwrap();
+        let ry1 = b.lin_expr([(NodeId::Base(y1), 1)], 0);
+        let reify1 = b
+            .define_extra("reify1", ExtraDef::Reify(LinPred::geq(ry1, 1)))
+            .unwrap();
+        let e_reify = b.lin_expr([(NodeId::Extra(reify0), 1), (NodeId::Extra(reify1), 1)], 0);
+        b.add_constraint(
+            ConstraintExpr::Linear(LinPred::geq(e_reify, 1)),
+            "reify_ep1",
+        );
+
+        // 9. Conditional Implies: cond0 (ep 0) => y0 + y1 >= 1 (ep 1) -> indexed in epoch 1.
+        let e_imp_ok = b.lin_expr([(NodeId::Base(y0), 1), (NodeId::Base(y1), 1)], 0);
+        b.add_constraint(
+            ConstraintExpr::Implies {
+                cond: BoolLit::Pos(NodeId::Base(cond0)),
+                target: LinPred::geq(e_imp_ok, 1),
+            },
+            "imp_ok",
+        );
+
+        // 10. Conditional Implies with cond in ep 1 and terms only in ep 0 -> excluded
+        //     because no term reaches ep 1.
+        let e_imp_no_ep1_term = b.lin_expr([(NodeId::Base(x0), 1), (NodeId::Base(x2), 1)], 0);
+        b.add_constraint(
+            ConstraintExpr::Implies {
+                cond: BoolLit::Pos(NodeId::Base(y0)),
+                target: LinPred::geq(e_imp_no_ep1_term, 1),
+            },
+            "imp_no_ep1_term",
+        );
+
+        let model = b.build().unwrap();
+        let plan = EpochPlan {
+            epochs: vec![
+                Epoch {
+                    label: "E0".into(),
+                    vars: vec![x0, x1, x2, cond0],
+                    visual_week: Some(0),
+                },
+                Epoch {
+                    label: "E1".into(),
+                    vars: vec![y0, y1],
+                    visual_week: Some(1),
+                },
+            ],
+        };
+        let compiled = CompiledProblem::compile(&model, &plan).unwrap();
+
+        let ep0 = compiled.epoch_demand_constraints(0);
+        let ep1 = compiled.epoch_demand_constraints(1);
+
+        // Epoch 0: geq_ep0 + negative half of eq_ep0 = 2 constraints.
+        assert_eq!(ep0.len(), 2, "unexpected ep0 demand constraints: {ep0:?}");
+        // Epoch 1: cross + dot_ep1 + imp_ok = 3 constraints.
+        assert_eq!(ep1.len(), 3, "unexpected ep1 demand constraints: {ep1:?}");
+
+        // Verify strictly ascending order, all coeff < 0, terms_len >= 2, and exact max_epoch.
+        for (ep, list) in [(0usize, ep0), (1usize, ep1)] {
+            for w in list.windows(2) {
+                assert!(w[0] < w[1], "CSR slice for ep {ep} must be sorted");
+            }
+            for &c in list {
+                let cc = compiled.constraints[c.index()];
+                assert_eq!(compiled.constraint_max_epoch[c.index()], ep);
+                assert!(cc.terms_len >= 2);
+                assert!(
+                    compiled
+                        .constraint_terms(c)
+                        .iter()
+                        .all(|&(_, coeff)| coeff < 0)
+                );
+            }
+        }
+
+        // Empty model (0 epochs) must compile safely without panicking.
+        let empty_b: IrBuilder<&str, &str, &str> = IrBuilder::new();
+        let empty_model = empty_b.build().unwrap();
+        let empty_compiled =
+            CompiledProblem::compile(&empty_model, &EpochPlan { epochs: vec![] }).unwrap();
+        assert_eq!(empty_compiled.epoch_demand_constraints_offsets, vec![0]);
+        assert!(empty_compiled.epoch_demand_constraints.is_empty());
     }
 }

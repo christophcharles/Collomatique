@@ -1622,3 +1622,229 @@ fn max_nodes_max_restarts_time_limit_and_snapshot_throttling() {
     let out_t = HeuristicSolver::solve(&model, &plan, &cfg_t, &CancelToken::new()).unwrap();
     assert_eq!(out_t.status, SolveStatus::Stopped);
 }
+
+// ---------------------------------------------------------------------------
+// 12. Demand-Constraint MRV ("DLX-like") + LCV Scarcity Integration Tests
+// ---------------------------------------------------------------------------
+
+#[test]
+fn demand_mrv_picks_tightest_slack_constraint_first() {
+    // Two closing demand constraints in epoch 0:
+    //   - loose: sum_{i=0..7} l_i >= 1 (slack = 6)
+    //   - tight: t0 + t1 >= 1 (slack = 1)
+    // Candidate t0 also competes in a contended local mutex (6 competitors) and a 6-epoch
+    // global quota <= 1, while t1 has lower scarcity.
+    // After 1 node (max_nodes = Some(1), initial_noise = 0.0), the solver MUST branch first
+    // inside the tight slack-1 demand constraint and assign its lowest-scarcity candidate t1 = 1.
+    let mut b: IrBuilder<String, &str, String> = IrBuilder::new();
+    let loose: Vec<_> = (0..7)
+        .map(|i| b.declare_base_var(format!("l_{i}"), VarKind::Bool).unwrap())
+        .collect();
+    let t0 = b.declare_base_var("t0".into(), VarKind::Bool).unwrap();
+    let t1 = b.declare_base_var("t1".into(), VarKind::Bool).unwrap();
+
+    let mutex_peers: Vec<_> = (0..5)
+        .map(|i| b.declare_base_var(format!("m_{i}"), VarKind::Bool).unwrap())
+        .collect();
+    let future_quota: Vec<_> = (1..6)
+        .map(|w| {
+            b.declare_base_var(format!("fq_{w}"), VarKind::Bool)
+                .unwrap()
+        })
+        .collect();
+
+    let e_loose = b.lin_expr(
+        loose
+            .iter()
+            .map(|&v| (NodeId::Base(v), 1))
+            .collect::<Vec<_>>(),
+        0,
+    );
+    b.add_constraint(
+        ConstraintExpr::Linear(LinPred::geq(e_loose, 1)),
+        "loose_demand".into(),
+    );
+
+    let e_tight = b.lin_expr([(NodeId::Base(t0), 1), (NodeId::Base(t1), 1)], 0);
+    b.add_constraint(
+        ConstraintExpr::Linear(LinPred::geq(e_tight, 1)),
+        "tight_demand".into(),
+    );
+
+    let mut mutex_terms = vec![(NodeId::Base(t0), 1)];
+    mutex_terms.extend(mutex_peers.iter().map(|&v| (NodeId::Base(v), 1)));
+    let e_mutex = b.lin_expr(mutex_terms, 0);
+    b.add_constraint(
+        ConstraintExpr::Linear(LinPred::leq(e_mutex, 1)),
+        "t0_hot_mutex".into(),
+    );
+
+    let mut quota_terms = vec![(NodeId::Base(t0), 1)];
+    quota_terms.extend(future_quota.iter().map(|&v| (NodeId::Base(v), 1)));
+    let e_quota = b.lin_expr(quota_terms, 0);
+    b.add_constraint(
+        ConstraintExpr::Linear(LinPred::leq(e_quota, 1)),
+        "t0_global_quota".into(),
+    );
+
+    let model = b.build().unwrap();
+    let mut ep0_vars = loose;
+    ep0_vars.push(t0);
+    ep0_vars.push(t1);
+    ep0_vars.extend(mutex_peers);
+    let mut epochs = vec![Epoch {
+        label: "E0".into(),
+        vars: ep0_vars,
+        visual_week: Some(0),
+    }];
+    for (idx, &fq) in future_quota.iter().enumerate() {
+        epochs.push(Epoch {
+            label: format!("E{}", idx + 1),
+            vars: vec![fq],
+            visual_week: Some(idx + 1),
+        });
+    }
+    let plan = EpochPlan { epochs };
+
+    // Probe the very first decision via max_nodes: Some(1).
+    let probe_cfg = HeuristicConfig {
+        max_nodes: Some(1),
+        initial_noise: 0.0,
+        ..Default::default()
+    };
+    let mut probe_events = Vec::new();
+    let probe_out =
+        HeuristicSolver::solve_with_events(&model, &plan, &probe_cfg, &CancelToken::new(), |ev| {
+            probe_events.push(ev)
+        })
+        .unwrap();
+    assert_eq!(probe_out.status, SolveStatus::Stopped);
+    assert_eq!(probe_out.stats.nodes, 1);
+
+    let final_snap = probe_events
+        .iter()
+        .rev()
+        .find_map(|ev| match ev {
+            IrSolverEvent::Snapshot(s) => Some(s),
+            _ => None,
+        })
+        .expect("final snapshot present");
+    assert_eq!(
+        final_snap.base_states[t1.index()],
+        BaseVarVisualState::Positive,
+        "first decision must set tightest-demand lowest-scarcity candidate t1 = 1"
+    );
+    assert_eq!(
+        final_snap.base_states[t0.index()],
+        BaseVarVisualState::Unassigned
+    );
+
+    // Full solve must succeed cleanly and satisfy every constraint.
+    let full_cfg = HeuristicConfig {
+        stop_on_first_solution: true,
+        initial_noise: 0.0,
+        ..Default::default()
+    };
+    let full_out = HeuristicSolver::solve(&model, &plan, &full_cfg, &CancelToken::new()).unwrap();
+    assert_eq!(full_out.status, SolveStatus::FirstSolutionFound);
+    let sol = full_out.best_solution.as_ref().unwrap();
+    assert_eq!(sol.base_values[t1.index()], 1);
+    verify_solution_exact(&model, &sol.base_values, sol.objective);
+}
+
+#[test]
+fn demand_mrv_fallback_handles_upper_bound_only_models() {
+    // Upper-bound-only model (0 pure lower-bound constraints -> epoch_demand_constraints is empty
+    // in every epoch, exercising 100% Pass 2 dom/wdeg + LCV choose_branches on both bool & int vars).
+    let mut b: IrBuilder<String, &str, String, &str> = IrBuilder::new();
+    let b0 = b.declare_base_var("b0".into(), VarKind::Bool).unwrap();
+    let b1 = b.declare_base_var("b1".into(), VarKind::Bool).unwrap();
+    let b2 = b.declare_base_var("b2".into(), VarKind::Bool).unwrap();
+    let k = b
+        .declare_base_var("k".into(), VarKind::Int { min: 0, max: 6 })
+        .unwrap();
+    let m = b
+        .declare_base_var("m".into(), VarKind::Int { min: 0, max: 6 })
+        .unwrap();
+
+    // Upper bounds only:
+    //   b0 + b1 + b2 <= 2
+    //   2*k + m <= 9
+    //   b0 + m <= 6
+    let e_b = b.lin_expr(
+        [
+            (NodeId::Base(b0), 1),
+            (NodeId::Base(b1), 1),
+            (NodeId::Base(b2), 1),
+        ],
+        0,
+    );
+    b.add_constraint(ConstraintExpr::Linear(LinPred::leq(e_b, 2)), "cap_b".into());
+
+    let e_km = b.lin_expr([(NodeId::Base(k), 2), (NodeId::Base(m), 1)], 0);
+    b.add_constraint(
+        ConstraintExpr::Linear(LinPred::leq(e_km, 9)),
+        "cap_km".into(),
+    );
+
+    let e_bm = b.lin_expr([(NodeId::Base(b0), 1), (NodeId::Base(m), 1)], 0);
+    b.add_constraint(
+        ConstraintExpr::Linear(LinPred::leq(e_bm, 6)),
+        "cap_bm".into(),
+    );
+
+    // Objective: minimize -10*b0 - 8*b1 - 12*b2 - 5*k - 3*m.
+    // Optimal feasible values: b2 = 1, b0 = 1, b1 = 0 (-22); k = 2, m = 5 (-25) -> total -47.
+    let obj = b.lin_expr(
+        [
+            (NodeId::Base(b0), -10),
+            (NodeId::Base(b1), -8),
+            (NodeId::Base(b2), -12),
+            (NodeId::Base(k), -5),
+            (NodeId::Base(m), -3),
+        ],
+        0,
+    );
+    b.add_objective_tagged(ObjectiveWeight::integer(1), obj, "profit");
+
+    let model = b.build().unwrap();
+    let plan = EpochPlan {
+        epochs: vec![
+            Epoch {
+                label: "Bools".into(),
+                vars: vec![b0, b1, b2],
+                visual_week: Some(0),
+            },
+            Epoch {
+                label: "Ints".into(),
+                vars: vec![k, m],
+                visual_week: Some(1),
+            },
+        ],
+    };
+
+    // Sanity check: confirm epoch_demand_constraints is genuinely empty in every epoch.
+    let compiled = crate::compile::CompiledProblem::compile(&model, &plan).unwrap();
+    assert!(compiled.epoch_demand_constraints(0).is_empty());
+    assert!(compiled.epoch_demand_constraints(1).is_empty());
+
+    let cfg = HeuristicConfig {
+        stop_on_first_solution: false,
+        max_restarts: Some(10),
+        initial_noise: 0.1,
+        ..Default::default()
+    };
+    let mut events = Vec::new();
+    let outcome =
+        HeuristicSolver::solve_with_events(&model, &plan, &cfg, &CancelToken::new(), |ev| {
+            events.push(ev)
+        })
+        .unwrap();
+    verify_event_stream_invariants(&model, &events, &outcome);
+    let sol = outcome.best_solution.as_ref().expect("feasible solution");
+    assert!(
+        sol.objective <= -40.0,
+        "expected strong upper-bound-only objective via fallback + LCV, got {}",
+        sol.objective
+    );
+}

@@ -10,7 +10,9 @@ use collomatique_model_ir::{
     BoolLit, CmpOp, DependencyGraph, ExtraDef, ExtraId, IrModel, LinExprRef, NodeId,
 };
 
-use crate::compile::{CompiledProblem, ConstraintIdx, PropBoolLit, PropExtraDef, PropNodeId};
+use crate::compile::{
+    CompiledProblem, ConstraintIdx, PropBoolLit, PropExtraDef, PropExtraIdx, PropNodeId,
+};
 use crate::trail::BoundTrail;
 
 /// Single coalesced objective atom referencing an IR node with its effective weight
@@ -554,47 +556,7 @@ pub fn demand_pressure(compiled: &CompiledProblem, state: &BoundTrail, node: Pro
         if state.lb[z.index()] >= 1 || state.ub[z.index()] <= 0 {
             continue;
         }
-        let coupling = match compiled.extra_defs[e.index()] {
-            PropExtraDef::BoolOr { start, len } | PropExtraDef::BoolAnd { start, len } => {
-                if compiled.extra_lits(start, len).contains(&pos_lit) {
-                    1.0
-                } else {
-                    0.0
-                }
-            }
-            PropExtraDef::BoolDot { start, len } => {
-                let mut best = 0.0f64;
-                for &(a, b) in compiled.extra_pairs(start, len) {
-                    if a == pos_lit && b == pos_lit {
-                        best = 1.0;
-                        break;
-                    } else if a == pos_lit {
-                        let (b_lo, b_hi) = prop_lit_bounds(state, b);
-                        if b_lo == 1 {
-                            best = 1.0;
-                            break;
-                        } else if b_hi == 1 {
-                            best = best.max(0.5);
-                        }
-                    } else if b == pos_lit {
-                        let (a_lo, a_hi) = prop_lit_bounds(state, a);
-                        if a_lo == 1 {
-                            best = 1.0;
-                            break;
-                        } else if a_hi == 1 {
-                            best = best.max(0.5);
-                        }
-                    }
-                }
-                best
-            }
-            PropExtraDef::Reify(_)
-            | PropExtraDef::IntMin { .. }
-            | PropExtraDef::IntMax { .. }
-            | PropExtraDef::MaxZero(_)
-            | PropExtraDef::Abs(_) => 0.0,
-        };
-
+        let coupling = positive_extra_coupling(compiled, state, e, pos_lit);
         if coupling > 0.0 {
             let mut extra_urg = 0.0f64;
             for &(c, coeff) in compiled.node_constraints(z) {
@@ -607,6 +569,136 @@ pub fn demand_pressure(compiled: &CompiledProblem, state: &BoundTrail, node: Pro
     }
 
     total
+}
+
+/// Compute generic Least-Constraining Value (LCV) scarcity penalty for raising `node`.
+///
+/// Symmetric to [`demand_pressure`]: sums contention- and capacity-weighted cost over
+/// active canonical inequalities `sum a_i x_i <= rhs` with positive coefficient `a > 0`
+/// (upper bounds, mutexes, multi-epoch quotas):
+/// - directly incident to `node` via `compiled.node_constraints(node)`, AND
+/// - at 1 hop via monotone forward extras `compiled.node_fwd_extras(node)` completing
+///   at or before `node`'s epoch.
+pub fn scarcity_penalty(compiled: &CompiledProblem, state: &BoundTrail, node: PropNodeId) -> f64 {
+    let mut total = 0.0f64;
+    let node_epoch = compiled.node_max_epoch[node.index()];
+
+    // 1. Direct positive-coefficient constraints on `node`.
+    for &(c, coeff) in compiled.node_constraints(node) {
+        if coeff > 0 {
+            total += constraint_scarcity_cost(compiled, state, c, coeff, node_epoch);
+        }
+    }
+
+    // 2. 1-hop monotone forward extras consuming `node` positively whose footprint
+    //    completes at or before `node`'s epoch (`node_fwd_extras` is sorted by `extra_max_epoch`).
+    let pos_lit = PropBoolLit::pos(node);
+    for &e in compiled.node_fwd_extras(node) {
+        if compiled.extra_max_epoch(e) > node_epoch {
+            break;
+        }
+        let z = compiled.extra_node(e);
+        if state.lb[z.index()] >= 1 || state.ub[z.index()] <= 0 {
+            continue;
+        }
+        let coupling = positive_extra_coupling(compiled, state, e, pos_lit);
+        if coupling > 0.0 {
+            let mut extra_cost = 0.0f64;
+            for &(c, coeff) in compiled.node_constraints(z) {
+                if coeff > 0 {
+                    extra_cost += constraint_scarcity_cost(compiled, state, c, coeff, node_epoch);
+                }
+            }
+            total += coupling * extra_cost;
+        }
+    }
+
+    total
+}
+
+#[inline]
+fn positive_extra_coupling(
+    compiled: &CompiledProblem,
+    state: &BoundTrail,
+    e: PropExtraIdx,
+    pos_lit: PropBoolLit,
+) -> f64 {
+    match compiled.extra_defs[e.index()] {
+        PropExtraDef::BoolOr { start, len } | PropExtraDef::BoolAnd { start, len } => {
+            if compiled.extra_lits(start, len).contains(&pos_lit) {
+                1.0
+            } else {
+                0.0
+            }
+        }
+        PropExtraDef::BoolDot { start, len } => {
+            let mut best = 0.0f64;
+            for &(a, b) in compiled.extra_pairs(start, len) {
+                if a == pos_lit && b == pos_lit {
+                    return 1.0;
+                } else if a == pos_lit {
+                    let (b_lo, b_hi) = prop_lit_bounds(state, b);
+                    if b_lo == 1 {
+                        return 1.0;
+                    } else if b_hi == 1 {
+                        best = best.max(0.5);
+                    }
+                } else if b == pos_lit {
+                    let (a_lo, a_hi) = prop_lit_bounds(state, a);
+                    if a_lo == 1 {
+                        return 1.0;
+                    } else if a_hi == 1 {
+                        best = best.max(0.5);
+                    }
+                }
+            }
+            best
+        }
+        PropExtraDef::Reify(_)
+        | PropExtraDef::IntMin { .. }
+        | PropExtraDef::IntMax { .. }
+        | PropExtraDef::MaxZero(_)
+        | PropExtraDef::Abs(_) => 0.0,
+    }
+}
+
+#[inline]
+fn constraint_scarcity_cost(
+    compiled: &CompiledProblem,
+    state: &BoundTrail,
+    c: ConstraintIdx,
+    coeff: i128,
+    node_epoch: usize,
+) -> f64 {
+    debug_assert!(coeff > 0);
+    let cc = compiled.constraints[c.index()];
+    if let Some(cond) = cc.cond {
+        let (cond_lo, _) = prop_lit_bounds(state, cond);
+        if cond_lo != 1 {
+            return 0.0;
+        }
+    }
+    let max_act = state.max_act[c.index()];
+    if max_act <= cc.rhs {
+        return 0.0;
+    }
+    let min_act = state.min_act[c.index()];
+    let remaining = cc.rhs.saturating_sub(min_act).max(0);
+    let free_potential = max_act.saturating_sub(min_act);
+    if free_potential <= 0 {
+        return 0.0;
+    }
+    let contention =
+        (free_potential.saturating_sub(remaining) as f64 / (free_potential as f64)).clamp(0.0, 1.0);
+    let pressure = ((coeff as f64) / ((remaining as f64) + 1.0)).min(1.0);
+    let scope_weight = if compiled.constraint_max_epoch[c.index()] > node_epoch {
+        1.0
+    } else if cc.rhs >= 2 {
+        0.55
+    } else {
+        0.35
+    };
+    scope_weight * pressure * contention
 }
 
 #[inline]
@@ -1012,6 +1104,233 @@ mod tests {
         assert!(
             demand_pressure(&compiled, &prop.state, n_x0) > 0.0,
             "x0 must receive demand pressure once y = 1 makes lb_act > rhs"
+        );
+    }
+
+    #[test]
+    fn scarcity_penalty_prefers_higher_remaining_global_quota_and_less_contended_slot() {
+        let mut b: IrBuilder<String, &str, String> = IrBuilder::new();
+
+        // 1. Two global 10-epoch quotas: tight (remaining = 1 / 10) vs loose (remaining = 4 / 10).
+        let tight_vars: Vec<_> = (0..10)
+            .map(|w| {
+                b.declare_base_var(format!("qt_{w}"), VarKind::Bool)
+                    .unwrap()
+            })
+            .collect();
+        let loose_vars: Vec<_> = (0..10)
+            .map(|w| {
+                b.declare_base_var(format!("ql_{w}"), VarKind::Bool)
+                    .unwrap()
+            })
+            .collect();
+        let e_qt = b.lin_expr(
+            tight_vars
+                .iter()
+                .map(|&v| (NodeId::Base(v), 1))
+                .collect::<Vec<_>>(),
+            0,
+        );
+        b.add_constraint(
+            ConstraintExpr::Linear(LinPred::leq(e_qt, 1)),
+            "quota_tight".into(),
+        );
+        let e_ql = b.lin_expr(
+            loose_vars
+                .iter()
+                .map(|&v| (NodeId::Base(v), 1))
+                .collect::<Vec<_>>(),
+            0,
+        );
+        b.add_constraint(
+            ConstraintExpr::Linear(LinPred::leq(e_ql, 4)),
+            "quota_loose".into(),
+        );
+
+        // 2. Two local epoch-0 mutexes: hot (10 competitors) vs cool (2 competitors).
+        let hot_vars: Vec<_> = (0..10)
+            .map(|i| {
+                b.declare_base_var(format!("hot_{i}"), VarKind::Bool)
+                    .unwrap()
+            })
+            .collect();
+        let cool_vars: Vec<_> = (0..2)
+            .map(|i| {
+                b.declare_base_var(format!("cool_{i}"), VarKind::Bool)
+                    .unwrap()
+            })
+            .collect();
+        let e_hot = b.lin_expr(
+            hot_vars
+                .iter()
+                .map(|&v| (NodeId::Base(v), 1))
+                .collect::<Vec<_>>(),
+            0,
+        );
+        b.add_constraint(
+            ConstraintExpr::Linear(LinPred::leq(e_hot, 1)),
+            "mutex_hot".into(),
+        );
+        let e_cool = b.lin_expr(
+            cool_vars
+                .iter()
+                .map(|&v| (NodeId::Base(v), 1))
+                .collect::<Vec<_>>(),
+            0,
+        );
+        b.add_constraint(
+            ConstraintExpr::Linear(LinPred::leq(e_cool, 1)),
+            "mutex_cool".into(),
+        );
+
+        // 3. Local multi-capacity constraint (rhs = 2, 4 competitors) -> scope_weight = 0.55.
+        let cap_vars: Vec<_> = (0..4)
+            .map(|i| {
+                b.declare_base_var(format!("cap_{i}"), VarKind::Bool)
+                    .unwrap()
+            })
+            .collect();
+        let e_cap = b.lin_expr(
+            cap_vars
+                .iter()
+                .map(|&v| (NodeId::Base(v), 1))
+                .collect::<Vec<_>>(),
+            0,
+        );
+        b.add_constraint(
+            ConstraintExpr::Linear(LinPred::leq(e_cap, 2)),
+            "local_cap2".into(),
+        );
+
+        // 4. Conditional Implies upper bound (inactive until cond = 1) + 1-hop BoolOr.
+        let cond = b.declare_base_var("cond".into(), VarKind::Bool).unwrap();
+        let imp_a = b.declare_base_var("imp_a".into(), VarKind::Bool).unwrap();
+        let imp_b = b.declare_base_var("imp_b".into(), VarKind::Bool).unwrap();
+        let e_imp = b.lin_expr([(NodeId::Base(imp_a), 1), (NodeId::Base(imp_b), 1)], 0);
+        b.add_constraint(
+            ConstraintExpr::Implies {
+                cond: BoolLit::Pos(NodeId::Base(cond)),
+                target: LinPred::leq(e_imp, 1),
+            },
+            "cond_mutex".into(),
+        );
+
+        let hop_x = b.declare_base_var("hop_x".into(), VarKind::Bool).unwrap();
+        let hop_y = b.declare_base_var("hop_y".into(), VarKind::Bool).unwrap();
+        let hop_peer = b
+            .declare_base_var("hop_peer".into(), VarKind::Bool)
+            .unwrap();
+        let def_or = b.extra_bool_or([
+            BoolLit::Pos(NodeId::Base(hop_x)),
+            BoolLit::Pos(NodeId::Base(hop_y)),
+        ]);
+        let or_extra = b.define_extra("or_hop", def_or).unwrap();
+        let e_or_cap = b.lin_expr(
+            [(NodeId::Extra(or_extra), 1), (NodeId::Base(hop_peer), 1)],
+            0,
+        );
+        b.add_constraint(
+            ConstraintExpr::Linear(LinPred::leq(e_or_cap, 1)),
+            "or_mutex".into(),
+        );
+
+        let model = b.build().unwrap();
+        let mut ep0_vars = vec![
+            tight_vars[0],
+            loose_vars[0],
+            cond,
+            imp_a,
+            imp_b,
+            hop_x,
+            hop_y,
+            hop_peer,
+        ];
+        ep0_vars.extend_from_slice(&hot_vars);
+        ep0_vars.extend_from_slice(&cool_vars);
+        ep0_vars.extend_from_slice(&cap_vars);
+
+        let mut epochs = Vec::with_capacity(10);
+        epochs.push(Epoch {
+            label: "E0".into(),
+            vars: ep0_vars,
+            visual_week: Some(0),
+        });
+        for w in 1..10 {
+            epochs.push(Epoch {
+                label: format!("E{w}"),
+                vars: vec![tight_vars[w], loose_vars[w]],
+                visual_week: Some(w),
+            });
+        }
+
+        let compiled = CompiledProblem::compile(&model, &EpochPlan { epochs }).unwrap();
+        let mut prop = Propagator::new(&compiled);
+        prop.propagate_root(&compiled).unwrap();
+
+        // Global quotas:
+        // tight: scope=1.0, pressure=1/(1+1)=0.5, contention=(10-1)/10=0.9 => 0.45.
+        // loose: scope=1.0, pressure=1/(4+1)=0.2, contention=(10-4)/10=0.6 => 0.12.
+        let p_tight = scarcity_penalty(
+            &compiled,
+            &prop.state,
+            PropNodeId::new(tight_vars[0].as_u32()),
+        );
+        let p_loose = scarcity_penalty(
+            &compiled,
+            &prop.state,
+            PropNodeId::new(loose_vars[0].as_u32()),
+        );
+        assert!((p_tight - 0.45).abs() < 1e-12, "got {p_tight}");
+        assert!((p_loose - 0.12).abs() < 1e-12, "got {p_loose}");
+        assert!(p_tight > p_loose);
+
+        // Local mutexes:
+        // hot (10 competitors): scope=0.35, pressure=0.5, contention=0.9 => 0.1575.
+        // cool (2 competitors): scope=0.35, pressure=0.5, contention=0.5 => 0.0875.
+        let p_hot = scarcity_penalty(
+            &compiled,
+            &prop.state,
+            PropNodeId::new(hot_vars[0].as_u32()),
+        );
+        let p_cool = scarcity_penalty(
+            &compiled,
+            &prop.state,
+            PropNodeId::new(cool_vars[0].as_u32()),
+        );
+        assert!((p_hot - 0.1575).abs() < 1e-12, "got {p_hot}");
+        assert!((p_cool - 0.0875).abs() < 1e-12, "got {p_cool}");
+        assert!(p_hot > p_cool);
+
+        // Local multi-capacity (rhs = 2, 4 competitors):
+        // scope=0.55, pressure=1/3, contention=2/4=0.5 => 0.55 / 6.0.
+        let p_cap = scarcity_penalty(
+            &compiled,
+            &prop.state,
+            PropNodeId::new(cap_vars[0].as_u32()),
+        );
+        let expected_cap = 0.55 * (1.0 / 3.0) * 0.5;
+        assert!((p_cap - expected_cap).abs() < 1e-12, "got {p_cap}");
+
+        // Inactive Implies contributes 0.0 until cond = 1.
+        let n_imp_a = PropNodeId::new(imp_a.as_u32());
+        assert_eq!(scarcity_penalty(&compiled, &prop.state, n_imp_a), 0.0);
+        prop.push_level();
+        prop.assign_and_propagate(&compiled, PropNodeId::new(cond.as_u32()), 1)
+            .unwrap();
+        let p_imp_active = scarcity_penalty(&compiled, &prop.state, n_imp_a);
+        assert!((p_imp_active - 0.0875).abs() < 1e-12, "got {p_imp_active}");
+
+        // 1-hop BoolOr forward extra: coupling 1.0 into local mutex of size 2 => 0.0875.
+        let p_hop = scarcity_penalty(&compiled, &prop.state, PropNodeId::new(hop_x.as_u32()));
+        assert!((p_hop - 0.0875).abs() < 1e-12, "got {p_hop}");
+
+        // Entailed constraint (fix hop_peer = 0 -> max_act <= 1) drops penalty to 0.0.
+        prop.push_level();
+        prop.assign_and_propagate(&compiled, PropNodeId::new(hop_peer.as_u32()), 0)
+            .unwrap();
+        assert_eq!(
+            scarcity_penalty(&compiled, &prop.state, PropNodeId::new(hop_x.as_u32())),
+            0.0
         );
     }
 }
