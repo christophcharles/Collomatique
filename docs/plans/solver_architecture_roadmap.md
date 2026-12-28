@@ -1,6 +1,6 @@
 # Rapport d'architecture et feuille de route (`solver_revamp`)
 
-*Date : 28 décembre 2026 — État de référence : branche `new_solver` (commit `c24faf7b`, post-Plans 4, 4b, 4c & 4d).*
+*Date : 28 décembre 2026 — État de référence : branche `new_solver` (commit `eb6df2b6`, post-Plan 5).*
 
 ### État d'avancement global
 
@@ -13,8 +13,8 @@
 | **Plan 4b** — Renforcement heuristique & presolve générique (`wdeg` aging, MRV demandes, LCV, coupes agrégées, CBJ) | `docs/plans/plan4b_ir_solver_heuristics.md` | ✅ Terminé |
 | **Plan 4c** — Optimisation *anytime* par LNS (*Ruin & Recreate*) post-incumbent dans `generic/ir-solver` | `docs/plans/plan4c_ir_solver_lns.md` | ✅ Terminé |
 | **Plan 4d** — ILS (*Large Ruin* + Pool Élite) & Portefeuille multi-graines coopératif | `docs/plans/plan4d_ir_solver_ils_portfolio.md` | ✅ Terminé |
-| **Plan 5** — Backend CoinCBC direct en sous-processus & résolution coopérative bidirectionnelle (`SharedEliteHub`, injection à chaud `CbcHeuristic`) | `docs/plans/plan5_direct_cbc_cooperative.md` | ⏳ Prochaine étape |
-| **Plan 6** — Bascule complète & suppression de l'ancien moteur (`strategies`, `lower_to_modeler_model`) | *À rédiger* | 📋 Planifié |
+| **Plan 5** — Backend CoinCBC direct en sous-processus & résolution coopérative bidirectionnelle (`SharedEliteHub`, injection à chaud `CbcHeuristic`) | `docs/plans/plan5_direct_cbc_cooperative.md` | ✅ Terminé |
+| **Plan 6** — Bascule complète & suppression de l'ancien moteur (`strategies`, `lower_to_modeler_model`) | *À rédiger* | ⏳ Prochaine étape |
 
 Ce document conserve l'analyse d'origine post-Plan 1 (sections 1 à 4, annotées de ce qui a été réglé aux Plans 2 et 3), puis présente l'architecture cible (section 5) et la feuille de route à jour (section 6).
 
@@ -46,11 +46,11 @@ En résumé, il en reste **un peu plus que la seule résolution**, parce que le 
 |---|---|---|
 | `generic/model-ir` (noyau, arène CSR, DFS, bornes, `specialize`, `DependencyGraph`, `filter`, `objectify`, `IrModelDesc`) | IR déclarative générique, source unique de vérité | **Pérenne** — complet (Plans 1 & 3 ✅) |
 | `generic/model-ir/src/eval.rs` (`CompiledEvaluator`, `EvalScratch`) | Évaluateur exact en `i64` : contraintes, `MinimalBlame`, `reconstruct_extras`, `eval_objective`, `eval_objective_by_tag` | **Pérenne** — en production dans GTK4 & Python (~2 ms sur Hogwarts) |
-| `generic/model-ir/src/ilp.rs` (`lower_to_ilp_problem`) + `polarity.rs` | Compilateur pur `IrModel → collomatique_ilp::Problem` avec analyse de polarité complète (0 binaire sur `MaxZero`/`Abs`/`IntMin`/`IntMax` monotones) | **Pérenne** — en production sur l'export MPS (Plan 3 ✅) ; prêt pour le backend CoinCBC direct (Plan 5) |
+| `generic/model-ir/src/ilp.rs` (`lower_to_ilp_problem`, `lower_to_ilp_problem_with_desc`, `IlpColumnMap`) + `polarity.rs` | Compilateur pur `IrModel → collomatique_ilp::Problem` avec analyse de polarité complète et reconstruction exacte des MIP starts (`Base`/`Extra`/`Helper`) | **Pérenne** — en production sur l'export MPS (Plan 3 ✅) et sur le backend CoinCBC coopératif (Plan 5 ✅) |
 | `colloscopes/constraints-colloscopes/src/ir_builder.rs` + `ir_builder/*` + `config.rs` (`SolveConfig::build_ir`) | Traduction canonique `Parameters → ColloscopeIrModel → ConfiguredIrModel` | **Pérenne** — source unique de vérité métier (Plans 1 & 3 ✅) |
 | `colloscopes/constraints-colloscopes/src/evaluator.rs` (`ColloscopeEvaluator`, `ConfiguredColloscopeEvaluator`, `GroupListsCore`) | Vérification complète + listes de groupes + calcul du score/tags sans reconstruction d'IR sur édition | **Pérenne** — en production dans GTK4 & Python (Plans 2 & 3 ✅) |
-| `generic/ir-solver` (`collomatique-ir-solver`) + `colloscopes/constraints-colloscopes/src/ir_solve.rs` | Solveur heuristique incrémental par époques 100 % Rust/WASM sur `IrModel` (propagateur bidirectionnel, `BoundTrail`, MRV demandes, LCV, coupes agrégées, CBJ, LNS/ILS + Pool Élite, portefeuille multi-graines coopératif) | **Pérenne** — complet (Plans 4, 4b, 4c & 4d ✅) |
-| `colloscopes/gtk4/src/editor/ir_solver/*` (`ColloscopeMinimap`, `Dialog`, `ConfigExtension`) | Fenêtre non-modale et miniature temps réel GPU (~15 Hz, < 1 ms/frame) du nouveau solveur IR | **Pérenne** — en place en parallèle de l'ancien solveur (Plan 4 ✅) |
+| `generic/ir-solver` (`collomatique-ir-solver`) + `generic/ir-coop` (`collomatique-ir-coop`) + `colloscopes/constraints-colloscopes/src/ir_solve.rs` | Solveur heuristique incrémental 100 % Rust/WASM (`ir-solver`) + orchestrateur natif coopératif bidirectionnel avec CoinCBC en sous-processus (`ir-coop`) | **Pérenne** — complet (Plans 4, 4b, 4c, 4d & 5 ✅) |
+| `colloscopes/gtk4/src/editor/ir_solver/*` (`ColloscopeMinimap`, `Dialog`, `ConfigExtension`) | Fenêtre non-modale, miniature temps réel GPU (~15 Hz, < 1 ms/frame), sélecteur de moteur et affichage borne duale / écart / `Optimal prouvé` | **Pérenne** — en place en parallèle de l'ancien solveur (Plans 4–5 ✅) |
 | `colloscopes/constraints-colloscopes/src/group_list_checker.rs` | Façade historique de vérification des groupes (délègue à `GroupListsCore`) | **Pérenne / simplifiable** (déjà unifié sur l'IR) |
 | `generic/ilp` + `generic/collo-cbc` | Représentation matricielle ILP et binding CoinCBC | **Pérenne** (backend ILP de référence ; CoinCBC reste prioritaire devant HiGHS au vu des résultats terrain) |
 | `generic/mps` | Sérialisation d'un `collomatique_ilp::Problem` vers `.mps` | **Pérenne** (outil de diagnostic/benchmark externe) |
@@ -215,7 +215,7 @@ Parameters + Colloscope + SolveConfig
               │     ├─ émet des snapshots visuels (10–20 Hz) → miniature colloscope temps réel GTK4
               │     ├─ presolve coupes agrégées, MRV demandes, LCV, CBJ inter-époques
               │     └─ polissage *anytime* LNS/ILS (Pool Élite + *Large Ruin*) & portefeuille multi-graines (`SharedEliteHub`)
-              ├─ Plan 5 ⏳ : Backend ILP direct coopératif (`generic/ir-coop` + `lower_to_ilp_problem_with_desc` → CoinCBC en sous-processus)
+              ├─ Plan 5 ✅ : Backend ILP direct coopératif (`generic/ir-coop` + `lower_to_ilp_problem_with_desc` → CoinCBC en sous-processus)
               │     ├─ échange bidirectionnel via `SharedEliteHub` (warm-start initial + injection à chaud `ColloMailboxHeuristic` sans redémarrage)
               │     └─ fournit incumbents validés par `CompiledEvaluator` + borne duale + preuves `Optimal` / `Infeasible`
               └─ Pistes annexes (plus tard, hors chemin critique) :
@@ -250,7 +250,7 @@ Chaque moteur de résolution consomme cet `IrModel` selon ses forces :
 - **Vérificateur** → `CompiledEvaluator` (✅ déjà fait et instantané en production ~2 ms).
 - **Export MPS** → `lower_to_ilp_problem` → `collomatique_mps::generate_mps` (✅ déjà fait).
 - **Solveur Heuristique incrémental par époques + LNS/ILS + Portefeuille** (Plans 4 ✅, 4b ✅, 4c ✅, 4d ✅) → directement sur `IrModel` (100 % Rust, compatible WASM), observé en direct via la miniature temps réel, poli en *anytime* par LNS/ILS (*Large Ruin* + Pool Élite) et parallélisé via `SharedEliteHub`.
-- **Solveur ILP direct — CoinCBC en sous-processus coopératif** (Plan 5 ⏳) → `generic/ir-coop` + `lower_to_ilp_problem_with_desc` (polarité complète, zéro `ilp-modeler`, coopération bidirectionnelle via `SharedEliteHub` : warm-start initial + injection à chaud `ColloMailboxHeuristic` sans redémarrage + borne duale et preuves exactes).
+- **Solveur ILP direct — CoinCBC en sous-processus coopératif** (Plan 5 ✅) → `generic/ir-coop` + `lower_to_ilp_problem_with_desc` (polarité complète, zéro `ilp-modeler`, coopération bidirectionnelle via `SharedEliteHub` : warm-start initial + injection à chaud `ColloMailboxHeuristic` sans redémarrage + borne duale et preuves exactes).
 - **Pistes annexes / futures (hors chemin critique)** : évaluateur incrémental (*dirty-DAG*) / recuit simulé à très haute fréquence (uniquement si le profilage le justifie), **Pumpkin** (CP/LCG pur Rust / WASM), **CP-SAT** (OR-Tools), **HiGHS**.
 
 ### 5.2 Analyse technique de la méthode heuristique (recherche incrémentale par époques)
@@ -302,7 +302,7 @@ Une fois le moteur heuristique incrémental validé, renforcé et doté du polis
 | Moteur | Horizon | Force principale & rôle |
 |---|---|---|
 | **1. Heuristique incrémentale par époques + LNS/ILS + Portefeuille** (Rust pur sur `IrModel`) | **Plans 4 ✅, 4b ✅, 4c ✅, 4d ✅** (cœur) | 1re solution rapide + polissage *anytime* par LNS/ILS (*Large Ruin* + Pool Élite), 100 % Rust / compatible WASM, visualisation live dans la miniature ; alimente et consomme `SharedEliteHub` |
-| **2. ILP direct coopératif — CoinCBC en sous-processus** (`generic/ir-coop` → `SolverSubprocess` → `collo-cbc`) | **Plan 5 ⏳** (cœur) | Backend exact de référence isolé en sous-processus (meilleures heuristiques primales que HiGHS sur les problèmes Collomatique) ; warm-start + injection à chaud `ColloMailboxHeuristic`, bornes duales et preuve d'optimalité / d'infaisabilité |
+| **2. ILP direct coopératif — CoinCBC en sous-processus** (`generic/ir-coop` → `SolverSubprocess` → `collo-cbc`) | **Plan 5 ✅** (cœur) | Backend exact de référence isolé en sous-processus (meilleures heuristiques primales que HiGHS sur les problèmes Collomatique) ; warm-start + injection à chaud `ColloMailboxHeuristic`, bornes duales et preuve d'optimalité / d'infaisabilité |
 | **3. Pumpkin** (CP/LCG pur Rust, `ConSol-Lab/Pumpkin`) | **Annexe (plus tard)** | 100 % Rust, WASM natif, `Brancher` custom ; intéressant à explorer plus tard pour un portage Web/WASM ou comme réparateur CP, mais hors périmètre immédiat (API `0.5.x`, domaines `i32`, pas de relaxation LP) |
 | **4. CP-SAT** (OR-Tools) & **HiGHS** | **Annexe (optionnel)** | **CP-SAT** : très puissant mais packaging C++ lourd et hors WASM. **HiGHS** : systématiquement plus lent que CoinCBC sur les essais terrain ; basse priorité (à reconsidérer uniquement avec warm-start ou pour un besoin Emscripten/WASM) |
 
@@ -417,22 +417,20 @@ Chaque phase ci-dessous forme un **plan autonome**, livrable et mergé propremen
 
 ---
 
-### Plan 5 — Backend CoinCBC direct en sous-processus & Résolution coopérative bidirectionnelle — ⏳ Prochaine étape
+### Plan 5 — Backend CoinCBC direct en sous-processus & Résolution coopérative bidirectionnelle — ✅ Terminé
 
-*Plan détaillé : `docs/plans/plan5_direct_cbc_cooperative.md`.*
+*Plan détaillé : `docs/plans/plan5_direct_cbc_cooperative.md` (commits `1f3b144e`..`eb6df2b6` + lowering ILP différé dans le thread coordinateur CBC).*
 
-**Objectif** : coupler CoinCBC (exclusivement en sous-processus via `SolverSubprocess` / `rpc` / `rpc-engine`, jamais *in-process* dans GTK4) et le portefeuille `ir-solver` en coopération bidirectionnelle autour de `SharedEliteHub`, directement sur `ConfiguredIrModel → lower_to_ilp_problem` (zéro `ilp-modeler`), tout en gardant `generic/ir-solver` 100 % pur Rust / `wasm32`-compatible.
-
-- **Étape 5.1 — Mapping ILP bidirectionnel & reconstruction MIP start (`generic/model-ir`)** : `lower_to_ilp_problem_with_desc` + `IlpColumnMap` reconstruisant en $O(N)$ `IlpVar::Base`, `IlpVar::Extra` et tous les `IlpVar::Helper` (6 cas) depuis `base_values` + `CompiledEvaluator`.
-- **Étape 5.2 — Injection à chaud `ColloMailboxHeuristic` (`generic/collo-cbc`) & `obj_constant` (`generic/ilp`)** : correction de la constante d'objectif dans `ColloCbcBuiltModel::Progress`, boîte aux lettres C++ + `CbcHeuristic` injectant à chaud les incumbents dans l'espace prétraité/redémarré sans redémarrer CBC (complétion LP globale sur clone `continuousSolver()` + garde `model_->checkSolution`), sans deadlock `CBC_LOCK`.
-- **Étape 5.3 — Extension RPC & `SolverSubprocess` (`generic/rpc`, `generic/rpc-engine`, `generic/subprocesses`)** : `ResultMsg::SolverControlWithIncumbent`, `incumbent_is_fresh` (cache côté hôte supprimant la resérialisation à 10 Hz), `SolverSubprocess::inject_incumbent`, `best_bound` final exact et garde anti-deadlock sur crash/sortie inattendue.
-- **Étape 5.4 — `CooperativeHub` générique dans `generic/ir-solver`** *(100 % pur Rust / WASM intact)* : `ElitePool` configurable (défaut `8`), `SolveStatus::Optimal`, `SolverStats::exact_nodes`, exposition de `CooperativeHub` + `run_cooperative_portfolio` (`Condvar` warm-start, borne duale, preuves exactes, réveil immédiat des workers LNS sur record externe), extensible aux futurs backends (ex. Pumpkin).
-- **Étape 5.5 — Orchestrateur natif générique `generic/ir-coop`** : `EngineMode` (`HybridCooperative` / `HeuristicOnly` / `CbcOnly`), politique auto visant ~moitié des cœurs (`resolve_engine_slots`), fenêtre warm-start interruptible, injection à chaud + validation `CompiledEvaluator`, tests sous-processus réels (`harness = false` + `EngineExe::Current`).
-- **Étape 5.6 — Façade `constraints-colloscopes`, câblage minimal GTK4 & benchmarks** : sélecteur « Moteur » dans le popover transactionnel de `ConfigExtension` (conforme `AGENTS.md`), affichage borne duale / écart d'optimalité / `Optimal prouvé` dans `ir_solver::Dialog`, comparatifs `HeuristicOnly` vs `CbcOnly` vs `HybridCooperative` sur `examples/hogwarts.collomatique`, `tests/fixtures/*` et synthétiques.
+- **Mapping ILP bidirectionnel (`5.1`)** : `lower_to_ilp_problem_with_desc`, `HelperRecipe` et `IlpColumnMap` dans `generic/model-ir` reconstruisant en $O(N)$ `IlpVar::Base`, `IlpVar::Extra` et tous les `IlpVar::Helper` (6 familles) depuis `base_values` + `CompiledEvaluator`.
+- **Injection à chaud `ColloMailboxHeuristic` & `obj_constant` (`5.2`)** : boîte aux lettres C++ (`ExternalIncumbentMailbox` mettant en cache `CglPreProcess::originalColumns()` avant `postProcess`) + `ColloMailboxHeuristic` (`CbcHeuristic` avec complétion LP globale sur clone `continuousSolver()` et garde `checkSolution`), `Model::solve_with_control` (avec `catch_unwind`), correction de la constante d'objectif dans `ColloCbcBuiltModel::Progress` et remapping `ControlResponse<V>` via `col_indices`.
+- **Extension RPC & `SolverSubprocess` (`5.3`)** : `ResultMsg::SolverControlWithIncumbent`, `incumbent_is_fresh` (cache incumbent hôte supprimant la resérialisation à 10 Hz), `SolverControl` + `SolverSubprocess::spawn_with_control`, garde anti-deadlock et synchronisation `Condvar` sur `rpc_slot`.
+- **`CooperativeHub` pur Rust / `wasm32` (`5.4`)** : `ElitePool` configurable (`1..=64`, défaut `8`, `near_mask: u64`), `SolveStatus::Optimal`, `SolverStats::exact_nodes`, `CooperativeHub` + `run_cooperative_portfolio`, et synchronisation réactive immédiate des workers LNS / constructifs (zéro nouvelle dépendance dans `generic/ir-solver`).
+- **Orchestrateur natif `generic/ir-coop` (`5.5`)** : `EngineMode` (`HybridCooperative` / `HeuristicOnly` / `CbcOnly`), `resolve_engine_slots` (~moitié des cœurs, plafonné à 4), fenêtre warm-start sur `Condvar`, lowering ILP différé dans le thread coordinateur (démarrage heuristique à `t = 0`), injection à chaud synchrone sur le même aller-retour RPC, validation systématique par `CompiledEvaluator` et 4 tests sous-processus réels (`subprocess_coop.rs`).
+- **Intégration `constraints-colloscopes`, GTK4 & benchmarks `--release` (`5.6`)** : façades `solve_configured_ir_cooperative*`, sélecteur **Moteur** dans le popover transactionnel de `ConfigExtension` (conforme `AGENTS.md`), affichage borne duale / écart / `Optimal prouvé` dans `ir_solver::Dialog`, et banc comparatif `ir_coop_real.rs` (`tight_coupled_synthetic_33s` : `HeuristicOnly` trouve `0.0` sans preuve en 10 s, `CbcOnly` ne trouve rien en 10 s, **`HybridCooperative` trouve `0.0` et prouve `Optimal (0.0 %)` en `2,25 s`**).
 
 ---
 
-### Plan 6 — Bascule complète & suppression de l'ancien moteur de résolution — 📋 Planifié
+### Plan 6 — Bascule complète & suppression de l'ancien moteur de résolution — ⏳ Prochaine étape
 
 **Objectif** : remplacer définitivement l'ancien solveur dans Collomatique et nettoyer toute la dette transitoire.
 
