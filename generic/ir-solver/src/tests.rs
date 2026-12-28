@@ -1848,3 +1848,336 @@ fn demand_mrv_fallback_handles_upper_bound_only_models() {
         sol.objective
     );
 }
+
+// ---------------------------------------------------------------------------
+// 13. Conflict-Directed Backjumping (CBJ) & Soundness Integration Tests
+// ---------------------------------------------------------------------------
+
+#[test]
+fn cbj_jumps_directly_to_causal_epoch_past_four_unrelated_epochs() {
+    // 6-epoch CBJ benchmark:
+    //   - Epoch 0: `a in {0, 1}`, objective `+1000 * a` (search tries `a = 0` first).
+    //   - Epochs 1..4: 4 completely independent epochs with 6 free bools each (2^24 combos!).
+    //   - Epoch 5: 3 pigeons in `2 + a` holes (hole 2 capacity is `<= a`).
+    //     While `a = 0`, epoch 5 is UNSAT; causal tracing through `BoundTrail` links the
+    //     pigeonhole conflict directly back to `a = 0` in epoch 0, skipping epochs 1..4!
+    let mut b: IrBuilder<String, &str, String, &str> = IrBuilder::new();
+    let a = b.declare_base_var("a".into(), VarKind::Bool).unwrap();
+    let e_obj = b.lin_expr([(NodeId::Base(a), 1)], 0);
+    b.add_objective_tagged(ObjectiveWeight::integer(1000), e_obj, "prefer_a0");
+
+    let mut unrelated_epochs: Vec<Vec<BaseVarId>> = Vec::with_capacity(4);
+    for ep in 1..=4 {
+        let mut vars = Vec::with_capacity(6);
+        for k in 0..6 {
+            vars.push(
+                b.declare_base_var(format!("u_{ep}_{k}"), VarKind::Bool)
+                    .unwrap(),
+            );
+        }
+        // Mild local constraint so epochs 1..4 actively branch (still 2^5+ combos each).
+        let e_u = b.lin_expr(
+            vars.iter()
+                .map(|&v| (NodeId::Base(v), 1))
+                .collect::<Vec<_>>(),
+            0,
+        );
+        b.add_constraint(
+            ConstraintExpr::Linear(LinPred::geq(e_u, 1)),
+            format!("u_dem_{ep}"),
+        );
+        unrelated_epochs.push(vars);
+    }
+
+    // Epoch 5: 3 pigeons x 3 holes.
+    let mut p = [[None; 3]; 3];
+    let mut ep5_vars = Vec::with_capacity(9);
+    for (i, row) in p.iter_mut().enumerate() {
+        for (h, cell) in row.iter_mut().enumerate() {
+            let v = b
+                .declare_base_var(format!("p_{i}_{h}"), VarKind::Bool)
+                .unwrap();
+            *cell = Some(v);
+            ep5_vars.push(v);
+        }
+    }
+    let p = |i: usize, h: usize| p[i][h].unwrap();
+
+    // Every pigeon must sit in exactly 1 hole.
+    for i in 0..3 {
+        let e = b.lin_expr(
+            [
+                (NodeId::Base(p(i, 0)), 1),
+                (NodeId::Base(p(i, 1)), 1),
+                (NodeId::Base(p(i, 2)), 1),
+            ],
+            0,
+        );
+        b.add_constraint(
+            ConstraintExpr::Linear(LinPred::eq(e, 1)),
+            format!("pigeon_{i}"),
+        );
+    }
+    // Holes 0 and 1 have capacity 1.
+    for h in 0..2 {
+        let e = b.lin_expr(
+            [
+                (NodeId::Base(p(0, h)), 1),
+                (NodeId::Base(p(1, h)), 1),
+                (NodeId::Base(p(2, h)), 1),
+            ],
+            0,
+        );
+        b.add_constraint(
+            ConstraintExpr::Linear(LinPred::leq(e, 1)),
+            format!("hole_{h}"),
+        );
+    }
+    // Hole 2 capacity is `a`: p(0, 2) + p(1, 2) + p(2, 2) - a <= 0.
+    let e_h2 = b.lin_expr(
+        [
+            (NodeId::Base(p(0, 2)), 1),
+            (NodeId::Base(p(1, 2)), 1),
+            (NodeId::Base(p(2, 2)), 1),
+            (NodeId::Base(a), -1),
+        ],
+        0,
+    );
+    b.add_constraint(
+        ConstraintExpr::Linear(LinPred::leq(e_h2, 0)),
+        "hole_2_gated_by_a".into(),
+    );
+
+    let model = b.build().unwrap();
+    let mut epochs = vec![Epoch {
+        label: "E0_cause".into(),
+        vars: vec![a],
+        visual_week: Some(0),
+    }];
+    for (idx, vars) in unrelated_epochs.into_iter().enumerate() {
+        epochs.push(Epoch {
+            label: format!("E{}_unrelated", idx + 1),
+            vars,
+            visual_week: Some(idx + 1),
+        });
+    }
+    epochs.push(Epoch {
+        label: "E5_trap".into(),
+        vars: ep5_vars,
+        visual_week: Some(5),
+    });
+    let plan = EpochPlan { epochs };
+
+    let cfg = HeuristicConfig {
+        stop_on_first_solution: true,
+        initial_noise: 0.0,
+        luby_unit: 512,
+        ..Default::default()
+    };
+
+    let mut events = Vec::new();
+    let outcome =
+        HeuristicSolver::solve_with_events(&model, &plan, &cfg, &CancelToken::new(), |ev| {
+            events.push(ev)
+        })
+        .unwrap();
+
+    verify_event_stream_invariants(&model, &events, &outcome);
+    assert_eq!(outcome.status, SolveStatus::FirstSolutionFound);
+    let sol = outcome.best_solution.as_ref().expect("solution must exist");
+    assert_eq!(sol.base_values[a.index()], 1, "CBJ must flip a = 1");
+    assert_eq!(
+        outcome.stats.restarts, 0,
+        "CBJ must resolve directly without global restarts, stats: {:?}",
+        outcome.stats
+    );
+    assert!(
+        outcome.stats.inter_epoch_rollbacks <= 3,
+        "CBJ must jump directly to epoch 0 in <= 3 rollbacks, got {}",
+        outcome.stats.inter_epoch_rollbacks
+    );
+}
+
+#[test]
+fn cbj_preserves_soundness_never_returns_false_infeasible() {
+    // Part A: Multi-epoch UNSAT instance triggering CBJ with a tight epoch_backtrack_budget.
+    //   - Epoch 0: `a0, a1` in {0, 1}.
+    //   - Epochs 1..3: unrelated free bool epochs.
+    //   - Epoch 4: 5 pigeons in `3 + a0` holes (UNSAT for both a0 = 0 and a0 = 1).
+    // Because CBJ / local budget cut sets `search_incomplete = true`, the solver MUST return
+    // `SolveStatus::Stopped` (NEVER `SolveStatus::Infeasible`).
+    {
+        let mut b: IrBuilder<String, &str, String> = IrBuilder::new();
+        let a0 = b.declare_base_var("a0".into(), VarKind::Bool).unwrap();
+        let a1 = b.declare_base_var("a1".into(), VarKind::Bool).unwrap();
+
+        let mut mid_epochs = Vec::new();
+        for ep in 1..=3 {
+            let mut vars = Vec::new();
+            for k in 0..4 {
+                vars.push(
+                    b.declare_base_var(format!("m_{ep}_{k}"), VarKind::Bool)
+                        .unwrap(),
+                );
+            }
+            mid_epochs.push(vars);
+        }
+
+        const PIGEONS: usize = 5;
+        const HOLES: usize = 4;
+        let mut p = [[None; HOLES]; PIGEONS];
+        let mut ep4_vars = Vec::with_capacity(PIGEONS * HOLES);
+        for (i, row) in p.iter_mut().enumerate() {
+            for (h, cell) in row.iter_mut().enumerate() {
+                let v = b
+                    .declare_base_var(format!("p_{i}_{h}"), VarKind::Bool)
+                    .unwrap();
+                *cell = Some(v);
+                ep4_vars.push(v);
+            }
+        }
+        let p = |i: usize, h: usize| p[i][h].unwrap();
+
+        for i in 0..PIGEONS {
+            let terms: Vec<_> = (0..HOLES).map(|h| (NodeId::Base(p(i, h)), 1)).collect();
+            let e = b.lin_expr(terms, 0);
+            b.add_constraint(
+                ConstraintExpr::Linear(LinPred::eq(e, 1)),
+                format!("pigeon_{i}"),
+            );
+        }
+        for h in 0..(HOLES - 1) {
+            let terms: Vec<_> = (0..PIGEONS).map(|i| (NodeId::Base(p(i, h)), 1)).collect();
+            let e = b.lin_expr(terms, 0);
+            b.add_constraint(
+                ConstraintExpr::Linear(LinPred::leq(e, 1)),
+                format!("hole_{h}"),
+            );
+        }
+        let mut last_hole_terms: Vec<_> = (0..PIGEONS)
+            .map(|i| (NodeId::Base(p(i, HOLES - 1)), 1))
+            .collect();
+        last_hole_terms.push((NodeId::Base(a0), -1));
+        let e_last = b.lin_expr(last_hole_terms, 0);
+        b.add_constraint(
+            ConstraintExpr::Linear(LinPred::leq(e_last, 0)),
+            "hole_last_gated".into(),
+        );
+
+        let model = b.build().unwrap();
+        let mut epochs = vec![Epoch {
+            label: "E0".into(),
+            vars: vec![a0, a1],
+            visual_week: Some(0),
+        }];
+        for (idx, vars) in mid_epochs.into_iter().enumerate() {
+            epochs.push(Epoch {
+                label: format!("E{}", idx + 1),
+                vars,
+                visual_week: Some(idx + 1),
+            });
+        }
+        epochs.push(Epoch {
+            label: "E4_unsat".into(),
+            vars: ep4_vars,
+            visual_week: Some(4),
+        });
+        let plan = EpochPlan { epochs };
+
+        let cfg = HeuristicConfig {
+            epoch_backtrack_budget: 2,
+            luby_unit: 200,
+            max_restarts: Some(1),
+            initial_noise: 0.0,
+            ..Default::default()
+        };
+        let out = HeuristicSolver::solve(&model, &plan, &cfg, &CancelToken::new()).unwrap();
+        assert_eq!(
+            out.status,
+            SolveStatus::Stopped,
+            "incomplete CBJ search must NEVER claim Infeasible, got {:?}",
+            out.status
+        );
+        assert!(out.best_solution.is_none());
+        assert!(
+            out.stats.inter_epoch_rollbacks >= 1,
+            "expected at least one CBJ inter-epoch rollback"
+        );
+    }
+
+    // Part B: Small exact multi-epoch UNSAT model with generous budgets MUST still prove
+    // `SolveStatus::Infeasible` (preserving exactness when no incomplete jump occurs).
+    {
+        let mut b: IrBuilder<String, &str, String> = IrBuilder::new();
+        let a = b.declare_base_var("a".into(), VarKind::Bool).unwrap();
+        // 3 pigeons in 1 + a holes (max 2 holes even when a = 1 -> strictly UNSAT).
+        let mut p = [[None; 2]; 3];
+        let mut ep1_vars = Vec::with_capacity(6);
+        for (i, row) in p.iter_mut().enumerate() {
+            for (h, cell) in row.iter_mut().enumerate() {
+                let v = b
+                    .declare_base_var(format!("p_{i}_{h}"), VarKind::Bool)
+                    .unwrap();
+                *cell = Some(v);
+                ep1_vars.push(v);
+            }
+        }
+        let p = |i: usize, h: usize| p[i][h].unwrap();
+
+        for i in 0..3 {
+            let e = b.lin_expr([(NodeId::Base(p(i, 0)), 1), (NodeId::Base(p(i, 1)), 1)], 0);
+            b.add_constraint(
+                ConstraintExpr::Linear(LinPred::eq(e, 1)),
+                format!("pigeon_{i}"),
+            );
+        }
+        let e_h0 = b.lin_expr(
+            [
+                (NodeId::Base(p(0, 0)), 1),
+                (NodeId::Base(p(1, 0)), 1),
+                (NodeId::Base(p(2, 0)), 1),
+            ],
+            0,
+        );
+        b.add_constraint(ConstraintExpr::Linear(LinPred::leq(e_h0, 1)), "h0".into());
+        let e_h1 = b.lin_expr(
+            [
+                (NodeId::Base(p(0, 1)), 1),
+                (NodeId::Base(p(1, 1)), 1),
+                (NodeId::Base(p(2, 1)), 1),
+                (NodeId::Base(a), -1),
+            ],
+            0,
+        );
+        b.add_constraint(ConstraintExpr::Linear(LinPred::leq(e_h1, 0)), "h1".into());
+
+        let model = b.build().unwrap();
+        let plan = EpochPlan {
+            epochs: vec![
+                Epoch {
+                    label: "E0".into(),
+                    vars: vec![a],
+                    visual_week: Some(0),
+                },
+                Epoch {
+                    label: "E1".into(),
+                    vars: ep1_vars,
+                    visual_week: Some(1),
+                },
+            ],
+        };
+        let cfg = HeuristicConfig {
+            epoch_backtrack_budget: 1000,
+            luby_unit: 1000,
+            initial_noise: 0.0,
+            ..Default::default()
+        };
+        let out = HeuristicSolver::solve(&model, &plan, &cfg, &CancelToken::new()).unwrap();
+        assert_eq!(
+            out.status,
+            SolveStatus::Infeasible,
+            "exact multi-epoch search without budget cuts must still prove Infeasible"
+        );
+        assert!(out.best_solution.is_none());
+    }
+}

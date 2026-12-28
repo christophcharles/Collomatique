@@ -9,11 +9,13 @@ use std::ops::ControlFlow;
 use collomatique_model_ir::{BaseVarId, CompiledEvaluator, IrModel};
 
 use crate::clock::MonotonicClock;
-use crate::compile::{CompiledProblem, ConstraintIdx, PropBoolLit, PropExtraDef, PropNodeId};
+use crate::compile::{
+    CompiledProblem, ConstraintIdx, PropBoolLit, PropExtraDef, PropExtraIdx, PropNodeId,
+};
 use crate::objective::{ObjEvalScratch, ObjectiveIndex, demand_pressure, scarcity_penalty};
 use crate::propagator::{ConflictSource, Propagator};
 use crate::rng::Prng;
-use crate::trail::BoundTrail;
+use crate::trail::{BoundSide, BoundTrail};
 use crate::types::{
     BaseVarVisualState, CancelToken, EpochPlan, HeuristicConfig, IncumbentSolution, IrSolverEvent,
     SolveError, SolveOutcome, SolveStatus, SolverStats, VisualSnapshot,
@@ -21,6 +23,7 @@ use crate::types::{
 
 const MAX_CONFLICT_VARS: usize = 32;
 const MAX_CONFLICT_BFS_POPS: usize = 256;
+const MAX_CONFLICT_ANALYSIS_STEPS: usize = 128;
 const WEIGHT_HALVE_THRESHOLD: f64 = 1e6;
 const OBJECTIVE_IMPROVEMENT_EPS: f64 = 1e-9;
 
@@ -157,6 +160,15 @@ struct SearchEngine<'a, B: Hash + Eq, E: Hash + Eq, C, O> {
     bfs_queue: VecDeque<PropNodeId>,
     bfs_seen_gen: Vec<u32>,
     bfs_gen: u32,
+    c_seen_gen: Vec<u32>,
+    e_seen_gen: Vec<u32>,
+    analysis_gen: u32,
+    analysis_c_queue: VecDeque<ConstraintIdx>,
+    analysis_e_queue: VecDeque<PropExtraIdx>,
+    epoch_culprit_hits: Vec<u32>,
+    epoch_culprit_vars: Vec<BaseVarId>,
+    epoch_cbj_tries: Vec<u32>,
+    culprits_scratch: Vec<usize>,
     best_solution: Option<IncumbentSolution>,
     current_epoch: usize,
     max_epoch_this_run: usize,
@@ -217,6 +229,15 @@ where
             bfs_queue: VecDeque::with_capacity(64),
             bfs_seen_gen: vec![0; num_prop],
             bfs_gen: 0,
+            c_seen_gen: vec![0; num_c],
+            e_seen_gen: vec![0; num_e],
+            analysis_gen: 0,
+            analysis_c_queue: VecDeque::with_capacity(MAX_CONFLICT_ANALYSIS_STEPS),
+            analysis_e_queue: VecDeque::with_capacity(MAX_CONFLICT_ANALYSIS_STEPS),
+            epoch_culprit_hits: vec![0; num_epochs],
+            epoch_culprit_vars: Vec::with_capacity(MAX_CONFLICT_VARS),
+            epoch_cbj_tries: vec![0; num_epochs],
+            culprits_scratch: Vec::with_capacity(num_epochs),
             best_solution: None,
             current_epoch: 0,
             max_epoch_this_run: 0,
@@ -282,7 +303,7 @@ where
                 self.stats.nodes += 1;
                 // CRITICAL: always open a fresh decision level for alt_branch so it
                 // never leaks into frame.level_before (or level 0).
-                self.prop.push_level();
+                self.prop.push_level_for_epoch(self.current_epoch);
                 if let Err(conflict) =
                     apply_branch_action(&mut self.prop, self.compiled, node, alt_action)
                     && let Some(status) =
@@ -315,6 +336,7 @@ where
                         self.current_epoch = num_epochs - 1;
                         entering_epoch = false;
                     }
+                    self.clear_epoch_culprits();
                     let conflict = if num_base > 0 {
                         ConflictSource::Decision(PropNodeId::new(0))
                     } else {
@@ -385,6 +407,7 @@ where
                 self.stats.max_epoch_reached = self.stats.max_epoch_reached.max(self.current_epoch);
                 self.max_epoch_this_run = self.max_epoch_this_run.max(self.current_epoch);
                 self.epoch_bt = 0;
+                self.clear_epoch_culprits();
                 entering_epoch = false;
             }
 
@@ -394,6 +417,7 @@ where
             else {
                 // All variables in current_epoch are fixed: advance cleanly to next epoch.
                 self.consecutive_epoch_failures[self.current_epoch] = 0;
+                self.epoch_cbj_tries[self.current_epoch] = 0;
                 self.local_noise_boost[self.current_epoch] = 0.0;
                 self.current_epoch += 1;
                 entering_epoch = true;
@@ -412,7 +436,7 @@ where
                 alt_branch,
             });
             self.stats.nodes += 1;
-            self.prop.push_level();
+            self.prop.push_level_for_epoch(self.current_epoch);
             if let Err(conflict) =
                 apply_branch_action(&mut self.prop, self.compiled, node, first_branch)
                 && let Some(status) =
@@ -437,6 +461,15 @@ where
 
         self.bump_conflict_weights(conflict);
         self.capture_conflict_vars(conflict);
+        let _ = self.analyze_conflict_causality(conflict);
+        for &v in &self.epoch_culprit_vars {
+            if self.last_conflict_vars.len() >= MAX_CONFLICT_VARS {
+                break;
+            }
+            if !self.last_conflict_vars.contains(&v) {
+                self.last_conflict_vars.push(v);
+            }
+        }
 
         // 1. Check depth-aware Luby global restart threshold.
         let depth_mult = luby_depth_multiplier(self.max_epoch_this_run, self.compiled.epochs.len());
@@ -483,6 +516,7 @@ where
 
         if self.current_epoch == 0 {
             self.undo_to_level_rewinding(0);
+            self.clear_epoch_culprits();
             if !self.search_incomplete {
                 return Some(if self.stats.solutions_found > 0 {
                     SolveStatus::Exhausted
@@ -499,6 +533,18 @@ where
             }
             self.global_restart(entering_epoch, pending_alt);
             return None;
+        }
+
+        // Exactness guard: if no earlier epoch has any untried choice left and search is
+        // still exact, conclude immediately before CBJ can mark `search_incomplete = true`.
+        if self.choice_stack.is_empty() && !self.search_incomplete {
+            self.undo_to_level_rewinding(0);
+            self.clear_epoch_culprits();
+            return Some(if self.stats.solutions_found > 0 {
+                SolveStatus::Exhausted
+            } else {
+                SolveStatus::Infeasible
+            });
         }
 
         // Inter-epoch rollback for current_epoch > 0.
@@ -506,23 +552,30 @@ where
         let fails = self.consecutive_epoch_failures[self.current_epoch].saturating_add(1);
         self.consecutive_epoch_failures[self.current_epoch] = fails;
 
-        let depth_exp = fails.min(4) - 1;
-        let rollback_depth = (1usize << depth_exp).min(self.current_epoch);
+        let most_recent_culprit = (0..self.current_epoch)
+            .rev()
+            .find(|&e| self.epoch_culprit_hits[e] > 0);
 
-        if rollback_depth == 1 {
-            // Exact chronological backtrack: pop the most recent ChoiceFrame from any
+        let use_chronological = fails == 1
+            && (self.epoch_bt < self.config.epoch_backtrack_budget
+                || most_recent_culprit.is_none_or(|c| c >= self.current_epoch - 1));
+
+        if use_chronological {
+            // Case 1: Exact chronological backtrack — pop the most recent ChoiceFrame from any
             // earlier epoch (even < current_epoch - 1 if intermediate epochs had 0 decisions)
             // without setting `search_incomplete`.
             if let Some(frame) = self.choice_stack.pop() {
                 self.undo_to_level_rewinding(frame.level_before);
                 self.current_epoch = frame.epoch_idx;
                 self.epoch_bt = 0;
+                self.clear_epoch_culprits();
                 *entering_epoch = false;
                 *pending_alt = Some((frame.node, frame.alt_branch));
                 return None;
             }
             // No earlier epoch has any untried alternative left.
             self.undo_to_level_rewinding(0);
+            self.clear_epoch_culprits();
             if !self.search_incomplete {
                 return Some(if self.stats.solutions_found > 0 {
                     SolveStatus::Exhausted
@@ -541,9 +594,34 @@ where
             return None;
         }
 
-        // Non-chronological multi-epoch rollback (rollback_depth > 1).
-        let target_e = self.current_epoch - rollback_depth;
+        // Case 2: Non-chronological Conflict-Directed Backjumping (CBJ) / multi-epoch rollback.
+        // STRICT SOUNDNESS GUARD: unconditionally mark search incomplete before any jump.
         self.search_incomplete = true;
+
+        let rank = self.epoch_cbj_tries[self.current_epoch] as usize;
+        self.epoch_cbj_tries[self.current_epoch] =
+            self.epoch_cbj_tries[self.current_epoch].saturating_add(1);
+
+        self.culprits_scratch.clear();
+        for e in (0..self.current_epoch).rev() {
+            if self.epoch_culprit_hits[e] > 0 {
+                self.culprits_scratch.push(e);
+            }
+        }
+
+        let target_e = if rank < self.culprits_scratch.len() {
+            // rank == 0: most recent culprit epoch; rank == 1: second most recent, etc.
+            self.culprits_scratch[rank]
+        } else if let Some(&oldest_culprit) = self.culprits_scratch.last() {
+            // Escalate backwards from the oldest identified culprit epoch.
+            let step = 1usize << (rank - self.culprits_scratch.len()).min(4);
+            oldest_culprit.saturating_sub(step)
+        } else {
+            // No earlier culprit epoch identified: exponential fallback depth.
+            let depth = (1usize << rank.saturating_add(1).min(4)).min(self.current_epoch);
+            self.current_epoch - depth
+        };
+
         let mut last_target_node: Option<PropNodeId> = None;
         while self
             .choice_stack
@@ -567,12 +645,19 @@ where
         );
         self.undo_to_level_rewinding(target_level);
 
-        // Local diversification so target_e explores a genuinely different branch.
+        // Surgical local diversification so target_e explores a genuinely different branch.
         let _ = self.rng.next_u64();
         self.local_noise_boost[target_e] =
             (self.local_noise_boost[target_e] + LOCAL_NOISE_STEP).min(MAX_LOCAL_NOISE_BOOST);
+        for &b in &self.epoch_culprit_vars {
+            if self.compiled.var_epoch[b.index()] == target_e {
+                self.phase_flip[b.index()] = true;
+            }
+        }
         for &b in &self.last_conflict_vars {
-            self.phase_flip[b.index()] = true;
+            if self.compiled.var_epoch[b.index()] == target_e {
+                self.phase_flip[b.index()] = true;
+            }
         }
         if let Some(node) = last_target_node
             && node.index() < self.compiled.num_base_vars
@@ -580,6 +665,7 @@ where
             self.phase_flip[node.index()] = true;
         }
 
+        self.clear_epoch_culprits();
         self.current_epoch = target_e;
         self.epoch_bt = 0;
         *entering_epoch = true;
@@ -605,8 +691,10 @@ where
         self.epoch_bt = 0;
         self.max_epoch_this_run = 0;
         self.consecutive_epoch_failures.fill(0);
+        self.epoch_cbj_tries.fill(0);
         self.local_noise_boost.fill(0.0);
         self.phase_flip.fill(false);
+        self.clear_epoch_culprits();
         let _ = self.rng.next_u64();
         self.current_epoch = 0;
         *entering_epoch = true;
@@ -1194,6 +1282,264 @@ where
             self.bfs_seen_gen[idx] = stamp;
             self.bfs_queue.push_back(node);
         }
+    }
+
+    #[inline]
+    fn clear_epoch_culprits(&mut self) {
+        self.epoch_culprit_hits.fill(0);
+        self.epoch_culprit_vars.clear();
+    }
+
+    #[inline]
+    fn next_analysis_stamp(&mut self) -> u32 {
+        if self.analysis_gen == u32::MAX {
+            self.c_seen_gen.fill(0);
+            self.e_seen_gen.fill(0);
+            self.analysis_gen = 1;
+        } else {
+            self.analysis_gen += 1;
+        }
+        self.analysis_gen
+    }
+
+    #[inline]
+    fn inspect_bound_cause(
+        &mut self,
+        node: PropNodeId,
+        side: BoundSide,
+        stamp: u32,
+        latest_earlier_epoch: &mut Option<usize>,
+    ) {
+        let idx = node.index();
+        let (lvl, reason) = match side {
+            BoundSide::Lb => (
+                self.prop.state.lb_level[idx],
+                self.prop.state.lb_reason[idx],
+            ),
+            BoundSide::Ub => (
+                self.prop.state.ub_level[idx],
+                self.prop.state.ub_reason[idx],
+            ),
+        };
+        if lvl == 0 {
+            return;
+        }
+        match reason {
+            ConflictSource::Decision(_) => {
+                let ep = self.prop.state.level_epoch[(lvl - 1) as usize];
+                if ep < self.current_epoch {
+                    self.epoch_culprit_hits[ep] = self.epoch_culprit_hits[ep].saturating_add(1);
+                    *latest_earlier_epoch =
+                        Some(latest_earlier_epoch.map_or(ep, |prev| prev.max(ep)));
+                    if idx < self.compiled.num_base_vars
+                        && self.epoch_culprit_vars.len() < MAX_CONFLICT_VARS
+                    {
+                        let base_id = self.compiled.base_ids[idx];
+                        if !self.epoch_culprit_vars.contains(&base_id) {
+                            self.epoch_culprit_vars.push(base_id);
+                        }
+                    }
+                }
+            }
+            ConflictSource::Constraint(c2) => {
+                let c_idx = c2.index();
+                if self.c_seen_gen[c_idx] != stamp
+                    && self.analysis_c_queue.len() < MAX_CONFLICT_ANALYSIS_STEPS
+                {
+                    self.c_seen_gen[c_idx] = stamp;
+                    self.analysis_c_queue.push_back(c2);
+                }
+            }
+            ConflictSource::Extra(e2) => {
+                let e_idx = e2.index();
+                if self.e_seen_gen[e_idx] != stamp
+                    && self.analysis_e_queue.len() < MAX_CONFLICT_ANALYSIS_STEPS
+                {
+                    self.e_seen_gen[e_idx] = stamp;
+                    self.analysis_e_queue.push_back(e2);
+                }
+            }
+            ConflictSource::RootInfeasible => {}
+        }
+    }
+
+    /// Bounded (<= 128 pops, zero-allocation) backward causal trace from `conflict` through
+    /// `BoundTrail` reasons to decision levels belonging to strictly earlier epochs
+    /// (`< self.current_epoch`).
+    fn analyze_conflict_causality(&mut self, conflict: ConflictSource) -> Option<usize> {
+        let stamp = self.next_analysis_stamp();
+        self.analysis_c_queue.clear();
+        self.analysis_e_queue.clear();
+        let mut latest_earlier_epoch: Option<usize> = None;
+
+        match conflict {
+            ConflictSource::RootInfeasible => return None,
+            ConflictSource::Constraint(c) => {
+                self.c_seen_gen[c.index()] = stamp;
+                self.analysis_c_queue.push_back(c);
+            }
+            ConflictSource::Extra(e) => {
+                self.e_seen_gen[e.index()] = stamp;
+                self.analysis_e_queue.push_back(e);
+            }
+            ConflictSource::Decision(node) => {
+                self.inspect_bound_cause(node, BoundSide::Lb, stamp, &mut latest_earlier_epoch);
+                self.inspect_bound_cause(node, BoundSide::Ub, stamp, &mut latest_earlier_epoch);
+            }
+        }
+
+        let mut steps = 0usize;
+        while steps < MAX_CONFLICT_ANALYSIS_STEPS
+            && (!self.analysis_c_queue.is_empty() || !self.analysis_e_queue.is_empty())
+        {
+            let pop_constraint = if self.analysis_e_queue.is_empty() {
+                true
+            } else if self.analysis_c_queue.is_empty() {
+                false
+            } else {
+                (steps & 1) == 0
+            };
+            steps += 1;
+
+            if pop_constraint {
+                let c = self
+                    .analysis_c_queue
+                    .pop_front()
+                    .expect("non-empty c queue");
+                let cc = self.compiled.constraints[c.index()];
+                if let Some(cond) = cc.cond {
+                    let side = if !cond.negated {
+                        BoundSide::Lb
+                    } else {
+                        BoundSide::Ub
+                    };
+                    self.inspect_bound_cause(cond.node, side, stamp, &mut latest_earlier_epoch);
+                }
+                for &(node, coeff) in self.compiled.constraint_terms(c) {
+                    if coeff > 0 {
+                        self.inspect_bound_cause(
+                            node,
+                            BoundSide::Lb,
+                            stamp,
+                            &mut latest_earlier_epoch,
+                        );
+                    } else if coeff < 0 {
+                        self.inspect_bound_cause(
+                            node,
+                            BoundSide::Ub,
+                            stamp,
+                            &mut latest_earlier_epoch,
+                        );
+                    }
+                }
+            } else {
+                let e = self
+                    .analysis_e_queue
+                    .pop_front()
+                    .expect("non-empty e queue");
+                let z = self.compiled.extra_node(e);
+                self.inspect_bound_cause(z, BoundSide::Lb, stamp, &mut latest_earlier_epoch);
+                self.inspect_bound_cause(z, BoundSide::Ub, stamp, &mut latest_earlier_epoch);
+                match self.compiled.extra_defs[e.index()] {
+                    PropExtraDef::BoolAnd { start, len } | PropExtraDef::BoolOr { start, len } => {
+                        for &lit in self.compiled.extra_lits(start, len) {
+                            self.inspect_bound_cause(
+                                lit.node,
+                                BoundSide::Lb,
+                                stamp,
+                                &mut latest_earlier_epoch,
+                            );
+                            self.inspect_bound_cause(
+                                lit.node,
+                                BoundSide::Ub,
+                                stamp,
+                                &mut latest_earlier_epoch,
+                            );
+                        }
+                    }
+                    PropExtraDef::BoolDot { start, len } => {
+                        for &(a, b) in self.compiled.extra_pairs(start, len) {
+                            self.inspect_bound_cause(
+                                a.node,
+                                BoundSide::Lb,
+                                stamp,
+                                &mut latest_earlier_epoch,
+                            );
+                            self.inspect_bound_cause(
+                                a.node,
+                                BoundSide::Ub,
+                                stamp,
+                                &mut latest_earlier_epoch,
+                            );
+                            self.inspect_bound_cause(
+                                b.node,
+                                BoundSide::Lb,
+                                stamp,
+                                &mut latest_earlier_epoch,
+                            );
+                            self.inspect_bound_cause(
+                                b.node,
+                                BoundSide::Ub,
+                                stamp,
+                                &mut latest_earlier_epoch,
+                            );
+                        }
+                    }
+                    PropExtraDef::Reify(pred) => {
+                        for &(nd, _) in self.compiled.extra_lin_terms(pred.expr) {
+                            self.inspect_bound_cause(
+                                nd,
+                                BoundSide::Lb,
+                                stamp,
+                                &mut latest_earlier_epoch,
+                            );
+                            self.inspect_bound_cause(
+                                nd,
+                                BoundSide::Ub,
+                                stamp,
+                                &mut latest_earlier_epoch,
+                            );
+                        }
+                    }
+                    PropExtraDef::MaxZero(expr) | PropExtraDef::Abs(expr) => {
+                        for &(nd, _) in self.compiled.extra_lin_terms(expr) {
+                            self.inspect_bound_cause(
+                                nd,
+                                BoundSide::Lb,
+                                stamp,
+                                &mut latest_earlier_epoch,
+                            );
+                            self.inspect_bound_cause(
+                                nd,
+                                BoundSide::Ub,
+                                stamp,
+                                &mut latest_earlier_epoch,
+                            );
+                        }
+                    }
+                    PropExtraDef::IntMin { start, len } | PropExtraDef::IntMax { start, len } => {
+                        for &expr in self.compiled.extra_lin_exprs(start, len) {
+                            for &(nd, _) in self.compiled.extra_lin_terms(expr) {
+                                self.inspect_bound_cause(
+                                    nd,
+                                    BoundSide::Lb,
+                                    stamp,
+                                    &mut latest_earlier_epoch,
+                                );
+                                self.inspect_bound_cause(
+                                    nd,
+                                    BoundSide::Ub,
+                                    stamp,
+                                    &mut latest_earlier_epoch,
+                                );
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        latest_earlier_epoch
     }
 
     #[inline]
@@ -1982,5 +2328,139 @@ mod tests {
             )),
             "1-hop BoolDot MRV must skip dead-partner and negated candidates and pick x_alive"
         );
+    }
+
+    #[test]
+    fn causal_analysis_traces_multi_hop_constraint_and_extra_chain_skipping_unrelated_epochs() {
+        use crate::types::Epoch;
+        use collomatique_model_ir::{
+            BoolLit, ConstraintExpr, ExtraDef, IrBuilder, LinPred, NodeId, VarKind,
+        };
+
+        // 5 epochs:
+        //   Epoch 0: decision `a = 1`
+        //   Epoch 1: unrelated variable `u1 = 1`
+        //   Epoch 2: unrelated variable `u2 = 0`
+        //   Epoch 3: unrelated variable `u3 = 1`
+        //   Epoch 4: conflict triggered through a multi-hop chain from `a`:
+        //     c1: a + b <= 1           => forces b = 0 (at epoch 0)
+        //     e1: BoolAnd([b, c])      => forces e1 = 0 (at epoch 0)
+        //     c2: e1 + d >= 1          => forces d = 1 (at epoch 0)
+        //     c3: d + f <= 1           => when epoch 4 decides f = 1, c3 conflicts!
+        let mut b: IrBuilder<&str, &str, &str> = IrBuilder::new();
+        let va = b.declare_base_var("a", VarKind::Bool).unwrap();
+        let vb = b.declare_base_var("b", VarKind::Bool).unwrap();
+        let vc = b.declare_base_var("c", VarKind::Bool).unwrap();
+        let vd = b.declare_base_var("d", VarKind::Bool).unwrap();
+        let vu1 = b.declare_base_var("u1", VarKind::Bool).unwrap();
+        let vu2 = b.declare_base_var("u2", VarKind::Bool).unwrap();
+        let vu3 = b.declare_base_var("u3", VarKind::Bool).unwrap();
+        let vf = b.declare_base_var("f", VarKind::Bool).unwrap();
+
+        let e_c1 = b.lin_expr([(NodeId::Base(va), 1), (NodeId::Base(vb), 1)], 0);
+        b.add_constraint(ConstraintExpr::Linear(LinPred::leq(e_c1, 1)), "c1");
+
+        let lits = b.bool_lits([
+            BoolLit::Pos(NodeId::Base(vb)),
+            BoolLit::Pos(NodeId::Base(vc)),
+        ]);
+        let e1 = b.define_extra("e1", ExtraDef::BoolAnd(lits)).unwrap();
+
+        let e_c2 = b.lin_expr([(NodeId::Extra(e1), 1), (NodeId::Base(vd), 1)], 0);
+        b.add_constraint(ConstraintExpr::Linear(LinPred::geq(e_c2, 1)), "c2");
+
+        let e_c3 = b.lin_expr([(NodeId::Base(vd), 1), (NodeId::Base(vf), 1)], 0);
+        b.add_constraint(ConstraintExpr::Linear(LinPred::leq(e_c3, 1)), "c3");
+
+        let model = b.build().unwrap();
+        let plan = EpochPlan {
+            epochs: vec![
+                Epoch {
+                    label: "E0".into(),
+                    vars: vec![va, vb, vc, vd],
+                    visual_week: Some(0),
+                },
+                Epoch {
+                    label: "E1".into(),
+                    vars: vec![vu1],
+                    visual_week: Some(1),
+                },
+                Epoch {
+                    label: "E2".into(),
+                    vars: vec![vu2],
+                    visual_week: Some(2),
+                },
+                Epoch {
+                    label: "E3".into(),
+                    vars: vec![vu3],
+                    visual_week: Some(3),
+                },
+                Epoch {
+                    label: "E4".into(),
+                    vars: vec![vf],
+                    visual_week: Some(4),
+                },
+            ],
+        };
+        let config = HeuristicConfig::default();
+        let compiled = CompiledProblem::compile(&model, &plan).unwrap();
+        let obj_index = ObjectiveIndex::build(&model, &compiled);
+        let evaluator = CompiledEvaluator::from_model(&model);
+        let mut engine = SearchEngine::new(&model, &compiled, &obj_index, &evaluator, &config);
+        engine.prop.propagate_root(&compiled).unwrap();
+
+        // Epoch 0: decide a = 1 (propagates b = 0 -> e1 = 0 -> d = 1 -> f = 0? Wait: c3 propagates f = 0!).
+        // To trigger conflict directly in epoch 4 on c3 without propagating f=0 at epoch 0,
+        // tighten f = 1 directly at epoch 4 (so Decision(f) conflicts with ub[f]=0 whose reason is c3).
+        engine.prop.push_level_for_epoch(0);
+        engine
+            .prop
+            .assign_and_propagate(&compiled, PropNodeId::new(va.as_u32()), 1)
+            .unwrap();
+
+        // Unrelated decisions in epochs 1, 2, 3.
+        engine.prop.push_level_for_epoch(1);
+        engine
+            .prop
+            .assign_and_propagate(&compiled, PropNodeId::new(vu1.as_u32()), 1)
+            .unwrap();
+        engine.prop.push_level_for_epoch(2);
+        engine
+            .prop
+            .assign_and_propagate(&compiled, PropNodeId::new(vu2.as_u32()), 0)
+            .unwrap();
+        engine.prop.push_level_for_epoch(3);
+        engine
+            .prop
+            .assign_and_propagate(&compiled, PropNodeId::new(vu3.as_u32()), 1)
+            .unwrap();
+
+        // Epoch 4: attempting f = 1 conflicts immediately because c3 already forced f = 0!
+        engine.current_epoch = 4;
+        engine.clear_epoch_culprits();
+        engine.prop.push_level_for_epoch(4);
+        let conflict = engine
+            .prop
+            .assign_and_propagate(&compiled, PropNodeId::new(vf.as_u32()), 1)
+            .expect_err("f = 1 must conflict with propagated f = 0");
+
+        let latest = engine.analyze_conflict_causality(conflict);
+        assert_eq!(
+            latest,
+            Some(0),
+            "multi-hop causal trace (f <- c3 <- d <- c2 <- e1 <- b <- c1 <- a) must pinpoint epoch 0"
+        );
+        assert!(engine.epoch_culprit_hits[0] > 0);
+        assert_eq!(engine.epoch_culprit_hits[1], 0);
+        assert_eq!(engine.epoch_culprit_hits[2], 0);
+        assert_eq!(engine.epoch_culprit_hits[3], 0);
+        assert!(
+            engine.epoch_culprit_vars.contains(&va),
+            "culprit vars must contain root cause variable `a`, got {:?}",
+            engine.epoch_culprit_vars
+        );
+        assert!(!engine.epoch_culprit_vars.contains(&vu1));
+        assert!(!engine.epoch_culprit_vars.contains(&vu2));
+        assert!(!engine.epoch_culprit_vars.contains(&vu3));
     }
 }

@@ -9,15 +9,7 @@ use crate::compile::{
     PropNodeId,
 };
 use crate::trail::BoundTrail;
-
-/// Origin of a propagation conflict.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum ConflictSource {
-    RootInfeasible,
-    Constraint(ConstraintIdx),
-    Extra(PropExtraIdx),
-    Decision(PropNodeId),
-}
+pub use crate::trail::ConflictSource;
 
 /// Stateful bidirectional bounds propagator backed by a [`BoundTrail`].
 #[derive(Debug, Clone)]
@@ -67,7 +59,14 @@ impl Propagator {
         self.state.current_level()
     }
 
-    /// Open a new decision level.
+    /// Open a new decision level tagged with `epoch_idx`.
+    #[inline]
+    pub fn push_level_for_epoch(&mut self, epoch_idx: usize) -> usize {
+        self.state.push_level_for_epoch(epoch_idx)
+    }
+
+    /// Test-only helper opening a decision level tagged with epoch `0`.
+    #[cfg(test)]
     #[inline]
     pub fn push_level(&mut self) -> usize {
         self.state.push_level()
@@ -176,7 +175,7 @@ impl Propagator {
             return Err(src);
         }
         let new_lb_i64 = new_lb as i64;
-        self.state.apply_lb(compiled, node, new_lb_i64);
+        self.state.apply_lb(compiled, node, new_lb_i64, src);
         self.propagations += 1;
         self.wake_node(compiled, node);
         Ok(true)
@@ -200,7 +199,7 @@ impl Propagator {
             return Err(src);
         }
         let new_ub_i64 = new_ub as i64;
-        self.state.apply_ub(compiled, node, new_ub_i64);
+        self.state.apply_ub(compiled, node, new_ub_i64, src);
         self.propagations += 1;
         self.wake_node(compiled, node);
         Ok(true)
@@ -1003,6 +1002,12 @@ mod tests {
             prop.state.ub.clone(),
             prop.state.min_act.clone(),
             prop.state.max_act.clone(),
+            prop.state.lb_act.clone(),
+            prop.state.lb_level.clone(),
+            prop.state.ub_level.clone(),
+            prop.state.lb_reason.clone(),
+            prop.state.ub_reason.clone(),
+            prop.state.level_epoch.clone(),
         );
 
         let mut rng = Prng::from_seed(seed);
@@ -1073,6 +1078,12 @@ mod tests {
             assert_eq!(prop.state.ub, root_snap.1);
             assert_eq!(prop.state.min_act, root_snap.2);
             assert_eq!(prop.state.max_act, root_snap.3);
+            assert_eq!(prop.state.lb_act, root_snap.4);
+            assert_eq!(prop.state.lb_level, root_snap.5);
+            assert_eq!(prop.state.ub_level, root_snap.6);
+            assert_eq!(prop.state.lb_reason, root_snap.7);
+            assert_eq!(prop.state.ub_reason, root_snap.8);
+            assert_eq!(prop.state.level_epoch, root_snap.9);
         }
     }
 
@@ -1670,5 +1681,95 @@ mod tests {
         );
         b.add_constraint(ConstraintExpr::Linear(LinPred::geq(ex, 1)), "c");
         run_brute_force_soundness_oracle(&b.build().unwrap(), 10, 20);
+    }
+
+    #[test]
+    fn propagator_records_exact_causal_levels_and_reasons_across_constraints_and_extras() {
+        // Chain:
+        //   Epoch 0 decision: a = 1 (level 1, epoch 0)
+        //   Constraint c_link: a + b <= 1  => forces b = 0 (ub[b] = 0, level 1, reason Constraint(c_link))
+        //   Extra e_and: BoolAnd([b, c])   => forward forces e_and = 0 (ub[e_and] = 0, level 1, reason Extra(e_and))
+        //   Constraint c_req: e_and + d >= 1 => forces d = 1 (lb[d] = 1, level 1, reason Constraint(c_req))
+        let mut b: IrBuilder<&str, &str, &str> = IrBuilder::new();
+        let va = b.declare_base_var("a", VarKind::Bool).unwrap();
+        let vb = b.declare_base_var("b", VarKind::Bool).unwrap();
+        let vc = b.declare_base_var("c", VarKind::Bool).unwrap();
+        let vd = b.declare_base_var("d", VarKind::Bool).unwrap();
+
+        let link_expr = b.lin_expr([(NodeId::Base(va), 1), (NodeId::Base(vb), 1)], 0);
+        b.add_constraint(ConstraintExpr::Linear(LinPred::leq(link_expr, 1)), "c_link");
+
+        let and_lits = b.bool_lits([
+            BoolLit::Pos(NodeId::Base(vb)),
+            BoolLit::Pos(NodeId::Base(vc)),
+        ]);
+        let e_and = b
+            .define_extra("e_and", ExtraDef::BoolAnd(and_lits))
+            .unwrap();
+
+        let req_expr = b.lin_expr([(NodeId::Extra(e_and), 1), (NodeId::Base(vd), 1)], 0);
+        b.add_constraint(ConstraintExpr::Linear(LinPred::geq(req_expr, 1)), "c_req");
+
+        let model = b.build().unwrap();
+        let compiled = CompiledProblem::compile(&model, &EpochPlan::single(&model)).unwrap();
+        let mut prop = Propagator::new(&compiled);
+        prop.propagate_root(&compiled).unwrap();
+
+        let na = PropNodeId::new(va.as_u32());
+        let nb = PropNodeId::new(vb.as_u32());
+        let nd = PropNodeId::new(vd.as_u32());
+        let pe_node = compiled.extra_to_prop[e_and.index()].expect("e_and is propagated");
+        let pe_idx = compiled.node_as_extra(pe_node).expect("extra idx");
+
+        let c_link = compiled.node_constraints(na)[0].0;
+        let c_req = compiled.node_constraints(nd)[0].0;
+
+        assert_eq!(prop.push_level_for_epoch(3), 1);
+        prop.assign_and_propagate(&compiled, na, 1).unwrap();
+
+        assert_eq!(prop.state.level_epoch, vec![3]);
+        assert_eq!(prop.state.lb[na.index()], 1);
+        assert_eq!(prop.state.lb_level[na.index()], 1);
+        assert_eq!(
+            prop.state.lb_reason[na.index()],
+            ConflictSource::Decision(na)
+        );
+
+        assert_eq!(prop.state.ub[nb.index()], 0);
+        assert_eq!(prop.state.ub_level[nb.index()], 1);
+        assert_eq!(
+            prop.state.ub_reason[nb.index()],
+            ConflictSource::Constraint(c_link)
+        );
+
+        assert_eq!(prop.state.ub[pe_node.index()], 0);
+        assert_eq!(prop.state.ub_level[pe_node.index()], 1);
+        assert_eq!(
+            prop.state.ub_reason[pe_node.index()],
+            ConflictSource::Extra(pe_idx)
+        );
+
+        assert_eq!(prop.state.lb[nd.index()], 1);
+        assert_eq!(prop.state.lb_level[nd.index()], 1);
+        assert_eq!(
+            prop.state.lb_reason[nd.index()],
+            ConflictSource::Constraint(c_req)
+        );
+
+        // Undo restores all causal provenance cleanly.
+        prop.undo_to_level(&compiled, 0);
+        assert!(prop.state.level_epoch.is_empty());
+        for node in [na, nb, pe_node, nd] {
+            assert_eq!(prop.state.lb_level[node.index()], 0);
+            assert_eq!(prop.state.ub_level[node.index()], 0);
+            assert_eq!(
+                prop.state.lb_reason[node.index()],
+                ConflictSource::RootInfeasible
+            );
+            assert_eq!(
+                prop.state.ub_reason[node.index()],
+                ConflictSource::RootInfeasible
+            );
+        }
     }
 }
