@@ -10,11 +10,11 @@ use gtk::prelude::{BoxExt, ButtonExt, GtkWindowExt, OrientableExt, ToggleButtonE
 use relm4::{Component, ComponentParts, ComponentSender, RelmWidgetExt, adw, gtk};
 
 use collomatique_constraints_colloscopes::{
-    SolveConfig, decode_ir_solution, solve_configured_ir_with_events,
+    SolveConfig, decode_ir_solution, solve_configured_ir_portfolio_with_events,
 };
 use collomatique_ir_solver::{
     CancelToken, IncumbentSolution, IrSolverEvent, SolveOutcome, SolveStatus, SolverPhase,
-    SolverStats, VisualSnapshot,
+    SolverStats, VisualSnapshot, resolve_portfolio_threads,
 };
 use collomatique_model_ir::IrStats;
 use collomatique_state_colloscopes::InnerData;
@@ -126,8 +126,12 @@ pub(crate) fn run_worker(
     let mut decode_error: Option<String> = None;
     let mut sent_finished = false;
 
-    let solve_res = solve_configured_ir_with_events(&params, &ir, &heuristic_cfg, &cancel, |ev| {
-        match ev {
+    let solve_res = solve_configured_ir_portfolio_with_events(
+        &params,
+        &ir,
+        &heuristic_cfg,
+        &cancel,
+        |ev| match ev {
             IrSolverEvent::Snapshot(snap) => {
                 last_snapshot = Some(snap.clone());
                 // Drop silently on backpressure so the solver thread is never throttled by UI rendering.
@@ -166,8 +170,8 @@ pub(crate) fn run_worker(
                     });
                 }
             }
-        }
-    });
+        },
+    );
 
     if let Some(err) = decode_error {
         let _ = tx.blocking_send(WorkerMsg::Failed(err));
@@ -348,6 +352,7 @@ fn format_debug_line_secondary(
     stats: &SolverStats,
     ir_stats: Option<IrStats>,
     elapsed: Duration,
+    active_threads: usize,
 ) -> String {
     let elapsed_ms = if stats.elapsed_ms > 0 {
         stats.elapsed_ms
@@ -377,6 +382,9 @@ fn format_debug_line_secondary(
             format_count(stats.lns_iterations)
         ));
     }
+    if active_threads > 1 {
+        line.push_str(&format!("  ·  {active_threads} threads"));
+    }
     line
 }
 
@@ -387,6 +395,7 @@ pub struct Dialog {
     title: String,
     phase: DialogPhase,
     stop_mode: IrSolveStopMode,
+    active_threads: usize,
     pending_close: bool,
     close_confirm_open: bool,
     import_redundant: bool,
@@ -514,7 +523,12 @@ impl Dialog {
     }
 
     fn debug_line_secondary(&self) -> String {
-        format_debug_line_secondary(&self.latest_stats, self.ir_stats, self.elapsed_duration())
+        format_debug_line_secondary(
+            &self.latest_stats,
+            self.ir_stats,
+            self.elapsed_duration(),
+            self.active_threads,
+        )
     }
 
     fn refresh_minimap(&self) {
@@ -887,6 +901,7 @@ impl Component for Dialog {
             title,
             phase: DialogPhase::Idle,
             stop_mode: IrSolveStopMode::default(),
+            active_threads: 1,
             pending_close: false,
             close_confirm_open: false,
             import_redundant: false,
@@ -927,6 +942,7 @@ impl Component for Dialog {
                 self.move_front = true;
                 self.phase = DialogPhase::BuildingIr;
                 self.stop_mode = options.stop_mode;
+                self.active_threads = resolve_portfolio_threads(options.threads);
                 self.pending_close = false;
                 self.close_confirm_open = false;
                 self.import_redundant = false;
@@ -1331,19 +1347,47 @@ mod tests {
             format_debug_line_primary(Some(&snap_lns), &stats_no_lns, Some(100.0), elapsed);
         assert!(primary_lns.starts_with("Époque : LNS · Semaine 4 (4/30)  ·  "));
 
-        let secondary_no_lns = format_debug_line_secondary(&stats_no_lns, None, elapsed);
+        let secondary_no_lns = format_debug_line_secondary(&stats_no_lns, None, elapsed, 1);
         assert!(!secondary_no_lns.contains("LNS :"));
+        assert!(!secondary_no_lns.contains("threads"));
 
         let stats_with_lns = SolverStats {
             lns_iterations: 1_250,
             lns_improvements: 14,
             ..stats_no_lns
         };
-        let secondary_with_lns = format_debug_line_secondary(&stats_with_lns, None, elapsed);
+        let secondary_with_lns = format_debug_line_secondary(&stats_with_lns, None, elapsed, 1);
         assert!(
             secondary_with_lns.ends_with("  ·  LNS : 14 / 1\u{202f}250"),
             "unexpected secondary line: {secondary_with_lns}"
         );
+    }
+
+    #[test]
+    fn debug_line_secondary_displays_threads_only_when_parallel() {
+        let elapsed = Duration::from_secs(5);
+        let stats = SolverStats {
+            nodes: 500,
+            elapsed_ms: 1_000,
+            ..Default::default()
+        };
+
+        let zero_threads = format_debug_line_secondary(&stats, None, elapsed, 0);
+        let single_thread = format_debug_line_secondary(&stats, None, elapsed, 1);
+        assert_eq!(zero_threads, single_thread);
+        assert!(!single_thread.contains("threads"));
+
+        let two_threads = format_debug_line_secondary(&stats, None, elapsed, 2);
+        assert_eq!(two_threads, format!("{single_thread}  ·  2 threads"));
+
+        let stats_with_lns = SolverStats {
+            lns_iterations: 40,
+            lns_improvements: 3,
+            ..stats
+        };
+        let single_lns = format_debug_line_secondary(&stats_with_lns, None, elapsed, 1);
+        let four_threads_lns = format_debug_line_secondary(&stats_with_lns, None, elapsed, 4);
+        assert_eq!(four_threads_lns, format!("{single_lns}  ·  4 threads"));
     }
 
     #[test]
@@ -1476,6 +1520,7 @@ mod tests {
             time_limit_secs: None,
             fixed_seed: Some(42),
             epoch_backtrack_budget: 128,
+            threads: Some(1),
         };
         let cancel = CancelToken::new();
         let (tx, mut rx) = tokio::sync::mpsc::channel::<WorkerMsg>(64);
@@ -1539,6 +1584,78 @@ mod tests {
     }
 
     #[test]
+    fn run_worker_portfolio_on_hogwarts_first_solution() {
+        let inner = load_hogwarts();
+        let config = SolveConfig::default().sanitize(&inner.params);
+        let options = IrSolveOptions {
+            stop_mode: IrSolveStopMode::FirstSolution,
+            time_limit_secs: None,
+            fixed_seed: Some(42),
+            epoch_backtrack_budget: 128,
+            threads: Some(2),
+        };
+        let cancel = CancelToken::new();
+        let (tx, mut rx) = tokio::sync::mpsc::channel::<WorkerMsg>(64);
+
+        let params = inner.params.clone();
+        let colloscope = inner.colloscope.clone();
+        let handle = std::thread::spawn(move || {
+            run_worker(config, options, params, colloscope, 1, cancel, tx);
+        });
+
+        let mut saw_ready = false;
+        let mut decoded_incumbents: Vec<Colloscope> = Vec::new();
+        let mut finished: Option<(SolveOutcome, Option<VisualSnapshot>)> = None;
+
+        while let Some(msg) = rx.blocking_recv() {
+            match msg {
+                WorkerMsg::Ready { layout, ir_stats } => {
+                    assert!(!saw_ready, "Ready must be emitted once");
+                    assert!(!layout.is_empty());
+                    assert!(ir_stats.num_base_vars > 0);
+                    saw_ready = true;
+                }
+                WorkerMsg::Snapshot(_) => {
+                    assert!(saw_ready, "Snapshots must follow Ready");
+                }
+                WorkerMsg::Incumbent {
+                    solution,
+                    colloscope,
+                } => {
+                    assert!(saw_ready, "Incumbent must follow Ready");
+                    assert!(solution.objective.is_finite());
+                    decoded_incumbents.push(*colloscope);
+                }
+                WorkerMsg::Finished {
+                    outcome,
+                    final_snapshot,
+                } => {
+                    assert!(saw_ready, "Finished must follow Ready");
+                    finished = Some((*outcome, final_snapshot.map(|s| *s)));
+                }
+                WorkerMsg::Failed(err) => {
+                    panic!("unexpected portfolio worker failure on hogwarts: {err}");
+                }
+            }
+        }
+
+        handle.join().expect("worker thread should not panic");
+
+        assert!(saw_ready, "expected Ready message");
+        assert!(
+            !decoded_incumbents.is_empty(),
+            "expected at least one decoded incumbent colloscope"
+        );
+        let (outcome, final_snapshot) = finished.expect("expected Finished message");
+        assert_eq!(outcome.status, SolveStatus::FirstSolutionFound);
+        assert!(outcome.best_solution.is_some());
+        assert!(
+            final_snapshot.is_some(),
+            "Finished must carry the final snapshot for visual consistency"
+        );
+    }
+
+    #[test]
     fn run_worker_respects_pre_cancelled_token() {
         let inner = load_hogwarts();
         let config = SolveConfig::default().sanitize(&inner.params);
@@ -1572,6 +1689,7 @@ mod tests {
             time_limit_secs: None,
             fixed_seed: Some(7),
             epoch_backtrack_budget: 128,
+            threads: Some(2),
         };
         let cancel = CancelToken::new();
         let worker_cancel = cancel.clone();

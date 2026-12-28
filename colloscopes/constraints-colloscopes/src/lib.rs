@@ -27,7 +27,8 @@ pub use ir_builder::{
     specialize_for_fixed_group_lists,
 };
 pub use ir_solve::{
-    build_ir_epoch_plan, decode_ir_solution, solve_configured_ir, solve_configured_ir_with_events,
+    build_ir_epoch_plan, decode_ir_solution, solve_configured_ir, solve_configured_ir_portfolio,
+    solve_configured_ir_portfolio_with_events, solve_configured_ir_with_events,
 };
 pub use types::{
     ConstraintDesc, ExtraVarName, InfeasibleConstraint, PreferenceConstraint,

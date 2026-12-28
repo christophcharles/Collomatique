@@ -8,7 +8,11 @@
 //! - [`decode_ir_solution`]: decodes dense integer base-variable assignments directly
 //!   into a validated [`Colloscope`] without routing through `ConfigData<Var>`.
 //! - [`solve_configured_ir`] / [`solve_configured_ir_with_events`]: convenience
-//!   facades invoking [`HeuristicSolver`].
+//!   facades invoking single-thread [`HeuristicSolver`].
+//! - [`solve_configured_ir_portfolio`] / [`solve_configured_ir_portfolio_with_events`]:
+//!   convenience facades invoking the cooperative multi-seed portfolio on
+//!   [`HeuristicSolver`] (falling back directly to single-thread solving when
+//!   `resolve_portfolio_threads(config.threads) <= 1`).
 
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 
@@ -272,4 +276,159 @@ pub fn solve_configured_ir(
 ) -> Result<SolveOutcome, SolveError> {
     let plan = build_ir_epoch_plan(params, ir);
     HeuristicSolver::solve(ir, &plan, config, cancel)
+}
+
+/// Solve `ir` with the cooperative multi-seed portfolio heuristic solver according to
+/// `config.threads`, streaming a strictly-decreasing [`IrSolverEvent::Incumbent`] stream,
+/// leader [`collomatique_ir_solver::VisualSnapshot`]s with aggregated portfolio stats,
+/// and the terminal [`IrSolverEvent::Finished`] event to `on_event`.
+///
+/// When `collomatique_ir_solver::resolve_portfolio_threads(config.threads) <= 1`
+/// (including always on `wasm32`), delegates directly to the single-thread fast path.
+pub fn solve_configured_ir_portfolio_with_events<F>(
+    params: &Parameters,
+    ir: &ConfiguredIrModel,
+    config: &HeuristicConfig,
+    cancel: &CancelToken,
+    on_event: F,
+) -> Result<SolveOutcome, SolveError>
+where
+    F: FnMut(IrSolverEvent) + Send,
+{
+    let plan = build_ir_epoch_plan(params, ir);
+    HeuristicSolver::solve_portfolio_with_events(ir, &plan, config, cancel, on_event)
+}
+
+/// Convenience wrapper around [`solve_configured_ir_portfolio_with_events`] ignoring
+/// intermediate events.
+pub fn solve_configured_ir_portfolio(
+    params: &Parameters,
+    ir: &ConfiguredIrModel,
+    config: &HeuristicConfig,
+    cancel: &CancelToken,
+) -> Result<SolveOutcome, SolveError> {
+    let plan = build_ir_epoch_plan(params, ir);
+    HeuristicSolver::solve_portfolio(ir, &plan, config, cancel)
+}
+
+#[cfg(test)]
+mod tests {
+    use std::path::PathBuf;
+
+    use collomatique_ir_solver::SolveStatus;
+    use collomatique_storage::deserialize_data;
+
+    use super::*;
+    use crate::{ConfiguredColloscopeEvaluator, SolveConfig};
+
+    #[test]
+    fn portfolio_facade_solves_hogwarts_single_and_multi_thread() {
+        let path =
+            PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../examples/hogwarts.collomatique");
+        let content = std::fs::read_to_string(&path)
+            .unwrap_or_else(|e| panic!("cannot read {}: {e}", path.display()));
+        let (inner, _caveats) = deserialize_data(&content).expect("hogwarts should deserialize");
+        let params = &inner.params;
+
+        let solve_cfg = SolveConfig::default().sanitize(params);
+        let fixed_groups = solve_cfg.fixed_group_lists(params, &inner.colloscope);
+        let ir = solve_cfg
+            .build_ir(&inner, &mut |_| {})
+            .expect("SolveConfig::build_ir succeeds on Hogwarts");
+        let cfg_eval = ConfiguredColloscopeEvaluator::new(params, &ir, &fixed_groups);
+
+        let verify_solution = |outcome: &SolveOutcome, label: &str| {
+            assert_eq!(
+                outcome.status,
+                SolveStatus::FirstSolutionFound,
+                "{label}: expected FirstSolutionFound"
+            );
+            let sol = outcome
+                .best_solution
+                .as_ref()
+                .unwrap_or_else(|| panic!("{label}: expected a verified solution"));
+            let colloscope = decode_ir_solution(params, &ir, &fixed_groups, &sol.base_values)
+                .unwrap_or_else(|| panic!("{label}: decoded colloscope must be valid"));
+            cfg_eval
+                .validate_compatible(params, &colloscope, &fixed_groups)
+                .unwrap_or_else(|e| panic!("{label}: incompatible colloscope: {e:?}"));
+            let blame = cfg_eval.check(&colloscope);
+            assert!(
+                blame.is_empty(),
+                "{label}: expected 0 hard violations, got {}: {:?}",
+                blame.len(),
+                blame.iter().take(5).collect::<Vec<_>>()
+            );
+        };
+
+        // 1. Single-thread portfolio fast path (`threads: Some(1)`).
+        let cfg_single = HeuristicConfig {
+            stop_on_first_solution: true,
+            time_limit_ms: Some(15_000),
+            threads: Some(1),
+            ..Default::default()
+        };
+        let outcome_single =
+            solve_configured_ir_portfolio(params, &ir, &cfg_single, &CancelToken::new())
+                .expect("single-thread portfolio facade succeeds");
+        verify_solution(&outcome_single, "threads=1");
+
+        // 2. Multi-thread portfolio (`threads: Some(2)`) with events.
+        let cfg_multi = HeuristicConfig {
+            stop_on_first_solution: true,
+            time_limit_ms: Some(15_000),
+            threads: Some(2),
+            ..Default::default()
+        };
+        let mut incumbent_events = 0usize;
+        let mut finished_events = 0usize;
+        let outcome_multi_events = solve_configured_ir_portfolio_with_events(
+            params,
+            &ir,
+            &cfg_multi,
+            &CancelToken::new(),
+            |ev| match ev {
+                IrSolverEvent::Incumbent(_) => incumbent_events += 1,
+                IrSolverEvent::Finished(_) => finished_events += 1,
+                IrSolverEvent::Snapshot(_) => {}
+            },
+        )
+        .expect("multi-thread portfolio facade with events succeeds");
+        verify_solution(&outcome_multi_events, "threads=2 with_events");
+        assert!(
+            incumbent_events >= 1,
+            "expected at least one Incumbent event"
+        );
+        assert_eq!(finished_events, 1, "expected exactly one Finished event");
+
+        // 3. Multi-thread portfolio (`threads: Some(2)`) without events.
+        let outcome_multi =
+            solve_configured_ir_portfolio(params, &ir, &cfg_multi, &CancelToken::new())
+                .expect("multi-thread portfolio facade without events succeeds");
+        verify_solution(&outcome_multi, "threads=2 no_events");
+
+        // 4. Invalid thread count (`threads: Some(0)`) is rejected by config validation.
+        let cfg_invalid = HeuristicConfig {
+            threads: Some(0),
+            ..Default::default()
+        };
+        let err = solve_configured_ir_portfolio(params, &ir, &cfg_invalid, &CancelToken::new())
+            .expect_err("threads=0 must return InvalidConfig");
+        assert!(
+            matches!(err, SolveError::InvalidConfig(_)),
+            "expected SolveError::InvalidConfig, got {err:?}"
+        );
+        let err_events = solve_configured_ir_portfolio_with_events(
+            params,
+            &ir,
+            &cfg_invalid,
+            &CancelToken::new(),
+            |_| {},
+        )
+        .expect_err("threads=0 with_events must return InvalidConfig");
+        assert!(
+            matches!(err_events, SolveError::InvalidConfig(_)),
+            "expected SolveError::InvalidConfig, got {err_events:?}"
+        );
+    }
 }

@@ -5,7 +5,7 @@ use gtk::prelude::{BoxExt, ButtonExt, CheckButtonExt, OrientableExt, ToggleButto
 use relm4::gtk;
 use relm4::{ComponentParts, ComponentSender, SimpleComponent};
 
-use collomatique_ir_solver::HeuristicConfig;
+use collomatique_ir_solver::{HeuristicConfig, resolve_portfolio_threads};
 
 use crate::editor::build_model::{ConfigExtension, ExtensionOutput};
 
@@ -36,6 +36,8 @@ pub struct IrSolveOptions {
     pub fixed_seed: Option<u64>,
     /// Base local backtrack budget per epoch before triggering an inter-epoch rollback.
     pub epoch_backtrack_budget: u64,
+    /// Optional worker thread count for the cooperative portfolio (`None` = Auto `1..=4`).
+    pub threads: Option<usize>,
 }
 
 impl Default for IrSolveOptions {
@@ -45,6 +47,7 @@ impl Default for IrSolveOptions {
             time_limit_secs: None,
             fixed_seed: None,
             epoch_backtrack_budget: HeuristicConfig::default().epoch_backtrack_budget,
+            threads: None,
         }
     }
 }
@@ -53,8 +56,9 @@ impl IrSolveOptions {
     /// Convert these UI options into a validated [`HeuristicConfig`].
     ///
     /// Always satisfies [`HeuristicConfig::validate`]: `epoch_backtrack_budget` is
-    /// clamped into `[16, 4096]`, and in [`IrSolveStopMode::FirstSolution`] mode any
-    /// disabled continuous time limit is cleared.
+    /// clamped into `[16, 4096]`, any explicit `threads` value is sanitized to `>= 1`,
+    /// and in [`IrSolveStopMode::FirstSolution`] mode any disabled continuous time
+    /// limit is cleared.
     pub fn to_heuristic_config(self, fallback_seed: u64) -> HeuristicConfig {
         let stop_on_first_solution = matches!(self.stop_mode, IrSolveStopMode::FirstSolution);
         let time_limit_ms = match self.stop_mode {
@@ -67,12 +71,14 @@ impl IrSolveOptions {
         let epoch_backtrack_budget = self
             .epoch_backtrack_budget
             .clamp(MIN_EPOCH_BACKTRACK_BUDGET, MAX_EPOCH_BACKTRACK_BUDGET);
+        let threads = self.threads.map(|n| n.max(1));
 
         HeuristicConfig {
             seed,
             stop_on_first_solution,
             time_limit_ms,
             epoch_backtrack_budget,
+            threads,
             ..HeuristicConfig::default()
         }
     }
@@ -97,6 +103,29 @@ fn index_to_time_limit(index: u32) -> Option<u64> {
     }
 }
 
+fn auto_threads_label(auto_threads: usize) -> String {
+    format!("Auto ({auto_threads})")
+}
+
+fn threads_to_index(threads: Option<usize>) -> u32 {
+    match threads {
+        None => 0,
+        Some(1) => 1,
+        Some(2) => 2,
+        Some(4) => 3,
+        Some(_) => 0,
+    }
+}
+
+fn index_to_threads(index: u32) -> Option<usize> {
+    match index {
+        1 => Some(1),
+        2 => Some(2),
+        3 => Some(4),
+        _ => None,
+    }
+}
+
 /// Model-configuration extension slot for the IR heuristic solver.
 pub struct Extension {
     options: IrSolveOptions,
@@ -114,6 +143,7 @@ pub enum ExtensionInput {
     ToggleFixedSeed(bool),
     SetFixedSeed(u64),
     SetEpochBacktrackBudget(u64),
+    SetThreadsIndex(u32),
     ResetOptions,
     IgnoreOrRefresh,
 }
@@ -129,6 +159,10 @@ impl Extension {
 
     fn time_limit_index(&self) -> u32 {
         time_limit_to_index(self.options.time_limit_secs)
+    }
+
+    fn threads_index(&self) -> u32 {
+        threads_to_index(self.options.threads)
     }
 
     fn displayed_seed(&self) -> u64 {
@@ -305,6 +339,34 @@ impl SimpleComponent for Extension {
                             },
                         },
 
+                        gtk::Box {
+                            set_orientation: gtk::Orientation::Horizontal,
+                            set_spacing: 8,
+                            set_valign: gtk::Align::Center,
+
+                            gtk::Label {
+                                set_label: "Threads",
+                                set_halign: gtk::Align::Start,
+                                set_hexpand: true,
+                            },
+
+                            #[name(threads_dropdown)]
+                            gtk::DropDown::from_strings(&threads_labels) {
+                                set_valign: gtk::Align::Center,
+                                set_tooltip_text: Some(
+                                    "Nombre de threads du portefeuille coopératif",
+                                ),
+                                #[track(threads_dropdown.selected() != model.threads_index())]
+                                #[block_signal(threads_changed)]
+                                set_selected: model.threads_index(),
+                                connect_selected_notify[sender] => move |dropdown| {
+                                    sender.input(ExtensionInput::SetThreadsIndex(
+                                        dropdown.selected(),
+                                    ));
+                                } @threads_changed,
+                            },
+                        },
+
                         gtk::Separator {
                             set_orientation: gtk::Orientation::Horizontal,
                         },
@@ -331,6 +393,8 @@ impl SimpleComponent for Extension {
             options: IrSolveOptions::default(),
             last_seed: DEFAULT_FIXED_SEED,
         };
+        let auto_label = auto_threads_label(resolve_portfolio_threads(None));
+        let threads_labels = [auto_label.as_str(), "1", "2", "4"];
 
         let widgets = view_output!();
 
@@ -390,6 +454,15 @@ impl SimpleComponent for Extension {
                         .unwrap();
                 }
             }
+            ExtensionInput::SetThreadsIndex(index) => {
+                let new_threads = index_to_threads(index);
+                if self.options.threads != new_threads {
+                    self.options.threads = new_threads;
+                    sender
+                        .output(ExtensionOutput::ValueChanged(self.options))
+                        .unwrap();
+                }
+            }
             ExtensionInput::ResetOptions => {
                 let defaults = IrSolveOptions::default();
                 self.last_seed = DEFAULT_FIXED_SEED;
@@ -429,6 +502,7 @@ mod tests {
             opts.epoch_backtrack_budget,
             HeuristicConfig::default().epoch_backtrack_budget
         );
+        assert_eq!(opts.threads, None);
 
         let cfg = opts.to_heuristic_config(123_456);
         assert!(cfg.validate().is_ok());
@@ -439,6 +513,7 @@ mod tests {
             cfg.epoch_backtrack_budget,
             HeuristicConfig::default().epoch_backtrack_budget
         );
+        assert_eq!(cfg.threads, None);
     }
 
     #[test]
@@ -448,6 +523,7 @@ mod tests {
             time_limit_secs: Some(30),
             fixed_seed: Some(42),
             epoch_backtrack_budget: 256,
+            threads: Some(2),
         };
         let cfg = opts.to_heuristic_config(999_999);
         assert!(cfg.validate().is_ok());
@@ -455,6 +531,7 @@ mod tests {
         assert!(!cfg.stop_on_first_solution);
         assert_eq!(cfg.time_limit_ms, Some(30_000));
         assert_eq!(cfg.epoch_backtrack_budget, 256);
+        assert_eq!(cfg.threads, Some(2));
     }
 
     #[test]
@@ -464,6 +541,7 @@ mod tests {
             time_limit_secs: Some(10),
             fixed_seed: None,
             epoch_backtrack_budget: 64,
+            threads: Some(1),
         };
         let cfg = opts.to_heuristic_config(777);
         assert!(cfg.validate().is_ok());
@@ -471,6 +549,7 @@ mod tests {
         assert!(cfg.stop_on_first_solution);
         assert_eq!(cfg.time_limit_ms, None);
         assert_eq!(cfg.epoch_backtrack_budget, 64);
+        assert_eq!(cfg.threads, Some(1));
     }
 
     #[test]
@@ -480,21 +559,25 @@ mod tests {
             time_limit_secs: Some(u64::MAX),
             fixed_seed: Some(1),
             epoch_backtrack_budget: 0,
+            threads: Some(0),
         };
         let low_cfg = low.to_heuristic_config(5);
         assert!(low_cfg.validate().is_ok());
         assert_eq!(low_cfg.epoch_backtrack_budget, MIN_EPOCH_BACKTRACK_BUDGET);
         assert_eq!(low_cfg.time_limit_ms, Some(u64::MAX));
+        assert_eq!(low_cfg.threads, Some(1));
 
         let high = IrSolveOptions {
             stop_mode: IrSolveStopMode::Continuous,
             time_limit_secs: None,
             fixed_seed: None,
             epoch_backtrack_budget: u64::MAX,
+            threads: None,
         };
         let high_cfg = high.to_heuristic_config(5);
         assert!(high_cfg.validate().is_ok());
         assert_eq!(high_cfg.epoch_backtrack_budget, MAX_EPOCH_BACKTRACK_BUDGET);
+        assert_eq!(high_cfg.threads, None);
     }
 
     #[test]
@@ -505,5 +588,19 @@ mod tests {
         }
         assert_eq!(index_to_time_limit(99), None);
         assert_eq!(time_limit_to_index(Some(99)), 0);
+    }
+
+    #[test]
+    fn threads_index_roundtrips() {
+        for (idx, expected) in [(0, None), (1, Some(1)), (2, Some(2)), (3, Some(4))] {
+            assert_eq!(index_to_threads(idx), expected);
+            assert_eq!(threads_to_index(expected), idx);
+        }
+        assert_eq!(index_to_threads(99), None);
+        assert_eq!(threads_to_index(Some(0)), 0);
+        assert_eq!(threads_to_index(Some(3)), 0);
+        assert_eq!(threads_to_index(Some(8)), 0);
+        assert_eq!(auto_threads_label(1), "Auto (1)");
+        assert_eq!(auto_threads_label(4), "Auto (4)");
     }
 }
