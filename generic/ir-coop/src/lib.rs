@@ -9,8 +9,10 @@
 mod cbc_worker;
 pub mod config;
 pub mod error;
+pub mod telemetry;
 
 use std::hash::Hash;
+use std::sync::Mutex;
 
 use collomatique_ir_solver::{
     CancelToken, CooperativeError, EpochPlan, HeuristicSolver, IrSolverEvent, SolveOutcome,
@@ -25,34 +27,37 @@ pub use config::{
     resolve_auto_total_slots, resolve_engine_slots,
 };
 pub use error::CooperativeSolveError;
+pub use telemetry::{CbcPhase, CbcTelemetry, CooperativeEvent};
 
 /// Solve `model` cooperatively using the engine combination configured in `config`,
-/// streaming strictly-decreasing [`IrSolverEvent::Incumbent`] events, throttled
-/// [`IrSolverEvent::Snapshot`] updates, and a single terminal [`IrSolverEvent::Finished`]
-/// event to `on_event`.
+/// streaming unified [`CooperativeEvent`] telemetry (`IrSolverEvent`, `CbcStatus`, and
+/// normalized batched `CbcLogLines` when `config.cbc_disable_logging == false`) to `on_event`.
 ///
-/// - [`EngineMode::HeuristicOnly`]: fast path delegating directly to
-///   [`HeuristicSolver::solve_portfolio_with_events`] with zero ILP lowering and zero
-///   subprocess spawning (and single-threaded direct execution when resolved workers == 1).
+/// - [`EngineMode::HeuristicOnly`]: zero-`Mutex` fast path delegating directly to
+///   [`HeuristicSolver::solve_portfolio_with_events`] with zero ILP lowering, zero
+///   subprocess spawning, and zero CoinCBC telemetry events.
 /// - [`EngineMode::HybridCooperative`] / [`EngineMode::CbcOnly`]: runs
 ///   [`run_cooperative_portfolio`] alongside the bidirectional CoinCBC subprocess coordinator,
 ///   deferring ILP lowering ([`collomatique_model_ir::lower_to_ilp_problem_with_desc`]) into
 ///   the coordinator thread after the warm-start wait window so heuristic workers start at
 ///   `t = 0` and fast `FirstSolution` runs pay zero ILP lowering overhead.
-pub fn solve_ir_cooperative_with_events<B, E, C, O, F>(
+/// - Ordering invariant: the coordinator joins the scoped thread before `hub.finalize()`,
+///   guaranteeing [`CooperativeEvent::Solver`]`(`[`IrSolverEvent::Finished`]`(_))` is always
+///   the final event emitted on successful completion.
+pub fn solve_ir_cooperative_with_telemetry<B, E, C, O, F>(
     model: &IrModel<B, E, C, O>,
     plan: &EpochPlan,
     engine: &EngineExe,
     config: &CooperativeConfig,
     cancel: &CancelToken,
-    on_event: F,
+    mut on_event: F,
 ) -> Result<SolveOutcome, CooperativeSolveError>
 where
     B: Hash + Eq + Clone + Sync,
     E: Hash + Eq + Sync,
     C: Clone + Sync,
     O: Clone + Sync,
-    F: FnMut(IrSolverEvent) + Send,
+    F: FnMut(CooperativeEvent) + Send,
 {
     config.validate()?;
     let slots = config.resolve_slots();
@@ -64,20 +69,39 @@ where
             plan,
             &effective_heuristic,
             cancel,
-            on_event,
+            |ev| on_event(CooperativeEvent::Solver(ev)),
         )
         .map_err(CooperativeSolveError::Solve);
     }
 
+    let emit_lock = Mutex::new(on_event);
+    let emit_ref = &emit_lock;
     let res = run_cooperative_portfolio(
         model,
         plan,
         &effective_heuristic,
         slots.heuristic_workers,
         cancel,
-        on_event,
+        |ev| {
+            if let Ok(mut cb) = emit_ref.lock() {
+                cb(CooperativeEvent::Solver(ev));
+            }
+        },
         move |hub, evaluator| {
-            cbc_worker::run_cbc_coordinator(model, evaluator, engine, config, hub, cancel)
+            let emit_telemetry = |ev: CooperativeEvent| {
+                if let Ok(mut cb) = emit_ref.lock() {
+                    cb(ev);
+                }
+            };
+            cbc_worker::run_cbc_coordinator(
+                model,
+                evaluator,
+                engine,
+                config,
+                hub,
+                cancel,
+                &emit_telemetry,
+            )
         },
     );
 
@@ -86,6 +110,35 @@ where
         Err(CooperativeError::Solver(err)) => Err(CooperativeSolveError::Solve(err)),
         Err(CooperativeError::External(err)) => Err(err),
     }
+}
+
+/// Solve `model` cooperatively using the engine combination configured in `config`,
+/// streaming strictly-decreasing [`IrSolverEvent::Incumbent`] events, throttled
+/// [`IrSolverEvent::Snapshot`] updates, and a single terminal [`IrSolverEvent::Finished`]
+/// event to `on_event`.
+///
+/// Convenience delegation over [`solve_ir_cooperative_with_telemetry`] filtering for
+/// [`CooperativeEvent::Solver`].
+pub fn solve_ir_cooperative_with_events<B, E, C, O, F>(
+    model: &IrModel<B, E, C, O>,
+    plan: &EpochPlan,
+    engine: &EngineExe,
+    config: &CooperativeConfig,
+    cancel: &CancelToken,
+    mut on_event: F,
+) -> Result<SolveOutcome, CooperativeSolveError>
+where
+    B: Hash + Eq + Clone + Sync,
+    E: Hash + Eq + Sync,
+    C: Clone + Sync,
+    O: Clone + Sync,
+    F: FnMut(IrSolverEvent) + Send,
+{
+    solve_ir_cooperative_with_telemetry(model, plan, engine, config, cancel, move |ev| {
+        if let CooperativeEvent::Solver(solver_ev) = ev {
+            on_event(solver_ev);
+        }
+    })
 }
 
 /// Convenience wrapper around [`solve_ir_cooperative_with_events`] that ignores intermediate events.
@@ -265,5 +318,96 @@ mod tests {
                 .expect("fast FirstSolution must finish before deferred ILP lowering runs");
         assert_eq!(outcome.status, SolveStatus::FirstSolutionFound);
         assert!(outcome.best_solution.is_some());
+    }
+
+    #[test]
+    fn telemetry_heuristic_only_emits_no_cbc_events_and_lowering_error_emits_failed_status() {
+        let model = build_simple_model();
+        let plan = EpochPlan::single(&model);
+        let bogus_engine = EngineExe::Explicit(PathBuf::from(
+            "/nonexistent/collomatique-engine-must-never-be-spawned",
+        ));
+
+        // 1. HeuristicOnly emits only Solver events (zero CbcStatus, zero CbcLogLines).
+        let mut cfg_heur = CooperativeConfig {
+            engine_mode: EngineMode::HeuristicOnly,
+            total_threads: Some(2),
+            cbc_disable_logging: false,
+            ..Default::default()
+        };
+        cfg_heur.heuristic.stop_on_first_solution = true;
+
+        let mut heur_events = Vec::new();
+        let outcome = solve_ir_cooperative_with_telemetry(
+            &model,
+            &plan,
+            &bogus_engine,
+            &cfg_heur,
+            &CancelToken::new(),
+            |ev| heur_events.push(ev),
+        )
+        .expect("HeuristicOnly telemetry solve succeeds");
+        assert_eq!(outcome.status, SolveStatus::FirstSolutionFound);
+        assert!(
+            heur_events
+                .iter()
+                .all(|ev| matches!(ev, CooperativeEvent::Solver(_))),
+            "HeuristicOnly must not emit any CbcStatus or CbcLogLines events"
+        );
+        assert!(matches!(
+            heur_events.last(),
+            Some(CooperativeEvent::Solver(IrSolverEvent::Finished(_)))
+        ));
+
+        // 2. ILP lowering error in CbcOnly emits LoweringIlp -> Failed CbcStatus before returning Err.
+        let mut b = IrBuilder::<String, String, String, ()>::new();
+        let _huge = b
+            .declare_base_var(
+                "huge".into(),
+                VarKind::Int {
+                    min: 0,
+                    max: 1i64 << 54,
+                },
+            )
+            .unwrap();
+        let huge_model = b.build().expect("IR model valid");
+        let huge_plan = EpochPlan::single(&huge_model);
+
+        let cfg_cbc = CooperativeConfig {
+            engine_mode: EngineMode::CbcOnly,
+            ..Default::default()
+        };
+        let mut cbc_events = Vec::new();
+        let err = solve_ir_cooperative_with_telemetry(
+            &huge_model,
+            &huge_plan,
+            &bogus_engine,
+            &cfg_cbc,
+            &CancelToken::new(),
+            |ev| cbc_events.push(ev),
+        )
+        .expect_err("expected IlpLoweringError");
+        assert!(matches!(
+            err,
+            CooperativeSolveError::IlpLowering(IlpLoweringError::IntegerPrecisionOverflow { .. })
+        ));
+        let phases: Vec<CbcPhase> = cbc_events
+            .iter()
+            .filter_map(|ev| match ev {
+                CooperativeEvent::CbcStatus(t) => Some(t.phase),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(phases, vec![CbcPhase::LoweringIlp, CbcPhase::Failed]);
+        let failed_detail = cbc_events.iter().rev().find_map(|ev| match ev {
+            CooperativeEvent::CbcStatus(t) if t.phase == CbcPhase::Failed => {
+                t.status_detail.clone()
+            }
+            _ => None,
+        });
+        assert!(
+            failed_detail.is_some(),
+            "Failed CbcStatus must include a diagnostic status_detail"
+        );
     }
 }

@@ -13,16 +13,17 @@
 //!   convenience facades invoking the cooperative multi-seed portfolio on
 //!   [`HeuristicSolver`] (falling back directly to single-thread solving when
 //!   `resolve_portfolio_threads(config.threads) <= 1`).
-//! - [`solve_configured_ir_cooperative`] / [`solve_configured_ir_cooperative_with_events`]
-//!   (native targets only): convenience facades invoking the bidirectional cooperative
-//!   IR + CoinCBC orchestrator (`collomatique-ir-coop`).
+//! - [`solve_configured_ir_cooperative`] / [`solve_configured_ir_cooperative_with_events`] /
+//!   [`solve_configured_ir_cooperative_with_telemetry`] (native targets only): convenience
+//!   facades invoking the bidirectional cooperative IR + CoinCBC orchestrator
+//!   (`collomatique-ir-coop`).
 
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 
 #[cfg(not(target_arch = "wasm32"))]
 use collomatique_ir_coop::{
-    CooperativeConfig, CooperativeSolveError, EngineExe, solve_ir_cooperative,
-    solve_ir_cooperative_with_events,
+    CooperativeConfig, CooperativeEvent, CooperativeSolveError, EngineExe, solve_ir_cooperative,
+    solve_ir_cooperative_with_events, solve_ir_cooperative_with_telemetry,
 };
 use collomatique_ir_solver::{
     CancelToken, Epoch, EpochPlan, HeuristicConfig, HeuristicSolver, IrSolverEvent, SolveError,
@@ -320,6 +321,29 @@ pub fn solve_configured_ir_portfolio(
 }
 
 /// Solve `ir` cooperatively using the engine combination configured in `config`
+/// (`HybridCooperative`, `HeuristicOnly`, or `CbcOnly`), streaming unified
+/// [`CooperativeEvent`] telemetry (`IrSolverEvent`, `CbcStatus`, and normalized batched
+/// `CbcLogLines`) to `on_event`.
+///
+/// Builds the domain [`EpochPlan`] via [`build_ir_epoch_plan`] and delegates to
+/// [`collomatique_ir_coop::solve_ir_cooperative_with_telemetry`].
+#[cfg(not(target_arch = "wasm32"))]
+pub fn solve_configured_ir_cooperative_with_telemetry<F>(
+    params: &Parameters,
+    ir: &ConfiguredIrModel,
+    engine: &EngineExe,
+    config: &CooperativeConfig,
+    cancel: &CancelToken,
+    on_event: F,
+) -> Result<SolveOutcome, CooperativeSolveError>
+where
+    F: FnMut(CooperativeEvent) + Send,
+{
+    let plan = build_ir_epoch_plan(params, ir);
+    solve_ir_cooperative_with_telemetry(ir, &plan, engine, config, cancel, on_event)
+}
+
+/// Solve `ir` cooperatively using the engine combination configured in `config`
 /// (`HybridCooperative`, `HeuristicOnly`, or `CbcOnly`), streaming strictly-decreasing
 /// [`IrSolverEvent::Incumbent`] events, throttled
 /// [`collomatique_ir_solver::VisualSnapshot`] updates, and the single terminal
@@ -548,6 +572,31 @@ mod tests {
                 .expect("HeuristicOnly cooperative facade without events succeeds");
         assert_eq!(outcome_no_events.status, SolveStatus::FirstSolutionFound);
         assert!(outcome_no_events.best_solution.is_some());
+
+        // Telemetry facade in HeuristicOnly emits only Solver events and ends with Finished.
+        let mut tel_events = Vec::new();
+        let outcome_tel = solve_configured_ir_cooperative_with_telemetry(
+            params,
+            &ir,
+            &bogus_engine,
+            &cfg,
+            &CancelToken::new(),
+            |ev| tel_events.push(ev),
+        )
+        .expect("HeuristicOnly cooperative telemetry facade succeeds");
+        assert_eq!(outcome_tel.status, SolveStatus::FirstSolutionFound);
+        assert!(outcome_tel.best_solution.is_some());
+        assert!(
+            tel_events
+                .iter()
+                .all(|ev| matches!(ev, CooperativeEvent::Solver(_))),
+            "HeuristicOnly telemetry facade must not emit CbcStatus or CbcLogLines"
+        );
+        assert!(matches!(
+            tel_events.last(),
+            Some(CooperativeEvent::Solver(IrSolverEvent::Finished(out)))
+                if out.status == SolveStatus::FirstSolutionFound
+        ));
 
         // Validation errors propagate before solving or spawning.
         let bad_threads = CooperativeConfig {
