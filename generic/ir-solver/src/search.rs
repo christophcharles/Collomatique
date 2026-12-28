@@ -12,6 +12,10 @@ use crate::clock::MonotonicClock;
 use crate::compile::{
     CompiledProblem, ConstraintIdx, PropBoolLit, PropExtraDef, PropExtraIdx, PropNodeId,
 };
+use crate::lns::{
+    LNS_MAX_ITERS_PER_BOUNDED_ROUND, LNS_NOISE_CYCLE, LNS_PIN_LEVEL, LNS_STAGNANT_ESCAPE_THRESHOLD,
+    LnsState, MAX_SOLUTIONS_PER_REPAIR, RepairOutcome,
+};
 use crate::objective::{ObjEvalScratch, ObjectiveIndex, demand_pressure, scarcity_penalty};
 use crate::propagator::{ConflictSource, Propagator};
 use crate::rng::Prng;
@@ -42,6 +46,10 @@ const MAX_ANYTIME_NOISE_FACTOR: f64 = 0.60;
 const MAX_LOCAL_NOISE_BOOST: f64 = 0.45;
 const LOCAL_NOISE_STEP: f64 = 0.10;
 const MAX_LUBY_DEPTH_MULT: u64 = 4;
+
+const LNS_JITTER_CYCLE: [f64; 4] = [0.0, 0.03, 0.06, 0.10];
+const LNS_MAX_LOCAL_NOISE_BOOST: f64 = 0.25;
+const LNS_MAX_NOISE_FACTOR: f64 = 0.45;
 
 const MRV_DEMAND_WEIGHT: f64 = 1.25;
 const MRV_SCARCITY_WEIGHT: f64 = 0.80;
@@ -135,6 +143,21 @@ struct ChoiceFrame {
     alt_branch: BranchAction,
 }
 
+/// Stack-allocated cursor and budget/outcome flags for a single chronological LNS repair DFS.
+struct LnsRepairCursor {
+    active_pos: usize,
+    pending_alt: Option<(PropNodeId, BranchAction)>,
+    repair_bt: u64,
+    repair_nodes: u64,
+    repair_solutions: usize,
+    best_cand_obj: f64,
+    has_distinct_cand: bool,
+    improved_best_this_iter: bool,
+    stopped: bool,
+    budget_hit: bool,
+    locally_exhausted: bool,
+}
+
 struct SearchEngine<'a, B: Hash + Eq, E: Hash + Eq, C, O> {
     model: &'a IrModel<B, E, C, O>,
     compiled: &'a CompiledProblem,
@@ -173,6 +196,12 @@ struct SearchEngine<'a, B: Hash + Eq, E: Hash + Eq, C, O> {
     current_epoch: usize,
     max_epoch_this_run: usize,
     phase: SolverPhase,
+    /// Floor decision level that local backtrack / CBJ must never undo below
+    /// (`0` in constructive search, `LNS_PIN_LEVEL = 1` during LNS repair).
+    base_level: usize,
+    /// Lazily initialized on the first incumbent in anytime mode when `lns_enabled`
+    /// and `!obj_index.atoms.is_empty()`. Zero allocation when `stop_on_first_solution == true`.
+    lns_state: Option<LnsState>,
     search_incomplete: bool,
     bt_since_restart: u64,
     epoch_bt: u64,
@@ -243,6 +272,8 @@ where
             current_epoch: 0,
             max_epoch_this_run: 0,
             phase: SolverPhase::Constructive,
+            base_level: 0,
+            lns_state: None,
             search_incomplete: false,
             bt_since_restart: 0,
             epoch_bt: 0,
@@ -366,7 +397,7 @@ where
                 if is_strictly_better {
                     self.stats.best_objective = Some(obj);
                     let incumbent = IncumbentSolution {
-                        base_values,
+                        base_values: base_values.clone(),
                         objective: obj,
                         stats: self.stats.clone(),
                     };
@@ -386,7 +417,7 @@ where
                     break SolveStatus::Exhausted;
                 }
 
-                // Anytime mode: check stop conditions before launching a diversified restart.
+                // Anytime mode: check stop conditions before launching LNS or a diversified restart.
                 if cancel.is_cancelled()
                     || self.clock.is_expired(self.config.time_limit_ms)
                     || self.config.max_nodes.is_some_and(|m| self.stats.nodes >= m)
@@ -399,6 +430,25 @@ where
                 }
 
                 self.search_incomplete = true;
+                if self.config.lns_enabled && !self.obj_index.atoms.is_empty() {
+                    self.enter_or_reseed_lns(&base_values, obj);
+                    if let Some(stop_status) = self.run_lns_round(cancel, &mut on_event)? {
+                        break stop_status;
+                    }
+                    // Constructive escape after LNS stagnation / bounded round:
+                    // re-check all stop limits BEFORE incrementing `stats.restarts`.
+                    if cancel.is_cancelled()
+                        || self.clock.is_expired(self.config.time_limit_ms)
+                        || self.config.max_nodes.is_some_and(|m| self.stats.nodes >= m)
+                        || self
+                            .config
+                            .max_restarts
+                            .is_some_and(|m| self.stats.restarts >= m)
+                    {
+                        break SolveStatus::Stopped;
+                    }
+                }
+                self.phase = SolverPhase::Constructive;
                 self.global_restart(&mut entering_epoch, &mut pending_alt);
                 continue;
             }
@@ -449,6 +499,498 @@ where
         };
 
         Ok(self.finish(terminal_status, &mut on_event))
+    }
+
+    fn enter_or_reseed_lns(&mut self, values: &[i64], objective: f64) {
+        if let Some(lns) = self.lns_state.as_mut() {
+            lns.reseed(values, objective);
+        } else {
+            self.lns_state = Some(LnsState::new(
+                self.compiled,
+                self.obj_index,
+                &self.root_fixed_mask,
+                values,
+                objective,
+            ));
+        }
+    }
+
+    fn run_lns_round<F: FnMut(IrSolverEvent)>(
+        &mut self,
+        cancel: &CancelToken,
+        on_event: &mut F,
+    ) -> Result<Option<SolveStatus>, SolveError> {
+        let Some(mut lns) = self.lns_state.take() else {
+            return Ok(None);
+        };
+        let result = self.run_lns_round_with(&mut lns, cancel, on_event);
+        self.lns_state = Some(lns);
+        result
+    }
+
+    fn run_lns_round_with<F: FnMut(IrSolverEvent)>(
+        &mut self,
+        lns: &mut LnsState,
+        cancel: &CancelToken,
+        on_event: &mut F,
+    ) -> Result<Option<SolveStatus>, SolveError> {
+        if lns.free_epochs.is_empty() || lns.total_free_vars == 0 {
+            return Ok(None);
+        }
+        self.phase = SolverPhase::Lns;
+
+        loop {
+            // Top-of-iteration clock tick & stop checks (critical on wasm32 when fast
+            // repairs execute < 256 inner ops).
+            self.clock.tick();
+            if cancel.is_cancelled()
+                || self.clock.is_expired(self.config.time_limit_ms)
+                || self.config.max_nodes.is_some_and(|m| self.stats.nodes >= m)
+            {
+                return Ok(Some(SolveStatus::Stopped));
+            }
+
+            let elapsed = self.clock.elapsed_ms();
+            if elapsed.saturating_sub(self.last_snapshot_ms) >= self.config.snapshot_interval_ms {
+                self.emit_snapshot(on_event);
+                if cancel.is_cancelled() {
+                    return Ok(Some(SolveStatus::Stopped));
+                }
+            }
+
+            if lns.best_stagnant_iters >= LNS_STAGNANT_ESCAPE_THRESHOLD
+                || (self.config.max_restarts.is_some()
+                    && lns.round_iters >= LNS_MAX_ITERS_PER_BOUNDED_ROUND)
+            {
+                return Ok(None);
+            }
+
+            if lns.hotspots_dirty {
+                let extra_values = self
+                    .evaluator
+                    .eval_extras(&lns.working_values, &mut self.eval_scratch)?;
+                lns.recompute_hotspots(self.obj_index, &self.root_fixed_mask, extra_values);
+            }
+
+            let op = lns.select_destroy_operator(&mut self.rng);
+            let freed = lns.destroy(
+                op,
+                self.compiled,
+                self.obj_index,
+                &self.root_fixed_mask,
+                &mut self.rng,
+            );
+            if freed == 0 {
+                return Ok(None);
+            }
+
+            // Increment iteration counters BEFORE repair so `lns_improvements <= lns_iterations`
+            // holds on every emitted event during the repair attempt.
+            self.stats.lns_iterations += 1;
+            lns.round_iters += 1;
+
+            let outcome = self.run_single_lns_repair(lns, cancel, on_event)?;
+            if matches!(outcome, RepairOutcome::Stopped) {
+                return Ok(Some(SolveStatus::Stopped));
+            }
+
+            let best = self
+                .best_solution
+                .as_ref()
+                .expect("LNS round requires a verified best_solution");
+            lns.record_outcome(op, outcome, &best.base_values, best.objective);
+        }
+    }
+
+    /// Unconditional Step 5 bit-exact restoration of `BoundTrail` and `Propagator` to level 0.
+    fn restore_after_lns_repair(&mut self) {
+        self.choice_stack.clear();
+        self.undo_to_level_rewinding(0);
+        self.base_level = 0;
+        self.prop.state.epoch_level_start.fill(0);
+        debug_assert_eq!(self.prop.current_level(), 0);
+        debug_assert!(self.prop.state.trail.is_empty());
+        debug_assert!(self.prop.queues_empty());
+    }
+
+    fn run_single_lns_repair<F: FnMut(IrSolverEvent)>(
+        &mut self,
+        lns: &mut LnsState,
+        cancel: &CancelToken,
+        on_event: &mut F,
+    ) -> Result<RepairOutcome, SolveError> {
+        let result = self.run_single_lns_repair_inner(lns, cancel, on_event);
+        self.restore_after_lns_repair();
+        result
+    }
+
+    /// Strictly chronological conflict handler above `LNS_PIN_LEVEL` for LNS repair.
+    ///
+    /// Returns `true` to continue the DFS loop with `cursor.pending_alt`, or `false` to break.
+    fn handle_lns_conflict(
+        &mut self,
+        conflict: ConflictSource,
+        active_epochs: &[usize],
+        bt_budget: u64,
+        cursor: &mut LnsRepairCursor,
+    ) -> bool {
+        self.stats.backtracks += 1;
+        cursor.repair_bt += 1;
+        self.bump_conflict_weights(conflict);
+        self.capture_conflict_vars(conflict);
+
+        if cursor.repair_bt >= bt_budget {
+            cursor.budget_hit = true;
+            return false;
+        }
+
+        let Some(frame) = self.choice_stack.pop() else {
+            cursor.locally_exhausted = true;
+            return false;
+        };
+        debug_assert!(frame.level_before >= LNS_PIN_LEVEL);
+        self.undo_to_level_rewinding(frame.level_before);
+        self.current_epoch = frame.epoch_idx;
+        cursor.active_pos = active_epochs
+            .binary_search(&frame.epoch_idx)
+            .expect("LNS choice frame epoch must belong to active_epochs");
+        cursor.pending_alt = Some((frame.node, frame.alt_branch));
+        true
+    }
+
+    fn run_single_lns_repair_inner<F: FnMut(IrSolverEvent)>(
+        &mut self,
+        lns: &mut LnsState,
+        cancel: &CancelToken,
+        on_event: &mut F,
+    ) -> Result<RepairOutcome, SolveError> {
+        let num_base = self.compiled.num_base_vars;
+
+        // Step 1: Reset to level 0, open dedicated LNS_PIN_LEVEL = 1, batch-pin, single propagate.
+        self.choice_stack.clear();
+        self.undo_to_level_rewinding(0);
+        self.last_conflict_vars.clear();
+        debug_assert_eq!(self.prop.current_level(), 0);
+        debug_assert!(self.prop.state.trail.is_empty());
+
+        let pin_level = self.prop.push_level_for_epoch(0);
+        debug_assert_eq!(pin_level, LNS_PIN_LEVEL);
+        debug_assert_eq!(self.prop.current_level(), LNS_PIN_LEVEL);
+        self.base_level = LNS_PIN_LEVEL;
+        self.prop.state.epoch_level_start.fill(LNS_PIN_LEVEL);
+
+        let mut pin_ok = true;
+        for i in 0..num_base {
+            if !lns.free_mask[i] && !self.root_fixed_mask[i] {
+                let node = PropNodeId::new(i as u32);
+                let v = lns.working_values[i] as i128;
+                let src = ConflictSource::Decision(node);
+                if self
+                    .prop
+                    .tighten_lb_i128(self.compiled, node, v, src)
+                    .is_err()
+                    || self
+                        .prop
+                        .tighten_ub_i128(self.compiled, node, v, src)
+                        .is_err()
+                {
+                    self.prop.clear_queues();
+                    pin_ok = false;
+                    break;
+                }
+            }
+        }
+        if pin_ok && self.prop.propagate(self.compiled).is_err() {
+            pin_ok = false;
+        }
+        debug_assert!(
+            pin_ok,
+            "pinning a subset of a verified feasible incumbent must never conflict"
+        );
+        if !pin_ok {
+            return Ok(RepairOutcome::NoImprovement {
+                locally_exhausted: true,
+            });
+        }
+
+        // Step 2: Collect active epochs with remaining unfixed variables after level-1 propagation.
+        lns.active_epochs.clear();
+        for &ep in &lns.free_epochs {
+            if self.compiled.epochs[ep]
+                .vars
+                .iter()
+                .any(|&n| !self.prop.state.is_fixed(n))
+            {
+                lns.active_epochs.push(ep);
+                self.first_unfixed[ep] = 0;
+            }
+        }
+        if lns.active_epochs.is_empty() {
+            return Ok(RepairOutcome::NoImprovement {
+                locally_exhausted: true,
+            });
+        }
+
+        // Step 3: Reset local constructive hints & apply one-shot hotspot perturbation.
+        self.phase_flip.fill(false);
+        self.consecutive_epoch_failures.fill(0);
+        self.epoch_cbj_tries.fill(0);
+        self.local_noise_boost.fill(0.0);
+        let iter_idx = self.stats.lns_iterations.saturating_sub(1);
+        let perturb_vars =
+            lns.select_hotspot_perturb_vars(iter_idx, &self.root_fixed_mask, &mut self.rng);
+        for &node in perturb_vars {
+            if !self.prop.state.is_fixed(node) {
+                self.phase_flip[node.index()] = true;
+            }
+        }
+
+        // Step 4: Strictly chronological DFS loop above LNS_PIN_LEVEL over `lns.active_epochs`.
+        let bt_budget = self.config.lns_repair_backtrack_budget;
+        let node_budget = bt_budget.saturating_mul(16).max(512);
+        let mut cursor = LnsRepairCursor {
+            active_pos: 0,
+            pending_alt: None,
+            repair_bt: 0,
+            repair_nodes: 0,
+            repair_solutions: 0,
+            best_cand_obj: f64::INFINITY,
+            has_distinct_cand: false,
+            improved_best_this_iter: false,
+            stopped: false,
+            budget_hit: false,
+            locally_exhausted: false,
+        };
+
+        self.current_epoch = lns.active_epochs[0];
+        self.prop.state.mark_epoch_start(self.current_epoch);
+        let mut ops: u64 = 0;
+
+        loop {
+            ops = ops.wrapping_add(1);
+            if (ops & 0xFF) == 0 {
+                self.clock.tick();
+                if cancel.is_cancelled()
+                    || self.clock.is_expired(self.config.time_limit_ms)
+                    || self.config.max_nodes.is_some_and(|m| self.stats.nodes >= m)
+                {
+                    cursor.stopped = true;
+                    break;
+                }
+                let elapsed = self.clock.elapsed_ms();
+                if elapsed.saturating_sub(self.last_snapshot_ms) >= self.config.snapshot_interval_ms
+                {
+                    self.emit_snapshot(on_event);
+                    if cancel.is_cancelled() {
+                        cursor.stopped = true;
+                        break;
+                    }
+                }
+            }
+
+            // 4a. Execute a queued alternative branch from a popped ChoiceFrame.
+            if let Some((node, alt_action)) = cursor.pending_alt.take() {
+                if self.config.max_nodes.is_some_and(|m| self.stats.nodes >= m) {
+                    cursor.stopped = true;
+                    break;
+                }
+                if cursor.repair_nodes >= node_budget {
+                    cursor.budget_hit = true;
+                    break;
+                }
+                self.stats.nodes += 1;
+                cursor.repair_nodes += 1;
+                self.prop.push_level_for_epoch(self.current_epoch);
+                if let Err(conflict) =
+                    apply_branch_action(&mut self.prop, self.compiled, node, alt_action)
+                    && !self.handle_lns_conflict(
+                        conflict,
+                        &lns.active_epochs,
+                        bt_budget,
+                        &mut cursor,
+                    )
+                {
+                    break;
+                }
+                continue;
+            }
+
+            // 4b. Complete assignment reached across all active epochs.
+            if cursor.active_pos == lns.active_epochs.len() {
+                lns.cand_values
+                    .copy_from_slice(&self.prop.state.lb[..num_base]);
+                debug_assert!(
+                    (0..num_base).all(|i| self.prop.state.lb[i] == self.prop.state.ub[i]),
+                    "LNS repair reached complete assignment with unfixed base variable"
+                );
+
+                let feasible = self
+                    .evaluator
+                    .is_feasible(&lns.cand_values, &mut self.eval_scratch)?;
+                debug_assert!(
+                    feasible,
+                    "propagator produced an infeasible complete assignment during LNS repair!"
+                );
+                if !feasible {
+                    let conflict = if num_base > 0 {
+                        ConflictSource::Decision(PropNodeId::new(0))
+                    } else {
+                        ConflictSource::RootInfeasible
+                    };
+                    if !self.handle_lns_conflict(
+                        conflict,
+                        &lns.active_epochs,
+                        bt_budget,
+                        &mut cursor,
+                    ) {
+                        break;
+                    }
+                    continue;
+                }
+
+                let obj = self
+                    .evaluator
+                    .eval_objective(&lns.cand_values, &mut self.eval_scratch)?;
+                self.stats.solutions_found += 1;
+                self.stats.current_objective = Some(obj);
+                cursor.repair_solutions += 1;
+                self.sync_stats();
+
+                let is_distinct = lns.cand_values != lns.working_values;
+                let is_strictly_better_best = self
+                    .best_solution
+                    .as_ref()
+                    .is_none_or(|best| obj < best.objective - OBJECTIVE_IMPROVEMENT_EPS);
+                if is_strictly_better_best {
+                    if !cursor.improved_best_this_iter {
+                        self.stats.lns_improvements += 1;
+                        cursor.improved_best_this_iter = true;
+                        debug_assert!(
+                            self.stats.lns_improvements <= self.stats.lns_iterations,
+                            "lns_improvements ({}) exceeded lns_iterations ({})",
+                            self.stats.lns_improvements,
+                            self.stats.lns_iterations
+                        );
+                    }
+                    self.stats.best_objective = Some(obj);
+                    let incumbent = IncumbentSolution {
+                        base_values: lns.cand_values.clone(),
+                        objective: obj,
+                        stats: self.stats.clone(),
+                    };
+                    self.best_solution = Some(incumbent.clone());
+                    on_event(IrSolverEvent::Incumbent(incumbent));
+                    self.emit_snapshot(on_event);
+                    if cancel.is_cancelled() {
+                        cursor.stopped = true;
+                        break;
+                    }
+                }
+
+                if is_distinct && obj < cursor.best_cand_obj {
+                    lns.best_cand_values.copy_from_slice(&lns.cand_values);
+                    cursor.best_cand_obj = obj;
+                    cursor.has_distinct_cand = true;
+                }
+
+                // Multi-solution continuation inside the same neighborhood.
+                if cursor.repair_solutions < MAX_SOLUTIONS_PER_REPAIR
+                    && cursor.repair_bt < bt_budget
+                    && cursor.repair_nodes < node_budget
+                    && let Some(frame) = self.choice_stack.pop()
+                {
+                    debug_assert!(frame.level_before >= LNS_PIN_LEVEL);
+                    self.undo_to_level_rewinding(frame.level_before);
+                    self.current_epoch = frame.epoch_idx;
+                    cursor.active_pos = lns
+                        .active_epochs
+                        .binary_search(&frame.epoch_idx)
+                        .expect("LNS choice frame epoch must belong to active_epochs");
+                    cursor.pending_alt = Some((frame.node, frame.alt_branch));
+                    continue;
+                }
+
+                if cursor.repair_solutions < MAX_SOLUTIONS_PER_REPAIR
+                    && (cursor.repair_bt >= bt_budget || cursor.repair_nodes >= node_budget)
+                    && !self.choice_stack.is_empty()
+                {
+                    cursor.budget_hit = true;
+                }
+                cursor.locally_exhausted = self.choice_stack.is_empty();
+                break;
+            }
+
+            // 4c. Select next branching decision in current active epoch.
+            self.current_epoch = lns.active_epochs[cursor.active_pos];
+            let Some((node, first_branch, alt_branch)) = self.select_branch(self.current_epoch)
+            else {
+                cursor.active_pos += 1;
+                if cursor.active_pos < lns.active_epochs.len() {
+                    self.current_epoch = lns.active_epochs[cursor.active_pos];
+                    self.prop.state.mark_epoch_start(self.current_epoch);
+                }
+                continue;
+            };
+
+            if self.config.max_nodes.is_some_and(|m| self.stats.nodes >= m) {
+                cursor.stopped = true;
+                break;
+            }
+            if cursor.repair_nodes >= node_budget {
+                cursor.budget_hit = true;
+                break;
+            }
+
+            let level_before = self.prop.current_level();
+            debug_assert!(level_before >= LNS_PIN_LEVEL);
+            self.choice_stack.push(ChoiceFrame {
+                epoch_idx: self.current_epoch,
+                level_before,
+                node,
+                alt_branch,
+            });
+            self.stats.nodes += 1;
+            cursor.repair_nodes += 1;
+            self.prop.push_level_for_epoch(self.current_epoch);
+            if let Err(conflict) =
+                apply_branch_action(&mut self.prop, self.compiled, node, first_branch)
+                && !self.handle_lns_conflict(conflict, &lns.active_epochs, bt_budget, &mut cursor)
+            {
+                break;
+            }
+        }
+
+        // Step 6: Strict outcome precedence & working_values acceptance policy.
+        // (Step 5 bit-exact trail restoration is executed unconditionally by the caller wrapper.)
+        if cursor.stopped {
+            Ok(RepairOutcome::Stopped)
+        } else if cursor.improved_best_this_iter {
+            debug_assert!(cursor.has_distinct_cand);
+            lns.working_values.copy_from_slice(&lns.best_cand_values);
+            lns.working_objective = cursor.best_cand_obj;
+            lns.hotspots_dirty = true;
+            Ok(RepairOutcome::ImprovedBest)
+        } else if cursor.has_distinct_cand
+            && cursor.best_cand_obj < lns.working_objective - OBJECTIVE_IMPROVEMENT_EPS
+        {
+            lns.working_values.copy_from_slice(&lns.best_cand_values);
+            lns.working_objective = cursor.best_cand_obj;
+            lns.hotspots_dirty = true;
+            Ok(RepairOutcome::ImprovedWorking)
+        } else if cursor.has_distinct_cand
+            && cursor.best_cand_obj <= lns.working_objective + OBJECTIVE_IMPROVEMENT_EPS
+        {
+            lns.working_values.copy_from_slice(&lns.best_cand_values);
+            lns.working_objective = cursor.best_cand_obj;
+            lns.hotspots_dirty = true;
+            Ok(RepairOutcome::AcceptedSideways)
+        } else if cursor.budget_hit {
+            Ok(RepairOutcome::BudgetExhausted)
+        } else {
+            Ok(RepairOutcome::NoImprovement {
+                locally_exhausted: cursor.locally_exhausted,
+            })
+        }
     }
 
     fn handle_conflict(
@@ -751,6 +1293,10 @@ where
 
     #[inline]
     fn epoch_jitter_scale(&self, epoch: usize) -> f64 {
+        if self.phase == SolverPhase::Lns {
+            let phase = (self.stats.lns_iterations.saturating_sub(1) % 4) as usize;
+            return LNS_JITTER_CYCLE[phase];
+        }
         if self.stats.restarts > 0 {
             let phase = ((self.stats.restarts - 1) % 4) as usize;
             (JITTER_CYCLE[phase] + 0.08 * self.local_noise_boost[epoch]).min(0.20)
@@ -792,8 +1338,14 @@ where
         &mut self,
         epoch: usize,
     ) -> Option<(PropNodeId, BranchAction, BranchAction)> {
+        let use_all_atoms = self.phase == SolverPhase::Lns;
         let demand_constraints = self.compiled.epoch_demand_constraints(epoch);
-        if demand_constraints.is_empty() {
+        let next_demands = if use_all_atoms && epoch + 1 < self.compiled.epochs.len() {
+            self.compiled.epoch_demand_constraints(epoch + 1)
+        } else {
+            &[]
+        };
+        if demand_constraints.is_empty() && next_demands.is_empty() {
             return None;
         }
 
@@ -801,7 +1353,7 @@ where
         let mut best_c: Option<ConstraintIdx> = None;
         let mut best_c_score = f64::INFINITY;
 
-        for &c in demand_constraints {
+        for &c in demand_constraints.iter().chain(next_demands.iter()) {
             let cc = self.compiled.constraints[c.index()];
             if let Some(cond) = cc.cond
                 && prop_lit_bounds(&self.prop.state, cond).0 != 1
@@ -860,6 +1412,7 @@ where
                     rng,
                     cand,
                     mrv_candidate_noise,
+                    use_all_atoms,
                 );
                 if score < best_v_score {
                     best_v_score = score;
@@ -1029,27 +1582,34 @@ where
     #[inline]
     fn effective_noise_amp(&self, demand: f64, demand_bonus: f64) -> f64 {
         let obj_scale = self.obj_index.obj_scale;
-        let base_noise = if self.stats.restarts == 0 {
-            self.config.initial_noise
+        let noise_factor = if self.phase == SolverPhase::Lns {
+            let phase = (self.stats.lns_iterations.saturating_sub(1) % 4) as usize;
+            let local_boost =
+                self.local_noise_boost[self.current_epoch].min(LNS_MAX_LOCAL_NOISE_BOOST);
+            (LNS_NOISE_CYCLE[phase] + local_boost).min(LNS_MAX_NOISE_FACTOR)
         } else {
-            let phase = ((self.stats.restarts - 1) % 4) as usize;
-            let seed_base = self.config.initial_noise.max(0.02);
-            (seed_base * NOISE_CYCLE_MULT[phase]).min(MAX_BASE_RESTART_NOISE)
+            let base_noise = if self.stats.restarts == 0 {
+                self.config.initial_noise
+            } else {
+                let phase = ((self.stats.restarts - 1) % 4) as usize;
+                let seed_base = self.config.initial_noise.max(0.02);
+                (seed_base * NOISE_CYCLE_MULT[phase]).min(MAX_BASE_RESTART_NOISE)
+            };
+            let local_boost = self.local_noise_boost[self.current_epoch].min(MAX_LOCAL_NOISE_BOOST);
+            let cap = if self.stats.solutions_found > 0 {
+                MAX_ANYTIME_NOISE_FACTOR
+            } else {
+                MAX_SEARCH_NOISE_FACTOR
+            };
+            let anytime_boost = if self.stats.solutions_found > 0 {
+                let sol_phase =
+                    (self.stats.restarts.wrapping_add(self.stats.solutions_found) % 4) as usize;
+                ANYTIME_NOISE_CYCLE[sol_phase]
+            } else {
+                0.0
+            };
+            (base_noise + local_boost + anytime_boost).min(cap)
         };
-        let local_boost = self.local_noise_boost[self.current_epoch].min(MAX_LOCAL_NOISE_BOOST);
-        let cap = if self.stats.solutions_found > 0 {
-            MAX_ANYTIME_NOISE_FACTOR
-        } else {
-            MAX_SEARCH_NOISE_FACTOR
-        };
-        let anytime_boost = if self.stats.solutions_found > 0 {
-            let sol_phase =
-                (self.stats.restarts.wrapping_add(self.stats.solutions_found) % 4) as usize;
-            ANYTIME_NOISE_CYCLE[sol_phase]
-        } else {
-            0.0
-        };
-        let noise_factor = (base_noise + local_boost + anytime_boost).min(cap);
         let raw_amp = obj_scale * noise_factor;
         if demand >= 0.5 {
             raw_amp.min(0.30 * demand_bonus)
@@ -1078,27 +1638,51 @@ where
             raw_scarcity_cost.min(FALLBACK_SCARCITY_MAX_OBJ_RATIO * obj_scale)
         };
         let noise_amp = self.effective_noise_amp(demand, demand_bonus);
+        let use_all_atoms = self.phase == SolverPhase::Lns;
 
         let flipped = self.phase_flip[idx];
         self.phase_flip[idx] = false;
 
         if span == 1 {
-            let obj_lo = self.obj_scratch.eval_var_atoms(
-                self.model,
-                self.compiled,
-                &self.prop.state,
-                self.obj_index,
-                node,
-                lo,
-            );
-            let obj_hi = self.obj_scratch.eval_var_atoms(
-                self.model,
-                self.compiled,
-                &self.prop.state,
-                self.obj_index,
-                node,
-                hi,
-            );
+            let (obj_lo, obj_hi) = if use_all_atoms {
+                (
+                    self.obj_scratch.eval_var_all_atoms(
+                        self.model,
+                        self.compiled,
+                        &self.prop.state,
+                        self.obj_index,
+                        node,
+                        lo,
+                    ),
+                    self.obj_scratch.eval_var_all_atoms(
+                        self.model,
+                        self.compiled,
+                        &self.prop.state,
+                        self.obj_index,
+                        node,
+                        hi,
+                    ),
+                )
+            } else {
+                (
+                    self.obj_scratch.eval_var_atoms(
+                        self.model,
+                        self.compiled,
+                        &self.prop.state,
+                        self.obj_index,
+                        node,
+                        lo,
+                    ),
+                    self.obj_scratch.eval_var_atoms(
+                        self.model,
+                        self.compiled,
+                        &self.prop.state,
+                        self.obj_index,
+                        node,
+                        hi,
+                    ),
+                )
+            };
             let score_lo = obj_lo + self.rng.next_f64_unit() * noise_amp;
             let score_hi =
                 obj_hi - demand_bonus + scarcity_cost + self.rng.next_f64_unit() * noise_amp;
@@ -1118,22 +1702,45 @@ where
             let rep_lo = ((lo as i128) + ((mid as i128) - (lo as i128)) / 2) as i64;
             let rep_hi = ((mid as i128 + 1) + ((hi as i128) - (mid as i128 + 1)) / 2) as i64;
 
-            let obj_lo = self.obj_scratch.eval_var_atoms(
-                self.model,
-                self.compiled,
-                &self.prop.state,
-                self.obj_index,
-                node,
-                rep_lo,
-            );
-            let obj_hi = self.obj_scratch.eval_var_atoms(
-                self.model,
-                self.compiled,
-                &self.prop.state,
-                self.obj_index,
-                node,
-                rep_hi,
-            );
+            let (obj_lo, obj_hi) = if use_all_atoms {
+                (
+                    self.obj_scratch.eval_var_all_atoms(
+                        self.model,
+                        self.compiled,
+                        &self.prop.state,
+                        self.obj_index,
+                        node,
+                        rep_lo,
+                    ),
+                    self.obj_scratch.eval_var_all_atoms(
+                        self.model,
+                        self.compiled,
+                        &self.prop.state,
+                        self.obj_index,
+                        node,
+                        rep_hi,
+                    ),
+                )
+            } else {
+                (
+                    self.obj_scratch.eval_var_atoms(
+                        self.model,
+                        self.compiled,
+                        &self.prop.state,
+                        self.obj_index,
+                        node,
+                        rep_lo,
+                    ),
+                    self.obj_scratch.eval_var_atoms(
+                        self.model,
+                        self.compiled,
+                        &self.prop.state,
+                        self.obj_index,
+                        node,
+                        rep_hi,
+                    ),
+                )
+            };
             let score_lo = obj_lo + self.rng.next_f64_unit() * noise_amp;
             let score_hi =
                 obj_hi - demand_bonus + scarcity_cost + self.rng.next_f64_unit() * noise_amp;
@@ -1323,7 +1930,7 @@ where
                 self.prop.state.ub_reason[idx],
             ),
         };
-        if lvl == 0 {
+        if (lvl as usize) <= self.base_level {
             return;
         }
         match reason {
@@ -1686,7 +2293,7 @@ fn visit_demand_candidates<R>(
             if compiled.var_epoch[n_idx] == epoch && !state.is_fixed(node) {
                 on_candidate(node)?;
             }
-        } else if compiled.node_max_epoch[n_idx] == epoch && !state.is_fixed(node) {
+        } else if compiled.node_max_epoch[n_idx] >= epoch && !state.is_fixed(node) {
             let e_idx = n_idx - compiled.num_base_vars;
             match compiled.extra_defs[e_idx] {
                 PropExtraDef::BoolOr { start, len } | PropExtraDef::BoolAnd { start, len } => {
@@ -1762,6 +2369,7 @@ fn eval_mrv_candidate_score<B: Hash + Eq, E: Hash + Eq, C, O>(
     rng: &mut Prng,
     node: PropNodeId,
     mrv_candidate_noise: f64,
+    use_all_atoms: bool,
 ) -> f64 {
     let idx = node.index();
     let lo = state.lb[idx];
@@ -1778,8 +2386,17 @@ fn eval_mrv_candidate_score<B: Hash + Eq, E: Hash + Eq, C, O>(
         (rep_lo, rep_hi)
     };
 
-    let obj_lo = obj_scratch.eval_var_atoms(model, compiled, state, obj_index, node, rep_lo);
-    let obj_hi = obj_scratch.eval_var_atoms(model, compiled, state, obj_index, node, rep_hi);
+    let (obj_lo, obj_hi) = if use_all_atoms {
+        (
+            obj_scratch.eval_var_all_atoms(model, compiled, state, obj_index, node, rep_lo),
+            obj_scratch.eval_var_all_atoms(model, compiled, state, obj_index, node, rep_hi),
+        )
+    } else {
+        (
+            obj_scratch.eval_var_atoms(model, compiled, state, obj_index, node, rep_lo),
+            obj_scratch.eval_var_atoms(model, compiled, state, obj_index, node, rep_hi),
+        )
+    };
     let delta_obj = obj_hi - obj_lo;
 
     let obj_scale = obj_index.obj_scale;
