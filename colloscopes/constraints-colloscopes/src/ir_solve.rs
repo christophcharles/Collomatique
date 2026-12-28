@@ -13,9 +13,17 @@
 //!   convenience facades invoking the cooperative multi-seed portfolio on
 //!   [`HeuristicSolver`] (falling back directly to single-thread solving when
 //!   `resolve_portfolio_threads(config.threads) <= 1`).
+//! - [`solve_configured_ir_cooperative`] / [`solve_configured_ir_cooperative_with_events`]
+//!   (native targets only): convenience facades invoking the bidirectional cooperative
+//!   IR + CoinCBC orchestrator (`collomatique-ir-coop`).
 
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 
+#[cfg(not(target_arch = "wasm32"))]
+use collomatique_ir_coop::{
+    CooperativeConfig, CooperativeSolveError, EngineExe, solve_ir_cooperative,
+    solve_ir_cooperative_with_events,
+};
 use collomatique_ir_solver::{
     CancelToken, Epoch, EpochPlan, HeuristicConfig, HeuristicSolver, IrSolverEvent, SolveError,
     SolveOutcome,
@@ -311,6 +319,44 @@ pub fn solve_configured_ir_portfolio(
     HeuristicSolver::solve_portfolio(ir, &plan, config, cancel)
 }
 
+/// Solve `ir` cooperatively using the engine combination configured in `config`
+/// (`HybridCooperative`, `HeuristicOnly`, or `CbcOnly`), streaming strictly-decreasing
+/// [`IrSolverEvent::Incumbent`] events, throttled
+/// [`collomatique_ir_solver::VisualSnapshot`] updates, and the single terminal
+/// [`IrSolverEvent::Finished`] event to `on_event`.
+///
+/// Builds the domain [`EpochPlan`] via [`build_ir_epoch_plan`] and delegates to
+/// [`collomatique_ir_coop::solve_ir_cooperative_with_events`].
+#[cfg(not(target_arch = "wasm32"))]
+pub fn solve_configured_ir_cooperative_with_events<F>(
+    params: &Parameters,
+    ir: &ConfiguredIrModel,
+    engine: &EngineExe,
+    config: &CooperativeConfig,
+    cancel: &CancelToken,
+    on_event: F,
+) -> Result<SolveOutcome, CooperativeSolveError>
+where
+    F: FnMut(IrSolverEvent) + Send,
+{
+    let plan = build_ir_epoch_plan(params, ir);
+    solve_ir_cooperative_with_events(ir, &plan, engine, config, cancel, on_event)
+}
+
+/// Convenience wrapper around [`solve_configured_ir_cooperative_with_events`] ignoring
+/// intermediate events.
+#[cfg(not(target_arch = "wasm32"))]
+pub fn solve_configured_ir_cooperative(
+    params: &Parameters,
+    ir: &ConfiguredIrModel,
+    engine: &EngineExe,
+    config: &CooperativeConfig,
+    cancel: &CancelToken,
+) -> Result<SolveOutcome, CooperativeSolveError> {
+    let plan = build_ir_epoch_plan(params, ir);
+    solve_ir_cooperative(ir, &plan, engine, config, cancel)
+}
+
 #[cfg(test)]
 mod tests {
     use std::path::PathBuf;
@@ -429,6 +475,118 @@ mod tests {
         assert!(
             matches!(err_events, SolveError::InvalidConfig(_)),
             "expected SolveError::InvalidConfig, got {err_events:?}"
+        );
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn cooperative_facade_heuristic_only_and_validation() {
+        use collomatique_ir_coop::EngineMode;
+
+        let path =
+            PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../examples/hogwarts.collomatique");
+        let content = std::fs::read_to_string(&path)
+            .unwrap_or_else(|e| panic!("cannot read {}: {e}", path.display()));
+        let (inner, _caveats) = deserialize_data(&content).expect("hogwarts should deserialize");
+        let params = &inner.params;
+
+        let solve_cfg = SolveConfig::default().sanitize(params);
+        let fixed_groups = solve_cfg.fixed_group_lists(params, &inner.colloscope);
+        let ir = solve_cfg
+            .build_ir(&inner, &mut |_| {})
+            .expect("SolveConfig::build_ir succeeds on Hogwarts");
+        let cfg_eval = ConfiguredColloscopeEvaluator::new(params, &ir, &fixed_groups);
+
+        // Nonexistent EngineExe proves HeuristicOnly never spawns a subprocess.
+        let bogus_engine = EngineExe::Explicit(PathBuf::from(
+            "/nonexistent/collomatique-engine-must-never-be-spawned",
+        ));
+
+        let mut cfg = CooperativeConfig {
+            engine_mode: EngineMode::HeuristicOnly,
+            total_threads: Some(2),
+            ..Default::default()
+        };
+        cfg.heuristic.stop_on_first_solution = true;
+        cfg.heuristic.time_limit_ms = Some(15_000);
+
+        let mut incumbent_events = 0usize;
+        let mut finished_events = 0usize;
+        let outcome = solve_configured_ir_cooperative_with_events(
+            params,
+            &ir,
+            &bogus_engine,
+            &cfg,
+            &CancelToken::new(),
+            |ev| match ev {
+                IrSolverEvent::Incumbent(_) => incumbent_events += 1,
+                IrSolverEvent::Finished(_) => finished_events += 1,
+                IrSolverEvent::Snapshot(_) => {}
+            },
+        )
+        .expect("HeuristicOnly cooperative facade with events succeeds");
+
+        assert_eq!(outcome.status, SolveStatus::FirstSolutionFound);
+        assert!(incumbent_events >= 1);
+        assert_eq!(finished_events, 1);
+        let sol = outcome
+            .best_solution
+            .as_ref()
+            .expect("expected a verified solution");
+        let colloscope = decode_ir_solution(params, &ir, &fixed_groups, &sol.base_values)
+            .expect("decoded colloscope must be valid");
+        cfg_eval
+            .validate_compatible(params, &colloscope, &fixed_groups)
+            .expect("compatible colloscope");
+        assert!(
+            cfg_eval.check(&colloscope).is_empty(),
+            "expected 0 hard violations"
+        );
+
+        let outcome_no_events =
+            solve_configured_ir_cooperative(params, &ir, &bogus_engine, &cfg, &CancelToken::new())
+                .expect("HeuristicOnly cooperative facade without events succeeds");
+        assert_eq!(outcome_no_events.status, SolveStatus::FirstSolutionFound);
+        assert!(outcome_no_events.best_solution.is_some());
+
+        // Validation errors propagate before solving or spawning.
+        let bad_threads = CooperativeConfig {
+            total_threads: Some(0),
+            ..Default::default()
+        };
+        let err = solve_configured_ir_cooperative(
+            params,
+            &ir,
+            &bogus_engine,
+            &bad_threads,
+            &CancelToken::new(),
+        )
+        .expect_err("total_threads=0 must return InvalidConfig");
+        assert!(
+            matches!(err, CooperativeSolveError::InvalidConfig(_)),
+            "expected CooperativeSolveError::InvalidConfig, got {err:?}"
+        );
+
+        let mut bad_heuristic = CooperativeConfig {
+            engine_mode: EngineMode::HeuristicOnly,
+            ..Default::default()
+        };
+        bad_heuristic.heuristic.luby_unit = 0;
+        let err_h = solve_configured_ir_cooperative_with_events(
+            params,
+            &ir,
+            &bogus_engine,
+            &bad_heuristic,
+            &CancelToken::new(),
+            |_| {},
+        )
+        .expect_err("luby_unit=0 must return Solve(InvalidConfig)");
+        assert!(
+            matches!(
+                err_h,
+                CooperativeSolveError::Solve(SolveError::InvalidConfig(_))
+            ),
+            "expected Solve(InvalidConfig), got {err_h:?}"
         );
     }
 }

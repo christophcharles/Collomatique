@@ -213,6 +213,48 @@ fn finalize_best_bound_cases() {
         Some(15.0)
     );
 
+    // Proven Optimal tightens a stale root LP bound (e.g. warm-started root proof) to obj
+    assert_eq!(
+        finalize_best_bound(
+            &SolverStatus::Optimal,
+            ObjectiveSense::Minimize,
+            Some(0.0),
+            None,
+            Some(150.0),
+        ),
+        Some(150.0)
+    );
+    assert_eq!(
+        finalize_best_bound(
+            &SolverStatus::Optimal,
+            ObjectiveSense::Minimize,
+            None,
+            Some(0.0),
+            Some(150.0),
+        ),
+        Some(150.0)
+    );
+    assert_eq!(
+        finalize_best_bound(
+            &SolverStatus::Optimal,
+            ObjectiveSense::Maximize,
+            Some(300.0),
+            None,
+            Some(150.0),
+        ),
+        Some(150.0)
+    );
+    assert_eq!(
+        finalize_best_bound(
+            &SolverStatus::Optimal,
+            ObjectiveSense::Maximize,
+            None,
+            Some(300.0),
+            Some(150.0),
+        ),
+        Some(150.0)
+    );
+
     // Clamping floating-point drift on Minimize (b.min(obj))
     assert_eq!(
         finalize_best_bound(

@@ -1,15 +1,23 @@
-//! Transactional [`ConfigExtension`] for the epoch-based IR heuristic solver,
+//! Transactional [`ConfigExtension`] for the cooperative IR + CoinCBC solver,
 //! plugged into [`crate::editor::build_model::config_dialog::Dialog`].
 
 use gtk::prelude::{BoxExt, ButtonExt, CheckButtonExt, OrientableExt, ToggleButtonExt, WidgetExt};
 use relm4::gtk;
 use relm4::{ComponentParts, ComponentSender, SimpleComponent};
 
-use collomatique_ir_solver::{HeuristicConfig, resolve_portfolio_threads};
+use collomatique_constraints_colloscopes::{
+    CooperativeConfig, EngineMode, available_cpus, resolve_auto_total_slots,
+};
+use collomatique_ir_solver::HeuristicConfig;
 
 use crate::editor::build_model::{ConfigExtension, ExtensionOutput};
 
 const TIME_LIMIT_LABELS: &[&str] = &["Sans limite", "10 s", "30 s", "60 s"];
+const ENGINE_MODE_LABELS: &[&str] = &[
+    "Hybride (IR + CoinCBC)",
+    "Heuristique (IR seul)",
+    "CoinCBC seul",
+];
 const MIN_SEED: u64 = 1;
 const MAX_SEED: u64 = 999_999;
 const DEFAULT_FIXED_SEED: u64 = 42;
@@ -26,9 +34,10 @@ pub enum IrSolveStopMode {
     FirstSolution,
 }
 
-/// User-facing configuration options for the IR heuristic solver.
+/// User-facing configuration options for the cooperative IR + CoinCBC solver.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct IrSolveOptions {
+    pub engine_mode: EngineMode,
     pub stop_mode: IrSolveStopMode,
     /// Optional wall-clock time limit in seconds (only applied in [`IrSolveStopMode::Continuous`]).
     pub time_limit_secs: Option<u64>,
@@ -36,13 +45,14 @@ pub struct IrSolveOptions {
     pub fixed_seed: Option<u64>,
     /// Base local backtrack budget per epoch before triggering an inter-epoch rollback.
     pub epoch_backtrack_budget: u64,
-    /// Optional worker thread count for the cooperative portfolio (`None` = Auto `1..=4`).
+    /// Optional total concurrency slot budget (`None` = Auto `1..=4`, ~half of logical CPUs).
     pub threads: Option<usize>,
 }
 
 impl Default for IrSolveOptions {
     fn default() -> Self {
         Self {
+            engine_mode: EngineMode::HybridCooperative,
             stop_mode: IrSolveStopMode::Continuous,
             time_limit_secs: None,
             fixed_seed: None,
@@ -81,6 +91,38 @@ impl IrSolveOptions {
             threads,
             ..HeuristicConfig::default()
         }
+    }
+
+    /// Convert these UI options into a validated [`CooperativeConfig`].
+    ///
+    /// Always satisfies [`CooperativeConfig::validate`]: `heuristic.threads` is left as
+    /// `None` so concurrency allocation is driven exclusively by `total_threads` and
+    /// `engine_mode`.
+    pub fn to_cooperative_config(self, fallback_seed: u64) -> CooperativeConfig {
+        let mut heuristic = self.to_heuristic_config(fallback_seed);
+        heuristic.threads = None;
+        CooperativeConfig {
+            engine_mode: self.engine_mode,
+            total_threads: self.threads.map(|n| n.max(1)),
+            heuristic,
+            ..CooperativeConfig::default()
+        }
+    }
+}
+
+fn engine_mode_to_index(mode: EngineMode) -> u32 {
+    match mode {
+        EngineMode::HybridCooperative => 0,
+        EngineMode::HeuristicOnly => 1,
+        EngineMode::CbcOnly => 2,
+    }
+}
+
+fn index_to_engine_mode(index: u32) -> EngineMode {
+    match index {
+        1 => EngineMode::HeuristicOnly,
+        2 => EngineMode::CbcOnly,
+        _ => EngineMode::HybridCooperative,
     }
 }
 
@@ -138,6 +180,7 @@ pub struct Extension {
 pub enum ExtensionInput {
     /// Seed widgets from the parent configuration dialog without emitting `ValueChanged`.
     SetOptions(IrSolveOptions),
+    SetEngineModeIndex(u32),
     SetStopMode(IrSolveStopMode),
     SetTimeLimitIndex(u32),
     ToggleFixedSeed(bool),
@@ -149,6 +192,14 @@ pub enum ExtensionInput {
 }
 
 impl Extension {
+    fn engine_mode_index(&self) -> u32 {
+        engine_mode_to_index(self.options.engine_mode)
+    }
+
+    fn uses_heuristic(&self) -> bool {
+        self.options.engine_mode != EngineMode::CbcOnly
+    }
+
     fn is_continuous(&self) -> bool {
         self.options.stop_mode == IrSolveStopMode::Continuous
     }
@@ -246,7 +297,7 @@ impl SimpleComponent for Extension {
             gtk::MenuButton {
                 set_icon_name: "preferences-other-symbolic",
                 set_valign: gtk::Align::Center,
-                set_tooltip_text: Some("Options avancées du solveur heuristique"),
+                set_tooltip_text: Some("Options avancées du solveur"),
                 #[wrap(Some)]
                 set_popover = &gtk::Popover {
                     gtk::Box {
@@ -256,18 +307,48 @@ impl SimpleComponent for Extension {
                         set_margin_bottom: 12,
                         set_margin_start: 12,
                         set_margin_end: 12,
-                        set_width_request: 290,
+                        set_width_request: 320,
 
                         gtk::Label {
                             add_css_class: "heading",
                             set_halign: gtk::Align::Start,
-                            set_label: "Options du solveur heuristique",
+                            set_label: "Options du solveur",
                         },
 
                         gtk::Box {
                             set_orientation: gtk::Orientation::Horizontal,
                             set_spacing: 8,
                             set_valign: gtk::Align::Center,
+
+                            gtk::Label {
+                                set_label: "Moteur",
+                                set_halign: gtk::Align::Start,
+                                set_hexpand: true,
+                            },
+
+                            #[name(engine_mode_dropdown)]
+                            gtk::DropDown::from_strings(ENGINE_MODE_LABELS) {
+                                set_valign: gtk::Align::Center,
+                                set_tooltip_text: Some(
+                                    "Moteur de résolution (hybride coopératif, heuristique seul ou CoinCBC seul)",
+                                ),
+                                #[track(engine_mode_dropdown.selected() != model.engine_mode_index())]
+                                #[block_signal(engine_mode_changed)]
+                                set_selected: model.engine_mode_index(),
+                                connect_selected_notify[sender] => move |dropdown| {
+                                    sender.input(ExtensionInput::SetEngineModeIndex(
+                                        dropdown.selected(),
+                                    ));
+                                } @engine_mode_changed,
+                            },
+                        },
+
+                        gtk::Box {
+                            set_orientation: gtk::Orientation::Horizontal,
+                            set_spacing: 8,
+                            set_valign: gtk::Align::Center,
+                            #[watch]
+                            set_sensitive: model.uses_heuristic(),
 
                             #[name(seed_check)]
                             gtk::CheckButton {
@@ -305,6 +386,8 @@ impl SimpleComponent for Extension {
                             set_orientation: gtk::Orientation::Horizontal,
                             set_spacing: 8,
                             set_valign: gtk::Align::Center,
+                            #[watch]
+                            set_sensitive: model.uses_heuristic(),
 
                             gtk::Label {
                                 set_label: "Budget de retours / époque",
@@ -343,6 +426,8 @@ impl SimpleComponent for Extension {
                             set_orientation: gtk::Orientation::Horizontal,
                             set_spacing: 8,
                             set_valign: gtk::Align::Center,
+                            #[watch]
+                            set_sensitive: model.uses_heuristic(),
 
                             gtk::Label {
                                 set_label: "Threads",
@@ -354,7 +439,7 @@ impl SimpleComponent for Extension {
                             gtk::DropDown::from_strings(&threads_labels) {
                                 set_valign: gtk::Align::Center,
                                 set_tooltip_text: Some(
-                                    "Nombre de threads du portefeuille coopératif",
+                                    "Budget total de threads (IR + CoinCBC)",
                                 ),
                                 #[track(threads_dropdown.selected() != model.threads_index())]
                                 #[block_signal(threads_changed)]
@@ -393,7 +478,7 @@ impl SimpleComponent for Extension {
             options: IrSolveOptions::default(),
             last_seed: DEFAULT_FIXED_SEED,
         };
-        let auto_label = auto_threads_label(resolve_portfolio_threads(None));
+        let auto_label = auto_threads_label(resolve_auto_total_slots(available_cpus()));
         let threads_labels = [auto_label.as_str(), "1", "2", "4"];
 
         let widgets = view_output!();
@@ -408,6 +493,15 @@ impl SimpleComponent for Extension {
                     self.last_seed = seed.clamp(MIN_SEED, MAX_SEED);
                 }
                 self.options = options;
+            }
+            ExtensionInput::SetEngineModeIndex(index) => {
+                let new_mode = index_to_engine_mode(index);
+                if self.options.engine_mode != new_mode {
+                    self.options.engine_mode = new_mode;
+                    sender
+                        .output(ExtensionOutput::ValueChanged(self.options))
+                        .unwrap();
+                }
             }
             ExtensionInput::SetStopMode(mode) => {
                 if self.options.stop_mode != mode {
@@ -481,7 +575,7 @@ impl SimpleComponent for Extension {
 impl ConfigExtension for Extension {
     type Value = IrSolveOptions;
 
-    const WINDOW_TITLE: &'static str = "Configuration du solveur heuristique (IR)";
+    const WINDOW_TITLE: &'static str = "Configuration du solveur (IR)";
 
     fn set_value_msg(value: IrSolveOptions) -> ExtensionInput {
         ExtensionInput::SetOptions(value)
@@ -495,6 +589,7 @@ mod tests {
     #[test]
     fn default_options_produce_valid_continuous_config() {
         let opts = IrSolveOptions::default();
+        assert_eq!(opts.engine_mode, EngineMode::HybridCooperative);
         assert_eq!(opts.stop_mode, IrSolveStopMode::Continuous);
         assert_eq!(opts.time_limit_secs, None);
         assert_eq!(opts.fixed_seed, None);
@@ -519,6 +614,7 @@ mod tests {
     #[test]
     fn continuous_mode_applies_time_limit_and_fixed_seed() {
         let opts = IrSolveOptions {
+            engine_mode: EngineMode::HybridCooperative,
             stop_mode: IrSolveStopMode::Continuous,
             time_limit_secs: Some(30),
             fixed_seed: Some(42),
@@ -537,6 +633,7 @@ mod tests {
     #[test]
     fn first_solution_mode_disables_continuous_time_limit() {
         let opts = IrSolveOptions {
+            engine_mode: EngineMode::HeuristicOnly,
             stop_mode: IrSolveStopMode::FirstSolution,
             time_limit_secs: Some(10),
             fixed_seed: None,
@@ -555,6 +652,7 @@ mod tests {
     #[test]
     fn out_of_range_budget_and_overflow_time_limit_still_validate() {
         let low = IrSolveOptions {
+            engine_mode: EngineMode::HybridCooperative,
             stop_mode: IrSolveStopMode::Continuous,
             time_limit_secs: Some(u64::MAX),
             fixed_seed: Some(1),
@@ -568,6 +666,7 @@ mod tests {
         assert_eq!(low_cfg.threads, Some(1));
 
         let high = IrSolveOptions {
+            engine_mode: EngineMode::CbcOnly,
             stop_mode: IrSolveStopMode::Continuous,
             time_limit_secs: None,
             fixed_seed: None,
@@ -578,6 +677,77 @@ mod tests {
         assert!(high_cfg.validate().is_ok());
         assert_eq!(high_cfg.epoch_backtrack_budget, MAX_EPOCH_BACKTRACK_BUDGET);
         assert_eq!(high_cfg.threads, None);
+    }
+
+    #[test]
+    fn engine_mode_index_roundtrips() {
+        for (idx, expected) in [
+            (0, EngineMode::HybridCooperative),
+            (1, EngineMode::HeuristicOnly),
+            (2, EngineMode::CbcOnly),
+        ] {
+            assert_eq!(index_to_engine_mode(idx), expected);
+            assert_eq!(engine_mode_to_index(expected), idx);
+        }
+        assert_eq!(index_to_engine_mode(99), EngineMode::HybridCooperative);
+    }
+
+    #[test]
+    fn to_cooperative_config_covers_all_modes_and_validates() {
+        for mode in [
+            EngineMode::HybridCooperative,
+            EngineMode::HeuristicOnly,
+            EngineMode::CbcOnly,
+        ] {
+            for (threads_in, expected_total) in [
+                (None, None),
+                (Some(0), Some(1)),
+                (Some(1), Some(1)),
+                (Some(4), Some(4)),
+            ] {
+                let cont = IrSolveOptions {
+                    engine_mode: mode,
+                    stop_mode: IrSolveStopMode::Continuous,
+                    time_limit_secs: Some(30),
+                    fixed_seed: Some(42),
+                    epoch_backtrack_budget: 256,
+                    threads: threads_in,
+                };
+                let cfg = cont.to_cooperative_config(999);
+                assert!(
+                    cfg.validate().is_ok(),
+                    "mode={mode:?} threads={threads_in:?}"
+                );
+                assert_eq!(cfg.engine_mode, mode);
+                assert_eq!(cfg.total_threads, expected_total);
+                assert_eq!(cfg.heuristic.threads, None);
+                assert_eq!(cfg.heuristic.seed, 42);
+                assert!(!cfg.heuristic.stop_on_first_solution);
+                assert_eq!(cfg.heuristic.time_limit_ms, Some(30_000));
+                assert_eq!(cfg.heuristic.epoch_backtrack_budget, 256);
+
+                let first = IrSolveOptions {
+                    engine_mode: mode,
+                    stop_mode: IrSolveStopMode::FirstSolution,
+                    time_limit_secs: Some(60),
+                    fixed_seed: None,
+                    epoch_backtrack_budget: 0,
+                    threads: threads_in,
+                };
+                let first_cfg = first.to_cooperative_config(777);
+                assert!(first_cfg.validate().is_ok());
+                assert_eq!(first_cfg.engine_mode, mode);
+                assert_eq!(first_cfg.total_threads, expected_total);
+                assert_eq!(first_cfg.heuristic.threads, None);
+                assert_eq!(first_cfg.heuristic.seed, 777);
+                assert!(first_cfg.heuristic.stop_on_first_solution);
+                assert_eq!(first_cfg.heuristic.time_limit_ms, None);
+                assert_eq!(
+                    first_cfg.heuristic.epoch_backtrack_budget,
+                    MIN_EPOCH_BACKTRACK_BUDGET
+                );
+            }
+        }
     }
 
     #[test]

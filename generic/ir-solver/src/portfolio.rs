@@ -373,10 +373,8 @@ impl<'a> SharedEliteHub<'a> {
 
             let status = match (state.proven_status, global_best.as_ref()) {
                 (Some(ExactProof::Optimal), Some(best)) => {
-                    // Clamp dual bound to `<= best_obj` so floating-point drift never yields a negative gap.
-                    let best_obj = best.objective;
-                    final_stats.best_bound =
-                        Some(final_stats.best_bound.map_or(best_obj, |b| b.min(best_obj)));
+                    // Proven global optimality certifies that the dual bound equals the optimal objective.
+                    final_stats.best_bound = Some(best.objective);
                     SolveStatus::Optimal
                 }
                 (Some(ExactProof::Infeasible), None) => SolveStatus::Infeasible,
@@ -2735,10 +2733,13 @@ mod tests {
         .unwrap();
 
         assert_eq!(outcome.status, SolveStatus::Optimal);
-        assert!(outcome.best_solution.is_some());
+        let best = outcome
+            .best_solution
+            .as_ref()
+            .expect("Optimal outcome must carry best_solution");
         assert!(outcome.stats.nodes > 0);
         assert_eq!(outcome.stats.exact_nodes, 12);
-        assert!(outcome.stats.best_bound.is_some());
+        assert_eq!(outcome.stats.best_bound, Some(best.objective));
     }
 
     #[test]

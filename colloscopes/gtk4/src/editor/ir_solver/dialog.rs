@@ -1,4 +1,4 @@
-//! Non-modal GTK4 window hosting the real-time epoch-based IR heuristic solver
+//! Non-modal GTK4 window hosting the real-time cooperative IR + CoinCBC solver
 //! and its GPU-rendered [`ColloscopeMinimap`].
 
 use std::sync::Arc;
@@ -10,11 +10,12 @@ use gtk::prelude::{BoxExt, ButtonExt, GtkWindowExt, OrientableExt, ToggleButtonE
 use relm4::{Component, ComponentParts, ComponentSender, RelmWidgetExt, adw, gtk};
 
 use collomatique_constraints_colloscopes::{
-    SolveConfig, decode_ir_solution, solve_configured_ir_portfolio_with_events,
+    EngineExe, EngineMode, EngineSlotPlan, SolveConfig, available_cpus, decode_ir_solution,
+    resolve_engine_slots, solve_configured_ir_cooperative_with_events,
 };
 use collomatique_ir_solver::{
     CancelToken, IncumbentSolution, IrSolverEvent, SolveOutcome, SolveStatus, SolverPhase,
-    SolverStats, VisualSnapshot, resolve_portfolio_threads,
+    SolverStats, VisualSnapshot,
 };
 use collomatique_model_ir::IrStats;
 use collomatique_state_colloscopes::InnerData;
@@ -72,16 +73,18 @@ pub(crate) enum WorkerMsg {
     Failed(String),
 }
 
-/// Execute IR construction, minimap layout precomputation, and epoch-based heuristic
+/// Execute IR construction, minimap layout precomputation, and cooperative IR + CoinCBC
 /// solving off the UI thread, streaming progress over `tx`.
 ///
 /// Purely headless (no GTK main loop required) so it can be exercised end-to-end
 /// in unit tests.
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn run_worker(
     config: SolveConfig,
     options: IrSolveOptions,
     params: Parameters,
     colloscope: Colloscope,
+    engine: EngineExe,
     fallback_seed: u64,
     cancel: CancelToken,
     tx: tokio::sync::mpsc::Sender<WorkerMsg>,
@@ -121,15 +124,16 @@ pub(crate) fn run_worker(
         return;
     }
 
-    let heuristic_cfg = options.to_heuristic_config(fallback_seed);
+    let coop_cfg = options.to_cooperative_config(fallback_seed);
     let mut last_snapshot: Option<VisualSnapshot> = None;
     let mut decode_error: Option<String> = None;
     let mut sent_finished = false;
 
-    let solve_res = solve_configured_ir_portfolio_with_events(
+    let solve_res = solve_configured_ir_cooperative_with_events(
         &params,
         &ir,
-        &heuristic_cfg,
+        &engine,
+        &coop_cfg,
         &cancel,
         |ev| match ev {
             IrSolverEvent::Snapshot(snap) => {
@@ -153,7 +157,7 @@ pub(crate) fn run_worker(
                     None => {
                         if decode_error.is_none() {
                             decode_error = Some(
-                                "Le solveur heuristique a renvoyé une solution qui ne forme pas un colloscope valide."
+                                "Le solveur a renvoyé une solution qui ne forme pas un colloscope valide."
                                     .to_string(),
                             );
                         }
@@ -177,7 +181,7 @@ pub(crate) fn run_worker(
         let _ = tx.blocking_send(WorkerMsg::Failed(err));
     } else if let Err(err) = solve_res {
         let _ = tx.blocking_send(WorkerMsg::Failed(format!(
-            "Erreur interne du solveur heuristique : {err}"
+            "Erreur interne du solveur : {err}"
         )));
     } else if let Ok(outcome) = solve_res
         && !sent_finished
@@ -290,6 +294,105 @@ pub(crate) fn format_presolve_ratio(presolved: usize, original: usize) -> String
     )
 }
 
+/// Filter out non-finite and CoinCBC sentinel dual bounds (`|b| >= 1e30`).
+pub(crate) fn valid_dual_bound(bound: Option<f64>) -> Option<f64> {
+    bound.filter(|b| b.is_finite() && b.abs() < 1e30)
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum StatusIcon {
+    None,
+    Spinner,
+    Success,
+    Error,
+    Warning,
+}
+
+fn status_icon(phase: &DialogPhase, has_solution: bool) -> StatusIcon {
+    match phase {
+        DialogPhase::Idle => StatusIcon::None,
+        DialogPhase::BuildingIr | DialogPhase::Running => StatusIcon::Spinner,
+        DialogPhase::Failed(_) => StatusIcon::Error,
+        DialogPhase::Finished(_) if has_solution => StatusIcon::Success,
+        DialogPhase::Finished(SolveStatus::Infeasible) => StatusIcon::Error,
+        DialogPhase::Finished(
+            SolveStatus::Optimal
+            | SolveStatus::Stopped
+            | SolveStatus::Exhausted
+            | SolveStatus::FirstSolutionFound,
+        ) => StatusIcon::Warning,
+    }
+}
+
+fn format_score_summary(
+    phase: &DialogPhase,
+    best_objective: Option<f64>,
+    best_bound: Option<f64>,
+) -> String {
+    let bound = valid_dual_bound(best_bound);
+    if let Some(best) = best_objective {
+        let best_str = format_objective(Some(best));
+        if matches!(phase, DialogPhase::Finished(SolveStatus::Optimal)) {
+            return format!("Meilleur score : {best_str} · Optimal prouvé");
+        }
+        if let Some(b) = bound {
+            let bound_str = format_objective(Some(b));
+            let gap = (best - b).max(0.0);
+            let gap_str = if best.abs() < 1e-9 {
+                if gap < 1e-9 {
+                    "0,0 %".to_string()
+                } else {
+                    format_objective(Some(gap))
+                }
+            } else {
+                let pct = (gap / best.abs()) * 100.0;
+                format!("{} %", format!("{pct:.1}").replace('.', ","))
+            };
+            return format!("Meilleur score : {best_str} · Borne : {bound_str} (écart {gap_str})");
+        }
+        format!("Meilleur score : {best_str}")
+    } else {
+        match phase {
+            DialogPhase::BuildingIr => "Construction du modèle IR…".to_string(),
+            DialogPhase::Running => match bound {
+                Some(b) => format!(
+                    "Aucune solution pour l'instant · Borne : {}",
+                    format_objective(Some(b))
+                ),
+                None => "Aucune solution pour l'instant".to_string(),
+            },
+            DialogPhase::Finished(SolveStatus::Infeasible) => {
+                "Aucune solution possible (modèle infaisable)".to_string()
+            }
+            DialogPhase::Finished(_) => match bound {
+                Some(b) => format!(
+                    "Aucune solution trouvée · Borne : {}",
+                    format_objective(Some(b))
+                ),
+                None => "Aucune solution trouvée".to_string(),
+            },
+            DialogPhase::Failed(_) => "Échec de la résolution".to_string(),
+            DialogPhase::Idle => "Prêt".to_string(),
+        }
+    }
+}
+
+fn format_engine_mode_summary(mode: EngineMode, slot_plan: EngineSlotPlan) -> String {
+    match mode {
+        EngineMode::HybridCooperative => {
+            format!("Hybride ({} IR + CBC)", slot_plan.heuristic_workers)
+        }
+        EngineMode::CbcOnly => "CoinCBC".to_string(),
+        EngineMode::HeuristicOnly => {
+            if slot_plan.heuristic_workers > 1 {
+                format!("Heuristique ({} threads)", slot_plan.heuristic_workers)
+            } else {
+                "Heuristique".to_string()
+            }
+        }
+    }
+}
+
 fn format_header_subtitle(
     phase: &DialogPhase,
     stop_mode: IrSolveStopMode,
@@ -344,16 +447,21 @@ fn format_debug_line_primary(
     let elapsed = format_elapsed(elapsed);
     let cur_obj = format_objective(latest_stats.current_objective);
     let best_obj = format_objective(best_objective.or(latest_stats.best_objective));
-    format!(
+    let mut line = format!(
         "Époque : {epoch_str}  ·  Temps : {elapsed}  ·  Objectif : {cur_obj}  ·  Meilleur : {best_obj}"
-    )
+    );
+    if let Some(bound) = valid_dual_bound(latest_stats.best_bound) {
+        line.push_str(&format!("  ·  Borne : {}", format_objective(Some(bound))));
+    }
+    line
 }
 
 fn format_debug_line_secondary(
     stats: &SolverStats,
     ir_stats: Option<IrStats>,
     elapsed: Duration,
-    active_threads: usize,
+    engine_mode: EngineMode,
+    slot_plan: EngineSlotPlan,
 ) -> String {
     let elapsed_ms = if stats.elapsed_ms > 0 {
         stats.elapsed_ms
@@ -383,20 +491,28 @@ fn format_debug_line_secondary(
             format_count(stats.lns_iterations)
         ));
     }
-    if active_threads > 1 {
-        line.push_str(&format!("  ·  {active_threads} threads"));
+    if stats.exact_nodes > 0 {
+        line.push_str(&format!(
+            "  ·  CBC : {} nœuds",
+            format_count(stats.exact_nodes)
+        ));
     }
+    line.push_str(&format!(
+        "  ·  {}",
+        format_engine_mode_summary(engine_mode, slot_plan)
+    ));
     line
 }
 
-/// Non-modal real-time IR heuristic solver window.
+/// Non-modal real-time cooperative IR + CoinCBC solver window.
 pub struct Dialog {
     hidden: bool,
     move_front: bool,
     title: String,
     phase: DialogPhase,
     stop_mode: IrSolveStopMode,
-    active_threads: usize,
+    engine_mode: EngineMode,
+    slot_plan: EngineSlotPlan,
     pending_close: bool,
     close_confirm_open: bool,
     import_redundant: bool,
@@ -490,21 +606,16 @@ impl Dialog {
         )
     }
 
+    fn status_icon(&self) -> StatusIcon {
+        status_icon(&self.phase, self.best_colloscope.is_some())
+    }
+
     fn score_summary(&self) -> String {
-        if let Some(sol) = &self.best_solution {
-            format!("Meilleur score : {}", format_objective(Some(sol.objective)))
-        } else {
-            match &self.phase {
-                DialogPhase::BuildingIr => "Construction du modèle IR…".to_string(),
-                DialogPhase::Running => "Aucune solution pour l'instant".to_string(),
-                DialogPhase::Finished(SolveStatus::Infeasible) => {
-                    "Aucune solution possible (modèle infaisable)".to_string()
-                }
-                DialogPhase::Finished(_) => "Aucune solution trouvée".to_string(),
-                DialogPhase::Failed(_) => "Échec de la résolution".to_string(),
-                DialogPhase::Idle => "Prêt".to_string(),
-            }
-        }
+        format_score_summary(
+            &self.phase,
+            self.best_solution.as_ref().map(|s| s.objective),
+            self.latest_stats.best_bound,
+        )
     }
 
     fn failure_message(&self) -> &str {
@@ -528,7 +639,8 @@ impl Dialog {
             &self.latest_stats,
             self.ir_stats,
             self.elapsed_duration(),
-            self.active_threads,
+            self.engine_mode,
+            self.slot_plan,
         )
     }
 
@@ -651,38 +763,28 @@ impl Component for Dialog {
                         adw::Spinner {
                             set_valign: gtk::Align::Center,
                             #[watch]
-                            set_visible: model.is_running(),
+                            set_visible: model.status_icon() == StatusIcon::Spinner,
                         },
                         gtk::Image::from_icon_name("object-select-symbolic") {
                             set_pixel_size: 16,
                             add_css_class: "success",
                             set_valign: gtk::Align::Center,
                             #[watch]
-                            set_visible: !model.is_running() && model.best_colloscope.is_some(),
+                            set_visible: model.status_icon() == StatusIcon::Success,
                         },
                         gtk::Image::from_icon_name("dialog-error-symbolic") {
                             set_pixel_size: 16,
                             add_css_class: "error",
                             set_valign: gtk::Align::Center,
                             #[watch]
-                            set_visible: matches!(
-                                model.phase,
-                                DialogPhase::Failed(_) | DialogPhase::Finished(SolveStatus::Infeasible)
-                            ) && model.best_colloscope.is_none(),
+                            set_visible: model.status_icon() == StatusIcon::Error,
                         },
                         gtk::Image::from_icon_name("dialog-warning-symbolic") {
                             set_pixel_size: 16,
                             add_css_class: "warning",
                             set_valign: gtk::Align::Center,
                             #[watch]
-                            set_visible: matches!(
-                                model.phase,
-                                DialogPhase::Finished(
-                                    SolveStatus::Stopped
-                                        | SolveStatus::Exhausted
-                                        | SolveStatus::FirstSolutionFound
-                                )
-                            ) && model.best_colloscope.is_none(),
+                            set_visible: model.status_icon() == StatusIcon::Warning,
                         },
 
                         gtk::Label {
@@ -808,7 +910,7 @@ impl Component for Dialog {
                             gtk::Label {
                                 add_css_class: "title-3",
                                 add_css_class: "error",
-                                set_label: "Erreur du solveur heuristique",
+                                set_label: "Erreur du solveur",
                             },
                             gtk::Label {
                                 set_use_markup: false,
@@ -895,6 +997,8 @@ impl Component for Dialog {
         sender: ComponentSender<Self>,
     ) -> ComponentParts<Self> {
         let minimap = ColloscopeMinimap::new();
+        let default_mode = EngineMode::default();
+        let default_plan = resolve_engine_slots(default_mode, None, None, available_cpus());
 
         let model = Dialog {
             hidden: true,
@@ -902,7 +1006,8 @@ impl Component for Dialog {
             title,
             phase: DialogPhase::Idle,
             stop_mode: IrSolveStopMode::default(),
-            active_threads: 1,
+            engine_mode: default_mode,
+            slot_plan: default_plan,
             pending_close: false,
             close_confirm_open: false,
             import_redundant: false,
@@ -943,7 +1048,13 @@ impl Component for Dialog {
                 self.move_front = true;
                 self.phase = DialogPhase::BuildingIr;
                 self.stop_mode = options.stop_mode;
-                self.active_threads = resolve_portfolio_threads(options.threads);
+                self.engine_mode = options.engine_mode;
+                self.slot_plan = resolve_engine_slots(
+                    options.engine_mode,
+                    options.threads.map(|n| n.max(1)),
+                    None,
+                    available_cpus(),
+                );
                 self.pending_close = false;
                 self.close_confirm_open = false;
                 self.import_redundant = false;
@@ -978,6 +1089,7 @@ impl Component for Dialog {
                         options,
                         *params,
                         *colloscope,
+                        EngineExe::Current,
                         fallback_seed,
                         worker_cancel,
                         tx,
@@ -1016,7 +1128,7 @@ impl Component for Dialog {
                     let alert = adw::AlertDialog::new(
                         Some("Interrompre la résolution en cours ?"),
                         Some(
-                            "La résolution heuristique en cours sera interrompue. Toute solution non importée sera perdue.",
+                            "La résolution en cours sera interrompue. Toute solution non importée sera perdue.",
                         ),
                     );
                     alert.add_responses(&[
@@ -1134,8 +1246,7 @@ impl Component for Dialog {
                     DialogPhase::Finished(SolveStatus::Stopped)
                 } else {
                     DialogPhase::Failed(
-                        "Le thread du solveur heuristique s'est interrompu de façon inattendue."
-                            .to_string(),
+                        "Le thread du solveur s'est interrompu de façon inattendue.".to_string(),
                     )
                 };
                 self.refresh_minimap();
@@ -1348,47 +1459,260 @@ mod tests {
             format_debug_line_primary(Some(&snap_lns), &stats_no_lns, Some(100.0), elapsed);
         assert!(primary_lns.starts_with("Époque : LNS · Semaine 4 (4/30)  ·  "));
 
-        let secondary_no_lns = format_debug_line_secondary(&stats_no_lns, None, elapsed, 1);
+        let single_heur_plan = EngineSlotPlan {
+            heuristic_workers: 1,
+            run_cbc: false,
+        };
+        let secondary_no_lns = format_debug_line_secondary(
+            &stats_no_lns,
+            None,
+            elapsed,
+            EngineMode::HeuristicOnly,
+            single_heur_plan,
+        );
         assert!(!secondary_no_lns.contains("LNS :"));
-        assert!(!secondary_no_lns.contains("threads"));
+        assert!(!secondary_no_lns.contains("CBC :"));
+        assert!(secondary_no_lns.ends_with("  ·  Heuristique"));
 
         let stats_with_lns = SolverStats {
             lns_iterations: 1_250,
             lns_improvements: 14,
             ..stats_no_lns
         };
-        let secondary_with_lns = format_debug_line_secondary(&stats_with_lns, None, elapsed, 1);
+        let secondary_with_lns = format_debug_line_secondary(
+            &stats_with_lns,
+            None,
+            elapsed,
+            EngineMode::HeuristicOnly,
+            single_heur_plan,
+        );
         assert!(
-            secondary_with_lns.ends_with("  ·  LNS : 14 / 1\u{202f}250"),
+            secondary_with_lns.ends_with("  ·  LNS : 14 / 1\u{202f}250  ·  Heuristique"),
             "unexpected secondary line: {secondary_with_lns}"
         );
     }
 
     #[test]
-    fn debug_line_secondary_displays_threads_only_when_parallel() {
+    fn score_summary_formats_optimal_bounds_gaps_and_guards() {
+        // Proven optimal with incumbent.
+        assert_eq!(
+            format_score_summary(
+                &DialogPhase::Finished(SolveStatus::Optimal),
+                Some(42.0),
+                Some(42.0),
+            ),
+            "Meilleur score : 42.0 · Optimal prouvé"
+        );
+        assert_eq!(
+            format_score_summary(
+                &DialogPhase::Finished(SolveStatus::Optimal),
+                Some(42.0),
+                None,
+            ),
+            "Meilleur score : 42.0 · Optimal prouvé"
+        );
+
+        // Running with incumbent and valid dual bound -> relative gap %.
+        assert_eq!(
+            format_score_summary(&DialogPhase::Running, Some(100.0), Some(85.0)),
+            "Meilleur score : 100.0 · Borne : 85.0 (écart 15,0 %)"
+        );
+
+        // Slight float noise where bound > best clamps gap to 0,0 %.
+        assert_eq!(
+            format_score_summary(&DialogPhase::Running, Some(100.0), Some(100.0001)),
+            "Meilleur score : 100.0 · Borne : 100.0 (écart 0,0 %)"
+        );
+
+        // Zero-score guard (|best| < 1e-9): 0,0 % when gap == 0, absolute gap otherwise (no NaN/inf).
+        assert_eq!(
+            format_score_summary(&DialogPhase::Running, Some(0.0), Some(0.0)),
+            "Meilleur score : 0.0 · Borne : 0.0 (écart 0,0 %)"
+        );
+        assert_eq!(
+            format_score_summary(&DialogPhase::Running, Some(0.0), Some(-4.5)),
+            "Meilleur score : 0.0 · Borne : -4.5 (écart 4.5)"
+        );
+
+        // No incumbent yet, finite dual bound available.
+        assert_eq!(
+            format_score_summary(&DialogPhase::Running, None, Some(12.5)),
+            "Aucune solution pour l'instant · Borne : 12.5"
+        );
+        assert_eq!(
+            format_score_summary(
+                &DialogPhase::Finished(SolveStatus::Stopped),
+                None,
+                Some(12.5)
+            ),
+            "Aucune solution trouvée · Borne : 12.5"
+        );
+
+        // Sentinel / non-finite bounds are ignored completely.
+        for bad_bound in [
+            Some(1e50),
+            Some(-1e50),
+            Some(1e30),
+            Some(f64::INFINITY),
+            Some(f64::NEG_INFINITY),
+            Some(f64::NAN),
+        ] {
+            assert_eq!(valid_dual_bound(bad_bound), None);
+            assert_eq!(
+                format_score_summary(&DialogPhase::Running, Some(75.0), bad_bound),
+                "Meilleur score : 75.0"
+            );
+            assert_eq!(
+                format_score_summary(&DialogPhase::Running, None, bad_bound),
+                "Aucune solution pour l'instant"
+            );
+        }
+    }
+
+    #[test]
+    fn status_icon_and_header_subtitle_handle_optimal_and_all_phases() {
+        assert_eq!(status_icon(&DialogPhase::Idle, false), StatusIcon::None);
+        assert_eq!(
+            status_icon(&DialogPhase::BuildingIr, false),
+            StatusIcon::Spinner
+        );
+        assert_eq!(
+            status_icon(&DialogPhase::Running, true),
+            StatusIcon::Spinner
+        );
+        assert_eq!(
+            status_icon(&DialogPhase::Finished(SolveStatus::Optimal), true),
+            StatusIcon::Success
+        );
+        assert_eq!(
+            status_icon(
+                &DialogPhase::Finished(SolveStatus::FirstSolutionFound),
+                true
+            ),
+            StatusIcon::Success
+        );
+        assert_eq!(
+            status_icon(&DialogPhase::Finished(SolveStatus::Stopped), true),
+            StatusIcon::Success
+        );
+        assert_eq!(
+            status_icon(&DialogPhase::Finished(SolveStatus::Stopped), false),
+            StatusIcon::Warning
+        );
+        assert_eq!(
+            status_icon(&DialogPhase::Finished(SolveStatus::Infeasible), false),
+            StatusIcon::Error
+        );
+        assert_eq!(
+            status_icon(&DialogPhase::Failed("boom".into()), false),
+            StatusIcon::Error
+        );
+
+        assert_eq!(
+            format_header_subtitle(
+                &DialogPhase::Finished(SolveStatus::Optimal),
+                IrSolveStopMode::Continuous,
+                Some(SolverPhase::Lns),
+                Duration::from_secs(5),
+            ),
+            "Solution optimale prouvée · 00:00:05"
+        );
+    }
+
+    #[test]
+    fn debug_lines_format_bounds_cbc_nodes_and_all_engine_modes() {
         let elapsed = Duration::from_secs(5);
-        let stats = SolverStats {
+        let stats_with_bound = SolverStats {
             nodes: 500,
             elapsed_ms: 1_000,
+            current_objective: Some(120.0),
+            best_objective: Some(100.0),
+            best_bound: Some(85.0),
+            exact_nodes: 1_420,
             ..Default::default()
         };
 
-        let zero_threads = format_debug_line_secondary(&stats, None, elapsed, 0);
-        let single_thread = format_debug_line_secondary(&stats, None, elapsed, 1);
-        assert_eq!(zero_threads, single_thread);
-        assert!(!single_thread.contains("threads"));
+        let primary = format_debug_line_primary(None, &stats_with_bound, Some(100.0), elapsed);
+        assert!(
+            primary.ends_with("  ·  Borne : 85.0"),
+            "primary line should include dual bound: {primary}"
+        );
 
-        let two_threads = format_debug_line_secondary(&stats, None, elapsed, 2);
-        assert_eq!(two_threads, format!("{single_thread}  ·  2 threads"));
+        let stats_sentinel_bound = SolverStats {
+            best_bound: Some(1e50),
+            ..stats_with_bound.clone()
+        };
+        let primary_sentinel =
+            format_debug_line_primary(None, &stats_sentinel_bound, Some(100.0), elapsed);
+        assert!(
+            !primary_sentinel.contains("Borne :"),
+            "sentinel bound must not appear in primary debug line: {primary_sentinel}"
+        );
 
-        let stats_with_lns = SolverStats {
+        // Hybrid mode with exact_nodes > 0.
+        let hybrid_line = format_debug_line_secondary(
+            &stats_with_bound,
+            None,
+            elapsed,
+            EngineMode::HybridCooperative,
+            EngineSlotPlan {
+                heuristic_workers: 3,
+                run_cbc: true,
+            },
+        );
+        assert!(
+            hybrid_line.ends_with("  ·  CBC : 1\u{202f}420 nœuds  ·  Hybride (3 IR + CBC)"),
+            "unexpected hybrid secondary line: {hybrid_line}"
+        );
+
+        // CbcOnly mode with exact_nodes > 0.
+        let cbc_line = format_debug_line_secondary(
+            &stats_with_bound,
+            None,
+            elapsed,
+            EngineMode::CbcOnly,
+            EngineSlotPlan {
+                heuristic_workers: 0,
+                run_cbc: true,
+            },
+        );
+        assert!(
+            cbc_line.ends_with("  ·  CBC : 1\u{202f}420 nœuds  ·  CoinCBC"),
+            "unexpected CbcOnly secondary line: {cbc_line}"
+        );
+
+        // HeuristicOnly mode (1 thread vs 4 threads, exact_nodes == 0).
+        let stats_heur = SolverStats {
+            nodes: 500,
+            elapsed_ms: 1_000,
             lns_iterations: 40,
             lns_improvements: 3,
-            ..stats
+            ..Default::default()
         };
-        let single_lns = format_debug_line_secondary(&stats_with_lns, None, elapsed, 1);
-        let four_threads_lns = format_debug_line_secondary(&stats_with_lns, None, elapsed, 4);
-        assert_eq!(four_threads_lns, format!("{single_lns}  ·  4 threads"));
+        let heur_1t = format_debug_line_secondary(
+            &stats_heur,
+            None,
+            elapsed,
+            EngineMode::HeuristicOnly,
+            EngineSlotPlan {
+                heuristic_workers: 1,
+                run_cbc: false,
+            },
+        );
+        assert!(!heur_1t.contains("CBC :"));
+        assert!(heur_1t.ends_with("  ·  LNS : 3 / 40  ·  Heuristique"));
+
+        let heur_4t = format_debug_line_secondary(
+            &stats_heur,
+            None,
+            elapsed,
+            EngineMode::HeuristicOnly,
+            EngineSlotPlan {
+                heuristic_workers: 4,
+                run_cbc: false,
+            },
+        );
+        assert!(heur_4t.ends_with("  ·  LNS : 3 / 40  ·  Heuristique (4 threads)"));
     }
 
     #[test]
@@ -1517,6 +1841,7 @@ mod tests {
         let inner = load_hogwarts();
         let config = SolveConfig::default().sanitize(&inner.params);
         let options = IrSolveOptions {
+            engine_mode: EngineMode::HeuristicOnly,
             stop_mode: IrSolveStopMode::FirstSolution,
             time_limit_secs: None,
             fixed_seed: Some(42),
@@ -1529,7 +1854,16 @@ mod tests {
         let params = inner.params.clone();
         let colloscope = inner.colloscope.clone();
         let handle = std::thread::spawn(move || {
-            run_worker(config, options, params, colloscope, 1, cancel, tx);
+            run_worker(
+                config,
+                options,
+                params,
+                colloscope,
+                EngineExe::Current,
+                1,
+                cancel,
+                tx,
+            );
         });
 
         let mut saw_ready = false;
@@ -1589,6 +1923,7 @@ mod tests {
         let inner = load_hogwarts();
         let config = SolveConfig::default().sanitize(&inner.params);
         let options = IrSolveOptions {
+            engine_mode: EngineMode::HeuristicOnly,
             stop_mode: IrSolveStopMode::FirstSolution,
             time_limit_secs: None,
             fixed_seed: Some(42),
@@ -1601,7 +1936,16 @@ mod tests {
         let params = inner.params.clone();
         let colloscope = inner.colloscope.clone();
         let handle = std::thread::spawn(move || {
-            run_worker(config, options, params, colloscope, 1, cancel, tx);
+            run_worker(
+                config,
+                options,
+                params,
+                colloscope,
+                EngineExe::Current,
+                1,
+                cancel,
+                tx,
+            );
         });
 
         let mut saw_ready = false;
@@ -1660,7 +2004,10 @@ mod tests {
     fn run_worker_respects_pre_cancelled_token() {
         let inner = load_hogwarts();
         let config = SolveConfig::default().sanitize(&inner.params);
-        let options = IrSolveOptions::default();
+        let options = IrSolveOptions {
+            engine_mode: EngineMode::HeuristicOnly,
+            ..IrSolveOptions::default()
+        };
         let cancel = CancelToken::new();
         cancel.cancel();
         let (tx, mut rx) = tokio::sync::mpsc::channel::<WorkerMsg>(16);
@@ -1670,6 +2017,7 @@ mod tests {
             options,
             inner.params,
             inner.colloscope,
+            EngineExe::Current,
             1,
             cancel,
             tx,
@@ -1686,6 +2034,7 @@ mod tests {
         let inner = load_hogwarts();
         let config = SolveConfig::default().sanitize(&inner.params);
         let options = IrSolveOptions {
+            engine_mode: EngineMode::HeuristicOnly,
             stop_mode: IrSolveStopMode::Continuous,
             time_limit_secs: None,
             fixed_seed: Some(7),
@@ -1699,7 +2048,16 @@ mod tests {
         let params = inner.params.clone();
         let colloscope = inner.colloscope.clone();
         let handle = std::thread::spawn(move || {
-            run_worker(config, options, params, colloscope, 1, worker_cancel, tx);
+            run_worker(
+                config,
+                options,
+                params,
+                colloscope,
+                EngineExe::Current,
+                1,
+                worker_cancel,
+                tx,
+            );
         });
 
         let mut cancelled = false;

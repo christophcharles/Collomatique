@@ -1,4 +1,4 @@
-//! New epoch-based IR heuristic solver UI (Plan 4), isolated from the legacy
+//! Cooperative IR + CoinCBC solver UI (Plans 4 & 5), isolated from the legacy
 //! `run_solver` module.
 
 pub mod config_extension;

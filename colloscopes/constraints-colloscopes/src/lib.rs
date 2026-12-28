@@ -12,6 +12,11 @@ mod types;
 pub mod vars;
 
 pub use builder::{fixed_all_group_lists, fixed_group_lists_subset};
+#[cfg(not(target_arch = "wasm32"))]
+pub use collomatique_ir_coop::{
+    CooperativeConfig, CooperativeSolveError, EngineExe, EngineMode, EngineSlotPlan,
+    available_cpus, resolve_auto_total_slots, resolve_engine_slots,
+};
 pub use config::{
     ConfiguredConstraintDesc, ConfiguredExtra, ConfiguredObjectiveTag, GroupListRecompute,
     GroupListSolveData, PeriodSolveData, SolveConfig,
@@ -30,6 +35,8 @@ pub use ir_solve::{
     build_ir_epoch_plan, decode_ir_solution, solve_configured_ir, solve_configured_ir_portfolio,
     solve_configured_ir_portfolio_with_events, solve_configured_ir_with_events,
 };
+#[cfg(not(target_arch = "wasm32"))]
+pub use ir_solve::{solve_configured_ir_cooperative, solve_configured_ir_cooperative_with_events};
 pub use types::{
     ConstraintDesc, ExtraVarName, InfeasibleConstraint, PreferenceConstraint,
     ProgressiveConstraint, QualityConstraint, SEVERITY_LEVEL_COUNT, SeverityLevel,

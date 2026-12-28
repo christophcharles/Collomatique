@@ -129,8 +129,9 @@ fn decode_control_response<P: AppProtocol>(
 }
 
 /// Computes the final reported dual bound from the solver's terminal bound and the last
-/// callback bound, handling 0-node `Optimal` solves and clamping floating-point drift
-/// against `obj_value` (`b.min(obj)` for `Minimize`, `b.max(obj)` for `Maximize`).
+/// callback bound, tightening to `Some(obj)` whenever global optimality is proven
+/// (`SolverStatus::Optimal`) and clamping floating-point drift against `obj_value`
+/// (`b.min(obj)` for `Minimize`, `b.max(obj)` for `Maximize`) for non-optimal outcomes.
 fn finalize_best_bound(
     status: &SolverStatus,
     obj_sense: collomatique_ilp::ObjectiveSense,
@@ -145,11 +146,11 @@ fn finalize_best_bound(
         .or_else(|| last_best_bound.and_then(valid_dual_bound));
 
     match (candidate, status, obj_value.filter(|v| v.is_finite())) {
+        (_, SolverStatus::Optimal, Some(obj)) => Some(obj),
         (Some(b), _, Some(obj)) => Some(match obj_sense {
             ObjectiveSense::Minimize => b.min(obj),
             ObjectiveSense::Maximize => b.max(obj),
         }),
-        (None, SolverStatus::Optimal, Some(obj)) => Some(obj),
         (Some(b), _, None) => Some(b),
         (None, _, _) => None,
     }

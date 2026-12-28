@@ -14,7 +14,16 @@ collomatique-ir-solver = { path = "../../generic/ir-solver" }
 ordered-float.workspace = true
 thiserror.workspace = true
 
+[target.'cfg(not(target_arch = "wasm32"))'.dependencies]
+collomatique-ir-coop = { path = "../../generic/ir-coop" }
+
 [dev-dependencies]
 collomatique-storage = { path = "../../colloscopes/storage" }
 collomatique-state = { path = "../../generic/state" }
+collomatique-rpc-engine = { path = "../../generic/rpc-engine" }
+collomatique-rpc = { path = "../../generic/rpc" }
 chrono.workspace = true
+
+[[test]]
+name = "ir_coop_real"
+harness = false
