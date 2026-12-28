@@ -22,7 +22,10 @@ use collomatique_constraints_colloscopes::{
     PeriodSolveData, SolveConfig, Var, build_ir_epoch_plan, decode_ir_solution,
     solve_configured_ir, solve_configured_ir_with_events,
 };
-use collomatique_ir_solver::{CancelToken, HeuristicConfig, IrSolverEvent, SolveStatus};
+use collomatique_ir_solver::{
+    CancelToken, HeuristicConfig, IncumbentSolution, IrSolverEvent, SolveOutcome, SolveStatus,
+    SolverPhase,
+};
 use collomatique_state::{AppState, traits::Manager};
 use collomatique_state_colloscopes::balancing::BalancingOptions;
 use collomatique_state_colloscopes::colloscope_params::Parameters;
@@ -653,6 +656,178 @@ fn hogwarts_anytime_events_and_monotone_incumbents() {
         .expect("outcome must contain best_solution");
     assert_eq!(best.base_values, incumbents.last().unwrap().base_values);
     assert!((best.objective - incumbents.last().unwrap().objective).abs() < 1e-9);
+}
+
+#[test]
+fn hogwarts_lns_improves_objective_and_preserves_validity() {
+    let inner = load_hogwarts();
+    let params = &inner.params;
+
+    let solve_cfg = SolveConfig::default().sanitize(params);
+    let fixed_groups = solve_cfg.fixed_group_lists(params, &inner.colloscope);
+    let ir = solve_cfg
+        .build_ir(&inner, &mut |_| {})
+        .expect("build_ir succeeds");
+
+    let heuristic_cfg = HeuristicConfig {
+        stop_on_first_solution: false,
+        time_limit_ms: Some(2_000),
+        lns_enabled: true,
+        snapshot_interval_ms: 50,
+        ..Default::default()
+    };
+    let cancel = CancelToken::new();
+
+    let mut incumbents: Vec<IncumbentSolution> = Vec::new();
+    let mut seen_lns_snapshot = false;
+    let mut finished_count = 0usize;
+
+    let t0 = Instant::now();
+    let outcome =
+        solve_configured_ir_with_events(params, &ir, &heuristic_cfg, &cancel, |ev| match ev {
+            IrSolverEvent::Snapshot(snap) => {
+                assert_eq!(snap.base_states.len(), ir.num_base_vars());
+                assert!(
+                    snap.stats.lns_improvements <= snap.stats.lns_iterations,
+                    "snapshot invariant violated: lns_improvements ({}) > lns_iterations ({})",
+                    snap.stats.lns_improvements,
+                    snap.stats.lns_iterations
+                );
+                if snap.phase == SolverPhase::Lns {
+                    seen_lns_snapshot = true;
+                }
+            }
+            IrSolverEvent::Incumbent(inc) => {
+                assert!(
+                    inc.stats.lns_improvements <= inc.stats.lns_iterations,
+                    "incumbent invariant violated: lns_improvements ({}) > lns_iterations ({})",
+                    inc.stats.lns_improvements,
+                    inc.stats.lns_iterations
+                );
+                incumbents.push(inc);
+            }
+            IrSolverEvent::Finished(fin) => {
+                assert!(
+                    fin.stats.lns_improvements <= fin.stats.lns_iterations,
+                    "finished invariant violated: lns_improvements ({}) > lns_iterations ({})",
+                    fin.stats.lns_improvements,
+                    fin.stats.lns_iterations
+                );
+                finished_count += 1;
+            }
+        })
+        .expect("Hogwarts LNS solve succeeds");
+    let elapsed = t0.elapsed();
+
+    println!(
+        "[hogwarts_lns] status={:?} elapsed={:.1}ms incumbents={} lns={}/{} first_obj={:?} best_obj={:?}",
+        outcome.status,
+        elapsed.as_secs_f64() * 1000.0,
+        incumbents.len(),
+        outcome.stats.lns_improvements,
+        outcome.stats.lns_iterations,
+        incumbents.first().map(|i| i.objective),
+        outcome.stats.best_objective,
+    );
+
+    assert!(
+        seen_lns_snapshot,
+        "at least one VisualSnapshot with SolverPhase::Lns must be emitted"
+    );
+    assert_eq!(finished_count, 1, "Finished event must be emitted once");
+    assert_eq!(outcome.status, SolveStatus::Stopped);
+    assert!(
+        outcome.stats.lns_iterations > 0,
+        "LNS must execute at least one iteration"
+    );
+    assert!(
+        outcome.stats.lns_improvements > 0,
+        "LNS must produce at least one improving incumbent"
+    );
+    assert!(
+        incumbents.len() >= 2,
+        "expected at least 2 incumbents (initial + LNS improvement), got {}",
+        incumbents.len()
+    );
+    assert!(
+        incumbents
+            .iter()
+            .any(|inc| inc.stats.lns_iterations > 0 && inc.stats.lns_improvements > 0),
+        "at least one emitted incumbent must be produced during LNS"
+    );
+
+    let cfg_eval = ConfiguredColloscopeEvaluator::new(params, &ir, &fixed_groups);
+    let full_eval = ColloscopeEvaluator::new_with_mode(params, BuildMode::Full);
+    let ir_eval = ir.compile_evaluator();
+    let mut scratch = ir_eval.new_scratch();
+
+    let mut prev_obj: Option<f64> = None;
+    for (idx, inc) in incumbents.iter().enumerate() {
+        if let Some(prev) = prev_obj {
+            assert!(
+                inc.objective < prev - 1e-9,
+                "incumbent #{idx} objective must strictly decrease: {} >= {}",
+                inc.objective,
+                prev
+            );
+        }
+        prev_obj = Some(inc.objective);
+
+        let collo = decode_ir_solution(params, &ir, &fixed_groups, &inc.base_values)
+            .unwrap_or_else(|| panic!("incumbent #{idx} must decode cleanly"));
+
+        cfg_eval
+            .validate_compatible(params, &collo, &fixed_groups)
+            .unwrap_or_else(|e| panic!("incumbent #{idx} incompatible with params: {e}"));
+        let cfg_blame = cfg_eval.check(&collo);
+        assert!(
+            cfg_blame.is_empty(),
+            "incumbent #{idx} has {} violations on ConfiguredColloscopeEvaluator: {:?}",
+            cfg_blame.len(),
+            cfg_blame.iter().take(5).collect::<Vec<_>>()
+        );
+
+        let full_blame = full_eval.check(&collo);
+        assert!(
+            full_blame.is_empty(),
+            "incumbent #{idx} has {} violations on ColloscopeEvaluator: {:?}",
+            full_blame.len(),
+            full_blame.iter().take(5).collect::<Vec<_>>()
+        );
+
+        let ir_obj = ir_eval
+            .eval_objective(&inc.base_values, &mut scratch)
+            .expect("eval_objective succeeds");
+        assert!(
+            (inc.objective - ir_obj).abs() < 1e-6,
+            "incumbent #{idx} objective {} != CompiledEvaluator objective {}",
+            inc.objective,
+            ir_obj
+        );
+
+        let full_obj = full_eval.eval_objective(&collo);
+        assert!(
+            (inc.objective - full_obj).abs() < 1e-6,
+            "incumbent #{idx} objective {} != ColloscopeEvaluator objective {}",
+            inc.objective,
+            full_obj
+        );
+    }
+
+    let first_obj = incumbents.first().unwrap().objective;
+    let last_obj = incumbents.last().unwrap().objective;
+    assert!(
+        last_obj < first_obj - 1e-6,
+        "last incumbent ({last_obj}) must strictly improve over first ({first_obj})"
+    );
+
+    let best = outcome
+        .best_solution
+        .as_ref()
+        .expect("outcome must contain best_solution");
+    let last = incumbents.last().unwrap();
+    assert_eq!(best.base_values, last.base_values);
+    assert!((best.objective - last.objective).abs() < 1e-9);
 }
 
 /// Minimal fixtures like `single_teacher_single_slot` and `consecutive_teachers_recursive`
@@ -1627,6 +1802,111 @@ fn fmt_ms(d: Duration) -> String {
     format!("{:.2} ms", d.as_secs_f64() * 1000.0)
 }
 
+fn fmt_opt_obj(obj: Option<f64>) -> String {
+    match obj {
+        Some(v) => format!("{v:.2}"),
+        None => "-".to_string(),
+    }
+}
+
+fn fmt_delta_3s(baseline_3s: Option<f64>, lns_3s: Option<f64>) -> String {
+    match (baseline_3s, lns_3s) {
+        (Some(base), Some(lns)) => {
+            let diff = lns - base;
+            if base.abs() > 1e-9 {
+                let rel_pct = (diff / base.abs()) * 100.0;
+                format!("{diff:+.2} ({rel_pct:+.2}%)")
+            } else {
+                format!("{diff:+.2} (n/a)")
+            }
+        }
+        _ => "n/a".to_string(),
+    }
+}
+
+struct AnytimeBenchRun {
+    outcome: SolveOutcome,
+    obj_first: Option<f64>,
+    obj_1s: Option<f64>,
+    obj_3s: Option<f64>,
+    violations: Option<usize>,
+}
+
+fn run_anytime_bench(
+    params: &Parameters,
+    ir: &collomatique_constraints_colloscopes::ConfiguredIrModel,
+    fixed_groups: &BTreeMap<GroupListId, BTreeMap<StudentId, u32>>,
+    lns_enabled: bool,
+    time_limit_ms: u64,
+) -> AnytimeBenchRun {
+    let cfg = HeuristicConfig {
+        stop_on_first_solution: false,
+        time_limit_ms: Some(time_limit_ms),
+        lns_enabled,
+        ..Default::default()
+    };
+    let cancel = CancelToken::new();
+    let mut obj_first: Option<f64> = None;
+    let mut obj_1s: Option<f64> = None;
+    let mut obj_3s: Option<f64> = None;
+
+    let outcome = solve_configured_ir_with_events(params, ir, &cfg, &cancel, |ev| match ev {
+        IrSolverEvent::Snapshot(snap) => {
+            assert!(
+                snap.stats.lns_improvements <= snap.stats.lns_iterations,
+                "snapshot invariant violated: {} > {}",
+                snap.stats.lns_improvements,
+                snap.stats.lns_iterations
+            );
+        }
+        IrSolverEvent::Incumbent(inc) => {
+            assert!(
+                inc.stats.lns_improvements <= inc.stats.lns_iterations,
+                "incumbent invariant violated: {} > {}",
+                inc.stats.lns_improvements,
+                inc.stats.lns_iterations
+            );
+            if obj_first.is_none() {
+                obj_first = Some(inc.objective);
+            }
+            if inc.stats.elapsed_ms <= 1_000 {
+                obj_1s = Some(inc.objective);
+            }
+            if inc.stats.elapsed_ms <= time_limit_ms {
+                obj_3s = Some(inc.objective);
+            }
+        }
+        IrSolverEvent::Finished(fin) => {
+            assert!(
+                fin.stats.lns_improvements <= fin.stats.lns_iterations,
+                "finished invariant violated: {} > {}",
+                fin.stats.lns_improvements,
+                fin.stats.lns_iterations
+            );
+        }
+    })
+    .expect("anytime solve succeeds");
+
+    if obj_3s.is_none() {
+        obj_3s = outcome.stats.best_objective;
+    }
+
+    let violations = outcome.best_solution.as_ref().map(|sol| {
+        let collo = decode_ir_solution(params, ir, fixed_groups, &sol.base_values)
+            .expect("decoded anytime benchmark solution must be structurally valid");
+        let eval = ConfiguredColloscopeEvaluator::new(params, ir, fixed_groups);
+        eval.check(&collo).len()
+    });
+
+    AnytimeBenchRun {
+        outcome,
+        obj_first,
+        obj_1s,
+        obj_3s,
+        violations,
+    }
+}
+
 fn bench_scenario(label: &str, inner: &InnerData, solve_cfg: SolveConfig, budget_ms: u64) {
     let params = &inner.params;
     let fixed_groups = solve_cfg.fixed_group_lists(params, &inner.colloscope);
@@ -1640,7 +1920,7 @@ fn bench_scenario(label: &str, inner: &InnerData, solve_cfg: SolveConfig, budget
 
     let plan = build_ir_epoch_plan(params, &ir);
 
-    // 1. First-solution run
+    // 1. First-solution run (stop_on_first_solution: true -> LNS must never run)
     let first_cfg = HeuristicConfig {
         stop_on_first_solution: true,
         time_limit_ms: Some(budget_ms),
@@ -1651,6 +1931,15 @@ fn bench_scenario(label: &str, inner: &InnerData, solve_cfg: SolveConfig, budget
     let first_outcome = solve_configured_ir(params, &ir, &first_cfg, &cancel)
         .expect("first-solution solve succeeds");
     let dt_first = t_first.elapsed();
+
+    assert_eq!(
+        first_outcome.stats.lns_iterations, 0,
+        "{label}: stop_on_first_solution must execute 0 LNS iterations"
+    );
+    assert_eq!(
+        first_outcome.stats.lns_improvements, 0,
+        "{label}: stop_on_first_solution must report 0 LNS improvements"
+    );
 
     let orig_c = first_outcome.stats.original_constraints;
     let pres_c = first_outcome.stats.presolved_constraints;
@@ -1665,37 +1954,40 @@ fn bench_scenario(label: &str, inner: &InnerData, solve_cfg: SolveConfig, budget
         0.0
     };
 
-    // 2. Anytime 3-second run tracking incumbent objective at 1st / 1s / 3s
-    let anytime_cfg = HeuristicConfig {
-        stop_on_first_solution: false,
-        time_limit_ms: Some(3_000),
-        ..Default::default()
-    };
-    let cancel_any = CancelToken::new();
-    let mut obj_first: Option<f64> = None;
-    let mut obj_1s: Option<f64> = None;
-    let mut obj_3s: Option<f64> = None;
-
-    let any_outcome =
-        solve_configured_ir_with_events(params, &ir, &anytime_cfg, &cancel_any, |ev| {
-            if let IrSolverEvent::Incumbent(inc) = ev {
-                if obj_first.is_none() {
-                    obj_first = Some(inc.objective);
-                }
-                if inc.stats.elapsed_ms <= 1_000 {
-                    obj_1s = Some(inc.objective);
-                }
-                if inc.stats.elapsed_ms <= 3_000 {
-                    obj_3s = Some(inc.objective);
-                }
-            }
-        })
-        .expect("anytime solve succeeds");
-    if obj_1s.is_none() {
-        obj_1s = obj_first;
+    // 2. Anytime 3-second baseline run without LNS (Plan 4b baseline)
+    let no_lns = run_anytime_bench(params, &ir, &fixed_groups, false, 3_000);
+    assert_eq!(
+        no_lns.outcome.stats.lns_iterations, 0,
+        "{label}: lns_enabled=false must execute 0 LNS iterations"
+    );
+    assert_eq!(
+        no_lns.outcome.stats.lns_improvements, 0,
+        "{label}: lns_enabled=false must report 0 LNS improvements"
+    );
+    if let Some(v) = no_lns.violations {
+        assert_eq!(v, 0, "{label}: no-LNS anytime best solution has violations");
     }
-    if obj_3s.is_none() {
-        obj_3s = any_outcome.stats.best_objective;
+
+    // 3. Anytime 3-second run with LNS (Plan 4c)
+    let with_lns = run_anytime_bench(params, &ir, &fixed_groups, true, 3_000);
+    assert!(
+        with_lns.outcome.stats.lns_improvements <= with_lns.outcome.stats.lns_iterations,
+        "{label}: lns_improvements ({}) > lns_iterations ({})",
+        with_lns.outcome.stats.lns_improvements,
+        with_lns.outcome.stats.lns_iterations
+    );
+    if ir_stats.num_objectives == 0 {
+        assert_eq!(
+            with_lns.outcome.stats.lns_iterations, 0,
+            "{label}: pure feasibility problem (0 objectives) must execute 0 LNS iterations"
+        );
+        assert_eq!(
+            with_lns.outcome.stats.lns_improvements, 0,
+            "{label}: pure feasibility problem (0 objectives) must report 0 LNS improvements"
+        );
+    }
+    if let Some(v) = with_lns.violations {
+        assert_eq!(v, 0, "{label}: LNS anytime best solution has violations");
     }
 
     let valid_note = match first_outcome.best_solution.as_ref() {
@@ -1704,6 +1996,10 @@ fn bench_scenario(label: &str, inner: &InnerData, solve_cfg: SolveConfig, budget
                 .expect("decoded benchmark solution valid");
             let eval = ConfiguredColloscopeEvaluator::new(params, &ir, &fixed_groups);
             let violations = eval.check(&collo).len();
+            assert_eq!(
+                violations, 0,
+                "{label}: first-solution run produced {violations} violations"
+            );
             format!("valid (violations={violations})")
         }
         None => "NO SOLUTION".to_string(),
@@ -1742,18 +2038,41 @@ fn bench_scenario(label: &str, inner: &InnerData, solve_cfg: SolveConfig, budget
         plan.epochs.len(),
     );
     println!(
-        "  Anytime (3s):      solutions={} nodes={} backtracks={} rollbacks={} restarts={} max_epoch={}/{}",
-        any_outcome.stats.solutions_found,
-        any_outcome.stats.nodes,
-        any_outcome.stats.backtracks,
-        any_outcome.stats.inter_epoch_rollbacks,
-        any_outcome.stats.restarts,
-        any_outcome.stats.max_epoch_reached,
+        "  Anytime 3s no-LNS: solutions={} nodes={} backtracks={} rollbacks={} restarts={} max_epoch={}/{} violations={:?}",
+        no_lns.outcome.stats.solutions_found,
+        no_lns.outcome.stats.nodes,
+        no_lns.outcome.stats.backtracks,
+        no_lns.outcome.stats.inter_epoch_rollbacks,
+        no_lns.outcome.stats.restarts,
+        no_lns.outcome.stats.max_epoch_reached,
         plan.epochs.len(),
+        no_lns.violations,
     );
     println!(
-        "  Objectives:        1st={:?} | 1s={:?} | 3s={:?}",
-        obj_first, obj_1s, obj_3s,
+        "    Obj (no-LNS):    1st={} | 1s={} | 3s={}",
+        fmt_opt_obj(no_lns.obj_first),
+        fmt_opt_obj(no_lns.obj_1s),
+        fmt_opt_obj(no_lns.obj_3s),
+    );
+    println!(
+        "  Anytime 3s LNS:    solutions={} nodes={} backtracks={} rollbacks={} restarts={} lns={}/{} max_epoch={}/{} violations={:?}",
+        with_lns.outcome.stats.solutions_found,
+        with_lns.outcome.stats.nodes,
+        with_lns.outcome.stats.backtracks,
+        with_lns.outcome.stats.inter_epoch_rollbacks,
+        with_lns.outcome.stats.restarts,
+        with_lns.outcome.stats.lns_improvements,
+        with_lns.outcome.stats.lns_iterations,
+        with_lns.outcome.stats.max_epoch_reached,
+        plan.epochs.len(),
+        with_lns.violations,
+    );
+    println!(
+        "    Obj (LNS):       1st={} | 1s={} | 3s={} | delta_3s={}",
+        fmt_opt_obj(with_lns.obj_first),
+        fmt_opt_obj(with_lns.obj_1s),
+        fmt_opt_obj(with_lns.obj_3s),
+        fmt_delta_3s(no_lns.obj_3s, with_lns.obj_3s),
     );
 }
 
