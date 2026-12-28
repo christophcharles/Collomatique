@@ -310,6 +310,7 @@ fn format_header_subtitle(
                 }
             }
         }
+        DialogPhase::Finished(SolveStatus::Optimal) => "Solution optimale prouvée",
         DialogPhase::Finished(SolveStatus::FirstSolutionFound) => "Première solution trouvée",
         DialogPhase::Finished(SolveStatus::Stopped) => "Arrêté",
         DialogPhase::Finished(SolveStatus::Exhausted) => "Exploration exhaustive",

@@ -6,6 +6,8 @@ use std::sync::atomic::{AtomicBool, Ordering};
 
 use collomatique_model_ir::{BaseVarId, EvalError, IrModel};
 
+use crate::lns::{DEFAULT_ELITE_POOL_CAPACITY, MAX_ELITE_POOL_CAPACITY};
+
 /// One ordered phase of the epoch-based constructive search.
 #[derive(Debug, Clone, PartialEq, Eq)]
 #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
@@ -119,7 +121,7 @@ pub struct SolverStats {
     pub elapsed_ms: u64,
     pub current_objective: Option<f64>,
     pub best_objective: Option<f64>,
-    /// Reserved for exact backends (Plan 5: CoinCBC dual bound). Always `None` here.
+    /// Best dual bound reported by a cooperative exact backend (e.g. CoinCBC), if any.
     pub best_bound: Option<f64>,
     pub max_epoch_reached: usize,
     pub presolved_constraints: usize,
@@ -128,6 +130,9 @@ pub struct SolverStats {
     pub lns_iterations: u64,
     #[cfg_attr(feature = "serde", serde(default))]
     pub lns_improvements: u64,
+    /// Number of search tree nodes explored by a cooperative exact backend, if any.
+    #[cfg_attr(feature = "serde", serde(default))]
+    pub exact_nodes: u64,
 }
 
 /// Throttled real-time search snapshot for minimap rendering and debug display.
@@ -159,7 +164,8 @@ pub struct IncumbentSolution {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 pub enum SolveStatus {
-    /// Root infeasibility detected OR full search tree exhausted with zero incomplete cuts/restarts and 0 solutions.
+    /// Root infeasibility detected, full exact search tree exhausted with 0 solutions,
+    /// or global infeasibility proven by an exact cooperative backend.
     Infeasible,
     /// Stopped upon finding the first valid solution (`stop_on_first_solution == true`).
     FirstSolutionFound,
@@ -167,6 +173,53 @@ pub enum SolveStatus {
     Stopped,
     /// Full search tree exhausted with zero incomplete cuts/restarts and at least one valid solution found.
     Exhausted,
+    /// Global optimality proven by an exact cooperative backend (e.g. CoinCBC).
+    Optimal,
+}
+
+/// Exact global termination proof reported by a cooperative exact backend.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+pub enum ExactProof {
+    /// The current global incumbent is proven globally optimal.
+    Optimal,
+    /// The model is proven globally infeasible (no feasible solution exists).
+    Infeasible,
+}
+
+/// Error returned by cooperative portfolio solving when either the IR solver or the
+/// external backend closure fails.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum CooperativeError<E> {
+    /// Error originating from IR compilation, validation, or heuristic solving.
+    Solver(SolveError),
+    /// Error originating from the external cooperative backend.
+    External(E),
+}
+
+impl<E> From<SolveError> for CooperativeError<E> {
+    #[inline]
+    fn from(err: SolveError) -> Self {
+        Self::Solver(err)
+    }
+}
+
+impl<E: std::fmt::Display> std::fmt::Display for CooperativeError<E> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Solver(err) => write!(f, "ir-solver error: {err}"),
+            Self::External(err) => write!(f, "external cooperative backend error: {err}"),
+        }
+    }
+}
+
+impl<E: std::error::Error + 'static> std::error::Error for CooperativeError<E> {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        match self {
+            Self::Solver(err) => Some(err),
+            Self::External(err) => Some(err),
+        }
+    }
 }
 
 /// Final outcome returned by the solver upon termination.
@@ -228,6 +281,11 @@ fn default_lns_repair_backtrack_budget() -> u64 {
     DEFAULT_LNS_REPAIR_BACKTRACK_BUDGET
 }
 
+#[cfg(feature = "serde")]
+fn default_elite_pool_capacity() -> usize {
+    DEFAULT_ELITE_POOL_CAPACITY
+}
+
 /// Configuration knobs for the epoch-based heuristic IR solver.
 #[derive(Debug, Clone, PartialEq)]
 #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
@@ -264,6 +322,10 @@ pub struct HeuristicConfig {
     /// `Some(1)` = single-threaded direct fast path). Ignored by `solve`/`solve_with_events`.
     #[cfg_attr(feature = "serde", serde(default))]
     pub threads: Option<usize>,
+    /// Capacity of the Hamming-diversified elite pool maintained during ILS/LNS and
+    /// portfolio solves (`1..=MAX_ELITE_POOL_CAPACITY`, default: `8`).
+    #[cfg_attr(feature = "serde", serde(default = "default_elite_pool_capacity"))]
+    pub elite_pool_capacity: usize,
 }
 
 impl Default for HeuristicConfig {
@@ -281,6 +343,7 @@ impl Default for HeuristicConfig {
             lns_enabled: DEFAULT_LNS_ENABLED,
             lns_repair_backtrack_budget: DEFAULT_LNS_REPAIR_BACKTRACK_BUDGET,
             threads: None,
+            elite_pool_capacity: DEFAULT_ELITE_POOL_CAPACITY,
         }
     }
 }
@@ -308,6 +371,11 @@ impl HeuristicConfig {
         }
         if self.threads == Some(0) {
             return Err(SolveError::InvalidConfig("threads must be >= 1"));
+        }
+        if self.elite_pool_capacity == 0 || self.elite_pool_capacity > MAX_ELITE_POOL_CAPACITY {
+            return Err(SolveError::InvalidConfig(
+                "elite_pool_capacity must be in 1..=MAX_ELITE_POOL_CAPACITY",
+            ));
         }
         Ok(())
     }
@@ -339,6 +407,8 @@ mod tests {
         assert!(cfg.lns_enabled);
         assert_eq!(cfg.lns_repair_backtrack_budget, 256);
         assert_eq!(cfg.threads, None);
+        assert_eq!(cfg.elite_pool_capacity, DEFAULT_ELITE_POOL_CAPACITY);
+        assert_eq!(cfg.elite_pool_capacity, 8);
         assert!((1..=DEFAULT_AUTO_MAX_THREADS).contains(&cfg.effective_threads()));
         assert!(cfg.validate().is_ok());
     }
@@ -397,6 +467,28 @@ mod tests {
             Err(SolveError::InvalidConfig("threads must be >= 1"))
         ));
 
+        cfg = HeuristicConfig {
+            elite_pool_capacity: 0,
+            ..Default::default()
+        };
+        assert!(matches!(
+            cfg.validate(),
+            Err(SolveError::InvalidConfig(
+                "elite_pool_capacity must be in 1..=MAX_ELITE_POOL_CAPACITY"
+            ))
+        ));
+
+        cfg = HeuristicConfig {
+            elite_pool_capacity: MAX_ELITE_POOL_CAPACITY + 1,
+            ..Default::default()
+        };
+        assert!(matches!(
+            cfg.validate(),
+            Err(SolveError::InvalidConfig(
+                "elite_pool_capacity must be in 1..=MAX_ELITE_POOL_CAPACITY"
+            ))
+        ));
+
         for bad_noise in [-0.01, f64::NAN, f64::INFINITY, f64::NEG_INFINITY] {
             cfg = HeuristicConfig {
                 initial_noise: bad_noise,
@@ -405,16 +497,34 @@ mod tests {
             assert!(matches!(cfg.validate(), Err(SolveError::InvalidConfig(_))));
         }
 
-        // Zero noise, zero snapshot_interval_ms, disabled LNS with budget >= 1, and explicit threads >= 1 are valid.
-        cfg = HeuristicConfig {
-            initial_noise: 0.0,
-            snapshot_interval_ms: 0,
-            lns_enabled: false,
-            lns_repair_backtrack_budget: 1,
-            threads: Some(4),
-            ..Default::default()
-        };
-        assert!(cfg.validate().is_ok());
+        // Zero noise, zero snapshot_interval_ms, disabled LNS with budget >= 1, explicit threads >= 1,
+        // and boundary elite_pool_capacity values (1 and MAX_ELITE_POOL_CAPACITY) are valid.
+        for cap in [1, DEFAULT_ELITE_POOL_CAPACITY, MAX_ELITE_POOL_CAPACITY] {
+            cfg = HeuristicConfig {
+                initial_noise: 0.0,
+                snapshot_interval_ms: 0,
+                lns_enabled: false,
+                lns_repair_backtrack_budget: 1,
+                threads: Some(4),
+                elite_pool_capacity: cap,
+                ..Default::default()
+            };
+            assert!(cfg.validate().is_ok());
+        }
+    }
+
+    #[test]
+    fn cooperative_error_display_and_conversions() {
+        let solver_err: CooperativeError<std::io::Error> =
+            SolveError::InvalidConfig("bad cfg").into();
+        assert!(matches!(solver_err, CooperativeError::Solver(_)));
+        assert!(solver_err.to_string().contains("bad cfg"));
+        assert!(std::error::Error::source(&solver_err).is_some());
+
+        let ext_err: CooperativeError<std::io::Error> =
+            CooperativeError::External(std::io::Error::other("ext boom"));
+        assert!(ext_err.to_string().contains("ext boom"));
+        assert!(std::error::Error::source(&ext_err).is_some());
     }
 
     #[test]
@@ -464,6 +574,7 @@ mod tests {
             lns_enabled: false,
             lns_repair_backtrack_budget: 128,
             threads: Some(4),
+            elite_pool_capacity: 12,
             ..Default::default()
         };
         let cfg_json = serde_json::to_string(&cfg).unwrap();
@@ -480,12 +591,13 @@ mod tests {
             elapsed_ms: 15,
             current_objective: Some(12.5),
             best_objective: Some(10.0),
-            best_bound: None,
+            best_bound: Some(9.5),
             max_epoch_reached: 3,
             presolved_constraints: 10,
             original_constraints: 25,
             lns_iterations: 18,
             lns_improvements: 4,
+            exact_nodes: 321,
         };
         let snap = IrSolverEvent::Snapshot(VisualSnapshot {
             base_states: vec![
@@ -514,14 +626,22 @@ mod tests {
             serde_json::from_str(&serde_json::to_string(&inc_ev).unwrap()).unwrap();
         assert_eq!(inc_ev, inc_back);
 
-        let fin = IrSolverEvent::Finished(SolveOutcome {
-            status: SolveStatus::Exhausted,
-            best_solution: Some(inc),
-            stats,
-        });
-        let fin_back: IrSolverEvent =
-            serde_json::from_str(&serde_json::to_string(&fin).unwrap()).unwrap();
-        assert_eq!(fin, fin_back);
+        for status in [SolveStatus::Exhausted, SolveStatus::Optimal] {
+            let fin = IrSolverEvent::Finished(SolveOutcome {
+                status,
+                best_solution: Some(inc.clone()),
+                stats: stats.clone(),
+            });
+            let fin_back: IrSolverEvent =
+                serde_json::from_str(&serde_json::to_string(&fin).unwrap()).unwrap();
+            assert_eq!(fin, fin_back);
+        }
+
+        for proof in [ExactProof::Optimal, ExactProof::Infeasible] {
+            let p_back: ExactProof =
+                serde_json::from_str(&serde_json::to_string(&proof).unwrap()).unwrap();
+            assert_eq!(proof, p_back);
+        }
     }
 
     #[cfg(feature = "serde")]
@@ -543,6 +663,7 @@ mod tests {
         assert!(cfg.lns_enabled);
         assert_eq!(cfg.lns_repair_backtrack_budget, 256);
         assert_eq!(cfg.threads, None);
+        assert_eq!(cfg.elite_pool_capacity, DEFAULT_ELITE_POOL_CAPACITY);
         assert!(cfg.validate().is_ok());
 
         let legacy_stats_json = r#"{
@@ -564,6 +685,7 @@ mod tests {
         assert_eq!(stats.nodes, 100);
         assert_eq!(stats.lns_iterations, 0);
         assert_eq!(stats.lns_improvements, 0);
+        assert_eq!(stats.exact_nodes, 0);
 
         let legacy_snap_json = format!(
             r#"{{

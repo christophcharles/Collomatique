@@ -27,8 +27,10 @@ const MAX_CLUSTER_VARS: usize = 480;
 /// (clamped to `total_free_vars`).
 const MIN_CLUSTER_VARS: usize = 16;
 
-/// Fixed capacity of the diverse [`ElitePool`] maintained during ILS/LNS.
-pub const ELITE_POOL_CAPACITY: usize = 5;
+/// Default capacity of the diverse [`ElitePool`] maintained during ILS/LNS.
+pub const DEFAULT_ELITE_POOL_CAPACITY: usize = 8;
+/// Maximum supported capacity of [`ElitePool`] (bounded by the 64-bit `near_mask` bitset).
+pub const MAX_ELITE_POOL_CAPACITY: usize = 64;
 
 /// Consecutive LNS iterations without improving `working_objective` before
 /// snapping a drifted `working_values` back to `best_values`.
@@ -115,9 +117,11 @@ pub struct EliteEntry {
     pub objective: f64,
 }
 
-const _: () = assert!(ELITE_POOL_CAPACITY <= 8);
+const _: () = assert!(DEFAULT_ELITE_POOL_CAPACITY >= 1);
+const _: () = assert!(DEFAULT_ELITE_POOL_CAPACITY <= MAX_ELITE_POOL_CAPACITY);
+const _: () = assert!(MAX_ELITE_POOL_CAPACITY <= 64);
 
-/// Fixed-capacity, Hamming-diversified elite solution pool with preallocated buffers
+/// Configurable-capacity, Hamming-diversified elite solution pool with preallocated buffers
 /// (zero heap allocations on `try_insert`, `copy_entry_values`, and `pick_*`).
 #[derive(Debug, Clone)]
 pub struct ElitePool {
@@ -135,9 +139,10 @@ impl ElitePool {
             .min(total_free_vars.max(1))
     }
 
-    /// Preallocate all `ELITE_POOL_CAPACITY` solution buffers once.
-    pub fn new(num_base_vars: usize, total_free_vars: usize) -> Self {
-        let entries = (0..ELITE_POOL_CAPACITY)
+    /// Preallocate `capacity` (clamped to `1..=MAX_ELITE_POOL_CAPACITY`) solution buffers once.
+    pub fn with_capacity(capacity: usize, num_base_vars: usize, total_free_vars: usize) -> Self {
+        let cap = capacity.clamp(1, MAX_ELITE_POOL_CAPACITY);
+        let entries = (0..cap)
             .map(|_| EliteEntry {
                 values: vec![0i64; num_base_vars],
                 objective: f64::INFINITY,
@@ -148,6 +153,16 @@ impl ElitePool {
             len: 0,
             min_hamming: Self::compute_min_hamming(total_free_vars),
         }
+    }
+
+    /// Preallocate [`DEFAULT_ELITE_POOL_CAPACITY`] solution buffers once.
+    pub fn new(num_base_vars: usize, total_free_vars: usize) -> Self {
+        Self::with_capacity(DEFAULT_ELITE_POOL_CAPACITY, num_base_vars, total_free_vars)
+    }
+
+    #[inline]
+    pub fn capacity(&self) -> usize {
+        self.entries.len()
     }
 
     #[inline]
@@ -206,7 +221,7 @@ impl ElitePool {
         debug_assert_eq!(values.len(), root_fixed_mask.len());
         debug_assert_eq!(values.len(), self.entries[0].values.len());
 
-        let mut near_mask: u8 = 0;
+        let mut near_mask: u64 = 0;
         for i in 0..self.len {
             if hamming_lt(
                 &self.entries[i].values,
@@ -214,7 +229,7 @@ impl ElitePool {
                 root_fixed_mask,
                 self.min_hamming,
             ) {
-                near_mask |= 1u8 << i;
+                near_mask |= 1u64 << i;
             }
         }
 
@@ -230,7 +245,7 @@ impl ElitePool {
             // Evict any remaining near neighbors in descending order so indices stay valid
             // and preallocated `Vec` buffers are rotated into inactive tail slots.
             for j in ((best_near + 1)..self.len).rev() {
-                if (near_mask & (1u8 << j)) != 0 {
+                if (near_mask & (1u64 << j)) != 0 {
                     self.entries[j..self.len].rotate_left(1);
                     self.len -= 1;
                     self.entries[self.len].objective = f64::INFINITY;
@@ -245,7 +260,7 @@ impl ElitePool {
             return true;
         }
 
-        if self.len < ELITE_POOL_CAPACITY {
+        if self.len < self.entries.len() {
             let mut pos = self.len;
             self.entries[pos].values.copy_from_slice(values);
             self.entries[pos].objective = objective;
@@ -378,13 +393,33 @@ pub struct LnsState {
 
 impl LnsState {
     /// Preallocate all LNS buffers once from the compiled problem, objective index,
-    /// root-fixed variable mask, and initial verified incumbent.
+    /// root-fixed variable mask, and initial verified incumbent using [`DEFAULT_ELITE_POOL_CAPACITY`].
     pub fn new(
         compiled: &CompiledProblem,
         obj_index: &ObjectiveIndex,
         root_fixed_mask: &[bool],
         initial_values: &[i64],
         initial_obj: f64,
+    ) -> Self {
+        Self::with_elite_capacity(
+            compiled,
+            obj_index,
+            root_fixed_mask,
+            initial_values,
+            initial_obj,
+            DEFAULT_ELITE_POOL_CAPACITY,
+        )
+    }
+
+    /// Preallocate all LNS buffers once with an explicit [`ElitePool`] capacity
+    /// (clamped to `1..=MAX_ELITE_POOL_CAPACITY`).
+    pub fn with_elite_capacity(
+        compiled: &CompiledProblem,
+        obj_index: &ObjectiveIndex,
+        root_fixed_mask: &[bool],
+        initial_values: &[i64],
+        initial_obj: f64,
+        elite_pool_capacity: usize,
     ) -> Self {
         let num_base_vars = compiled.num_base_vars;
         let num_epochs = compiled.epochs.len();
@@ -416,7 +451,8 @@ impl LnsState {
             .clamp(24, 160)
             .min(total_free_vars.max(1));
 
-        let mut elite_pool = ElitePool::new(num_base_vars, total_free_vars);
+        let mut elite_pool =
+            ElitePool::with_capacity(elite_pool_capacity, num_base_vars, total_free_vars);
         elite_pool.try_insert(initial_values, initial_obj, root_fixed_mask);
         let epoch_selected = vec![false; free_epochs.len()];
 
@@ -2730,7 +2766,8 @@ mod tests {
         // 10 base vars, 1 root-fixed at index 0 -> 9 free vars -> min_hamming = 2.
         let mut rf = vec![false; 10];
         rf[0] = true;
-        let mut pool = ElitePool::new(10, 9);
+        let mut pool = ElitePool::with_capacity(5, 10, 9);
+        assert_eq!(pool.capacity(), 5);
         assert_eq!(pool.min_hamming(), 2);
         assert!(pool.is_empty());
         assert_eq!(pool.len(), 0);
@@ -2793,7 +2830,7 @@ mod tests {
         assert_eq!(pool.entries()[0].values, c_bridge);
         assert!((pool.entries()[0].objective - 50.0).abs() < 1e-12);
 
-        // 6. Fill to ELITE_POOL_CAPACITY = 5 with distinct entries (all pairwise dist >= 2).
+        // 6. Fill to capacity = 5 with distinct entries (all pairwise dist >= 2).
         let make_distinct = |idx: usize| {
             let mut v = vec![0i64; 10];
             v[idx] = 1;
@@ -2808,7 +2845,7 @@ mod tests {
         assert!(pool.try_insert(&e2, 20.0, &rf));
         assert!(pool.try_insert(&e3, 30.0, &rf));
         assert!(pool.try_insert(&e4, 10.0, &rf));
-        assert_eq!(pool.len(), ELITE_POOL_CAPACITY);
+        assert_eq!(pool.len(), 5);
         let objs: Vec<f64> = pool.entries().iter().map(|e| e.objective).collect();
         assert_eq!(objs, vec![10.0, 20.0, 30.0, 40.0, 50.0]);
 
@@ -2822,7 +2859,7 @@ mod tests {
 
         // Strictly better distinct entry replaces worst (50.0) and bubbles to index 2.
         assert!(pool.try_insert(&e5, 25.0, &rf));
-        assert_eq!(pool.len(), ELITE_POOL_CAPACITY);
+        assert_eq!(pool.len(), 5);
         let objs_after: Vec<f64> = pool.entries().iter().map(|e| e.objective).collect();
         assert_eq!(objs_after, vec![10.0, 20.0, 25.0, 30.0, 40.0]);
 
@@ -2832,7 +2869,7 @@ mod tests {
         assert_eq!(dst, e5);
 
         // 7. Selection distribution: ~60% on index 0, descending rank weights on 1..5.
-        let mut counts = [0usize; ELITE_POOL_CAPACITY];
+        let mut counts = [0usize; 5];
         for _ in 0..2000 {
             let idx = pool.pick_index_for_large_ruin(&mut rng).unwrap();
             counts[idx] += 1;
@@ -2849,6 +2886,117 @@ mod tests {
             counts.iter().all(|&c| c > 0),
             "expected every active elite entry to be reachable, got {counts:?}"
         );
+    }
+
+    #[test]
+    fn elite_pool_configurable_capacity_and_wide_bitmask() {
+        let rf = vec![false; 10];
+
+        // 1. Clamping: 0 -> 1, 1 -> 1, default -> 8, 999 -> MAX_ELITE_POOL_CAPACITY (64).
+        let mut pool0 = ElitePool::with_capacity(0, 10, 10);
+        assert_eq!(pool0.capacity(), 1);
+        let mut v_a = vec![0i64; 10];
+        let mut v_b = vec![0i64; 10];
+        v_b[0] = 1;
+        v_b[1] = 1;
+        assert!(pool0.try_insert(&v_a, 50.0, &rf));
+        assert_eq!(pool0.len(), 1);
+        assert!(!pool0.try_insert(&v_b, 60.0, &rf));
+        assert!(pool0.try_insert(&v_b, 40.0, &rf));
+        assert_eq!(pool0.len(), 1);
+        assert_eq!(pool0.best().unwrap().values, v_b);
+
+        let pool1 = ElitePool::with_capacity(1, 10, 10);
+        assert_eq!(pool1.capacity(), 1);
+
+        let pool_default = ElitePool::new(10, 10);
+        assert_eq!(pool_default.capacity(), DEFAULT_ELITE_POOL_CAPACITY);
+        assert_eq!(DEFAULT_ELITE_POOL_CAPACITY, 8);
+
+        let pool_clamped = ElitePool::with_capacity(999, 10, 10);
+        assert_eq!(pool_clamped.capacity(), MAX_ELITE_POOL_CAPACITY);
+        assert_eq!(MAX_ELITE_POOL_CAPACITY, 64);
+
+        // 2. Wide capacity = 12 exercises bit positions >= 8 in `near_mask: u64` without overflow.
+        let mut pool12 = ElitePool::with_capacity(12, 10, 10);
+        assert_eq!(pool12.capacity(), 12);
+        assert_eq!(pool12.min_hamming(), 2);
+
+        // Insert 10 distinct entries at objectives 10..=100 (pairwise Hamming distance = 2).
+        for k in 1..=10i64 {
+            v_a.fill(0);
+            v_a[0] = k;
+            v_a[1] = k;
+            assert!(pool12.try_insert(&v_a, (k * 10) as f64, &rf));
+        }
+        assert_eq!(pool12.len(), 10);
+
+        // Add two entries at indices 10 and 11 (bit positions 10 and 11, both >= 8) that are
+        // distance 2 from each other and from all prior entries, and distance 1 from a bridge.
+        let mut high_a = vec![0i64; 10];
+        high_a[5] = 1;
+        high_a[6] = 1;
+        high_a[7] = 1; // dist >= 3 from all k-entries (which only touch vars 0,1)
+        let mut high_b = vec![0i64; 10];
+        high_b[5] = 1;
+        high_b[6] = 1;
+        high_b[8] = 1; // dist 2 from high_a (vars 7 and 8 differ), dist >= 3 from k-entries
+        assert!(pool12.try_insert(&high_a, 110.0, &rf));
+        assert!(pool12.try_insert(&high_b, 120.0, &rf));
+        assert_eq!(pool12.len(), 12);
+
+        // Verify full-capacity rejection of worse distinct entry and eviction of worst on better.
+        let mut extra_worse = vec![0i64; 10];
+        extra_worse[2] = 7;
+        extra_worse[3] = 7;
+        assert!(!pool12.try_insert(&extra_worse, 125.0, &rf));
+        assert_eq!(pool12.len(), 12);
+
+        // Verify selection reaches indices >= 8.
+        let mut rng = Prng::from_seed(0xE117_0012);
+        let mut reached_high = false;
+        for _ in 0..500 {
+            if pool12.pick_index_for_large_ruin(&mut rng).unwrap() >= 8 {
+                reached_high = true;
+                break;
+            }
+        }
+        assert!(
+            reached_high,
+            "expected Large Ruin pick to reach indices >= 8"
+        );
+
+        // Bridge candidate at distance 1 from BOTH high_a (index 10) and high_b (index 11)
+        // with strictly better objective (105.0) must overwrite index 10 AND evict index 11
+        // via bits 10 & 11 of `u64` near_mask!
+        let mut bridge = vec![0i64; 10];
+        bridge[5] = 1;
+        bridge[6] = 1;
+        assert!(pool12.try_insert(&bridge, 105.0, &rf));
+        assert_eq!(pool12.len(), 11);
+        assert!((pool12.entries()[10].objective - 105.0).abs() < 1e-12);
+        assert_eq!(pool12.entries()[10].values, bridge);
+
+        // 3. Full MAX_ELITE_POOL_CAPACITY (64) exercises bit 63 (`1u64 << 63`) without shift overflow.
+        let mut pool64 = ElitePool::with_capacity(MAX_ELITE_POOL_CAPACITY, 10, 10);
+        assert_eq!(pool64.capacity(), 64);
+        for k in 1..=62i64 {
+            v_a.fill(0);
+            v_a[0] = k;
+            v_a[1] = k;
+            assert!(pool64.try_insert(&v_a, (k * 10) as f64, &rf));
+        }
+        // Populate indices 62 and 63 (bit 62 and bit 63).
+        assert!(pool64.try_insert(&high_a, 630.0, &rf));
+        assert!(pool64.try_insert(&high_b, 640.0, &rf));
+        assert_eq!(pool64.len(), 64);
+
+        // Bridge candidate at distance 1 from BOTH index 62 and index 63 must set `1u64 << 62`
+        // and `1u64 << 63`, overwrite index 62, and evict index 63 cleanly without overflow.
+        assert!(pool64.try_insert(&bridge, 625.0, &rf));
+        assert_eq!(pool64.len(), 63);
+        assert!((pool64.entries()[62].objective - 625.0).abs() < 1e-12);
+        assert_eq!(pool64.entries()[62].values, bridge);
     }
 
     #[test]

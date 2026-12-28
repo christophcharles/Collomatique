@@ -14,20 +14,33 @@
 
 use std::any::Any;
 use std::hash::Hash;
-use std::sync::Mutex;
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+use std::sync::{Condvar, Mutex};
+use std::time::{Duration, Instant};
 
-use collomatique_model_ir::IrModel;
+use collomatique_model_ir::{CompiledEvaluator, IrModel};
 
 use crate::clock::MonotonicClock;
-use crate::compile::CompiledProblem;
 use crate::lns::ElitePool;
 use crate::propagator::Propagator;
 use crate::search::{OBJECTIVE_IMPROVEMENT_EPS, PreparedProblem, SearchEngine};
 use crate::types::{
-    BaseVarVisualState, CancelToken, EpochPlan, HeuristicConfig, IncumbentSolution, IrSolverEvent,
-    SolveError, SolveOutcome, SolveStatus, SolverPhase, SolverStats, VisualSnapshot,
+    BaseVarVisualState, CancelToken, CooperativeError, EpochPlan, ExactProof, HeuristicConfig,
+    IncumbentSolution, IrSolverEvent, SolveError, SolveOutcome, SolveStatus, SolverPhase,
+    SolverStats, VisualSnapshot,
 };
+
+/// Minimum interval between synthesized `VisualSnapshot`s emitted from `update_dual_bound`
+/// when `heuristic_workers == 0` (~10 Hz).
+const EXTERNAL_SNAPSHOT_INTERVAL_MS: u64 = 100;
+
+/// Absolute magnitude threshold above which exact-solver dual bounds are treated as
+/// uninitialized sentinels (e.g. CoinCBC `±1e50`) and ignored.
+const DUAL_BOUND_SENTINEL_LIMIT: f64 = 1e30;
+
+/// Maximum per-slice sleep inside [`CooperativeHub::wait_for_first_incumbent`] so external
+/// `CancelToken` requests wake the caller promptly without busy-spinning.
+const WAIT_POLL_SLICE: Duration = Duration::from_millis(50);
 
 /// Golden-ratio odd mixer used for deterministic per-worker seed derivation.
 pub const PORTFOLIO_SEED_MIX: u64 = 0x9E37_79B9_7F4A_7C15;
@@ -73,13 +86,22 @@ pub fn diversify_worker_config(base: &HeuristicConfig, worker_id: usize) -> Heur
 struct EventEmitter<'a> {
     on_event: &'a mut (dyn FnMut(IrSolverEvent) + Send),
     last_emitted_best_obj: Option<f64>,
+    last_external_snapshot_ms: Option<u64>,
 }
 
 struct HubState {
     best_solution: Option<IncumbentSolution>,
     best_revision: u64,
+    best_bound: Option<f64>,
+    exact_nodes: u64,
+    external_solutions_found: u64,
+    rejected_better_external: bool,
+    proven_status: Option<ExactProof>,
     leader_worker: usize,
     shared_pool: ElitePool,
+    root_fixed_mask: Vec<bool>,
+    num_base_vars: usize,
+    epoch_meta: Vec<(String, Option<usize>)>,
     worker_stats: Vec<SolverStats>,
     original_constraints: usize,
     presolved_constraints: usize,
@@ -88,13 +110,18 @@ struct HubState {
 }
 
 impl HubState {
+    #[allow(clippy::too_many_arguments)]
     fn new(
         num_workers: usize,
         num_base_vars: usize,
         total_free_vars: usize,
+        elite_pool_capacity: usize,
+        root_fixed_mask: Vec<bool>,
+        epoch_meta: Vec<(String, Option<usize>)>,
         original_constraints: usize,
         presolved_constraints: usize,
     ) -> Self {
+        debug_assert_eq!(root_fixed_mask.len(), num_base_vars);
         let mut worker_stats = Vec::with_capacity(num_workers);
         for _ in 0..num_workers {
             worker_stats.push(SolverStats {
@@ -106,8 +133,20 @@ impl HubState {
         Self {
             best_solution: None,
             best_revision: 0,
+            best_bound: None,
+            exact_nodes: 0,
+            external_solutions_found: 0,
+            rejected_better_external: false,
+            proven_status: None,
             leader_worker: 0,
-            shared_pool: ElitePool::new(num_base_vars, total_free_vars),
+            shared_pool: ElitePool::with_capacity(
+                elite_pool_capacity,
+                num_base_vars,
+                total_free_vars,
+            ),
+            root_fixed_mask,
+            num_base_vars,
+            epoch_meta,
             worker_stats,
             original_constraints,
             presolved_constraints,
@@ -125,7 +164,9 @@ impl HubState {
         let mut agg = SolverStats {
             elapsed_ms,
             best_objective: self.best_objective(),
-            best_bound: None,
+            best_bound: self.best_bound,
+            exact_nodes: self.exact_nodes,
+            solutions_found: self.external_solutions_found,
             original_constraints: self.original_constraints,
             presolved_constraints: self.presolved_constraints,
             current_objective: self
@@ -151,6 +192,56 @@ impl HubState {
         }
 
         agg
+    }
+
+    /// Synthesize a [`VisualSnapshot`] directly from hub state without requiring a
+    /// [`crate::compile::CompiledProblem`] (used as fallback in `finalize` and for live
+    /// minimap updates when `heuristic_workers == 0`).
+    fn synthesize_snapshot(
+        &self,
+        best_solution: Option<&IncumbentSolution>,
+        stats: &SolverStats,
+    ) -> VisualSnapshot {
+        let num_base = self.num_base_vars;
+        let base_states = if let Some(best) = best_solution {
+            let mut states = Vec::with_capacity(num_base);
+            for (i, &v) in best.base_values.iter().enumerate().take(num_base) {
+                let is_root_fixed = self.root_fixed_mask.get(i).copied().unwrap_or(false);
+                states.push(match (is_root_fixed, v > 0) {
+                    (true, true) => BaseVarVisualState::FixedRootPositive,
+                    (true, false) => BaseVarVisualState::FixedRootZero,
+                    (false, true) => BaseVarVisualState::Positive,
+                    (false, false) => BaseVarVisualState::Zero,
+                });
+            }
+            states.resize(num_base, BaseVarVisualState::Unassigned);
+            states
+        } else {
+            vec![BaseVarVisualState::Unassigned; num_base]
+        };
+
+        let num_epochs = self.epoch_meta.len();
+        let (current_epoch, current_visual_week, current_epoch_label) = if num_epochs == 0 {
+            (0, None, String::new())
+        } else {
+            let ep = stats.max_epoch_reached.min(num_epochs - 1);
+            (ep, self.epoch_meta[ep].1, self.epoch_meta[ep].0.clone())
+        };
+
+        VisualSnapshot {
+            base_states,
+            current_epoch,
+            num_epochs,
+            current_visual_week,
+            current_epoch_label,
+            conflict_vars: Vec::new(),
+            phase: if stats.lns_iterations > 0 {
+                SolverPhase::Lns
+            } else {
+                SolverPhase::Constructive
+            },
+            stats: stats.clone(),
+        }
     }
 }
 
@@ -190,20 +281,25 @@ pub(crate) trait PortfolioHub: Sync {
 pub(crate) struct SharedEliteHub<'a> {
     emitter: Mutex<EventEmitter<'a>>,
     state: Mutex<HubState>,
+    best_condvar: Condvar,
     best_revision: AtomicU64,
     leader_worker: AtomicUsize,
     internal_cancel: CancelToken,
     start_clock: MonotonicClock,
     stop_on_first_solution: bool,
+    heuristic_workers: usize,
 }
 
 impl<'a> SharedEliteHub<'a> {
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn new(
         on_event: &'a mut (dyn FnMut(IrSolverEvent) + Send),
-        num_workers: usize,
+        heuristic_workers: usize,
         num_base_vars: usize,
         total_free_vars: usize,
+        elite_pool_capacity: usize,
+        root_fixed_mask: Vec<bool>,
+        epoch_meta: Vec<(String, Option<usize>)>,
         original_constraints: usize,
         presolved_constraints: usize,
         start_clock: MonotonicClock,
@@ -213,19 +309,25 @@ impl<'a> SharedEliteHub<'a> {
             emitter: Mutex::new(EventEmitter {
                 on_event,
                 last_emitted_best_obj: None,
+                last_external_snapshot_ms: None,
             }),
             state: Mutex::new(HubState::new(
-                num_workers,
+                heuristic_workers,
                 num_base_vars,
                 total_free_vars,
+                elite_pool_capacity,
+                root_fixed_mask,
+                epoch_meta,
                 original_constraints,
                 presolved_constraints,
             )),
+            best_condvar: Condvar::new(),
             best_revision: AtomicU64::new(0),
             leader_worker: AtomicUsize::new(0),
             internal_cancel: CancelToken::new(),
             start_clock,
             stop_on_first_solution,
+            heuristic_workers,
         }
     }
 
@@ -240,7 +342,7 @@ impl<'a> SharedEliteHub<'a> {
     /// global incumbent has not yet been emitted, emit it now while holding only `emitter`.
     fn emit_latest_incumbent_if_newer(&self) {
         let Ok(mut emitter) = self.emitter.lock() else {
-            self.internal_cancel.cancel();
+            self.cancel_siblings();
             return;
         };
         let to_emit = {
@@ -261,46 +363,51 @@ impl<'a> SharedEliteHub<'a> {
     /// Finalize on the calling thread after all scoped workers have joined: emit any pending
     /// incumbent, stamp aggregated stats onto the final leader snapshot, emit final `Snapshot`
     /// and `Finished`, and return the terminal [`SolveOutcome`].
-    fn finalize(
-        self,
-        compiled: &CompiledProblem,
-        outcomes: &[WorkerRunResult],
-        stop_on_first_solution: bool,
-    ) -> SolveOutcome {
+    fn finalize(self, outcomes: &[WorkerRunResult], stop_on_first_solution: bool) -> SolveOutcome {
         self.emit_latest_incumbent_if_newer();
 
         let (final_snap, final_outcome) = {
             let mut state = self.lock_state();
-            let final_stats = state.aggregated_stats(self.start_clock.elapsed_ms());
+            let mut final_stats = state.aggregated_stats(self.start_clock.elapsed_ms());
             let global_best = state.best_solution.clone();
 
-            let status = if global_best.is_some() {
-                if stop_on_first_solution {
-                    SolveStatus::FirstSolutionFound
-                } else if outcomes
-                    .iter()
-                    .any(|w| w.outcome.status == SolveStatus::Exhausted && !w.search_incomplete)
-                {
-                    SolveStatus::Exhausted
-                } else {
-                    SolveStatus::Stopped
+            let status = match (state.proven_status, global_best.as_ref()) {
+                (Some(ExactProof::Optimal), Some(best)) => {
+                    // Clamp dual bound to `<= best_obj` so floating-point drift never yields a negative gap.
+                    let best_obj = best.objective;
+                    final_stats.best_bound =
+                        Some(final_stats.best_bound.map_or(best_obj, |b| b.min(best_obj)));
+                    SolveStatus::Optimal
                 }
-            } else if outcomes
-                .iter()
-                .any(|w| w.outcome.status == SolveStatus::Infeasible && !w.search_incomplete)
-            {
-                SolveStatus::Infeasible
-            } else {
-                SolveStatus::Stopped
+                (Some(ExactProof::Infeasible), None) => SolveStatus::Infeasible,
+                (_, Some(_)) => {
+                    if stop_on_first_solution {
+                        SolveStatus::FirstSolutionFound
+                    } else if outcomes
+                        .iter()
+                        .any(|w| w.outcome.status == SolveStatus::Exhausted && !w.search_incomplete)
+                    {
+                        SolveStatus::Exhausted
+                    } else {
+                        SolveStatus::Stopped
+                    }
+                }
+                (_, None) => {
+                    if outcomes.iter().any(|w| {
+                        w.outcome.status == SolveStatus::Infeasible && !w.search_incomplete
+                    }) {
+                        SolveStatus::Infeasible
+                    } else {
+                        SolveStatus::Stopped
+                    }
+                }
             };
 
             let mut snap = state
                 .final_leader_snapshot
                 .take()
                 .or_else(|| state.last_relayed_snapshot.take())
-                .unwrap_or_else(|| {
-                    synthesize_fallback_snapshot(compiled, global_best.as_ref(), &final_stats)
-                });
+                .unwrap_or_else(|| state.synthesize_snapshot(global_best.as_ref(), &final_stats));
             snap.stats = final_stats.clone();
 
             let outcome = SolveOutcome {
@@ -320,6 +427,325 @@ impl<'a> SharedEliteHub<'a> {
     }
 }
 
+/// Public thread-safe cooperative hub exposed to an external backend (e.g. CoinCBC)
+/// running alongside heuristic workers inside [`run_cooperative_portfolio`].
+///
+/// Enforces strict lock ordering (`emitter -> state -> drop(state) -> notify_all -> on_event`)
+/// so `state` is never held across user event callbacks.
+pub struct CooperativeHub<'a> {
+    inner: SharedEliteHub<'a>,
+}
+
+impl<'a> CooperativeHub<'a> {
+    #[allow(clippy::too_many_arguments)]
+    fn new(
+        on_event: &'a mut (dyn FnMut(IrSolverEvent) + Send),
+        heuristic_workers: usize,
+        num_base_vars: usize,
+        total_free_vars: usize,
+        elite_pool_capacity: usize,
+        root_fixed_mask: Vec<bool>,
+        epoch_meta: Vec<(String, Option<usize>)>,
+        original_constraints: usize,
+        presolved_constraints: usize,
+        start_clock: MonotonicClock,
+        stop_on_first_solution: bool,
+    ) -> Self {
+        Self {
+            inner: SharedEliteHub::new(
+                on_event,
+                heuristic_workers,
+                num_base_vars,
+                total_free_vars,
+                elite_pool_capacity,
+                root_fixed_mask,
+                epoch_meta,
+                original_constraints,
+                presolved_constraints,
+                start_clock,
+                stop_on_first_solution,
+            ),
+        }
+    }
+
+    /// Submit a verified feasible assignment produced by an external backend.
+    ///
+    /// Inserts the candidate into the shared elite pool and increments `solutions_found`.
+    /// Returns `true` if the candidate became the new strictly better global incumbent
+    /// (updating `best_revision`, waking waiters on `Condvar`, emitting `Incumbent`, and
+    /// also emitting a synthesized `VisualSnapshot` when `heuristic_workers == 0`).
+    pub fn submit_external_incumbent(&self, base_values: &[i64], objective: f64) -> bool {
+        if !objective.is_finite() {
+            return false;
+        }
+        let Ok(mut emitter) = self.inner.emitter.lock() else {
+            self.inner.cancel_siblings();
+            return false;
+        };
+
+        let (accepted_global, notify_condvar, maybe_incumbent, maybe_snapshot) = {
+            let mut state_guard = self.inner.lock_state();
+            let state = &mut *state_guard;
+            if base_values.len() != state.num_base_vars {
+                (false, false, None, None)
+            } else if self.inner.stop_on_first_solution && state.best_solution.is_some() {
+                if state
+                    .best_objective()
+                    .is_some_and(|best| objective < best - OBJECTIVE_IMPROVEMENT_EPS)
+                {
+                    state.rejected_better_external = true;
+                }
+                (false, false, None, None)
+            } else {
+                state.external_solutions_found = state.external_solutions_found.saturating_add(1);
+                let pool_inserted =
+                    state
+                        .shared_pool
+                        .try_insert(base_values, objective, &state.root_fixed_mask);
+                let is_global_better = state
+                    .best_objective()
+                    .is_none_or(|best| objective < best - OBJECTIVE_IMPROVEMENT_EPS);
+
+                if is_global_better {
+                    let next_rev = state.best_revision.wrapping_add(1);
+                    state.best_revision = next_rev;
+                    self.inner.best_revision.store(next_rev, Ordering::Release);
+
+                    let mut agg_stats = state.aggregated_stats(self.inner.start_clock.elapsed_ms());
+                    agg_stats.best_objective = Some(objective);
+                    if self.inner.heuristic_workers == 0 {
+                        agg_stats.current_objective = Some(objective);
+                    }
+                    let incumbent = IncumbentSolution {
+                        base_values: base_values.to_vec(),
+                        objective,
+                        stats: agg_stats.clone(),
+                    };
+                    state.best_solution = Some(incumbent.clone());
+
+                    if self.inner.stop_on_first_solution {
+                        self.inner.internal_cancel.cancel();
+                    }
+
+                    let maybe_snap = if self.inner.heuristic_workers == 0 {
+                        let snap = state.synthesize_snapshot(Some(&incumbent), &agg_stats);
+                        state.last_relayed_snapshot = Some(snap.clone());
+                        state.final_leader_snapshot = None;
+                        Some(snap)
+                    } else {
+                        None
+                    };
+
+                    (true, true, Some(incumbent), maybe_snap)
+                } else if pool_inserted {
+                    let next_rev = state.best_revision.wrapping_add(1);
+                    state.best_revision = next_rev;
+                    self.inner.best_revision.store(next_rev, Ordering::Release);
+                    (false, false, None, None)
+                } else {
+                    (false, false, None, None)
+                }
+            }
+        };
+
+        // `state` lock is dropped before `notify_all` and `on_event`.
+        if notify_condvar {
+            self.inner.best_condvar.notify_all();
+        }
+        if let Some(inc) = maybe_incumbent {
+            debug_assert!(
+                emitter
+                    .last_emitted_best_obj
+                    .is_none_or(|prev| inc.objective < prev - OBJECTIVE_IMPROVEMENT_EPS),
+                "cooperative Incumbent stream must be strictly decreasing"
+            );
+            emitter.last_emitted_best_obj = Some(inc.objective);
+            (emitter.on_event)(IrSolverEvent::Incumbent(inc));
+        }
+        if let Some(snap) = maybe_snapshot {
+            emitter.last_external_snapshot_ms = Some(snap.stats.elapsed_ms);
+            (emitter.on_event)(IrSolverEvent::Snapshot(snap));
+        }
+
+        accepted_global
+    }
+
+    /// Update the monotone dual bound (under minimization) and exact node count reported
+    /// by the external backend.
+    ///
+    /// Non-finite values and large sentinels (`|bound| >= 1e30`) are ignored for `best_bound`
+    /// while `exact_nodes` is still updated. When `heuristic_workers == 0`, emits a throttled
+    /// (~10 Hz) synthesized `VisualSnapshot` strictly under the `emitter -> state` lock order.
+    pub fn update_dual_bound(&self, bound: f64, exact_nodes: u64) {
+        let valid_bound = bound.is_finite() && bound.abs() < DUAL_BOUND_SENTINEL_LIMIT;
+
+        if self.inner.heuristic_workers == 0 {
+            let Ok(mut emitter) = self.inner.emitter.lock() else {
+                self.inner.cancel_siblings();
+                return;
+            };
+
+            let maybe_snap = {
+                let mut state = self.inner.lock_state();
+                state.exact_nodes = state.exact_nodes.max(exact_nodes);
+                if valid_bound {
+                    state.best_bound = Some(state.best_bound.map_or(bound, |prev| prev.max(bound)));
+                }
+                let now_ms = self.inner.start_clock.elapsed_ms();
+                let should_emit = emitter.last_external_snapshot_ms.is_none_or(|prev| {
+                    now_ms.saturating_sub(prev) >= EXTERNAL_SNAPSHOT_INTERVAL_MS
+                });
+                if should_emit {
+                    let agg_stats = state.aggregated_stats(now_ms);
+                    let snap = state.synthesize_snapshot(state.best_solution.as_ref(), &agg_stats);
+                    state.last_relayed_snapshot = Some(snap.clone());
+                    Some((now_ms, snap))
+                } else {
+                    None
+                }
+            };
+
+            // `state` lock is dropped before invoking `on_event`.
+            if let Some((now_ms, snap)) = maybe_snap {
+                emitter.last_external_snapshot_ms = Some(now_ms);
+                (emitter.on_event)(IrSolverEvent::Snapshot(snap));
+            }
+            return;
+        }
+
+        let mut state = self.inner.lock_state();
+        state.exact_nodes = state.exact_nodes.max(exact_nodes);
+        if valid_bound {
+            state.best_bound = Some(state.best_bound.map_or(bound, |prev| prev.max(bound)));
+        }
+    }
+
+    /// Record an exact global termination proof (`Optimal` or `Infeasible`).
+    ///
+    /// Soundness guards:
+    /// - `ExactProof::Optimal` is accepted only when a global incumbent exists.
+    /// - `ExactProof::Infeasible` is accepted only when no global incumbent exists.
+    ///
+    /// When accepted, cancels all heuristic workers and wakes any `Condvar` waiters.
+    /// Returns `true` if the proof was accepted.
+    pub fn report_exact_proof(&self, proof: ExactProof) -> bool {
+        let accepted = {
+            let mut state = self.inner.lock_state();
+            if state.proven_status.is_some() {
+                false
+            } else {
+                let valid = match proof {
+                    ExactProof::Optimal => {
+                        state.best_solution.is_some() && !state.rejected_better_external
+                    }
+                    ExactProof::Infeasible => state.best_solution.is_none(),
+                };
+                if valid {
+                    state.proven_status = Some(proof);
+                    self.inner.internal_cancel.cancel();
+                    true
+                } else {
+                    false
+                }
+            }
+        };
+        if accepted {
+            self.inner.best_condvar.notify_all();
+        }
+        accepted
+    }
+
+    /// Lock-free monotonic revision counter incremented whenever the global incumbent or
+    /// shared elite pool is updated.
+    #[inline]
+    pub fn best_revision(&self) -> u64 {
+        self.inner.best_revision.load(Ordering::Acquire)
+    }
+
+    /// Snapshot the current global best `(revision, base_values, objective)`, if any.
+    pub fn snapshot_best(&self) -> Option<(u64, Vec<i64>, f64)> {
+        let state = self.inner.lock_state();
+        state.best_solution.as_ref().map(|best| {
+            (
+                state.best_revision,
+                best.base_values.clone(),
+                best.objective,
+            )
+        })
+    }
+
+    /// Snapshot all active entries `(base_values, objective)` currently in the shared elite pool,
+    /// sorted ascending by objective.
+    pub fn snapshot_elites(&self) -> Vec<(Vec<i64>, f64)> {
+        let state = self.inner.lock_state();
+        state
+            .shared_pool
+            .entries()
+            .iter()
+            .map(|e| (e.values.clone(), e.objective))
+            .collect()
+    }
+
+    /// Block efficiently on a `Condvar` (in <= 50 ms slices) until a global incumbent is
+    /// available, `timeout` elapses, an exact proof is recorded, or cancellation is requested.
+    pub fn wait_for_first_incumbent(
+        &self,
+        timeout: Duration,
+        external_cancel: &CancelToken,
+    ) -> Option<(u64, Vec<i64>, f64)> {
+        let deadline = Instant::now().checked_add(timeout);
+        let mut state = self.inner.lock_state();
+        loop {
+            if let Some(best) = state.best_solution.as_ref() {
+                return Some((
+                    state.best_revision,
+                    best.base_values.clone(),
+                    best.objective,
+                ));
+            }
+            if state.proven_status.is_some()
+                || external_cancel.is_cancelled()
+                || self.inner.internal_cancel.is_cancelled()
+            {
+                return None;
+            }
+            let slice = match deadline {
+                Some(dl) => {
+                    let now = Instant::now();
+                    if now >= dl {
+                        return None;
+                    }
+                    dl.saturating_duration_since(now).min(WAIT_POLL_SLICE)
+                }
+                None => WAIT_POLL_SLICE,
+            };
+            let (next_state, _) = self
+                .inner
+                .best_condvar
+                .wait_timeout(state, slice)
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            state = next_state;
+        }
+    }
+
+    /// Return `true` if either `external_cancel` or the hub's internal cancellation token is set.
+    #[inline]
+    pub fn is_cancelled(&self, external_cancel: &CancelToken) -> bool {
+        external_cancel.is_cancelled() || self.inner.internal_cancel.is_cancelled()
+    }
+
+    /// Signal cancellation to all workers and wake any `Condvar` waiters.
+    pub fn cancel_all(&self) {
+        self.inner.cancel_siblings();
+    }
+
+    /// Wall-clock milliseconds elapsed since the cooperative solve started.
+    #[inline]
+    pub fn elapsed_ms(&self) -> u64 {
+        self.inner.start_clock.elapsed_ms()
+    }
+}
+
 impl PortfolioHub for SharedEliteHub<'_> {
     #[inline]
     fn best_revision(&self) -> u64 {
@@ -336,9 +762,12 @@ impl PortfolioHub for SharedEliteHub<'_> {
         self.internal_cancel.is_cancelled()
     }
 
-    #[inline]
     fn cancel_siblings(&self) {
         self.internal_cancel.cancel();
+        // Synchronize with `wait_for_first_incumbent` holding `state` so no wakeup is lost.
+        let _guard = self.lock_state();
+        drop(_guard);
+        self.best_condvar.notify_all();
     }
 
     fn publish_incumbent(
@@ -350,7 +779,7 @@ impl PortfolioHub for SharedEliteHub<'_> {
         stats: &SolverStats,
     ) -> (bool, u64, u64) {
         let Ok(mut emitter) = self.emitter.lock() else {
-            self.internal_cancel.cancel();
+            self.cancel_siblings();
             let rev = self.best_revision();
             return (false, rev, rev);
         };
@@ -406,7 +835,10 @@ impl PortfolioHub for SharedEliteHub<'_> {
             }
         };
 
-        // `state` lock is dropped before invoking `on_event`.
+        // `state` lock is dropped before `notify_all` and `on_event`.
+        if became_leader {
+            self.best_condvar.notify_all();
+        }
         if let Some(inc) = maybe_incumbent {
             debug_assert!(
                 emitter
@@ -423,7 +855,7 @@ impl PortfolioHub for SharedEliteHub<'_> {
 
     fn relay_snapshot(&self, worker_id: usize, mut snap: VisualSnapshot, stats: &SolverStats) {
         let Ok(mut emitter) = self.emitter.lock() else {
-            self.internal_cancel.cancel();
+            self.cancel_siblings();
             return;
         };
 
@@ -633,13 +1065,17 @@ where
     // on the calling thread (zero thread spawns).
     let mut root_prop = Propagator::new(&prepared.compiled);
     let root_infeasible = root_prop.propagate_root(&prepared.compiled).is_err();
-    let total_free_vars = if root_infeasible {
-        0
-    } else {
-        (0..prepared.compiled.num_base_vars)
-            .filter(|&i| root_prop.state.lb[i] < root_prop.state.ub[i])
-            .count()
-    };
+    let mut root_fixed_mask = vec![false; prepared.compiled.num_base_vars];
+    let mut total_free_vars = 0usize;
+    if !root_infeasible {
+        for (i, slot) in root_fixed_mask.iter_mut().enumerate() {
+            let fixed = root_prop.state.lb[i] == root_prop.state.ub[i];
+            *slot = fixed;
+            if !fixed {
+                total_free_vars += 1;
+            }
+        }
+    }
     drop(root_prop);
 
     if root_infeasible || total_free_vars == 0 || cancel.is_cancelled() {
@@ -654,11 +1090,21 @@ where
         return engine.run(cancel, on_event);
     }
 
+    let epoch_meta: Vec<(String, Option<usize>)> = prepared
+        .compiled
+        .epochs
+        .iter()
+        .map(|ep| (ep.label.clone(), ep.visual_week))
+        .collect();
+
     let hub = SharedEliteHub::new(
         &mut on_event,
         workers,
         prepared.compiled.num_base_vars,
         total_free_vars,
+        config.elite_pool_capacity,
+        root_fixed_mask,
+        epoch_meta,
         prepared.compiled.original_constraints,
         prepared.compiled.num_constraints(),
         start_clock,
@@ -727,55 +1173,230 @@ where
         outcomes.push(res?);
     }
 
-    Ok(hub.finalize(&prepared.compiled, &outcomes, config.stop_on_first_solution))
+    Ok(hub.finalize(&outcomes, config.stop_on_first_solution))
 }
 
-fn synthesize_fallback_snapshot(
-    compiled: &CompiledProblem,
-    best_solution: Option<&IncumbentSolution>,
-    stats: &SolverStats,
-) -> VisualSnapshot {
-    let num_base = compiled.num_base_vars;
-    let base_states = if let Some(best) = best_solution {
-        best.base_values
+/// Run a bidirectional cooperative solve combining `heuristic_workers` (0, 1, or more)
+/// native heuristic threads with an external solver closure `run_external` (e.g. a CoinCBC
+/// subprocess coordinator) sharing a single [`CooperativeHub`] and [`CompiledEvaluator`].
+///
+/// - When `heuristic_workers == 0`, skips compiling [`crate::compile::CompiledProblem`] and
+///   [`crate::objective::ObjectiveIndex`] altogether (building only [`CompiledEvaluator`]).
+/// - When `heuristic_workers >= 1`, compiles `PreparedProblem` once; if root propagation
+///   immediately proves infeasibility, returns [`SolveStatus::Infeasible`] without launching
+///   `run_external`.
+/// - On external `Err(ext_err)` or panic in any thread, cancels all sibling threads via
+///   [`CancelOnUnwind`] / [`CooperativeHub::cancel_all`] and propagates the error or panic.
+#[allow(clippy::too_many_arguments)]
+pub fn run_cooperative_portfolio<B, E, C, O, F, Ext, ExtErr>(
+    model: &IrModel<B, E, C, O>,
+    plan: &EpochPlan,
+    config: &HeuristicConfig,
+    heuristic_workers: usize,
+    cancel: &CancelToken,
+    mut on_event: F,
+    run_external: Ext,
+) -> Result<SolveOutcome, CooperativeError<ExtErr>>
+where
+    B: Hash + Eq + Clone + Sync,
+    E: Hash + Eq + Sync,
+    C: Clone + Sync,
+    O: Clone + Sync,
+    F: FnMut(IrSolverEvent) + Send,
+    Ext: FnOnce(&CooperativeHub<'_>, &CompiledEvaluator<B, C, O>) -> Result<(), ExtErr> + Send,
+    ExtErr: Send,
+{
+    config.validate()?;
+    let start_clock = MonotonicClock::start();
+
+    if heuristic_workers == 0 {
+        let evaluator = CompiledEvaluator::from_model(model);
+        let num_base_vars = model.num_base_vars();
+        let original_constraints = model.num_constraints();
+        let epoch_meta: Vec<(String, Option<usize>)> = plan
+            .epochs
             .iter()
-            .take(num_base)
-            .map(|&v| {
-                if v > 0 {
-                    BaseVarVisualState::Positive
-                } else {
-                    BaseVarVisualState::Zero
-                }
-            })
-            .collect()
-    } else {
-        vec![BaseVarVisualState::Unassigned; num_base]
-    };
-    let num_epochs = compiled.epochs.len();
-    let (current_epoch, current_visual_week, current_epoch_label) = if num_epochs == 0 {
-        (0, None, String::new())
-    } else {
-        let ep = stats.max_epoch_reached.min(num_epochs - 1);
-        (
-            ep,
-            compiled.epochs[ep].visual_week,
-            compiled.epochs[ep].label.clone(),
-        )
-    };
-    VisualSnapshot {
-        base_states,
-        current_epoch,
-        num_epochs,
-        current_visual_week,
-        current_epoch_label,
-        conflict_vars: Vec::new(),
-        phase: if stats.lns_iterations > 0 {
-            SolverPhase::Lns
-        } else {
-            SolverPhase::Constructive
-        },
-        stats: stats.clone(),
+            .map(|ep| (ep.label.clone(), ep.visual_week))
+            .collect();
+
+        let hub = CooperativeHub::new(
+            &mut on_event,
+            0,
+            num_base_vars,
+            num_base_vars,
+            config.elite_pool_capacity,
+            vec![false; num_base_vars],
+            epoch_meta,
+            original_constraints,
+            original_constraints,
+            start_clock,
+            config.stop_on_first_solution,
+        );
+
+        if cancel.is_cancelled() {
+            return Ok(hub.inner.finalize(&[], config.stop_on_first_solution));
+        }
+
+        let ext_res = {
+            let hub_dyn: &dyn PortfolioHub = &hub.inner;
+            let _unwind_guard = CancelOnUnwind(hub_dyn);
+            run_external(&hub, &evaluator)
+        };
+        if let Err(ext_err) = ext_res {
+            hub.cancel_all();
+            return Err(CooperativeError::External(ext_err));
+        }
+        return Ok(hub.inner.finalize(&[], config.stop_on_first_solution));
     }
+
+    let prepared = PreparedProblem::build(model, plan)?;
+
+    let mut root_prop = Propagator::new(&prepared.compiled);
+    let root_infeasible = root_prop.propagate_root(&prepared.compiled).is_err();
+    let mut root_fixed_mask = vec![false; prepared.compiled.num_base_vars];
+    let mut total_free_vars = 0usize;
+    if !root_infeasible {
+        for (i, slot) in root_fixed_mask.iter_mut().enumerate() {
+            let fixed = root_prop.state.lb[i] == root_prop.state.ub[i];
+            *slot = fixed;
+            if !fixed {
+                total_free_vars += 1;
+            }
+        }
+    }
+    drop(root_prop);
+
+    if root_infeasible || cancel.is_cancelled() {
+        let mut engine = SearchEngine::new_with_clock(
+            model,
+            &prepared.compiled,
+            &prepared.obj_index,
+            &prepared.evaluator,
+            config,
+            start_clock,
+        );
+        return engine
+            .run(cancel, on_event)
+            .map_err(CooperativeError::Solver);
+    }
+
+    let epoch_meta: Vec<(String, Option<usize>)> = prepared
+        .compiled
+        .epochs
+        .iter()
+        .map(|ep| (ep.label.clone(), ep.visual_week))
+        .collect();
+
+    let hub = CooperativeHub::new(
+        &mut on_event,
+        heuristic_workers,
+        prepared.compiled.num_base_vars,
+        total_free_vars,
+        config.elite_pool_capacity,
+        root_fixed_mask,
+        epoch_meta,
+        prepared.compiled.original_constraints,
+        prepared.compiled.num_constraints(),
+        start_clock,
+        config.stop_on_first_solution,
+    );
+
+    let worker_configs: Vec<HeuristicConfig> = (0..heuristic_workers)
+        .map(|w| diversify_worker_config(config, w))
+        .collect();
+
+    let (worker_results, ext_result): (
+        Vec<Result<WorkerRunResult, SolveError>>,
+        Result<(), ExtErr>,
+    ) = std::thread::scope(|scope| {
+        let hub_ref = &hub;
+        let hub_dyn: &dyn PortfolioHub = &hub.inner;
+        let compiled_ref = &prepared.compiled;
+        let obj_index_ref = &prepared.obj_index;
+        let evaluator_ref = &prepared.evaluator;
+
+        let mut handles = Vec::with_capacity(heuristic_workers);
+        for (worker_id, worker_cfg) in worker_configs.iter().enumerate() {
+            handles.push(scope.spawn(move || {
+                let _unwind_guard = CancelOnUnwind(hub_dyn);
+                let portfolio_worker = PortfolioWorker::new(worker_id, hub_dyn);
+                let mut engine = SearchEngine::new_for_portfolio(
+                    model,
+                    compiled_ref,
+                    obj_index_ref,
+                    evaluator_ref,
+                    worker_cfg,
+                    start_clock,
+                    portfolio_worker,
+                );
+                let res = engine.run(cancel, |_| {});
+                match res {
+                    Ok(outcome) => Ok(WorkerRunResult {
+                        outcome,
+                        search_incomplete: engine.search_incomplete(),
+                    }),
+                    Err(e) => {
+                        hub_dyn.cancel_siblings();
+                        Err(e)
+                    }
+                }
+            }));
+        }
+
+        let ext_handle = scope.spawn(move || {
+            let _unwind_guard = CancelOnUnwind(hub_dyn);
+            let res = run_external(hub_ref, evaluator_ref);
+            if res.is_err() {
+                hub_ref.cancel_all();
+            }
+            res
+        });
+
+        let mut first_panic: Option<Box<dyn Any + Send>> = None;
+        let ext_res = match ext_handle.join() {
+            Ok(r) => Some(r),
+            Err(payload) => {
+                hub_ref.cancel_all();
+                if first_panic.is_none() {
+                    first_panic = Some(payload);
+                }
+                None
+            }
+        };
+
+        let mut results = Vec::with_capacity(handles.len());
+        for handle in handles {
+            match handle.join() {
+                Ok(r) => results.push(r),
+                Err(payload) => {
+                    hub_ref.cancel_all();
+                    if first_panic.is_none() {
+                        first_panic = Some(payload);
+                    }
+                }
+            }
+        }
+
+        if let Some(payload) = first_panic {
+            std::panic::resume_unwind(payload);
+        }
+
+        (
+            results,
+            ext_res.expect("external handle joined without panic"),
+        )
+    });
+
+    if let Err(ext_err) = ext_result {
+        return Err(CooperativeError::External(ext_err));
+    }
+
+    let mut outcomes = Vec::with_capacity(worker_results.len());
+    for res in worker_results {
+        outcomes.push(res?);
+    }
+
+    Ok(hub.inner.finalize(&outcomes, config.stop_on_first_solution))
 }
 
 #[cfg(test)]
@@ -788,6 +1409,8 @@ mod tests {
     };
 
     use super::*;
+    use crate::compile::CompiledProblem;
+    use crate::lns::DEFAULT_ELITE_POOL_CAPACITY;
     use crate::search::HeuristicSolver;
     use crate::types::Epoch;
 
@@ -1573,7 +2196,19 @@ mod tests {
         let mut emitted = Vec::new();
         let mut on_event = |ev: IrSolverEvent| emitted.push(ev);
 
-        let hub = SharedEliteHub::new(&mut on_event, 2, num_vars, num_vars, 20, 12, clock, false);
+        let hub = SharedEliteHub::new(
+            &mut on_event,
+            2,
+            num_vars,
+            num_vars,
+            DEFAULT_ELITE_POOL_CAPACITY,
+            root_fixed.clone(),
+            vec![("E0".to_string(), Some(0))],
+            20,
+            12,
+            clock,
+            false,
+        );
         let mut w0 = PortfolioWorker::new(0, &hub);
         let mut w1 = PortfolioWorker::new(1, &hub);
 
@@ -1665,6 +2300,724 @@ mod tests {
         assert_eq!(emitted.len(), 1);
         assert!(
             matches!(emitted[0], IrSolverEvent::Incumbent(ref inc) if (inc.objective - 10.0).abs() < 1e-12)
+        );
+    }
+
+    /// Build a 2-basin combination-lock trap model:
+    /// - Epochs 0..20: 20 lock variables `k_0..k_19` (weight -10 each; `sum = -200` when all 1)
+    /// - Extra `any_k = BoolOr(k_0..k_19)`
+    /// - Epochs 20..45: 25 penalty variables `x_0..x_24` (weight +10 each; `sum = +250` when all 1)
+    /// - Constraints: `any_k == 1 => x_i >= 1` for all `i in 0..25`.
+    ///
+    /// Whenever any `k_j == 1`, all 25 `x_i` are forced to `1`, so the best objective in the
+    /// `any_k == 1` basin is `k = [1; 20], x = [1; 25]` with objective `+50.0`. Escaping to
+    /// `any_k == 0` requires simultaneously setting all 20 lock variables to `0` against their
+    /// negative weight (unreachable by local LNS or Large Ruin, which frees <= 35% of epochs).
+    /// Injecting `k = [0; 20], x = [1, 1, 0, ...]` (obj = `+20.0`) lets LNS reactively import
+    /// the new basin and immediately polish `x_0, x_1` to `0` (obj = `0.0`).
+    fn build_two_basin_trap_model() -> (IrModel<String, String, String, String>, EpochPlan) {
+        const NUM_LOCKS: usize = 20;
+        const NUM_PENALTIES: usize = 25;
+
+        let mut b: IrBuilder<String, String, String, String> = IrBuilder::new();
+        let mut epochs = Vec::with_capacity(NUM_LOCKS + NUM_PENALTIES);
+        let mut lock_lits = Vec::with_capacity(NUM_LOCKS);
+
+        for j in 0..NUM_LOCKS {
+            let k = b.declare_base_var(format!("k_{j}"), VarKind::Bool).unwrap();
+            let e_k = b.lin_expr([(NodeId::Base(k), 1)], 0);
+            b.add_objective_tagged(ObjectiveWeight::integer(-10), e_k, format!("lock_{j}"));
+            lock_lits.push(BoolLit::Pos(NodeId::Base(k)));
+            epochs.push(Epoch {
+                label: format!("K{j}"),
+                vars: vec![k],
+                visual_week: Some(j),
+            });
+        }
+
+        let lock_slice = b.bool_lits(lock_lits);
+        let any_k = b
+            .define_extra("any_k".into(), ExtraDef::BoolOr(lock_slice))
+            .unwrap();
+
+        for i in 0..NUM_PENALTIES {
+            let x = b.declare_base_var(format!("x_{i}"), VarKind::Bool).unwrap();
+            let e_x = b.lin_expr([(NodeId::Base(x), 1)], 0);
+            b.add_constraint(
+                ConstraintExpr::Implies {
+                    cond: BoolLit::Pos(NodeId::Extra(any_k)),
+                    target: LinPred::geq(e_x, 1),
+                },
+                format!("any_k_imp_{i}"),
+            );
+            let e_obj = b.lin_expr([(NodeId::Base(x), 1)], 0);
+            b.add_objective_tagged(ObjectiveWeight::integer(10), e_obj, format!("pen_{i}"));
+            epochs.push(Epoch {
+                label: format!("X{i}"),
+                vars: vec![x],
+                visual_week: Some(NUM_LOCKS + i),
+            });
+        }
+
+        let model = b.build().unwrap();
+        (model, EpochPlan { epochs })
+    }
+
+    #[test]
+    fn cooperative_external_incumbent_imported_and_improved_by_lns_workers() {
+        let (model, plan) = build_two_basin_trap_model();
+        let cfg = HeuristicConfig {
+            seed: 0x5400_0001,
+            initial_noise: 0.0,
+            stop_on_first_solution: false,
+            lns_enabled: true,
+            snapshot_interval_ms: 10,
+            ..Default::default()
+        };
+        let cancel = CancelToken::new();
+        let mut incumbents = Vec::new();
+        let mut finished = Vec::new();
+
+        let outcome = run_cooperative_portfolio(
+            &model,
+            &plan,
+            &cfg,
+            2,
+            &cancel,
+            |ev| match ev {
+                IrSolverEvent::Incumbent(inc) => incumbents.push(inc),
+                IrSolverEvent::Finished(out) => finished.push(out),
+                IrSolverEvent::Snapshot(_) => {}
+            },
+            |hub, evaluator| -> Result<(), &'static str> {
+                let first = hub
+                    .wait_for_first_incumbent(Duration::from_secs(5), &cancel)
+                    .expect("heuristic workers must find initial trap incumbent");
+                assert!(
+                    first.2 >= 50.0 - 1e-9,
+                    "expected initial trap incumbent obj >= 50.0, got {}",
+                    first.2
+                );
+
+                // External injects a strictly better incumbent in the unlocked basin:
+                // k = [0; 20], x_0 = 1, x_1 = 1, x_2..24 = 0 -> obj = 20.0.
+                let mut injected = vec![0i64; model.num_base_vars()];
+                injected[20] = 1;
+                injected[21] = 1;
+                let mut scratch = evaluator.new_scratch();
+                assert!(evaluator.is_feasible(&injected, &mut scratch).unwrap());
+                let inj_obj = evaluator.eval_objective(&injected, &mut scratch).unwrap();
+                assert!((inj_obj - 20.0).abs() < 1e-9);
+                assert!(hub.submit_external_incumbent(&injected, inj_obj));
+
+                // Submitting a duplicate or worse incumbent returns false.
+                assert!(!hub.submit_external_incumbent(&injected, inj_obj));
+                let mut worse = injected.clone();
+                worse[22] = 1;
+                assert!(!hub.submit_external_incumbent(&worse, 30.0));
+
+                // Wait for LNS workers to reactively import obj=20.0 and polish it down to 0.0.
+                let deadline = Instant::now() + Duration::from_secs(5);
+                while Instant::now() < deadline {
+                    if let Some((_, _, obj)) = hub.snapshot_best()
+                        && obj < 1.0
+                    {
+                        break;
+                    }
+                    std::thread::sleep(Duration::from_millis(5));
+                }
+                hub.cancel_all();
+                Ok(())
+            },
+        )
+        .unwrap();
+
+        let best = outcome.best_solution.as_ref().expect("best solution");
+        assert!(
+            best.objective < 1.0,
+            "expected LNS workers to polish injected incumbent (20.0) to 0.0, got {}",
+            best.objective
+        );
+        assert_eq!(best.base_values, vec![0i64; model.num_base_vars()]);
+        assert!(
+            incumbents.len() >= 3,
+            "expected >=50.0 -> 20.0 -> 0.0 stream"
+        );
+        for pair in incumbents.windows(2) {
+            assert!(
+                pair[1].objective < pair[0].objective - OBJECTIVE_IMPROVEMENT_EPS,
+                "incumbent stream must be strictly decreasing: {:?}",
+                incumbents.iter().map(|i| i.objective).collect::<Vec<_>>()
+            );
+        }
+        assert_eq!(finished.len(), 1);
+        assert_eq!(finished[0], outcome);
+    }
+
+    #[test]
+    fn cooperative_report_exact_proof_optimal_stops_workers_and_clamps_bound() {
+        let (model, plan) = build_multi_epoch_matching_model(6, 4);
+        let cfg = HeuristicConfig {
+            seed: 0x5400_0002,
+            stop_on_first_solution: false,
+            time_limit_ms: None,
+            max_nodes: None,
+            max_restarts: None,
+            snapshot_interval_ms: 10,
+            ..Default::default()
+        };
+        let cancel = CancelToken::new();
+        let mut finished = Vec::new();
+        let mut snapshots = Vec::new();
+
+        let start = Instant::now();
+        let outcome = run_cooperative_portfolio(
+            &model,
+            &plan,
+            &cfg,
+            2,
+            &cancel,
+            |ev| match ev {
+                IrSolverEvent::Finished(out) => finished.push(out),
+                IrSolverEvent::Snapshot(snap) => snapshots.push(snap),
+                IrSolverEvent::Incumbent(_) => {}
+            },
+            |hub, _evaluator| -> Result<(), &'static str> {
+                let (_, _, best_obj) = hub
+                    .wait_for_first_incumbent(Duration::from_secs(5), &cancel)
+                    .expect("expected heuristic incumbent");
+
+                // Sentinels & non-finite bounds must be ignored for `best_bound`, while `exact_nodes` updates.
+                hub.update_dual_bound(f64::NAN, 10);
+                hub.update_dual_bound(f64::INFINITY, 15);
+                hub.update_dual_bound(1e50, 20);
+                hub.update_dual_bound(-1e50, 25);
+
+                // Deliberately report a slightly overshot bound to verify `finalize` clamps <= best_obj.
+                hub.update_dual_bound(best_obj + 0.5, 42);
+
+                assert!(hub.report_exact_proof(ExactProof::Optimal));
+                // Duplicate or contradictory proofs must be rejected.
+                assert!(!hub.report_exact_proof(ExactProof::Optimal));
+                assert!(!hub.report_exact_proof(ExactProof::Infeasible));
+                Ok(())
+            },
+        )
+        .unwrap();
+
+        assert!(
+            start.elapsed() < Duration::from_secs(5),
+            "ExactProof::Optimal must stop unbounded workers promptly"
+        );
+        assert_eq!(outcome.status, SolveStatus::Optimal);
+        let best = outcome.best_solution.as_ref().expect("optimal incumbent");
+        assert_eq!(outcome.stats.exact_nodes, 42);
+        let bound = outcome
+            .stats
+            .best_bound
+            .expect("Optimal outcome must carry best_bound");
+        assert!(
+            bound <= best.objective + 1e-12,
+            "best_bound ({bound}) must be clamped <= best_objective ({})",
+            best.objective
+        );
+        assert_eq!(finished.len(), 1);
+        assert_eq!(finished[0], outcome);
+        assert!(!snapshots.is_empty());
+    }
+
+    #[test]
+    fn cooperative_report_exact_proof_infeasible_stops_workers() {
+        let (model, plan) = build_non_root_infeasible_model();
+
+        // Case A: 0 heuristic workers — Optimal guard rejected without incumbent, Infeasible accepted.
+        {
+            let cfg = HeuristicConfig::default();
+            let cancel = CancelToken::new();
+            let out = run_cooperative_portfolio(
+                &model,
+                &plan,
+                &cfg,
+                0,
+                &cancel,
+                |_| {},
+                |hub, _eval| -> Result<(), &'static str> {
+                    assert!(!hub.report_exact_proof(ExactProof::Optimal));
+                    hub.update_dual_bound(f64::INFINITY, 7);
+                    assert!(hub.report_exact_proof(ExactProof::Infeasible));
+                    assert!(!hub.report_exact_proof(ExactProof::Infeasible));
+                    Ok(())
+                },
+            )
+            .unwrap();
+            assert_eq!(out.status, SolveStatus::Infeasible);
+            assert!(out.best_solution.is_none());
+            assert_eq!(out.stats.exact_nodes, 7);
+            assert_eq!(out.stats.best_bound, None);
+        }
+
+        // Case B: 2 unbounded incomplete heuristic workers (tight cuts prevent exact proof on their own)
+        // stopped immediately by external `ExactProof::Infeasible`.
+        {
+            let cfg = HeuristicConfig {
+                seed: 0x5400_0003,
+                epoch_backtrack_budget: 1,
+                luby_unit: 1,
+                max_restarts: None,
+                time_limit_ms: None,
+                ..Default::default()
+            };
+            let cancel = CancelToken::new();
+            let start = Instant::now();
+            let out = run_cooperative_portfolio(
+                &model,
+                &plan,
+                &cfg,
+                2,
+                &cancel,
+                |_| {},
+                |hub, _eval| -> Result<(), &'static str> {
+                    std::thread::sleep(Duration::from_millis(15));
+                    hub.update_dual_bound(f64::NEG_INFINITY, 15);
+                    assert!(hub.report_exact_proof(ExactProof::Infeasible));
+                    Ok(())
+                },
+            )
+            .unwrap();
+            assert!(start.elapsed() < Duration::from_secs(5));
+            assert_eq!(out.status, SolveStatus::Infeasible);
+            assert!(out.best_solution.is_none());
+            assert_eq!(out.stats.exact_nodes, 15);
+        }
+    }
+
+    #[test]
+    fn cooperative_zero_heuristic_workers_cbc_only_mode() {
+        let (model, plan) = build_multi_epoch_matching_model(4, 3);
+        let cfg = HeuristicConfig {
+            seed: 0x5400_0004,
+            elite_pool_capacity: 8,
+            ..Default::default()
+        };
+        let cancel = CancelToken::new();
+
+        let mut incumbents = Vec::new();
+        let mut snapshots = Vec::new();
+        let mut finished = Vec::new();
+
+        // Build two distinct feasible solutions for 4 weeks x 3 groups (num_base_vars = 36):
+        // x_{g}_{s}_{w} index = (g * 3 + s) * 4 + w.
+        let make_perm_sol = |shift_per_week: usize| {
+            let mut vals = vec![0i64; model.num_base_vars()];
+            for w in 0..4 {
+                for g in 0..3 {
+                    let s = (g + w * shift_per_week) % 3;
+                    let idx = (g * 3 + s) * 4 + w;
+                    vals[idx] = 1;
+                }
+            }
+            vals
+        };
+        let sol_repeat = make_perm_sol(0); // same slot every week -> high repeat penalty
+        let sol_rotate = make_perm_sol(1); // rotates slot every week -> zero repeat penalty
+
+        let outcome = run_cooperative_portfolio(
+            &model,
+            &plan,
+            &cfg,
+            0,
+            &cancel,
+            |ev| match ev {
+                IrSolverEvent::Incumbent(inc) => incumbents.push(inc),
+                IrSolverEvent::Snapshot(snap) => snapshots.push(snap),
+                IrSolverEvent::Finished(out) => finished.push(out),
+            },
+            |hub, evaluator| -> Result<(), &'static str> {
+                assert!(hub.snapshot_best().is_none());
+                assert!(hub.snapshot_elites().is_empty());
+
+                let mut scratch = evaluator.new_scratch();
+                assert!(evaluator.is_feasible(&sol_repeat, &mut scratch).unwrap());
+                assert!(evaluator.is_feasible(&sol_rotate, &mut scratch).unwrap());
+                let obj_repeat = evaluator.eval_objective(&sol_repeat, &mut scratch).unwrap();
+                let obj_rotate = evaluator.eval_objective(&sol_rotate, &mut scratch).unwrap();
+                assert!(obj_rotate < obj_repeat - OBJECTIVE_IMPROVEMENT_EPS);
+
+                // Dual bound monotonicity & sentinel filtering.
+                hub.update_dual_bound(5.0, 10);
+                hub.update_dual_bound(3.0, 20); // lower than 5.0 -> ignored for bound, nodes updated
+                hub.update_dual_bound(1e40, 25); // sentinel -> ignored for bound
+
+                // Wrong-length candidate must be rejected cleanly.
+                assert!(!hub.submit_external_incumbent(&[0, 1], 1.0));
+                assert!(!hub.submit_external_incumbent(&sol_repeat, f64::NAN));
+
+                assert!(hub.submit_external_incumbent(&sol_repeat, obj_repeat));
+                assert!(hub.submit_external_incumbent(&sol_rotate, obj_rotate));
+
+                let (rev, best_vals, best_obj) = hub.snapshot_best().unwrap();
+                assert!(rev >= 2);
+                assert_eq!(best_vals, sol_rotate);
+                assert!((best_obj - obj_rotate).abs() < 1e-12);
+                assert_eq!(hub.snapshot_elites().len(), 2);
+
+                hub.update_dual_bound(obj_rotate, 100);
+                assert!(hub.report_exact_proof(ExactProof::Optimal));
+                Ok(())
+            },
+        )
+        .unwrap();
+
+        assert_eq!(outcome.status, SolveStatus::Optimal);
+        assert_eq!(outcome.stats.nodes, 0);
+        assert_eq!(outcome.stats.exact_nodes, 100);
+        assert_eq!(outcome.stats.solutions_found, 2);
+        let best = outcome.best_solution.as_ref().unwrap();
+        assert_eq!(best.base_values, sol_rotate);
+        assert_eq!(outcome.stats.best_bound, Some(best.objective));
+        assert_eq!(outcome.stats.current_objective, Some(best.objective));
+        assert_eq!(incumbents.len(), 2);
+        for inc in &incumbents {
+            assert_eq!(inc.stats.current_objective, Some(inc.objective));
+            assert_eq!(inc.stats.best_objective, Some(inc.objective));
+        }
+        assert!(incumbents[1].objective < incumbents[0].objective - OBJECTIVE_IMPROVEMENT_EPS);
+        assert!(snapshots.len() >= 3);
+        for snap in &snapshots {
+            assert_eq!(snap.base_states.len(), model.num_base_vars());
+        }
+        assert!(
+            snapshots
+                .last()
+                .unwrap()
+                .base_states
+                .contains(&BaseVarVisualState::Positive)
+        );
+        assert_eq!(finished.len(), 1);
+        assert_eq!(finished[0], outcome);
+    }
+
+    #[test]
+    fn cooperative_single_heuristic_worker_plus_external() {
+        let (model, plan) = build_multi_epoch_matching_model(5, 3);
+        let cfg = HeuristicConfig {
+            seed: 0x5400_0005,
+            stop_on_first_solution: false,
+            snapshot_interval_ms: 10,
+            ..Default::default()
+        };
+        let cancel = CancelToken::new();
+
+        let outcome = run_cooperative_portfolio(
+            &model,
+            &plan,
+            &cfg,
+            1,
+            &cancel,
+            |_| {},
+            |hub, evaluator| -> Result<(), &'static str> {
+                let (rev, vals, obj) = hub
+                    .wait_for_first_incumbent(Duration::from_secs(5), &cancel)
+                    .expect("single heuristic worker must produce an incumbent");
+                assert!(rev >= 1);
+                assert!(hub.best_revision() >= rev);
+                let mut scratch = evaluator.new_scratch();
+                assert!(evaluator.is_feasible(&vals, &mut scratch).unwrap());
+                let exact = evaluator.eval_objective(&vals, &mut scratch).unwrap();
+                assert!((exact - obj).abs() < 1e-9);
+                assert!(!hub.snapshot_elites().is_empty());
+
+                hub.update_dual_bound(obj - 1.0, 12);
+                assert!(hub.report_exact_proof(ExactProof::Optimal));
+                Ok(())
+            },
+        )
+        .unwrap();
+
+        assert_eq!(outcome.status, SolveStatus::Optimal);
+        assert!(outcome.best_solution.is_some());
+        assert!(outcome.stats.nodes > 0);
+        assert_eq!(outcome.stats.exact_nodes, 12);
+        assert!(outcome.stats.best_bound.is_some());
+    }
+
+    #[test]
+    fn cooperative_wait_for_first_incumbent_and_root_infeasible_short_circuit() {
+        // Subcase A: prompt Condvar wakeup when heuristic workers find an incumbent.
+        {
+            let (model, plan) = build_multi_epoch_matching_model(5, 3);
+            let cfg = HeuristicConfig {
+                seed: 0x5400_0006,
+                ..Default::default()
+            };
+            let cancel = CancelToken::new();
+            let mut waited = Duration::ZERO;
+            let _ = run_cooperative_portfolio(
+                &model,
+                &plan,
+                &cfg,
+                2,
+                &cancel,
+                |_| {},
+                |hub, _eval| -> Result<(), &'static str> {
+                    let t0 = Instant::now();
+                    let found = hub.wait_for_first_incumbent(Duration::from_secs(5), &cancel);
+                    waited = t0.elapsed();
+                    assert!(found.is_some(), "expected prompt wakeup on first incumbent");
+                    hub.cancel_all();
+                    Ok(())
+                },
+            )
+            .unwrap();
+            assert!(
+                waited < Duration::from_secs(2),
+                "Condvar wakeup took too long: {waited:?}"
+            );
+        }
+
+        // Subcase B: timeout returns None cleanly without hanging.
+        {
+            let (model, plan) = build_multi_epoch_matching_model(3, 2);
+            let cfg = HeuristicConfig::default();
+            let cancel = CancelToken::new();
+            let mut got = Some((0u64, Vec::new(), 0.0));
+            let t0 = Instant::now();
+            let _ = run_cooperative_portfolio(
+                &model,
+                &plan,
+                &cfg,
+                0,
+                &cancel,
+                |_| {},
+                |hub, _eval| -> Result<(), &'static str> {
+                    got = hub.wait_for_first_incumbent(Duration::from_millis(60), &cancel);
+                    Ok(())
+                },
+            )
+            .unwrap();
+            let elapsed = t0.elapsed();
+            assert!(got.is_none());
+            assert!(elapsed >= Duration::from_millis(50));
+            assert!(elapsed < Duration::from_secs(2));
+        }
+
+        // Subcase C: external CancelToken wakes wait_for_first_incumbent promptly (<= ~50 ms slice).
+        {
+            let (model, plan) = build_multi_epoch_matching_model(3, 2);
+            let cfg = HeuristicConfig::default();
+            let cancel = CancelToken::new();
+            let cancel_trigger = cancel.clone();
+            let trigger_thread = std::thread::spawn(move || {
+                std::thread::sleep(Duration::from_millis(25));
+                cancel_trigger.cancel();
+            });
+            let t0 = Instant::now();
+            let out = run_cooperative_portfolio(
+                &model,
+                &plan,
+                &cfg,
+                0,
+                &cancel,
+                |_| {},
+                |hub, _eval| -> Result<(), &'static str> {
+                    let res = hub.wait_for_first_incumbent(Duration::from_secs(5), &cancel);
+                    assert!(res.is_none());
+                    assert!(hub.is_cancelled(&cancel));
+                    Ok(())
+                },
+            )
+            .unwrap();
+            trigger_thread.join().unwrap();
+            assert_eq!(out.status, SolveStatus::Stopped);
+            assert!(
+                t0.elapsed() < Duration::from_secs(1),
+                "external cancel wakeup took too long: {:?}",
+                t0.elapsed()
+            );
+        }
+
+        // Subcase D: root-infeasible model short-circuits BEFORE launching `run_external`.
+        {
+            let mut b: IrBuilder<&str, &str, &str> = IrBuilder::new();
+            let x = b.declare_base_var("x", VarKind::Bool).unwrap();
+            let e1 = b.lin_expr([(NodeId::Base(x), 1)], 0);
+            let e2 = b.lin_expr([(NodeId::Base(x), 1)], 0);
+            b.add_constraint(ConstraintExpr::Linear(LinPred::eq(e1, 0)), "x0");
+            b.add_constraint(ConstraintExpr::Linear(LinPred::eq(e2, 1)), "x1");
+            let model = b.build().unwrap();
+            let plan = EpochPlan::single(&model);
+            let cfg = HeuristicConfig::default();
+            let cancel = CancelToken::new();
+            let external_called = std::sync::atomic::AtomicBool::new(false);
+            let mut events = Vec::new();
+
+            let out = run_cooperative_portfolio(
+                &model,
+                &plan,
+                &cfg,
+                2,
+                &cancel,
+                |ev| events.push(ev),
+                |_hub, _eval| -> Result<(), &'static str> {
+                    external_called.store(true, Ordering::SeqCst);
+                    Ok(())
+                },
+            )
+            .unwrap();
+            assert_eq!(out.status, SolveStatus::Infeasible);
+            assert!(out.best_solution.is_none());
+            assert!(
+                !external_called.load(Ordering::SeqCst),
+                "run_external must not be launched on root-infeasible models"
+            );
+            assert!(
+                events
+                    .iter()
+                    .any(|ev| matches!(ev, IrSolverEvent::Snapshot(_))),
+                "root-infeasible short-circuit must emit at least one Snapshot"
+            );
+            let finished: Vec<_> = events
+                .iter()
+                .filter_map(|ev| match ev {
+                    IrSolverEvent::Finished(o) => Some(o),
+                    _ => None,
+                })
+                .collect();
+            assert_eq!(finished.len(), 1);
+            assert_eq!(finished[0], &out);
+        }
+    }
+
+    #[test]
+    fn cooperative_stop_on_first_solution_rejects_false_optimal_after_better_external_incumbent() {
+        let (model, plan) = build_multi_epoch_matching_model(4, 3);
+        let cfg = HeuristicConfig {
+            seed: 0x5400_0008,
+            stop_on_first_solution: true,
+            ..Default::default()
+        };
+        let cancel = CancelToken::new();
+
+        let make_perm_sol = |shift_per_week: usize| {
+            let mut vals = vec![0i64; model.num_base_vars()];
+            for w in 0..4 {
+                for g in 0..3 {
+                    let s = (g + w * shift_per_week) % 3;
+                    let idx = (g * 3 + s) * 4 + w;
+                    vals[idx] = 1;
+                }
+            }
+            vals
+        };
+        let sol_first = make_perm_sol(0);
+        let sol_better = make_perm_sol(1);
+        let mut incumbents = Vec::new();
+
+        let out = run_cooperative_portfolio(
+            &model,
+            &plan,
+            &cfg,
+            0,
+            &cancel,
+            |ev| {
+                if let IrSolverEvent::Incumbent(inc) = ev {
+                    incumbents.push(inc);
+                }
+            },
+            |hub, evaluator| -> Result<(), &'static str> {
+                let mut scratch = evaluator.new_scratch();
+                let obj_first = evaluator.eval_objective(&sol_first, &mut scratch).unwrap();
+                let obj_better = evaluator.eval_objective(&sol_better, &mut scratch).unwrap();
+                assert!(obj_better < obj_first - OBJECTIVE_IMPROVEMENT_EPS);
+
+                // First incumbent is accepted and triggers stop_on_first_solution cancellation.
+                assert!(hub.submit_external_incumbent(&sol_first, obj_first));
+                assert!(hub.is_cancelled(&cancel));
+
+                // A strictly better late external incumbent is rejected in stop_on_first_solution mode.
+                assert!(!hub.submit_external_incumbent(&sol_better, obj_better));
+
+                // Subsequent Optimal proof must be rejected because the stored incumbent is no
+                // longer guaranteed optimal (a strictly better solution was rejected).
+                assert!(!hub.report_exact_proof(ExactProof::Optimal));
+                Ok(())
+            },
+        )
+        .unwrap();
+
+        assert_eq!(out.status, SolveStatus::FirstSolutionFound);
+        assert_eq!(incumbents.len(), 1);
+        assert_eq!(out.best_solution.as_ref().unwrap().base_values, sol_first);
+    }
+
+    #[test]
+    fn cooperative_external_error_and_panic_cancel_workers_and_propagate() {
+        let (model, plan) = build_multi_epoch_matching_model(8, 4);
+        let unbounded_cfg = HeuristicConfig {
+            seed: 0x5400_0007,
+            stop_on_first_solution: false,
+            time_limit_ms: None,
+            max_nodes: None,
+            max_restarts: None,
+            ..Default::default()
+        };
+
+        // Case A: external Err cancels unbounded heuristic workers and propagates CooperativeError::External.
+        let cancel_a = CancelToken::new();
+        let t0 = Instant::now();
+        let err_res = run_cooperative_portfolio(
+            &model,
+            &plan,
+            &unbounded_cfg,
+            2,
+            &cancel_a,
+            |_| {},
+            |_hub, _eval| -> Result<(), &'static str> {
+                std::thread::sleep(Duration::from_millis(15));
+                Err("simulated subprocess failure")
+            },
+        );
+        assert!(t0.elapsed() < Duration::from_secs(5));
+        assert_eq!(
+            err_res,
+            Err(CooperativeError::External("simulated subprocess failure"))
+        );
+
+        // Case B: external panic triggers CancelOnUnwind, cancels workers cleanly, and propagates panic.
+        let cancel_b = CancelToken::new();
+        let t1 = Instant::now();
+        let panic_res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let _ = run_cooperative_portfolio(
+                &model,
+                &plan,
+                &unbounded_cfg,
+                2,
+                &cancel_b,
+                |_| {},
+                |_hub, _eval| -> Result<(), &'static str> {
+                    std::thread::sleep(Duration::from_millis(15));
+                    panic!("intentional external cooperative panic");
+                },
+            );
+        }));
+        assert!(t1.elapsed() < Duration::from_secs(5));
+        let payload = panic_res.expect_err("external panic must propagate");
+        let msg = payload.downcast_ref::<&str>().copied().unwrap_or_default();
+        assert_eq!(msg, "intentional external cooperative panic");
+
+        // Case C: heuristic_workers == 0 external Err propagates cleanly.
+        let err_zero = run_cooperative_portfolio(
+            &model,
+            &plan,
+            &unbounded_cfg,
+            0,
+            &CancelToken::new(),
+            |_| {},
+            |_hub, _eval| -> Result<(), &'static str> { Err("cbc-only failure") },
+        );
+        assert_eq!(
+            err_zero,
+            Err(CooperativeError::External("cbc-only failure"))
         );
     }
 }

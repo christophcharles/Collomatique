@@ -667,6 +667,30 @@ where
 
             // 2c. Enter current epoch (mark decision level start & telemetry).
             if entering_epoch {
+                #[cfg(not(target_arch = "wasm32"))]
+                if self.current_epoch == 0
+                    && self.stats.restarts > 0
+                    && self.choice_stack.is_empty()
+                    && self.try_import_hub_incumbent_for_lns()
+                {
+                    if let Some(stop_status) = self.run_lns_round(cancel, &mut on_event)? {
+                        break stop_status;
+                    }
+                    if self.is_cancelled(cancel)
+                        || self.clock.is_expired(self.config.time_limit_ms)
+                        || self.config.max_nodes.is_some_and(|m| self.stats.nodes >= m)
+                        || self
+                            .config
+                            .max_restarts
+                            .is_some_and(|m| self.stats.restarts >= m)
+                    {
+                        break SolveStatus::Stopped;
+                    }
+                    self.phase = SolverPhase::Constructive;
+                    self.global_restart(&mut entering_epoch, &mut pending_alt);
+                    continue;
+                }
+
                 self.prop.state.mark_epoch_start(self.current_epoch);
                 self.stats.max_epoch_reached = self.stats.max_epoch_reached.max(self.current_epoch);
                 self.max_epoch_this_run = self.max_epoch_this_run.max(self.current_epoch);
@@ -758,7 +782,7 @@ where
     }
 
     #[cfg(not(target_arch = "wasm32"))]
-    fn sync_portfolio_elites_for_large_ruin(&mut self, lns: &mut LnsState) {
+    fn sync_portfolio_incumbent_for_lns(&mut self, lns: &mut LnsState) {
         let Some(port) = self.portfolio.as_mut() else {
             return;
         };
@@ -771,9 +795,57 @@ where
             &mut self.best_solution,
             &mut self.stats,
         );
-        if imported_better_best {
-            lns.consecutive_failed_large_ruins = 0;
+        if imported_better_best && let Some(best) = self.best_solution.as_ref() {
+            let saved_round_iters = lns.round_iters;
+            lns.reseed(&best.base_values, best.objective);
+            lns.round_iters = saved_round_iters;
         }
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    fn try_import_hub_incumbent_for_lns(&mut self) -> bool {
+        if self.best_solution.is_some()
+            || !self.config.lns_enabled
+            || self.config.stop_on_first_solution
+            || self.obj_index.atoms.is_empty()
+        {
+            return false;
+        }
+        let Some(port) = self.portfolio.as_mut() else {
+            return false;
+        };
+        if port.hub.best_revision() == 0 {
+            return false;
+        }
+        let total_free_vars = self.root_fixed_mask.iter().filter(|&&f| !f).count();
+        let mut tmp_pool = crate::lns::ElitePool::with_capacity(
+            self.config.elite_pool_capacity,
+            self.compiled.num_base_vars,
+            total_free_vars,
+        );
+        let imported = port.sync_elites_into(
+            &mut tmp_pool,
+            &self.root_fixed_mask,
+            &mut self.best_solution,
+            &mut self.stats,
+        );
+        if !imported {
+            return false;
+        }
+        let Some(best) = self.best_solution.as_ref() else {
+            return false;
+        };
+        let best_values = best.base_values.clone();
+        let best_obj = best.objective;
+        self.search_incomplete = true;
+        self.enter_or_reseed_lns(&best_values, best_obj);
+        if let Some(lns) = self.lns_state.as_mut() {
+            for entry in tmp_pool.entries() {
+                lns.elite_pool
+                    .try_insert(&entry.values, entry.objective, &self.root_fixed_mask);
+            }
+        }
+        true
     }
 
     fn enter_or_reseed_lns(&mut self, values: &[i64], objective: f64) {
@@ -782,12 +854,13 @@ where
             lns.elite_pool
                 .try_insert(values, objective, &self.root_fixed_mask);
         } else {
-            self.lns_state = Some(LnsState::new(
+            self.lns_state = Some(LnsState::with_elite_capacity(
                 self.compiled,
                 self.obj_index,
                 &self.root_fixed_mask,
                 values,
                 objective,
+                self.config.elite_pool_capacity,
             ));
         }
     }
@@ -837,6 +910,12 @@ where
                 return Ok(None);
             }
 
+            // 2b. Lock-free reactive sync against the cooperative hub (~1 ns when unchanged).
+            // Immediately reseeds `working_values` onto a strictly better peer/external incumbent
+            // while preserving `lns.round_iters` so restart-bounded rounds still terminate.
+            #[cfg(not(target_arch = "wasm32"))]
+            self.sync_portfolio_incumbent_for_lns(lns);
+
             // 3. Progressive 3-level escape when Level-1 local ALNS stagnates.
             if lns.is_locally_stagnant() {
                 if lns.should_escape_constructive() {
@@ -845,9 +924,6 @@ where
                 }
 
                 // Level-2: Large Ruin from an elite base without reconstructing from epoch 0.
-                #[cfg(not(target_arch = "wasm32"))]
-                self.sync_portfolio_elites_for_large_ruin(lns);
-
                 if let Some(elite_idx) = lns.elite_pool.pick_index_for_large_ruin(&mut self.rng) {
                     lns.elite_pool
                         .copy_entry_values(elite_idx, &mut lns.ruin_base_values);
@@ -4532,7 +4608,23 @@ mod tests {
         let mut emitted = Vec::new();
         {
             let mut on_event = |ev: IrSolverEvent| emitted.push(ev);
-            let hub = SharedEliteHub::new(&mut on_event, 2, 3, 3, 0, 0, clock, false);
+            let hub = SharedEliteHub::new(
+                &mut on_event,
+                2,
+                3,
+                3,
+                crate::lns::DEFAULT_ELITE_POOL_CAPACITY,
+                root_fixed.clone(),
+                vec![
+                    ("E0".to_string(), Some(0)),
+                    ("E1".to_string(), Some(1)),
+                    ("E2".to_string(), Some(2)),
+                ],
+                0,
+                0,
+                clock,
+                false,
+            );
             let mut peer_w0 = PortfolioWorker::new(0, &hub);
             let w0_stats = SolverStats {
                 solutions_found: 1,
@@ -4564,11 +4656,16 @@ mod tests {
                 60.0,
             );
             lns.consecutive_failed_large_ruins = 3;
+            lns.round_iters = 17;
 
-            // 1. Sync imports peer optimal [0, 0, 0] silently without emitting Incumbent or
+            // 1. Reactive LNS sync imports peer optimal [0, 0, 0] silently, immediately reseeds
+            //    `working_values` while preserving `round_iters`, without emitting Incumbent or
             //    bumping solutions_found / lns_improvements.
-            engine.sync_portfolio_elites_for_large_ruin(&mut lns);
+            engine.sync_portfolio_incumbent_for_lns(&mut lns);
             assert_eq!(lns.consecutive_failed_large_ruins, 0);
+            assert_eq!(lns.round_iters, 17);
+            assert_eq!(lns.working_values, peer_opt);
+            assert!((lns.working_objective - 0.0).abs() < 1e-12);
             assert_eq!(engine.best_solution.as_ref().unwrap().base_values, peer_opt);
             assert!((engine.best_solution.as_ref().unwrap().objective - 0.0).abs() < 1e-12);
             assert_eq!(engine.stats.solutions_found, 0);
@@ -4657,5 +4754,138 @@ mod tests {
             .filter(|ev| matches!(ev, IrSolverEvent::Incumbent(_)))
             .count();
         assert_eq!(inc_count, 1, "expected strictly one global Incumbent");
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn constructive_restart_boundary_import_sets_incomplete_and_respects_guards() {
+        use crate::portfolio::{PortfolioWorker, SharedEliteHub};
+        use collomatique_model_ir::{IrBuilder, NodeId, ObjectiveWeight, VarKind};
+
+        // Model with objective vs model without objective.
+        let mut b_obj: IrBuilder<usize, &str, &str, &str> = IrBuilder::new();
+        let vars: Vec<_> = (0..3)
+            .map(|i| b_obj.declare_base_var(i, VarKind::Bool).unwrap())
+            .collect();
+        let e0 = b_obj.lin_expr([(NodeId::Base(vars[0]), 1)], 0);
+        b_obj.add_objective_tagged(ObjectiveWeight::integer(10), e0, "obj0");
+        let model_obj = b_obj.build().unwrap();
+        let plan_obj = EpochPlan::single(&model_obj);
+        let compiled_obj = CompiledProblem::compile(&model_obj, &plan_obj).unwrap();
+        let obj_index = ObjectiveIndex::build(&model_obj, &compiled_obj);
+        let evaluator_obj = CompiledEvaluator::from_model(&model_obj);
+
+        let mut b_no_obj: IrBuilder<usize, &str, &str, &str> = IrBuilder::new();
+        for i in 0..3 {
+            b_no_obj.declare_base_var(i, VarKind::Bool).unwrap();
+        }
+        let model_no_obj = b_no_obj.build().unwrap();
+        let plan_no_obj = EpochPlan::single(&model_no_obj);
+        let compiled_no_obj = CompiledProblem::compile(&model_no_obj, &plan_no_obj).unwrap();
+        let empty_obj_index = ObjectiveIndex::build(&model_no_obj, &compiled_no_obj);
+        let evaluator_no_obj = CompiledEvaluator::from_model(&model_no_obj);
+
+        let root_fixed = vec![false; 3];
+        let clock = MonotonicClock::start();
+        let mut on_event = |_: IrSolverEvent| {};
+        let hub = SharedEliteHub::new(
+            &mut on_event,
+            2,
+            3,
+            3,
+            12,
+            root_fixed.clone(),
+            vec![("E0".to_string(), None)],
+            0,
+            0,
+            clock,
+            false,
+        );
+
+        let cfg = HeuristicConfig {
+            elite_pool_capacity: 12,
+            ..Default::default()
+        };
+
+        // 1. Before any incumbent exists in hub (`best_revision == 0`), returns false.
+        let mut engine = SearchEngine::new_for_portfolio(
+            &model_obj,
+            &compiled_obj,
+            &obj_index,
+            &evaluator_obj,
+            &cfg,
+            clock,
+            PortfolioWorker::new(1, &hub),
+        );
+        engine.prop.propagate_root(&compiled_obj).unwrap();
+        assert!(!engine.try_import_hub_incumbent_for_lns());
+        assert!(!engine.search_incomplete);
+        assert!(engine.best_solution.is_none());
+
+        // Publish an incumbent on worker 0.
+        let mut w0 = PortfolioWorker::new(0, &hub);
+        assert!(w0.publish_incumbent(&[1, 0, 0], 10.0, &root_fixed, &SolverStats::default()));
+
+        // 2. Guard: empty `obj_index.atoms` -> returns false.
+        let mut eng_no_obj = SearchEngine::new_for_portfolio(
+            &model_no_obj,
+            &compiled_no_obj,
+            &empty_obj_index,
+            &evaluator_no_obj,
+            &cfg,
+            clock,
+            PortfolioWorker::new(1, &hub),
+        );
+        eng_no_obj.prop.propagate_root(&compiled_no_obj).unwrap();
+        assert!(!eng_no_obj.try_import_hub_incumbent_for_lns());
+        assert!(!eng_no_obj.search_incomplete);
+
+        // 3. Guard: `stop_on_first_solution == true` or `lns_enabled == false` -> returns false.
+        let cfg_first = HeuristicConfig {
+            stop_on_first_solution: true,
+            ..cfg.clone()
+        };
+        let mut eng_first = SearchEngine::new_for_portfolio(
+            &model_obj,
+            &compiled_obj,
+            &obj_index,
+            &evaluator_obj,
+            &cfg_first,
+            clock,
+            PortfolioWorker::new(1, &hub),
+        );
+        eng_first.prop.propagate_root(&compiled_obj).unwrap();
+        assert!(!eng_first.try_import_hub_incumbent_for_lns());
+
+        let cfg_no_lns = HeuristicConfig {
+            lns_enabled: false,
+            ..cfg.clone()
+        };
+        let mut eng_no_lns = SearchEngine::new_for_portfolio(
+            &model_obj,
+            &compiled_obj,
+            &obj_index,
+            &evaluator_obj,
+            &cfg_no_lns,
+            clock,
+            PortfolioWorker::new(1, &hub),
+        );
+        eng_no_lns.prop.propagate_root(&compiled_obj).unwrap();
+        assert!(!eng_no_lns.try_import_hub_incumbent_for_lns());
+
+        // 4. Valid import: sets `search_incomplete = true`, populates `best_solution` & `lns_state`
+        //    with configured `elite_pool_capacity`.
+        assert!(engine.try_import_hub_incumbent_for_lns());
+        assert!(engine.search_incomplete);
+        assert_eq!(
+            engine.best_solution.as_ref().unwrap().base_values,
+            vec![1, 0, 0]
+        );
+        let lns = engine.lns_state.as_ref().expect("lns_state initialized");
+        assert_eq!(lns.elite_pool.capacity(), 12);
+        assert_eq!(lns.working_values, vec![1, 0, 0]);
+
+        // 5. Once `best_solution.is_some()`, returns false.
+        assert!(!engine.try_import_hub_incumbent_for_lns());
     }
 }

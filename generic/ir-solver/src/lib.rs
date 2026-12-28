@@ -18,9 +18,12 @@ pub mod types;
 #[cfg(test)]
 mod tests;
 
+pub use lns::{DEFAULT_ELITE_POOL_CAPACITY, MAX_ELITE_POOL_CAPACITY};
+#[cfg(not(target_arch = "wasm32"))]
+pub use portfolio::{CooperativeHub, run_cooperative_portfolio};
 pub use search::HeuristicSolver;
 pub use types::{
-    BaseVarVisualState, CancelToken, DEFAULT_AUTO_MAX_THREADS, Epoch, EpochPlan, HeuristicConfig,
-    IncumbentSolution, IrSolverEvent, SolveError, SolveOutcome, SolveStatus, SolverPhase,
-    SolverStats, VisualSnapshot, resolve_portfolio_threads,
+    BaseVarVisualState, CancelToken, CooperativeError, DEFAULT_AUTO_MAX_THREADS, Epoch, EpochPlan,
+    ExactProof, HeuristicConfig, IncumbentSolution, IrSolverEvent, SolveError, SolveOutcome,
+    SolveStatus, SolverPhase, SolverStats, VisualSnapshot, resolve_portfolio_threads,
 };

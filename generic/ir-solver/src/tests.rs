@@ -3615,10 +3615,14 @@ fn lns_snapshots_never_show_erased_level_zero_grid() {
 
 #[test]
 fn elite_pool_preserves_diversity_and_large_ruin_escapes_local_minimum() {
-    use crate::lns::{ELITE_POOL_CAPACITY, ElitePool, LNS_LARGE_RUIN_STAGNANT_ITERS};
+    use crate::lns::{DEFAULT_ELITE_POOL_CAPACITY, ElitePool, LNS_LARGE_RUIN_STAGNANT_ITERS};
 
     // Part A: ElitePool diversity, near-clone replacement, sorted capacity eviction.
-    let mut pool = ElitePool::new(60, 60);
+    assert_eq!(
+        ElitePool::new(60, 60).capacity(),
+        DEFAULT_ELITE_POOL_CAPACITY
+    );
+    let mut pool = ElitePool::with_capacity(5, 60, 60);
     assert_eq!(pool.min_hamming(), 2);
     let root_fixed = vec![false; 60];
 
@@ -3636,7 +3640,7 @@ fn elite_pool_preserves_diversity_and_large_ruin_escapes_local_minimum() {
     assert!((pool.best().unwrap().objective - 90.0).abs() < 1e-12);
     assert_eq!(pool.best().unwrap().values, near_clone);
 
-    // Insert 4 disjoint 4-variable-block entries -> reaches ELITE_POOL_CAPACITY (5), sorted ascending.
+    // Insert 4 disjoint 4-variable-block entries -> reaches capacity (5), sorted ascending.
     let disjoint_objs = [80.0, 60.0, 40.0, 20.0];
     for (idx, &obj) in disjoint_objs.iter().enumerate() {
         let mut vals = vec![0i64; 60];
@@ -3649,7 +3653,7 @@ fn elite_pool_preserves_diversity_and_large_ruin_escapes_local_minimum() {
             "expected disjoint entry #{idx} (obj={obj}) to be accepted"
         );
     }
-    assert_eq!(pool.len(), ELITE_POOL_CAPACITY);
+    assert_eq!(pool.len(), 5);
     let objs_after_5: Vec<f64> = pool.entries().iter().map(|e| e.objective).collect();
     assert_eq!(objs_after_5, vec![20.0, 40.0, 60.0, 80.0, 90.0]);
 
@@ -3659,7 +3663,7 @@ fn elite_pool_preserves_diversity_and_large_ruin_escapes_local_minimum() {
         *v = 1;
     }
     assert!(pool.try_insert(&sixth, 50.0, &root_fixed));
-    assert_eq!(pool.len(), ELITE_POOL_CAPACITY);
+    assert_eq!(pool.len(), 5);
     let objs_after_6: Vec<f64> = pool.entries().iter().map(|e| e.objective).collect();
     assert_eq!(objs_after_6, vec![20.0, 40.0, 50.0, 60.0, 80.0]);
 
@@ -3751,6 +3755,7 @@ fn elite_pool_preserves_diversity_and_large_ruin_escapes_local_minimum() {
         lns_enabled: true,
         max_restarts: Some(1),
         snapshot_interval_ms: 0,
+        elite_pool_capacity: 5,
         ..Default::default()
     };
 
