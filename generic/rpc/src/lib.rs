@@ -11,6 +11,7 @@
 use std::fmt::Debug;
 use std::sync::{Mutex, OnceLock};
 
+use ordered_float::OrderedFloat;
 use serde::de::{self, DeserializeOwned};
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
 
@@ -132,6 +133,10 @@ pub enum ResultMsg<P: AppProtocol> {
     Ack,
     GlobalError(String),
     SolverControl(bool),
+    SolverControlWithIncumbent {
+        keep_going: bool,
+        incumbent: Vec<OrderedFloat<f64>>,
+    },
     StrategyControl(bool),
     App(P::Answer),
 }
@@ -260,4 +265,82 @@ pub fn send_graceful_exit() -> Result<(), RpcError> {
             .send(&CompleteCmdMsg::<NoApp>::GracefulExit.to_text_msg())?;
         Ok(())
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn result_msg_solver_control_with_incumbent_round_trips() {
+        let with_incumbent = ResultMsg::<NoApp>::SolverControlWithIncumbent {
+            keep_going: true,
+            incumbent: vec![OrderedFloat(1.0), OrderedFloat(2.5), OrderedFloat(-3.0)],
+        };
+        let encoded = with_incumbent.to_text_msg();
+        let decoded = ResultMsg::<NoApp>::from_text_msg(&encoded).unwrap();
+        assert_eq!(decoded, with_incumbent);
+
+        let stop_with_empty = ResultMsg::<NoApp>::SolverControlWithIncumbent {
+            keep_going: false,
+            incumbent: vec![],
+        };
+        let encoded = stop_with_empty.to_text_msg();
+        let decoded = ResultMsg::<NoApp>::from_text_msg(&encoded).unwrap();
+        assert_eq!(decoded, stop_with_empty);
+
+        for keep_going in [true, false] {
+            let plain = ResultMsg::<NoApp>::SolverControl(keep_going);
+            let encoded = plain.to_text_msg();
+            let decoded = ResultMsg::<NoApp>::from_text_msg(&encoded).unwrap();
+            assert_eq!(decoded, plain);
+        }
+    }
+
+    #[test]
+    fn solver_progress_data_incumbent_is_fresh_round_trip_and_default() {
+        let fresh = SolverProgressData {
+            best_obj: Some(OrderedFloat(12.5)),
+            best_bound: OrderedFloat(10.0),
+            node_count: 42,
+            solutions_found: 2,
+            incumbent_info: Some(SolverIncumbentInfo {
+                objective: OrderedFloat(12.5),
+                feasible: true,
+            }),
+            incumbent_solution: Some(vec![OrderedFloat(1.0), OrderedFloat(0.0)]),
+            incumbent_is_fresh: true,
+        };
+        let json = serde_json::to_string(&fresh).unwrap();
+        let parsed: SolverProgressData = serde_json::from_str(&json).unwrap();
+        assert_eq!(parsed, fresh);
+        assert!(parsed.incumbent_is_fresh);
+        assert!(parsed.to_string().contains("incumbent=yes"));
+
+        // Omitting `incumbent_is_fresh` from JSON must default to `false` for backward compatibility.
+        let legacy_json = r#"{
+            "best_obj": 12.5,
+            "best_bound": 10.0,
+            "node_count": 50,
+            "solutions_found": 2,
+            "incumbent_info": {"objective": 12.5, "feasible": true},
+            "incumbent_solution": null
+        }"#;
+        let legacy: SolverProgressData = serde_json::from_str(legacy_json).unwrap();
+        assert!(!legacy.incumbent_is_fresh);
+        assert!(legacy.incumbent_solution.is_none());
+        assert!(legacy.incumbent_info.is_some());
+        assert!(legacy.to_string().contains("incumbent=yes"));
+
+        let no_incumbent = SolverProgressData {
+            best_obj: None,
+            best_bound: OrderedFloat(0.0),
+            node_count: 0,
+            solutions_found: 0,
+            incumbent_info: None,
+            incumbent_solution: None,
+            incumbent_is_fresh: false,
+        };
+        assert!(no_incumbent.to_string().contains("incumbent=no"));
+    }
 }

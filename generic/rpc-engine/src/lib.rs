@@ -46,6 +46,115 @@ impl ProgressThrottle {
     }
 }
 
+const DUAL_BOUND_SENTINEL: f64 = 1e30;
+
+/// Filters out non-finite values and CBC's large sentinel bounds (`±1e50` / `COIN_DBL_MAX`).
+fn valid_dual_bound(b: f64) -> Option<f64> {
+    if b.is_finite() && b.abs() < DUAL_BOUND_SENTINEL {
+        Some(b)
+    } else {
+        None
+    }
+}
+
+fn encode_finite_values(
+    var_indices: &[usize],
+    get_val: impl Fn(usize) -> f64,
+) -> Option<Vec<ordered_float::OrderedFloat<f64>>> {
+    let mut out = Vec::with_capacity(var_indices.len());
+    for &i in var_indices {
+        let v = get_val(i);
+        if !v.is_finite() {
+            return None;
+        }
+        out.push(ordered_float::OrderedFloat(v));
+    }
+    Some(out)
+}
+
+/// Encodes a `ConfigData<usize>` in `var_indices` order for JSON RPC transport,
+/// returning `None` if any value is non-finite.
+fn encode_finite_solution(
+    cfg: &collomatique_ilp::ConfigData<usize>,
+    var_indices: &[usize],
+) -> Option<Vec<ordered_float::OrderedFloat<f64>>> {
+    encode_finite_values(var_indices, |i| cfg.get(i).unwrap_or(0.0))
+}
+
+/// Maps `ControlledSolveStatus` losslessly into `SolverStatus`.
+fn map_controlled_status(status: collomatique_ilp::solvers::ControlledSolveStatus) -> SolverStatus {
+    use collomatique_ilp::solvers::ControlledSolveStatus;
+    match status {
+        ControlledSolveStatus::Optimal => SolverStatus::Optimal,
+        ControlledSolveStatus::Infeasible => SolverStatus::Infeasible,
+        ControlledSolveStatus::Stopped(reason) => SolverStatus::Stopped(reason),
+        ControlledSolveStatus::Error => SolverStatus::Error,
+    }
+}
+
+/// Decodes the host's RPC answer to a progress report into a typed `ControlResponse`.
+///
+/// Any transport error or unexpected message stops the solve. A malformed incumbent
+/// (wrong length or non-finite values) is silently dropped without aborting the solve.
+fn decode_control_response<P: AppProtocol>(
+    response: Result<ResultMsg<P>, collomatique_rpc::RpcError>,
+    var_indices: &[usize],
+) -> collomatique_ilp::solvers::ControlResponse<usize> {
+    use collomatique_ilp::solvers::ControlResponse;
+    match response {
+        Ok(ResultMsg::SolverControl(keep_going)) => ControlResponse {
+            keep_going,
+            inject_incumbent: None,
+        },
+        Ok(ResultMsg::SolverControlWithIncumbent {
+            keep_going,
+            incumbent,
+        }) => {
+            let inject_incumbent = if keep_going
+                && incumbent.len() == var_indices.len()
+                && incumbent.iter().all(|v| v.into_inner().is_finite())
+            {
+                let raw: Vec<f64> = incumbent.into_iter().map(|v| v.into_inner()).collect();
+                Some(collomatique_ilp::solution_to_config_data(&raw, var_indices))
+            } else {
+                None
+            };
+            ControlResponse {
+                keep_going,
+                inject_incumbent,
+            }
+        }
+        _ => ControlResponse::stop(),
+    }
+}
+
+/// Computes the final reported dual bound from the solver's terminal bound and the last
+/// callback bound, handling 0-node `Optimal` solves and clamping floating-point drift
+/// against `obj_value` (`b.min(obj)` for `Minimize`, `b.max(obj)` for `Maximize`).
+fn finalize_best_bound(
+    status: &SolverStatus,
+    obj_sense: collomatique_ilp::ObjectiveSense,
+    result_best_bound: Option<f64>,
+    last_best_bound: Option<f64>,
+    obj_value: Option<f64>,
+) -> Option<f64> {
+    use collomatique_ilp::ObjectiveSense;
+
+    let candidate = result_best_bound
+        .and_then(valid_dual_bound)
+        .or_else(|| last_best_bound.and_then(valid_dual_bound));
+
+    match (candidate, status, obj_value.filter(|v| v.is_finite())) {
+        (Some(b), _, Some(obj)) => Some(match obj_sense {
+            ObjectiveSense::Minimize => b.min(obj),
+            ObjectiveSense::Maximize => b.max(obj),
+        }),
+        (None, SolverStatus::Optimal, Some(obj)) => Some(obj),
+        (Some(b), _, None) => Some(b),
+        (None, _, _) => None,
+    }
+}
+
 pub fn send_exit() {
     // The last thing this process does, so there is nothing left to abandon if
     // it fails; the host learns the same thing from the channel closing.
@@ -60,10 +169,10 @@ pub fn send_exit() {
 fn solve_ilp<P: AppProtocol>(serialized: SerializedIlpProblem) -> Result<(), anyhow::Error> {
     use collomatique_ilp::solvers::collo_cbc::ColloCbcSolver;
     use collomatique_ilp::solvers::{
-        IncumbentTimeLimitSolverModel, ProgressBounds, ProgressIncumbentData,
-        ProgressIncumbentInfo, ProgressStats, Solver, WarmSolver,
+        ControlResponse, ProgressBounds, ProgressIncumbentData, ProgressIncumbentInfo,
+        ProgressStats, Solver, WarmSolver,
     };
-    use collomatique_ilp::{DefaultRepr, ProblemBuilder};
+    use collomatique_ilp::{DefaultRepr, ObjectiveSense, ProblemBuilder};
     use ordered_float::OrderedFloat;
 
     let t_decode = std::time::Instant::now();
@@ -78,6 +187,7 @@ fn solve_ilp<P: AppProtocol>(serialized: SerializedIlpProblem) -> Result<(), any
     eprintln!("Problem built ({:.2?})", t_build.elapsed());
 
     let solver = ColloCbcSolver::with_disable_logging(request.disable_logging);
+    let obj_sense = problem.get_objective().get_sense();
 
     let num_vars = problem.get_variables().len();
     let var_indices: Vec<usize> = (0..num_vars).collect();
@@ -91,7 +201,7 @@ fn solve_ilp<P: AppProtocol>(serialized: SerializedIlpProblem) -> Result<(), any
     };
     eprintln!("Solver model built ({:.2?})", t_model.elapsed());
 
-    let mut last_best_bound = 0.0f64;
+    let mut last_best_bound: Option<f64> = None;
     let mut last_node_count = 0u64;
 
     let mut throttle = ProgressThrottle::new();
@@ -101,67 +211,95 @@ fn solve_ilp<P: AppProtocol>(serialized: SerializedIlpProblem) -> Result<(), any
 
     eprintln!("Solving...");
     let t_solve = std::time::Instant::now();
-    // Both time limits are enforced by the solver itself; the callback only reports
-    // progress and relays the parent's stop request.
-    let result = model.solve_with_time_limits(
+    // Both time limits are enforced by the solver itself; the callback reports
+    // progress, relays the parent's stop request, and forwards any live-injected
+    // incumbent back into CBC.
+    let result = model.solve_with_time_limits_and_control(
         request.time_limit,
         request.incumbent_time_limit,
         |progress| {
             // These two feed the final result, so they track every event
             // whether or not it is reported upstream.
-            last_best_bound = progress.best_bound();
+            if let Some(b) = valid_dual_bound(progress.best_bound()) {
+                last_best_bound = Some(b);
+            }
             last_node_count = progress.nodes();
 
-            if !throttle.should_send(std::time::Instant::now(), progress.incumbent_is_fresh()) {
-                return last_control;
+            let is_fresh = progress.incumbent_is_fresh();
+            if !throttle.should_send(std::time::Instant::now(), is_fresh) {
+                return ControlResponse {
+                    keep_going: last_control,
+                    inject_incumbent: None,
+                };
             }
 
+            // Early tick events can carry `-f64::INFINITY`, which JSON would
+            // serialize as `null` and fail to decode. Fall back to a finite
+            // CBC-style sentinel until a real dual bound arrives.
+            let wire_bound = last_best_bound.unwrap_or(match obj_sense {
+                ObjectiveSense::Minimize => -1e50,
+                ObjectiveSense::Maximize => 1e50,
+            });
+
+            let incumbent_solution = if is_fresh {
+                progress
+                    .incumbent_data()
+                    .and_then(|cfg| encode_finite_solution(cfg, &var_indices))
+            } else {
+                None
+            };
+
             let progress_data = SolverProgressData {
-                best_obj: progress.best_objective().map(OrderedFloat),
-                best_bound: OrderedFloat(progress.best_bound()),
+                best_obj: progress
+                    .best_objective()
+                    .filter(|v| v.is_finite())
+                    .map(OrderedFloat),
+                best_bound: OrderedFloat(wire_bound),
                 node_count: progress.nodes(),
                 solutions_found: progress.solutions(),
-                incumbent_info: progress.incumbent_info().map(|info| SolverIncumbentInfo {
-                    objective: OrderedFloat(info.objective),
-                    feasible: info.feasible,
-                }),
-                incumbent_solution: progress.incumbent_data().map(|cfg| {
-                    var_indices
-                        .iter()
-                        .map(|&i| OrderedFloat(cfg.get(i).unwrap_or(0.0)))
-                        .collect()
-                }),
+                incumbent_info: progress
+                    .incumbent_info()
+                    .filter(|info| info.objective.is_finite())
+                    .map(|info| SolverIncumbentInfo {
+                        objective: OrderedFloat(info.objective),
+                        feasible: info.feasible,
+                    }),
+                incumbent_is_fresh: is_fresh && incumbent_solution.is_some(),
+                incumbent_solution,
             };
 
             let response = send_command(CmdMsg::<P>::Solver(SolverMsg::Progress(progress_data)));
-            last_control = matches!(response, Ok(ResultMsg::SolverControl(true)));
-            last_control
+            let control = decode_control_response(response, &var_indices);
+            last_control = control.keep_going;
+            control
         },
     );
 
     eprintln!("Solve finished ({:.2?})", t_solve.elapsed());
 
     let t_encode = std::time::Instant::now();
-    let status = match result.stopped {
-        Some(reason) => SolverStatus::Stopped(reason),
-        None if result.config.is_some() => SolverStatus::Optimal,
-        None => SolverStatus::Infeasible,
-    };
+    let status = map_controlled_status(result.status);
 
-    let obj_value = result.config.as_ref().map(|c| OrderedFloat(c.eval()));
+    let obj_value_f64 = result
+        .config
+        .as_ref()
+        .map(|c| c.eval())
+        .filter(|v| v.is_finite());
+    let obj_value = obj_value_f64.map(OrderedFloat);
 
-    let best_bound = if last_node_count > 0 || obj_value.is_some() {
-        Some(OrderedFloat(last_best_bound))
-    } else {
-        None
-    };
+    let best_bound = finalize_best_bound(
+        &status,
+        obj_sense,
+        result.best_bound,
+        last_best_bound,
+        obj_value_f64,
+    )
+    .map(OrderedFloat);
 
-    let solution = result.config.map(|config| {
-        var_indices
-            .iter()
-            .map(|&i| OrderedFloat(config.get(i).unwrap_or(0.0)))
-            .collect::<Vec<_>>()
-    });
+    let solution = result
+        .config
+        .as_ref()
+        .and_then(|config| encode_finite_values(&var_indices, |i| config.get(i).unwrap_or(0.0)));
 
     let result_data = SolverResultData {
         status,

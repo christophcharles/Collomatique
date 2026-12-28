@@ -59,6 +59,8 @@ pub struct SolverProgressData {
     pub solutions_found: u64,
     pub incumbent_info: Option<SolverIncumbentInfo>,
     pub incumbent_solution: Option<Vec<OrderedFloat<f64>>>,
+    #[serde(default)]
+    pub incumbent_is_fresh: bool,
 }
 
 impl fmt::Display for SolverProgressData {
@@ -74,7 +76,7 @@ impl fmt::Display for SolverProgressData {
             self.best_bound.into_inner(),
             self.node_count,
             self.solutions_found,
-            if self.incumbent_solution.is_some() {
+            if self.incumbent_solution.is_some() || self.incumbent_info.is_some() {
                 "yes"
             } else {
                 "no"
