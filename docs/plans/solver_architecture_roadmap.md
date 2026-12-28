@@ -1,6 +1,6 @@
 # Rapport d'architecture et feuille de route (`solver_revamp`)
 
-*Date : 28 décembre 2026 — État de référence : branche `new_solver` (commit `8188fd35`, post-Plans 4 & 4b).*
+*Date : 28 décembre 2026 — État de référence : branche `new_solver` (commit `fa284a7a`, post-Plans 4, 4b & 4c).*
 
 ### État d'avancement global
 
@@ -11,8 +11,9 @@
 | **Plan 3** — `SolveConfig::build_ir`, `DependencyGraph`/`filter`/`objectify`/`IrModelDesc`, Export MPS direct, frontière `ConfiguredIrModel` | `docs/plans/plan3_solve_config_ir.md` | ✅ Terminé |
 | **Plan 4** — Solveur heuristique incrémental (`generic/ir-solver`, par époques) + Miniature temps réel GTK4 (bouton dédié) | `docs/plans/plan4_heuristic_solver_minimap.md` | ✅ Terminé |
 | **Plan 4b** — Renforcement heuristique & presolve générique (`wdeg` aging, MRV demandes, LCV, coupes agrégées, CBJ) | `docs/plans/plan4b_ir_solver_heuristics.md` | ✅ Terminé |
-| **Plan 4c** — Optimisation *anytime* par LNS (*Ruin & Recreate*) post-incumbent dans `generic/ir-solver` | `docs/plans/plan4c_ir_solver_lns.md` | ⏳ Prochaine étape |
-| **Plan 5** — Backend CoinCBC direct sur `IrModel` (+ warm-start depuis `ir-solver` poli par LNS) | *À rédiger* | 📋 Planifié |
+| **Plan 4c** — Optimisation *anytime* par LNS (*Ruin & Recreate*) post-incumbent dans `generic/ir-solver` | `docs/plans/plan4c_ir_solver_lns.md` | ✅ Terminé |
+| **Plan 4d** — ILS (*Large Ruin* + Pool Élite) & Portefeuille multi-graines coopératif | `docs/plans/plan4d_ir_solver_ils_portfolio.md` | ⏳ Prochaine étape |
+| **Plan 5** — Backend CoinCBC direct sur `IrModel` (+ warm-start depuis `ir-solver` poli par LNS/ILS) | *À rédiger* | 📋 Planifié |
 | **Plan 6** — Bascule complète & suppression de l'ancien moteur (`strategies`, `lower_to_modeler_model`) | *À rédiger* | 📋 Planifié |
 
 Ce document conserve l'analyse d'origine post-Plan 1 (sections 1 à 4, annotées de ce qui a été réglé aux Plans 2 et 3), puis présente l'architecture cible (section 5) et la feuille de route à jour (section 6).
@@ -394,16 +395,23 @@ Chaque phase ci-dessous forme un **plan autonome**, livrable et mergé propremen
 
 ---
 
-### Plan 4c — Optimisation *anytime* par LNS (*Ruin & Recreate*) post-incumbent — ⏳ Prochaine étape
+### Plan 4c — Optimisation *anytime* par LNS (*Ruin & Recreate*) post-incumbent — ✅ Terminé
 
 *Plan détaillé : `docs/plans/plan4c_ir_solver_lns.md`.*
 
-**Objectif** : remplacer les redémarrages aléatoires destructifs post-incumbent par une boucle **ALNS (*Adaptive Large Neighborhood Search*)** 100 % générique et zéro allocation dans `generic/ir-solver`, pour faire baisser rapidement le score en mode *anytime* (et produire un warm-start de haute qualité pour le Plan 5).
+- Contrats publics (`SolverPhase`, `lns_enabled`, `lns_repair_backtrack_budget`, `lns_iterations`, `lns_improvements`, rétrocompatibles `serde`), CSR complets dans `ObjectiveIndex` (`all_var_atoms`, `atom_vars`, `atom_epochs`, `best_contrib`, `eval_var_all_atoms`), et télémétrie LNS légère dans `ir_solver::Dialog`.
+- Module `lns.rs` zéro-allocation (scoring exact des points chauds, 3 opérateurs génériques `EpochWindow` / `HotspotCluster` à couplage 1–2 sauts / `DistantEpochPair`, adaptation ALNS).
+- Moteur de réparation réversible au niveau `LNS_PIN_LEVEL = 1` dans `SearchEngine` avec snapshots émis au niveau d'épinglage, restauration bit-exacte niveau 0 et validation comparative sur synthétiques + Hogwarts (`-1 460` pts groupes fixés et `-1 376` pts groupes libres en 3 s, 0 surcoût en faisabilité pure).
 
-- **Contrats & index objectif complet (4c.1)** : ajout de `SolverPhase` (`Constructive` / `Lns`), compteurs `lns_iterations`/`lns_improvements`, enrichissement CSR d'`ObjectiveIndex` (`all_var_atoms`, `atom_vars`, `atom_epochs`, `best_contrib`) + `eval_var_all_atoms`, et affichage léger de phase/compteurs dans `ir_solver::Dialog`.
-- **Scoring de points chauds & portefeuille de destruction (4c.2)** : regret exact par atome/époque/inter-époque/variable, et 3 opérateurs génériques (`EpochWindow`, `HotspotCluster` à couplage 1–2 sauts pour découvrir des chaînes d'éjection à 0 % de marge, `DistantEpochPair` pour les rotations longue portée) pilotés par ALNS.
-- **Réparation réversible & boucle *anytime* (4c.3)** : épinglage en lot au niveau dédié `LNS_PIN_LEVEL = 1`, réparation multi-solutions bornée réutilisant `Propagator`/`BoundTrail`/`SearchEngine` avec visibilité complète sur les époques futures épinglées, acceptation sur plateaux (`working_values` vs `best_solution`), échappements constructifs périodiques et restauration bit-exacte niveau 0.
-- **Validation & comparatif *anytime* (4c.4–4c.5)** : tests de sûreté/réversibilité, benchmarks synthétiques `IrBuilder` (`lns_enabled: true` vs `false`), et mesures `1st / 1s / 3s` sur `examples/hogwarts.collomatique`, `synthetic_48s` et `tight_coupled_synthetic_33s`.
+---
+
+### Plan 4d — ILS (*Large Ruin* + Pool Élite) & Portefeuille multi-graines coopératif — ⏳ Prochaine étape
+
+*Plan détaillé : `docs/plans/plan4d_ir_solver_ils_portfolio.md`.*
+
+- **ILS + Pool Élite (`4d.1`)** : pool élite des 5 meilleures solutions distinctes (filtre Hamming) + opérateur *Large Ruin* (25–35 % des époques, budget `4×`) remplaçant les redémarrages complets trop fréquents (échappement constructif réservé aux stagnations profondes).
+- **Portefeuille multi-graines coopératif (`4d.2`)** : module `portfolio.rs` natif (`#[cfg(not(target_arch = "wasm32"))]`, `std::thread::scope`, zéro nouvelle dépendance) partageant en lecture seule `CompiledProblem`/`ObjectiveIndex`/`CompiledEvaluator`, avec `SharedEliteHub`, arrêt coopératif en mode 1re solution et snapshots suivis sur le worker leader.
+- **Intégration GTK4 & benchmarks (`4d.3–4d.4`)** : option discrète `Threads` (`Auto` / `1` / `2` / `4`) dans `ConfigExtension`, affichage discret dans la ligne debug et comparatifs `1 thread` vs `4 threads`.
 
 ---
 
