@@ -187,6 +187,65 @@ pub struct TimeLimitsSolution<'a, V: UsableData, C: UsableData, P: ProblemRepr<V
     pub stopped: Option<StopReason>,
 }
 
+/// Response from a controlled progress callback that can both stop the solve
+/// and inject an external incumbent into an active search.
+#[derive(Debug, Clone)]
+pub struct ControlResponse<V: UsableData> {
+    /// Whether the solver should keep running (`false` requests a stop).
+    pub keep_going: bool,
+    /// Optional external incumbent to inject into the active solve.
+    pub inject_incumbent: Option<ConfigData<V>>,
+}
+
+impl<V: UsableData> ControlResponse<V> {
+    pub fn continue_solving() -> Self {
+        Self {
+            keep_going: true,
+            inject_incumbent: None,
+        }
+    }
+
+    pub fn stop() -> Self {
+        Self {
+            keep_going: false,
+            inject_incumbent: None,
+        }
+    }
+
+    pub fn inject_and_continue(incumbent: ConfigData<V>) -> Self {
+        Self {
+            keep_going: true,
+            inject_incumbent: Some(incumbent),
+        }
+    }
+}
+
+/// Exact terminal status of a controlled solve.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+pub enum ControlledSolveStatus {
+    /// Proven optimal.
+    Optimal,
+    /// Proven infeasible.
+    Infeasible,
+    /// Stopped before proof (by callback or time limit).
+    Stopped(StopReason),
+    /// Solver-reported error (e.g. numerical trouble).
+    Error,
+}
+
+/// Result of a controlled solve, carrying exact terminal status, incumbent,
+/// and final dual bound in problem objective space (including any constant).
+pub struct ControlledSolveSolution<'a, V: UsableData, C: UsableData, P: ProblemRepr<V>> {
+    /// Exact terminal status reported by the solver.
+    pub status: ControlledSolveStatus,
+    /// The best feasible solution found, if any.
+    pub config: Option<FeasibleConfig<'a, V, C, P>>,
+    /// Final dual bound in problem objective space (including any objective
+    /// constant), when finite and non-sentinel.
+    pub best_bound: Option<f64>,
+}
+
 /// A model that supports a time limit counted from the *first incumbent*,
 /// alongside the usual limit counted from the start of the solve.
 ///

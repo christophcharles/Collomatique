@@ -11,14 +11,18 @@
 #include <ClpSimplex.hpp>
 #include <CbcModel.hpp>
 #include <CbcEventHandler.hpp>
+#include <CbcHeuristic.hpp>
 #include <CbcSolver.hpp>
 #include <CoinPackedMatrix.hpp>
 #include <CglPreProcess.hpp>
 
+#include <atomic>
 #include <cmath>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <memory>
+#include <mutex>
 #include <set>
 #include <string>
 #include <utility>
@@ -256,6 +260,344 @@ static const char* event_name(CbcEventHandler::CbcEvent e) {
     }
 }
 
+struct ExternalIncumbentMailbox {
+    std::mutex mu;
+    std::atomic<uint64_t> generation{0};
+    std::vector<double> orig_solution;
+    const CglPreProcess* cached_pre_ptr = nullptr;
+    std::vector<int> cached_pre_orig_cols;
+    uint64_t accepted_count = 0;
+
+    // Capture cbcPreProcessPointer->originalColumns() BEFORE any postProcess()
+    // call. CglPreProcess.hpp warns that calling originalColumns() after
+    // postProcess() just returns 0, 1, 2, ...
+    void ensure_preprocess_cols_cached() {
+        if (!cbcPreProcessPointer)
+            return;
+        std::lock_guard<std::mutex> lock(mu);
+        if (cached_pre_ptr == cbcPreProcessPointer)
+            return;
+        int num_solvers = cbcPreProcessPointer->numberSolvers();
+        const OsiSolverInterface* preprocessed =
+            (num_solvers > 0) ? cbcPreProcessPointer->modifiedModel(num_solvers - 1) : nullptr;
+        if (!preprocessed)
+            return;
+        const int n = preprocessed->getNumCols();
+        if (n < 0)
+            return;
+        if (n == 0) {
+            cached_pre_orig_cols.clear();
+            cached_pre_ptr = cbcPreProcessPointer;
+            return;
+        }
+        const int* oc = cbcPreProcessPointer->originalColumns();
+        if (!oc)
+            return;
+        cached_pre_orig_cols.assign(oc, oc + n);
+        cached_pre_ptr = cbcPreProcessPointer;
+        if (debug_events()) {
+            std::cout << "collo_cbc[dbg] cached CglPreProcess originalColumns: ptr="
+                      << (const void*)cached_pre_ptr
+                      << " preprocessed_cols=" << n << std::endl;
+        }
+    }
+};
+
+class ColloMailboxHeuristic : public CbcHeuristic {
+public:
+    ColloMailboxHeuristic()
+        : CbcHeuristic(),
+          mailbox_(nullptr),
+          orig_num_cols_(0),
+          last_seen_gen_(0) {
+        setWhen(3);
+        setWhereFrom(31);
+    }
+
+    ColloMailboxHeuristic(
+        CbcModel& model,
+        ExternalIncumbentMailbox* mailbox,
+        int32_t orig_num_cols
+    )
+        : CbcHeuristic(model),
+          mailbox_(mailbox),
+          orig_num_cols_(orig_num_cols),
+          last_seen_gen_(0) {
+        setWhen(3);
+        setWhereFrom(31);
+    }
+
+    ColloMailboxHeuristic(const ColloMailboxHeuristic& rhs)
+        : CbcHeuristic(rhs),
+          mailbox_(rhs.mailbox_),
+          orig_num_cols_(rhs.orig_num_cols_),
+          last_seen_gen_(rhs.last_seen_gen_) {}
+
+    ColloMailboxHeuristic& operator=(const ColloMailboxHeuristic& rhs) {
+        if (this != &rhs) {
+            CbcHeuristic::operator=(rhs);
+            mailbox_ = rhs.mailbox_;
+            orig_num_cols_ = rhs.orig_num_cols_;
+            last_seen_gen_ = rhs.last_seen_gen_;
+        }
+        return *this;
+    }
+
+    ~ColloMailboxHeuristic() override {}
+
+    CbcHeuristic* clone() const override {
+        if (debug_events()) {
+            std::cout << "collo_cbc[dbg] ColloMailboxHeuristic::clone from " << (const void*)this
+                      << " model=" << (const void*)model_ << std::endl;
+        }
+        return new ColloMailboxHeuristic(*this);
+    }
+
+    void setModel(CbcModel* model) override {
+        CbcHeuristic::setModel(model);
+        last_seen_gen_ = 0;
+        if (mailbox_)
+            mailbox_->ensure_preprocess_cols_cached();
+        if (debug_events()) {
+            std::cout << "collo_cbc[dbg] ColloMailboxHeuristic::setModel " << (const void*)this
+                      << " model=" << (const void*)model << std::endl;
+        }
+    }
+
+    void resetModel(CbcModel* model) override {
+        model_ = model;
+        last_seen_gen_ = 0;
+        if (mailbox_)
+            mailbox_->ensure_preprocess_cols_cached();
+        if (debug_events()) {
+            std::cout << "collo_cbc[dbg] ColloMailboxHeuristic::resetModel " << (const void*)this
+                      << " model=" << (const void*)model << std::endl;
+        }
+    }
+
+    bool shouldHeurRun(int whereFrom) override {
+        if (!mailbox_ || when_ == 0)
+            return false;
+        if (model_ && (model_->specialOptions() & 2048) != 0)
+            return false;
+        uint64_t g = mailbox_->generation.load(std::memory_order_acquire);
+        bool run = (g != last_seen_gen_);
+        if (debug_events() && run) {
+            std::cout << "collo_cbc[dbg] ColloMailboxHeuristic::shouldHeurRun whereFrom="
+                      << whereFrom << " gen=" << g << " last=" << last_seen_gen_
+                      << " model=" << (const void*)model_ << std::endl;
+        }
+        return run;
+    }
+
+    int solution(double& objectiveValue, double* newSolution) override {
+        if (!mailbox_ || when_ == 0)
+            return 0;
+        if (mailbox_->generation.load(std::memory_order_acquire) == last_seen_gen_)
+            return 0;
+
+        if (debug_events()) {
+            std::cout << "collo_cbc[dbg] ColloMailboxHeuristic::solution enter model="
+                      << (const void*)model_
+                      << " specialOptions=" << (model_ ? model_->specialOptions() : -1)
+                      << " cont=" << (model_ ? (const void*)model_->continuousSolver() : nullptr)
+                      << " objVal=" << objectiveValue << std::endl;
+        }
+
+        // Guard BEFORE consuming `last_seen_gen_`: ignore nested heuristic
+        // sub-MIPs (specialOptions() & 2048) and early root calls before
+        // continuousSolver() is ready.
+        if (!model_ || !newSolution || (model_->specialOptions() & 2048) != 0 ||
+            model_->continuousSolver() == nullptr) {
+            return 0;
+        }
+
+        mailbox_->ensure_preprocess_cols_cached();
+
+        uint64_t gen = 0;
+        std::vector<double> orig_sol;
+        const CglPreProcess* pre_ptr = nullptr;
+        std::vector<int> pre_orig_cols;
+        {
+            std::lock_guard<std::mutex> lock(mailbox_->mu);
+            gen = mailbox_->generation.load(std::memory_order_relaxed);
+            if (gen == last_seen_gen_ ||
+                static_cast<int32_t>(mailbox_->orig_solution.size()) != orig_num_cols_) {
+                return 0;
+            }
+            orig_sol = mailbox_->orig_solution;
+            pre_ptr = mailbox_->cached_pre_ptr;
+            pre_orig_cols = mailbox_->cached_pre_orig_cols;
+        }
+        last_seen_gen_ = gen;
+
+        const int model_num_cols = model_->getNumCols();
+        if (model_num_cols <= 0)
+            return 0;
+
+        // Build mapping: model_ column index -> original column index (or -1
+        // for synthetic columns such as preprocessing clique slacks).
+        std::vector<int> col_map(model_num_cols);
+        for (int c = 0; c < model_num_cols; c++)
+            col_map[c] = c;
+
+        if (cbcPreProcessPointer) {
+            int num_solvers = cbcPreProcessPointer->numberSolvers();
+            const OsiSolverInterface* preprocessed =
+                (num_solvers > 0) ? cbcPreProcessPointer->modifiedModel(num_solvers - 1) : nullptr;
+            if (!preprocessed || pre_ptr != cbcPreProcessPointer ||
+                static_cast<int>(pre_orig_cols.size()) != preprocessed->getNumCols()) {
+                return 0;
+            }
+
+            const CbcModel* m = model_;
+            while (m->getNumCols() != preprocessed->getNumCols()) {
+                const CbcModel* parent = m->parentModel();
+                const int* oc = m->originalColumns();
+                if (!parent || !oc)
+                    return 0;
+                const int parent_n = parent->getNumCols();
+                for (int& mapped : col_map) {
+                    if (mapped < 0 || mapped >= m->getNumCols())
+                        return 0;
+                    int pj = oc[mapped];
+                    if (pj < 0 || pj >= parent_n)
+                        return 0;
+                    mapped = pj;
+                }
+                m = parent;
+            }
+
+            const int pre_n = static_cast<int>(pre_orig_cols.size());
+            for (int& mapped : col_map) {
+                if (mapped < 0 || mapped >= pre_n)
+                    return 0;
+                int orig_j = pre_orig_cols[mapped];
+                if (orig_j >= 0 && orig_j < orig_num_cols_) {
+                    mapped = orig_j;
+                } else {
+                    mapped = -1;
+                }
+            }
+        } else {
+            const CbcModel* m = model_;
+            while (m->getNumCols() != orig_num_cols_) {
+                const CbcModel* parent = m->parentModel();
+                const int* oc = m->originalColumns();
+                if (!parent || !oc)
+                    return 0;
+                const int parent_n = parent->getNumCols();
+                for (int& mapped : col_map) {
+                    if (mapped < 0 || mapped >= m->getNumCols())
+                        return 0;
+                    int pj = oc[mapped];
+                    if (pj < 0 || pj >= parent_n)
+                        return 0;
+                    mapped = pj;
+                }
+                m = parent;
+            }
+        }
+
+        // Clone continuousSolver() (global bounds, never node-local solver()).
+        const OsiSolverInterface* cont = model_->continuousSolver();
+        std::unique_ptr<OsiClpSolverInterface> clone(
+            dynamic_cast<OsiClpSolverInterface*>(cont ? cont->clone() : nullptr));
+        if (!clone)
+            return 0;
+
+        const int n = clone->getNumCols();
+        if (n != model_num_cols)
+            return 0;
+
+        // Fix mapped integer columns only; leave continuous columns and
+        // preprocessing slacks free so Clp computes an optimal feasible completion.
+        for (int c = 0; c < n; c++) {
+            int orig_j = col_map[c];
+            if (orig_j < 0 || orig_j >= orig_num_cols_)
+                continue;
+            if (!clone->isInteger(c))
+                continue;
+            double raw = orig_sol[orig_j];
+            if (!std::isfinite(raw))
+                return 0;
+            double val = std::floor(raw + 0.5);
+            double lo = clone->getColLower()[c];
+            double hi = clone->getColUpper()[c];
+            if (val < lo - 1e-6 || val > hi + 1e-6)
+                return 0;
+            double clamped = val;
+            if (clamped < lo)
+                clamped = lo;
+            if (clamped > hi)
+                clamped = hi;
+            clone->setColBounds(c, clamped, clamped);
+        }
+
+        ClpSimplex* lp = clone->getModelPtr();
+        if (!lp)
+            return 0;
+        clone->messageHandler()->setLogLevel(0);
+        lp->setLogLevel(0);
+        lp->allSlackBasis();
+        lp->initialSolve();
+        if (!lp->isProvenOptimal())
+            return 0;
+        lp->computeObjectiveValue(false);
+
+        const double* sol_ptr = clone->getColSolution();
+        if (!sol_ptr)
+            return 0;
+        std::vector<double> cand(sol_ptr, sol_ptr + n);
+        for (int i = 0; i < n; i++) {
+            if (!std::isfinite(cand[i]))
+                return 0;
+            if (clone->isInteger(i)) {
+                double rounded = std::floor(cand[i] + 0.5);
+                if (std::fabs(cand[i] - rounded) > 1e-6)
+                    return 0;
+                cand[i] = rounded;
+            }
+        }
+
+        double cand_obj = clone->getObjValue() * model_->getObjSense();
+        double checked = model_->checkSolution(objectiveValue, cand.data(), 0, cand_obj);
+        if (std::isfinite(checked) && checked < objectiveValue - 1e-7) {
+            std::memcpy(newSolution, cand.data(), static_cast<size_t>(n) * sizeof(double));
+            objectiveValue = checked;
+            uint64_t total_accepted = 0;
+            {
+                std::lock_guard<std::mutex> lock(mailbox_->mu);
+                mailbox_->accepted_count++;
+                total_accepted = mailbox_->accepted_count;
+            }
+            if (debug_events()) {
+                std::cout << "collo_cbc[dbg] ColloMailboxHeuristic accepted gen=" << gen
+                          << " checked=" << checked
+                          << " total_accepted=" << total_accepted
+                          << " model=" << (const void*)model_
+                          << std::endl;
+            }
+            return 1;
+        }
+
+        if (debug_events()) {
+            std::cout << "collo_cbc[dbg] ColloMailboxHeuristic rejected gen=" << gen
+                      << " cand_obj=" << cand_obj
+                      << " checked=" << checked
+                      << " cutoff=" << objectiveValue
+                      << " model=" << (const void*)model_
+                      << std::endl;
+        }
+        return 0;
+    }
+
+private:
+    ExternalIncumbentMailbox* mailbox_;
+    int32_t orig_num_cols_;
+    uint64_t last_seen_gen_;
+};
+
 class ColloEventHandler : public CbcEventHandler {
 public:
     ColloCbcCallback callback_;
@@ -291,24 +633,27 @@ public:
     // Until the first treeStatus, the top-level model is authoritative — that is
     // where the root incumbent comes from.
     const CbcModel** search_model_;
+    ExternalIncumbentMailbox* mailbox_;
 
     ColloEventHandler()
         : CbcEventHandler(), callback_(nullptr), user_data_(nullptr),
           orig_solver_(nullptr), orig_num_cols_(0), stop_requested_(nullptr),
-          search_model_(nullptr) {}
+          search_model_(nullptr), mailbox_(nullptr) {}
 
     ColloEventHandler(CbcModel* model, ColloCbcCallback cb, void* ud,
                       const OsiSolverInterface* orig_solver, int32_t orig_num_cols,
-                      bool* stop_requested, const CbcModel** search_model)
+                      bool* stop_requested, const CbcModel** search_model,
+                      ExternalIncumbentMailbox* mailbox)
         : CbcEventHandler(model), callback_(cb), user_data_(ud),
           orig_solver_(orig_solver), orig_num_cols_(orig_num_cols),
-          stop_requested_(stop_requested), search_model_(search_model) {}
+          stop_requested_(stop_requested), search_model_(search_model),
+          mailbox_(mailbox) {}
 
     ColloEventHandler(const ColloEventHandler& rhs)
         : CbcEventHandler(rhs), callback_(rhs.callback_), user_data_(rhs.user_data_),
           orig_solver_(rhs.orig_solver_), orig_num_cols_(rhs.orig_num_cols_),
           seen_solutions_(rhs.seen_solutions_), stop_requested_(rhs.stop_requested_),
-          search_model_(rhs.search_model_) {}
+          search_model_(rhs.search_model_), mailbox_(rhs.mailbox_) {}
 
     ColloEventHandler& operator=(const ColloEventHandler& rhs) {
         if (this != &rhs) {
@@ -320,6 +665,7 @@ public:
             seen_solutions_ = rhs.seen_solutions_;
             stop_requested_ = rhs.stop_requested_;
             search_model_ = rhs.search_model_;
+            mailbox_ = rhs.mailbox_;
         }
         return *this;
     }
@@ -337,6 +683,11 @@ public:
     }
 
     CbcAction event(CbcEvent whichEvent) override {
+        // Cache CglPreProcess::originalColumns() before any postProcess() call
+        // (and before any authoritative filtering).
+        if (mailbox_)
+            mailbox_->ensure_preprocess_cols_cached();
+
         // Trace every event as it arrives, so what CBC fires stays
         // distinguishable from what we pass on (the "reported" line below).
         // `model` is printed as a pointer: CbcMain1 runs branch and bound on a
@@ -493,6 +844,26 @@ struct ColloCbcModel {
     std::vector<double> solution;
     bool has_solution;
     int32_t log_level;
+
+    std::mutex mailbox_mu;
+    ExternalIncumbentMailbox* active_mailbox;
+};
+
+struct ActiveMailboxGuard {
+    ColloCbcModel* model;
+
+    ActiveMailboxGuard(ColloCbcModel* m, ExternalIncumbentMailbox* mb) : model(m) {
+        std::lock_guard<std::mutex> lock(model->mailbox_mu);
+        model->active_mailbox = mb;
+    }
+
+    ~ActiveMailboxGuard() {
+        std::lock_guard<std::mutex> lock(model->mailbox_mu);
+        model->active_mailbox = nullptr;
+    }
+
+    ActiveMailboxGuard(const ActiveMailboxGuard&) = delete;
+    ActiveMailboxGuard& operator=(const ActiveMailboxGuard&) = delete;
 };
 
 extern "C" {
@@ -520,6 +891,7 @@ ColloCbcModel* collo_cbc_new(void) {
     model->node_count = 0;
     model->has_solution = false;
     model->log_level = -1;
+    model->active_mailbox = nullptr;
     return model;
 }
 
@@ -578,6 +950,32 @@ void collo_cbc_set_mip_start(ColloCbcModel* m, const double* values, int32_t num
     m->has_mip_start = true;
 }
 
+int collo_cbc_inject_incumbent(ColloCbcModel* m, const double* values, int32_t num_cols) {
+    if (!m || (!values && num_cols > 0) || num_cols != m->num_cols || num_cols < 0)
+        return -1;
+    // Strict lock order: m->mailbox_mu -> mb->mu.
+    std::lock_guard<std::mutex> m_lock(m->mailbox_mu);
+    ExternalIncumbentMailbox* mb = m->active_mailbox;
+    if (!mb)
+        return -1;
+    uint64_t new_gen = 0;
+    {
+        std::lock_guard<std::mutex> mb_lock(mb->mu);
+        if (num_cols > 0) {
+            mb->orig_solution.assign(values, values + num_cols);
+        } else {
+            mb->orig_solution.clear();
+        }
+        new_gen = mb->generation.load(std::memory_order_relaxed) + 1;
+        mb->generation.store(new_gen, std::memory_order_release);
+    }
+    if (debug_events()) {
+        std::cout << "collo_cbc[dbg] injected incumbent into mailbox: gen=" << new_gen
+                  << " num_cols=" << num_cols << std::endl;
+    }
+    return 0;
+}
+
 ColloCbcStatus collo_cbc_solve(ColloCbcModel* m, ColloCbcCallback cb, void* user_data) {
     m->has_solution = false;
     m->obj_value = INFINITY;
@@ -624,6 +1022,11 @@ ColloCbcStatus collo_cbc_solve(ColloCbcModel* m, ColloCbcCallback cb, void* user
     // incumbents via CBC's published CglPreProcess (cbcPreProcessPointer). The
     // final solution returned by CbcMain1 is already in original space (CbcMain1
     // postprocesses before returning).
+    //
+    // Declare `mailbox` BEFORE `cbcModel` so `cbcModel` (and its cloned event
+    // handlers and heuristics holding `ExternalIncumbentMailbox*`) is destroyed
+    // first.
+    ExternalIncumbentMailbox mailbox;
     CbcModel cbcModel(*m->solver);
 
     CbcSolverUsefulData cbcData;
@@ -642,8 +1045,11 @@ ColloCbcStatus collo_cbc_solve(ColloCbcModel* m, ColloCbcCallback cb, void* user
     bool stop_requested = false;
     const CbcModel* search_model = nullptr;
     ColloEventHandler handler(&cbcModel, cb, user_data, m->solver, m->num_cols,
-                              &stop_requested, &search_model);
+                              &stop_requested, &search_model, &mailbox);
     cbcModel.passInEventHandler(&handler);
+
+    ColloMailboxHeuristic mailbox_heur(cbcModel, &mailbox, m->num_cols);
+    cbcModel.addHeuristic(&mailbox_heur, "ColloMailbox", 0);
 
     if (debug_events()) {
         std::cout << "collo_cbc[dbg] solve start: model=" << (const void*)&cbcModel
@@ -676,7 +1082,10 @@ ColloCbcStatus collo_cbc_solve(ColloCbcModel* m, ColloCbcCallback cb, void* user
     argv.push_back("-solve");
     argv.push_back("-quit");
 
-    CbcMain1((int)argv.size(), argv.data(), cbcModel, NULL, cbcData);
+    {
+        ActiveMailboxGuard mailbox_guard(m, &mailbox);
+        CbcMain1((int)argv.size(), argv.data(), cbcModel, NULL, cbcData);
+    }
 
     // Extract results. CbcMain1 postprocesses, so bestSolution() is already in
     // original column space.

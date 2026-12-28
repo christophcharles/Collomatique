@@ -4,13 +4,41 @@ mod tests;
 use std::collections::HashMap;
 
 use super::{
-    CallbackSolution, CallbackSolverModel, IncumbentInfo, IncumbentTimeLimitSolverModel,
-    ProblemRepr, ProgressBounds, ProgressIncumbentData, ProgressIncumbentInfo, ProgressStats,
-    Solver, SolverModel, StopReason, TimeLimitSolution, TimeLimitSolverModel, TimeLimitsSolution,
+    CallbackSolution, CallbackSolverModel, ControlResponse, ControlledSolveSolution,
+    ControlledSolveStatus, IncumbentInfo, IncumbentTimeLimitSolverModel, ProblemRepr,
+    ProgressBounds, ProgressIncumbentData, ProgressIncumbentInfo, ProgressStats, Solver,
+    SolverModel, StopReason, TimeLimitSolution, TimeLimitSolverModel, TimeLimitsSolution,
     WarmSolver,
 };
 use crate::{ConfigData, FeasibleConfig, ObjectiveSense, Problem, UsableData, linexpr::EqSymbol};
 use collomatique_time::TimeLimit;
+
+/// CBC reports large finite sentinels (e.g. `±1e50` / `COIN_DBL_MAX`) when no
+/// valid dual bound is available yet. Any raw value with `|v| >= CBC_BOUND_SENTINEL`
+/// (or non-finite) is treated as a sentinel and kept unshifted / filtered out.
+const CBC_BOUND_SENTINEL: f64 = 1e30;
+
+fn finite_non_sentinel_bound(raw: f64, obj_constant: f64) -> Option<f64> {
+    if raw.is_finite() && raw.abs() < CBC_BOUND_SENTINEL {
+        Some(raw + obj_constant)
+    } else {
+        None
+    }
+}
+
+fn map_config_data_to_cols<V: UsableData>(
+    data: &ConfigData<V>,
+    col_indices: &HashMap<V, usize>,
+    num_cols: usize,
+) -> Vec<f64> {
+    let mut values = vec![0.0f64; num_cols];
+    for (var, &col) in col_indices {
+        if let Some(v) = data.get(var.clone()) {
+            values[col] = v;
+        }
+    }
+    values
+}
 
 pub struct ColloCbcSolver {
     disable_logging: bool,
@@ -19,6 +47,8 @@ pub struct ColloCbcSolver {
 pub struct ColloCbcBuiltModel<'a, V: UsableData, C: UsableData, P: ProblemRepr<V>> {
     model: collo_cbc::Model,
     col_indices: HashMap<V, usize>,
+    num_cols: usize,
+    obj_constant: f64,
     problem: &'a Problem<V, C, P>,
 }
 
@@ -45,7 +75,12 @@ impl<V: UsableData> Progress<V> {
     /// in place keeps what the caller sees coherent. The caller is still
     /// called, so its deadlines still run and its stop request still relays
     /// while such a model holds the solve.
-    fn update_from(&mut self, raw: &collo_cbc::Progress, col_indices: &HashMap<V, usize>) {
+    fn update_from(
+        &mut self,
+        raw: &collo_cbc::Progress,
+        col_indices: &HashMap<V, usize>,
+        obj_constant: f64,
+    ) {
         // Freshness describes this event, so it is cleared first and set only
         // where an incumbent actually arrives. Everything else below is state
         // that carries forward.
@@ -55,7 +90,8 @@ impl<V: UsableData> Progress<V> {
             return;
         }
 
-        self.best_bound = raw.best_bound;
+        self.best_bound =
+            finite_non_sentinel_bound(raw.best_bound, obj_constant).unwrap_or(raw.best_bound);
         self.nodes = raw.node_count as u64;
         self.solutions = raw.solutions_found as u64;
 
@@ -64,9 +100,11 @@ impl<V: UsableData> Progress<V> {
                 objective,
                 solution,
             } => {
-                self.best_objective = Some(*objective);
+                let adjusted_obj =
+                    finite_non_sentinel_bound(*objective, obj_constant).unwrap_or(*objective);
+                self.best_objective = Some(adjusted_obj);
                 self.incumbent = Some(IncumbentInfo {
-                    objective: *objective,
+                    objective: adjusted_obj,
                     feasible: true,
                 });
                 self.incumbent_config = Some(
@@ -168,8 +206,10 @@ impl ColloCbcSolver {
             .map(|(i, v)| (v.clone(), i))
             .collect();
 
-        let num_cols = var_order.len() as i32;
+        let num_cols_usize = var_order.len();
+        let num_cols = num_cols_usize as i32;
         let num_rows = constraints.len() as i32;
+        let obj_constant = objective.get_function().get_constant();
 
         let mut col_lb = Vec::with_capacity(num_cols as usize);
         let mut col_ub = Vec::with_capacity(num_cols as usize);
@@ -256,18 +296,15 @@ impl ColloCbcSolver {
         }
 
         if let Some(hint) = hint {
-            let mut values = vec![0.0f64; num_cols as usize];
-            for (var, &col) in &col_indices {
-                if let Some(v) = hint.get(var.clone()) {
-                    values[col] = v;
-                }
-            }
+            let values = map_config_data_to_cols(hint, &col_indices, num_cols_usize);
             model.set_mip_start(&values);
         }
 
         ColloCbcBuiltModel {
             model,
             col_indices,
+            num_cols: num_cols_usize,
+            obj_constant,
             problem,
         }
     }
@@ -337,6 +374,95 @@ impl<'a, V: UsableData, C: UsableData, P: ProblemRepr<V>> ColloCbcBuiltModel<'a,
 
         config.into_feasible()
     }
+
+    /// Solve the model with both cooperative time limits and a control
+    /// callback that can stop the search or live-inject an external incumbent
+    /// (remapped through `self.col_indices` into CBC's column order).
+    ///
+    /// Preserves CBC's exact terminal status (`Optimal`, `Infeasible`,
+    /// `Stopped(reason)`, `Error`) and returns the final dual bound in problem
+    /// objective space (including the objective constant) when finite and
+    /// non-sentinel.
+    pub fn solve_with_time_limits_and_control<F>(
+        mut self,
+        time_limit: TimeLimit,
+        incumbent_time_limit: TimeLimit,
+        mut callback: F,
+    ) -> ControlledSolveSolution<'a, V, C, P>
+    where
+        F: FnMut(&Progress<V>) -> ControlResponse<V>,
+    {
+        let mut deadlines =
+            SolveDeadlines::new(time_limit.duration(), incumbent_time_limit.duration());
+        let mut limit_stop = None;
+        let mut callback_stopped = false;
+
+        let mut progress = Progress {
+            best_objective: None,
+            best_bound: -f64::INFINITY,
+            nodes: 0,
+            solutions: 0,
+            incumbent: None,
+            incumbent_config: None,
+            incumbent_is_fresh: false,
+        };
+
+        let col_indices = &self.col_indices;
+        let num_cols = self.num_cols;
+        let obj_constant = self.obj_constant;
+
+        let result = self.model.solve_with_control(|raw_progress| {
+            progress.update_from(raw_progress, col_indices, obj_constant);
+
+            // The caller comes first, so a stop it asked for is attributed to
+            // it rather than to a deadline that passed on the same event.
+            let resp = callback(&progress);
+            if !resp.keep_going {
+                callback_stopped = true;
+                return collo_cbc::CallbackResponse::stop();
+            }
+
+            limit_stop = deadlines.check(progress.incumbent_info().is_some());
+            if limit_stop.is_some() {
+                return collo_cbc::CallbackResponse::stop();
+            }
+
+            let inject_incumbent = resp
+                .inject_incumbent
+                .as_ref()
+                .map(|data| map_config_data_to_cols(data, col_indices, num_cols));
+
+            collo_cbc::CallbackResponse {
+                keep_going: true,
+                inject_incumbent,
+            }
+        });
+
+        let status = match result.status {
+            collo_cbc::Status::Optimal => ControlledSolveStatus::Optimal,
+            collo_cbc::Status::Infeasible => ControlledSolveStatus::Infeasible,
+            collo_cbc::Status::Stopped => {
+                let reason = if callback_stopped {
+                    StopReason::Callback
+                } else if let Some(reason) = limit_stop {
+                    reason
+                } else {
+                    StopReason::Callback
+                };
+                ControlledSolveStatus::Stopped(reason)
+            }
+            collo_cbc::Status::Error => ControlledSolveStatus::Error,
+        };
+
+        let config = self.reconstruct_config(&result);
+        let best_bound = finite_non_sentinel_bound(result.best_bound, self.obj_constant);
+
+        ControlledSolveSolution {
+            status,
+            config,
+            best_bound,
+        }
+    }
 }
 
 impl<'a, V: UsableData, C: UsableData, P: ProblemRepr<V>> SolverModel<'a, V, C, P>
@@ -373,31 +499,22 @@ impl<'a, V: UsableData, C: UsableData, P: ProblemRepr<V>> CallbackSolverModel<'a
 {
     type Progress = Progress<V>;
 
-    fn solve_with_callback<F>(mut self, mut callback: F) -> CallbackSolution<'a, V, C, P>
+    fn solve_with_callback<F>(self, mut callback: F) -> CallbackSolution<'a, V, C, P>
     where
         F: FnMut(&Self::Progress) -> bool,
     {
-        let mut progress = Progress {
-            best_objective: None,
-            best_bound: -f64::INFINITY,
-            nodes: 0,
-            solutions: 0,
-            incumbent: None,
-            incumbent_config: None,
-            incumbent_is_fresh: false,
-        };
-
-        let col_indices = &self.col_indices;
-        let result = self.model.solve_with_callback(|raw_progress| {
-            progress.update_from(raw_progress, col_indices);
-            callback(&progress)
-        });
-
-        let stopped_by_callback = result.status == collo_cbc::Status::Stopped;
+        let result = self.solve_with_time_limits_and_control(
+            TimeLimit::none(),
+            TimeLimit::none(),
+            |progress| ControlResponse {
+                keep_going: callback(progress),
+                inject_incumbent: None,
+            },
+        );
 
         CallbackSolution {
-            config: self.reconstruct_config(&result),
-            stopped_by_callback,
+            config: result.config,
+            stopped_by_callback: matches!(result.status, ControlledSolveStatus::Stopped(_)),
         }
     }
 }
@@ -458,33 +575,21 @@ impl<'a, V: UsableData, C: UsableData, P: ProblemRepr<V>> IncumbentTimeLimitSolv
     where
         F: FnMut(&Self::Progress) -> bool,
     {
-        let mut deadlines =
-            SolveDeadlines::new(time_limit.duration(), incumbent_time_limit.duration());
-
-        // Only ever set on the event that stops the solve: the deadlines are
-        // checked last, and their `Some` immediately returns `false` below.
-        let mut limit_stop = None;
-
-        let result = self.solve_with_callback(|progress| {
-            // The caller comes first, so a stop it asked for is attributed to
-            // it rather than to a deadline that passed on the same event.
-            if !callback(progress) {
-                return false;
-            }
-
-            limit_stop = deadlines.check(progress.incumbent_info().is_some());
-            limit_stop.is_none()
-        });
+        let result =
+            self.solve_with_time_limits_and_control(time_limit, incumbent_time_limit, |progress| {
+                ControlResponse {
+                    keep_going: callback(progress),
+                    inject_incumbent: None,
+                }
+            });
 
         TimeLimitsSolution {
             config: result.config,
-            stopped: match (result.stopped_by_callback, limit_stop) {
-                // One of our deadlines fired.
-                (true, Some(reason)) => Some(reason),
-                // The caller stopped the solve.
-                (true, None) => Some(StopReason::Callback),
-                // The solve ran to completion.
-                (false, _) => None,
+            stopped: match result.status {
+                ControlledSolveStatus::Stopped(reason) => Some(reason),
+                ControlledSolveStatus::Optimal
+                | ControlledSolveStatus::Infeasible
+                | ControlledSolveStatus::Error => None,
             },
         }
     }

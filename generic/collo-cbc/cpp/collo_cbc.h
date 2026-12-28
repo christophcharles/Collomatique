@@ -102,6 +102,11 @@ void collo_cbc_set_parameter(ColloCbcModel* m, const char* key, const char* valu
 void collo_cbc_set_log_level(ColloCbcModel* m, int32_t level);
 void collo_cbc_set_mip_start(ColloCbcModel* m, const double* values, int32_t num_cols);
 
+// Inject an external original-space incumbent into an active solve's mailbox.
+// Returns 0 if stored in the mailbox, non-zero if no solve is active or
+// `num_cols` does not match the loaded problem.
+int collo_cbc_inject_incumbent(ColloCbcModel* m, const double* values, int32_t num_cols);
+
 ColloCbcStatus collo_cbc_solve(ColloCbcModel* m, ColloCbcCallback cb, void* user_data);
 
 double collo_cbc_get_obj_value(const ColloCbcModel* m);

@@ -85,6 +85,12 @@ unsafe extern "C" {
 
     pub fn collo_cbc_set_mip_start(model: *mut ColloCbcModel, values: *const f64, num_cols: i32);
 
+    pub fn collo_cbc_inject_incumbent(
+        model: *mut ColloCbcModel,
+        values: *const f64,
+        num_cols: i32,
+    ) -> c_int;
+
     pub fn collo_cbc_solve(
         model: *mut ColloCbcModel,
         cb: ColloCbcCallback,

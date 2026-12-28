@@ -121,6 +121,35 @@ impl Progress {
 }
 
 #[derive(Debug, Clone)]
+pub struct CallbackResponse {
+    pub keep_going: bool,
+    pub inject_incumbent: Option<Vec<f64>>,
+}
+
+impl CallbackResponse {
+    pub fn continue_solving() -> Self {
+        Self {
+            keep_going: true,
+            inject_incumbent: None,
+        }
+    }
+
+    pub fn stop() -> Self {
+        Self {
+            keep_going: false,
+            inject_incumbent: None,
+        }
+    }
+
+    pub fn inject_and_continue(incumbent: Vec<f64>) -> Self {
+        Self {
+            keep_going: true,
+            inject_incumbent: Some(incumbent),
+        }
+    }
+}
+
+#[derive(Debug, Clone)]
 pub struct SolveResult {
     pub status: Status,
     pub obj_value: f64,
@@ -205,6 +234,12 @@ impl Drop for Model {
         lock(|| unsafe {
             sys::collo_cbc_free(self.ptr);
         });
+    }
+}
+
+impl Default for Model {
+    fn default() -> Self {
+        Self::new()
     }
 }
 
@@ -299,28 +334,75 @@ impl Model {
         self.solve_with_callback(|_| true)
     }
 
-    pub fn solve_with_callback<F>(&mut self, mut callback: F) -> SolveResult
+    pub fn solve_with_control<F>(&mut self, callback: F) -> SolveResult
     where
-        F: FnMut(&Progress) -> bool,
+        F: FnMut(&Progress) -> CallbackResponse,
     {
-        unsafe extern "C" fn trampoline<F: FnMut(&Progress) -> bool>(
+        struct CallbackCtx<F> {
+            model_ptr: *mut sys::ColloCbcModel,
+            callback: F,
+            panic: Option<Box<dyn std::any::Any + Send>>,
+        }
+
+        unsafe extern "C" fn trampoline<F: FnMut(&Progress) -> CallbackResponse>(
             progress: *const sys::ColloCbcProgress,
             user_data: *mut c_void,
         ) -> c_int {
-            let cb = unsafe { &mut *(user_data as *mut F) };
+            let ctx = unsafe { &mut *(user_data as *mut CallbackCtx<F>) };
+            if ctx.panic.is_some() {
+                return 1;
+            }
             let rust_progress = unsafe { Progress::from_raw(&*progress) };
-            if cb(&rust_progress) { 0 } else { 1 }
+            let resp = match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                (ctx.callback)(&rust_progress)
+            })) {
+                Ok(resp) => resp,
+                Err(payload) => {
+                    ctx.panic = Some(payload);
+                    return 1;
+                }
+            };
+            if let Some(sol) = resp.inject_incumbent
+                && let Ok(len) = i32::try_from(sol.len())
+            {
+                // Already executing inside `collo_cbc_solve` on the thread that
+                // holds `CBC_LOCK`; call C directly without re-acquiring it.
+                unsafe {
+                    sys::collo_cbc_inject_incumbent(ctx.model_ptr, sol.as_ptr(), len);
+                }
+            }
+            if resp.keep_going { 0 } else { 1 }
         }
+
+        let mut ctx = CallbackCtx {
+            model_ptr: self.ptr,
+            callback,
+            panic: None,
+        };
 
         let status = lock(|| unsafe {
             sys::collo_cbc_solve(
                 self.ptr,
                 Some(trampoline::<F>),
-                &mut callback as *mut F as *mut c_void,
+                &mut ctx as *mut CallbackCtx<F> as *mut c_void,
             )
         });
 
+        if let Some(payload) = ctx.panic {
+            std::panic::resume_unwind(payload);
+        }
+
         self.build_result(status)
+    }
+
+    pub fn solve_with_callback<F>(&mut self, mut callback: F) -> SolveResult
+    where
+        F: FnMut(&Progress) -> bool,
+    {
+        self.solve_with_control(|progress| CallbackResponse {
+            keep_going: callback(progress),
+            inject_incumbent: None,
+        })
     }
 
     fn build_result(&self, status: sys::ColloCbcStatus) -> SolveResult {
