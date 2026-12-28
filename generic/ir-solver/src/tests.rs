@@ -3548,3 +3548,63 @@ fn lns_distant_epoch_pair_optimizes_annual_rotation_balance() {
         sol_no_lns.objective
     );
 }
+
+#[test]
+fn lns_snapshots_never_show_erased_level_zero_grid() {
+    let (model, plan) = build_tight_multi_epoch_lns_model();
+    let num_base = model.num_base_vars();
+    let cfg = HeuristicConfig {
+        seed: 0x4C4E_535F_534E_4150,
+        stop_on_first_solution: false,
+        lns_enabled: true,
+        snapshot_interval_ms: 0,
+        max_nodes: Some(5_000),
+        time_limit_ms: Some(10_000),
+        ..Default::default()
+    };
+
+    let mut events = Vec::new();
+    let outcome =
+        HeuristicSolver::solve_with_events(&model, &plan, &cfg, &CancelToken::new(), |ev| {
+            events.push(ev);
+        })
+        .unwrap();
+
+    verify_event_stream_invariants(&model, &events, &outcome);
+    assert!(outcome.stats.lns_iterations >= 3);
+
+    let lns_snapshots: Vec<_> = events
+        .iter()
+        .filter_map(|ev| match ev {
+            IrSolverEvent::Snapshot(s) if s.phase == SolverPhase::Lns => Some(s),
+            _ => None,
+        })
+        .collect();
+    assert!(
+        lns_snapshots.len() >= 3,
+        "expected >= 3 SolverPhase::Lns snapshots, got {}",
+        lns_snapshots.len()
+    );
+
+    let mut saw_pinned_with_destroyed_hole = false;
+    for (idx, snap) in lns_snapshots.iter().enumerate() {
+        assert_eq!(snap.base_states.len(), num_base);
+        let unassigned = snap
+            .base_states
+            .iter()
+            .filter(|&&st| st == BaseVarVisualState::Unassigned)
+            .count();
+        let assigned = num_base - unassigned;
+        assert!(
+            assigned > num_base / 2,
+            "LNS snapshot #{idx} showed an erased grid ({assigned}/{num_base} assigned, {unassigned} unassigned)"
+        );
+        if unassigned > 0 {
+            saw_pinned_with_destroyed_hole = true;
+        }
+    }
+    assert!(
+        saw_pinned_with_destroyed_hole,
+        "expected at least one LNS snapshot showing the pinned grid with a localized destroyed hole"
+    );
+}

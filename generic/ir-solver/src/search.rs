@@ -541,21 +541,16 @@ where
 
         loop {
             // Top-of-iteration clock tick & stop checks (critical on wasm32 when fast
-            // repairs execute < 256 inner ops).
+            // repairs execute < 256 inner ops). Throttled snapshots are emitted inside
+            // `run_single_lns_repair_inner` while `LNS_PIN_LEVEL = 1` is active so the
+            // minimap always shows the pinned grid + destroyed neighborhood instead of
+            // an erased level-0 trail.
             self.clock.tick();
             if cancel.is_cancelled()
                 || self.clock.is_expired(self.config.time_limit_ms)
                 || self.config.max_nodes.is_some_and(|m| self.stats.nodes >= m)
             {
                 return Ok(Some(SolveStatus::Stopped));
-            }
-
-            let elapsed = self.clock.elapsed_ms();
-            if elapsed.saturating_sub(self.last_snapshot_ms) >= self.config.snapshot_interval_ms {
-                self.emit_snapshot(on_event);
-                if cancel.is_cancelled() {
-                    return Ok(Some(SolveStatus::Stopped));
-                }
             }
 
             if lns.best_stagnant_iters >= LNS_STAGNANT_ESCAPE_THRESHOLD
@@ -726,6 +721,13 @@ where
             }
         }
         if lns.active_epochs.is_empty() {
+            let elapsed = self.clock.elapsed_ms();
+            if elapsed.saturating_sub(self.last_snapshot_ms) >= self.config.snapshot_interval_ms {
+                self.emit_snapshot(on_event);
+                if cancel.is_cancelled() {
+                    return Ok(RepairOutcome::Stopped);
+                }
+            }
             return Ok(RepairOutcome::NoImprovement {
                 locally_exhausted: true,
             });
@@ -764,6 +766,13 @@ where
 
         self.current_epoch = lns.active_epochs[0];
         self.prop.state.mark_epoch_start(self.current_epoch);
+        let elapsed = self.clock.elapsed_ms();
+        if elapsed.saturating_sub(self.last_snapshot_ms) >= self.config.snapshot_interval_ms {
+            self.emit_snapshot(on_event);
+            if cancel.is_cancelled() {
+                return Ok(RepairOutcome::Stopped);
+            }
+        }
         let mut ops: u64 = 0;
 
         loop {
@@ -957,6 +966,19 @@ where
                 && !self.handle_lns_conflict(conflict, &lns.active_epochs, bt_budget, &mut cursor)
             {
                 break;
+            }
+        }
+
+        // Emit a throttled end-of-repair snapshot while `LNS_PIN_LEVEL` is still active
+        // (before Step 5 rewinds to level 0) so medium repairs also display their live
+        // partial progress and fresh conflicts.
+        if !cursor.stopped {
+            let elapsed = self.clock.elapsed_ms();
+            if elapsed.saturating_sub(self.last_snapshot_ms) >= self.config.snapshot_interval_ms {
+                self.emit_snapshot(on_event);
+                if cancel.is_cancelled() {
+                    cursor.stopped = true;
+                }
             }
         }
 
@@ -2160,24 +2182,59 @@ where
     fn build_snapshot(&mut self) -> VisualSnapshot {
         self.sync_stats();
         let num_base = self.compiled.num_base_vars;
+        // When stopping during LNS, `finish()` emits a final snapshot after
+        // `restore_after_lns_repair()` has already rewound `BoundTrail` to level 0.
+        // Fall back to the LNS working/best solution so the minimap never flashes an
+        // erased level-0 grid.
+        let lns_level0_values = if self.phase == SolverPhase::Lns && self.prop.current_level() == 0
+        {
+            self.lns_state
+                .as_ref()
+                .map(|lns| lns.working_values.as_slice())
+                .or_else(|| {
+                    self.best_solution
+                        .as_ref()
+                        .map(|b| b.base_values.as_slice())
+                })
+        } else {
+            None
+        };
+
         let mut base_states = Vec::with_capacity(num_base);
-        for i in 0..num_base {
-            let lo = self.prop.state.lb[i];
-            let hi = self.prop.state.ub[i];
-            let st = if lo < hi {
-                BaseVarVisualState::Unassigned
-            } else if self.root_fixed_mask[i] {
-                if lo > 0 {
-                    BaseVarVisualState::FixedRootPositive
+        if let Some(vals) = lns_level0_values {
+            for (i, &val) in vals.iter().enumerate().take(num_base) {
+                let st = if self.root_fixed_mask[i] {
+                    if val > 0 {
+                        BaseVarVisualState::FixedRootPositive
+                    } else {
+                        BaseVarVisualState::FixedRootZero
+                    }
+                } else if val > 0 {
+                    BaseVarVisualState::Positive
                 } else {
-                    BaseVarVisualState::FixedRootZero
-                }
-            } else if lo > 0 {
-                BaseVarVisualState::Positive
-            } else {
-                BaseVarVisualState::Zero
-            };
-            base_states.push(st);
+                    BaseVarVisualState::Zero
+                };
+                base_states.push(st);
+            }
+        } else {
+            for i in 0..num_base {
+                let lo = self.prop.state.lb[i];
+                let hi = self.prop.state.ub[i];
+                let st = if lo < hi {
+                    BaseVarVisualState::Unassigned
+                } else if self.root_fixed_mask[i] {
+                    if lo > 0 {
+                        BaseVarVisualState::FixedRootPositive
+                    } else {
+                        BaseVarVisualState::FixedRootZero
+                    }
+                } else if lo > 0 {
+                    BaseVarVisualState::Positive
+                } else {
+                    BaseVarVisualState::Zero
+                };
+                base_states.push(st);
+            }
         }
 
         let num_epochs = self.compiled.epochs.len();
@@ -2192,13 +2249,19 @@ where
             )
         };
 
+        let conflict_vars = if lns_level0_values.is_some() {
+            Vec::new()
+        } else {
+            self.last_conflict_vars.clone()
+        };
+
         VisualSnapshot {
             base_states,
             current_epoch: shown_epoch,
             num_epochs,
             current_visual_week: visual_week,
             current_epoch_label: epoch_label,
-            conflict_vars: self.last_conflict_vars.clone(),
+            conflict_vars,
             phase: self.phase,
             stats: self.stats.clone(),
         }
