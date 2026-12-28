@@ -22,9 +22,9 @@ use crate::propagator::{ConflictSource, Propagator};
 use crate::rng::Prng;
 use crate::trail::{BoundSide, BoundTrail};
 use crate::types::{
-    BaseVarVisualState, CancelToken, EpochPlan, HeuristicConfig, IncumbentSolution, IrSolverEvent,
-    SolveError, SolveOutcome, SolveStatus, SolverPhase, SolverStats, VisualSnapshot,
-    resolve_portfolio_threads,
+    BaseVarVisualState, CancelToken, EpochPlan, HeuristicConfig, IncumbentSolution,
+    IncumbentSource, IrSolverEvent, SolveError, SolveOutcome, SolveStatus, SolverPhase,
+    SolverStats, VisualSnapshot, resolve_portfolio_threads,
 };
 
 const MAX_CONFLICT_VARS: usize = 32;
@@ -139,9 +139,10 @@ impl HeuristicSolver {
     }
 
     /// Solve `model` using a cooperative multi-seed portfolio according to `config.threads`,
-    /// streaming a single strictly-decreasing [`IrSolverEvent::Incumbent`] stream, leader
-    /// [`VisualSnapshot`]s with aggregated portfolio stats, and a single terminal
-    /// [`IrSolverEvent::Finished`] event to `on_event`.
+    /// streaming a single strictly-decreasing [`IrSolverEvent::Incumbent`] stream, per-worker
+    /// [`VisualSnapshot`]s carrying both local worker stats (`worker_stats`) and aggregated
+    /// portfolio stats (`stats`), and a single terminal [`IrSolverEvent::Finished`] event to
+    /// `on_event`.
     ///
     /// When `resolve_portfolio_threads(config.threads) <= 1` (including always on `wasm32`),
     /// this delegates directly to [`Self::solve_with_events`] with zero thread/hub overhead.
@@ -487,6 +488,15 @@ where
     }
 
     #[inline]
+    fn worker_id(&self) -> usize {
+        #[cfg(not(target_arch = "wasm32"))]
+        if let Some(port) = &self.portfolio {
+            return port.worker_id;
+        }
+        0
+    }
+
+    #[inline]
     fn is_cancelled(&self, cancel: &CancelToken) -> bool {
         if cancel.is_cancelled() {
             return true;
@@ -611,6 +621,9 @@ where
                 self.stats.solutions_found += 1;
                 self.stats.current_objective = Some(obj);
                 self.sync_stats();
+                self.stats
+                    .first_solution_ms
+                    .get_or_insert(self.stats.elapsed_ms);
 
                 let is_strictly_better = self
                     .best_solution
@@ -751,6 +764,7 @@ where
                 base_values: values.to_vec(),
                 objective: obj,
                 stats: self.stats.clone(),
+                source: IncumbentSource::HeuristicWorker(self.worker_id()),
             };
             self.best_solution = Some(incumbent.clone());
 
@@ -1291,6 +1305,9 @@ where
                 self.stats.current_objective = Some(obj);
                 cursor.repair_solutions += 1;
                 self.sync_stats();
+                self.stats
+                    .first_solution_ms
+                    .get_or_insert(self.stats.elapsed_ms);
 
                 lns.elite_pool
                     .try_insert(&lns.cand_values, obj, &self.root_fixed_mask);
@@ -2710,31 +2727,21 @@ where
             conflict_vars,
             phase: self.phase,
             stats: self.stats.clone(),
+            worker_id: Some(self.worker_id()),
+            worker_stats: None,
         }
     }
 
     fn emit_snapshot<F: FnMut(IrSolverEvent)>(&mut self, on_event: &mut F) {
+        let snap = self.build_snapshot();
+        self.last_snapshot_ms = snap.stats.elapsed_ms;
+
         #[cfg(not(target_arch = "wasm32"))]
-        if self.portfolio.is_some() {
-            let is_leader = self.portfolio.as_ref().is_some_and(|port| port.is_leader());
-            if is_leader {
-                let snap = self.build_snapshot();
-                self.last_snapshot_ms = snap.stats.elapsed_ms;
-                if let Some(port) = self.portfolio.as_ref() {
-                    port.relay_snapshot(snap, &self.stats);
-                }
-            } else {
-                self.sync_stats();
-                self.last_snapshot_ms = self.stats.elapsed_ms;
-                if let Some(port) = self.portfolio.as_ref() {
-                    port.report_stats(&self.stats);
-                }
-            }
+        if let Some(port) = self.portfolio.as_ref() {
+            port.relay_snapshot(snap, &self.stats);
             return;
         }
 
-        let snap = self.build_snapshot();
-        self.last_snapshot_ms = snap.stats.elapsed_ms;
         on_event(IrSolverEvent::Snapshot(snap));
     }
 
@@ -2751,20 +2758,14 @@ where
 
         #[cfg(not(target_arch = "wasm32"))]
         if self.portfolio.is_some() {
-            self.sync_stats();
             if matches!(status, SolveStatus::Infeasible | SolveStatus::Exhausted)
                 && let Some(port) = self.portfolio.as_ref()
             {
                 port.cancel_siblings();
             }
-            let is_leader = self.portfolio.as_ref().is_some_and(|port| port.is_leader());
-            let final_snap = if is_leader {
-                Some(self.build_snapshot())
-            } else {
-                None
-            };
+            let final_snap = self.build_snapshot();
             if let Some(port) = self.portfolio.as_ref() {
-                port.finish_worker(&self.stats, final_snap);
+                port.finish_worker(&self.stats, Some(final_snap));
             }
             return SolveOutcome {
                 status,
@@ -3921,6 +3922,7 @@ mod tests {
             base_values: subopt_vals.clone(),
             objective: subopt_obj,
             stats: engine.stats.clone(),
+            source: IncumbentSource::HeuristicWorker(0),
         });
         engine.stats.best_objective = Some(subopt_obj);
         let mut lns = LnsState::new(
@@ -3976,6 +3978,7 @@ mod tests {
             base_values: e0_opt_vals.clone(),
             objective: e0_opt_obj,
             stats: engine.stats.clone(),
+            source: IncumbentSource::HeuristicWorker(0),
         });
         engine.stats.best_objective = Some(e0_opt_obj);
         lns.free_mask.fill(false);
@@ -4007,6 +4010,7 @@ mod tests {
             base_values: subopt_vals.clone(),
             objective: subopt_obj,
             stats: engine.stats.clone(),
+            source: IncumbentSource::HeuristicWorker(0),
         });
         engine.stats.best_objective = Some(subopt_obj);
         lns.free_mask.fill(false);
@@ -4053,6 +4057,7 @@ mod tests {
             base_values: subopt_vals.clone(),
             objective: subopt_obj,
             stats: engine_mn.stats.clone(),
+            source: IncumbentSource::HeuristicWorker(0),
         });
         engine_mn.stats.best_objective = Some(subopt_obj);
         let mut lns_mn = LnsState::new(
@@ -4162,6 +4167,7 @@ mod tests {
             base_values: bt_init_vals.clone(),
             objective: bt_init_obj,
             stats: bt_engine.stats.clone(),
+            source: IncumbentSource::HeuristicWorker(0),
         });
         bt_engine.stats.best_objective = Some(bt_init_obj);
         let mut bt_lns = LnsState::new(
@@ -4201,6 +4207,7 @@ mod tests {
             base_values: subopt_vals.clone(),
             objective: subopt_obj,
             stats: round_engine.stats.clone(),
+            source: IncumbentSource::HeuristicWorker(0),
         });
         round_engine.stats.best_objective = Some(subopt_obj);
         round_engine.enter_or_reseed_lns(&subopt_vals, subopt_obj);
@@ -4272,6 +4279,7 @@ mod tests {
             base_values: best_vals.clone(),
             objective: 0.0,
             stats: engine.stats.clone(),
+            source: IncumbentSource::HeuristicWorker(0),
         });
         engine.stats.best_objective = Some(0.0);
 
@@ -4399,6 +4407,7 @@ mod tests {
             base_values: bt_work.clone(),
             objective: 0.0,
             stats: bt_engine.stats.clone(),
+            source: IncumbentSource::HeuristicWorker(0),
         });
         bt_engine.stats.best_objective = Some(0.0);
         let mut bt_lns = LnsState::new(
@@ -4498,6 +4507,7 @@ mod tests {
             base_values: trap_vals.clone(),
             objective: 0.0,
             stats: engine.stats.clone(),
+            source: IncumbentSource::HeuristicWorker(0),
         });
         engine.stats.best_objective = Some(0.0);
         engine.enter_or_reseed_lns(&trap_vals, 0.0);
@@ -4547,6 +4557,7 @@ mod tests {
             base_values: opt_vals.clone(),
             objective: -30.0,
             stats: b_engine.stats.clone(),
+            source: IncumbentSource::HeuristicWorker(0),
         });
         b_engine.stats.best_objective = Some(-30.0);
         b_engine.enter_or_reseed_lns(&opt_vals, -30.0);
@@ -4645,6 +4656,7 @@ mod tests {
                 base_values: local_subopt.clone(),
                 objective: 60.0,
                 stats: engine.stats.clone(),
+                source: IncumbentSource::HeuristicWorker(1),
             });
             engine.stats.best_objective = Some(60.0);
 
@@ -4728,6 +4740,7 @@ mod tests {
                 base_values: local_subopt.clone(),
                 objective: 60.0,
                 stats: engine.stats.clone(),
+                source: IncumbentSource::HeuristicWorker(1),
             });
             engine.stats.best_objective = Some(60.0);
             lns.ruin_base_values.copy_from_slice(&peer_opt);
@@ -4887,5 +4900,91 @@ mod tests {
 
         // 5. Once `best_solution.is_some()`, returns false.
         assert!(!engine.try_import_hub_incumbent_for_lns());
+    }
+
+    #[test]
+    fn single_thread_telemetry_sets_worker_id_first_solution_ms_and_source() {
+        use crate::types::Epoch;
+        use collomatique_model_ir::{
+            ConstraintExpr, IrBuilder, LinPred, NodeId, ObjectiveWeight, VarKind,
+        };
+
+        let mut b: IrBuilder<usize, &str, &str, &str> = IrBuilder::new();
+        let vars: Vec<_> = (0..6)
+            .map(|i| b.declare_base_var(i, VarKind::Bool).unwrap())
+            .collect();
+        // Force at least 2 active variables, minimize weighted sum.
+        let sum = b.lin_expr(vars.iter().map(|&v| (NodeId::Base(v), 1)), 0);
+        b.add_constraint(ConstraintExpr::Linear(LinPred::geq(sum, 2)), "at_least_2");
+        for (i, &v) in vars.iter().enumerate() {
+            let e = b.lin_expr([(NodeId::Base(v), 1)], 0);
+            b.add_objective_tagged(ObjectiveWeight::integer(((i + 1) * 5) as i64), e, "cost");
+        }
+        let model = b.build().unwrap();
+        let plan = EpochPlan {
+            epochs: (0..3)
+                .map(|ep| Epoch {
+                    label: format!("E{ep}"),
+                    vars: vec![vars[ep * 2], vars[ep * 2 + 1]],
+                    visual_week: Some(ep),
+                })
+                .collect(),
+        };
+
+        let cfg = HeuristicConfig {
+            seed: 0x6101_0001,
+            max_restarts: Some(2),
+            snapshot_interval_ms: 0,
+            ..Default::default()
+        };
+
+        let mut snapshots = Vec::new();
+        let mut incumbents = Vec::new();
+        let mut finished = Vec::new();
+
+        let outcome =
+            HeuristicSolver::solve_with_events(&model, &plan, &cfg, &CancelToken::new(), |ev| {
+                match ev {
+                    IrSolverEvent::Snapshot(snap) => snapshots.push(snap),
+                    IrSolverEvent::Incumbent(inc) => incumbents.push(inc),
+                    IrSolverEvent::Finished(out) => finished.push(out),
+                }
+            })
+            .unwrap();
+
+        assert!(!snapshots.is_empty());
+        assert!(!incumbents.is_empty());
+        assert_eq!(finished.len(), 1);
+        assert_eq!(finished[0], outcome);
+
+        // Initial snapshot emitted right after root propagation precedes any solution.
+        assert_eq!(snapshots[0].stats.first_solution_ms, None);
+
+        for snap in &snapshots {
+            assert_eq!(snap.worker_id, Some(0));
+            assert_eq!(snap.worker_stats, None);
+            assert_eq!(snap.local_stats(), &snap.stats);
+        }
+
+        let first_ms = incumbents[0]
+            .stats
+            .first_solution_ms
+            .expect("first incumbent must stamp first_solution_ms");
+        for inc in &incumbents {
+            assert_eq!(inc.source, IncumbentSource::HeuristicWorker(0));
+            assert_eq!(inc.stats.first_solution_ms, Some(first_ms));
+            assert!(first_ms <= inc.stats.elapsed_ms);
+        }
+
+        assert_eq!(outcome.stats.first_solution_ms, Some(first_ms));
+        assert!(first_ms <= outcome.stats.elapsed_ms);
+        assert_eq!(
+            outcome.best_solution.as_ref().unwrap().source,
+            IncumbentSource::HeuristicWorker(0)
+        );
+        assert_eq!(
+            snapshots.last().unwrap().stats.first_solution_ms,
+            Some(first_ms)
+        );
     }
 }

@@ -1443,6 +1443,8 @@ mod tests {
             conflict_vars: Vec::new(),
             phase: SolverPhase::Constructive,
             stats: stats_no_lns.clone(),
+            worker_id: Some(0),
+            worker_stats: None,
         };
         let primary_constructive = format_debug_line_primary(
             Some(&snap_constructive),
@@ -1764,6 +1766,8 @@ mod tests {
             conflict_vars: vec![vars2[0]],
             phase: SolverPhase::Constructive,
             stats: SolverStats::default(),
+            worker_id: Some(0),
+            worker_stats: None,
         };
         let mask = extract_root_fixed_mask(&snapshot);
 
@@ -1775,6 +1779,7 @@ mod tests {
             base_values,
             objective: 123.0,
             stats: SolverStats::default(),
+            source: collomatique_ir_solver::IncumbentSource::HeuristicWorker(0),
         };
 
         // 1. Live mode preserves highlight + conflicts.

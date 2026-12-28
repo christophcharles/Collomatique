@@ -24,6 +24,6 @@ pub use portfolio::{CooperativeHub, run_cooperative_portfolio};
 pub use search::HeuristicSolver;
 pub use types::{
     BaseVarVisualState, CancelToken, CooperativeError, DEFAULT_AUTO_MAX_THREADS, Epoch, EpochPlan,
-    ExactProof, HeuristicConfig, IncumbentSolution, IrSolverEvent, SolveError, SolveOutcome,
-    SolveStatus, SolverPhase, SolverStats, VisualSnapshot, resolve_portfolio_threads,
+    ExactProof, HeuristicConfig, IncumbentSolution, IncumbentSource, IrSolverEvent, SolveError,
+    SolveOutcome, SolveStatus, SolverPhase, SolverStats, VisualSnapshot, resolve_portfolio_threads,
 };

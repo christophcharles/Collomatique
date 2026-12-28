@@ -108,6 +108,19 @@ pub enum SolverPhase {
     Lns,
 }
 
+/// Origin engine that produced an [`IncumbentSolution`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+pub enum IncumbentSource {
+    /// Legacy or unspecified source.
+    #[default]
+    Unknown,
+    /// Heuristic/LNS worker thread `worker_id` (`0..heuristic_workers`).
+    HeuristicWorker(usize),
+    /// Cooperative external exact backend (e.g. CoinCBC).
+    ExternalExact,
+}
+
 /// Live search and presolve telemetry emitted in snapshots, incumbents, and outcomes.
 #[derive(Debug, Clone, Default, PartialEq)]
 #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
@@ -133,6 +146,9 @@ pub struct SolverStats {
     /// Number of search tree nodes explored by a cooperative exact backend, if any.
     #[cfg_attr(feature = "serde", serde(default))]
     pub exact_nodes: u64,
+    /// Wall-clock time (ms) elapsed before the first feasible solution was found, if any.
+    #[cfg_attr(feature = "serde", serde(default))]
+    pub first_solution_ms: Option<u64>,
 }
 
 /// Throttled real-time search snapshot for minimap rendering and debug display.
@@ -148,7 +164,24 @@ pub struct VisualSnapshot {
     pub conflict_vars: Vec<BaseVarId>,
     #[cfg_attr(feature = "serde", serde(default))]
     pub phase: SolverPhase,
+    /// Portfolio-wide aggregated statistics (equal to worker 0's local stats in single-thread mode).
     pub stats: SolverStats,
+    /// Heuristic worker index (`0..heuristic_workers`) that produced this snapshot,
+    /// or `None` for synthesized hub snapshots (e.g. `CbcOnly` mode).
+    #[cfg_attr(feature = "serde", serde(default))]
+    pub worker_id: Option<usize>,
+    /// Local statistics of `worker_id` when running in multi-worker portfolio mode
+    /// (`None` in single-thread mode or synthesized snapshots; use [`Self::local_stats`]).
+    #[cfg_attr(feature = "serde", serde(default))]
+    pub worker_stats: Option<SolverStats>,
+}
+
+impl VisualSnapshot {
+    /// Per-worker local statistics (falls back to `self.stats` in single-thread or synthesized snapshots).
+    #[inline]
+    pub fn local_stats(&self) -> &SolverStats {
+        self.worker_stats.as_ref().unwrap_or(&self.stats)
+    }
 }
 
 /// Verified feasible incumbent assignment and its exact objective score.
@@ -158,6 +191,9 @@ pub struct IncumbentSolution {
     pub base_values: Vec<i64>,
     pub objective: f64,
     pub stats: SolverStats,
+    /// Origin engine that produced this incumbent.
+    #[cfg_attr(feature = "serde", serde(default))]
+    pub source: IncumbentSource,
 }
 
 /// Terminal status of a solve run.
@@ -554,6 +590,36 @@ mod tests {
         assert_eq!(plan.epochs[0].visual_week, None);
     }
 
+    #[test]
+    fn visual_snapshot_local_stats_falls_back_to_stats_when_worker_stats_is_none() {
+        let agg_stats = SolverStats {
+            nodes: 500,
+            first_solution_ms: Some(12),
+            ..Default::default()
+        };
+        let local = SolverStats {
+            nodes: 120,
+            first_solution_ms: Some(15),
+            ..Default::default()
+        };
+        let mut snap = VisualSnapshot {
+            base_states: vec![BaseVarVisualState::Positive],
+            current_epoch: 0,
+            num_epochs: 1,
+            current_visual_week: None,
+            current_epoch_label: "E0".to_string(),
+            conflict_vars: Vec::new(),
+            phase: SolverPhase::Constructive,
+            stats: agg_stats.clone(),
+            worker_id: Some(0),
+            worker_stats: None,
+        };
+        assert_eq!(snap.local_stats(), &agg_stats);
+
+        snap.worker_stats = Some(local.clone());
+        assert_eq!(snap.local_stats(), &local);
+    }
+
     #[cfg(feature = "serde")]
     #[test]
     fn serde_json_roundtrip_for_public_types() {
@@ -598,6 +664,15 @@ mod tests {
             lns_iterations: 18,
             lns_improvements: 4,
             exact_nodes: 321,
+            first_solution_ms: Some(11),
+        };
+        let worker_stats = SolverStats {
+            nodes: 17,
+            backtracks: 3,
+            propagations: 50,
+            elapsed_ms: 15,
+            first_solution_ms: Some(12),
+            ..Default::default()
         };
         let snap = IrSolverEvent::Snapshot(VisualSnapshot {
             base_states: vec![
@@ -611,15 +686,28 @@ mod tests {
             conflict_vars: vec![x0, x1],
             phase: SolverPhase::Lns,
             stats: stats.clone(),
+            worker_id: Some(1),
+            worker_stats: Some(worker_stats),
         });
         let snap_json = serde_json::to_string(&snap).unwrap();
         let snap_back: IrSolverEvent = serde_json::from_str(&snap_json).unwrap();
         assert_eq!(snap, snap_back);
 
+        for src in [
+            IncumbentSource::Unknown,
+            IncumbentSource::HeuristicWorker(2),
+            IncumbentSource::ExternalExact,
+        ] {
+            let src_back: IncumbentSource =
+                serde_json::from_str(&serde_json::to_string(&src).unwrap()).unwrap();
+            assert_eq!(src, src_back);
+        }
+
         let inc = IncumbentSolution {
             base_values: vec![0, 1],
             objective: 10.0,
             stats: stats.clone(),
+            source: IncumbentSource::HeuristicWorker(1),
         };
         let inc_ev = IrSolverEvent::Incumbent(inc.clone());
         let inc_back: IrSolverEvent =
@@ -686,6 +774,7 @@ mod tests {
         assert_eq!(stats.lns_iterations, 0);
         assert_eq!(stats.lns_improvements, 0);
         assert_eq!(stats.exact_nodes, 0);
+        assert_eq!(stats.first_solution_ms, None);
 
         let legacy_snap_json = format!(
             r#"{{
@@ -702,6 +791,22 @@ mod tests {
         assert_eq!(snap.phase, SolverPhase::Constructive);
         assert_eq!(snap.stats.lns_iterations, 0);
         assert_eq!(snap.stats.lns_improvements, 0);
+        assert_eq!(snap.stats.first_solution_ms, None);
+        assert_eq!(snap.worker_id, None);
+        assert_eq!(snap.worker_stats, None);
+        assert_eq!(snap.local_stats(), &snap.stats);
         assert_eq!(snap.current_epoch_label, "Semaine 3");
+
+        let legacy_inc_json = format!(
+            r#"{{
+                "base_values": [0, 1],
+                "objective": 10.0,
+                "stats": {legacy_stats_json}
+            }}"#
+        );
+        let inc: IncumbentSolution = serde_json::from_str(&legacy_inc_json).unwrap();
+        assert_eq!(inc.source, IncumbentSource::Unknown);
+        assert_eq!(inc.stats.first_solution_ms, None);
+        assert_eq!(inc.base_values, vec![0, 1]);
     }
 }

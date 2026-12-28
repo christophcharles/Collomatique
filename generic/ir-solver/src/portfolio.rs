@@ -9,12 +9,12 @@
 //! holding the state mutex across user callbacks:
 //!
 //! 1. `emitter` (outer lock) -> `state` (inner lock) -> drop `state` -> `(emitter.on_event)(...)` -> drop `emitter`.
-//! 2. Pure state operations (`report_stats`, `finish_worker`, `sync_elites_into`) acquire ONLY `state`.
-//! 3. Fast checks (`best_revision`, `is_leader`, `is_internal_cancelled`, `cancel_siblings`) are lock-free atomics.
+//! 2. Pure state operations (`finish_worker`, `sync_elites_into`) acquire ONLY `state`.
+//! 3. Fast checks (`best_revision`, `is_internal_cancelled`, `cancel_siblings`) are lock-free atomics.
 
 use std::any::Any;
 use std::hash::Hash;
-use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Condvar, Mutex};
 use std::time::{Duration, Instant};
 
@@ -26,8 +26,8 @@ use crate::propagator::Propagator;
 use crate::search::{OBJECTIVE_IMPROVEMENT_EPS, PreparedProblem, SearchEngine};
 use crate::types::{
     BaseVarVisualState, CancelToken, CooperativeError, EpochPlan, ExactProof, HeuristicConfig,
-    IncumbentSolution, IrSolverEvent, SolveError, SolveOutcome, SolveStatus, SolverPhase,
-    SolverStats, VisualSnapshot,
+    IncumbentSolution, IncumbentSource, IrSolverEvent, SolveError, SolveOutcome, SolveStatus,
+    SolverPhase, SolverStats, VisualSnapshot,
 };
 
 /// Minimum interval between synthesized `VisualSnapshot`s emitted from `update_dual_bound`
@@ -92,6 +92,7 @@ struct EventEmitter<'a> {
 struct HubState {
     best_solution: Option<IncumbentSolution>,
     best_revision: u64,
+    first_solution_ms: Option<u64>,
     best_bound: Option<f64>,
     exact_nodes: u64,
     external_solutions_found: u64,
@@ -106,7 +107,8 @@ struct HubState {
     original_constraints: usize,
     presolved_constraints: usize,
     last_relayed_snapshot: Option<VisualSnapshot>,
-    final_leader_snapshot: Option<VisualSnapshot>,
+    last_worker_snapshots: Vec<Option<VisualSnapshot>>,
+    final_worker_snapshots: Vec<Option<VisualSnapshot>>,
 }
 
 impl HubState {
@@ -133,6 +135,7 @@ impl HubState {
         Self {
             best_solution: None,
             best_revision: 0,
+            first_solution_ms: None,
             best_bound: None,
             exact_nodes: 0,
             external_solutions_found: 0,
@@ -151,7 +154,8 @@ impl HubState {
             original_constraints,
             presolved_constraints,
             last_relayed_snapshot: None,
-            final_leader_snapshot: None,
+            last_worker_snapshots: vec![None; num_workers],
+            final_worker_snapshots: vec![None; num_workers],
         }
     }
 
@@ -163,6 +167,7 @@ impl HubState {
     fn aggregated_stats(&self, elapsed_ms: u64) -> SolverStats {
         let mut agg = SolverStats {
             elapsed_ms,
+            first_solution_ms: self.first_solution_ms,
             best_objective: self.best_objective(),
             best_bound: self.best_bound,
             exact_nodes: self.exact_nodes,
@@ -241,6 +246,8 @@ impl HubState {
                 SolverPhase::Constructive
             },
             stats: stats.clone(),
+            worker_id: None,
+            worker_stats: None,
         }
     }
 }
@@ -249,7 +256,6 @@ impl HubState {
 /// to remain covariant in `'a` without coupling to `SharedEliteHub`'s invariant callback lifetime.
 pub(crate) trait PortfolioHub: Sync {
     fn best_revision(&self) -> u64;
-    fn is_leader(&self, worker_id: usize) -> bool;
     fn is_internal_cancelled(&self) -> bool;
     fn cancel_siblings(&self);
     fn publish_incumbent(
@@ -261,7 +267,6 @@ pub(crate) trait PortfolioHub: Sync {
         stats: &SolverStats,
     ) -> (bool, u64, u64);
     fn relay_snapshot(&self, worker_id: usize, snap: VisualSnapshot, stats: &SolverStats);
-    fn report_stats(&self, worker_id: usize, stats: &SolverStats);
     fn finish_worker(
         &self,
         worker_id: usize,
@@ -277,13 +282,12 @@ pub(crate) trait PortfolioHub: Sync {
     ) -> (bool, u64);
 }
 
-/// Thread-safe cooperative elite pool, global incumbent serializer, and leader snapshot relay.
+/// Thread-safe cooperative elite pool, global incumbent serializer, and multi-worker snapshot relay.
 pub(crate) struct SharedEliteHub<'a> {
     emitter: Mutex<EventEmitter<'a>>,
     state: Mutex<HubState>,
     best_condvar: Condvar,
     best_revision: AtomicU64,
-    leader_worker: AtomicUsize,
     internal_cancel: CancelToken,
     start_clock: MonotonicClock,
     stop_on_first_solution: bool,
@@ -323,7 +327,6 @@ impl<'a> SharedEliteHub<'a> {
             )),
             best_condvar: Condvar::new(),
             best_revision: AtomicU64::new(0),
-            leader_worker: AtomicUsize::new(0),
             internal_cancel: CancelToken::new(),
             start_clock,
             stop_on_first_solution,
@@ -361,12 +364,12 @@ impl<'a> SharedEliteHub<'a> {
     }
 
     /// Finalize on the calling thread after all scoped workers have joined: emit any pending
-    /// incumbent, stamp aggregated stats onto the final leader snapshot, emit final `Snapshot`
-    /// and `Finished`, and return the terminal [`SolveOutcome`].
+    /// incumbent, stamp aggregated stats onto each worker's final snapshot (leader last), emit
+    /// final `Snapshot`s and `Finished`, and return the terminal [`SolveOutcome`].
     fn finalize(self, outcomes: &[WorkerRunResult], stop_on_first_solution: bool) -> SolveOutcome {
         self.emit_latest_incumbent_if_newer();
 
-        let (final_snap, final_outcome) = {
+        let (final_snaps, final_outcome) = {
             let mut state = self.lock_state();
             let mut final_stats = state.aggregated_stats(self.start_clock.elapsed_ms());
             let global_best = state.best_solution.clone();
@@ -401,23 +404,52 @@ impl<'a> SharedEliteHub<'a> {
                 }
             };
 
-            let mut snap = state
-                .final_leader_snapshot
-                .take()
-                .or_else(|| state.last_relayed_snapshot.take())
-                .unwrap_or_else(|| state.synthesize_snapshot(global_best.as_ref(), &final_stats));
-            snap.stats = final_stats.clone();
+            let mut final_snaps = Vec::new();
+            if self.heuristic_workers == 0 {
+                let mut snap = state.last_relayed_snapshot.take().unwrap_or_else(|| {
+                    state.synthesize_snapshot(global_best.as_ref(), &final_stats)
+                });
+                snap.worker_id = None;
+                snap.worker_stats = None;
+                snap.stats = final_stats.clone();
+                final_snaps.push(snap);
+            } else {
+                let leader = state.leader_worker.min(self.heuristic_workers - 1);
+                let order = (0..self.heuristic_workers)
+                    .filter(|&w| w != leader)
+                    .chain(std::iter::once(leader));
+                for w in order {
+                    if let Some(mut snap) = state.final_worker_snapshots[w]
+                        .take()
+                        .or_else(|| state.last_worker_snapshots[w].take())
+                    {
+                        snap.worker_id = Some(w);
+                        snap.worker_stats = Some(state.worker_stats[w].clone());
+                        snap.stats = final_stats.clone();
+                        final_snaps.push(snap);
+                    }
+                }
+                if final_snaps.is_empty() {
+                    let mut snap = state.last_relayed_snapshot.take().unwrap_or_else(|| {
+                        state.synthesize_snapshot(global_best.as_ref(), &final_stats)
+                    });
+                    snap.stats = final_stats.clone();
+                    final_snaps.push(snap);
+                }
+            }
 
             let outcome = SolveOutcome {
                 status,
                 best_solution: global_best,
                 stats: final_stats,
             };
-            (snap, outcome)
+            (final_snaps, outcome)
         };
 
         if let Ok(mut emitter) = self.emitter.lock() {
-            (emitter.on_event)(IrSolverEvent::Snapshot(final_snap));
+            for snap in final_snaps {
+                (emitter.on_event)(IrSolverEvent::Snapshot(snap));
+            }
             (emitter.on_event)(IrSolverEvent::Finished(final_outcome.clone()));
         }
 
@@ -509,7 +541,9 @@ impl<'a> CooperativeHub<'a> {
                     state.best_revision = next_rev;
                     self.inner.best_revision.store(next_rev, Ordering::Release);
 
-                    let mut agg_stats = state.aggregated_stats(self.inner.start_clock.elapsed_ms());
+                    let elapsed_ms = self.inner.start_clock.elapsed_ms();
+                    state.first_solution_ms.get_or_insert(elapsed_ms);
+                    let mut agg_stats = state.aggregated_stats(elapsed_ms);
                     agg_stats.best_objective = Some(objective);
                     if self.inner.heuristic_workers == 0 {
                         agg_stats.current_objective = Some(objective);
@@ -518,6 +552,7 @@ impl<'a> CooperativeHub<'a> {
                         base_values: base_values.to_vec(),
                         objective,
                         stats: agg_stats.clone(),
+                        source: IncumbentSource::ExternalExact,
                     };
                     state.best_solution = Some(incumbent.clone());
 
@@ -528,7 +563,6 @@ impl<'a> CooperativeHub<'a> {
                     let maybe_snap = if self.inner.heuristic_workers == 0 {
                         let snap = state.synthesize_snapshot(Some(&incumbent), &agg_stats);
                         state.last_relayed_snapshot = Some(snap.clone());
-                        state.final_leader_snapshot = None;
                         Some(snap)
                     } else {
                         None
@@ -751,11 +785,6 @@ impl PortfolioHub for SharedEliteHub<'_> {
     }
 
     #[inline]
-    fn is_leader(&self, worker_id: usize) -> bool {
-        self.leader_worker.load(Ordering::Acquire) == worker_id
-    }
-
-    #[inline]
     fn is_internal_cancelled(&self) -> bool {
         self.internal_cancel.is_cancelled()
     }
@@ -802,19 +831,20 @@ impl PortfolioHub for SharedEliteHub<'_> {
 
                 if is_global_better {
                     state.leader_worker = worker_id;
-                    self.leader_worker.store(worker_id, Ordering::Release);
-                    state.final_leader_snapshot = None;
 
                     let next_rev = prev_rev.wrapping_add(1);
                     state.best_revision = next_rev;
                     self.best_revision.store(next_rev, Ordering::Release);
 
-                    let mut agg_stats = state.aggregated_stats(self.start_clock.elapsed_ms());
+                    let elapsed_ms = self.start_clock.elapsed_ms();
+                    state.first_solution_ms.get_or_insert(elapsed_ms);
+                    let mut agg_stats = state.aggregated_stats(elapsed_ms);
                     agg_stats.best_objective = Some(obj);
                     let incumbent = IncumbentSolution {
                         base_values: values.to_vec(),
                         objective: obj,
                         stats: agg_stats,
+                        source: IncumbentSource::HeuristicWorker(worker_id),
                     };
                     state.best_solution = Some(incumbent.clone());
 
@@ -857,31 +887,25 @@ impl PortfolioHub for SharedEliteHub<'_> {
             return;
         };
 
-        let should_emit = {
+        {
             let mut state = self.lock_state();
             if worker_id < state.worker_stats.len() {
                 state.worker_stats[worker_id] = stats.clone();
             }
-            if state.leader_worker == worker_id {
-                snap.stats = state.aggregated_stats(self.start_clock.elapsed_ms());
-                state.last_relayed_snapshot = Some(snap.clone());
-                true
-            } else {
-                false
+            let elapsed_ms = self.start_clock.elapsed_ms();
+            snap.worker_id = Some(worker_id);
+            snap.worker_stats = Some(stats.clone());
+            snap.stats = state.aggregated_stats(elapsed_ms);
+            if worker_id < state.last_worker_snapshots.len() {
+                state.last_worker_snapshots[worker_id] = Some(snap.clone());
             }
-        };
+            if state.leader_worker == worker_id {
+                state.last_relayed_snapshot = Some(snap.clone());
+            }
+        }
 
         // `state` lock is dropped before invoking `on_event`.
-        if should_emit {
-            (emitter.on_event)(IrSolverEvent::Snapshot(snap));
-        }
-    }
-
-    fn report_stats(&self, worker_id: usize, stats: &SolverStats) {
-        let mut state = self.lock_state();
-        if worker_id < state.worker_stats.len() {
-            state.worker_stats[worker_id] = stats.clone();
-        }
+        (emitter.on_event)(IrSolverEvent::Snapshot(snap));
     }
 
     fn finish_worker(
@@ -894,10 +918,8 @@ impl PortfolioHub for SharedEliteHub<'_> {
         if worker_id < state.worker_stats.len() {
             state.worker_stats[worker_id] = stats.clone();
         }
-        if let Some(snap) = final_snap
-            && (state.leader_worker == worker_id || state.final_leader_snapshot.is_none())
-        {
-            state.final_leader_snapshot = Some(snap);
+        if worker_id < state.final_worker_snapshots.len() {
+            state.final_worker_snapshots[worker_id] = final_snap;
         }
     }
 
@@ -930,11 +952,13 @@ impl PortfolioHub for SharedEliteHub<'_> {
                         best.base_values = peer_best.base_values.clone();
                     }
                     best.objective = peer_obj;
+                    best.source = peer_best.source;
                 } else {
                     *local_best = Some(IncumbentSolution {
                         base_values: peer_best.base_values.clone(),
                         objective: peer_obj,
                         stats: local_stats.clone(),
+                        source: peer_best.source,
                     });
                 }
                 local_stats.best_objective = Some(peer_obj);
@@ -972,11 +996,6 @@ impl<'a> PortfolioWorker<'a> {
         self.hub.cancel_siblings();
     }
 
-    #[inline]
-    pub(crate) fn is_leader(&self) -> bool {
-        self.hub.is_leader(self.worker_id)
-    }
-
     pub(crate) fn publish_incumbent(
         &mut self,
         values: &[i64],
@@ -996,11 +1015,6 @@ impl<'a> PortfolioWorker<'a> {
     #[inline]
     pub(crate) fn relay_snapshot(&self, snap: VisualSnapshot, stats: &SolverStats) {
         self.hub.relay_snapshot(self.worker_id, snap, stats);
-    }
-
-    #[inline]
-    pub(crate) fn report_stats(&self, stats: &SolverStats) {
-        self.hub.report_stats(self.worker_id, stats);
     }
 
     #[inline]
@@ -2227,13 +2241,12 @@ mod tests {
             ..Default::default()
         };
         assert!(w0.publish_incumbent(&w0_vals, 10.0, &root_fixed, &w0_stats));
-        assert!(w0.is_leader());
-        assert!(!w1.is_leader());
+        assert_eq!(hub.lock_state().leader_worker, 0);
         assert_eq!(hub.best_revision(), 1);
         assert_eq!(w0.last_seen_revision, 1);
         assert_eq!(w1.last_seen_revision, 0);
 
-        // Worker 1 reports stats and has a worse local best (50.0).
+        // Worker 1 records stats and has a worse local best (50.0).
         let w1_vals = vec![0, 1, 0, 1, 0, 1];
         let mut w1_stats = SolverStats {
             nodes: 80,
@@ -2249,7 +2262,7 @@ mod tests {
             lns_improvements: 2,
             ..Default::default()
         };
-        w1.report_stats(&w1_stats);
+        w1.finish_worker(&w1_stats, None);
 
         let mut w1_pool = ElitePool::new(num_vars, num_vars);
         w1_pool.try_insert(&w1_vals, 50.0, &root_fixed);
@@ -2257,6 +2270,7 @@ mod tests {
             base_values: w1_vals.clone(),
             objective: 50.0,
             stats: w1_stats.clone(),
+            source: IncumbentSource::HeuristicWorker(1),
         });
 
         // Worker 1 syncs peer elites on revision mismatch -> silently imports w0's incumbent.
@@ -2266,11 +2280,30 @@ mod tests {
         assert_eq!(w1.last_seen_revision, 1);
         assert_eq!(w1_best.as_ref().unwrap().base_values, w0_vals);
         assert!((w1_best.as_ref().unwrap().objective - 10.0).abs() < 1e-12);
+        assert_eq!(
+            w1_best.as_ref().unwrap().source,
+            IncumbentSource::HeuristicWorker(0)
+        );
         assert_eq!(w1_stats.best_objective, Some(10.0));
         // Must NOT bump local solutions_found or lns_improvements!
         assert_eq!(w1_stats.solutions_found, 2);
         assert_eq!(w1_stats.lns_improvements, 2);
         assert_eq!(w1_pool.best().unwrap().values, w0_vals);
+
+        // Also verify `sync_elites_into` propagates `source` when `local_best` starts as `None`.
+        let mut w1_none_best = None;
+        let mut w1_none_pool = ElitePool::new(num_vars, num_vars);
+        let mut w1_none_stats = SolverStats::default();
+        assert!(w1.sync_elites_into(
+            &mut w1_none_pool,
+            &root_fixed,
+            &mut w1_none_best,
+            &mut w1_none_stats
+        ));
+        assert_eq!(
+            w1_none_best.as_ref().unwrap().source,
+            IncumbentSource::HeuristicWorker(0)
+        );
 
         // Second sync sees matching revision (no-op fast path in SearchEngine).
         assert_eq!(w1.hub.best_revision(), w1.last_seen_revision);
@@ -2290,15 +2323,20 @@ mod tests {
         assert_eq!(agg.presolved_constraints, 12);
         assert_eq!(agg.best_bound, None);
         assert_eq!(agg.elapsed_ms, 42);
+        assert!(agg.first_solution_ms.is_some());
         assert_eq!(agg.best_objective, Some(10.0));
         assert_eq!(agg.current_objective, Some(10.0));
 
         drop(hub);
         // Only the single global Incumbent from Worker 0 was emitted (zero spurious events from sync).
         assert_eq!(emitted.len(), 1);
-        assert!(
-            matches!(emitted[0], IrSolverEvent::Incumbent(ref inc) if (inc.objective - 10.0).abs() < 1e-12)
-        );
+        assert!(matches!(
+            emitted[0],
+            IrSolverEvent::Incumbent(ref inc)
+                if (inc.objective - 10.0).abs() < 1e-12
+                    && inc.source == IncumbentSource::HeuristicWorker(0)
+                    && inc.stats.first_solution_ms.is_some()
+        ));
     }
 
     /// Build a 2-basin combination-lock trap model:
@@ -3020,5 +3058,182 @@ mod tests {
             err_zero,
             Err(CooperativeError::External("cbc-only failure"))
         );
+    }
+
+    #[test]
+    fn portfolio_streams_all_workers_snapshots_and_coherent_first_solution_ms() {
+        use std::collections::BTreeSet;
+
+        let (model, plan) = build_multi_epoch_matching_model(8, 4);
+        let cfg = HeuristicConfig {
+            seed: 0x6102_0001,
+            threads: Some(3),
+            time_limit_ms: Some(120),
+            snapshot_interval_ms: 5,
+            ..Default::default()
+        };
+
+        let mut snapshots = Vec::new();
+        let mut incumbents = Vec::new();
+        let mut finished = Vec::new();
+
+        let outcome = HeuristicSolver::solve_portfolio_with_events(
+            &model,
+            &plan,
+            &cfg,
+            &CancelToken::new(),
+            |ev| match ev {
+                IrSolverEvent::Snapshot(snap) => snapshots.push(snap),
+                IrSolverEvent::Incumbent(inc) => incumbents.push(inc),
+                IrSolverEvent::Finished(out) => finished.push(out),
+            },
+        )
+        .unwrap();
+
+        assert_eq!(finished.len(), 1);
+        assert_eq!(finished[0], outcome);
+        assert!(!incumbents.is_empty());
+
+        let mut seen_workers = BTreeSet::new();
+        let mut observed_first_ms: Option<u64> = None;
+
+        for snap in &snapshots {
+            let wid = snap
+                .worker_id
+                .expect("multi-worker portfolio snapshot must carry worker_id");
+            assert!(wid < 3, "unexpected worker_id {wid}");
+            seen_workers.insert(wid);
+
+            let local = snap
+                .worker_stats
+                .as_ref()
+                .expect("multi-worker portfolio snapshot must carry worker_stats");
+            assert_eq!(snap.local_stats(), local);
+            assert!(
+                snap.stats.nodes >= local.nodes,
+                "aggregated nodes ({}) must be >= worker {wid} local nodes ({})",
+                snap.stats.nodes,
+                local.nodes
+            );
+
+            if let Some(t1) = snap.stats.first_solution_ms {
+                if let Some(prev) = observed_first_ms {
+                    assert_eq!(t1, prev, "first_solution_ms must stay constant once set");
+                } else {
+                    observed_first_ms = Some(t1);
+                }
+            } else {
+                assert!(
+                    observed_first_ms.is_none(),
+                    "first_solution_ms must not revert to None once set"
+                );
+            }
+        }
+
+        assert_eq!(
+            seen_workers,
+            BTreeSet::from([0, 1, 2]),
+            "all 3 workers must stream VisualSnapshots"
+        );
+
+        let first_ms = incumbents[0]
+            .stats
+            .first_solution_ms
+            .expect("first Incumbent must carry first_solution_ms");
+        for inc in &incumbents {
+            assert!(matches!(inc.source, IncumbentSource::HeuristicWorker(w) if w < 3));
+            assert_eq!(inc.stats.first_solution_ms, Some(first_ms));
+        }
+
+        assert_eq!(outcome.stats.first_solution_ms, Some(first_ms));
+        assert_eq!(observed_first_ms, Some(first_ms));
+        let best = outcome.best_solution.as_ref().unwrap();
+        assert!(matches!(best.source, IncumbentSource::HeuristicWorker(w) if w < 3));
+
+        // Final 3 snapshots emitted by `finalize` must cover all 3 workers, with the winning
+        // leader worker strictly last and carrying `outcome.stats`.
+        let tail = &snapshots[snapshots.len().saturating_sub(3)..];
+        let tail_workers: BTreeSet<usize> = tail.iter().filter_map(|s| s.worker_id).collect();
+        assert_eq!(tail_workers, BTreeSet::from([0, 1, 2]));
+        let last_snap = snapshots.last().unwrap();
+        assert_eq!(last_snap.stats, outcome.stats);
+        if let IncumbentSource::HeuristicWorker(leader) = best.source {
+            assert_eq!(last_snap.worker_id, Some(leader));
+        }
+    }
+
+    #[test]
+    fn cooperative_provenance_external_exact_and_zero_worker_snapshots() {
+        let (model, plan) = build_multi_epoch_matching_model(4, 3);
+        let cfg = HeuristicConfig {
+            seed: 0x6102_0002,
+            stop_on_first_solution: false,
+            ..Default::default()
+        };
+        let cancel = CancelToken::new();
+
+        let make_perm_sol = |shift_per_week: usize| {
+            let mut vals = vec![0i64; model.num_base_vars()];
+            for w in 0..4 {
+                for g in 0..3 {
+                    let s = (g + w * shift_per_week) % 3;
+                    let idx = (g * 3 + s) * 4 + w;
+                    vals[idx] = 1;
+                }
+            }
+            vals
+        };
+        let sol_first = make_perm_sol(0);
+        let sol_best = make_perm_sol(1);
+
+        let mut snapshots = Vec::new();
+        let mut incumbents = Vec::new();
+
+        let outcome = run_cooperative_portfolio(
+            &model,
+            &plan,
+            &cfg,
+            0,
+            &cancel,
+            |ev| match ev {
+                IrSolverEvent::Snapshot(snap) => snapshots.push(snap),
+                IrSolverEvent::Incumbent(inc) => incumbents.push(inc),
+                IrSolverEvent::Finished(_) => {}
+            },
+            |hub, evaluator| -> Result<(), &'static str> {
+                let mut scratch = evaluator.new_scratch();
+                let obj_first = evaluator.eval_objective(&sol_first, &mut scratch).unwrap();
+                let obj_best = evaluator.eval_objective(&sol_best, &mut scratch).unwrap();
+                assert!(hub.submit_external_incumbent(&sol_first, obj_first));
+                assert!(hub.submit_external_incumbent(&sol_best, obj_best));
+                assert!(hub.report_exact_proof(ExactProof::Optimal));
+                Ok(())
+            },
+        )
+        .unwrap();
+
+        assert_eq!(outcome.status, SolveStatus::Optimal);
+        assert_eq!(incumbents.len(), 2);
+        let first_ms = incumbents[0]
+            .stats
+            .first_solution_ms
+            .expect("external first incumbent must stamp first_solution_ms");
+        for inc in &incumbents {
+            assert_eq!(inc.source, IncumbentSource::ExternalExact);
+            assert_eq!(inc.stats.first_solution_ms, Some(first_ms));
+        }
+        assert_eq!(outcome.stats.first_solution_ms, Some(first_ms));
+        assert_eq!(
+            outcome.best_solution.as_ref().unwrap().source,
+            IncumbentSource::ExternalExact
+        );
+
+        assert!(!snapshots.is_empty());
+        for snap in &snapshots {
+            assert_eq!(snap.worker_id, None);
+            assert_eq!(snap.worker_stats, None);
+            assert_eq!(snap.local_stats(), &snap.stats);
+        }
+        assert_eq!(snapshots.last().unwrap().stats, outcome.stats);
     }
 }

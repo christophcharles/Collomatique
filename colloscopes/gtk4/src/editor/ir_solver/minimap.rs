@@ -1239,6 +1239,8 @@ mod tests {
             conflict_vars: Vec::new(),
             phase: SolverPhase::Constructive,
             stats: SolverStats::default(),
+            worker_id: Some(0),
+            worker_stats: None,
         };
         let snap_frame = MinimapFrame::from_snapshot(&layout, &snap);
         assert_eq!(snap_frame.highlighted_week, None);
@@ -1433,6 +1435,8 @@ mod tests {
             conflict_vars: vec![conflict_var],
             phase: SolverPhase::Constructive,
             stats: SolverStats::default(),
+            worker_id: Some(0),
+            worker_stats: None,
         };
 
         let frame = MinimapFrame::from_snapshot(&layout, &snap);
@@ -1603,6 +1607,8 @@ mod tests {
             conflict_vars: vec![var_id],
             phase: SolverPhase::Constructive,
             stats: SolverStats::default(),
+            worker_id: Some(0),
+            worker_stats: None,
         };
         let frame = MinimapFrame::from_snapshot(&layout, &snap);
 
