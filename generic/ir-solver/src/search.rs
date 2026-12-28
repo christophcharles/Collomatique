@@ -13,7 +13,8 @@ use crate::compile::{
     CompiledProblem, ConstraintIdx, PropBoolLit, PropExtraDef, PropExtraIdx, PropNodeId,
 };
 use crate::lns::{
-    LNS_MAX_ITERS_PER_BOUNDED_ROUND, LNS_NOISE_CYCLE, LNS_PIN_LEVEL, LNS_STAGNANT_ESCAPE_THRESHOLD,
+    LNS_LARGE_RUIN_BT_MULT, LNS_LARGE_RUIN_JITTER, LNS_LARGE_RUIN_MAX_SOLUTIONS,
+    LNS_LARGE_RUIN_NOISE, LNS_MAX_ITERS_PER_BOUNDED_ROUND, LNS_NOISE_CYCLE, LNS_PIN_LEVEL,
     LnsState, MAX_SOLUTIONS_PER_REPAIR, RepairOutcome,
 };
 use crate::objective::{ObjEvalScratch, ObjectiveIndex, demand_pressure, scarcity_penalty};
@@ -143,6 +144,43 @@ struct ChoiceFrame {
     alt_branch: BranchAction,
 }
 
+/// Per-repair parameter bundle distinguishing Level-1 local ALNS repairs from
+/// Level-2 Large Ruin repairs without duplicating the repair DFS engine.
+#[derive(Debug, Clone, Copy)]
+struct LnsRepairParams {
+    bt_budget: u64,
+    max_solutions: usize,
+    noise_override: Option<f64>,
+    jitter_override: Option<f64>,
+    is_large_ruin: bool,
+}
+
+impl LnsRepairParams {
+    #[inline]
+    fn local(config: &HeuristicConfig) -> Self {
+        Self {
+            bt_budget: config.lns_repair_backtrack_budget,
+            max_solutions: MAX_SOLUTIONS_PER_REPAIR,
+            noise_override: None,
+            jitter_override: None,
+            is_large_ruin: false,
+        }
+    }
+
+    #[inline]
+    fn large_ruin(config: &HeuristicConfig) -> Self {
+        Self {
+            bt_budget: config
+                .lns_repair_backtrack_budget
+                .saturating_mul(LNS_LARGE_RUIN_BT_MULT),
+            max_solutions: LNS_LARGE_RUIN_MAX_SOLUTIONS,
+            noise_override: Some(LNS_LARGE_RUIN_NOISE),
+            jitter_override: Some(LNS_LARGE_RUIN_JITTER),
+            is_large_ruin: true,
+        }
+    }
+}
+
 /// Stack-allocated cursor and budget/outcome flags for a single chronological LNS repair DFS.
 struct LnsRepairCursor {
     active_pos: usize,
@@ -202,6 +240,10 @@ struct SearchEngine<'a, B: Hash + Eq, E: Hash + Eq, C, O> {
     /// Lazily initialized on the first incumbent in anytime mode when `lns_enabled`
     /// and `!obj_index.atoms.is_empty()`. Zero allocation when `stop_on_first_solution == true`.
     lns_state: Option<LnsState>,
+    /// Temporary noise override active only during a Level-2 Large Ruin repair.
+    lns_noise_override: Option<f64>,
+    /// Temporary jitter override active only during a Level-2 Large Ruin repair.
+    lns_jitter_override: Option<f64>,
     search_incomplete: bool,
     bt_since_restart: u64,
     epoch_bt: u64,
@@ -274,6 +316,8 @@ where
             phase: SolverPhase::Constructive,
             base_level: 0,
             lns_state: None,
+            lns_noise_override: None,
+            lns_jitter_override: None,
             search_incomplete: false,
             bt_since_restart: 0,
             epoch_bt: 0,
@@ -504,6 +548,8 @@ where
     fn enter_or_reseed_lns(&mut self, values: &[i64], objective: f64) {
         if let Some(lns) = self.lns_state.as_mut() {
             lns.reseed(values, objective);
+            lns.elite_pool
+                .try_insert(values, objective, &self.root_fixed_mask);
         } else {
             self.lns_state = Some(LnsState::new(
                 self.compiled,
@@ -540,7 +586,7 @@ where
         self.phase = SolverPhase::Lns;
 
         loop {
-            // Top-of-iteration clock tick & stop checks (critical on wasm32 when fast
+            // 1. Top-of-iteration clock tick & stop checks (critical on wasm32 when fast
             // repairs execute < 256 inner ops). Throttled snapshots are emitted inside
             // `run_single_lns_repair_inner` while `LNS_PIN_LEVEL = 1` is active so the
             // minimap always shows the pinned grid + destroyed neighborhood instead of
@@ -553,13 +599,64 @@ where
                 return Ok(Some(SolveStatus::Stopped));
             }
 
-            if lns.best_stagnant_iters >= LNS_STAGNANT_ESCAPE_THRESHOLD
-                || (self.config.max_restarts.is_some()
-                    && lns.round_iters >= LNS_MAX_ITERS_PER_BOUNDED_ROUND)
+            // 2. Strict per-round cap when restart-bounded so `max_restarts` always terminates.
+            if self.config.max_restarts.is_some()
+                && lns.round_iters >= LNS_MAX_ITERS_PER_BOUNDED_ROUND
             {
                 return Ok(None);
             }
 
+            // 3. Progressive 3-level escape when Level-1 local ALNS stagnates.
+            if lns.is_locally_stagnant() {
+                if lns.should_escape_constructive() {
+                    // Level-3: escape to a diversified constructive global restart.
+                    return Ok(None);
+                }
+
+                // Level-2: Large Ruin from an elite base without reconstructing from epoch 0.
+                if let Some(elite_idx) = lns.elite_pool.pick_index_for_large_ruin(&mut self.rng) {
+                    lns.elite_pool
+                        .copy_entry_values(elite_idx, &mut lns.ruin_base_values);
+                } else {
+                    lns.ruin_base_values.copy_from_slice(&lns.working_values);
+                }
+
+                let extra_values = self
+                    .evaluator
+                    .eval_extras(&lns.ruin_base_values, &mut self.eval_scratch)?;
+                lns.recompute_hotspots_from_ruin_base(
+                    self.obj_index,
+                    &self.root_fixed_mask,
+                    extra_values,
+                );
+
+                let freed =
+                    lns.destroy_large_ruin(self.compiled, &self.root_fixed_mask, &mut self.rng);
+                lns.hotspots_dirty = true;
+                if freed == 0 {
+                    return Ok(None);
+                }
+
+                // Increment iteration counters BEFORE repair so `lns_improvements <= lns_iterations`
+                // holds on every emitted event during the repair attempt.
+                self.stats.lns_iterations += 1;
+                lns.round_iters += 1;
+
+                let outcome = self.run_single_lns_repair(
+                    lns,
+                    LnsRepairParams::large_ruin(self.config),
+                    cancel,
+                    on_event,
+                )?;
+                if matches!(outcome, RepairOutcome::Stopped) {
+                    return Ok(Some(SolveStatus::Stopped));
+                }
+
+                lns.record_large_ruin_outcome(outcome);
+                continue;
+            }
+
+            // 4. Level-1 local ALNS loop around `working_values`.
             if lns.hotspots_dirty {
                 let extra_values = self
                     .evaluator
@@ -584,7 +681,12 @@ where
             self.stats.lns_iterations += 1;
             lns.round_iters += 1;
 
-            let outcome = self.run_single_lns_repair(lns, cancel, on_event)?;
+            let outcome = self.run_single_lns_repair(
+                lns,
+                LnsRepairParams::local(self.config),
+                cancel,
+                on_event,
+            )?;
             if matches!(outcome, RepairOutcome::Stopped) {
                 return Ok(Some(SolveStatus::Stopped));
             }
@@ -597,11 +699,14 @@ where
         }
     }
 
-    /// Unconditional Step 5 bit-exact restoration of `BoundTrail` and `Propagator` to level 0.
+    /// Unconditional Step 5 bit-exact restoration of `BoundTrail`, `Propagator`, and
+    /// temporary LNS noise/jitter overrides to level 0.
     fn restore_after_lns_repair(&mut self) {
         self.choice_stack.clear();
         self.undo_to_level_rewinding(0);
         self.base_level = 0;
+        self.lns_noise_override = None;
+        self.lns_jitter_override = None;
         self.prop.state.epoch_level_start.fill(0);
         debug_assert_eq!(self.prop.current_level(), 0);
         debug_assert!(self.prop.state.trail.is_empty());
@@ -611,10 +716,11 @@ where
     fn run_single_lns_repair<F: FnMut(IrSolverEvent)>(
         &mut self,
         lns: &mut LnsState,
+        params: LnsRepairParams,
         cancel: &CancelToken,
         on_event: &mut F,
     ) -> Result<RepairOutcome, SolveError> {
-        let result = self.run_single_lns_repair_inner(lns, cancel, on_event);
+        let result = self.run_single_lns_repair_inner(lns, params, cancel, on_event);
         self.restore_after_lns_repair();
         result
     }
@@ -656,6 +762,7 @@ where
     fn run_single_lns_repair_inner<F: FnMut(IrSolverEvent)>(
         &mut self,
         lns: &mut LnsState,
+        params: LnsRepairParams,
         cancel: &CancelToken,
         on_event: &mut F,
     ) -> Result<RepairOutcome, SolveError> {
@@ -674,11 +781,16 @@ where
         self.base_level = LNS_PIN_LEVEL;
         self.prop.state.epoch_level_start.fill(LNS_PIN_LEVEL);
 
+        let pin_base = if params.is_large_ruin {
+            &lns.ruin_base_values
+        } else {
+            &lns.working_values
+        };
         let mut pin_ok = true;
-        for i in 0..num_base {
+        for (i, &val) in pin_base.iter().enumerate().take(num_base) {
             if !lns.free_mask[i] && !self.root_fixed_mask[i] {
                 let node = PropNodeId::new(i as u32);
-                let v = lns.working_values[i] as i128;
+                let v = val as i128;
                 let src = ConflictSource::Decision(node);
                 if self
                     .prop
@@ -733,14 +845,18 @@ where
             });
         }
 
-        // Step 3: Reset local constructive hints & apply one-shot hotspot perturbation.
+        // Step 3: Reset local constructive hints, set noise/jitter overrides, & apply one-shot
+        // hotspot perturbation.
+        self.lns_noise_override = params.noise_override;
+        self.lns_jitter_override = params.jitter_override;
         self.phase_flip.fill(false);
         self.consecutive_epoch_failures.fill(0);
         self.epoch_cbj_tries.fill(0);
         self.local_noise_boost.fill(0.0);
         let iter_idx = self.stats.lns_iterations.saturating_sub(1);
+        let perturb_iter = if params.is_large_ruin { 1 } else { iter_idx };
         let perturb_vars =
-            lns.select_hotspot_perturb_vars(iter_idx, &self.root_fixed_mask, &mut self.rng);
+            lns.select_hotspot_perturb_vars(perturb_iter, &self.root_fixed_mask, &mut self.rng);
         for &node in perturb_vars {
             if !self.prop.state.is_fixed(node) {
                 self.phase_flip[node.index()] = true;
@@ -748,8 +864,9 @@ where
         }
 
         // Step 4: Strictly chronological DFS loop above LNS_PIN_LEVEL over `lns.active_epochs`.
-        let bt_budget = self.config.lns_repair_backtrack_budget;
+        let bt_budget = params.bt_budget;
         let node_budget = bt_budget.saturating_mul(16).max(512);
+        let max_solutions = params.max_solutions;
         let mut cursor = LnsRepairCursor {
             active_pos: 0,
             pending_alt: None,
@@ -865,7 +982,13 @@ where
                 cursor.repair_solutions += 1;
                 self.sync_stats();
 
-                let is_distinct = lns.cand_values != lns.working_values;
+                lns.elite_pool
+                    .try_insert(&lns.cand_values, obj, &self.root_fixed_mask);
+                let is_distinct = if params.is_large_ruin {
+                    lns.cand_values != lns.ruin_base_values
+                } else {
+                    lns.cand_values != lns.working_values
+                };
                 let is_strictly_better_best = self
                     .best_solution
                     .as_ref()
@@ -903,7 +1026,7 @@ where
                 }
 
                 // Multi-solution continuation inside the same neighborhood.
-                if cursor.repair_solutions < MAX_SOLUTIONS_PER_REPAIR
+                if cursor.repair_solutions < max_solutions
                     && cursor.repair_bt < bt_budget
                     && cursor.repair_nodes < node_budget
                     && let Some(frame) = self.choice_stack.pop()
@@ -919,7 +1042,7 @@ where
                     continue;
                 }
 
-                if cursor.repair_solutions < MAX_SOLUTIONS_PER_REPAIR
+                if cursor.repair_solutions < max_solutions
                     && (cursor.repair_bt >= bt_budget || cursor.repair_nodes >= node_budget)
                     && !self.choice_stack.is_empty()
                 {
@@ -992,6 +1115,19 @@ where
             lns.working_objective = cursor.best_cand_obj;
             lns.hotspots_dirty = true;
             Ok(RepairOutcome::ImprovedBest)
+        } else if params.is_large_ruin {
+            if cursor.has_distinct_cand {
+                lns.working_values.copy_from_slice(&lns.best_cand_values);
+                lns.working_objective = cursor.best_cand_obj;
+                lns.hotspots_dirty = true;
+                Ok(RepairOutcome::AcceptedBasinJump)
+            } else if cursor.budget_hit {
+                Ok(RepairOutcome::BudgetExhausted)
+            } else {
+                Ok(RepairOutcome::NoImprovement {
+                    locally_exhausted: cursor.locally_exhausted,
+                })
+            }
         } else if cursor.has_distinct_cand
             && cursor.best_cand_obj < lns.working_objective - OBJECTIVE_IMPROVEMENT_EPS
         {
@@ -1316,6 +1452,9 @@ where
     #[inline]
     fn epoch_jitter_scale(&self, epoch: usize) -> f64 {
         if self.phase == SolverPhase::Lns {
+            if let Some(jitter) = self.lns_jitter_override {
+                return jitter;
+            }
             let phase = (self.stats.lns_iterations.saturating_sub(1) % 4) as usize;
             return LNS_JITTER_CYCLE[phase];
         }
@@ -1605,10 +1744,15 @@ where
     fn effective_noise_amp(&self, demand: f64, demand_bonus: f64) -> f64 {
         let obj_scale = self.obj_index.obj_scale;
         let noise_factor = if self.phase == SolverPhase::Lns {
-            let phase = (self.stats.lns_iterations.saturating_sub(1) % 4) as usize;
+            let base = if let Some(noise) = self.lns_noise_override {
+                noise
+            } else {
+                let phase = (self.stats.lns_iterations.saturating_sub(1) % 4) as usize;
+                LNS_NOISE_CYCLE[phase]
+            };
             let local_boost =
                 self.local_noise_boost[self.current_epoch].min(LNS_MAX_LOCAL_NOISE_BOOST);
-            (LNS_NOISE_CYCLE[phase] + local_boost).min(LNS_MAX_NOISE_FACTOR)
+            (base + local_boost).min(LNS_MAX_NOISE_FACTOR)
         } else {
             let base_noise = if self.stats.restarts == 0 {
                 self.config.initial_noise
@@ -3222,6 +3366,14 @@ mod tests {
             assert!(engine.prop.queues_empty(), "{context}: queues not empty");
             assert_eq!(engine.base_level, 0, "{context}: base_level != 0");
             assert!(
+                engine.lns_noise_override.is_none(),
+                "{context}: lns_noise_override leaked"
+            );
+            assert!(
+                engine.lns_jitter_override.is_none(),
+                "{context}: lns_jitter_override leaked"
+            );
+            assert!(
                 engine.choice_stack.is_empty(),
                 "{context}: choice_stack non-empty"
             );
@@ -3440,7 +3592,12 @@ mod tests {
         }
         engine.stats.lns_iterations += 1;
         let out_improved = engine
-            .run_single_lns_repair(&mut lns, &CancelToken::new(), &mut |_| {})
+            .run_single_lns_repair(
+                &mut lns,
+                LnsRepairParams::local(&base_cfg),
+                &CancelToken::new(),
+                &mut |_| {},
+            )
             .unwrap();
         assert_eq!(out_improved, RepairOutcome::ImprovedBest);
         assert_restored_bit_exact(&engine, &root_snap, "after ImprovedBest");
@@ -3450,7 +3607,12 @@ mod tests {
         lns.free_mask[xv(0, 0, 0).index()] = true;
         engine.stats.lns_iterations += 1;
         let out_forced = engine
-            .run_single_lns_repair(&mut lns, &CancelToken::new(), &mut |_| {})
+            .run_single_lns_repair(
+                &mut lns,
+                LnsRepairParams::local(&base_cfg),
+                &CancelToken::new(),
+                &mut |_| {},
+            )
             .unwrap();
         assert_eq!(
             out_forced,
@@ -3479,7 +3641,12 @@ mod tests {
         let nodes_before_no_impr = engine.stats.nodes;
         engine.stats.lns_iterations += 1;
         let out_no_impr = engine
-            .run_single_lns_repair(&mut lns, &CancelToken::new(), &mut |_| {})
+            .run_single_lns_repair(
+                &mut lns,
+                LnsRepairParams::local(&base_cfg),
+                &CancelToken::new(),
+                &mut |_| {},
+            )
             .unwrap();
         assert!(
             matches!(out_no_impr, RepairOutcome::NoImprovement { .. }),
@@ -3508,11 +3675,16 @@ mod tests {
         let cancel_cb = cancel_cb_tok.clone();
         engine.stats.lns_iterations += 1;
         let out_cancel = engine
-            .run_single_lns_repair(&mut lns, &cancel_cb_tok, &mut |ev| {
-                if matches!(ev, IrSolverEvent::Incumbent(_) | IrSolverEvent::Snapshot(_)) {
-                    cancel_cb.cancel();
-                }
-            })
+            .run_single_lns_repair(
+                &mut lns,
+                LnsRepairParams::local(&base_cfg),
+                &cancel_cb_tok,
+                &mut |ev| {
+                    if matches!(ev, IrSolverEvent::Incumbent(_) | IrSolverEvent::Snapshot(_)) {
+                        cancel_cb.cancel();
+                    }
+                },
+            )
             .unwrap();
         assert_eq!(out_cancel, RepairOutcome::Stopped);
         assert!(cancel_cb_tok.is_cancelled());
@@ -3552,7 +3724,12 @@ mod tests {
         }
         engine_mn.stats.lns_iterations += 1;
         let out_max_nodes = engine_mn
-            .run_single_lns_repair(&mut lns_mn, &CancelToken::new(), &mut |_| {})
+            .run_single_lns_repair(
+                &mut lns_mn,
+                LnsRepairParams::local(&max_nodes_cfg),
+                &CancelToken::new(),
+                &mut |_| {},
+            )
             .unwrap();
         assert_eq!(out_max_nodes, RepairOutcome::Stopped);
         assert_eq!(engine_mn.stats.nodes, 2);
@@ -3651,7 +3828,12 @@ mod tests {
         bt_lns.free_mask.fill(true);
         bt_engine.stats.lns_iterations += 1;
         let out_budget = bt_engine
-            .run_single_lns_repair(&mut bt_lns, &CancelToken::new(), &mut |_| {})
+            .run_single_lns_repair(
+                &mut bt_lns,
+                LnsRepairParams::local(&bt_cfg),
+                &CancelToken::new(),
+                &mut |_| {},
+            )
             .unwrap();
         assert_eq!(out_budget, RepairOutcome::BudgetExhausted);
         assert_restored_bit_exact(&bt_engine, &bt_root_snap, "after BudgetExhausted");
@@ -3693,5 +3875,345 @@ mod tests {
             "expected LNS round to improve suboptimal incumbent"
         );
         assert_restored_bit_exact(&round_engine, &round_root_snap, "after run_lns_round");
+    }
+
+    #[test]
+    fn large_ruin_repair_pins_ruin_base_accepts_basin_jump_and_preserves_working_on_failure() {
+        use crate::types::Epoch;
+        use collomatique_model_ir::{
+            BoolLit, ConstraintExpr, IrBuilder, LinPred, NodeId, ObjectiveWeight, VarKind,
+        };
+
+        // Part A: 3 independent binary epochs (x0, x1, x2) with objective +10*x0 + 20*x1 + 30*x2.
+        // Optimal solution is [0, 0, 0] (obj = 0).
+        let mut b: IrBuilder<usize, &str, &str, &str> = IrBuilder::new();
+        let vars: Vec<_> = (0..3)
+            .map(|i| b.declare_base_var(i, VarKind::Bool).unwrap())
+            .collect();
+        for (i, &v) in vars.iter().enumerate() {
+            let e = b.lin_expr([(NodeId::Base(v), 1)], 0);
+            b.add_objective_tagged(ObjectiveWeight::integer(((i + 1) * 10) as i64), e, "pen");
+        }
+        let model = b.build().unwrap();
+        let plan = EpochPlan {
+            epochs: (0..3)
+                .map(|ep| Epoch {
+                    label: format!("E{ep}"),
+                    vars: vec![vars[ep]],
+                    visual_week: Some(ep),
+                })
+                .collect(),
+        };
+        let compiled = CompiledProblem::compile(&model, &plan).unwrap();
+        let obj_index = ObjectiveIndex::build(&model, &compiled);
+        let evaluator = CompiledEvaluator::from_model(&model);
+
+        let cfg = HeuristicConfig {
+            seed: 0x4D01_A001,
+            initial_noise: 0.0,
+            ..Default::default()
+        };
+        let mut engine = SearchEngine::new(&model, &compiled, &obj_index, &evaluator, &cfg);
+        engine.prop.propagate_root(&compiled).unwrap();
+        engine.phase = SolverPhase::Lns;
+
+        // Global best = [0, 0, 0] (obj = 0), working = [0, 0, 1] (obj = 30),
+        // ruin_base = [0, 1, 0] (obj = 20).
+        let best_vals = vec![0, 0, 0];
+        let working_vals = vec![0, 0, 1];
+        let ruin_base_vals = vec![0, 1, 0];
+        engine.best_solution = Some(IncumbentSolution {
+            base_values: best_vals.clone(),
+            objective: 0.0,
+            stats: engine.stats.clone(),
+        });
+        engine.stats.best_objective = Some(0.0);
+
+        let mut lns = LnsState::new(
+            &compiled,
+            &obj_index,
+            &engine.root_fixed_mask,
+            &working_vals,
+            30.0,
+        );
+        lns.elite_pool
+            .try_insert(&best_vals, 0.0, &engine.root_fixed_mask);
+        lns.ruin_base_values.copy_from_slice(&ruin_base_vals);
+        lns.hotspots_dirty = false;
+
+        // Free ONLY epoch 0 (x0): pinned epochs (1, 2) must come from `ruin_base_values` = [?, 1, 0],
+        // NOT `working_values` = [?, 0, 1]! Only distinct feasible solution from ruin_base is [1, 1, 0]
+        // (obj = 30, worse than best = 0), which Large Ruin must accept as `AcceptedBasinJump`.
+        lns.free_mask = vec![true, false, false];
+        engine.stats.lns_iterations += 1;
+        let out_jump = engine
+            .run_single_lns_repair(
+                &mut lns,
+                LnsRepairParams::large_ruin(&cfg),
+                &CancelToken::new(),
+                &mut |_| {},
+            )
+            .unwrap();
+        assert_eq!(out_jump, RepairOutcome::AcceptedBasinJump);
+        assert_eq!(
+            lns.working_values,
+            vec![1, 1, 0],
+            "Large Ruin must pin from ruin_base_values and jump working_values to distinct candidate"
+        );
+        assert!((lns.working_objective - 30.0).abs() < 1e-9);
+        assert!(lns.hotspots_dirty);
+        assert!(engine.lns_noise_override.is_none());
+        assert!(engine.lns_jitter_override.is_none());
+        assert_eq!(engine.prop.current_level(), 0);
+        assert!(engine.prop.state.trail.is_empty());
+
+        // Part B: NoImprovement (0-DOF Large Ruin) must NEVER clobber working_values.
+        let saved_working = lns.working_values.clone();
+        let saved_working_obj = lns.working_objective;
+        lns.ruin_base_values.copy_from_slice(&best_vals);
+        lns.free_mask.fill(false); // nothing freed -> 0 active epochs -> NoImprovement
+        engine.stats.lns_iterations += 1;
+        let out_no_impr = engine
+            .run_single_lns_repair(
+                &mut lns,
+                LnsRepairParams::large_ruin(&cfg),
+                &CancelToken::new(),
+                &mut |_| {},
+            )
+            .unwrap();
+        assert_eq!(
+            out_no_impr,
+            RepairOutcome::NoImprovement {
+                locally_exhausted: true
+            }
+        );
+        assert_eq!(lns.working_values, saved_working);
+        assert!((lns.working_objective - saved_working_obj).abs() < 1e-9);
+        assert!(engine.lns_noise_override.is_none());
+        assert!(engine.lns_jitter_override.is_none());
+
+        // Part C: BudgetExhausted during Large Ruin must NEVER clobber working_values.
+        let mut bt: IrBuilder<&str, &str, &str, &str> = IrBuilder::new();
+        let trap = bt.declare_base_var("trap", VarKind::Bool).unwrap();
+        let p0 = bt.declare_base_var("p0", VarKind::Bool).unwrap();
+        let p1 = bt.declare_base_var("p1", VarKind::Bool).unwrap();
+        let p2 = bt.declare_base_var("p2", VarKind::Bool).unwrap();
+        let e_obj = bt.lin_expr([(NodeId::Base(trap), 1)], 0);
+        bt.add_objective_tagged(ObjectiveWeight::integer(-1000), e_obj, "prefer_trap");
+        let e01 = bt.lin_expr([(NodeId::Base(p0), 1), (NodeId::Base(p1), 1)], 0);
+        let e12 = bt.lin_expr([(NodeId::Base(p1), 1), (NodeId::Base(p2), 1)], 0);
+        let e02 = bt.lin_expr([(NodeId::Base(p0), 1), (NodeId::Base(p2), 1)], 0);
+        bt.add_constraint(ConstraintExpr::Linear(LinPred::geq(e01, 1)), "c01");
+        bt.add_constraint(ConstraintExpr::Linear(LinPred::geq(e12, 1)), "c12");
+        bt.add_constraint(ConstraintExpr::Linear(LinPred::geq(e02, 1)), "c02");
+        let e012 = bt.lin_expr(
+            [
+                (NodeId::Base(p0), 1),
+                (NodeId::Base(p1), 1),
+                (NodeId::Base(p2), 1),
+            ],
+            0,
+        );
+        bt.add_constraint(
+            ConstraintExpr::Implies {
+                cond: BoolLit::Pos(NodeId::Base(trap)),
+                target: LinPred::leq(e012, 1),
+            },
+            "trap_cap",
+        );
+        let bt_model = bt.build().unwrap();
+        let bt_plan = EpochPlan {
+            epochs: vec![
+                Epoch {
+                    label: "T0".into(),
+                    vars: vec![trap],
+                    visual_week: Some(0),
+                },
+                Epoch {
+                    label: "T1".into(),
+                    vars: vec![p0, p1, p2],
+                    visual_week: Some(1),
+                },
+            ],
+        };
+        let bt_compiled = CompiledProblem::compile(&bt_model, &bt_plan).unwrap();
+        let bt_obj_index = ObjectiveIndex::build(&bt_model, &bt_compiled);
+        let bt_eval = CompiledEvaluator::from_model(&bt_model);
+        let bt_cfg = HeuristicConfig {
+            seed: 0x4D01_B002,
+            initial_noise: 0.0,
+            ..Default::default()
+        };
+        let mut bt_engine =
+            SearchEngine::new(&bt_model, &bt_compiled, &bt_obj_index, &bt_eval, &bt_cfg);
+        bt_engine.prop.propagate_root(&bt_compiled).unwrap();
+        bt_engine.phase = SolverPhase::Lns;
+        let bt_work = vec![0, 1, 1, 0];
+        bt_engine.best_solution = Some(IncumbentSolution {
+            base_values: bt_work.clone(),
+            objective: 0.0,
+            stats: bt_engine.stats.clone(),
+        });
+        bt_engine.stats.best_objective = Some(0.0);
+        let mut bt_lns = LnsState::new(
+            &bt_compiled,
+            &bt_obj_index,
+            &bt_engine.root_fixed_mask,
+            &bt_work,
+            0.0,
+        );
+        bt_lns.ruin_base_values.copy_from_slice(&bt_work);
+        bt_lns.free_mask.fill(true);
+        bt_engine.stats.lns_iterations += 1;
+        let tight_lr_params = LnsRepairParams {
+            bt_budget: 1,
+            max_solutions: 2,
+            noise_override: Some(0.0),
+            jitter_override: Some(0.0),
+            is_large_ruin: true,
+        };
+        let out_budget = bt_engine
+            .run_single_lns_repair(
+                &mut bt_lns,
+                tight_lr_params,
+                &CancelToken::new(),
+                &mut |_| {},
+            )
+            .unwrap();
+        assert_eq!(out_budget, RepairOutcome::BudgetExhausted);
+        assert_eq!(bt_lns.working_values, bt_work);
+        assert!(bt_lns.working_objective.abs() < 1e-9);
+        assert!(bt_engine.lns_noise_override.is_none());
+        assert!(bt_engine.lns_jitter_override.is_none());
+        assert_eq!(bt_engine.prop.current_level(), 0);
+        assert!(bt_engine.prop.state.trail.is_empty());
+    }
+
+    #[test]
+    fn three_level_escape_executes_large_ruin_before_constructive_restart() {
+        use crate::lns::{
+            LNS_LARGE_RUIN_STAGNANT_ITERS, LNS_LARGE_RUINS_BEFORE_ESCAPE,
+            LNS_MAX_ITERS_PER_BOUNDED_ROUND,
+        };
+        use crate::types::Epoch;
+        use collomatique_model_ir::{
+            ConstraintExpr, IrBuilder, LinPred, NodeId, ObjectiveWeight, VarKind,
+        };
+
+        // 4-epoch model:
+        //   E0..E2: x0 == x1 == x2 (3-epoch coupled barrier!), objective -10*(x0 + x1 + x2)
+        //   E3: independent x3 in {0, 1} with objective 0 (neutral).
+        // Optimal solution is [1, 1, 1, *] (obj = -30).
+        // Suboptimal trap is [0, 0, 0, 0] (obj = 0):
+        //   - Local EpochWindow (window_len = 2) can NEVER flip {x0, x1, x2} because at least one
+        //     of them stays pinned to 0.
+        //   - Level-2 Large Ruin frees k = 3 epochs, targeting hot epochs {0, 1, 2} simultaneously
+        //     and flipping them to [1, 1, 1, 0] (obj = -30)!
+        let mut b: IrBuilder<usize, &str, &str, &str> = IrBuilder::new();
+        let vars: Vec<_> = (0..4)
+            .map(|i| b.declare_base_var(i, VarKind::Bool).unwrap())
+            .collect();
+        let e01 = b.lin_expr([(NodeId::Base(vars[0]), 1), (NodeId::Base(vars[1]), -1)], 0);
+        let e12 = b.lin_expr([(NodeId::Base(vars[1]), 1), (NodeId::Base(vars[2]), -1)], 0);
+        b.add_constraint(ConstraintExpr::Linear(LinPred::eq(e01, 0)), "eq01");
+        b.add_constraint(ConstraintExpr::Linear(LinPred::eq(e12, 0)), "eq12");
+        for &v in &vars[0..3] {
+            let ex = b.lin_expr([(NodeId::Base(v), 1)], 0);
+            b.add_objective_tagged(ObjectiveWeight::integer(-10), ex, "profit");
+        }
+        let model = b.build().unwrap();
+        let plan = EpochPlan {
+            epochs: (0..4)
+                .map(|ep| Epoch {
+                    label: format!("E{ep}"),
+                    vars: vec![vars[ep]],
+                    visual_week: Some(ep),
+                })
+                .collect(),
+        };
+        let compiled = CompiledProblem::compile(&model, &plan).unwrap();
+        let obj_index = ObjectiveIndex::build(&model, &compiled);
+        let evaluator = CompiledEvaluator::from_model(&model);
+
+        // Part A: Starting stagnant at [0, 0, 0, 0], Level-2 Large Ruin breaks the 3-epoch barrier,
+        // improves global best to -30, and resets consecutive_failed_large_ruins to 0; thereafter,
+        // since -30 is globally optimal, 3-level escape completes local stagnation + 4 Large Ruins
+        // and cleanly returns Ok(None) for Level-3 constructive escape.
+        let unbounded_cfg = HeuristicConfig {
+            seed: 0x4D01_C003,
+            max_restarts: None,
+            ..Default::default()
+        };
+        let mut engine =
+            SearchEngine::new(&model, &compiled, &obj_index, &evaluator, &unbounded_cfg);
+        engine.prop.propagate_root(&compiled).unwrap();
+        let trap_vals = vec![0, 0, 0, 0];
+        engine.best_solution = Some(IncumbentSolution {
+            base_values: trap_vals.clone(),
+            objective: 0.0,
+            stats: engine.stats.clone(),
+        });
+        engine.stats.best_objective = Some(0.0);
+        engine.enter_or_reseed_lns(&trap_vals, 0.0);
+        // Force immediate entry into Level-2 Large Ruin from the trapped local minimum.
+        engine.lns_state.as_mut().unwrap().working_stagnant_iters = LNS_LARGE_RUIN_STAGNANT_ITERS;
+
+        let res = engine
+            .run_lns_round(&CancelToken::new(), &mut |_| {})
+            .unwrap();
+        assert!(
+            res.is_none(),
+            "expected Level-3 constructive escape Ok(None) once globally optimal and 4 Large Ruins finish"
+        );
+        let best = engine.best_solution.as_ref().unwrap();
+        assert!(
+            (best.objective - (-30.0)).abs() < 1e-9,
+            "expected Large Ruin to escape 3-epoch barrier to -30, got {}",
+            best.objective
+        );
+        assert!(engine.stats.lns_improvements >= 1);
+        assert!(
+            engine.stats.lns_iterations
+                >= LNS_LARGE_RUIN_STAGNANT_ITERS + LNS_LARGE_RUINS_BEFORE_ESCAPE,
+            "expected >= {} iters across local + 4 Large Ruins, got {}",
+            LNS_LARGE_RUIN_STAGNANT_ITERS + LNS_LARGE_RUINS_BEFORE_ESCAPE,
+            engine.stats.lns_iterations
+        );
+        let lns = engine.lns_state.as_ref().unwrap();
+        assert!(lns.should_escape_constructive());
+        assert_eq!(
+            lns.consecutive_failed_large_ruins,
+            LNS_LARGE_RUINS_BEFORE_ESCAPE
+        );
+
+        // Part B: With `max_restarts: Some(1)`, `LNS_MAX_ITERS_PER_BOUNDED_ROUND` strictly caps
+        // the round even on a globally optimal solution with plateau basin jumps.
+        let bounded_cfg = HeuristicConfig {
+            seed: 0x4D01_D004,
+            max_restarts: Some(1),
+            ..Default::default()
+        };
+        let mut b_engine =
+            SearchEngine::new(&model, &compiled, &obj_index, &evaluator, &bounded_cfg);
+        b_engine.prop.propagate_root(&compiled).unwrap();
+        let opt_vals = vec![1, 1, 1, 0];
+        b_engine.best_solution = Some(IncumbentSolution {
+            base_values: opt_vals.clone(),
+            objective: -30.0,
+            stats: b_engine.stats.clone(),
+        });
+        b_engine.stats.best_objective = Some(-30.0);
+        b_engine.enter_or_reseed_lns(&opt_vals, -30.0);
+        let b_res = b_engine
+            .run_lns_round(&CancelToken::new(), &mut |_| {})
+            .unwrap();
+        assert!(b_res.is_none());
+        let b_lns = b_engine.lns_state.as_ref().unwrap();
+        assert!(
+            b_lns.round_iters <= LNS_MAX_ITERS_PER_BOUNDED_ROUND,
+            "bounded round_iters {} exceeded cap {}",
+            b_lns.round_iters,
+            LNS_MAX_ITERS_PER_BOUNDED_ROUND
+        );
     }
 }

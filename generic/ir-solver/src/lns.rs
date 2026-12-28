@@ -27,12 +27,29 @@ const MAX_CLUSTER_VARS: usize = 480;
 /// (clamped to `total_free_vars`).
 const MIN_CLUSTER_VARS: usize = 16;
 
+/// Fixed capacity of the diverse [`ElitePool`] maintained during ILS/LNS.
+pub const ELITE_POOL_CAPACITY: usize = 5;
+
 /// Consecutive LNS iterations without improving `working_objective` before
 /// snapping a drifted `working_values` back to `best_values`.
 pub const LNS_STAGNANT_HALF_RESET: u64 = 12;
-/// Consecutive LNS iterations without strictly improving `best_solution` before
-/// escaping to a full diversified constructive restart.
-pub const LNS_STAGNANT_ESCAPE_THRESHOLD: u64 = 24;
+/// Consecutive local LNS iterations without improving `working_objective` before
+/// escalating to a Level-2 Large Ruin from [`ElitePool`].
+pub const LNS_LARGE_RUIN_STAGNANT_ITERS: u64 = 20;
+/// Cap on consecutive local LNS iterations without improving global `best_solution`
+/// before escalating to a Level-2 Large Ruin even if `working_objective` still moves.
+pub const LNS_LOCAL_BEST_STAGNANT_CAP: u64 = 40;
+/// Consecutive Large Ruin attempts without improving global `best_solution` before
+/// escalating to a Level-3 full diversified constructive restart.
+pub const LNS_LARGE_RUINS_BEFORE_ESCAPE: u64 = 4;
+/// Backtrack budget multiplier applied during a Level-2 Large Ruin repair.
+pub const LNS_LARGE_RUIN_BT_MULT: u64 = 4;
+/// Maximum feasible solutions explored inside a single Level-2 Large Ruin repair.
+pub const LNS_LARGE_RUIN_MAX_SOLUTIONS: usize = 2;
+/// Moderate tie-break noise override used during Level-2 Large Ruin repair.
+pub const LNS_LARGE_RUIN_NOISE: f64 = 0.25;
+/// Moderate epoch/variable jitter override used during Level-2 Large Ruin repair.
+pub const LNS_LARGE_RUIN_JITTER: f64 = 0.10;
 /// Hard per-round cap applied ONLY when `config.max_restarts.is_some()` so restart-bounded
 /// runs always make forward progress on `stats.restarts` and terminate strictly.
 pub const LNS_MAX_ITERS_PER_BOUNDED_ROUND: u64 = 64;
@@ -82,26 +99,246 @@ pub enum RepairOutcome {
     ImprovedWorking,
     /// Neutral/plateau move (`obj <= working_obj + eps`) with a genuinely different assignment.
     AcceptedSideways,
+    /// Level-2 Large Ruin accepted a feasible distinct assignment from an elite base to
+    /// jump into a fresh basin for local LNS descent.
+    AcceptedBasinJump,
     /// Found only the exact same assignment or strictly worse assignments, or locally exhausted without gain.
     NoImprovement { locally_exhausted: bool },
     /// Repair hit backtrack or node budget without finding any improving/acceptable move.
     BudgetExhausted,
 }
 
+/// Single verified incumbent stored inside [`ElitePool`].
+#[derive(Debug, Clone, PartialEq)]
+pub struct EliteEntry {
+    pub values: Vec<i64>,
+    pub objective: f64,
+}
+
+const _: () = assert!(ELITE_POOL_CAPACITY <= 8);
+
+/// Fixed-capacity, Hamming-diversified elite solution pool with preallocated buffers
+/// (zero heap allocations on `try_insert`, `copy_entry_values`, and `pick_*`).
+#[derive(Debug, Clone)]
+pub struct ElitePool {
+    entries: Vec<EliteEntry>,
+    len: usize,
+    min_hamming: usize,
+}
+
+impl ElitePool {
+    /// Compute the minimum free-variable Hamming distance required between distinct elite entries.
+    #[inline]
+    pub fn compute_min_hamming(total_free_vars: usize) -> usize {
+        (total_free_vars / 30)
+            .clamp(2, 64)
+            .min(total_free_vars.max(1))
+    }
+
+    /// Preallocate all `ELITE_POOL_CAPACITY` solution buffers once.
+    pub fn new(num_base_vars: usize, total_free_vars: usize) -> Self {
+        let entries = (0..ELITE_POOL_CAPACITY)
+            .map(|_| EliteEntry {
+                values: vec![0i64; num_base_vars],
+                objective: f64::INFINITY,
+            })
+            .collect();
+        Self {
+            entries,
+            len: 0,
+            min_hamming: Self::compute_min_hamming(total_free_vars),
+        }
+    }
+
+    #[inline]
+    pub fn len(&self) -> usize {
+        self.len
+    }
+
+    #[inline]
+    pub fn is_empty(&self) -> bool {
+        self.len == 0
+    }
+
+    #[inline]
+    pub fn min_hamming(&self) -> usize {
+        self.min_hamming
+    }
+
+    #[inline]
+    pub fn entries(&self) -> &[EliteEntry] {
+        &self.entries[..self.len]
+    }
+
+    #[inline]
+    pub fn best(&self) -> Option<&EliteEntry> {
+        if self.len > 0 {
+            Some(&self.entries[0])
+        } else {
+            None
+        }
+    }
+
+    /// Clear active entries while retaining all preallocated buffers.
+    pub fn clear(&mut self) {
+        for entry in &mut self.entries[..self.len] {
+            entry.objective = f64::INFINITY;
+        }
+        self.len = 0;
+    }
+
+    /// Copy the values of active elite entry `idx` into `dst` (zero allocation).
+    #[inline]
+    pub fn copy_entry_values(&self, idx: usize, dst: &mut [i64]) {
+        debug_assert!(idx < self.len);
+        debug_assert_eq!(dst.len(), self.entries[idx].values.len());
+        dst.copy_from_slice(&self.entries[idx].values);
+    }
+
+    /// Try to insert `(values, objective)` into the sorted elite pool while preserving
+    /// pairwise Hamming diversity (`>= min_hamming` on `!root_fixed_mask[i]`).
+    ///
+    /// Returns `true` if the candidate was accepted into the pool.
+    pub fn try_insert(&mut self, values: &[i64], objective: f64, root_fixed_mask: &[bool]) -> bool {
+        if !objective.is_finite() {
+            return false;
+        }
+        debug_assert_eq!(values.len(), root_fixed_mask.len());
+        debug_assert_eq!(values.len(), self.entries[0].values.len());
+
+        let mut near_mask: u8 = 0;
+        for i in 0..self.len {
+            if hamming_lt(
+                &self.entries[i].values,
+                values,
+                root_fixed_mask,
+                self.min_hamming,
+            ) {
+                near_mask |= 1u8 << i;
+            }
+        }
+
+        if near_mask != 0 {
+            // `entries[0..len]` is sorted ascending, so the lowest set bit is the best near neighbor.
+            let best_near = near_mask.trailing_zeros() as usize;
+            if objective >= self.entries[best_near].objective - OBJECTIVE_IMPROVEMENT_EPS {
+                return false;
+            }
+            self.entries[best_near].values.copy_from_slice(values);
+            self.entries[best_near].objective = objective;
+
+            // Evict any remaining near neighbors in descending order so indices stay valid
+            // and preallocated `Vec` buffers are rotated into inactive tail slots.
+            for j in ((best_near + 1)..self.len).rev() {
+                if (near_mask & (1u8 << j)) != 0 {
+                    self.entries[j..self.len].rotate_left(1);
+                    self.len -= 1;
+                    self.entries[self.len].objective = f64::INFINITY;
+                }
+            }
+
+            let mut pos = best_near;
+            while pos > 0 && self.entries[pos].objective < self.entries[pos - 1].objective {
+                self.entries.swap(pos, pos - 1);
+                pos -= 1;
+            }
+            return true;
+        }
+
+        if self.len < ELITE_POOL_CAPACITY {
+            let mut pos = self.len;
+            self.entries[pos].values.copy_from_slice(values);
+            self.entries[pos].objective = objective;
+            self.len += 1;
+            while pos > 0 && self.entries[pos].objective < self.entries[pos - 1].objective {
+                self.entries.swap(pos, pos - 1);
+                pos -= 1;
+            }
+            true
+        } else {
+            let last = self.len - 1;
+            if objective >= self.entries[last].objective - OBJECTIVE_IMPROVEMENT_EPS {
+                return false;
+            }
+            let mut pos = last;
+            self.entries[pos].values.copy_from_slice(values);
+            self.entries[pos].objective = objective;
+            while pos > 0 && self.entries[pos].objective < self.entries[pos - 1].objective {
+                self.entries.swap(pos, pos - 1);
+                pos -= 1;
+            }
+            true
+        }
+    }
+
+    /// Select an active elite entry index as the base for a Level-2 Large Ruin:
+    /// 60% global best (`0`), 40% descending rank-weighted over `1..len` with weight `len - i`.
+    pub fn pick_index_for_large_ruin(&self, rng: &mut Prng) -> Option<usize> {
+        if self.len == 0 {
+            return None;
+        }
+        if self.len == 1 || rng.next_f64_unit() < 0.60 {
+            return Some(0);
+        }
+        let total_weight = (self.len - 1) * self.len / 2;
+        let mut r = rng.gen_range_usize(total_weight);
+        for i in 1..self.len {
+            let w = self.len - i;
+            if r < w {
+                return Some(i);
+            }
+            r -= w;
+        }
+        Some(self.len - 1)
+    }
+
+    /// Select an active elite entry reference as the base for a Level-2 Large Ruin.
+    #[inline]
+    pub fn pick_for_large_ruin(&self, rng: &mut Prng) -> Option<&EliteEntry> {
+        self.pick_index_for_large_ruin(rng)
+            .map(|idx| &self.entries[idx])
+    }
+}
+
+/// Early-exit check whether the Hamming distance between `a` and `b` over non-root-fixed
+/// variables (`!root_fixed_mask[i]`) is strictly less than `threshold`.
+#[inline]
+fn hamming_lt(a: &[i64], b: &[i64], root_fixed_mask: &[bool], threshold: usize) -> bool {
+    if threshold == 0 {
+        return false;
+    }
+    debug_assert_eq!(a.len(), b.len());
+    debug_assert_eq!(a.len(), root_fixed_mask.len());
+    let mut dist = 0usize;
+    for i in 0..a.len() {
+        if !root_fixed_mask[i] && a[i] != b[i] {
+            dist += 1;
+            if dist >= threshold {
+                return false;
+            }
+        }
+    }
+    true
+}
+
 /// Preallocated, zero-allocation-in-hot-loop state for post-incumbent ALNS.
 #[derive(Debug, Clone)]
 pub struct LnsState {
-    // Working & candidate solution buffers (len = num_base_vars).
+    // Working, elite, & candidate solution buffers (len = num_base_vars).
     pub working_values: Vec<i64>,
     pub working_objective: f64,
     pub cand_values: Vec<i64>,
     pub best_cand_values: Vec<i64>,
+    pub elite_pool: ElitePool,
+    pub ruin_base_values: Vec<i64>,
 
     // Destroy mask & static free-variable / free-epoch topology.
     /// `true` = destroyed/free for the current repair; `false` = pinned (if not root-fixed).
     pub free_mask: Vec<bool>,
     /// Strictly ascending epoch indices containing at least one non-root-fixed base variable.
     pub free_epochs: Vec<usize>,
+    /// Preallocated scratch mask over `free_epochs` for disjoint multi-block Large Ruin.
+    pub epoch_selected: Vec<bool>,
     /// O(1) map from epoch index `0..num_epochs` to its position in `free_epochs` (or `None`).
     pub epoch_to_free_pos: Vec<Option<usize>>,
     /// All non-root-fixed base variables in ascending `PropNodeId` order.
@@ -126,7 +363,7 @@ pub struct LnsState {
     pub cluster_gen: u32,
     pub perturb_vars: Vec<PropNodeId>,
 
-    // Adaptive ALNS weights, neighborhood sizes, and stagnation tracking.
+    // Adaptive ALNS weights, neighborhood sizes, and 3-level stagnation tracking.
     pub op_weights: [f64; 3],
     pub window_len: usize,
     pub max_window_len: usize,
@@ -134,6 +371,7 @@ pub struct LnsState {
     pub pair_half_width: usize,
     pub best_stagnant_iters: u64,
     pub working_stagnant_iters: u64,
+    pub consecutive_failed_large_ruins: u64,
     pub round_iters: u64,
     pub last_was_same_solution: bool,
 }
@@ -178,14 +416,21 @@ impl LnsState {
             .clamp(24, 160)
             .min(total_free_vars.max(1));
 
+        let mut elite_pool = ElitePool::new(num_base_vars, total_free_vars);
+        elite_pool.try_insert(initial_values, initial_obj, root_fixed_mask);
+        let epoch_selected = vec![false; free_epochs.len()];
+
         Self {
             working_values: initial_values.to_vec(),
             working_objective: initial_obj,
             cand_values: vec![0; num_base_vars],
             best_cand_values: vec![0; num_base_vars],
+            elite_pool,
+            ruin_base_values: vec![0; num_base_vars],
             free_mask: vec![false; num_base_vars],
             active_epochs: Vec::with_capacity(free_epochs.len()),
             free_epochs,
+            epoch_selected,
             epoch_to_free_pos,
             free_vars,
             total_free_vars,
@@ -207,14 +452,15 @@ impl LnsState {
             pair_half_width: 1,
             best_stagnant_iters: 0,
             working_stagnant_iters: 0,
+            consecutive_failed_large_ruins: 0,
             round_iters: 0,
             last_was_same_solution: false,
         }
     }
 
     /// Reseed `working_values` in place (zero allocation) after a diversified constructive
-    /// escape, resetting round/stagnation counters while preserving learned ALNS weights
-    /// and adaptive neighborhood sizes.
+    /// escape, resetting round/stagnation counters while preserving `elite_pool`, learned
+    /// ALNS weights, and adaptive neighborhood sizes.
     pub fn reseed(&mut self, values: &[i64], objective: f64) {
         debug_assert_eq!(values.len(), self.working_values.len());
         self.working_values.copy_from_slice(values);
@@ -223,6 +469,7 @@ impl LnsState {
         self.round_iters = 0;
         self.best_stagnant_iters = 0;
         self.working_stagnant_iters = 0;
+        self.consecutive_failed_large_ruins = 0;
         self.last_was_same_solution = false;
     }
 
@@ -235,6 +482,36 @@ impl LnsState {
         root_fixed_mask: &[bool],
         extra_values: &[i64],
     ) {
+        self.recompute_hotspots_inner(false, obj_index, root_fixed_mask, extra_values);
+        self.hotspots_dirty = false;
+    }
+
+    /// Recompute exact hotspot scores from `self.ruin_base_values` for a Level-2 Large Ruin
+    /// while leaving `hotspots_dirty = true` so the next local LNS iteration refreshes scores
+    /// against `self.working_values`.
+    pub fn recompute_hotspots_from_ruin_base(
+        &mut self,
+        obj_index: &ObjectiveIndex,
+        root_fixed_mask: &[bool],
+        extra_values: &[i64],
+    ) {
+        self.recompute_hotspots_inner(true, obj_index, root_fixed_mask, extra_values);
+        self.hotspots_dirty = true;
+    }
+
+    fn recompute_hotspots_inner(
+        &mut self,
+        use_ruin_base: bool,
+        obj_index: &ObjectiveIndex,
+        root_fixed_mask: &[bool],
+        extra_values: &[i64],
+    ) {
+        let base_values = if use_ruin_base {
+            &self.ruin_base_values
+        } else {
+            &self.working_values
+        };
+
         self.hot_atoms.clear();
         self.cross_hot_atoms.clear();
         self.epoch_score.fill(0.0);
@@ -243,7 +520,7 @@ impl LnsState {
 
         for (a_idx, atom) in obj_index.atoms.iter().enumerate() {
             let val = match atom.node {
-                NodeId::Base(b) => self.working_values[b.index()],
+                NodeId::Base(b) => base_values[b.index()],
                 NodeId::Extra(e) => extra_values[e.index()],
             };
             let raw_cost = atom.eff_weight * (val as f64);
@@ -291,8 +568,6 @@ impl LnsState {
                 }
             }
         }
-
-        self.hotspots_dirty = false;
     }
 
     /// Select the next destroy operator by adaptive ALNS roulette over eligible operators.
@@ -362,8 +637,61 @@ impl LnsState {
             return self.destroy_weighted_var_subset(rng);
         }
 
+        self.destroy_contiguous_epoch_window(self.window_len, compiled, root_fixed_mask, rng)
+    }
+
+    /// Level-2 Large Ruin operator: destroys 25–35% of `free_epochs` via either a large
+    /// contiguous hot window (Motif A) or 2–3 disjoint hot blocks (Motif B, when
+    /// `free_epochs.len() >= 6`), with a ~35% weighted variable subset fallback in the
+    /// single-epoch case (zero heap allocations).
+    pub fn destroy_large_ruin(
+        &mut self,
+        compiled: &CompiledProblem,
+        root_fixed_mask: &[bool],
+        rng: &mut Prng,
+    ) -> usize {
+        self.free_mask.fill(false);
+        if self.free_epochs.is_empty() || self.total_free_vars == 0 {
+            return 0;
+        }
+        if self.free_epochs.len() == 1 {
+            let n = self.free_vars.len();
+            if n == 0 {
+                return 0;
+            }
+            if n == 1 {
+                self.free_mask[self.free_vars[0].index()] = true;
+                return 1;
+            }
+            let target = (n * 35).div_ceil(100).clamp(1, n - 1);
+            return self.destroy_weighted_var_subset_target(target, rng);
+        }
+
         let n_ep = self.free_epochs.len();
-        let k = self.window_len.clamp(1, n_ep);
+        let frac = 0.25 + 0.10 * rng.next_f64_unit();
+        let raw_k = ((n_ep as f64) * frac).round() as usize;
+        let upper_k = (n_ep / 2).max(4).min(n_ep);
+        let lower_k = 3usize.max(self.window_len + 1).min(upper_k);
+        let k = raw_k.clamp(lower_k, upper_k);
+
+        if n_ep >= 6 && rng.next_f64_unit() < 0.50 {
+            self.destroy_large_disjoint_blocks(k, compiled, root_fixed_mask, rng)
+        } else {
+            self.destroy_contiguous_epoch_window(k, compiled, root_fixed_mask, rng)
+        }
+    }
+
+    /// Destroy a contiguous window of `k` free epochs biased by `epoch_score`
+    /// (zero heap allocations). Caller must have cleared `self.free_mask`.
+    fn destroy_contiguous_epoch_window(
+        &mut self,
+        k: usize,
+        compiled: &CompiledProblem,
+        root_fixed_mask: &[bool],
+        rng: &mut Prng,
+    ) -> usize {
+        let n_ep = self.free_epochs.len();
+        let k = k.clamp(1, n_ep);
         let num_windows = n_ep - k + 1;
 
         // Pass 1: total raw window score for mean & uniform floor (zero alloc).
@@ -403,6 +731,171 @@ impl LnsState {
         freed
     }
 
+    /// Motif B of Large Ruin: select 2–3 disjoint hot blocks totaling `target_epochs` free
+    /// epochs using preallocated `self.epoch_selected` scratch (zero heap allocations),
+    /// with a fallback pass if remaining unselected epochs become fragmented.
+    fn destroy_large_disjoint_blocks(
+        &mut self,
+        target_epochs: usize,
+        compiled: &CompiledProblem,
+        root_fixed_mask: &[bool],
+        rng: &mut Prng,
+    ) -> usize {
+        let n_ep = self.free_epochs.len();
+        debug_assert_eq!(self.epoch_selected.len(), n_ep);
+        let target_epochs = target_epochs.clamp(1, n_ep);
+        self.epoch_selected.fill(false);
+
+        let num_blocks = if target_epochs >= 6 && n_ep >= 9 && rng.next_f64_unit() < 0.50 {
+            3usize
+        } else {
+            2usize
+        };
+
+        let mut selected_count = 0usize;
+        for b in 0..num_blocks {
+            if selected_count >= target_epochs {
+                break;
+            }
+            let rem_blocks = num_blocks - b;
+            let rem_epochs = target_epochs - selected_count;
+            let desired_len = rem_epochs.div_ceil(rem_blocks).max(1);
+
+            // Try desired_len down to 1 while preserving >= 1 unselected gap epoch between blocks.
+            let mut placed = false;
+            for try_len in (1..=desired_len).rev() {
+                if try_len > n_ep {
+                    continue;
+                }
+                let num_starts = n_ep - try_len + 1;
+                let mut valid_count = 0usize;
+                let mut total_raw = 0.0f64;
+
+                for s in 0..num_starts {
+                    if self.is_disjoint_block_valid(s, try_len) {
+                        let mut score = 0.0f64;
+                        for &ep in &self.free_epochs[s..s + try_len] {
+                            score += self.epoch_score[ep];
+                        }
+                        total_raw += score;
+                        valid_count += 1;
+                    }
+                }
+                if valid_count == 0 {
+                    continue;
+                }
+
+                let mean = total_raw / (valid_count as f64);
+                let floor = (mean * 0.10).max(1e-6);
+                let total_weight = total_raw + floor * (valid_count as f64);
+                let mut r = rng.next_f64_unit() * total_weight;
+                let mut chosen_s = 0usize;
+                for s in 0..num_starts {
+                    if self.is_disjoint_block_valid(s, try_len) {
+                        let mut score = 0.0f64;
+                        for &ep in &self.free_epochs[s..s + try_len] {
+                            score += self.epoch_score[ep];
+                        }
+                        chosen_s = s;
+                        let w = score + floor;
+                        if r < w {
+                            break;
+                        }
+                        r -= w;
+                    }
+                }
+
+                for p in chosen_s..chosen_s + try_len {
+                    self.epoch_selected[p] = true;
+                }
+                selected_count += try_len;
+                placed = true;
+                break;
+            }
+            if !placed {
+                break;
+            }
+        }
+
+        // Fallback pass if fragmented space prevented reaching `target_epochs`:
+        // prefer isolated unselected epochs first, then any remaining unselected epoch.
+        while selected_count < target_epochs {
+            let mut prefer_isolated = false;
+            for p in 0..n_ep {
+                if self.is_disjoint_block_valid(p, 1) {
+                    prefer_isolated = true;
+                    break;
+                }
+            }
+
+            let mut valid_count = 0usize;
+            let mut total_raw = 0.0f64;
+            for p in 0..n_ep {
+                let ok = if prefer_isolated {
+                    self.is_disjoint_block_valid(p, 1)
+                } else {
+                    !self.epoch_selected[p]
+                };
+                if ok {
+                    total_raw += self.epoch_score[self.free_epochs[p]];
+                    valid_count += 1;
+                }
+            }
+            if valid_count == 0 {
+                break;
+            }
+
+            let mean = total_raw / (valid_count as f64);
+            let floor = (mean * 0.10).max(1e-6);
+            let total_weight = total_raw + floor * (valid_count as f64);
+            let mut r = rng.next_f64_unit() * total_weight;
+            let mut chosen_p = 0usize;
+            for p in 0..n_ep {
+                let ok = if prefer_isolated {
+                    self.is_disjoint_block_valid(p, 1)
+                } else {
+                    !self.epoch_selected[p]
+                };
+                if ok {
+                    chosen_p = p;
+                    let w = self.epoch_score[self.free_epochs[p]] + floor;
+                    if r < w {
+                        break;
+                    }
+                    r -= w;
+                }
+            }
+            self.epoch_selected[chosen_p] = true;
+            selected_count += 1;
+        }
+
+        let mut freed = 0usize;
+        for pos in 0..n_ep {
+            if self.epoch_selected[pos] {
+                let ep = self.free_epochs[pos];
+                freed += self.free_epoch_vars(compiled, root_fixed_mask, ep);
+            }
+        }
+        freed
+    }
+
+    #[inline]
+    fn is_disjoint_block_valid(&self, start: usize, len: usize) -> bool {
+        let end = start + len;
+        if start > 0 && self.epoch_selected[start - 1] {
+            return false;
+        }
+        if end < self.epoch_selected.len() && self.epoch_selected[end] {
+            return false;
+        }
+        for p in start..end {
+            if self.epoch_selected[p] {
+                return false;
+            }
+        }
+        true
+    }
+
     /// Single-epoch fallback for `destroy_epoch_window`: frees a strict weighted subset
     /// of `self.free_vars` using a zero-allocation stack tournament.
     fn destroy_weighted_var_subset(&mut self, rng: &mut Prng) -> usize {
@@ -424,6 +917,18 @@ impl LnsState {
         } else {
             self.cluster_target_vars.clamp(min_target, upper_target)
         };
+
+        self.destroy_weighted_var_subset_target(target, rng)
+    }
+
+    /// Free `target` variables from `self.free_vars` biased by `self.var_score`
+    /// using a zero-allocation stack tournament.
+    fn destroy_weighted_var_subset_target(&mut self, target: usize, rng: &mut Prng) -> usize {
+        let n = self.free_vars.len();
+        let target = target.min(n);
+        if target == 0 {
+            return 0;
+        }
 
         let mut sum_score = 0.0f64;
         for &v in &self.free_vars {
@@ -721,10 +1226,57 @@ impl LnsState {
         &self.perturb_vars
     }
 
+    /// Returns `true` when Level-1 local LNS has stagnated and should escalate to
+    /// Level-2 Large Ruin (or Level-3 constructive escape).
+    #[inline]
+    pub fn is_locally_stagnant(&self) -> bool {
+        self.working_stagnant_iters >= LNS_LARGE_RUIN_STAGNANT_ITERS
+            || self.best_stagnant_iters >= LNS_LOCAL_BEST_STAGNANT_CAP
+    }
+
+    /// Returns `true` when Level-1 local LNS is stagnant AND `LNS_LARGE_RUINS_BEFORE_ESCAPE`
+    /// consecutive Large Ruins have already failed to beat global `best_solution`.
+    #[inline]
+    pub fn should_escape_constructive(&self) -> bool {
+        self.is_locally_stagnant()
+            && self.consecutive_failed_large_ruins >= LNS_LARGE_RUINS_BEFORE_ESCAPE
+    }
+
+    /// Update Level-2/Level-3 stagnation counters after a Large Ruin attempt without
+    /// mutating ALNS `op_weights` or local adaptive operator sizes.
+    pub fn record_large_ruin_outcome(&mut self, outcome: RepairOutcome) {
+        match outcome {
+            RepairOutcome::Stopped => {}
+            RepairOutcome::ImprovedBest => {
+                self.best_stagnant_iters = 0;
+                self.working_stagnant_iters = 0;
+                self.consecutive_failed_large_ruins = 0;
+                self.last_was_same_solution = false;
+            }
+            RepairOutcome::AcceptedBasinJump
+            | RepairOutcome::ImprovedWorking
+            | RepairOutcome::AcceptedSideways => {
+                self.consecutive_failed_large_ruins += 1;
+                self.best_stagnant_iters = 0;
+                self.working_stagnant_iters = 0;
+                self.last_was_same_solution = false;
+            }
+            RepairOutcome::NoImprovement { .. } => {
+                self.consecutive_failed_large_ruins += 1;
+                self.last_was_same_solution = true;
+            }
+            RepairOutcome::BudgetExhausted => {
+                self.consecutive_failed_large_ruins += 1;
+                self.last_was_same_solution = false;
+            }
+        }
+    }
+
     /// Update ALNS operator weights, adaptive neighborhood sizes, stagnation counters, and
     /// half-stagnation working-solution reset after a single repair attempt.
     ///
-    /// Returns immediately without mutating state on [`RepairOutcome::Stopped`].
+    /// Returns immediately without mutating state on [`RepairOutcome::Stopped`] or
+    /// [`RepairOutcome::AcceptedBasinJump`].
     pub fn record_outcome(
         &mut self,
         op: DestroyKind,
@@ -732,7 +1284,10 @@ impl LnsState {
         best_values: &[i64],
         best_objective: f64,
     ) {
-        if matches!(outcome, RepairOutcome::Stopped) {
+        if matches!(
+            outcome,
+            RepairOutcome::Stopped | RepairOutcome::AcceptedBasinJump
+        ) {
             return;
         }
 
@@ -742,12 +1297,13 @@ impl LnsState {
 
         let op_idx = op.index();
         match outcome {
-            RepairOutcome::Stopped => unreachable!(),
+            RepairOutcome::Stopped | RepairOutcome::AcceptedBasinJump => unreachable!(),
             RepairOutcome::ImprovedBest => {
                 self.op_weights[op_idx] =
                     (self.op_weights[op_idx] + ALNS_REWARD_BEST).min(ALNS_MAX_WEIGHT);
                 self.best_stagnant_iters = 0;
                 self.working_stagnant_iters = 0;
+                self.consecutive_failed_large_ruins = 0;
                 self.last_was_same_solution = false;
             }
             RepairOutcome::ImprovedWorking => {
@@ -2157,5 +2713,464 @@ mod tests {
             lns.select_hotspot_perturb_vars(1, &rf2, &mut rng)
                 .is_empty()
         );
+    }
+
+    #[test]
+    fn elite_pool_hamming_dedup_replacement_eviction_and_selection() {
+        // 1. compute_min_hamming clamping across edge sizes.
+        assert_eq!(ElitePool::compute_min_hamming(0), 1);
+        assert_eq!(ElitePool::compute_min_hamming(1), 1);
+        assert_eq!(ElitePool::compute_min_hamming(2), 2);
+        assert_eq!(ElitePool::compute_min_hamming(59), 2);
+        assert_eq!(ElitePool::compute_min_hamming(60), 2);
+        assert_eq!(ElitePool::compute_min_hamming(90), 3);
+        assert_eq!(ElitePool::compute_min_hamming(3000), 64);
+
+        // 2. Empty pool + non-finite rejection.
+        // 10 base vars, 1 root-fixed at index 0 -> 9 free vars -> min_hamming = 2.
+        let mut rf = vec![false; 10];
+        rf[0] = true;
+        let mut pool = ElitePool::new(10, 9);
+        assert_eq!(pool.min_hamming(), 2);
+        assert!(pool.is_empty());
+        assert_eq!(pool.len(), 0);
+        assert!(pool.best().is_none());
+        let mut rng = Prng::from_seed(0xE117_E001);
+        assert!(pool.pick_index_for_large_ruin(&mut rng).is_none());
+        assert!(pool.pick_for_large_ruin(&mut rng).is_none());
+
+        let v0 = vec![0i64; 10];
+        assert!(!pool.try_insert(&v0, f64::NAN, &rf));
+        assert!(!pool.try_insert(&v0, f64::INFINITY, &rf));
+        assert!(!pool.try_insert(&v0, f64::NEG_INFINITY, &rf));
+        assert!(pool.is_empty());
+
+        // 3. First insert & single-entry selection.
+        assert!(pool.try_insert(&v0, 100.0, &rf));
+        assert_eq!(pool.len(), 1);
+        assert_eq!(pool.pick_index_for_large_ruin(&mut rng), Some(0));
+
+        // 4. Root-fixed differences do NOT count toward Hamming distance; near duplicate
+        //    (free Hamming = 1 < 2) is rejected unless strictly better.
+        let mut near_v0 = v0.clone();
+        near_v0[0] = 99; // root-fixed, ignored
+        near_v0[1] = 1; // free Hamming = 1 < 2
+        assert!(!pool.try_insert(&near_v0, 100.0, &rf));
+        assert!(!pool.try_insert(&near_v0, 105.0, &rf));
+        assert_eq!(pool.len(), 1);
+        assert_eq!(pool.best().unwrap().values, v0);
+
+        // Strictly better near duplicate overwrites in place.
+        assert!(pool.try_insert(&near_v0, 90.0, &rf));
+        assert_eq!(pool.len(), 1);
+        assert_eq!(pool.best().unwrap().values, near_v0);
+        assert!((pool.best().unwrap().objective - 90.0).abs() < 1e-12);
+
+        // 5. Bridge eviction: two entries A and B at distance 2 from each other,
+        //    then strictly better bridge C at distance 1 from BOTH A and B.
+        let mut a = vec![0i64; 10];
+        a[1] = 1; // already in pool as near_v0? Let's start clean for bridge test.
+        pool.clear();
+        assert!(pool.is_empty());
+        let mut b_entry = vec![0i64; 10];
+        b_entry[2] = 1;
+        // Free Hamming(a, b_entry) = 2 >= min_hamming (vars 1 and 2 differ).
+        assert!(pool.try_insert(&a, 80.0, &rf));
+        assert!(pool.try_insert(&b_entry, 60.0, &rf));
+        assert_eq!(pool.len(), 2);
+        assert!((pool.entries()[0].objective - 60.0).abs() < 1e-12);
+        assert!((pool.entries()[1].objective - 80.0).abs() < 1e-12);
+
+        // Bridge C = [0, 0, 0, ...] is at distance 1 from A and distance 1 from B.
+        // If obj = 70 (better than A=80, worse than B=60), best_near is B(60) -> REJECTED!
+        let c_bridge = vec![0i64; 10];
+        assert!(!pool.try_insert(&c_bridge, 70.0, &rf));
+        assert_eq!(pool.len(), 2);
+
+        // If obj = 50 (strictly better than best_near B=60) -> overwrites B, EVICTS A!
+        assert!(pool.try_insert(&c_bridge, 50.0, &rf));
+        assert_eq!(pool.len(), 1);
+        assert_eq!(pool.entries()[0].values, c_bridge);
+        assert!((pool.entries()[0].objective - 50.0).abs() < 1e-12);
+
+        // 6. Fill to ELITE_POOL_CAPACITY = 5 with distinct entries (all pairwise dist >= 2).
+        let make_distinct = |idx: usize| {
+            let mut v = vec![0i64; 10];
+            v[idx] = 1;
+            v[idx + 1] = 1;
+            v
+        };
+        let e1 = make_distinct(1);
+        let e2 = make_distinct(3);
+        let e3 = make_distinct(5);
+        let e4 = make_distinct(7);
+        assert!(pool.try_insert(&e1, 40.0, &rf));
+        assert!(pool.try_insert(&e2, 20.0, &rf));
+        assert!(pool.try_insert(&e3, 30.0, &rf));
+        assert!(pool.try_insert(&e4, 10.0, &rf));
+        assert_eq!(pool.len(), ELITE_POOL_CAPACITY);
+        let objs: Vec<f64> = pool.entries().iter().map(|e| e.objective).collect();
+        assert_eq!(objs, vec![10.0, 20.0, 30.0, 40.0, 50.0]);
+
+        // Worse-than-worst distinct entry is rejected.
+        let mut e5 = vec![0i64; 10];
+        e5[1] = 2;
+        e5[2] = 2;
+        e5[3] = 2;
+        assert!(!pool.try_insert(&e5, 50.0, &rf));
+        assert!(!pool.try_insert(&e5, 55.0, &rf));
+
+        // Strictly better distinct entry replaces worst (50.0) and bubbles to index 2.
+        assert!(pool.try_insert(&e5, 25.0, &rf));
+        assert_eq!(pool.len(), ELITE_POOL_CAPACITY);
+        let objs_after: Vec<f64> = pool.entries().iter().map(|e| e.objective).collect();
+        assert_eq!(objs_after, vec![10.0, 20.0, 25.0, 30.0, 40.0]);
+
+        // Verify copy_entry_values.
+        let mut dst = vec![0i64; 10];
+        pool.copy_entry_values(2, &mut dst);
+        assert_eq!(dst, e5);
+
+        // 7. Selection distribution: ~60% on index 0, descending rank weights on 1..5.
+        let mut counts = [0usize; ELITE_POOL_CAPACITY];
+        for _ in 0..2000 {
+            let idx = pool.pick_index_for_large_ruin(&mut rng).unwrap();
+            counts[idx] += 1;
+        }
+        assert!(
+            (1080..=1320).contains(&counts[0]),
+            "expected ~60% picks on elite[0], got {counts:?}"
+        );
+        assert!(
+            counts[1] > counts[4],
+            "expected descending rank weights over 1..5, got {counts:?}"
+        );
+        assert!(
+            counts.iter().all(|&c| c > 0),
+            "expected every active elite entry to be reachable, got {counts:?}"
+        );
+    }
+
+    #[test]
+    fn destroy_large_ruin_motifs_clamping_and_single_epoch_fallback() {
+        // Part A: 20 epochs, 2 free vars + 1 root-fixed var per epoch; hot epochs at 3 and 16.
+        let mut b: IrBuilder<(usize, usize), &str, &str, &str> = IrBuilder::new();
+        let mut epochs = Vec::new();
+        let mut root_fixed = Vec::new();
+        let mut hot_vars = Vec::new();
+        for ep in 0..20 {
+            let v0 = b.declare_base_var((ep, 0), VarKind::Bool).unwrap();
+            let v1 = b.declare_base_var((ep, 1), VarKind::Bool).unwrap();
+            let v_rf = b.declare_base_var((ep, 2), VarKind::Bool).unwrap();
+            root_fixed.extend([false, false, true]);
+            if ep == 3 || ep == 16 {
+                hot_vars.push(v0);
+                let ex = b.lin_expr([(NodeId::Base(v0), 1)], 0);
+                b.add_objective_tagged(ObjectiveWeight::integer(400), ex, "hot");
+            }
+            epochs.push(Epoch {
+                label: format!("e{ep}"),
+                vars: vec![v0, v1, v_rf],
+                visual_week: Some(ep),
+            });
+        }
+        let model = b.build().unwrap();
+        let plan = EpochPlan { epochs };
+        let compiled = CompiledProblem::compile(&model, &plan).unwrap();
+        let obj_index = ObjectiveIndex::build(&model, &compiled);
+        let evaluator = CompiledEvaluator::from_model(&model);
+        let mut scratch = EvalScratch::new();
+
+        let mut values = vec![0i64; compiled.num_base_vars];
+        for &hv in &hot_vars {
+            values[hv.index()] = 1;
+        }
+        let mut lns = LnsState::new(&compiled, &obj_index, &root_fixed, &values, 800.0);
+        let extras = evaluator
+            .eval_extras(&lns.working_values, &mut scratch)
+            .unwrap();
+        lns.recompute_hotspots(&obj_index, &root_fixed, extras);
+
+        let mut rng = Prng::from_seed(0x4D01_BEEF);
+        let mut saw_contiguous = false;
+        let mut saw_disjoint_multi_block = false;
+        for _ in 0..200 {
+            let freed = lns.destroy_large_ruin(&compiled, &root_fixed, &mut rng);
+            let mask_count = lns.free_mask.iter().filter(|&&f| f).count();
+            assert_eq!(freed, mask_count);
+            for (i, &is_rf) in root_fixed.iter().enumerate() {
+                if is_rf {
+                    assert!(!lns.free_mask[i], "root-fixed var must never be freed");
+                }
+            }
+            // Count freed epochs and number of contiguous runs.
+            let mut freed_eps = 0usize;
+            let mut runs = 0usize;
+            let mut in_run = false;
+            for &ep in &lns.free_epochs {
+                let ep_freed = compiled.epochs[ep]
+                    .vars
+                    .iter()
+                    .any(|&v| lns.free_mask[v.index()]);
+                if ep_freed {
+                    freed_eps += 1;
+                    if !in_run {
+                        runs += 1;
+                        in_run = true;
+                    }
+                } else {
+                    in_run = false;
+                }
+            }
+            // For n_ep = 20, window_len = 2: lower_k = 3, upper_k = 10, raw_k in 5..=7.
+            assert!(
+                (5..=7).contains(&freed_eps),
+                "expected 25-35% of 20 epochs (5..=7), got {freed_eps}"
+            );
+            assert_eq!(freed, freed_eps * 2);
+            if runs == 1 {
+                saw_contiguous = true;
+            } else if (2..=3).contains(&runs) {
+                saw_disjoint_multi_block = true;
+            }
+        }
+        assert!(saw_contiguous, "expected Motif A (contiguous window)");
+        assert!(
+            saw_disjoint_multi_block,
+            "expected Motif B (2-3 disjoint hot blocks)"
+        );
+
+        // Part B: small multi-epoch clamping edge cases (n_ep = 2, 3, 5, 6 with window_len = 4).
+        for n_ep in [2usize, 3, 5, 6] {
+            let mut bs: IrBuilder<usize, &str, &str, &str> = IrBuilder::new();
+            let mut eps = Vec::new();
+            for ep in 0..n_ep {
+                let v = bs.declare_base_var(ep, VarKind::Bool).unwrap();
+                eps.push(Epoch {
+                    label: format!("e{ep}"),
+                    vars: vec![v],
+                    visual_week: Some(ep),
+                });
+            }
+            let ms = bs.build().unwrap();
+            let cs = CompiledProblem::compile(&ms, &EpochPlan { epochs: eps }).unwrap();
+            let ois = ObjectiveIndex::build(&ms, &cs);
+            let vals = vec![0i64; n_ep];
+            let rfs = vec![false; n_ep];
+            let mut lns_small = LnsState::new(&cs, &ois, &rfs, &vals, 0.0);
+            lns_small.window_len = 4.min(n_ep);
+            for _ in 0..20 {
+                let freed = lns_small.destroy_large_ruin(&cs, &rfs, &mut rng);
+                assert!((1..=n_ep).contains(&freed));
+                assert_eq!(freed, lns_small.free_mask.iter().filter(|&&f| f).count());
+            }
+        }
+
+        // Part C: single-epoch fallback (~35% subset for n = 20, panic-free for n = 1, 2).
+        let mut b_one: IrBuilder<usize, &str, &str, &str> = IrBuilder::new();
+        let vs: Vec<_> = (0..20)
+            .map(|i| b_one.declare_base_var(i, VarKind::Bool).unwrap())
+            .collect();
+        let ex0 = b_one.lin_expr([(NodeId::Base(vs[0]), 1)], 0);
+        b_one.add_objective_tagged(ObjectiveWeight::integer(500), ex0, "hot0");
+        let m_one = b_one.build().unwrap();
+        let c_one = CompiledProblem::compile(&m_one, &EpochPlan::single(&m_one)).unwrap();
+        let oi_one = ObjectiveIndex::build(&m_one, &c_one);
+        let ev_one = CompiledEvaluator::from_model(&m_one);
+        let mut sc_one = EvalScratch::new();
+        let mut vals_one = vec![0i64; 20];
+        vals_one[0] = 1;
+        let rf_one = vec![false; 20];
+        let mut lns_one = LnsState::new(&c_one, &oi_one, &rf_one, &vals_one, 500.0);
+        let ex_one = ev_one
+            .eval_extras(&lns_one.working_values, &mut sc_one)
+            .unwrap();
+        lns_one.recompute_hotspots(&oi_one, &rf_one, ex_one);
+
+        let mut hot0_hits = 0usize;
+        let mut cold19_hits = 0usize;
+        for _ in 0..100 {
+            let freed = lns_one.destroy_large_ruin(&c_one, &rf_one, &mut rng);
+            assert_eq!(freed, 7); // (20 * 35).div_ceil(100) == 7
+            if lns_one.free_mask[0] {
+                hot0_hits += 1;
+            }
+            if lns_one.free_mask[19] {
+                cold19_hits += 1;
+            }
+        }
+        assert!(
+            hot0_hits > cold19_hits,
+            "expected hot var 0 ({hot0_hits}) picked more often than cold var 19 ({cold19_hits})"
+        );
+
+        for n_tiny in [1usize, 2] {
+            let mut bt: IrBuilder<usize, &str, &str, &str> = IrBuilder::new();
+            for i in 0..n_tiny {
+                bt.declare_base_var(i, VarKind::Bool).unwrap();
+            }
+            let mt = bt.build().unwrap();
+            let ct = CompiledProblem::compile(&mt, &EpochPlan::single(&mt)).unwrap();
+            let oit = ObjectiveIndex::build(&mt, &ct);
+            let vt = vec![0i64; n_tiny];
+            let rft = vec![false; n_tiny];
+            let mut lns_t = LnsState::new(&ct, &oit, &rft, &vt, 0.0);
+            assert_eq!(lns_t.destroy_large_ruin(&ct, &rft, &mut rng), 1);
+        }
+
+        // Part D: all-root-fixed returns 0 without panicking.
+        let all_rf = vec![true; 20];
+        let mut lns_rf = LnsState::new(&c_one, &oi_one, &all_rf, &vals_one, 500.0);
+        assert_eq!(lns_rf.destroy_large_ruin(&c_one, &all_rf, &mut rng), 0);
+    }
+
+    #[test]
+    fn three_level_escape_counters_and_large_ruin_outcome_isolation() {
+        let mut b: IrBuilder<usize, &str, &str, &str> = IrBuilder::new();
+        let vars: Vec<_> = (0..10)
+            .map(|i| b.declare_base_var(i, VarKind::Bool).unwrap())
+            .collect();
+        let e0 = b.lin_expr([(NodeId::Base(vars[0]), 1)], 0);
+        b.add_objective_tagged(ObjectiveWeight::integer(50), e0, "p0");
+        let e1 = b.lin_expr([(NodeId::Base(vars[1]), 1)], 0);
+        b.add_objective_tagged(ObjectiveWeight::integer(80), e1, "p1");
+        let model = b.build().unwrap();
+        let plan = EpochPlan {
+            epochs: (0..10)
+                .map(|ep| Epoch {
+                    label: format!("e{ep}"),
+                    vars: vec![vars[ep]],
+                    visual_week: Some(ep),
+                })
+                .collect(),
+        };
+        let compiled = CompiledProblem::compile(&model, &plan).unwrap();
+        let obj_index = ObjectiveIndex::build(&model, &compiled);
+        let evaluator = CompiledEvaluator::from_model(&model);
+        let mut scratch = EvalScratch::new();
+        let rf = vec![false; 10];
+        let mut init_vals = vec![0i64; 10];
+        init_vals[0] = 1;
+
+        let mut lns = LnsState::new(&compiled, &obj_index, &rf, &init_vals, 50.0);
+        assert_eq!(lns.elite_pool.len(), 1);
+        assert!(!lns.is_locally_stagnant());
+        assert!(!lns.should_escape_constructive());
+
+        // 1. recompute_hotspots_from_ruin_base scores ruin_base_values and keeps hotspots_dirty = true.
+        let extras_work = evaluator
+            .eval_extras(&lns.working_values, &mut scratch)
+            .unwrap();
+        lns.recompute_hotspots(&obj_index, &rf, extras_work);
+        assert!(!lns.hotspots_dirty);
+        assert!((lns.epoch_score[0] - 50.0).abs() < 1e-9);
+        assert!(lns.epoch_score[1].abs() < 1e-9);
+
+        lns.ruin_base_values.fill(0);
+        lns.ruin_base_values[1] = 1;
+        let extras_ruin = evaluator
+            .eval_extras(&lns.ruin_base_values, &mut scratch)
+            .unwrap();
+        lns.recompute_hotspots_from_ruin_base(&obj_index, &rf, extras_ruin);
+        assert!(lns.hotspots_dirty);
+        assert!(lns.epoch_score[0].abs() < 1e-9);
+        assert!((lns.epoch_score[1] - 80.0).abs() < 1e-9);
+
+        // 2. Local stagnation triggers on working_stagnant_iters >= 20 OR best_stagnant_iters >= 40.
+        lns.working_stagnant_iters = LNS_LARGE_RUIN_STAGNANT_ITERS - 1;
+        lns.best_stagnant_iters = LNS_LOCAL_BEST_STAGNANT_CAP - 1;
+        assert!(!lns.is_locally_stagnant());
+        lns.working_stagnant_iters = LNS_LARGE_RUIN_STAGNANT_ITERS;
+        assert!(lns.is_locally_stagnant());
+        lns.working_stagnant_iters = 0;
+        lns.best_stagnant_iters = LNS_LOCAL_BEST_STAGNANT_CAP;
+        assert!(lns.is_locally_stagnant());
+
+        // 3. record_large_ruin_outcome must NEVER mutate ALNS op_weights or adaptive sizes.
+        lns.window_len = 3;
+        lns.cluster_target_vars = 7;
+        lns.pair_half_width = 2;
+        let saved_weights = lns.op_weights;
+        let saved_win = lns.window_len;
+        let saved_cluster = lns.cluster_target_vars;
+        let saved_pair = lns.pair_half_width;
+
+        // Stopped is a complete no-op.
+        lns.record_large_ruin_outcome(RepairOutcome::Stopped);
+        assert_eq!(lns.consecutive_failed_large_ruins, 0);
+        assert!(lns.is_locally_stagnant());
+
+        // AcceptedBasinJump increments consecutive_failed_large_ruins and resets local stagnation.
+        lns.record_large_ruin_outcome(RepairOutcome::AcceptedBasinJump);
+        assert_eq!(lns.consecutive_failed_large_ruins, 1);
+        assert_eq!(lns.working_stagnant_iters, 0);
+        assert_eq!(lns.best_stagnant_iters, 0);
+        assert!(!lns.is_locally_stagnant());
+        assert!(!lns.should_escape_constructive());
+
+        // Local record_outcome ignores AcceptedBasinJump as a complete no-op.
+        lns.record_outcome(
+            DestroyKind::EpochWindow,
+            RepairOutcome::AcceptedBasinJump,
+            &init_vals,
+            50.0,
+        );
+        assert_eq!(lns.op_weights, saved_weights);
+        assert_eq!(lns.consecutive_failed_large_ruins, 1);
+
+        // Stagnate again, then 3 failed Large Ruins reach LNS_LARGE_RUINS_BEFORE_ESCAPE == 4.
+        lns.working_stagnant_iters = LNS_LARGE_RUIN_STAGNANT_ITERS;
+        lns.record_large_ruin_outcome(RepairOutcome::NoImprovement {
+            locally_exhausted: true,
+        });
+        assert_eq!(lns.consecutive_failed_large_ruins, 2);
+        assert!(lns.is_locally_stagnant());
+        assert!(!lns.should_escape_constructive());
+
+        lns.record_large_ruin_outcome(RepairOutcome::BudgetExhausted);
+        assert_eq!(lns.consecutive_failed_large_ruins, 3);
+        assert!(!lns.should_escape_constructive());
+
+        lns.record_large_ruin_outcome(RepairOutcome::BudgetExhausted);
+        assert_eq!(lns.consecutive_failed_large_ruins, 4);
+        assert!(lns.should_escape_constructive());
+
+        // ALNS weights & sizes remained completely untouched across all Large Ruin outcomes.
+        assert_eq!(lns.op_weights, saved_weights);
+        assert_eq!(lns.window_len, saved_win);
+        assert_eq!(lns.cluster_target_vars, saved_cluster);
+        assert_eq!(lns.pair_half_width, saved_pair);
+
+        // ImprovedBest via record_large_ruin_outcome resets everything.
+        lns.record_large_ruin_outcome(RepairOutcome::ImprovedBest);
+        assert_eq!(lns.consecutive_failed_large_ruins, 0);
+        assert_eq!(lns.working_stagnant_iters, 0);
+        assert_eq!(lns.best_stagnant_iters, 0);
+        assert!(!lns.should_escape_constructive());
+
+        // ImprovedBest via local record_outcome also resets consecutive_failed_large_ruins.
+        lns.consecutive_failed_large_ruins = 3;
+        lns.record_outcome(
+            DestroyKind::HotspotCluster,
+            RepairOutcome::ImprovedBest,
+            &init_vals,
+            50.0,
+        );
+        assert_eq!(lns.consecutive_failed_large_ruins, 0);
+
+        // reseed resets consecutive_failed_large_ruins while preserving elite_pool & ALNS state.
+        let mut alt_vals = vec![0i64; 10];
+        alt_vals[2] = 1;
+        alt_vals[3] = 1;
+        alt_vals[4] = 1;
+        assert!(lns.elite_pool.try_insert(&alt_vals, 25.0, &rf));
+        assert_eq!(lns.elite_pool.len(), 2);
+        lns.consecutive_failed_large_ruins = 3;
+        let weights_before_reseed = lns.op_weights;
+        lns.reseed(&alt_vals, 25.0);
+        assert_eq!(lns.consecutive_failed_large_ruins, 0);
+        assert_eq!(lns.elite_pool.len(), 2);
+        assert_eq!(lns.op_weights, weights_before_reseed);
+        assert_eq!(lns.window_len, saved_win);
     }
 }
