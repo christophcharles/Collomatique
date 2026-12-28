@@ -4,6 +4,8 @@
 #[allow(dead_code)] // Wired into dialog.rs in Step 6.5.
 pub mod candidates;
 pub mod config_extension;
+#[allow(dead_code)] // Wired into dialog.rs in Step 6.5.
+pub mod convergence_chart;
 pub mod dialog;
 pub mod minimap;
 #[allow(dead_code)] // Wired into dialog.rs in Step 6.5.
