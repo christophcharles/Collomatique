@@ -7,6 +7,8 @@ pub mod clock;
 pub mod compile;
 pub mod lns;
 pub mod objective;
+#[cfg(not(target_arch = "wasm32"))]
+pub mod portfolio;
 pub mod propagator;
 pub mod rng;
 pub mod search;
@@ -18,6 +20,7 @@ mod tests;
 
 pub use search::HeuristicSolver;
 pub use types::{
-    BaseVarVisualState, CancelToken, Epoch, EpochPlan, HeuristicConfig, IncumbentSolution,
-    IrSolverEvent, SolveError, SolveOutcome, SolveStatus, SolverPhase, SolverStats, VisualSnapshot,
+    BaseVarVisualState, CancelToken, DEFAULT_AUTO_MAX_THREADS, Epoch, EpochPlan, HeuristicConfig,
+    IncumbentSolution, IrSolverEvent, SolveError, SolveOutcome, SolveStatus, SolverPhase,
+    SolverStats, VisualSnapshot, resolve_portfolio_threads,
 };

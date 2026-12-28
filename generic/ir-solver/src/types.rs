@@ -190,6 +190,34 @@ pub enum IrSolverEvent {
 const DEFAULT_LNS_ENABLED: bool = true;
 const DEFAULT_LNS_REPAIR_BACKTRACK_BUDGET: u64 = 256;
 
+/// Upper cap for automatic portfolio worker thread selection when `HeuristicConfig::threads` is `None`.
+pub const DEFAULT_AUTO_MAX_THREADS: usize = 4;
+
+/// Resolve the effective worker thread count for portfolio solving.
+///
+/// - On `wasm32`, always returns `1` (ignoring `threads`).
+/// - On native targets:
+///   - `Some(n)` returns `n.max(1)`.
+///   - `None` queries `std::thread::available_parallelism()` and clamps to `1..=DEFAULT_AUTO_MAX_THREADS`.
+#[inline]
+pub fn resolve_portfolio_threads(threads: Option<usize>) -> usize {
+    #[cfg(target_arch = "wasm32")]
+    {
+        let _ = threads;
+        1
+    }
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        match threads {
+            Some(n) => n.max(1),
+            None => std::thread::available_parallelism()
+                .map(|n| n.get())
+                .unwrap_or(1)
+                .clamp(1, DEFAULT_AUTO_MAX_THREADS),
+        }
+    }
+}
+
 #[cfg(feature = "serde")]
 fn default_lns_enabled() -> bool {
     DEFAULT_LNS_ENABLED
@@ -232,6 +260,10 @@ pub struct HeuristicConfig {
         serde(default = "default_lns_repair_backtrack_budget")
     )]
     pub lns_repair_backtrack_budget: u64,
+    /// Optional worker thread count for portfolio solving (`None` = auto `1..=4`,
+    /// `Some(1)` = single-threaded direct fast path). Ignored by `solve`/`solve_with_events`.
+    #[cfg_attr(feature = "serde", serde(default))]
+    pub threads: Option<usize>,
 }
 
 impl Default for HeuristicConfig {
@@ -248,6 +280,7 @@ impl Default for HeuristicConfig {
             initial_noise: 0.05,
             lns_enabled: DEFAULT_LNS_ENABLED,
             lns_repair_backtrack_budget: DEFAULT_LNS_REPAIR_BACKTRACK_BUDGET,
+            threads: None,
         }
     }
 }
@@ -273,7 +306,16 @@ impl HeuristicConfig {
                 "lns_repair_backtrack_budget must be >= 1",
             ));
         }
+        if self.threads == Some(0) {
+            return Err(SolveError::InvalidConfig("threads must be >= 1"));
+        }
         Ok(())
+    }
+
+    /// Resolve the effective worker thread count for portfolio solving.
+    #[inline]
+    pub fn effective_threads(&self) -> usize {
+        resolve_portfolio_threads(self.threads)
     }
 }
 
@@ -296,7 +338,29 @@ mod tests {
         assert!((cfg.initial_noise - 0.05).abs() < 1e-12);
         assert!(cfg.lns_enabled);
         assert_eq!(cfg.lns_repair_backtrack_budget, 256);
+        assert_eq!(cfg.threads, None);
+        assert!((1..=DEFAULT_AUTO_MAX_THREADS).contains(&cfg.effective_threads()));
         assert!(cfg.validate().is_ok());
+    }
+
+    #[test]
+    fn resolve_portfolio_threads_handles_none_and_explicit_counts() {
+        let auto = resolve_portfolio_threads(None);
+        assert!((1..=DEFAULT_AUTO_MAX_THREADS).contains(&auto));
+
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            assert_eq!(resolve_portfolio_threads(Some(0)), 1);
+            assert_eq!(resolve_portfolio_threads(Some(1)), 1);
+            assert_eq!(resolve_portfolio_threads(Some(2)), 2);
+            assert_eq!(resolve_portfolio_threads(Some(4)), 4);
+            assert_eq!(resolve_portfolio_threads(Some(8)), 8);
+        }
+        #[cfg(target_arch = "wasm32")]
+        {
+            assert_eq!(resolve_portfolio_threads(Some(0)), 1);
+            assert_eq!(resolve_portfolio_threads(Some(4)), 1);
+        }
     }
 
     #[test]
@@ -324,6 +388,15 @@ mod tests {
             ))
         ));
 
+        cfg = HeuristicConfig {
+            threads: Some(0),
+            ..Default::default()
+        };
+        assert!(matches!(
+            cfg.validate(),
+            Err(SolveError::InvalidConfig("threads must be >= 1"))
+        ));
+
         for bad_noise in [-0.01, f64::NAN, f64::INFINITY, f64::NEG_INFINITY] {
             cfg = HeuristicConfig {
                 initial_noise: bad_noise,
@@ -332,12 +405,13 @@ mod tests {
             assert!(matches!(cfg.validate(), Err(SolveError::InvalidConfig(_))));
         }
 
-        // Zero noise, zero snapshot_interval_ms, and disabled LNS with budget >= 1 are valid.
+        // Zero noise, zero snapshot_interval_ms, disabled LNS with budget >= 1, and explicit threads >= 1 are valid.
         cfg = HeuristicConfig {
             initial_noise: 0.0,
             snapshot_interval_ms: 0,
             lns_enabled: false,
             lns_repair_backtrack_budget: 1,
+            threads: Some(4),
             ..Default::default()
         };
         assert!(cfg.validate().is_ok());
@@ -389,6 +463,7 @@ mod tests {
             max_restarts: Some(10),
             lns_enabled: false,
             lns_repair_backtrack_budget: 128,
+            threads: Some(4),
             ..Default::default()
         };
         let cfg_json = serde_json::to_string(&cfg).unwrap();
@@ -467,6 +542,7 @@ mod tests {
         assert_eq!(cfg.seed, 12345);
         assert!(cfg.lns_enabled);
         assert_eq!(cfg.lns_repair_backtrack_budget, 256);
+        assert_eq!(cfg.threads, None);
         assert!(cfg.validate().is_ok());
 
         let legacy_stats_json = r#"{

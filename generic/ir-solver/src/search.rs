@@ -24,6 +24,7 @@ use crate::trail::{BoundSide, BoundTrail};
 use crate::types::{
     BaseVarVisualState, CancelToken, EpochPlan, HeuristicConfig, IncumbentSolution, IrSolverEvent,
     SolveError, SolveOutcome, SolveStatus, SolverPhase, SolverStats, VisualSnapshot,
+    resolve_portfolio_threads,
 };
 
 const MAX_CONFLICT_VARS: usize = 32;
@@ -59,6 +60,35 @@ const FALLBACK_SCARCITY_WEIGHT: f64 = 0.25;
 const FALLBACK_SCARCITY_DEMAND_CAP_RATIO: f64 = 0.5;
 const FALLBACK_SCARCITY_MAX_OBJ_RATIO: f64 = 0.40;
 
+/// Shared read-only compiled problem artifacts built once and borrowed by either a
+/// single [`SearchEngine`] or all workers of a cooperative portfolio solve.
+pub(crate) struct PreparedProblem<B: Hash + Eq, C, O> {
+    pub compiled: CompiledProblem,
+    pub obj_index: ObjectiveIndex,
+    pub evaluator: CompiledEvaluator<B, C, O>,
+}
+
+impl<B, C, O> PreparedProblem<B, C, O>
+where
+    B: Hash + Eq + Clone,
+    C: Clone,
+    O: Clone,
+{
+    pub(crate) fn build<E: Hash + Eq>(
+        model: &IrModel<B, E, C, O>,
+        plan: &EpochPlan,
+    ) -> Result<Self, SolveError> {
+        let compiled = CompiledProblem::compile(model, plan)?;
+        let obj_index = ObjectiveIndex::build(model, &compiled);
+        let evaluator = CompiledEvaluator::from_model(model);
+        Ok(Self {
+            compiled,
+            obj_index,
+            evaluator,
+        })
+    }
+}
+
 /// Public facade for the incremental epoch-based IR heuristic solver.
 pub struct HeuristicSolver;
 
@@ -81,10 +111,14 @@ impl HeuristicSolver {
         F: FnMut(IrSolverEvent),
     {
         config.validate()?;
-        let compiled = CompiledProblem::compile(model, plan)?;
-        let obj_index = ObjectiveIndex::build(model, &compiled);
-        let evaluator = CompiledEvaluator::from_model(model);
-        let mut engine = SearchEngine::new(model, &compiled, &obj_index, &evaluator, config);
+        let prepared = PreparedProblem::build(model, plan)?;
+        let mut engine = SearchEngine::new(
+            model,
+            &prepared.compiled,
+            &prepared.obj_index,
+            &prepared.evaluator,
+            config,
+        );
         engine.run(cancel, on_event)
     }
 
@@ -102,6 +136,60 @@ impl HeuristicSolver {
         O: Clone,
     {
         Self::solve_with_events(model, plan, config, cancel, |_| {})
+    }
+
+    /// Solve `model` using a cooperative multi-seed portfolio according to `config.threads`,
+    /// streaming a single strictly-decreasing [`IrSolverEvent::Incumbent`] stream, leader
+    /// [`VisualSnapshot`]s with aggregated portfolio stats, and a single terminal
+    /// [`IrSolverEvent::Finished`] event to `on_event`.
+    ///
+    /// When `resolve_portfolio_threads(config.threads) <= 1` (including always on `wasm32`),
+    /// this delegates directly to [`Self::solve_with_events`] with zero thread/hub overhead.
+    pub fn solve_portfolio_with_events<B, E, C, O, F>(
+        model: &IrModel<B, E, C, O>,
+        plan: &EpochPlan,
+        config: &HeuristicConfig,
+        cancel: &CancelToken,
+        on_event: F,
+    ) -> Result<SolveOutcome, SolveError>
+    where
+        B: Hash + Eq + Clone + Sync,
+        E: Hash + Eq + Sync,
+        C: Clone + Sync,
+        O: Clone + Sync,
+        F: FnMut(IrSolverEvent) + Send,
+    {
+        config.validate()?;
+        let workers = resolve_portfolio_threads(config.threads);
+        if workers <= 1 {
+            return Self::solve_with_events(model, plan, config, cancel, on_event);
+        }
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            crate::portfolio::run_portfolio(model, plan, config, workers, cancel, on_event)
+        }
+        #[cfg(target_arch = "wasm32")]
+        {
+            let _ = (model, plan, cancel, on_event);
+            unreachable!("resolve_portfolio_threads always returns 1 on wasm32")
+        }
+    }
+
+    /// Convenience wrapper around [`Self::solve_portfolio_with_events`] that ignores
+    /// intermediate events.
+    pub fn solve_portfolio<B, E, C, O>(
+        model: &IrModel<B, E, C, O>,
+        plan: &EpochPlan,
+        config: &HeuristicConfig,
+        cancel: &CancelToken,
+    ) -> Result<SolveOutcome, SolveError>
+    where
+        B: Hash + Eq + Clone + Sync,
+        E: Hash + Eq + Sync,
+        C: Clone + Sync,
+        O: Clone + Sync,
+    {
+        Self::solve_portfolio_with_events(model, plan, config, cancel, |_| {})
     }
 }
 
@@ -196,7 +284,7 @@ struct LnsRepairCursor {
     locally_exhausted: bool,
 }
 
-struct SearchEngine<'a, B: Hash + Eq, E: Hash + Eq, C, O> {
+pub(crate) struct SearchEngine<'a, B: Hash + Eq, E: Hash + Eq, C, O> {
     model: &'a IrModel<B, E, C, O>,
     compiled: &'a CompiledProblem,
     obj_index: &'a ObjectiveIndex,
@@ -248,6 +336,8 @@ struct SearchEngine<'a, B: Hash + Eq, E: Hash + Eq, C, O> {
     bt_since_restart: u64,
     epoch_bt: u64,
     last_snapshot_ms: u64,
+    #[cfg(not(target_arch = "wasm32"))]
+    portfolio: Option<crate::portfolio::PortfolioWorker<'a>>,
 }
 
 impl<'a, B, E, C, O> SearchEngine<'a, B, E, C, O>
@@ -263,6 +353,69 @@ where
         obj_index: &'a ObjectiveIndex,
         evaluator: &'a CompiledEvaluator<B, C, O>,
         config: &'a HeuristicConfig,
+    ) -> Self {
+        Self::new_with_clock(
+            model,
+            compiled,
+            obj_index,
+            evaluator,
+            config,
+            MonotonicClock::start(),
+        )
+    }
+
+    pub(crate) fn new_with_clock(
+        model: &'a IrModel<B, E, C, O>,
+        compiled: &'a CompiledProblem,
+        obj_index: &'a ObjectiveIndex,
+        evaluator: &'a CompiledEvaluator<B, C, O>,
+        config: &'a HeuristicConfig,
+        clock: MonotonicClock,
+    ) -> Self {
+        Self::new_inner(
+            model,
+            compiled,
+            obj_index,
+            evaluator,
+            config,
+            clock,
+            #[cfg(not(target_arch = "wasm32"))]
+            None,
+        )
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(crate) fn new_for_portfolio(
+        model: &'a IrModel<B, E, C, O>,
+        compiled: &'a CompiledProblem,
+        obj_index: &'a ObjectiveIndex,
+        evaluator: &'a CompiledEvaluator<B, C, O>,
+        config: &'a HeuristicConfig,
+        start_clock: MonotonicClock,
+        portfolio: crate::portfolio::PortfolioWorker<'a>,
+    ) -> Self {
+        Self::new_inner(
+            model,
+            compiled,
+            obj_index,
+            evaluator,
+            config,
+            start_clock,
+            Some(portfolio),
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn new_inner(
+        model: &'a IrModel<B, E, C, O>,
+        compiled: &'a CompiledProblem,
+        obj_index: &'a ObjectiveIndex,
+        evaluator: &'a CompiledEvaluator<B, C, O>,
+        config: &'a HeuristicConfig,
+        clock: MonotonicClock,
+        #[cfg(not(target_arch = "wasm32"))] portfolio: Option<
+            crate::portfolio::PortfolioWorker<'a>,
+        >,
     ) -> Self {
         let num_base = compiled.num_base_vars;
         let num_prop = compiled.num_prop_nodes;
@@ -286,7 +439,7 @@ where
             obj_scratch: ObjEvalScratch::new(model.num_extras()),
             eval_scratch: evaluator.new_scratch(),
             rng: Prng::from_seed(config.seed),
-            clock: MonotonicClock::start(),
+            clock,
             stats,
             root_fixed_mask: vec![false; num_base],
             first_unfixed: vec![0; num_epochs],
@@ -322,10 +475,32 @@ where
             bt_since_restart: 0,
             epoch_bt: 0,
             last_snapshot_ms: 0,
+            #[cfg(not(target_arch = "wasm32"))]
+            portfolio,
         }
     }
 
-    fn run<F: FnMut(IrSolverEvent)>(
+    #[cfg(not(target_arch = "wasm32"))]
+    #[inline]
+    pub(crate) fn search_incomplete(&self) -> bool {
+        self.search_incomplete
+    }
+
+    #[inline]
+    fn is_cancelled(&self, cancel: &CancelToken) -> bool {
+        if cancel.is_cancelled() {
+            return true;
+        }
+        #[cfg(not(target_arch = "wasm32"))]
+        if let Some(port) = &self.portfolio
+            && port.is_internal_cancelled()
+        {
+            return true;
+        }
+        false
+    }
+
+    pub(crate) fn run<F: FnMut(IrSolverEvent)>(
         &mut self,
         cancel: &CancelToken,
         mut on_event: F,
@@ -345,7 +520,7 @@ where
         self.emit_snapshot(&mut on_event);
 
         // Immediate cancellation / zero-time-limit check after initial snapshot.
-        if cancel.is_cancelled() || self.clock.is_expired(self.config.time_limit_ms) {
+        if self.is_cancelled(cancel) || self.clock.is_expired(self.config.time_limit_ms) {
             return Ok(self.finish(SolveStatus::Stopped, &mut on_event));
         }
 
@@ -359,7 +534,7 @@ where
             ops = ops.wrapping_add(1);
             if (ops & 0xFF) == 0 {
                 self.clock.tick();
-                if cancel.is_cancelled()
+                if self.is_cancelled(cancel)
                     || self.clock.is_expired(self.config.time_limit_ms)
                     || self.config.max_nodes.is_some_and(|m| self.stats.nodes >= m)
                 {
@@ -369,6 +544,9 @@ where
                 if elapsed.saturating_sub(self.last_snapshot_ms) >= self.config.snapshot_interval_ms
                 {
                     self.emit_snapshot(&mut on_event);
+                    if self.is_cancelled(cancel) {
+                        break SolveStatus::Stopped;
+                    }
                 }
             }
 
@@ -438,17 +616,7 @@ where
                     .best_solution
                     .as_ref()
                     .is_none_or(|best| obj < best.objective - OBJECTIVE_IMPROVEMENT_EPS);
-                if is_strictly_better {
-                    self.stats.best_objective = Some(obj);
-                    let incumbent = IncumbentSolution {
-                        base_values: base_values.clone(),
-                        objective: obj,
-                        stats: self.stats.clone(),
-                    };
-                    self.best_solution = Some(incumbent.clone());
-                    on_event(IrSolverEvent::Incumbent(incumbent));
-                    self.emit_snapshot(&mut on_event);
-                }
+                self.record_incumbent(&base_values, obj, is_strictly_better, true, &mut on_event);
 
                 if self.config.stop_on_first_solution {
                     break SolveStatus::FirstSolutionFound;
@@ -462,7 +630,7 @@ where
                 }
 
                 // Anytime mode: check stop conditions before launching LNS or a diversified restart.
-                if cancel.is_cancelled()
+                if self.is_cancelled(cancel)
                     || self.clock.is_expired(self.config.time_limit_ms)
                     || self.config.max_nodes.is_some_and(|m| self.stats.nodes >= m)
                     || self
@@ -481,7 +649,7 @@ where
                     }
                     // Constructive escape after LNS stagnation / bounded round:
                     // re-check all stop limits BEFORE incrementing `stats.restarts`.
-                    if cancel.is_cancelled()
+                    if self.is_cancelled(cancel)
                         || self.clock.is_expired(self.config.time_limit_ms)
                         || self.config.max_nodes.is_some_and(|m| self.stats.nodes >= m)
                         || self
@@ -545,6 +713,69 @@ where
         Ok(self.finish(terminal_status, &mut on_event))
     }
 
+    fn record_incumbent<F: FnMut(IrSolverEvent)>(
+        &mut self,
+        values: &[i64],
+        obj: f64,
+        is_strictly_better_local: bool,
+        always_share_in_portfolio: bool,
+        on_event: &mut F,
+    ) {
+        if is_strictly_better_local {
+            self.stats.best_objective = Some(obj);
+            let incumbent = IncumbentSolution {
+                base_values: values.to_vec(),
+                objective: obj,
+                stats: self.stats.clone(),
+            };
+            self.best_solution = Some(incumbent.clone());
+
+            #[cfg(not(target_arch = "wasm32"))]
+            if let Some(port) = self.portfolio.as_mut() {
+                let became_leader =
+                    port.publish_incumbent(values, obj, &self.root_fixed_mask, &self.stats);
+                if became_leader {
+                    self.emit_snapshot(on_event);
+                }
+                return;
+            }
+
+            on_event(IrSolverEvent::Incumbent(incumbent));
+            self.emit_snapshot(on_event);
+            return;
+        }
+
+        #[cfg(not(target_arch = "wasm32"))]
+        if always_share_in_portfolio && let Some(port) = self.portfolio.as_mut() {
+            let became_leader =
+                port.publish_incumbent(values, obj, &self.root_fixed_mask, &self.stats);
+            if became_leader {
+                self.emit_snapshot(on_event);
+            }
+        }
+        #[cfg(target_arch = "wasm32")]
+        let _ = always_share_in_portfolio;
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    fn sync_portfolio_elites_for_large_ruin(&mut self, lns: &mut LnsState) {
+        let Some(port) = self.portfolio.as_mut() else {
+            return;
+        };
+        if port.hub.best_revision() == port.last_seen_revision {
+            return;
+        }
+        let imported_better_best = port.sync_elites_into(
+            &mut lns.elite_pool,
+            &self.root_fixed_mask,
+            &mut self.best_solution,
+            &mut self.stats,
+        );
+        if imported_better_best {
+            lns.consecutive_failed_large_ruins = 0;
+        }
+    }
+
     fn enter_or_reseed_lns(&mut self, values: &[i64], objective: f64) {
         if let Some(lns) = self.lns_state.as_mut() {
             lns.reseed(values, objective);
@@ -592,7 +823,7 @@ where
             // minimap always shows the pinned grid + destroyed neighborhood instead of
             // an erased level-0 trail.
             self.clock.tick();
-            if cancel.is_cancelled()
+            if self.is_cancelled(cancel)
                 || self.clock.is_expired(self.config.time_limit_ms)
                 || self.config.max_nodes.is_some_and(|m| self.stats.nodes >= m)
             {
@@ -614,6 +845,9 @@ where
                 }
 
                 // Level-2: Large Ruin from an elite base without reconstructing from epoch 0.
+                #[cfg(not(target_arch = "wasm32"))]
+                self.sync_portfolio_elites_for_large_ruin(lns);
+
                 if let Some(elite_idx) = lns.elite_pool.pick_index_for_large_ruin(&mut self.rng) {
                     lns.elite_pool
                         .copy_entry_values(elite_idx, &mut lns.ruin_base_values);
@@ -836,7 +1070,7 @@ where
             let elapsed = self.clock.elapsed_ms();
             if elapsed.saturating_sub(self.last_snapshot_ms) >= self.config.snapshot_interval_ms {
                 self.emit_snapshot(on_event);
-                if cancel.is_cancelled() {
+                if self.is_cancelled(cancel) {
                     return Ok(RepairOutcome::Stopped);
                 }
             }
@@ -886,7 +1120,7 @@ where
         let elapsed = self.clock.elapsed_ms();
         if elapsed.saturating_sub(self.last_snapshot_ms) >= self.config.snapshot_interval_ms {
             self.emit_snapshot(on_event);
-            if cancel.is_cancelled() {
+            if self.is_cancelled(cancel) {
                 return Ok(RepairOutcome::Stopped);
             }
         }
@@ -896,7 +1130,7 @@ where
             ops = ops.wrapping_add(1);
             if (ops & 0xFF) == 0 {
                 self.clock.tick();
-                if cancel.is_cancelled()
+                if self.is_cancelled(cancel)
                     || self.clock.is_expired(self.config.time_limit_ms)
                     || self.config.max_nodes.is_some_and(|m| self.stats.nodes >= m)
                 {
@@ -907,7 +1141,7 @@ where
                 if elapsed.saturating_sub(self.last_snapshot_ms) >= self.config.snapshot_interval_ms
                 {
                     self.emit_snapshot(on_event);
-                    if cancel.is_cancelled() {
+                    if self.is_cancelled(cancel) {
                         cursor.stopped = true;
                         break;
                     }
@@ -1004,22 +1238,14 @@ where
                             self.stats.lns_iterations
                         );
                     }
-                    self.stats.best_objective = Some(obj);
-                    let incumbent = IncumbentSolution {
-                        base_values: lns.cand_values.clone(),
-                        objective: obj,
-                        stats: self.stats.clone(),
-                    };
-                    self.best_solution = Some(incumbent.clone());
-                    on_event(IrSolverEvent::Incumbent(incumbent));
-                    self.emit_snapshot(on_event);
-                    if cancel.is_cancelled() {
+                    self.record_incumbent(&lns.cand_values, obj, true, false, on_event);
+                    if self.is_cancelled(cancel) {
                         cursor.stopped = true;
                         break;
                     }
                 }
 
-                if is_distinct && obj < cursor.best_cand_obj {
+                if (is_distinct || is_strictly_better_best) && obj < cursor.best_cand_obj {
                     lns.best_cand_values.copy_from_slice(&lns.cand_values);
                     cursor.best_cand_obj = obj;
                     cursor.has_distinct_cand = true;
@@ -1099,7 +1325,7 @@ where
             let elapsed = self.clock.elapsed_ms();
             if elapsed.saturating_sub(self.last_snapshot_ms) >= self.config.snapshot_interval_ms {
                 self.emit_snapshot(on_event);
-                if cancel.is_cancelled() {
+                if self.is_cancelled(cancel) {
                     cursor.stopped = true;
                 }
             }
@@ -2412,6 +2638,25 @@ where
     }
 
     fn emit_snapshot<F: FnMut(IrSolverEvent)>(&mut self, on_event: &mut F) {
+        #[cfg(not(target_arch = "wasm32"))]
+        if self.portfolio.is_some() {
+            let is_leader = self.portfolio.as_ref().is_some_and(|port| port.is_leader());
+            if is_leader {
+                let snap = self.build_snapshot();
+                self.last_snapshot_ms = snap.stats.elapsed_ms;
+                if let Some(port) = self.portfolio.as_ref() {
+                    port.relay_snapshot(snap, &self.stats);
+                }
+            } else {
+                self.sync_stats();
+                self.last_snapshot_ms = self.stats.elapsed_ms;
+                if let Some(port) = self.portfolio.as_ref() {
+                    port.report_stats(&self.stats);
+                }
+            }
+            return;
+        }
+
         let snap = self.build_snapshot();
         self.last_snapshot_ms = snap.stats.elapsed_ms;
         on_event(IrSolverEvent::Snapshot(snap));
@@ -2427,6 +2672,31 @@ where
                 || !matches!(status, SolveStatus::Infeasible | SolveStatus::Exhausted),
             "soundness violation: returned {status:?} after incomplete search"
         );
+
+        #[cfg(not(target_arch = "wasm32"))]
+        if self.portfolio.is_some() {
+            self.sync_stats();
+            if matches!(status, SolveStatus::Infeasible | SolveStatus::Exhausted)
+                && let Some(port) = self.portfolio.as_ref()
+            {
+                port.cancel_siblings();
+            }
+            let is_leader = self.portfolio.as_ref().is_some_and(|port| port.is_leader());
+            let final_snap = if is_leader {
+                Some(self.build_snapshot())
+            } else {
+                None
+            };
+            if let Some(port) = self.portfolio.as_ref() {
+                port.finish_worker(&self.stats, final_snap);
+            }
+            return SolveOutcome {
+                status,
+                best_solution: self.best_solution.clone(),
+                stats: self.stats.clone(),
+            };
+        }
+
         self.emit_snapshot(on_event);
         let outcome = SolveOutcome {
             status,
@@ -4215,5 +4485,177 @@ mod tests {
             b_lns.round_iters,
             LNS_MAX_ITERS_PER_BOUNDED_ROUND
         );
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn portfolio_elite_sync_large_ruin_rediscovery_and_layer_b_guard() {
+        use crate::portfolio::{PortfolioWorker, SharedEliteHub};
+        use crate::types::Epoch;
+        use collomatique_model_ir::{IrBuilder, NodeId, ObjectiveWeight, VarKind};
+
+        // 3 independent binary epochs with objective +10*x0 + 20*x1 + 30*x2.
+        // Optimal solution is [0, 0, 0] (obj = 0); suboptimal working is [1, 1, 1] (obj = 60).
+        let mut b: IrBuilder<usize, &str, &str, &str> = IrBuilder::new();
+        let vars: Vec<_> = (0..3)
+            .map(|i| b.declare_base_var(i, VarKind::Bool).unwrap())
+            .collect();
+        for (i, &v) in vars.iter().enumerate() {
+            let e = b.lin_expr([(NodeId::Base(v), 1)], 0);
+            b.add_objective_tagged(ObjectiveWeight::integer(((i + 1) * 10) as i64), e, "pen");
+        }
+        let model = b.build().unwrap();
+        let plan = EpochPlan {
+            epochs: (0..3)
+                .map(|ep| Epoch {
+                    label: format!("E{ep}"),
+                    vars: vec![vars[ep]],
+                    visual_week: Some(ep),
+                })
+                .collect(),
+        };
+        let compiled = CompiledProblem::compile(&model, &plan).unwrap();
+        let obj_index = ObjectiveIndex::build(&model, &compiled);
+        let evaluator = CompiledEvaluator::from_model(&model);
+        let cfg = HeuristicConfig {
+            seed: 0x4D02_A001,
+            initial_noise: 0.0,
+            snapshot_interval_ms: 10_000,
+            ..Default::default()
+        };
+
+        let peer_opt = vec![0, 0, 0];
+        let local_subopt = vec![1, 1, 1];
+        let root_fixed = vec![false; 3];
+        let clock = MonotonicClock::start();
+
+        let mut emitted = Vec::new();
+        {
+            let mut on_event = |ev: IrSolverEvent| emitted.push(ev);
+            let hub = SharedEliteHub::new(&mut on_event, 2, 3, 3, 0, 0, clock, false);
+            let mut peer_w0 = PortfolioWorker::new(0, &hub);
+            let w0_stats = SolverStats {
+                solutions_found: 1,
+                current_objective: Some(0.0),
+                best_objective: Some(0.0),
+                ..Default::default()
+            };
+            assert!(peer_w0.publish_incumbent(&peer_opt, 0.0, &root_fixed, &w0_stats));
+
+            // Worker 1 starts with worse local best [1, 1, 1] (obj = 60.0) and stale Large Ruin streak.
+            let worker1 = PortfolioWorker::new(1, &hub);
+            let mut engine = SearchEngine::new_for_portfolio(
+                &model, &compiled, &obj_index, &evaluator, &cfg, clock, worker1,
+            );
+            engine.prop.propagate_root(&compiled).unwrap();
+            engine.phase = SolverPhase::Lns;
+            engine.best_solution = Some(IncumbentSolution {
+                base_values: local_subopt.clone(),
+                objective: 60.0,
+                stats: engine.stats.clone(),
+            });
+            engine.stats.best_objective = Some(60.0);
+
+            let mut lns = LnsState::new(
+                &compiled,
+                &obj_index,
+                &engine.root_fixed_mask,
+                &local_subopt,
+                60.0,
+            );
+            lns.consecutive_failed_large_ruins = 3;
+
+            // 1. Sync imports peer optimal [0, 0, 0] silently without emitting Incumbent or
+            //    bumping solutions_found / lns_improvements.
+            engine.sync_portfolio_elites_for_large_ruin(&mut lns);
+            assert_eq!(lns.consecutive_failed_large_ruins, 0);
+            assert_eq!(engine.best_solution.as_ref().unwrap().base_values, peer_opt);
+            assert!((engine.best_solution.as_ref().unwrap().objective - 0.0).abs() < 1e-12);
+            assert_eq!(engine.stats.solutions_found, 0);
+            assert_eq!(engine.stats.lns_improvements, 0);
+            assert_eq!(lns.elite_pool.best().unwrap().values, peer_opt);
+
+            // 2a. Large Ruin from imported peer elite [0, 0, 0] with max_solutions=1 and zero noise:
+            //     greedy immediately rediscovers [0, 0, 0] == ruin_base_values.
+            //     Must NOT panic, must NOT bump lns_improvements, must NOT emit duplicate Incumbent.
+            lns.ruin_base_values.copy_from_slice(&peer_opt);
+            lns.free_mask = vec![true, false, false];
+            engine.stats.lns_iterations += 1;
+            let one_sol_large_ruin = LnsRepairParams {
+                bt_budget: 16,
+                max_solutions: 1,
+                noise_override: Some(0.0),
+                jitter_override: Some(0.0),
+                is_large_ruin: true,
+            };
+            let out_same = engine
+                .run_single_lns_repair(
+                    &mut lns,
+                    one_sol_large_ruin,
+                    &CancelToken::new(),
+                    &mut |_| {},
+                )
+                .unwrap();
+            assert!(
+                matches!(out_same, RepairOutcome::NoImprovement { .. }),
+                "rediscovering identical peer elite must be NoImprovement, got {out_same:?}"
+            );
+            assert_eq!(engine.stats.lns_improvements, 0);
+
+            // 2b. Standard `LnsRepairParams::large_ruin(&cfg)` (max_solutions = 2):
+            //     explores [0, 0, 0] (identical to ruin_base) and [1, 0, 0] (distinct, obj = 10)
+            //     -> cleanly accepts basin jump to [1, 0, 0] with 0 spurious lns_improvements.
+            lns.ruin_base_values.copy_from_slice(&peer_opt);
+            lns.free_mask = vec![true, false, false];
+            engine.stats.lns_iterations += 1;
+            let out_jump = engine
+                .run_single_lns_repair(
+                    &mut lns,
+                    LnsRepairParams::large_ruin(&cfg),
+                    &CancelToken::new(),
+                    &mut |_| {},
+                )
+                .unwrap();
+            assert_eq!(out_jump, RepairOutcome::AcceptedBasinJump);
+            assert_eq!(lns.working_values, vec![1, 0, 0]);
+            assert!((lns.working_objective - 10.0).abs() < 1e-12);
+            assert_eq!(engine.stats.lns_improvements, 0);
+
+            // 3. Direct Layer (b) defensive guard verification:
+            //    Force stale `engine.best_solution` (obj = 60.0) while `ruin_base_values` is
+            //    already [0, 0, 0] (obj = 0.0), with `max_solutions = 1` so the ONLY candidate
+            //    explored is `cand_values == ruin_base_values` (`is_distinct == false`,
+            //    `is_strictly_better_best == true`). Must NOT trigger
+            //    `debug_assert!(cursor.has_distinct_cand)` and must cleanly return ImprovedBest.
+            engine.best_solution = Some(IncumbentSolution {
+                base_values: local_subopt.clone(),
+                objective: 60.0,
+                stats: engine.stats.clone(),
+            });
+            engine.stats.best_objective = Some(60.0);
+            lns.ruin_base_values.copy_from_slice(&peer_opt);
+            lns.free_mask = vec![true, false, false];
+            engine.stats.lns_iterations += 1;
+            let out_layer_b = engine
+                .run_single_lns_repair(
+                    &mut lns,
+                    one_sol_large_ruin,
+                    &CancelToken::new(),
+                    &mut |_| {},
+                )
+                .unwrap();
+            assert_eq!(out_layer_b, RepairOutcome::ImprovedBest);
+            assert_eq!(lns.working_values, peer_opt);
+            assert!((lns.working_objective - 0.0).abs() < 1e-12);
+            assert_eq!(engine.stats.lns_improvements, 1);
+        }
+
+        // Only Worker 0's single global Incumbent(0.0) was emitted (zero duplicates even after
+        // Layer (b) published [0, 0, 0] locally, because hub already held 0.0).
+        let inc_count = emitted
+            .iter()
+            .filter(|ev| matches!(ev, IrSolverEvent::Incumbent(_)))
+            .count();
+        assert_eq!(inc_count, 1, "expected strictly one global Incumbent");
     }
 }
