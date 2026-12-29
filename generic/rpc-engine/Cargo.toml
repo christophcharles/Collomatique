@@ -6,8 +6,6 @@ authors.workspace = true
 
 [dependencies]
 collomatique-rpc = { path = "../../generic/rpc" }
-collomatique-ilp = { path = "../../generic/ilp", features = ["serde", "collo_cbc"] }
-ordered-float.workspace = true
 anyhow.workspace = true
 
 [target.'cfg(unix)'.dependencies]

@@ -147,7 +147,7 @@ fn run_python_script(
 
 /// Main RPC Engine function, for the colloscope application
 ///
-/// The generic engine answers ILP jobs on its own; this half adds the hosted
+/// The generic engine owns the channel lifecycle; this half handles the hosted
 /// python script and the interactive console, the two jobs that need a
 /// colloscope document.
 pub fn run_rpc_engine() -> Result<(), anyhow::Error> {

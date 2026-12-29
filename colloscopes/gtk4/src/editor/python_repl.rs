@@ -415,7 +415,6 @@ impl Window {
                         "cette commande n'est disponible que pour un script Python",
                     )));
                 }
-                CmdMsg::Solver(_) => {}
             },
             WorkerEvent::RpcCommand(Err(e)) => {
                 if !e.payload().is_empty() {

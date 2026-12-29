@@ -6,9 +6,6 @@ authors.workspace = true
 
 [dependencies]
 collomatique-rpc = { path = "../../generic/rpc" }
-collomatique-ilp = { path = "../../generic/ilp", features = ["serde"] }
-collomatique-time = { path = "../../generic/time" }
-ordered-float.workspace = true
 thiserror.workspace = true
 portable-pty = "0.9"
 

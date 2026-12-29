@@ -743,10 +743,7 @@ dependencies = [
 name = "collomatique-rpc"
 version = "0.1.0-alpha.5.99"
 dependencies = [
- "collomatique-ilp",
- "collomatique-time",
  "interprocess",
- "ordered-float",
  "serde",
  "serde_json",
  "thiserror 1.0.69",
@@ -767,10 +764,8 @@ name = "collomatique-rpc-engine"
 version = "0.1.0-alpha.5.99"
 dependencies = [
  "anyhow",
- "collomatique-ilp",
  "collomatique-rpc",
  "libc",
- "ordered-float",
 ]
 
 [[package]]
@@ -862,11 +857,8 @@ dependencies = [
 name = "collomatique-subprocesses"
 version = "0.1.0-alpha.5.99"
 dependencies = [
- "collomatique-ilp",
  "collomatique-rpc",
- "collomatique-time",
  "libc",
- "ordered-float",
  "portable-pty",
  "thiserror 1.0.69",
  "windows-sys 0.59.0",
