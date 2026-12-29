@@ -1382,6 +1382,7 @@ fn hogwarts_fixed_hybrid_and_cbc_only() {
     {
         let mut cfg = CooperativeConfig {
             engine_mode: EngineMode::HybridCooperative,
+            exact_backend: ExactBackend::CoinCbc,
             total_threads: Some(2),
             exact_warm_start_wait_ms: 1_500,
             ..Default::default()
@@ -1425,6 +1426,7 @@ fn hogwarts_fixed_hybrid_and_cbc_only() {
     {
         let mut cfg = CooperativeConfig {
             engine_mode: EngineMode::HybridCooperative,
+            exact_backend: ExactBackend::CoinCbc,
             total_threads: Some(3),
             exact_warm_start_wait_ms: 500,
             exact_live_injection: true,
@@ -1472,6 +1474,7 @@ fn hogwarts_fixed_hybrid_and_cbc_only() {
     {
         let mut cfg = CooperativeConfig {
             engine_mode: EngineMode::ExactOnly,
+            exact_backend: ExactBackend::CoinCbc,
             ..Default::default()
         };
         cfg.heuristic.stop_on_first_solution = false;
@@ -1539,6 +1542,7 @@ fn fixtures_optimal_and_infeasible_proofs() {
         // CbcOnly exact solve.
         let mut cbc_cfg = CooperativeConfig {
             engine_mode: EngineMode::ExactOnly,
+            exact_backend: ExactBackend::CoinCbc,
             ..Default::default()
         };
         cbc_cfg.heuristic.time_limit_ms = Some(15_000);
@@ -1583,6 +1587,7 @@ fn fixtures_optimal_and_infeasible_proofs() {
         // fixture's search tree is exhaustively closed by the heuristic before CBC spawns.
         let mut hybrid_cfg = CooperativeConfig {
             engine_mode: EngineMode::HybridCooperative,
+            exact_backend: ExactBackend::CoinCbc,
             total_threads: Some(2),
             exact_warm_start_wait_ms: 100,
             ..Default::default()
@@ -1657,6 +1662,7 @@ fn fixtures_optimal_and_infeasible_proofs() {
         for mode in [EngineMode::ExactOnly, EngineMode::HybridCooperative] {
             let mut cfg = CooperativeConfig {
                 engine_mode: mode,
+                exact_backend: ExactBackend::CoinCbc,
                 total_threads: Some(2),
                 exact_warm_start_wait_ms: 100,
                 ..Default::default()
@@ -1704,6 +1710,7 @@ fn synthetics_48s_and_tight_33s_hybrid_cooperation() {
         // 1. First-solution HybridCooperative.
         let mut first_cfg = CooperativeConfig {
             engine_mode: EngineMode::HybridCooperative,
+            exact_backend: ExactBackend::CoinCbc,
             total_threads: Some(2),
             exact_warm_start_wait_ms: 1_500,
             ..Default::default()
@@ -1744,6 +1751,7 @@ fn synthetics_48s_and_tight_33s_hybrid_cooperation() {
         // 2. 2s anytime HybridCooperative.
         let mut any_cfg = CooperativeConfig {
             engine_mode: EngineMode::HybridCooperative,
+            exact_backend: ExactBackend::CoinCbc,
             total_threads: Some(3),
             exact_warm_start_wait_ms: 500,
             exact_live_injection: true,
@@ -1841,6 +1849,7 @@ fn telemetry_and_cbc_logs_on_hogwarts_and_optimal_fixture() {
 
         let mut cfg = CooperativeConfig {
             engine_mode: EngineMode::ExactOnly,
+            exact_backend: ExactBackend::CoinCbc,
             exact_disable_logging: false,
             ..Default::default()
         };
@@ -2006,6 +2015,7 @@ fn telemetry_and_cbc_logs_on_hogwarts_and_optimal_fixture() {
 
         let mut cfg = CooperativeConfig {
             engine_mode: EngineMode::HybridCooperative,
+            exact_backend: ExactBackend::CoinCbc,
             total_threads: Some(3),
             exact_warm_start_wait_ms: 1_500,
             exact_live_injection: true,
@@ -3283,6 +3293,7 @@ fn run_bench_mode(
     let checkpoints_ms = ctx.checkpoints_ms;
     let mut cfg = CooperativeConfig {
         engine_mode: mode,
+        exact_backend: ExactBackend::CoinCbc,
         total_threads: Some(4),
         exact_warm_start_wait_ms: 1_500,
         exact_live_injection: true,

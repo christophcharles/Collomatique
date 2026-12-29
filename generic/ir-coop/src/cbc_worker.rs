@@ -401,6 +401,7 @@ mod tests {
 
         let mut cfg = CooperativeConfig {
             engine_mode: EngineMode::HybridCooperative,
+            exact_backend: ExactBackend::CoinCbc,
             total_threads: Some(2),
             exact_warm_start_wait_ms: 2_000,
             ..Default::default()

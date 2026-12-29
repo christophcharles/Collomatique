@@ -390,19 +390,28 @@ mod tests {
         let from_empty: ExactTelemetry =
             serde_json::from_str("{}").expect("deserialize default ExactTelemetry");
         assert_eq!(from_empty, ExactTelemetry::default());
-        assert_eq!(from_empty.backend, ExactBackend::CoinCbc);
+        assert_eq!(from_empty.backend, ExactBackend::Highs);
         assert_eq!(from_empty.phase, ExactPhase::WaitingWarmStart);
 
         // Partial JSON preserves defaults for omitted fields.
         let from_partial: ExactTelemetry = serde_json::from_str(r#"{"phase":"Done","nodes":12}"#)
             .expect("deserialize partial ExactTelemetry");
-        assert_eq!(from_partial.backend, ExactBackend::CoinCbc);
+        assert_eq!(from_partial.backend, ExactBackend::Highs);
         assert_eq!(from_partial.phase, ExactPhase::Done);
         assert_eq!(from_partial.nodes, 12);
         assert_eq!(from_partial.ilp_cols, None);
         assert!(!from_partial.warm_start_sent);
 
-        // Legacy CBC JSON field names & event variants remain backward-compatible.
+        // Explicit `"backend": "CoinCbc"` deserializes cleanly.
+        let explicit_cbc: ExactTelemetry =
+            serde_json::from_str(r#"{"backend":"CoinCbc","phase":"Running","nodes":7}"#)
+                .expect("deserialize explicit CoinCbc ExactTelemetry");
+        assert_eq!(explicit_cbc.backend, ExactBackend::CoinCbc);
+        assert_eq!(explicit_cbc.phase, ExactPhase::Running);
+        assert_eq!(explicit_cbc.nodes, 7);
+
+        // Legacy CBC JSON field names & event variants remain backward-compatible
+        // (omitted `backend` defaults to `ExactBackend::Highs`).
         let legacy_status_json = r#"{
             "CbcStatus": {
                 "phase": "Running",
@@ -416,7 +425,7 @@ mod tests {
             serde_json::from_str(legacy_status_json).expect("deserialize legacy CbcStatus");
         match legacy_status {
             CooperativeEvent::ExactStatus(decoded) => {
-                assert_eq!(decoded.backend, ExactBackend::CoinCbc);
+                assert_eq!(decoded.backend, ExactBackend::Highs);
                 assert_eq!(decoded.phase, ExactPhase::Running);
                 assert_eq!(decoded.exact_incumbents_received, 7);
                 assert_eq!(decoded.exact_incumbents_accepted, 3);

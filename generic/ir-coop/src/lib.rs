@@ -25,8 +25,10 @@ use collomatique_model_ir::IrModel;
 pub use collomatique_subprocesses::EngineExe;
 pub use config::{
     CooperativeConfig, DEFAULT_AUTO_CPU_DIVISOR, DEFAULT_AUTO_MAX_SLOTS,
-    DEFAULT_EXACT_WARM_START_WAIT_MS, EngineMode, EngineSlotPlan, ExactBackend, available_cpus,
-    resolve_auto_total_slots, resolve_engine_slots, resolve_exact_disable_heuristics,
+    DEFAULT_EXACT_WARM_START_WAIT_MS, DEFAULT_HEURISTIC_AFFINITY, DEFAULT_HIGHS_AFFINITY,
+    EngineMode, EngineSlotPlan, ExactBackend, TaskAffinity, allocate_threads_by_affinity,
+    available_cpus, resolve_auto_total_slots, resolve_engine_slots,
+    resolve_exact_disable_heuristics,
 };
 pub use error::CooperativeSolveError;
 pub use telemetry::{CooperativeEvent, ExactPhase, ExactTelemetry};
@@ -273,6 +275,21 @@ mod tests {
         };
         assert!(matches!(
             solve_ir_cooperative(&model, &plan, &engine, &bad_threads, &CancelToken::new()),
+            Err(CooperativeSolveError::InvalidConfig(_))
+        ));
+
+        let bad_exact_threads = CooperativeConfig {
+            exact_threads_override: Some(0),
+            ..Default::default()
+        };
+        assert!(matches!(
+            solve_ir_cooperative(
+                &model,
+                &plan,
+                &engine,
+                &bad_exact_threads,
+                &CancelToken::new()
+            ),
             Err(CooperativeSolveError::InvalidConfig(_))
         ));
 

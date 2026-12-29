@@ -9,8 +9,8 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 use collomatique_ir_coop::{
-    CooperativeConfig, CooperativeEvent, EngineExe, EngineMode, ExactBackend, ExactPhase,
-    ExactTelemetry, solve_ir_cooperative, solve_ir_cooperative_with_events,
+    CooperativeConfig, CooperativeEvent, EngineExe, EngineMode, EngineSlotPlan, ExactBackend,
+    ExactPhase, ExactTelemetry, solve_ir_cooperative, solve_ir_cooperative_with_events,
     solve_ir_cooperative_with_telemetry,
 };
 use collomatique_ir_solver::{CancelToken, Epoch, EpochPlan, IrSolverEvent, SolveStatus};
@@ -842,4 +842,255 @@ fn hybrid_highs_telemetry_and_console_logs() {
         .dual_bound
         .expect("ExactOnly Optimal must report dual_bound");
     assert!((exact_final_bound - expected_opt).abs() < 1e-4);
+}
+
+fn assert_normalized_non_empty_logs(label: &str, events: &[CooperativeEvent]) {
+    let log_lines: Vec<&str> = events
+        .iter()
+        .filter_map(|ev| match ev {
+            CooperativeEvent::ExactLogLines(lines) => Some(lines.iter().map(String::as_str)),
+            _ => None,
+        })
+        .flatten()
+        .collect();
+    assert!(
+        !log_lines.is_empty(),
+        "{label}: expected non-empty ExactLogLines when exact_disable_logging == false"
+    );
+    assert!(
+        log_lines.iter().any(|l| !l.trim().is_empty()),
+        "{label}: expected at least one non-blank HiGHS console line"
+    );
+    for line in &log_lines {
+        assert!(
+            !line.contains('\r') && !line.contains('\n'),
+            "{label}: normalized log line must not contain CR/LF: {line:?}"
+        );
+        assert!(
+            !line.contains("\x1b["),
+            "{label}: normalized log line must not contain ANSI CSI: {line:?}"
+        );
+    }
+}
+
+#[test]
+fn hybrid_highs_multicore_with_live_injection_and_logs() {
+    let bogus = bogus_engine_exe();
+
+    // Subcase 1: Combinatorial assignment model with 2 heuristic workers + 4 HiGHS threads,
+    // live incumbent injection, and console logging enabled.
+    {
+        let (model, plan) = build_combinatorial_assignment_model();
+        let evaluator = CompiledEvaluator::from_model(&model);
+        let mut scratch = evaluator.new_scratch();
+
+        let mut cfg = CooperativeConfig {
+            engine_mode: EngineMode::HybridCooperative,
+            exact_backend: ExactBackend::Highs,
+            heuristic_workers_override: Some(2),
+            exact_threads_override: Some(4),
+            exact_live_injection: true,
+            exact_disable_logging: false,
+            exact_warm_start_wait_ms: 150,
+            ..Default::default()
+        };
+        cfg.heuristic.time_limit_ms = Some(20_000);
+
+        assert_eq!(
+            cfg.resolve_slots(),
+            EngineSlotPlan {
+                heuristic_workers: 2,
+                run_exact: true,
+                exact_threads: 4,
+            }
+        );
+
+        let mut events = Vec::new();
+        let outcome = solve_ir_cooperative_with_telemetry(
+            &model,
+            &plan,
+            &bogus,
+            &cfg,
+            &CancelToken::new(),
+            |ev| events.push(ev),
+        )
+        .expect("multi-core HybridCooperative HiGHS solve must succeed");
+
+        assert_eq!(outcome.status, SolveStatus::Optimal);
+        let best = outcome
+            .best_solution
+            .as_ref()
+            .expect("Optimal multi-core solve must return best_solution");
+        assert_eq!(
+            evaluator.is_feasible(&best.base_values, &mut scratch),
+            Ok(true)
+        );
+        let eval_obj = evaluator
+            .eval_objective(&best.base_values, &mut scratch)
+            .unwrap();
+        assert!((eval_obj - best.objective).abs() < 1e-9);
+
+        let bound = outcome
+            .stats
+            .best_bound
+            .expect("Optimal multi-core HiGHS solve must report finite best_bound");
+        assert!(bound.is_finite() && bound.abs() < 1e30);
+        assert!(
+            (bound - best.objective).abs() < 1e-4,
+            "best_bound {bound} must match optimal objective {}",
+            best.objective
+        );
+
+        assert!(
+            matches!(
+                events.last(),
+                Some(CooperativeEvent::Solver(IrSolverEvent::Finished(out)))
+                    if out.status == SolveStatus::Optimal
+            ),
+            "Finished(Optimal) must be strictly the last event"
+        );
+
+        let solver_events: Vec<IrSolverEvent> = events
+            .iter()
+            .filter_map(|ev| match ev {
+                CooperativeEvent::Solver(s) => Some(s.clone()),
+                _ => None,
+            })
+            .collect();
+        assert_event_stream_invariants(&solver_events, SolveStatus::Optimal, Some(best.objective));
+
+        let statuses: Vec<ExactTelemetry> = events
+            .iter()
+            .filter_map(|ev| match ev {
+                CooperativeEvent::ExactStatus(t) => Some(t.clone()),
+                _ => None,
+            })
+            .collect();
+        assert!(!statuses.is_empty());
+        assert!(
+            statuses.iter().all(|t| t.backend == ExactBackend::Highs),
+            "all ExactStatus events must report ExactBackend::Highs"
+        );
+        let final_tel = statuses.last().expect("expected terminal ExactStatus");
+        assert_eq!(final_tel.phase, ExactPhase::Done);
+        let tel_bound = final_tel
+            .dual_bound
+            .expect("terminal ExactTelemetry must report dual_bound on Optimal");
+        assert!(tel_bound.is_finite() && tel_bound.abs() < 1e30);
+        assert!((tel_bound - best.objective).abs() < 1e-4);
+
+        assert_normalized_non_empty_logs("multicore combinatorial", &events);
+    }
+
+    // Subcase 2: Hard market-split model with 2 heuristic workers + 4 HiGHS threads,
+    // live incumbent injection, console logs enabled, and cancellation at ~400 ms.
+    {
+        let model = build_hard_market_split_model();
+        let plan = EpochPlan::single(&model);
+
+        let mut cfg = CooperativeConfig {
+            engine_mode: EngineMode::HybridCooperative,
+            exact_backend: ExactBackend::Highs,
+            heuristic_workers_override: Some(2),
+            exact_threads_override: Some(4),
+            exact_live_injection: true,
+            exact_disable_logging: false,
+            exact_warm_start_wait_ms: 50,
+            ..Default::default()
+        };
+        cfg.heuristic.time_limit_ms = Some(30_000);
+
+        assert_eq!(
+            cfg.resolve_slots(),
+            EngineSlotPlan {
+                heuristic_workers: 2,
+                run_exact: true,
+                exact_threads: 4,
+            }
+        );
+
+        let cancel = CancelToken::new();
+        let cancel_trigger = cancel.clone();
+        let canceller = thread::spawn(move || {
+            thread::sleep(Duration::from_millis(400));
+            cancel_trigger.cancel();
+        });
+
+        let started = Instant::now();
+        let mut events = Vec::new();
+        let outcome =
+            solve_ir_cooperative_with_telemetry(&model, &plan, &bogus, &cfg, &cancel, |ev| {
+                events.push(ev)
+            })
+            .expect("cancelled multi-core HiGHS solve must terminate cleanly");
+        let elapsed = started.elapsed();
+
+        canceller.join().expect("canceller thread joined");
+
+        assert_eq!(
+            outcome.status,
+            SolveStatus::Stopped,
+            "hard market-split cancelled at 400ms must return Stopped"
+        );
+        assert!(
+            elapsed >= Duration::from_millis(350),
+            "solve returned before the 400ms cancel fired ({elapsed:?})"
+        );
+        assert!(
+            elapsed < Duration::from_secs(5),
+            "multi-core HiGHS cancellation took too long ({elapsed:?})"
+        );
+        assert!(
+            matches!(
+                events.last(),
+                Some(CooperativeEvent::Solver(IrSolverEvent::Finished(out)))
+                    if out.status == SolveStatus::Stopped
+            ),
+            "Finished(Stopped) must be strictly the last event"
+        );
+
+        let best = outcome
+            .best_solution
+            .as_ref()
+            .expect("hard market-split must find a feasible incumbent before 400ms cancel");
+        let statuses: Vec<ExactTelemetry> = events
+            .iter()
+            .filter_map(|ev| match ev {
+                CooperativeEvent::ExactStatus(t) => Some(t.clone()),
+                _ => None,
+            })
+            .collect();
+        assert!(!statuses.is_empty());
+        assert!(statuses.iter().all(|t| t.backend == ExactBackend::Highs));
+
+        let dual_bound = outcome
+            .stats
+            .best_bound
+            .or_else(|| statuses.iter().rev().find_map(|t| t.dual_bound))
+            .expect("multi-core HiGHS market-split run must report a dual_bound");
+        assert!(
+            dual_bound.is_finite() && dual_bound.abs() < 1e30,
+            "dual_bound must be finite and non-sentinel, got {dual_bound}"
+        );
+        assert!(
+            dual_bound <= best.objective + 1e-6,
+            "dual_bound ({dual_bound}) must be <= best_obj ({})",
+            best.objective
+        );
+        for st in &statuses {
+            if let Some(b) = st.dual_bound {
+                assert!(
+                    b.is_finite() && b.abs() < 1e30,
+                    "streamed dual_bound must be finite and non-sentinel, got {b}"
+                );
+                assert!(
+                    b <= best.objective + 1e-6,
+                    "streamed dual_bound ({b}) > best_obj ({})",
+                    best.objective
+                );
+            }
+        }
+
+        assert_normalized_non_empty_logs("multicore market-split cancel", &events);
+    }
 }

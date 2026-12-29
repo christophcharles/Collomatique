@@ -1514,8 +1514,14 @@ impl Component for Dialog {
         let chart = ConvergenceChart::new();
         let default_mode = EngineMode::default();
         let default_backend = ExactBackend::default();
-        let default_plan =
-            resolve_engine_slots(default_mode, default_backend, None, None, available_cpus());
+        let default_plan = resolve_engine_slots(
+            default_mode,
+            default_backend,
+            None,
+            None,
+            None,
+            available_cpus(),
+        );
 
         let model = Dialog {
             hidden: true,
@@ -1614,6 +1620,7 @@ impl Component for Dialog {
                     options.engine_mode,
                     options.exact_backend,
                     options.threads.map(|n| n.max(1)),
+                    None,
                     None,
                     available_cpus(),
                 );
@@ -3719,6 +3726,7 @@ mod tests {
             options.engine_mode,
             options.exact_backend,
             options.threads,
+            None,
             None,
             8,
         );

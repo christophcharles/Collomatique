@@ -10,7 +10,7 @@ use crate::error::CooperativeSolveError;
 ///
 /// Centralized together with [`DEFAULT_AUTO_CPU_DIVISOR`] so the machine-sizing policy
 /// can be tuned in one place.
-pub const DEFAULT_AUTO_MAX_SLOTS: usize = 4;
+pub const DEFAULT_AUTO_MAX_SLOTS: usize = 8;
 
 /// Divisor applied to logical CPU count for automatic concurrency selection (~half of the machine).
 pub const DEFAULT_AUTO_CPU_DIVISOR: usize = 2;
@@ -19,14 +19,86 @@ pub const DEFAULT_AUTO_CPU_DIVISOR: usize = 2;
 /// heuristic portfolio to publish a first incumbent before starting in `HybridCooperative` mode.
 pub const DEFAULT_EXACT_WARM_START_WAIT_MS: u64 = 1_500;
 
+/// Thread-scaling affinity descriptor for a cooperative solver task.
+///
+/// Used by [`allocate_threads_by_affinity`] to distribute a total concurrency budget across
+/// active tasks via weighted water-filling.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+pub struct TaskAffinity {
+    /// Minimum number of threads granted as long as the task is active (typically `1`).
+    pub min_threads: usize,
+    /// Optional useful ceiling beyond which adding threads yields diminishing returns
+    /// (`None` = absorbs remaining available budget).
+    pub max_threads: Option<usize>,
+    /// Relative sharing weight while below `max_threads` (clamped defensively to `>= 1`).
+    pub weight: u32,
+}
+
+/// Default thread affinity for the IR heuristic portfolio in cooperative hybrid mode.
+pub const DEFAULT_HEURISTIC_AFFINITY: TaskAffinity = TaskAffinity {
+    min_threads: 1,
+    max_threads: Some(2),
+    weight: 1,
+};
+
+/// Default thread affinity for in-process multi-core HiGHS in cooperative hybrid mode.
+pub const DEFAULT_HIGHS_AFFINITY: TaskAffinity = TaskAffinity {
+    min_threads: 1,
+    max_threads: None,
+    weight: 1,
+};
+
+/// Allocate `budget` threads across active tasks described by `tasks` using deterministic
+/// weighted water-filling.
+///
+/// 1. Every task starts at `t.min_threads` (even if `sum(min_threads) > budget`, so active
+///    tasks always receive their minimum floor).
+/// 2. Any leftover budget (`budget.saturating_sub(sum(min_threads))`) is assigned one thread
+///    at a time to the first eligible task (`max_threads.is_none_or(|cap| alloc[i] < cap)`)
+///    minimizing the exact ratio `alloc[i] / weight.max(1)` (compared via `u128`
+///    cross-multiplication, with slice order breaking ties deterministically).
+/// 3. Allocation stops early if all tasks reach their `max_threads` cap.
+pub fn allocate_threads_by_affinity(budget: usize, tasks: &[TaskAffinity]) -> Vec<usize> {
+    let mut alloc: Vec<usize> = tasks.iter().map(|t| t.min_threads).collect();
+    let min_sum = alloc.iter().copied().fold(0usize, usize::saturating_add);
+    let mut remaining = budget.saturating_sub(min_sum);
+
+    while remaining > 0 {
+        let mut best: Option<(usize, usize, u32)> = None;
+        for (i, task) in tasks.iter().enumerate() {
+            if !task.max_threads.is_none_or(|cap| alloc[i] < cap) {
+                continue;
+            }
+            let w_i = task.weight.max(1);
+            match best {
+                None => best = Some((i, alloc[i], w_i)),
+                Some((_, best_alloc, best_w)) => {
+                    if (alloc[i] as u128) * (best_w as u128) < (best_alloc as u128) * (w_i as u128)
+                    {
+                        best = Some((i, alloc[i], w_i));
+                    }
+                }
+            }
+        }
+        let Some((best_idx, _, _)) = best else {
+            break;
+        };
+        alloc[best_idx] += 1;
+        remaining -= 1;
+    }
+
+    alloc
+}
+
 /// Exact ILP solver backend used alongside (or instead of) the IR heuristic portfolio.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 pub enum ExactBackend {
-    /// CoinCBC isolated in a [`collomatique_subprocesses::SolverSubprocess`] (default).
-    #[default]
+    /// CoinCBC isolated in a [`collomatique_subprocesses::SolverSubprocess`].
     CoinCbc,
-    /// HiGHS executed in-process on a dedicated coordinator thread.
+    /// HiGHS executed in-process on a dedicated coordinator thread (default).
+    #[default]
     Highs,
 }
 
@@ -93,7 +165,7 @@ pub struct CooperativeConfig {
     /// Active engine combination (default: [`EngineMode::HybridCooperative`]).
     #[cfg_attr(feature = "serde", serde(default))]
     pub engine_mode: EngineMode,
-    /// Exact ILP solver backend (default: [`ExactBackend::CoinCbc`]).
+    /// Exact ILP solver backend (default: [`ExactBackend::Highs`]).
     #[cfg_attr(feature = "serde", serde(default))]
     pub exact_backend: ExactBackend,
     /// Optional total concurrency budget across engines (`None` = auto targeting
@@ -104,6 +176,10 @@ pub struct CooperativeConfig {
     /// Ignored in [`EngineMode::ExactOnly`].
     #[cfg_attr(feature = "serde", serde(default))]
     pub heuristic_workers_override: Option<usize>,
+    /// Optional explicit override for the number of exact ILP solver threads.
+    /// Ignored in [`EngineMode::HeuristicOnly`] and for single-threaded [`ExactBackend::CoinCbc`].
+    #[cfg_attr(feature = "serde", serde(default))]
+    pub exact_threads_override: Option<usize>,
     /// Capacity of the shared Hamming-diversified elite pool (`1..=MAX_ELITE_POOL_CAPACITY`,
     /// default: `8`).
     #[cfg_attr(feature = "serde", serde(default = "default_elite_pool_capacity"))]
@@ -152,9 +228,10 @@ impl Default for CooperativeConfig {
     fn default() -> Self {
         Self {
             engine_mode: EngineMode::HybridCooperative,
-            exact_backend: ExactBackend::CoinCbc,
+            exact_backend: ExactBackend::Highs,
             total_threads: None,
             heuristic_workers_override: None,
+            exact_threads_override: None,
             elite_pool_capacity: DEFAULT_ELITE_POOL_CAPACITY,
             exact_warm_start_wait_ms: DEFAULT_EXACT_WARM_START_WAIT_MS,
             exact_live_injection: true,
@@ -181,20 +258,29 @@ pub fn resolve_auto_total_slots(available_cpus: usize) -> usize {
 }
 
 /// Resolve the exact engine slot allocation from the requested mode, exact backend,
-/// optional budgets, and logical CPU count.
+/// optional budgets / per-task overrides, and logical CPU count.
 ///
 /// - [`EngineMode::HeuristicOnly`]: `run_exact = false`, `exact_threads = 0`,
-///   `heuristic_workers = override_or_total.max(1)`.
-/// - [`EngineMode::HybridCooperative`]: `run_exact = true`, `exact_threads = 1`,
-///   `heuristic_workers = override.unwrap_or((effective_total - 1).max(1))`.
+///   `heuristic_workers = heuristic_workers_override.unwrap_or(effective_total).max(1)`.
 /// - [`EngineMode::ExactOnly`]: `run_exact = true`, `heuristic_workers = 0`,
-///   `exact_threads = 1` for [`ExactBackend::CoinCbc`] and `effective_total` for
-///   [`ExactBackend::Highs`].
+///   `exact_threads = 1` for [`ExactBackend::CoinCbc`] and
+///   `exact_threads_override.unwrap_or(effective_total).max(1)` for [`ExactBackend::Highs`].
+/// - [`EngineMode::HybridCooperative`]: `run_exact = true`:
+///   - [`ExactBackend::CoinCbc`]: `exact_threads = 1` and `heuristic_workers` uses
+///     `heuristic_workers_override` if set, otherwise affinity allocation against a
+///     single-threaded exact task (`1` for `B <= 2`, `2` for `B >= 3`).
+///   - [`ExactBackend::Highs`]:
+///     - `(None, None)` -> [`allocate_threads_by_affinity`] with
+///       `[DEFAULT_HEURISTIC_AFFINITY, DEFAULT_HIGHS_AFFINITY]` (`1+1`, `2+1`, `2+2`, `2+4`, `2+6`).
+///     - `(Some(h), Some(e))` -> `(h.max(1), e.max(1))`.
+///     - `(Some(h), None)` -> `(h.max(1), effective_total.saturating_sub(h.max(1)).max(1))`.
+///     - `(None, Some(e))` -> `(effective_total.saturating_sub(e.max(1)).max(1), e.max(1))`.
 pub fn resolve_engine_slots(
     mode: EngineMode,
     backend: ExactBackend,
     total_threads: Option<usize>,
     heuristic_workers_override: Option<usize>,
+    exact_threads_override: Option<usize>,
     available_cpus: usize,
 ) -> EngineSlotPlan {
     let effective_total = total_threads
@@ -203,10 +289,7 @@ pub fn resolve_engine_slots(
 
     match mode {
         EngineMode::HeuristicOnly => EngineSlotPlan {
-            heuristic_workers: heuristic_workers_override
-                .map(|n| n.max(1))
-                .unwrap_or(effective_total)
-                .max(1),
+            heuristic_workers: heuristic_workers_override.unwrap_or(effective_total).max(1),
             run_exact: false,
             exact_threads: 0,
         },
@@ -215,19 +298,59 @@ pub fn resolve_engine_slots(
             run_exact: true,
             exact_threads: match backend {
                 ExactBackend::CoinCbc => 1,
-                ExactBackend::Highs => effective_total,
+                ExactBackend::Highs => exact_threads_override.unwrap_or(effective_total).max(1),
             },
         },
-        EngineMode::HybridCooperative => {
-            let heuristic_workers = heuristic_workers_override
-                .map(|n| n.max(1))
-                .unwrap_or_else(|| effective_total.saturating_sub(1).max(1));
-            EngineSlotPlan {
-                heuristic_workers,
-                run_exact: true,
-                exact_threads: 1,
+        EngineMode::HybridCooperative => match backend {
+            ExactBackend::CoinCbc => {
+                let heuristic_workers = if let Some(h) = heuristic_workers_override {
+                    h.max(1)
+                } else {
+                    allocate_threads_by_affinity(
+                        effective_total,
+                        &[
+                            DEFAULT_HEURISTIC_AFFINITY,
+                            TaskAffinity {
+                                min_threads: 1,
+                                max_threads: Some(1),
+                                weight: 1,
+                            },
+                        ],
+                    )[0]
+                };
+                EngineSlotPlan {
+                    heuristic_workers,
+                    run_exact: true,
+                    exact_threads: 1,
+                }
             }
-        }
+            ExactBackend::Highs => {
+                let (heuristic_workers, exact_threads) =
+                    match (heuristic_workers_override, exact_threads_override) {
+                        (None, None) => {
+                            let alloc = allocate_threads_by_affinity(
+                                effective_total,
+                                &[DEFAULT_HEURISTIC_AFFINITY, DEFAULT_HIGHS_AFFINITY],
+                            );
+                            (alloc[0], alloc[1])
+                        }
+                        (Some(h), Some(e)) => (h.max(1), e.max(1)),
+                        (Some(h), None) => {
+                            let h = h.max(1);
+                            (h, effective_total.saturating_sub(h).max(1))
+                        }
+                        (None, Some(e)) => {
+                            let e = e.max(1);
+                            (effective_total.saturating_sub(e).max(1), e)
+                        }
+                    };
+                EngineSlotPlan {
+                    heuristic_workers,
+                    run_exact: true,
+                    exact_threads,
+                }
+            }
+        },
     }
 }
 
@@ -254,6 +377,7 @@ impl CooperativeConfig {
             self.exact_backend,
             self.total_threads,
             self.heuristic_workers_override,
+            self.exact_threads_override,
             available_cpus(),
         )
     }
@@ -268,6 +392,11 @@ impl CooperativeConfig {
         if self.heuristic_workers_override == Some(0) {
             return Err(CooperativeSolveError::InvalidConfig(
                 "heuristic_workers_override must be >= 1",
+            ));
+        }
+        if self.exact_threads_override == Some(0) {
+            return Err(CooperativeSolveError::InvalidConfig(
+                "exact_threads_override must be >= 1",
             ));
         }
         if self.elite_pool_capacity == 0 || self.elite_pool_capacity > MAX_ELITE_POOL_CAPACITY {
@@ -302,7 +431,7 @@ mod tests {
 
     #[test]
     fn exact_backend_default_and_display_name() {
-        assert_eq!(ExactBackend::default(), ExactBackend::CoinCbc);
+        assert_eq!(ExactBackend::default(), ExactBackend::Highs);
         assert_eq!(ExactBackend::CoinCbc.display_name(), "CoinCBC");
         assert_eq!(ExactBackend::Highs.display_name(), "HiGHS");
     }
@@ -311,9 +440,10 @@ mod tests {
     fn default_config_is_valid() {
         let cfg = CooperativeConfig::default();
         assert_eq!(cfg.engine_mode, EngineMode::HybridCooperative);
-        assert_eq!(cfg.exact_backend, ExactBackend::CoinCbc);
+        assert_eq!(cfg.exact_backend, ExactBackend::Highs);
         assert_eq!(cfg.total_threads, None);
         assert_eq!(cfg.heuristic_workers_override, None);
+        assert_eq!(cfg.exact_threads_override, None);
         assert_eq!(cfg.elite_pool_capacity, DEFAULT_ELITE_POOL_CAPACITY);
         assert_eq!(
             cfg.exact_warm_start_wait_ms,
@@ -336,8 +466,10 @@ mod tests {
             (4, 2),
             (6, 3),
             (8, 4),
-            (16, 4),
-            (64, 4),
+            (12, 6),
+            (16, 8),
+            (24, 8),
+            (64, 8),
         ];
         for (cpus, want) in expected {
             assert_eq!(
@@ -349,46 +481,255 @@ mod tests {
     }
 
     #[test]
+    fn allocate_threads_by_affinity_tables_and_edge_cases() {
+        // 1. Default 2-task table: Heuristic(min=1, cap=2, w=1) + HiGHS(min=1, cap=None, w=1) for B=1..=10.
+        let two_tasks = [DEFAULT_HEURISTIC_AFFINITY, DEFAULT_HIGHS_AFFINITY];
+        let expected_two: [(usize, [usize; 2]); 10] = [
+            (1, [1, 1]),
+            (2, [1, 1]),
+            (3, [2, 1]),
+            (4, [2, 2]),
+            (5, [2, 3]),
+            (6, [2, 4]),
+            (7, [2, 5]),
+            (8, [2, 6]),
+            (9, [2, 7]),
+            (10, [2, 8]),
+        ];
+        for (budget, want) in expected_two {
+            assert_eq!(
+                allocate_threads_by_affinity(budget, &two_tasks),
+                want,
+                "2-task affinity mismatch for budget={budget}"
+            );
+        }
+
+        // 2. 3-task Pareto table: Heuristic(1, Some(2), 1) + HiGHS(1, None, 1) + Pareto(1, Some(1), 1) for B=1..=10.
+        let three_tasks = [
+            DEFAULT_HEURISTIC_AFFINITY,
+            DEFAULT_HIGHS_AFFINITY,
+            TaskAffinity {
+                min_threads: 1,
+                max_threads: Some(1),
+                weight: 1,
+            },
+        ];
+        let expected_three: [(usize, [usize; 3]); 10] = [
+            (1, [1, 1, 1]),
+            (2, [1, 1, 1]),
+            (3, [1, 1, 1]),
+            (4, [2, 1, 1]),
+            (5, [2, 2, 1]),
+            (6, [2, 3, 1]),
+            (7, [2, 4, 1]),
+            (8, [2, 5, 1]),
+            (9, [2, 6, 1]),
+            (10, [2, 7, 1]),
+        ];
+        for (budget, want) in expected_three {
+            assert_eq!(
+                allocate_threads_by_affinity(budget, &three_tasks),
+                want,
+                "3-task Pareto affinity mismatch for budget={budget}"
+            );
+        }
+
+        // 3. Starvation-free interleaving: cap=Some(4) vs cap=None (equal weights) for B=2..=10.
+        let cap4_vs_uncapped = [
+            TaskAffinity {
+                min_threads: 1,
+                max_threads: Some(4),
+                weight: 1,
+            },
+            TaskAffinity {
+                min_threads: 1,
+                max_threads: None,
+                weight: 1,
+            },
+        ];
+        let expected_cap4: [(usize, [usize; 2]); 9] = [
+            (2, [1, 1]),
+            (3, [2, 1]),
+            (4, [2, 2]),
+            (5, [3, 2]),
+            (6, [3, 3]),
+            (7, [4, 3]),
+            (8, [4, 4]),
+            (9, [4, 5]),
+            (10, [4, 6]),
+        ];
+        for (budget, want) in expected_cap4 {
+            assert_eq!(
+                allocate_threads_by_affinity(budget, &cap4_vs_uncapped),
+                want,
+                "cap=4 vs uncapped mismatch for budget={budget}"
+            );
+        }
+
+        // 4. Asymmetric weights 2:1 for B=2..=9.
+        let weighted_2_1 = [
+            TaskAffinity {
+                min_threads: 1,
+                max_threads: None,
+                weight: 2,
+            },
+            TaskAffinity {
+                min_threads: 1,
+                max_threads: None,
+                weight: 1,
+            },
+        ];
+        let expected_2_1: [(usize, [usize; 2]); 8] = [
+            (2, [1, 1]),
+            (3, [2, 1]),
+            (4, [3, 1]),
+            (5, [3, 2]),
+            (6, [4, 2]),
+            (7, [5, 2]),
+            (8, [5, 3]),
+            (9, [6, 3]),
+        ];
+        for (budget, want) in expected_2_1 {
+            assert_eq!(
+                allocate_threads_by_affinity(budget, &weighted_2_1),
+                want,
+                "asymmetric 2:1 mismatch for budget={budget}"
+            );
+        }
+
+        // 5. Over-allocation when budget < sum(min_threads): every active task still gets its floor.
+        let high_floors = [
+            TaskAffinity {
+                min_threads: 2,
+                max_threads: Some(4),
+                weight: 1,
+            },
+            TaskAffinity {
+                min_threads: 3,
+                max_threads: None,
+                weight: 1,
+            },
+        ];
+        assert_eq!(allocate_threads_by_affinity(0, &high_floors), vec![2, 3]);
+        assert_eq!(allocate_threads_by_affinity(3, &high_floors), vec![2, 3]);
+        assert_eq!(allocate_threads_by_affinity(5, &high_floors), vec![2, 3]);
+        assert_eq!(allocate_threads_by_affinity(6, &high_floors), vec![3, 3]);
+
+        // 6. Empty slice returns empty vec for any budget.
+        assert_eq!(allocate_threads_by_affinity(0, &[]), Vec::<usize>::new());
+        assert_eq!(allocate_threads_by_affinity(8, &[]), Vec::<usize>::new());
+
+        // 7. All tasks capped: stops cleanly once all ceilings are reached.
+        let all_capped = [
+            TaskAffinity {
+                min_threads: 1,
+                max_threads: Some(2),
+                weight: 1,
+            },
+            TaskAffinity {
+                min_threads: 1,
+                max_threads: Some(1),
+                weight: 1,
+            },
+        ];
+        assert_eq!(allocate_threads_by_affinity(1, &all_capped), vec![1, 1]);
+        assert_eq!(allocate_threads_by_affinity(2, &all_capped), vec![1, 1]);
+        assert_eq!(allocate_threads_by_affinity(3, &all_capped), vec![2, 1]);
+        assert_eq!(allocate_threads_by_affinity(12, &all_capped), vec![2, 1]);
+
+        // 8. Defensive weight == 0 is treated as weight == 1 without panic or division by zero.
+        let zero_weight = [
+            TaskAffinity {
+                min_threads: 1,
+                max_threads: None,
+                weight: 0,
+            },
+            TaskAffinity {
+                min_threads: 1,
+                max_threads: None,
+                weight: 0,
+            },
+        ];
+        assert_eq!(allocate_threads_by_affinity(4, &zero_weight), vec![2, 2]);
+        assert_eq!(allocate_threads_by_affinity(5, &zero_weight), vec![3, 2]);
+
+        // 9. Defensive max_threads == Some(0) with min_threads == 1 keeps floor 1 and takes no extra.
+        let inverted_cap = [
+            TaskAffinity {
+                min_threads: 1,
+                max_threads: Some(0),
+                weight: 1,
+            },
+            TaskAffinity {
+                min_threads: 1,
+                max_threads: None,
+                weight: 1,
+            },
+        ];
+        assert_eq!(allocate_threads_by_affinity(6, &inverted_cap), vec![1, 5]);
+    }
+
+    #[test]
     fn resolve_engine_slots_matrix_across_cpus_modes_backends_and_overrides() {
-        // (cpus, expected_hybrid_workers, expected_heuristic_only_workers)
+        // (cpus, auto_total, cbc_hybrid_heur, highs_hybrid_heur, highs_hybrid_exact)
         let auto_cases = [
-            (1, 1, 1),
-            (2, 1, 1),
-            (3, 1, 1),
-            (4, 1, 2),
-            (6, 2, 3),
-            (8, 3, 4),
-            (16, 3, 4),
+            (1, 1, 1, 1, 1),
+            (2, 1, 1, 1, 1),
+            (3, 1, 1, 1, 1),
+            (4, 2, 1, 1, 1),
+            (6, 3, 2, 2, 1),
+            (8, 4, 2, 2, 2),
+            (12, 6, 2, 2, 4),
+            (16, 8, 2, 2, 6),
+            (32, 8, 2, 2, 6),
         ];
 
         for backend in [ExactBackend::CoinCbc, ExactBackend::Highs] {
-            for (cpus, want_hybrid, want_heur) in auto_cases {
+            for (cpus, want_total, want_cbc_heur, want_highs_heur, want_highs_exact) in auto_cases {
+                let (want_hyb_h, want_hyb_e) = match backend {
+                    ExactBackend::CoinCbc => (want_cbc_heur, 1),
+                    ExactBackend::Highs => (want_highs_heur, want_highs_exact),
+                };
                 let want_exact_only_auto = match backend {
                     ExactBackend::CoinCbc => 1,
-                    ExactBackend::Highs => want_heur,
+                    ExactBackend::Highs => want_total,
                 };
 
-                // Auto (no total_threads, no override)
+                // Auto (no total_threads, no overrides)
                 assert_eq!(
-                    resolve_engine_slots(EngineMode::HybridCooperative, backend, None, None, cpus),
+                    resolve_engine_slots(
+                        EngineMode::HybridCooperative,
+                        backend,
+                        None,
+                        None,
+                        None,
+                        cpus
+                    ),
                     EngineSlotPlan {
-                        heuristic_workers: want_hybrid,
+                        heuristic_workers: want_hyb_h,
                         run_exact: true,
-                        exact_threads: 1,
+                        exact_threads: want_hyb_e,
                     },
                     "HybridCooperative auto for {backend:?}, {cpus} CPUs"
                 );
                 assert_eq!(
-                    resolve_engine_slots(EngineMode::HeuristicOnly, backend, None, None, cpus),
+                    resolve_engine_slots(
+                        EngineMode::HeuristicOnly,
+                        backend,
+                        None,
+                        None,
+                        None,
+                        cpus
+                    ),
                     EngineSlotPlan {
-                        heuristic_workers: want_heur,
+                        heuristic_workers: want_total,
                         run_exact: false,
                         exact_threads: 0,
                     },
                     "HeuristicOnly auto for {backend:?}, {cpus} CPUs"
                 );
                 assert_eq!(
-                    resolve_engine_slots(EngineMode::ExactOnly, backend, None, None, cpus),
+                    resolve_engine_slots(EngineMode::ExactOnly, backend, None, None, None, cpus),
                     EngineSlotPlan {
                         heuristic_workers: 0,
                         run_exact: true,
@@ -397,24 +738,35 @@ mod tests {
                     "ExactOnly auto for {backend:?}, {cpus} CPUs"
                 );
 
-                // Explicit total_threads = Some(6)
+                // Explicit total_threads = Some(6), no per-task overrides
                 assert_eq!(
                     resolve_engine_slots(
                         EngineMode::HybridCooperative,
                         backend,
                         Some(6),
                         None,
+                        None,
                         cpus
                     ),
                     EngineSlotPlan {
-                        heuristic_workers: 5,
+                        heuristic_workers: 2,
                         run_exact: true,
-                        exact_threads: 1,
+                        exact_threads: match backend {
+                            ExactBackend::CoinCbc => 1,
+                            ExactBackend::Highs => 4,
+                        },
                     },
                     "HybridCooperative total=6 for {backend:?}, {cpus} CPUs"
                 );
                 assert_eq!(
-                    resolve_engine_slots(EngineMode::HeuristicOnly, backend, Some(6), None, cpus),
+                    resolve_engine_slots(
+                        EngineMode::HeuristicOnly,
+                        backend,
+                        Some(6),
+                        None,
+                        None,
+                        cpus
+                    ),
                     EngineSlotPlan {
                         heuristic_workers: 6,
                         run_exact: false,
@@ -423,7 +775,7 @@ mod tests {
                     "HeuristicOnly total=6 for {backend:?}, {cpus} CPUs"
                 );
                 assert_eq!(
-                    resolve_engine_slots(EngineMode::ExactOnly, backend, Some(6), None, cpus),
+                    resolve_engine_slots(EngineMode::ExactOnly, backend, Some(6), None, None, cpus),
                     EngineSlotPlan {
                         heuristic_workers: 0,
                         run_exact: true,
@@ -442,6 +794,7 @@ mod tests {
                         backend,
                         Some(1),
                         None,
+                        None,
                         cpus
                     ),
                     EngineSlotPlan {
@@ -449,10 +802,17 @@ mod tests {
                         run_exact: true,
                         exact_threads: 1,
                     },
-                    "HybridCooperative total=1 keeps >=1 heuristic worker"
+                    "HybridCooperative total=1 keeps >=1 heuristic and >=1 exact"
                 );
                 assert_eq!(
-                    resolve_engine_slots(EngineMode::HeuristicOnly, backend, Some(1), None, cpus),
+                    resolve_engine_slots(
+                        EngineMode::HeuristicOnly,
+                        backend,
+                        Some(1),
+                        None,
+                        None,
+                        cpus
+                    ),
                     EngineSlotPlan {
                         heuristic_workers: 1,
                         run_exact: false,
@@ -461,7 +821,7 @@ mod tests {
                     "HeuristicOnly total=1 runs single worker"
                 );
                 assert_eq!(
-                    resolve_engine_slots(EngineMode::ExactOnly, backend, Some(1), None, cpus),
+                    resolve_engine_slots(EngineMode::ExactOnly, backend, Some(1), None, None, cpus),
                     EngineSlotPlan {
                         heuristic_workers: 0,
                         run_exact: true,
@@ -469,55 +829,149 @@ mod tests {
                     },
                     "ExactOnly total=1 runs 1 exact thread"
                 );
-
-                // Explicit heuristic_workers_override = Some(5)
-                assert_eq!(
-                    resolve_engine_slots(
-                        EngineMode::HybridCooperative,
-                        backend,
-                        Some(2),
-                        Some(5),
-                        cpus
-                    ),
-                    EngineSlotPlan {
-                        heuristic_workers: 5,
-                        run_exact: true,
-                        exact_threads: 1,
-                    },
-                    "HybridCooperative override wins over total_threads"
-                );
-                assert_eq!(
-                    resolve_engine_slots(
-                        EngineMode::HeuristicOnly,
-                        backend,
-                        Some(2),
-                        Some(5),
-                        cpus
-                    ),
-                    EngineSlotPlan {
-                        heuristic_workers: 5,
-                        run_exact: false,
-                        exact_threads: 0,
-                    },
-                    "HeuristicOnly override wins over total_threads"
-                );
-                assert_eq!(
-                    resolve_engine_slots(EngineMode::ExactOnly, backend, Some(2), Some(5), cpus),
-                    EngineSlotPlan {
-                        heuristic_workers: 0,
-                        run_exact: true,
-                        exact_threads: match backend {
-                            ExactBackend::CoinCbc => 1,
-                            ExactBackend::Highs => 2,
-                        },
-                    },
-                    "ExactOnly ignores heuristic_workers_override"
-                );
             }
+
+            // Partial override: heuristic_workers_override only (total_threads = Some(6), h = Some(2))
+            assert_eq!(
+                resolve_engine_slots(
+                    EngineMode::HybridCooperative,
+                    backend,
+                    Some(6),
+                    Some(2),
+                    None,
+                    16
+                ),
+                EngineSlotPlan {
+                    heuristic_workers: 2,
+                    run_exact: true,
+                    exact_threads: match backend {
+                        ExactBackend::CoinCbc => 1,
+                        ExactBackend::Highs => 4,
+                    },
+                }
+            );
+            // Partial override where heuristic_workers_override >= total_threads still keeps exact >= 1
+            assert_eq!(
+                resolve_engine_slots(
+                    EngineMode::HybridCooperative,
+                    backend,
+                    Some(2),
+                    Some(5),
+                    None,
+                    8
+                ),
+                EngineSlotPlan {
+                    heuristic_workers: 5,
+                    run_exact: true,
+                    exact_threads: 1,
+                }
+            );
+            assert_eq!(
+                resolve_engine_slots(
+                    EngineMode::HeuristicOnly,
+                    backend,
+                    Some(2),
+                    Some(5),
+                    Some(3),
+                    8
+                ),
+                EngineSlotPlan {
+                    heuristic_workers: 5,
+                    run_exact: false,
+                    exact_threads: 0,
+                }
+            );
+            assert_eq!(
+                resolve_engine_slots(EngineMode::ExactOnly, backend, Some(2), Some(5), None, 8),
+                EngineSlotPlan {
+                    heuristic_workers: 0,
+                    run_exact: true,
+                    exact_threads: match backend {
+                        ExactBackend::CoinCbc => 1,
+                        ExactBackend::Highs => 2,
+                    },
+                }
+            );
+
+            // Partial override: exact_threads_override only (total_threads = Some(6), e = Some(3))
+            assert_eq!(
+                resolve_engine_slots(
+                    EngineMode::HybridCooperative,
+                    backend,
+                    Some(6),
+                    None,
+                    Some(3),
+                    16
+                ),
+                EngineSlotPlan {
+                    heuristic_workers: match backend {
+                        ExactBackend::CoinCbc => 2,
+                        ExactBackend::Highs => 3,
+                    },
+                    run_exact: true,
+                    exact_threads: match backend {
+                        ExactBackend::CoinCbc => 1,
+                        ExactBackend::Highs => 3,
+                    },
+                }
+            );
+            // Partial override where exact_threads_override >= total_threads still keeps heuristic >= 1
+            assert_eq!(
+                resolve_engine_slots(
+                    EngineMode::HybridCooperative,
+                    backend,
+                    Some(3),
+                    None,
+                    Some(5),
+                    16
+                ),
+                EngineSlotPlan {
+                    heuristic_workers: match backend {
+                        ExactBackend::CoinCbc => 2,
+                        ExactBackend::Highs => 1,
+                    },
+                    run_exact: true,
+                    exact_threads: match backend {
+                        ExactBackend::CoinCbc => 1,
+                        ExactBackend::Highs => 5,
+                    },
+                }
+            );
+            assert_eq!(
+                resolve_engine_slots(EngineMode::ExactOnly, backend, Some(2), None, Some(5), 8),
+                EngineSlotPlan {
+                    heuristic_workers: 0,
+                    run_exact: true,
+                    exact_threads: match backend {
+                        ExactBackend::CoinCbc => 1,
+                        ExactBackend::Highs => 5,
+                    },
+                }
+            );
+
+            // Full overrides: both heuristic_workers_override and exact_threads_override set
+            assert_eq!(
+                resolve_engine_slots(
+                    EngineMode::HybridCooperative,
+                    backend,
+                    Some(2),
+                    Some(3),
+                    Some(4),
+                    8
+                ),
+                EngineSlotPlan {
+                    heuristic_workers: 3,
+                    run_exact: true,
+                    exact_threads: match backend {
+                        ExactBackend::CoinCbc => 1,
+                        ExactBackend::Highs => 4,
+                    },
+                }
+            );
 
             // Defensive clamping if 0 is passed directly to the pure function
             assert_eq!(
-                resolve_engine_slots(EngineMode::HeuristicOnly, backend, Some(0), None, 8),
+                resolve_engine_slots(EngineMode::HeuristicOnly, backend, Some(0), None, None, 8),
                 EngineSlotPlan {
                     heuristic_workers: 1,
                     run_exact: false,
@@ -525,7 +979,29 @@ mod tests {
                 }
             );
             assert_eq!(
-                resolve_engine_slots(EngineMode::HybridCooperative, backend, Some(0), Some(0), 8),
+                resolve_engine_slots(
+                    EngineMode::HeuristicOnly,
+                    backend,
+                    Some(4),
+                    Some(0),
+                    None,
+                    8
+                ),
+                EngineSlotPlan {
+                    heuristic_workers: 1,
+                    run_exact: false,
+                    exact_threads: 0,
+                }
+            );
+            assert_eq!(
+                resolve_engine_slots(
+                    EngineMode::HybridCooperative,
+                    backend,
+                    Some(0),
+                    Some(0),
+                    Some(0),
+                    8
+                ),
                 EngineSlotPlan {
                     heuristic_workers: 1,
                     run_exact: true,
@@ -533,7 +1009,51 @@ mod tests {
                 }
             );
             assert_eq!(
-                resolve_engine_slots(EngineMode::ExactOnly, backend, Some(0), None, 8),
+                resolve_engine_slots(
+                    EngineMode::HybridCooperative,
+                    backend,
+                    Some(6),
+                    Some(0),
+                    None,
+                    8
+                ),
+                EngineSlotPlan {
+                    heuristic_workers: 1,
+                    run_exact: true,
+                    exact_threads: match backend {
+                        ExactBackend::CoinCbc => 1,
+                        ExactBackend::Highs => 5,
+                    },
+                }
+            );
+            assert_eq!(
+                resolve_engine_slots(
+                    EngineMode::HybridCooperative,
+                    backend,
+                    Some(6),
+                    None,
+                    Some(0),
+                    8
+                ),
+                EngineSlotPlan {
+                    heuristic_workers: match backend {
+                        ExactBackend::CoinCbc => 2,
+                        ExactBackend::Highs => 5,
+                    },
+                    run_exact: true,
+                    exact_threads: 1,
+                }
+            );
+            assert_eq!(
+                resolve_engine_slots(EngineMode::ExactOnly, backend, Some(0), None, None, 8),
+                EngineSlotPlan {
+                    heuristic_workers: 0,
+                    run_exact: true,
+                    exact_threads: 1,
+                }
+            );
+            assert_eq!(
+                resolve_engine_slots(EngineMode::ExactOnly, backend, Some(6), None, Some(0), 8),
                 EngineSlotPlan {
                     heuristic_workers: 0,
                     run_exact: true,
@@ -604,6 +1124,15 @@ mod tests {
 
         let cfg = CooperativeConfig {
             heuristic_workers_override: Some(0),
+            ..Default::default()
+        };
+        assert!(matches!(
+            cfg.validate(),
+            Err(CooperativeSolveError::InvalidConfig(_))
+        ));
+
+        let cfg = CooperativeConfig {
+            exact_threads_override: Some(0),
             ..Default::default()
         };
         assert!(matches!(
@@ -686,6 +1215,7 @@ mod tests {
             exact_backend: ExactBackend::Highs,
             total_threads: Some(4),
             heuristic_workers_override: Some(2),
+            exact_threads_override: Some(3),
             elite_pool_capacity: 16,
             exact_warm_start_wait_ms: 750,
             exact_live_injection: false,
@@ -701,12 +1231,22 @@ mod tests {
             serde_json::from_str(&json).expect("deserialize CooperativeConfig");
         assert_eq!(decoded, cfg);
 
-        // Empty JSON object falls back cleanly to Default.
+        // Empty JSON object falls back cleanly to Default (including ExactBackend::Highs).
         let from_empty: CooperativeConfig =
             serde_json::from_str("{}").expect("deserialize default CooperativeConfig");
         assert_eq!(from_empty, CooperativeConfig::default());
+        assert_eq!(from_empty.exact_backend, ExactBackend::Highs);
+        assert_eq!(from_empty.exact_threads_override, None);
 
-        // Legacy `CbcOnly` mode and `cbc_*` field names remain backward-compatible.
+        // Explicit `"CoinCbc"` backend deserializes cleanly.
+        let explicit_cbc: CooperativeConfig =
+            serde_json::from_str(r#"{"exact_backend":"CoinCbc","exact_threads_override":2}"#)
+                .expect("deserialize explicit CoinCbc CooperativeConfig");
+        assert_eq!(explicit_cbc.exact_backend, ExactBackend::CoinCbc);
+        assert_eq!(explicit_cbc.exact_threads_override, Some(2));
+
+        // Legacy `CbcOnly` mode and `cbc_*` field names remain backward-compatible
+        // (omitted `exact_backend` defaults to `ExactBackend::Highs`).
         let legacy_json = r#"{
             "engine_mode": "CbcOnly",
             "cbc_warm_start_wait_ms": 420,
@@ -717,7 +1257,7 @@ mod tests {
         let from_legacy: CooperativeConfig =
             serde_json::from_str(legacy_json).expect("deserialize legacy CooperativeConfig");
         assert_eq!(from_legacy.engine_mode, EngineMode::ExactOnly);
-        assert_eq!(from_legacy.exact_backend, ExactBackend::CoinCbc);
+        assert_eq!(from_legacy.exact_backend, ExactBackend::Highs);
         assert_eq!(from_legacy.exact_warm_start_wait_ms, 420);
         assert!(!from_legacy.exact_live_injection);
         assert!(!from_legacy.exact_disable_logging);
@@ -725,13 +1265,21 @@ mod tests {
 
         // EngineSlotPlan round-trip.
         let plan = EngineSlotPlan {
-            heuristic_workers: 3,
+            heuristic_workers: 2,
             run_exact: true,
-            exact_threads: 1,
+            exact_threads: 4,
         };
         let plan_json = serde_json::to_string(&plan).expect("serialize EngineSlotPlan");
         let plan_decoded: EngineSlotPlan =
             serde_json::from_str(&plan_json).expect("deserialize EngineSlotPlan");
         assert_eq!(plan_decoded, plan);
+
+        // TaskAffinity round-trip (capped and uncapped).
+        for affinity in [DEFAULT_HEURISTIC_AFFINITY, DEFAULT_HIGHS_AFFINITY] {
+            let aff_json = serde_json::to_string(&affinity).expect("serialize TaskAffinity");
+            let aff_decoded: TaskAffinity =
+                serde_json::from_str(&aff_json).expect("deserialize TaskAffinity");
+            assert_eq!(aff_decoded, affinity);
+        }
     }
 }

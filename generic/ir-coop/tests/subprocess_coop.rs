@@ -515,6 +515,7 @@ fn cbc_only_proves_optimal_and_infeasible() {
 
     let mut cfg = CooperativeConfig {
         engine_mode: EngineMode::ExactOnly,
+        exact_backend: ExactBackend::CoinCbc,
         exact_disable_logging: true,
         ..Default::default()
     };
@@ -604,6 +605,7 @@ fn hybrid_cooperative_exchanges_incumbents_and_proves_optimal() {
 
     let mut cfg = CooperativeConfig {
         engine_mode: EngineMode::HybridCooperative,
+        exact_backend: ExactBackend::CoinCbc,
         total_threads: Some(3), // 2 heuristic workers + 1 CBC subprocess
         exact_warm_start_wait_ms: 200,
         exact_live_injection: true,
@@ -657,6 +659,7 @@ fn hybrid_cooperative_exchanges_incumbents_and_proves_optimal() {
     let infeas_plan = EpochPlan::single(&infeas_model);
     let mut infeas_cfg = CooperativeConfig {
         engine_mode: EngineMode::HybridCooperative,
+        exact_backend: ExactBackend::CoinCbc,
         total_threads: Some(2),
         exact_warm_start_wait_ms: 100,
         exact_disable_logging: true,
@@ -682,6 +685,7 @@ fn hybrid_cooperative_cancel_terminates_subprocess_cleanly() {
 
     let mut cfg = CooperativeConfig {
         engine_mode: EngineMode::HybridCooperative,
+        exact_backend: ExactBackend::CoinCbc,
         total_threads: Some(2), // 1 heuristic + 1 CBC subprocess
         exact_warm_start_wait_ms: 50,
         exact_live_injection: true,
@@ -727,6 +731,7 @@ fn hybrid_first_solution_skips_cbc_when_heuristic_is_fast() {
 
     let mut cfg = CooperativeConfig {
         engine_mode: EngineMode::HybridCooperative,
+        exact_backend: ExactBackend::CoinCbc,
         total_threads: Some(2),
         exact_warm_start_wait_ms: 1_500,
         exact_disable_logging: true,
@@ -779,6 +784,7 @@ fn cooperative_telemetry_and_cbc_console_logs() {
     let (model, plan) = build_combinatorial_assignment_model();
     let mut cfg = CooperativeConfig {
         engine_mode: EngineMode::HybridCooperative,
+        exact_backend: ExactBackend::CoinCbc,
         total_threads: Some(3),
         exact_warm_start_wait_ms: 200,
         exact_live_injection: true,
@@ -904,6 +910,7 @@ fn cooperative_telemetry_and_cbc_console_logs() {
 
     let mut cbc_cfg = CooperativeConfig {
         engine_mode: EngineMode::ExactOnly,
+        exact_backend: ExactBackend::CoinCbc,
         exact_disable_logging: true,
         ..Default::default()
     };

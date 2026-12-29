@@ -131,6 +131,7 @@ impl IrSolveOptions {
             self.exact_backend,
             self.threads.map(|n| n.max(1)),
             None,
+            None,
             available_cpus,
         );
         format_slot_allocation_summary(self.engine_mode, self.exact_backend, slots)
@@ -1023,15 +1024,15 @@ mod tests {
             "1 fil heuristique + CoinCBC (1 fil)"
         );
 
-        let hyb_highs_3 = IrSolveOptions {
+        let hyb_highs_auto = IrSolveOptions {
             engine_mode: EngineMode::HybridCooperative,
             exact_backend: ExactBackend::Highs,
-            threads: None, // Auto on 8 CPUs -> 4 total slots -> 3 heur + 1 HiGHS
+            threads: None, // Auto on 8 CPUs -> 4 total slots -> 2 heur + 2 HiGHS
             ..IrSolveOptions::default()
         };
         assert_eq!(
-            hyb_highs_3.slot_allocation_summary(8),
-            "3 fils heuristiques + HiGHS (1 fil)"
+            hyb_highs_auto.slot_allocation_summary(8),
+            "2 fils heuristiques + HiGHS (2 fils)"
         );
 
         // HeuristicOnly: singular vs plural.
