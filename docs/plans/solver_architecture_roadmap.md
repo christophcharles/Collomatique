@@ -18,7 +18,7 @@
 | **Plan 6b** — Backend exact **HiGHS** (*in-process* via `collo-highs` / `highs-sys`, choix CoinCBC/HiGHS dans l'UI, benchmarks A/B) | `docs/plans/plan6b_highs_backend.md` | ✅ Terminé |
 | **Plan 6c** — Répartition des cœurs par affinité (*weighted water-filling*), **HiGHS multicoeur** en hybride, refonte de la configuration (préréglages + modale dédiée sans CoinCBC) & retouches UI | `docs/plans/plan6c_solver_config_and_multicore_highs.md` | ✅ Terminé |
 | **Plan 7a** — Bascule complète & nettoyage du moteur hérité (GTK4, Python, `ui-text`, suppression `generic/strategies`, `SolveConfig::build_model`, `incremental.rs`, `lower_to_modeler_model`, `RunStrategy`, rupture définitive avec `collomatique-ilp-modeler`) | `docs/plans/plan7a_solver_cutover_cleanup.md` | ✅ Terminé |
-| **Plan 7b** — Retrait complet de CoinCBC & adaptation des chaînes de build/packaging (`collo-cbc`, `cbc_worker`, moitié ILP `SolveIlp`/`SolverSubprocess` de `rpc*`/`subprocesses` — en conservant le transport `Worker`/`--rpc-engine` pour REPL/scripts Python hébergés —, Nix, Flatpak, Windows/CI) | *À rédiger* | 📋 Planifié |
+| **Plan 7b** — Retrait complet de CoinCBC & adaptation des chaînes de build/packaging (`collo-cbc`, `cbc_worker`, moitié ILP `SolveIlp`/`SolverSubprocess` de `rpc*`/`subprocesses` — en conservant le transport `Worker`/`--rpc-engine` pour REPL/scripts Python hébergés —, Nix, Flatpak, Windows/CI) | `docs/plans/plan7b_remove_coincbc_and_packaging.md` | 📋 Planifié |
 | **Plan 8** — Archive multi-critères passive (Front de Pareto / Profils par `ObjectiveTag`) | *À rédiger* | 📋 Planifié |
 
 Ce document conserve l'analyse d'origine post-Plan 1 (sections 1 à 4, annotées au fil des Plans 2 à 7a), puis présente l'architecture cible (section 5) et la feuille de route à jour (section 6).
@@ -619,7 +619,7 @@ cargo test --release -p collomatique-constraints-colloscopes --test ir_coop_real
 
 ### Plan 7b — Retrait complet de CoinCBC & adaptation des chaînes de build/packaging — 📋 Planifié
 
-*À rédiger ultérieurement (une fois les cibles de packaging prêtes à être vérifiées : Nix, Flatpak, Windows/CI).*
+*Plan détaillé : `docs/plans/plan7b_remove_coincbc_and_packaging.md`.*
 
 **Objectif** : retirer entièrement la dépendance C++ CoinCBC et la moitié ILP de l'infrastructure RPC/sous-processus dédiée, afin d'alléger durablement le projet et ses builds multi-plateformes tout en conservant le transport générique nécessaire aux scripts et au REPL Python dans GTK4.
 
