@@ -1,6 +1,6 @@
 # Rapport d'architecture et feuille de route (`solver_revamp`)
 
-*Date : 29 décembre 2026 — État de référence : branche `new_solver` (post-Plan 6b : backend exact HiGHS in-process validé ; Plan 6c rédigé : répartition par affinité, HiGHS multicoeur & refonte config/UI).*
+*Date : 29 décembre 2026 — État de référence : branche `new_solver` (post-Plan 6c : allocateur par affinité, HiGHS multicoeur en hybride & refonte UX du nouveau solveur validés).*
 
 ### État d'avancement global
 
@@ -16,7 +16,7 @@
 | **Plan 5** — Backend CoinCBC direct en sous-processus & résolution coopérative bidirectionnelle (`SharedEliteHub`, injection à chaud `CbcHeuristic`) | `docs/plans/plan5_direct_cbc_cooperative.md` | ✅ Terminé |
 | **Plan 6** — Refonte du tableau de bord GTK4 & télémétrie multi-moteurs (courbe score/borne, miniatures par fil, console CoinCBC, détail par famille) | `docs/plans/plan6_solver_dashboard_telemetry.md` | ✅ Terminé |
 | **Plan 6b** — Backend exact **HiGHS** (*in-process* via `collo-highs` / `highs-sys`, choix CoinCBC/HiGHS dans l'UI, benchmarks A/B) | `docs/plans/plan6b_highs_backend.md` | ✅ Terminé |
-| **Plan 6c** — Répartition des cœurs par affinité (*weighted water-filling*), **HiGHS multicoeur** en hybride, refonte de la configuration (préréglages + modale dédiée sans CoinCBC) & retouches UI | `docs/plans/plan6c_solver_config_and_multicore_highs.md` | 📋 Planifié |
+| **Plan 6c** — Répartition des cœurs par affinité (*weighted water-filling*), **HiGHS multicoeur** en hybride, refonte de la configuration (préréglages + modale dédiée sans CoinCBC) & retouches UI | `docs/plans/plan6c_solver_config_and_multicore_highs.md` | ✅ Terminé |
 | **Plan 7** — Bascule complète & suppression de l'ancien moteur (`strategies`, `lower_to_modeler_model`, et arbitrage final sur le retrait de CoinCBC / `SolverSubprocess`) | *À rédiger* | 📋 Planifié |
 | **Plan 8** — Archive multi-critères passive (Front de Pareto / Profils par `ObjectiveTag`) | *À rédiger* | 📋 Planifié |
 
@@ -53,8 +53,8 @@ En résumé, il en reste **un peu plus que la seule résolution**, parce que le 
 | `generic/model-ir/src/ilp.rs` (`lower_to_ilp_problem`, `lower_to_ilp_problem_with_desc`, `IlpColumnMap`) + `polarity.rs` | Compilateur pur `IrModel → collomatique_ilp::Problem` avec analyse de polarité complète et reconstruction exacte des MIP starts (`Base`/`Extra`/`Helper`) | **Pérenne** — en production sur l'export MPS (Plan 3 ✅) et sur les backends exacts coopératifs CoinCBC & HiGHS (Plans 5 & 6b ✅) |
 | `colloscopes/constraints-colloscopes/src/ir_builder.rs` + `ir_builder/*` + `config.rs` (`SolveConfig::build_ir`) | Traduction canonique `Parameters → ColloscopeIrModel → ConfiguredIrModel` | **Pérenne** — source unique de vérité métier (Plans 1 & 3 ✅) |
 | `colloscopes/constraints-colloscopes/src/evaluator.rs` (`ColloscopeEvaluator`, `ConfiguredColloscopeEvaluator`, `GroupListsCore`) | Vérification complète + listes de groupes + calcul du score/tags sans reconstruction d'IR sur édition | **Pérenne** — en production dans GTK4 & Python (Plans 2 & 3 ✅) |
-| `generic/ir-solver` (`collomatique-ir-solver`) + `generic/ir-coop` (`collomatique-ir-coop`) + `colloscopes/constraints-colloscopes/src/ir_solve.rs` | Solveur heuristique incrémental 100 % Rust/WASM (`ir-solver`) avec télémétrie multi-fils (`worker_id`, `worker_stats`, `first_solution_ms`, `IncumbentSource`) + orchestrateur natif coopératif bidirectionnel multi-backends (`ir-coop` : `ExactBackend::{CoinCbc, Highs}`, `EngineMode::ExactOnly`, `ExactPhase`, `ExactTelemetry`, `exact_common.rs`, `cbc_worker.rs` en sous-processus, `highs_worker.rs` *in-process*, flux de logs borné) | **Pérenne** — complet (Plans 4, 4b, 4c, 4d, 5, 6 & 6b ✅) |
-| `colloscopes/gtk4/src/editor/ir_solver/*` (`Dialog`, `ColloscopeMinimap`, `ConvergenceChart`, `CbcConsoleView`, `worker_views`, `CandidateStore`, `ScoreBreakdown`, `ConfigExtension`) | Tableau de bord non-modal multi-moteurs (`adw::ViewStack` + `adw::ViewSwitcher`, 0 bouton console) : KPIs permanents, grande miniature GPU + décomposition du score par `ConfiguredObjectiveTag`, courbe vectorielle primal/dual (`Globale` / `Locale`), bandeau vivant de mini-cartes cliquables, onglets par fil `Heuristique 1..N`, sélecteur transactionnel **Moteur exact** (`CoinCBC` / `HiGHS`) dans `ConfigExtension` et onglet/console exact dynamiques | **Pérenne** — en place en parallèle de l'ancien solveur (Plans 4–6b ✅) |
+| `generic/ir-solver` (`collomatique-ir-solver`) + `generic/ir-coop` (`collomatique-ir-coop`) + `colloscopes/constraints-colloscopes/src/ir_solve.rs` | Solveur heuristique incrémental 100 % Rust/WASM (`ir-solver`) avec télémétrie multi-fils (`worker_id`, `worker_stats`, `first_solution_ms`, `IncumbentSource`) + orchestrateur natif coopératif bidirectionnel multi-backends (`ir-coop` : `ExactBackend::Highs` par défaut + `CoinCbc`, allocateur par affinité `allocate_threads_by_affinity` / `TaskAffinity` avec budget auto `(cpus/2).clamp(1, 8)`, HiGHS multicoeur en `ExactOnly` et `HybridCooperative`, `exact_threads_override`, `exact_common.rs`, `cbc_worker.rs`, `highs_worker.rs` *in-process*, flux de logs borné) | **Pérenne** — complet (Plans 4–6c ✅) |
+| `colloscopes/gtk4/src/editor/ir_solver/*` (`Dialog`, `ColloscopeMinimap`, `ConvergenceChart`, `CbcConsoleView`, `worker_views`, `CandidateStore`, `ScoreBreakdown`, `ConfigExtension`, `solver_config_dialog`) | Tableau de bord non-modal multi-moteurs (`adw::ViewStack` + `adw::ViewSwitcher`, 0 bouton console) : KPIs permanents avec nombre de fils HiGHS (ex. `2 IR + 4 HiGHS`), bouton `"Arrêter"` explicite avec icône stop, grande miniature GPU + décomposition du score par `ConfiguredObjectiveTag`, courbe vectorielle primal/dual (`Afficher les 5 dernières minutes`), bandeau vivant de mini-cartes cliquables, onglets par fil `Heuristique 1..N` + onglet/console HiGHS multicoeur, et configuration alignée sur l'ancien solveur (**Optimisation complète** / **Recherche simple** + modale transactionnelle **Personnalisée**, 100 % HiGHS) | **Pérenne** — en place en parallèle de l'ancien solveur (Plans 4–6c ✅) |
 | `colloscopes/constraints-colloscopes/src/group_list_checker.rs` | Façade historique de vérification des groupes (délègue à `GroupListsCore`) | **Pérenne / simplifiable** (déjà unifié sur l'IR) |
 | `generic/ilp` + `generic/collo-cbc` + `generic/collo-highs` | Représentation matricielle ILP, binding CoinCBC en sous-processus (`collo-cbc`) et wrapper Rust FFI sûr *in-process* autour de `highs-sys` (`collo-highs`, sans dépendance OS / prêt `wasm32-unknown-emscripten`, chargement CSR, `mip_heuristic_effort = 0.0`, callbacks logs/progression/injection à chaud) | **Pérenne** — deux backends exacts complémentaires au choix (Plans 5 & 6b ✅) |
 | `generic/mps` | Sérialisation d'un `collomatique_ilp::Problem` vers `.mps` | **Pérenne** (outil de diagnostic/benchmark externe) |
@@ -80,13 +80,14 @@ Plutôt que de migrer tout l'ancien `generic/strategies` (et ses 7 panneaux GTK4
 - Aux **Plans 4 et 5** (✅ terminés), le nouveau moteur natif IR (heuristique + miniature, puis CoinCBC direct coopératif) a été construit **en parallèle**, déclenché par un petit bouton dédié à côté de *Générer le colloscope*.
 - Au **Plan 6** (✅ terminé), l'interface du nouveau solveur a été refondue en un véritable tableau de bord multi-moteurs (télémétrie par fil heuristique, cycle de vie & console exacte, courbe de convergence primal/dual, décomposition par famille `ConfiguredObjectiveTag`, stockage `CandidateStore` prêt pour le Plan 8) afin d'égaler et dépasser l'ancienne UI avant bascule.
 - Au **Plan 6b** (✅ terminé), **HiGHS** a été intégré *in-process* (`generic/collo-highs` + `highs_worker.rs`) en second backend exact au choix (`ExactBackend::{CoinCbc, Highs}`), sans sous-processus ni sérialisation RPC, et comparé objectivement à CoinCBC nettoyé en `--release`.
+- Au **Plan 6c** (✅ terminé), l'allocation CPU de `generic/ir-coop` a été généralisée par un allocateur par affinité (*weighted water-filling*, plafond auto `8`) activant **HiGHS multicoeur** en mode `HybridCooperative` avec `ExactBackend::Highs` par défaut, la configuration GTK4 du nouveau solveur a été alignée sur l'ergonomie de l'ancien solveur (**Optimisation complète** / **Recherche simple** + modale transactionnelle **Personnalisée** sans CoinCBC), et le tableau de bord a été poli (bouton `"Arrêter"`, affichage multi-fils HiGHS, libellé clair sur 5 minutes) avant la bascule du Plan 7.
 - Au **Plan 7**, l'ancien bouton et tout le bloc `strategies` sont retirés d'un seul coup, et le nouveau bouton devient le bouton principal.
 
 | Emplacement | Élément | Rôle transitoire & moment de retrait |
 |---|---|---|
 | `colloscopes/constraints-colloscopes/src/builder.rs` & `config.rs` | `build_model`, `build_model_with_log`, double build `ilp-modeler` dans `SolveConfig::build_model` | ✅ **Fait au Plan 3** (`SolveConfig::build_ir` + export MPS direct via `lower_to_ilp_problem` ; il ne reste que le pont unique `SolveConfig::build_model`). |
 | `generic/model-ir/src/ilp.rs` | `lower_to_modeler_model` / `lower_to_modeler_model_with_log` + dépendance `generic/model-ir → collomatique-ilp-modeler` | Point de couture conservé jusqu'au **Plan 7** uniquement pour alimenter l'ancien `Conductor`/`strategies` sans y toucher. |
-| `generic/strategies` | `ConductorStrategy`, ses 6 sous-stratégies ILP (`Incremental`, `NoObjective`, `FindClosest`, `Fuzzy`, etc.), `ModelDesc`, passes `reconstruction_problem` | Laissé **intact** pendant les Plans 4–6b pour servir de référence/fallback ; remplacé puis supprimé au **Plan 7** une fois la nouvelle UI validée. |
+| `generic/strategies` | `ConductorStrategy`, ses 6 sous-stratégies ILP (`Incremental`, `NoObjective`, `FindClosest`, `Fuzzy`, etc.), `ModelDesc`, passes `reconstruction_problem` | Laissé **intact** pendant les Plans 4–6c pour servir de référence/fallback ; remplacé puis supprimé au **Plan 7** une fois la nouvelle UI validée. |
 | `generic/rpc`, `generic/subprocesses`, `generic/rpc-engine` | `InitMsg::RunStrategy` portant `ModelDesc`, `InitMsg::SolveIlp` | `ir-solver` et **HiGHS** (Plan 6b ✅) tournent *in-process* sans `SolverSubprocess` ; le **Plan 5** étend `InitMsg::SolveIlp` (`SolverControlWithIncumbent`, `incumbent_is_fresh`, `SolverControl`) pour CoinCBC en sous-processus, et les anciens messages `RunStrategy` / `ModelDesc` seront retirés au **Plan 7**. |
 | `generic/ilp-modeler` + `generic/ilp-modeler-derive` + `rooms/*` | Ancien modeleur ILP et projet annexe `rooms/` | **Hors périmètre** : `rooms/` est un code de référence/prototype gelé sur lequel on ne passe pas de temps. Collomatique n'en dépendra plus du tout au **Plan 7** ; le retrait éventuel d'`ilp-modeler` du workspace est relégué en piste annexe. |
 
@@ -214,16 +215,16 @@ doc.build_colloscope_model(config)   [double build ilp-modeler, ~3 s]
 ```
 Parameters + Colloscope + SolveConfig
   └─▶ SolveConfig::build_ir(...)                              [~115 ms sur Hogwarts, 100 % en IR — ✅ Plan 3]
-        ├─ [Transitoire Plans 3-6] ──▶ lower_to_modeler_model (1 seul build) ──▶ ancien Conductor intact
-        ├─ [Export MPS ✅ Plan 3]  ──▶ lower_to_ilp_problem (polarité complète) ──▶ .mps
-        └─ [Nouveau moteur IR, Plans 4–6b] ──▶ IrModel / ConfiguredIrModel (construit en parallèle)
+        ├─ [Transitoire Plans 3-6c] ──▶ lower_to_modeler_model (1 seul build) ──▶ ancien Conductor intact
+        ├─ [Export MPS ✅ Plan 3]   ──▶ lower_to_ilp_problem (polarité complète) ──▶ .mps
+        └─ [Nouveau moteur IR, Plans 4–6c] ──▶ IrModel / ConfiguredIrModel (construit en parallèle)
               ├─ Plans 4, 4b, 4c & 4d ✅ : Moteur Heuristique incrémental + LNS/ILS + Portefeuille coopératif (`generic/ir-solver`, 100 % Rust/WASM)
               │     ├─ émet des snapshots visuels (10–20 Hz) → miniature colloscope temps réel GTK4
               │     ├─ presolve coupes agrégées, MRV demandes, LCV, CBJ inter-époques
               │     └─ polissage *anytime* LNS/ILS (Pool Élite + *Large Ruin*) & portefeuille multi-graines (`SharedEliteHub`)
-              ├─ Plans 5 & 6b ✅ : Backends ILP directs coopératifs (`generic/ir-coop` + `lower_to_ilp_problem_with_desc`, logique partagée `exact_common.rs`)
+              ├─ Plans 5, 6b & 6c ✅ : Backends ILP directs coopératifs (`generic/ir-coop` + `lower_to_ilp_problem_with_desc`, logique partagée `exact_common.rs`, allocateur par affinité)
               │     ├─ `ExactBackend::CoinCbc` (`cbc_worker.rs`) : sous-processus isolé + `ColloMailboxHeuristic` + mode nettoyé (`-heuristicsOnOff off`)
-              │     ├─ `ExactBackend::Highs` (`highs_worker.rs` → `generic/collo-highs`) : *in-process* (zéro sous-processus/RPC), CSR direct, `mip_heuristic_effort = 0.0`, multi-thread en `ExactOnly`
+              │     ├─ `ExactBackend::Highs` (`highs_worker.rs` → `generic/collo-highs`, défaut) : *in-process* (zéro sous-processus/RPC), CSR direct, `mip_heuristic_effort = 0.0`, multi-thread en `ExactOnly` et en `HybridCooperative`
               │     └─ échange bidirectionnel via `SharedEliteHub` + incumbents validés par `CompiledEvaluator` + borne duale + preuves `Optimal` / `Infeasible`
               └─ Pistes annexes (plus tard, hors chemin critique) :
                     ├─ Évaluateur incrémental *dirty-DAG* / Recuit simulé haute fréquence (si besoin mesuré)
@@ -520,14 +521,78 @@ cargo test --release -p collomatique-constraints-colloscopes --test ir_coop_real
 
 ---
 
-### Plan 6c — Répartition des cœurs par affinité, HiGHS multicoeur & refonte UX du nouveau solveur — 📋 Planifié
+### Plan 6c — Répartition des cœurs par affinité, HiGHS multicoeur & refonte UX du nouveau solveur — ✅ Terminé
 
 *Plan détaillé : `docs/plans/plan6c_solver_config_and_multicore_highs.md`.*
 
-- **Étape 6c.1 — Allocateur par affinité & HiGHS multicoeur (`generic/ir-coop`)** : budget auto `(cpus / 2).clamp(1, 8)`, algorithme général *weighted water-filling* `allocate_threads_by_affinity` sur `TaskAffinity { min_threads, max_threads, weight }` (`Heuristic(cap=2, w=1)` + `HiGHS(cap=None, w=1)` → `1+1`, `2+1`, `2+2`, `2+4`, `2+6`), `exact_threads_override`, `ExactBackend::Highs` par défaut et test d'intégration hybride multicoeur HiGHS.
-- **Étape 6c.2 — Modale de configuration personnalisée & préréglages (`config_extension.rs` + `solver_config_dialog.rs`)** : alignement sur `strategy_extension.rs` / `conductor_config.rs` (**Optimisation complète** / **Recherche simple** + bouton **Personnalisée** ouvrant une modale transactionnelle), retrait de CoinCBC / dropdown Moteur / budget retours de l'UI, déplacement de la limite de temps et de la graine déterministe dans la modale avec allocation par tâche (auto ou manuelle).
-- **Étape 6c.3 — Retouches du tableau de bord (`dialog.rs` & `worker_views.rs`)** : suppression du sous-titre global du `HeaderBar`, bouton `"Arrêter"` explicite avec icône stop, libellé `"Afficher les 5 dernières minutes"`, et affichage du nombre de fils HiGHS dans le KPI **Moteurs** et l'onglet HiGHS.
-- **Étape 6c.4 — Validation bout-en-bout & benchmark multicoeur `--release`** : mesure comparative HiGHS hybride mono-fil vs multicoeur dans `ir_coop_real.rs`, tests headless GTK4 et mise à jour de la roadmap.
+- **Allocateur par affinité & HiGHS multicoeur (`6c.1`)** : montée du plafond automatique à `DEFAULT_AUTO_MAX_SLOTS = 8` (`resolve_auto_total_slots(cpus) = (cpus / 2).clamp(1, 8)`), ajout de `TaskAffinity` (`DEFAULT_HEURISTIC_AFFINITY`, `DEFAULT_HIGHS_AFFINITY`) et de l'algorithme pur *weighted water-filling* `allocate_threads_by_affinity`, ajout de `CooperativeConfig::exact_threads_override`, bascule de `ExactBackend::default()` sur `ExactBackend::Highs`, activation de HiGHS multicoeur en mode `HybridCooperative` (`1+1`, `2+1`, `2+2`, `2+4`, `2+6`), et test d'intégration `hybrid_highs_multicore_with_live_injection_and_logs` dans `generic/ir-coop/tests/highs_coop.rs`.
+- **Modale de configuration personnalisée & préréglages (`6c.2`)** : refonte de `IrSolveOptions` (`ThreadAllocation::{Auto, Manual}`, préréglages `complete_optimization()` / `simple_search()`, avertissements purs `SolverConfigWarning`), création de la fenêtre modale strictement transactionnelle `colloscopes/gtk4/src/editor/ir_solver/solver_config_dialog.rs` (`Annuler` / `Valider` / `Escape`), et refonte de `config_extension.rs` sur le modèle de `strategy_extension.rs` (**Optimisation complète** / **Recherche simple** + indicateur & bouton **Personnalisée**, retrait de CoinCBC, du sélecteur Moteur et du budget de retours de l'UI).
+- **Retouches du tableau de bord (`6c.3`)** : suppression du sous-titre global du `HeaderBar` dans `dialog.rs`, remplacement du bouton rond par un bouton explicite `"Arrêter"` avec icône `media-playback-stop-symbolic`, renommage en `"Afficher les 5 dernières minutes"`, dérivation unique du `EngineSlotPlan` depuis `CooperativeConfig::resolve_slots()`, et affichage multi-fils HiGHS dans le KPI **Moteurs** (ex. `Hybride (2 IR + 4 HiGHS)`) ainsi que dans l'en-tête de l'onglet HiGHS (`worker_views.rs`).
+- **Validation bout-en-bout & benchmark multicoeur `--release` (`6c.4`)** : ajout du test d'intégration par défaut `highs_default_auto_multicore_preset` (préréglage `CooperativeConfig::default()` auto sur `hogwarts_fixed` + scénario garanti `2h+4e` sur `soft_4w_2s`, tous deux avec `EngineExe` factice inexistant), extension du mode `--bench` (`HybridHiGHS` `2h+4e`) et du banc A/B reproductible `bench_highs_vs_cbc` avec colonne `Slots` :
+
+```bash
+cargo test --release -p collomatique-constraints-colloscopes --test ir_coop_real bench_highs_vs_cbc -- --ignored --nocapture
+```
+
+#### Résultats mesurés en `--release` (HiGHS hybride mono-fil vs multicoeur, `seed = 0xC01107A71C0E0001`)
+
+*Machine de référence : `12` fils logiques → budget auto `6` → préréglage par défaut `Hybrid+HiGHS(auto)` = `2h+4e`.*
+
+- **`soft_4w_2s`** — budget `5 s` — IR (`4 ms`) : `192` base, `1 472` extras, `496` contraintes, `1 561` objectifs, `4` époques — ILP : `1 664 × 3 024`
+
+| Config | `Slots` | `t_dual` | `dual` | `primal` | `gap%` | `nodes` | `inj` | `exact_acc` | `status` | `t_tot` |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|---|---:|
+| `Hybrid+CBC(clean)` | `2h+1e` | `619 ms` | `7 775.1` | `8 514.0` | `8.7%` | `84` | `1` | `0` | `Stopped` | `5.16 s` |
+| `Hybrid+HiGHS(1e)` | `2h+1e` | `242 ms` | `6 882.4` | `8 514.0` | `19.2%` | `2` | `1` | `0` | `Stopped` | `5.01 s` |
+| `Hybrid+HiGHS(2h+4e)` | `2h+4e` | `154 ms` | `6 943.0` | `8 514.0` | `18.5%` | `1` | `2` | `0` | `Stopped` | `5.01 s` |
+| `Hybrid+HiGHS(auto)` | `2h+4e` | `157 ms` | `7 000.4` | `8 514.0` | `17.8%` | `1` | `3` | `1` | `Stopped` | `5.01 s` |
+| `Hybrid+HiGHS(def)` | `2h+1e` | `238 ms` | `6 994.6` | `8 514.0` | `17.8%` | `2` | `1` | `0` | `Stopped` | `5.01 s` |
+| `ExactOnly+CBC(1t)` | `0h+1e` | `617 ms` | `7 723.1` | `8 514.0` | `9.3%` | `4` | `0` | `2` | `Stopped` | `5.53 s` |
+| `ExactOnly+HiGHS(1t)` | `0h+1e` | `246 ms` | `6 926.7` | `8 517.0` | `18.7%` | `2` | `0` | `2` | `Stopped` | `5.00 s` |
+| `ExactOnly+HiGHS(4t)` | `0h+4e` | `256 ms` | `6 972.5` | `8 525.0` | `18.2%` | `1` | `0` | `2` | `Stopped` | `5.00 s` |
+
+- **`soft_8w_3s`** — budget `10 s` — IR (`17 ms`) : `960` base, `6 120` extras, `3 120` contraintes, `6 337` objectifs, `8` époques — ILP : `7 080 × 14 232`
+
+| Config | `Slots` | `t_dual` | `dual` | `primal` | `gap%` | `nodes` | `inj` | `exact_acc` | `status` | `t_tot` |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|---|---:|
+| `Hybrid+CBC(clean)` | `2h+1e` | `-` | `-` | `34 973.0` | `-` | `0` | `0` | `0` | `Stopped` | `12.09 s` |
+| `Hybrid+HiGHS(1e)` | `2h+1e` | `494 ms` | `24 178.5` | `35 123.0` | `31.2%` | `0` | `5` | `0` | `Stopped` | `10.02 s` |
+| `Hybrid+HiGHS(2h+4e)` | `2h+4e` | `512 ms` | `24 135.0` | `35 192.0` | `31.4%` | `0` | `3` | `0` | `Stopped` | `10.03 s` |
+| `Hybrid+HiGHS(auto)` | `2h+4e` | `499 ms` | `24 126.8` | `35 490.0` | `32.0%` | `0` | `2` | `0` | `Stopped` | `10.06 s` |
+| `Hybrid+HiGHS(def)` | `2h+1e` | `513 ms` | `23 986.0` | `35 074.0` | `31.6%` | `0` | `4` | `0` | `Stopped` | `10.02 s` |
+| `ExactOnly+CBC(1t)` | `0h+1e` | `-` | `-` | `-` | `-` | `0` | `0` | `0` | `Stopped` | `12.09 s` |
+| `ExactOnly+HiGHS(1t)` | `0h+1e` | `478 ms` | `24 266.8` | `-` | `-` | `0` | `0` | `0` | `Stopped` | `10.21 s` |
+| `ExactOnly+HiGHS(4t)` | `0h+4e` | `744 ms` | `24 082.9` | `-` | `-` | `0` | `0` | `0` | `Stopped` | `10.02 s` |
+
+- **`tight_coupled_33s`** — budget `8 s` — IR (`211 ms`) : `5 214` base, `474` extras, `107 538` contraintes, `0` objectifs, `20` époques — ILP : `5 688 × 113 226`
+
+| Config | `Slots` | `t_dual` | `dual` | `primal` | `gap%` | `nodes` | `inj` | `exact_acc` | `status` | `t_tot` |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|---|---:|
+| `Hybrid+CBC(clean)` | `2h+1e` | `1.92 s` | `0.0` | `0.0` | `0.0% (OPT)` | `0` | `0` | `0` | `Optimal` | `2.20 s` |
+| `Hybrid+HiGHS(1e)` | `2h+1e` | `2.72 s` | `0.0` | `0.0` | `0.0% (OPT)` | `0` | `0` | `0` | `Optimal` | `2.73 s` |
+| `Hybrid+HiGHS(2h+4e)` | `2h+4e` | `2.70 s` | `0.0` | `0.0` | `0.0% (OPT)` | `0` | `0` | `0` | `Optimal` | `2.71 s` |
+| `Hybrid+HiGHS(auto)` | `2h+4e` | `2.71 s` | `0.0` | `0.0` | `0.0% (OPT)` | `0` | `0` | `0` | `Optimal` | `2.72 s` |
+| `Hybrid+HiGHS(def)` | `2h+1e` | `2.73 s` | `0.0` | `0.0` | `0.0% (OPT)` | `0` | `0` | `0` | `Optimal` | `2.75 s` |
+| `ExactOnly+CBC(1t)` | `0h+1e` | `-` | `-` | `-` | `-` | `0` | `0` | `0` | `Stopped` | `10.06 s` |
+| `ExactOnly+HiGHS(1t)` | `0h+1e` | `2.95 s` | `0.0` | `0.0` | `0.0% (OPT)` | `1` | `0` | `1` | `Optimal` | `2.95 s` |
+| `ExactOnly+HiGHS(4t)` | `0h+4e` | `2.57 s` | `0.0` | `0.0` | `0.0% (OPT)` | `1` | `0` | `1` | `Optimal` | `2.57 s` |
+
+- **`hogwarts_fixed`** — budget `10 s` — IR (`109 ms`) : `3 498` base, `12 692` extras, `27 274` contraintes, `12 231` objectifs, `22` époques — ILP : `16 190 × 55 694`
+
+| Config | `Slots` | `t_dual` | `dual` | `primal` | `gap%` | `nodes` | `inj` | `exact_acc` | `status` | `t_tot` |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|---|---:|
+| `Hybrid+CBC(clean)` | `2h+1e` | `-` | `-` | `32 849.8` | `-` | `0` | `0` | `0` | `Stopped` | `12.08 s` |
+| `Hybrid+HiGHS(1e)` | `2h+1e` | `2.99 s` | `0.0` | `33 076.2` | `100.0%` | `0` | `1` | `0` | `Stopped` | `10.06 s` |
+| `Hybrid+HiGHS(2h+4e)` | `2h+4e` | `2.98 s` | `2.8` | `32 803.6` | `100.0%` | `0` | `1` | `0` | `Stopped` | `10.06 s` |
+| `Hybrid+HiGHS(auto)` | `2h+4e` | `2.99 s` | `2.8` | `32 518.5` | `100.0%` | `0` | `1` | `0` | `Stopped` | `10.06 s` |
+| `Hybrid+HiGHS(def)` | `2h+1e` | `2.99 s` | `2.8` | `33 243.1` | `100.0%` | `0` | `1` | `0` | `Stopped` | `10.05 s` |
+| `ExactOnly+CBC(1t)` | `0h+1e` | `-` | `-` | `-` | `-` | `0` | `0` | `0` | `Stopped` | `12.06 s` |
+| `ExactOnly+HiGHS(1t)` | `0h+1e` | `3.53 s` | `2.8` | `-` | `-` | `0` | `0` | `0` | `Stopped` | `10.05 s` |
+| `ExactOnly+HiGHS(4t)` | `0h+4e` | `3.51 s` | `2.8` | `-` | `-` | `0` | `0` | `0` | `Stopped` | `10.04 s` |
+
+- **Bilan objectif (`1e` vs `2h+4e` / `auto`)** :
+  - **Réactivité & qualité duale en hybride multicoeur** : sur `soft_4w_2s`, `2h+4e` et `auto` publient la 1ʳᵉ borne duale **~1,55× plus vite** (`154–157 ms` vs `242 ms` en `1e`) et atteignent une borne plus serrée (`6 943–7 000`, écart `17,8–18,5 %` vs `6 882`, `19,2 %`) ; sur `hogwarts_fixed`, `2h+4e` / `auto` atteignent `dual = 2.8` et un meilleur primal (`32 518.5`–`32 803.6` vs `33 076.2` en `1e`, resté à `dual = 0.0`) ; sur `tight_coupled_33s`, `2h+4e` / `auto` prouvent `Optimal` en `2,71–2,72 s` (`ExactOnly+HiGHS(4t)` descend de `2,95 s` à `2,57 s`).
+  - **Stabilité & budget temps** : sur les 4 fixtures (dont `soft_8w_3s` où la racine reste dominée par les coupes séquentielles à ~`500 ms` / `24 130`), le mode hybride multicoeur conserve un respect strict du budget (`+0,01–0,06 s`), des injections à chaud fonctionnelles (`inj = 1..3`) et une stabilité complète des callbacks concurrents `Mutex<CallbackInner>` sans blocage ni sur-allocation CPU (budget plafonné aux cœurs physiques).
 
 ---
 
