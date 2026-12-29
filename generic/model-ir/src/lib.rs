@@ -13,9 +13,10 @@ pub mod polarity;
 pub mod specialize;
 pub mod transform;
 pub mod types;
+pub mod violation_implication;
 
 pub use collomatique_ilp::UsableData;
-pub use collomatique_ilp_modeler::{DescribeVar, MinimalBlame, ViolationImplication};
+pub use violation_implication::{MinimalBlame, ViolationImplication};
 
 pub use arena::LinExprBuilder;
 pub use builder::{ExtraCtx, IrBuilder};
@@ -27,8 +28,7 @@ pub use errors::{
 };
 pub use eval::{CompiledEvaluator, EvalScratch};
 pub use ilp::{
-    IlpColumnMap, IlpConstraintSource, IlpVar, lower_to_ilp_problem,
-    lower_to_ilp_problem_with_desc, lower_to_modeler_model, lower_to_modeler_model_with_log,
+    IlpColumnMap, IlpConstraintSource, IlpVar, lower_to_ilp_problem, lower_to_ilp_problem_with_desc,
 };
 pub use model::IrModel;
 pub use polarity::{Polarity, analyze_polarities, constraint_reachable_extras};

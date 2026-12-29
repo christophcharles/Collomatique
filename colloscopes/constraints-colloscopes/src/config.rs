@@ -1,10 +1,9 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::time::Instant;
 
-use collomatique_ilp_modeler::ViolationImplication;
 use collomatique_model_ir::{
     BaseVarId, BuildMode, ConstraintAction, ExtraDef, IrBuilder, LinExprBuilder, LinPred,
-    ObjectiveWeight,
+    ObjectiveWeight, ViolationImplication,
 };
 use collomatique_state_colloscopes::InnerData;
 use collomatique_state_colloscopes::colloscope_params::Parameters;
@@ -12,10 +11,10 @@ use collomatique_state_colloscopes::colloscopes::Colloscope;
 use collomatique_state_colloscopes::ids::{GroupListId, StudentId};
 use ordered_float::OrderedFloat;
 
+use crate::ConfiguredIrModel;
 use crate::ids::GlobalWeek;
 use crate::types::{ConstraintDesc, ExtraVarName, StructuralConstraint};
 use crate::vars::Var;
-use crate::{ConfiguredColloscopeModel, ConfiguredIrModel};
 
 /// Default weight of the soft L1 "keep the current value" anchor objectives, used when a
 /// [`SolveConfig`] does not override it (see [`SolveConfig::l1_anchor_weight`]).
@@ -25,7 +24,7 @@ const L1_ANCHOR_WEIGHT: f64 = 1000.0;
 /// [`SolveConfig::objectify_cross_fixed_period`]).
 const CROSS_PERIOD_WEIGHT: f64 = 1000.0;
 
-/// Extra-variable name space of a [`ConfiguredIrModel`] / [`ConfiguredColloscopeModel`]: the
+/// Extra-variable name space of a [`ConfiguredIrModel`]: the
 /// base model's [`ExtraVarName`]s plus the penalty variables introduced by the configuration.
 ///
 /// The anchor penalties are deliberately split per week and per group list (rather than one
@@ -46,7 +45,7 @@ pub enum ConfiguredExtra {
     CrossPeriod(usize),
 }
 
-/// Constraint-description space of a [`ConfiguredIrModel`] / [`ConfiguredColloscopeModel`]: the
+/// Constraint-description space of a [`ConfiguredIrModel`]: the
 /// base model's [`ConstraintDesc`]s plus the hard pin equalities introduced by the configuration.
 #[derive(Debug, Clone, Hash, PartialEq, Eq)]
 pub enum ConfiguredConstraintDesc {
@@ -102,12 +101,10 @@ impl ViolationImplication for ConfiguredConstraintDesc {
 /// periods and group lists to recompute, and whether to soften cross-period constraints). It is
 /// deliberately independent of the problem [`Parameters`] (the "what to solve" half) and of the
 /// conductor strategy (a solve-orchestration concern the caller carries alongside). Reconciled
-/// against the current [`Parameters`] by [`sanitize`] and fed into [`build_ir`] or
-/// [`build_model`].
+/// against the current [`Parameters`] by [`sanitize`] and fed into [`build_ir`].
 ///
 /// [`sanitize`]: SolveConfig::sanitize
 /// [`build_ir`]: SolveConfig::build_ir
-/// [`build_model`]: SolveConfig::build_model
 #[derive(Debug, Clone, PartialEq)]
 pub struct SolveConfig {
     pub periods: BTreeMap<collomatique_state_colloscopes::PeriodId, PeriodSolveData>,
@@ -590,25 +587,6 @@ impl SolveConfig {
             stats.num_objectives,
         ));
         Ok(model)
-    }
-
-    /// Build the legacy `ilp-modeler` model to be solved from the current `data`, streaming
-    /// build log lines through `log`.
-    ///
-    /// Transitional bridge over [`SolveConfig::build_ir`] →
-    /// [`collomatique_model_ir::lower_to_modeler_model_with_log`] for the legacy solver.
-    pub fn build_model(
-        &self,
-        data: &InnerData,
-        log: &mut (dyn FnMut(&str) + Send),
-    ) -> Result<ConfiguredColloscopeModel, String> {
-        let ir = self.build_ir(data, log)?;
-        log("");
-        // Must NOT start with "---": Python tests (`build_model.py`) assert exactly 3 "---"
-        // phase markers ((1/3), (2/3), (3/3)), all emitted by `build_ir`.
-        log("[build_model] Lowering configured IR to legacy ILP model...");
-        collomatique_model_ir::lower_to_modeler_model_with_log(&ir, &mut |line| log(line))
-            .map_err(|e| format!("failed to lower configured IR to ILP model: {e}"))
     }
 }
 

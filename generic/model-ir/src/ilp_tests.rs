@@ -1,9 +1,8 @@
-use std::collections::{HashMap, HashSet};
+use std::collections::HashMap;
 
 use collomatique_ilp::solvers::collo_cbc::ColloCbcSolver;
 use collomatique_ilp::solvers::{Solver, SolverModel};
 use collomatique_ilp::{ConfigData, Problem, ProblemBuilder, UsableData, Variable};
-use collomatique_ilp_modeler::InternalVar;
 
 use crate::*;
 
@@ -53,22 +52,6 @@ fn count_ilp_helpers<B: UsableData, E: UsableData, C: UsableData>(
     let mut binary = 0;
     for (v, kind) in problem.get_variables() {
         if matches!(v, IlpVar::Helper { .. }) {
-            total += 1;
-            if kind.is_binary() {
-                binary += 1;
-            }
-        }
-    }
-    (total, binary)
-}
-
-fn count_modeler_helpers<B: UsableData, E: UsableData, C: UsableData>(
-    problem: &Problem<InternalVar<B, E>, collomatique_ilp_modeler::ConstraintSource<E, C>>,
-) -> (usize, usize) {
-    let mut total = 0;
-    let mut binary = 0;
-    for (v, kind) in problem.get_variables() {
-        if matches!(v, InternalVar::Helper { .. }) {
             total += 1;
             if kind.is_binary() {
                 binary += 1;
@@ -423,7 +406,7 @@ fn polarity_reverse_topo_propagation() {
 // ===========================================================================
 
 #[test]
-fn equity_int_max_minus_int_min_zero_helpers_in_ilp_and_exact_in_modeler() {
+fn equity_int_max_minus_int_min_zero_helpers_in_ilp() {
     let mut b = IrBuilder::<&str, &str, StrDesc>::new();
     let x0 = b
         .declare_base_var("x0", VarKind::Int { min: 0, max: 5 })
@@ -472,16 +455,10 @@ fn equity_int_max_minus_int_min_zero_helpers_in_ilp_and_exact_in_modeler() {
     assert_eq!(binary_helpers, 0);
     assert!(!ilp_pb.get_variables()[&IlpVar::Extra("z_max")].is_integer());
     assert!(!ilp_pb.get_variables()[&IlpVar::Extra("z_min")].is_integer());
-
-    // Modeler model: constraint-reachable extras promoted to Both -> 3 + 3 = 6 binary helpers.
-    let mod_model = model.lower_to_modeler_model().unwrap();
-    let (m_helpers, m_binary) = count_modeler_helpers(mod_model.problem());
-    assert_eq!(m_helpers, 6);
-    assert_eq!(m_binary, 6);
 }
 
 #[test]
-fn minimized_maxzero_and_abs_zero_helpers_in_both_backends_and_absent_from_checker() {
+fn minimized_maxzero_and_abs_zero_helpers_in_ilp() {
     let mut b = IrBuilder::<&str, &str, StrDesc>::new();
     let x = b
         .declare_base_var("x", VarKind::Int { min: -5, max: 5 })
@@ -513,22 +490,6 @@ fn minimized_maxzero_and_abs_zero_helpers_in_both_backends_and_absent_from_check
     // Direct ILP: 0 helpers.
     let ilp_pb = model.lower_to_ilp_problem().unwrap();
     assert_eq!(count_ilp_helpers(&ilp_pb), (0, 0));
-
-    // Modeler: 0 helpers in main problem, and objective-only extras absent from checker_problem!
-    let mod_model = model.lower_to_modeler_model().unwrap();
-    assert_eq!(count_modeler_helpers(mod_model.problem()), (0, 0));
-    assert!(
-        !mod_model
-            .checker_problem()
-            .get_variables()
-            .contains_key(&InternalVar::Extra("mz"))
-    );
-    assert!(
-        !mod_model
-            .checker_problem()
-            .get_variables()
-            .contains_key(&InternalVar::Extra("ab"))
-    );
 }
 
 #[test]
@@ -705,7 +666,7 @@ fn exact_helper_counts_on_non_convex_and_special_cases() {
 }
 
 #[test]
-fn non_clone_objective_tag_compiles_for_both_backends() {
+fn non_clone_objective_tag_compiles_for_ilp() {
     struct OpaqueTag(#[allow(dead_code)] u32);
 
     let mut b = IrBuilder::<&str, &str, &str, OpaqueTag>::new();
@@ -716,7 +677,6 @@ fn non_clone_objective_tag_compiles_for_both_backends() {
 
     let _pol = model.analyze_polarities();
     let _pb = model.lower_to_ilp_problem().unwrap();
-    let _mm = model.lower_to_modeler_model().unwrap();
 }
 
 #[test]
@@ -739,7 +699,6 @@ fn integer_precision_overflow_checks() {
         b.add_constraint(ConstraintExpr::Linear(LinPred::leq(ex, LIMIT)), "ok");
         let m = b.build().unwrap();
         assert!(m.lower_to_ilp_problem().is_ok());
-        assert!(m.lower_to_modeler_model().is_ok());
     }
 
     // Base variable upper bound > 2^53 fails.
@@ -757,12 +716,6 @@ fn integer_precision_overflow_checks() {
         let m = b.build().unwrap();
         assert_eq!(
             m.lower_to_ilp_problem().unwrap_err(),
-            IlpLoweringError::IntegerPrecisionOverflow {
-                value: i128::from(LIMIT) + 1
-            }
-        );
-        assert_eq!(
-            m.lower_to_modeler_model().unwrap_err(),
             IlpLoweringError::IntegerPrecisionOverflow {
                 value: i128::from(LIMIT) + 1
             }
@@ -810,10 +763,6 @@ fn integer_precision_overflow_checks() {
         let m = b.build().unwrap();
         assert!(matches!(
             m.lower_to_ilp_problem(),
-            Err(IlpLoweringError::IntegerPrecisionOverflow { .. })
-        ));
-        assert!(matches!(
-            m.lower_to_modeler_model(),
             Err(IlpLoweringError::IntegerPrecisionOverflow { .. })
         ));
     }
@@ -1468,345 +1417,20 @@ fn cbc_equivalence_nested_extra_dag() {
 }
 
 // ===========================================================================
-// GROUP 4: lower_to_modeler_model integration tests
+// GROUP 4: Edge cases and specialize -> ILP pipeline tests
 // ===========================================================================
 
 #[test]
-fn modeler_solve_and_solve_checker_and_log() {
-    let mut b = IrBuilder::<&str, &str, StrDesc>::new();
-    let x = b
-        .declare_base_var("x", VarKind::Int { min: -3, max: 3 })
-        .unwrap();
-    let y = b
-        .declare_base_var("y", VarKind::Int { min: -3, max: 3 })
-        .unwrap();
-
-    // Hard constraint: x + y >= 2
-    let sum = b.lin_expr([(x.into(), 1), (y.into(), 1)], 0);
-    b.add_constraint(
-        ConstraintExpr::Linear(LinPred::geq(sum, 2)),
-        StrDesc("sum_geq_2"),
-    );
-
-    // Soft objective-only extra: minimize Abs(x - y) + (1/1_000_000)*x + 1.5
-    let diff = b.lin_expr([(x.into(), 1), (y.into(), -1)], 0);
-    let ab = b.define_extra("ab", ExtraDef::Abs(diff)).unwrap();
-    let o_ab = b.var_expr(ab);
-    b.add_objective(ObjectiveWeight::ONE, o_ab);
-    let o_tiny = b.var_expr(x);
-    b.add_objective(ObjectiveWeight::new(1, 1_000_000).unwrap(), o_tiny);
-    b.add_objective(ObjectiveWeight::new(3, 2).unwrap(), LinExprRef::constant(1));
-
-    let ir = b.build().unwrap();
-    let mut logs: Vec<String> = Vec::new();
-    let model = ir
-        .lower_to_modeler_model_with_log(&mut |msg| logs.push(msg.to_string()))
-        .unwrap();
-    assert!(
-        !logs.is_empty(),
-        "expected progress logs from Modeler::build_with_log"
-    );
-
-    let solver = ColloCbcSolver::new();
-
-    // 1. solve()
-    let feasible = model.solve(&solver).expect("model should be feasible");
-    let sol = feasible.into_solution();
-    let evaluator = ir.compile_evaluator();
-    let mut scratch = evaluator.new_scratch();
-    let base_data = sol.get_data();
-    let base_vals = vec![
-        base_data.get("x").unwrap().round() as i64,
-        base_data.get("y").unwrap().round() as i64,
-    ];
-    assert!(evaluator.is_feasible(&base_vals, &mut scratch).unwrap());
-    let eval_obj = evaluator.eval_objective(&base_vals, &mut scratch).unwrap();
-    assert!((sol.eval() - eval_obj).abs() < 1e-7);
-    // Minimum is x=1, y=1 => Abs(0) + 1e-6 + 1.5 = 1.500001
-    assert_eq!(base_vals, vec![1, 1]);
-
-    // 2. solve_checker()
-    let checker_sol = model
-        .solve_checker(&solver)
-        .expect("checker problem should be feasible")
-        .into_solution();
-    let c_data = checker_sol.get_data();
-    let c_vals = vec![
-        c_data.get("x").unwrap().round() as i64,
-        c_data.get("y").unwrap().round() as i64,
-    ];
-    assert!(evaluator.is_feasible(&c_vals, &mut scratch).unwrap());
-    assert!(
-        !model
-            .checker_problem()
-            .get_variables()
-            .contains_key(&InternalVar::Extra("ab"))
-    );
-}
-
-#[test]
-fn modeler_checker_solution_from_data_sound_on_hard_convex_extras_with_zero_objective() {
-    // Crucially tests that hard IntMax - IntMin <= tol, Abs <= k, MaxZero <= k
-    // with ZERO objective reconstruct exact extra values under checker_solution_from_data
-    // (no false violations on feasible configs, and exact blame on infeasible configs!).
-    let mut b = IrBuilder::<&str, &str, StrDesc>::new();
-    let x0 = b
-        .declare_base_var("x0", VarKind::Int { min: -2, max: 3 })
-        .unwrap();
-    let x1 = b
-        .declare_base_var("x1", VarKind::Int { min: -2, max: 3 })
-        .unwrap();
-
-    let e0 = b.var_expr(x0);
-    let e1 = b.var_expr(x1);
-    let sl_mx = b.lin_expr_slice([e0, e1]);
-    let sl_mn = b.lin_expr_slice([e0, e1]);
-
-    let z_max = b.define_extra("z_max", ExtraDef::IntMax(sl_mx)).unwrap();
-    let z_min = b.define_extra("z_min", ExtraDef::IntMin(sl_mn)).unwrap();
-    let diff_expr = b.lin_expr([(x0.into(), 1), (x1.into(), -1)], 0);
-    let z_abs = b.define_extra("z_abs", ExtraDef::Abs(diff_expr)).unwrap();
-    let sum_expr = b.lin_expr([(x0.into(), 1), (x1.into(), 1)], -1);
-    let z_mz = b.define_extra("z_mz", ExtraDef::MaxZero(sum_expr)).unwrap();
-
-    // Hard equity: z_max - z_min <= 2
-    let spread = b.lin_expr([(z_max.into(), 1), (z_min.into(), -1)], 0);
-    b.add_constraint(
-        ConstraintExpr::Linear(LinPred::leq(spread, 2)),
-        StrDesc("equity"),
-    );
-
-    // Hard Abs: z_abs <= 1
-    let abs_e = b.var_expr(z_abs);
-    b.add_constraint(
-        ConstraintExpr::Linear(LinPred::leq(abs_e, 1)),
-        StrDesc("abs_cap"),
-    );
-
-    // Hard MaxZero: z_mz <= 2
-    let mz_e = b.var_expr(z_mz);
-    b.add_constraint(
-        ConstraintExpr::Linear(LinPred::leq(mz_e, 2)),
-        StrDesc("mz_cap"),
-    );
-
-    // ZERO objective!
-    let ir = b.build().unwrap();
-    let evaluator = ir.compile_evaluator();
-    let mut scratch = evaluator.new_scratch();
-    let model = ir.lower_to_modeler_model().unwrap();
-    let solver = ColloCbcSolver::new();
-
-    for assignment in enumerate_assignments(&ir) {
-        let data = ConfigData::from([("x0", assignment[0] as f64), ("x1", assignment[1] as f64)]);
-        let sol = model
-            .checker_solution_from_data(&data, &solver)
-            .expect("checker reconstruction must succeed");
-
-        let eval_feasible = evaluator.is_feasible(&assignment, &mut scratch).unwrap();
-        assert_eq!(
-            sol.is_feasible(),
-            eval_feasible,
-            "feasibility mismatch on {assignment:?}"
-        );
-
-        let eval_blame: HashSet<StrDesc> = evaluator
-            .minimal_blame(&assignment, &mut scratch)
-            .unwrap()
-            .into_vec()
-            .into_iter()
-            .cloned()
-            .collect();
-        let mod_blame: HashSet<StrDesc> = sol
-            .minimal_blame()
-            .into_vec()
-            .into_iter()
-            .cloned()
-            .collect();
-        assert_eq!(mod_blame, eval_blame, "blame mismatch on {assignment:?}");
-    }
-}
-
-#[test]
-fn modeler_solution_from_data_with_objective_only_posonly_extras() {
-    let mut b = IrBuilder::<&str, &str, StrDesc>::new();
-    let x = b
-        .declare_base_var("x", VarKind::Int { min: -3, max: 3 })
-        .unwrap();
-    let y = b
-        .declare_base_var("y", VarKind::Int { min: -3, max: 3 })
-        .unwrap();
-
-    // Constraint extra: Reify(x >= 0)
-    let ex = b.var_expr(x);
-    let r = b
-        .define_extra("r", ExtraDef::Reify(LinPred::geq(ex, 0)))
-        .unwrap();
-    let ey = b.var_expr(y);
-    b.add_constraint(
-        ConstraintExpr::Implies {
-            cond: BoolLit::Pos(r.into()),
-            target: LinPred::geq(ey, 0),
-        },
-        StrDesc("x_nonneg_implies_y_nonneg"),
-    );
-
-    // Objective-only PosOnly extras (0 binary helpers!)
-    let e_mz = b.lin_expr([(x.into(), 1), (y.into(), -1)], 0);
-    let mz = b.define_extra("mz", ExtraDef::MaxZero(e_mz)).unwrap();
-    let e_ab = b.lin_expr([(x.into(), 1), (y.into(), 1)], -1);
-    let ab = b.define_extra("ab", ExtraDef::Abs(e_ab)).unwrap();
-
-    let o1 = b.var_expr(mz);
-    b.add_objective(ObjectiveWeight::new(3, 2).unwrap(), o1);
-    let o2 = b.var_expr(ab);
-    b.add_objective(ObjectiveWeight::integer(2), o2);
-
-    let ir = b.build().unwrap();
-    let evaluator = ir.compile_evaluator();
-    let mut scratch = evaluator.new_scratch();
-    let model = ir.lower_to_modeler_model().unwrap();
-    let solver = ColloCbcSolver::new();
-
-    // Verify objective-only extras produced 0 helpers!
-    assert_eq!(count_modeler_helpers(model.problem()), (0, 0));
-
-    for assignment in enumerate_assignments(&ir) {
-        let data = ConfigData::from([("x", assignment[0] as f64), ("y", assignment[1] as f64)]);
-        let sol = model
-            .solution_from_data(&data, &solver)
-            .expect("full reconstruction must succeed");
-
-        let eval_feasible = evaluator.is_feasible(&assignment, &mut scratch).unwrap();
-        let eval_obj = evaluator.eval_objective(&assignment, &mut scratch).unwrap();
-
-        assert_eq!(sol.is_feasible(), eval_feasible);
-        assert!(
-            (sol.eval() - eval_obj).abs() < 1e-6,
-            "solution_from_data eval mismatch on {assignment:?}: got {}, expected {eval_obj}",
-            sol.eval()
-        );
-    }
-}
-
-#[test]
-fn modeler_dependency_graph_and_filter() {
-    let mut b = IrBuilder::<&str, &str, StrDesc>::new();
-    let a = b.declare_base_var("a", VarKind::Bool).unwrap();
-    let b_var = b.declare_base_var("b", VarKind::Bool).unwrap();
-    let c = b
-        .declare_base_var("c", VarKind::Int { min: -2, max: 3 })
-        .unwrap();
-
-    // Component 1: base {a, b}, extra e_ab = BoolAnd([a, b]), constraint e_ab == 1
-    let lits_ab = b.bool_lits([BoolLit::Pos(a.into()), BoolLit::Pos(b_var.into())]);
-    let e_ab = b.define_extra("e_ab", ExtraDef::BoolAnd(lits_ab)).unwrap();
-    let c_ab = b.var_expr(e_ab);
-    b.add_constraint(
-        ConstraintExpr::Linear(LinPred::eq(c_ab, 1)),
-        StrDesc("ab_true"),
-    );
-
-    // Component 2: base {c}, extra e_c = Abs(c), objective minimize(e_c)
-    let ec_expr = b.var_expr(c);
-    let e_c = b.define_extra("e_c", ExtraDef::Abs(ec_expr)).unwrap();
-    let o_c = b.var_expr(e_c);
-    b.add_objective(ObjectiveWeight::ONE, o_c);
-
-    let ir = b.build().unwrap();
-    let model = ir.lower_to_modeler_model().unwrap();
-
-    let graph = model.dependency_graph();
-    assert_eq!(graph.base_footprint(&"e_ab"), &HashSet::from(["a", "b"]));
-    assert_eq!(graph.base_footprint(&"e_c"), &HashSet::from(["c"]));
-
-    // Filter to keep only Component 1 ({a, b}).
-    let blessed = HashSet::from(["a", "b"]);
-    let filtered = model
-        .filter(
-            |constraint, _desc| graph.constraint_footprint(constraint).is_subset(&blessed),
-            |base| blessed.contains(base),
-            |extra| graph.base_footprint(extra).is_subset(&blessed),
-            |var| graph.var_footprint(var).is_subset(&blessed),
-        )
-        .expect("footprint-consistent filter must succeed");
-
-    assert!(
-        filtered
-            .get_variables()
-            .contains_key(&InternalVar::Base("a"))
-    );
-    assert!(
-        filtered
-            .get_variables()
-            .contains_key(&InternalVar::Base("b"))
-    );
-    assert!(
-        filtered
-            .get_variables()
-            .contains_key(&InternalVar::Extra("e_ab"))
-    );
-    assert!(
-        !filtered
-            .get_variables()
-            .contains_key(&InternalVar::Base("c"))
-    );
-    assert!(
-        !filtered
-            .get_variables()
-            .contains_key(&InternalVar::Extra("e_c"))
-    );
-
-    let solver = ColloCbcSolver::new();
-    let sol = solver
-        .build_model(&filtered)
-        .solve()
-        .expect("filtered problem should be feasible");
-    assert!((sol.get(InternalVar::Base("a")).unwrap() - 1.0).abs() < 1e-5);
-    assert!((sol.get(InternalVar::Base("b")).unwrap() - 1.0).abs() < 1e-5);
-    assert!((sol.get(InternalVar::Extra("e_ab")).unwrap() - 1.0).abs() < 1e-5);
-}
-
-#[test]
-fn empty_model_and_infeasible_modeler_and_cancelling_objectives() {
-    let solver = ColloCbcSolver::new();
-
-    // 1. Empty model in both backends.
+fn empty_model_and_cancelling_objectives_in_ilp() {
+    // 1. Empty model.
     {
         let ir = IrBuilder::<&str, &str, StrDesc>::new().build().unwrap();
         let pb = ir.lower_to_ilp_problem().unwrap();
         assert!(pb.get_variables().is_empty());
         assert!(pb.get_constraints().is_empty());
-
-        let mm = ir.lower_to_modeler_model().unwrap();
-        assert!(mm.problem().get_variables().is_empty());
-        assert!(mm.problem().get_constraints().is_empty());
     }
 
-    // 2. Modeler handles Infeasible constraint cleanly in solve, solve_checker, and checker_solution_from_data.
-    {
-        let mut b = IrBuilder::<&str, &str, StrDesc>::new();
-        let _x = b.declare_base_var("x", VarKind::Bool).unwrap();
-        b.add_constraint(ConstraintExpr::Infeasible, StrDesc("always_infeasible"));
-        let ir = b.build().unwrap();
-        let mm = ir.lower_to_modeler_model().unwrap();
-
-        assert!(mm.solve(&solver).is_none());
-        assert!(mm.solve_checker(&solver).is_none());
-
-        let data = ConfigData::from([("x", 0.0)]);
-        let sol = mm.checker_solution_from_data(&data, &solver).unwrap();
-        assert!(!sol.is_feasible());
-        let blame: HashSet<StrDesc> = sol
-            .minimal_blame()
-            .into_vec()
-            .into_iter()
-            .cloned()
-            .collect();
-        assert_eq!(blame, HashSet::from([StrDesc("always_infeasible")]));
-    }
-
-    // 3. Cancelling objective terms strip exact 0.0 and Unused extras are omitted cleanly.
+    // 2. Cancelling objective terms strip exact 0.0 and Unused extras are omitted cleanly.
     {
         let mut b = IrBuilder::<&str, &str, StrDesc>::new();
         let x = b
@@ -1835,14 +1459,6 @@ fn empty_model_and_infeasible_modeler_and_cancelling_objectives() {
             pb.get_objective().get_function().get(IlpVar::Base("x")),
             None
         );
-
-        let mm = ir.lower_to_modeler_model().unwrap();
-        assert!(
-            !mm.problem()
-                .get_variables()
-                .contains_key(&InternalVar::Extra("unused_r"))
-        );
-        assert_eq!(count_modeler_helpers(mm.problem()), (0, 0));
         assert_ilp_matches_evaluator(&ir);
     }
 }
@@ -1905,11 +1521,6 @@ fn implies_eq_upper_bound_and_singleton_and_specialize_pipeline() {
     let pb = spec.lower_to_ilp_problem().unwrap();
     assert_eq!(count_ilp_helpers(&pb), (0, 0));
     assert_ilp_matches_evaluator(&spec);
-
-    let mm = spec.lower_to_modeler_model().unwrap();
-    assert_eq!(count_modeler_helpers(mm.problem()), (0, 0));
-    let solver = ColloCbcSolver::new();
-    assert!(mm.solve(&solver).is_some());
 }
 
 // ===========================================================================

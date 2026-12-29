@@ -1,25 +1,20 @@
-//! ILP compiler (`IrModel -> collomatique_ilp::Problem`) and transitional
-//! adapter (`IrModel -> collomatique_ilp_modeler::Model`).
+//! ILP compiler (`IrModel -> collomatique_ilp::Problem` / `ProblemDesc`).
 //!
-//! Both backends share the exact same linearization engine (`LinAccum`,
-//! `lower_extra_def`, `lower_constraint_expr`, `lower_objective`), differing only
-//! in variable naming and in how [`Polarity`] is promoted for `ilp-modeler`'s
-//! zero-objective `checker_reconstruction_problem`.
+//! Uses [`Polarity`] analysis (`analyze_polarities`) to emit convex, helper-free
+//! linearizations for monotone `MaxZero`, `Abs`, `IntMax`, and `IntMin` extras.
 
 use std::collections::HashMap;
-use std::convert::Infallible;
 use std::hash::Hash;
 
 use collomatique_ilp::{
     Constraint, LinExpr, Objective, ObjectiveSense, Problem, ProblemBuilder, ProblemDesc,
     UsableData, Variable,
 };
-use collomatique_ilp_modeler::{ExtraVar, Model, Modeler, Var};
 
 use crate::errors::{EvalError, IlpLoweringError};
 use crate::eval::{CompiledEvaluator, EvalScratch};
 use crate::model::IrModel;
-use crate::polarity::{Polarity, analyze_polarities, constraint_reachable_extras};
+use crate::polarity::{Polarity, analyze_polarities};
 use crate::types::{
     BaseVarId, BoolLit, Bounds, CmpOp, ConstraintExpr, ConstraintId, ExtraDef, ExtraId, LinExprRef,
     LinPred, NodeId, SliceRef, VarKind,
@@ -41,14 +36,6 @@ pub enum IlpVar<B, E> {
 pub enum IlpConstraintSource<E, C> {
     User { id: ConstraintId, desc: C },
     DefiningExtra { extra: E, index: usize },
-}
-
-/// Internal variable space used when pre-lowering extras for [`lower_to_modeler_model_with_log`].
-#[derive(Debug, Clone, PartialEq, Eq, Hash)]
-enum DraftVar<B, E> {
-    Base(B),
-    Extra(E),
-    Helper(u32),
 }
 
 /// Deterministic recipe for reconstructing the exact value of a helper variable
@@ -1352,7 +1339,7 @@ fn lower_objective<B: Hash + Eq, E: Hash + Eq, C, O, V: UsableData>(
 }
 
 // ---------------------------------------------------------------------------
-// Public Backend 1: IrModel -> collomatique_ilp::Problem / ProblemDesc
+// Public ILP Lowering: IrModel -> collomatique_ilp::Problem / ProblemDesc
 // ---------------------------------------------------------------------------
 
 fn lower_to_ilp_problem_inner<B, E, C, O, V, CS>(
@@ -1507,152 +1494,6 @@ pub fn lower_to_ilp_problem_with_desc<B: Hash + Eq, E: Hash + Eq, C, O>(
 }
 
 // ---------------------------------------------------------------------------
-// Public Backend 2: Transitional adapter IrModel -> collomatique_ilp_modeler::Model
-// ---------------------------------------------------------------------------
-
-/// Compile an [`IrModel`] into a [`collomatique_ilp_modeler::Model`].
-///
-/// Convenience wrapper around [`lower_to_modeler_model_with_log`] with a no-op logger.
-pub fn lower_to_modeler_model<B: UsableData, E: UsableData, C: UsableData, O>(
-    model: &IrModel<B, E, C, O>,
-) -> Result<Model<B, E, C>, IlpLoweringError> {
-    lower_to_modeler_model_with_log(model, &mut |_| {})
-}
-
-/// Compile an [`IrModel`] into a [`collomatique_ilp_modeler::Model`], forwarding
-/// progress messages to `log`.
-///
-/// Every extra reachable from at least one constraint ([`constraint_reachable_extras`])
-/// is promoted to [`Polarity::Both`] so that `Model::checker_reconstruction_problem`
-/// and `Model::checker_solution_from_data` reconstruct exact extra values under a
-/// zero objective. Objective-only extras retain their analyzed polarity (so minimized
-/// `MaxZero`/`Abs` soft penalties still require zero binary helpers).
-pub fn lower_to_modeler_model_with_log<B: UsableData, E: UsableData, C: UsableData, O>(
-    model: &IrModel<B, E, C, O>,
-    log: &mut dyn FnMut(&str),
-) -> Result<Model<B, E, C>, IlpLoweringError> {
-    let mut polarities = analyze_polarities(model);
-    let reachable = constraint_reachable_extras(model);
-    for (p, &is_constraint_reachable) in polarities.iter_mut().zip(reachable.iter()) {
-        if is_constraint_reachable {
-            *p = Polarity::Both;
-        }
-    }
-
-    // 1. Base variables.
-    let mut base_vars: HashMap<B, Variable> = HashMap::with_capacity(model.num_base_vars());
-    for (name, kind) in model.base_vars() {
-        base_vars.insert(name.clone(), base_var_to_ilp(*kind)?);
-    }
-
-    // 2. Pre-lower all extras eagerly so errors surface before Modeler::build
-    //    and closures do not borrow `model`.
-    let mut draft_map_node = |node: NodeId| match node {
-        NodeId::Base(id) => DraftVar::Base(model.base_var_name(id).clone()),
-        NodeId::Extra(id) => DraftVar::Extra(model.extra_name(id).clone()),
-    };
-
-    struct LoweredExtra<B: UsableData, E: UsableData> {
-        name: E,
-        kind: Variable,
-        helper_kinds: Vec<Variable>,
-        constraints: Vec<Constraint<DraftVar<B, E>>>,
-    }
-
-    let mut lowered_extras: Vec<LoweredExtra<B, E>> = Vec::with_capacity(model.num_extras());
-    for (extra_id, extra_name, def, bounds) in model.iter_extras() {
-        let polarity = polarities[extra_id.index()];
-        if polarity == Polarity::Unused {
-            continue;
-        }
-        let kind = extra_var_to_ilp(def, bounds)?;
-        let mut helper_kinds: Vec<Variable> = Vec::new();
-        let constraints = lower_extra_def(
-            model,
-            extra_id,
-            polarity,
-            &mut draft_map_node,
-            &mut |helper_kind, _recipe| {
-                let id =
-                    u32::try_from(helper_kinds.len()).expect("extra helper count exceeds u32::MAX");
-                helper_kinds.push(helper_kind);
-                DraftVar::Helper(id)
-            },
-        )?;
-        lowered_extras.push(LoweredExtra {
-            name: extra_name.clone(),
-            kind,
-            helper_kinds,
-            constraints,
-        });
-    }
-
-    // 3. Lower user constraints and objective.
-    let mut var_map_node = |node: NodeId| match node {
-        NodeId::Base(id) => Var::Base(model.base_var_name(id).clone()),
-        NodeId::Extra(id) => Var::Extra(model.extra_name(id).clone()),
-    };
-
-    let mut user_constraints: Vec<(Constraint<Var<B, E>>, C)> =
-        Vec::with_capacity(model.num_constraints());
-    for (expr, desc) in model.constraints() {
-        let lowered = lower_constraint_expr(model, *expr, &mut var_map_node)?;
-        for c in lowered {
-            user_constraints.push((c, desc.clone()));
-        }
-    }
-
-    let objective = lower_objective(model, &mut var_map_node)?;
-
-    // 4. Populate Modeler and build.
-    let mut modeler: Modeler<'_, B, E, C, (), Infallible> = Modeler::new(base_vars);
-
-    for extra in lowered_extras {
-        let LoweredExtra {
-            name,
-            kind,
-            helper_kinds,
-            constraints,
-        } = extra;
-        modeler
-            .declare_extra(name, kind, move |factory, _ctx, _name| {
-                let helpers: Vec<ExtraVar<B, E>> = helper_kinds
-                    .into_iter()
-                    .map(|hk| factory.new_helper(hk))
-                    .collect();
-                let translated = constraints
-                    .into_iter()
-                    .map(|c| {
-                        c.into_transmuted(|v| match v {
-                            DraftVar::Base(b) => ExtraVar::Base(b),
-                            DraftVar::Extra(e) => ExtraVar::Extra(e),
-                            DraftVar::Helper(id) => helpers[id as usize].clone(),
-                        })
-                    })
-                    .collect();
-                Ok(translated)
-            })
-            .expect("IR extra names are unique");
-    }
-
-    for (c, desc) in user_constraints {
-        modeler.add_constraint(c, desc);
-    }
-
-    if objective.get_function().coefficients().len() > 0
-        || objective.get_function().get_constant() != 0.0
-    {
-        modeler.add_objective(1.0, objective);
-    }
-
-    let built = modeler
-        .build_with_log(&(), log)
-        .expect("IR model lowering always produces a valid Modeler model");
-
-    Ok(built)
-}
-
-// ---------------------------------------------------------------------------
 // Convenience methods on IrModel
 // ---------------------------------------------------------------------------
 
@@ -1677,19 +1518,5 @@ impl<B: UsableData, E: UsableData, C: UsableData, O> IrModel<B, E, C, O> {
         &self,
     ) -> Result<Problem<IlpVar<B, E>, IlpConstraintSource<E, C>>, IlpLoweringError> {
         lower_to_ilp_problem(self)
-    }
-
-    /// Compile this model into a [`collomatique_ilp_modeler::Model`].
-    pub fn lower_to_modeler_model(&self) -> Result<Model<B, E, C>, IlpLoweringError> {
-        lower_to_modeler_model(self)
-    }
-
-    /// Compile this model into a [`collomatique_ilp_modeler::Model`], forwarding
-    /// progress messages to `log`.
-    pub fn lower_to_modeler_model_with_log(
-        &self,
-        log: &mut dyn FnMut(&str),
-    ) -> Result<Model<B, E, C>, IlpLoweringError> {
-        lower_to_modeler_model_with_log(self, log)
     }
 }
